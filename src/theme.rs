@@ -172,6 +172,8 @@ impl Theme {
 
     // --- Layout & Sizing Constants (`layout.md`, `sidebars.md`, `accessibility.md`) ---
     pub const SIDEBAR_WIDTH: f32 = 264.0;
+    /// Exact square window size (DIP) for Minimal Mode (matches sidebar width!)
+    pub const MINIMAL_MODE_SIZE: f32 = Self::SIDEBAR_WIDTH;
     pub const SIDEBAR_AUTO_COLLAPSE_WIDTH: f32 = 860.0;
     pub const TRACK_ROW_HEIGHT: f32 = 56.0;
     pub const MINI_PLAYER_HEIGHT: f32 = 62.0;

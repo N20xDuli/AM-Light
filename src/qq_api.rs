@@ -5,10 +5,17 @@ use crate::lyrics::{self, ParsedLyrics};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
 
 const QQ_REFERER: &str = "https://y.qq.com/";
 const QQ_MUSICU_URL: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
+const QQ_PLACEHOLDER_ALBUM_MID: &str = "000MkMni19ClKG";
+
+/// Safe upper cap on tracks hydrated for a single QQ Music playlist (aligned with NetEase's 5,000 cap).
+pub const QQ_PLAYLIST_MAX_TRACKS: usize = 5000;
+/// Page size requested per `uniform_get_Dissinfo` `song_begin` batch.
+pub const QQ_PLAYLIST_PAGE_SIZE: usize = 100;
 
 static QQ_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
@@ -95,14 +102,23 @@ pub fn parse_qq_cookie_fields(raw_cookie: &str) -> (String, String) {
     (uin, keyst)
 }
 
-fn qq_album_cover(album_mid: &str) -> Option<String> {
+pub fn qq_album_cover(album_mid: &str) -> Option<String> {
     let m = album_mid.trim();
-    if m.is_empty() || m == "000MkMni19ClKG" {
+    if m.is_empty() || m == QQ_PLACEHOLDER_ALBUM_MID {
         None
     } else {
         Some(format!(
             "https://y.gtimg.cn/music/photo_new/T002R500x500M000{m}.jpg"
         ))
+    }
+}
+
+fn non_placeholder_qq_fallback(fallback_art: Option<&str>) -> Option<String> {
+    let u = fallback_art?.trim();
+    if u.is_empty() || u.contains(QQ_PLACEHOLDER_ALBUM_MID) {
+        None
+    } else {
+        Some(upgrade_https(u))
     }
 }
 
@@ -124,7 +140,7 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
-fn parse_qq_song_modern(v: &Value, fallback_art: Option<&str>) -> Option<AgentTrackInput> {
+pub fn parse_qq_song_modern(v: &Value, fallback_art: Option<&str>) -> Option<AgentTrackInput> {
     let mid = v
         .get("mid")
         .or_else(|| v.get("songmid"))
@@ -164,12 +180,26 @@ fn parse_qq_song_modern(v: &Value, fallback_art: Option<&str>) -> Option<AgentTr
         .unwrap_or_default()
         .to_string();
 
-    let album_mid = v
+    let artwork_url = v
         .pointer("/album/mid")
-        .or_else(|| v.get("albummid"))
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let artwork_url = qq_album_cover(album_mid).or_else(|| fallback_art.map(|s| s.to_string()));
+        .and_then(qq_album_cover)
+        .or_else(|| {
+            v.pointer("/album/pmid")
+                .and_then(Value::as_str)
+                .and_then(qq_album_cover)
+        })
+        .or_else(|| {
+            v.get("albummid")
+                .and_then(Value::as_str)
+                .and_then(qq_album_cover)
+        })
+        .or_else(|| {
+            v.get("albumpmid")
+                .and_then(Value::as_str)
+                .and_then(qq_album_cover)
+        })
+        .or_else(|| non_placeholder_qq_fallback(fallback_art));
 
     let media_mid = v
         .pointer("/file/media_mid")
@@ -971,6 +1001,158 @@ pub async fn search_catalog(
     Ok((artists, albums, playlists, songs))
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct QqPlaylistPage {
+    pub tracks: Vec<AgentTrackInput>,
+    pub total_song_num: Option<usize>,
+    pub raw_count: usize,
+}
+
+fn extract_positive_usize(v: &Value) -> Option<usize> {
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .or_else(|| {
+            v.as_i64()
+                .filter(|&n| n > 0)
+                .and_then(|n| usize::try_from(n).ok())
+        })
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+        .filter(|&n| n > 0)
+}
+
+/// Parses one `uniform_get_Dissinfo` JSON response page (never stamping the playlist cover onto individual tracks).
+pub fn parse_qq_playlist_page(json: &Value) -> QqPlaylistPage {
+    let data = json.pointer("/pl/data").unwrap_or(json);
+    let total_song_num = data
+        .get("total_song_num")
+        .and_then(extract_positive_usize)
+        .or_else(|| {
+            data.pointer("/dirinfo/songnum")
+                .and_then(extract_positive_usize)
+        })
+        .or_else(|| data.get("songnum").and_then(extract_positive_usize));
+    let songlist = data.get("songlist").and_then(Value::as_array);
+    let raw_count = songlist.map(|a| a.len()).unwrap_or(0);
+    let tracks = songlist
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_qq_song_modern(v, None))
+                .collect()
+        })
+        .unwrap_or_default();
+    QqPlaylistPage {
+        tracks,
+        total_song_num,
+        raw_count,
+    }
+}
+
+fn qq_page_fingerprint(tracks: &[AgentTrackInput]) -> Option<(usize, String, String)> {
+    let first = tracks.first()?;
+    let last = tracks.last()?;
+    Some((tracks.len(), first.id.clone(), last.id.clone()))
+}
+
+/// Decoupled QQ Music playlist pagination engine over `song_begin` offsets up to `max_tracks`
+/// (5,000 in production), deduplicating by track ID and guarding against empty/repeated pages.
+pub async fn paginate_qq_playlist_pages_with_fetcher<F, Fut>(
+    first_page: QqPlaylistPage,
+    page_size: usize,
+    max_tracks: usize,
+    fetcher: F,
+) -> Vec<AgentTrackInput>
+where
+    F: Fn(usize, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<QqPlaylistPage, String>>,
+{
+    if max_tracks == 0 {
+        return Vec::new();
+    }
+    let step_size = page_size.max(1);
+    let mut total_hint = first_page.total_song_num.filter(|&n| n > 0);
+    let initial_cap = total_hint
+        .unwrap_or(first_page.tracks.len())
+        .min(max_tracks);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(initial_cap);
+    let mut seen_page_fps: HashSet<(usize, String, String)> = HashSet::new();
+
+    if let Some(fp) = qq_page_fingerprint(&first_page.tracks) {
+        seen_page_fps.insert(fp);
+    }
+    let first_raw_len = first_page.raw_count.max(first_page.tracks.len());
+    for tr in first_page.tracks {
+        if out.len() >= max_tracks {
+            break;
+        }
+        if seen_ids.insert(tr.id.clone()) {
+            out.push(tr);
+        }
+    }
+
+    if first_raw_len == 0 || out.len() >= max_tracks {
+        return out;
+    }
+
+    let mut song_begin = first_raw_len;
+    if total_hint.is_some_and(|t| song_begin >= t) {
+        return out;
+    }
+    if total_hint.is_none() && first_raw_len < step_size {
+        return out;
+    }
+
+    let max_extra_pages = max_tracks.saturating_add(16);
+    let mut pages_fetched = 0usize;
+
+    while out.len() < max_tracks && pages_fetched < max_extra_pages {
+        if total_hint.is_some_and(|t| song_begin >= t) {
+            break;
+        }
+        pages_fetched += 1;
+        let page = match fetcher(song_begin, step_size).await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if total_hint.is_none() {
+            if let Some(t) = page.total_song_num.filter(|&n| n > 0) {
+                total_hint = Some(t);
+            }
+        }
+        let raw_len = page.raw_count.max(page.tracks.len());
+        if raw_len == 0 || page.tracks.is_empty() {
+            break;
+        }
+        if let Some(fp) = qq_page_fingerprint(&page.tracks) {
+            if !seen_page_fps.insert(fp) {
+                break;
+            }
+        }
+        let mut added = 0usize;
+        for tr in page.tracks {
+            if out.len() >= max_tracks {
+                break;
+            }
+            if seen_ids.insert(tr.id.clone()) {
+                out.push(tr);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            break;
+        }
+        song_begin = song_begin.saturating_add(raw_len);
+        if total_hint.is_some_and(|t| song_begin >= t) {
+            break;
+        }
+        if total_hint.is_none() && raw_len < step_size {
+            break;
+        }
+    }
+
+    out
+}
+
 pub async fn fetch_container_detail(
     kind: &str,
     id: &str,
@@ -1012,7 +1194,7 @@ pub async fn fetch_container_detail(
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| parse_qq_song_modern(v, artwork_url.as_deref()))
+                    .filter_map(|v| parse_qq_song_modern(v, None))
                     .collect()
             })
             .unwrap_or_default();
@@ -1113,7 +1295,7 @@ pub async fn fetch_container_detail(
                 arr.iter()
                     .filter_map(|v| {
                         let s = v.get("songInfo").unwrap_or(v);
-                        parse_qq_song_modern(s, artwork_url.as_deref())
+                        parse_qq_song_modern(s, None)
                     })
                     .collect()
             })
@@ -1164,13 +1346,19 @@ pub async fn fetch_container_detail(
         });
     }
 
-    // Default: qq-playlist (`disstid`)
+    // Default: qq-playlist (`disstid`) — paginate `uniform_get_Dissinfo` across `song_begin` up to 5,000 tracks
     let disstid = id.parse::<u64>().unwrap_or(0);
     let payload = json!({
         "pl": {
             "module": "music.srfDissInfo.aiDissInfo",
             "method": "uniform_get_Dissinfo",
-            "param": {"disstid": disstid, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 100}
+            "param": {
+                "disstid": disstid,
+                "userinfo": 1,
+                "tag": 1,
+                "song_begin": 0,
+                "song_num": QQ_PLAYLIST_PAGE_SIZE
+            }
         }
     });
     let json = qq_musicu(payload, cookie).await?;
@@ -1192,15 +1380,41 @@ pub async fn fetch_container_detail(
         .and_then(Value::as_str)
         .map(upgrade_https)
         .filter(|s| !s.is_empty());
-    let tracks: Vec<AgentTrackInput> = json
-        .pointer("/pl/data/songlist")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| parse_qq_song_modern(v, artwork_url.as_deref()))
-                .collect()
-        })
-        .unwrap_or_default();
+
+    let first_page = parse_qq_playlist_page(&json);
+    let cookie_owned = cookie.map(str::to_string);
+    let tracks = paginate_qq_playlist_pages_with_fetcher(
+        first_page,
+        QQ_PLAYLIST_PAGE_SIZE,
+        QQ_PLAYLIST_MAX_TRACKS,
+        move |song_begin, song_num| {
+            let ck = cookie_owned.clone();
+            async move {
+                let page_payload = json!({
+                    "pl": {
+                        "module": "music.srfDissInfo.aiDissInfo",
+                        "method": "uniform_get_Dissinfo",
+                        "param": {
+                            "disstid": disstid,
+                            "userinfo": 0,
+                            "tag": 0,
+                            "song_begin": song_begin,
+                            "song_num": song_num
+                        }
+                    }
+                });
+                let page_json = match qq_musicu(page_payload.clone(), ck.as_deref()).await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        qq_musicu(page_payload, ck.as_deref()).await?
+                    }
+                };
+                Ok(parse_qq_playlist_page(&page_json))
+            }
+        },
+    )
+    .await;
 
     Ok(QQDetail {
         id: id.to_string(),

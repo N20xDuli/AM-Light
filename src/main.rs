@@ -2,6 +2,11 @@
 
 fn main() {
     am_light_lib::logger::init();
+    if am_light_lib::updater::try_launch_pending_silent_update_on_startup(env!(
+        "CARGO_PKG_VERSION"
+    )) {
+        return;
+    }
     am_light_lib::run()
 }
 
@@ -284,7 +289,7 @@ mod tests {
         assert_eq!(parsed_ttml.lines[0].translation.as_deref(), Some("红月升起"));
         assert_eq!(parsed_ttml.lines[0].bg_text.as_deref(), Some("(rising high)"));
         assert!(!parsed_ttml.lines[0].is_duet_secondary);
-        assert!(parsed_ttml.lines[0].syllables[1].is_sustained); // 1.25s sustained "moon "
+        assert!(!parsed_ttml.lines[0].syllables[1].is_sustained); // Plan A: 1.25s single-<span> "moon " < 1.45s auto-emphasis threshold
         assert!(parsed_ttml.lines[1].is_duet_secondary); // v2 duet right-aligned!
         assert_eq!(parsed_ttml.lines[1].translation.as_deref(), Some("在夜色之中"));
 
@@ -2806,14 +2811,14 @@ mod tests {
             <p begin="00:01.000" end="00:03.500">
               <span begin="00:01.000" end="00:01.350" itunes:emphasis="true">Oh</span>
               <span begin="00:01.400" end="00:01.950">world</span>
-              <span begin="00:02.000" end="00:03.300">stay</span>
+              <span begin="00:02.000" end="00:03.500">stay</span>
             </p>
         </div></body></tt>"#;
         let parsed = parse_ttml_lyrics(emph_ttml, "TTML").expect("emph ttml");
         let syls = &parsed.lines[0].syllables;
         assert!(syls[0].is_sustained, "explicit TTML emphasis must mark is_sustained");
         assert!(!syls[1].is_sustained, "0.55s normal word must NOT glow/scale by default");
-        assert!(syls[2].is_sustained, "1.30s held word must mark is_sustained");
+        assert!(syls[2].is_sustained, "1.50s held word (>= 1.45s Plan A threshold) must mark is_sustained");
 
         // 4. build_disjoint_unit_cells zero horizontal & vertical overlap
         let raw_units = vec![
@@ -2937,11 +2942,17 @@ mod tests {
         assert_eq!(ui.effective_frame_pacing().1, 72);
 
         ui.show_lyrics_overlay = true;
-        assert_eq!(ui.effective_frame_pacing(), (1, 240, None), "unfocused lyrics keeps full 240Hz by default");
+        assert_eq!(
+            ui.effective_frame_pacing(),
+            (0, 240, Some(1_000_000_000 / 240)),
+            "unfocused visible lyrics keeps full 240Hz via single monotonic timer (sync_interval=0)"
+        );
 
         ui.execute_action(UiAction::ToggleLyricsLimitUnfocusedFps);
+        assert_eq!(ui.effective_frame_pacing().0, 0);
         assert_eq!(ui.effective_frame_pacing().1, 60, "240Hz unfocused adaptive limits to 60Hz");
         ui.current_monitor_hz = 144;
+        assert_eq!(ui.effective_frame_pacing().0, 0);
         assert_eq!(ui.effective_frame_pacing().1, 72, "144Hz unfocused adaptive limits to 72Hz");
         ui.is_window_focused = true;
         assert_eq!(ui.effective_frame_pacing(), (1, 144, None), "refocused lyrics restores 144Hz VSync");
@@ -3058,7 +3069,19 @@ mod tests {
 
     #[test]
     fn test_lyrics_auto_emphasis_toggle() {
+        use am_light_lib::app_ui::AppSettings;
         use am_light_lib::lyrics::parse_ttml_lyrics;
+
+        // Default auto-emphasis MUST now be OFF (false) for both AppSettings::default() and legacy JSON!
+        assert!(
+            !AppSettings::default().lyrics_auto_emphasis,
+            "lyrics_auto_emphasis must default to false"
+        );
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy empty settings");
+        assert!(
+            !legacy.lyrics_auto_emphasis,
+            "legacy settings_v2.json without lyrics_auto_emphasis must default to false"
+        );
 
         // One word has explicit `emphasis="true"`, another is long sustained duration without explicit tag
         let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -4599,29 +4622,46 @@ lo48.m3u8\n";
         let (free_ok, free_lv, free_lbl) = parse_vip_info_json(&json!({"data": {}}), 0);
         assert!(!free_ok && free_lv == 0 && free_lbl == "普通用户");
 
-        // 5. Queue popover scroll bounds via `on_wheel`
+        // 5. Queue popover smooth critically-damped scroll bounds via `on_wheel`
         let mut ui = AppUi::new(0);
         ui.show_queue_popover = true;
         ui.queue_popover_rect = RectF::new(400.0, 200.0, 336.0, 368.0);
         ui.queue_max_scroll_y = 600.0;
         ui.queue_scroll_y = 0.0;
+        ui.queue_scroll_target_y = 0.0;
         ui.mouse_pos = (520.0, 320.0);
-        ui.on_wheel(-1.0); // scroll down
+        ui.on_wheel(-1.0); // scroll down (sets smooth target without hard jump)
+        assert!(ui.queue_scroll_target_y > 40.0 && ui.queue_scroll_target_y <= 600.0);
+        assert!(ui.has_active_queue_popover_scroll());
+        for _ in 0..90 {
+            ui.step_popover_and_modal_scrolls(1.0 / 60.0);
+        }
         assert!(ui.queue_scroll_y > 40.0 && ui.queue_scroll_y <= 600.0);
+        assert!(!ui.has_active_queue_popover_scroll());
         ui.on_wheel(10.0); // scroll back to top
+        assert_eq!(ui.queue_scroll_target_y, 0.0);
+        for _ in 0..90 {
+            ui.step_popover_and_modal_scrolls(1.0 / 60.0);
+        }
         assert_eq!(ui.queue_scroll_y, 0.0);
 
-        // 6. Listen Together modal scroll + tab switch + NetEase backend wiring
+        // 6. Listen Together modal smooth scroll + tab switch + NetEase backend wiring
         ui.switch_playback_backend(PlaybackBackend::NetEase);
         ui.execute_action(UiAction::OpenListenTogetherModal);
         ui.listen_together.modal_rect = RectF::new(200.0, 100.0, 584.0, 528.0);
         ui.listen_together.modal_max_scroll_y = 320.0;
         ui.mouse_pos = (400.0, 300.0);
         ui.on_wheel(-1.0);
+        assert!(ui.listen_together.modal_scroll_target_y > 40.0);
+        assert!(ui.has_active_listen_together_scroll());
+        for _ in 0..90 {
+            ui.step_popover_and_modal_scrolls(1.0 / 60.0);
+        }
         assert!(ui.listen_together.modal_scroll_y > 40.0);
         ui.execute_action(UiAction::LtSetModalTab(1));
         assert_eq!(ui.listen_together.modal_tab, 1);
         assert_eq!(ui.listen_together.modal_scroll_y, 0.0);
+        assert_eq!(ui.listen_together.modal_scroll_target_y, 0.0);
 
         // Verify VIP user parsing struct fields work cleanly
         let non_vip_partner = ListenTogetherUser {
@@ -5413,12 +5453,26 @@ lo48.m3u8\n";
         ui.mouse_pos = (920.0, 360.0);
         ui.on_wheel(-1.0);
         assert!(
+            ui.lyrics_view.queue_scroll_target_y > 20.0
+                && ui.lyrics_view.queue_scroll_target_y <= ui.lyrics_view.queue_max_scroll_y,
+            "mouse wheel over lyrics queue column must update queue_scroll_target_y: {}",
+            ui.lyrics_view.queue_scroll_target_y
+        );
+        assert!(ui.lyrics_view.has_active_queue_scroll());
+        for _ in 0..90 {
+            ui.lyrics_view.step_queue_scroll(1.0 / 60.0, false);
+        }
+        assert!(
             ui.lyrics_view.queue_scroll_y > 20.0
                 && ui.lyrics_view.queue_scroll_y <= ui.lyrics_view.queue_max_scroll_y,
-            "mouse wheel over lyrics queue column must scroll queue_scroll_y: {}",
+            "smooth queue scroll must converge into range: {}",
             ui.lyrics_view.queue_scroll_y
         );
         ui.on_wheel(10.0);
+        assert_eq!(ui.lyrics_view.queue_scroll_target_y, 0.0);
+        for _ in 0..90 {
+            ui.lyrics_view.step_queue_scroll(1.0 / 60.0, false);
+        }
         assert_eq!(ui.lyrics_view.queue_scroll_y, 0.0);
 
         // Turning lyrics visible back ON closes queue cleanly
@@ -9421,38 +9475,43 @@ avc_1080.m3u8
             duration_sec: 180.0,
             ..Default::default()
         };
-        // Frame 1 primes aurora + lyrics glass strips
-        r.begin_draw(Color::rgb(12, 12, 16));
-        lv.draw(
-            &mut r,
-            win_rect,
-            &smtc,
-            Some(url_a),
-            Some(&parsed_200),
-            "qa_p2_aurora",
-            false,
-            false,
-            0.0,
-            0.2,
-            false,
-            false,
-            (-10.0, -10.0),
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            NonEmphasisLyricsEffect::Both,
-            true,
-            true,
-            true,
-            1.0,
-            None,
-        );
-        r.end_window_draw_and_present(0.0, true, 0);
+        // Frame 1 warms cold 200-line DirectWrite layout cache + 2560x1440 GPU surfaces,
+        // Frame 2 runs warm (<10ms) to anchor a fresh 33ms aurora gate timestamp!
+        for _ in 0..2 {
+            r.begin_draw(Color::rgb(12, 12, 16));
+            lv.draw(
+                &mut r,
+                win_rect,
+                &smtc,
+                Some(url_a),
+                Some(&parsed_200),
+                "qa_p2_aurora",
+                false,
+                false,
+                0.0,
+                0.2,
+                false,
+                false,
+                (-10.0, -10.0),
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                NonEmphasisLyricsEffect::Both,
+                true,
+                true,
+                true,
+                1.0,
+                None,
+            );
+            r.end_window_draw_and_present(0.0, true, 0);
+        }
+        let seq_warm = r.lyrics_aurora_bake_seq();
 
-        // Frame 2 immediately after (within 33ms aurora gate) -> 0 glass flushes, 0 glass blurs, >=1 cache hit!
+        // Steady-state non-aurora frame immediately after warm frame (within 33ms aurora gate)
+        // -> 0 glass flushes, 0 glass blurs, >=1 cache hit!
         r.reset_frame_stats();
         r.begin_draw(Color::rgb(12, 12, 16));
         lv.draw(
@@ -9483,6 +9542,11 @@ avc_1080.m3u8
             None,
         );
         r.end_window_draw_and_present(0.0, true, 0);
+        assert_eq!(
+            r.lyrics_aurora_bake_seq(),
+            seq_warm,
+            "steady-state frame within 33ms must reuse aurora bake without rebaking"
+        );
         let st_lyr = r.frame_stats();
         assert_eq!(st_lyr.glass_snapshot_flushes, 0, "non-aurora lyrics frame must incur 0 glass flushes");
         assert_eq!(st_lyr.glass_snapshot_blurs, 0, "non-aurora lyrics frame must incur 0 glass blurs");
@@ -9863,5 +9927,3730 @@ avc_1080.m3u8
         assert!(!drm_tmp.join("amfix-backup-20261121-000000").exists());
         assert!(drm_tmp.join("amfix-backup-20261125-000000").exists());
         let _ = std::fs::remove_dir_all(&drm_tmp);
+    }
+
+    #[test]
+    fn test_v0213_playlist_transfer_concurrency_and_abort() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{
+            match_playlist_tracks_concurrent, AppUi, ContainerDetailData, UiAction,
+            PLAYLIST_TRANSFER_CONCURRENCY,
+        };
+        use am_light_lib::backends::PlaybackBackend;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        assert_eq!(PLAYLIST_TRANSFER_CONCURRENCY, 6);
+
+        let make_track = |idx: usize| AgentTrackInput {
+            id: format!("src:{idx}"),
+            catalog_id: None,
+            kind: Some("ne-song".to_string()),
+            name: format!("Track {idx:02}"),
+            artist_name: format!("Artist {}", idx % 5),
+            album_name: "Album".to_string(),
+            duration_sec: 210.0,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("tokio multi-thread rt");
+
+        // 1. Bounded 6-way concurrency + exact source track order preservation under reversed delays
+        rt.block_on(async {
+            let tracks: Vec<AgentTrackInput> = (0..18).map(&make_track).collect();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak_in_flight = Arc::new(AtomicUsize::new(0));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let progress_log: Arc<Mutex<Vec<(usize, usize, usize)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+
+            let in_f = Arc::clone(&in_flight);
+            let peak_f = Arc::clone(&peak_in_flight);
+            let prog_log = Arc::clone(&progress_log);
+
+            let matched = match_playlist_tracks_concurrent(
+                tracks,
+                PLAYLIST_TRANSFER_CONCURRENCY,
+                cancel,
+                move |src| {
+                    let in_f = Arc::clone(&in_f);
+                    let peak_f = Arc::clone(&peak_f);
+                    async move {
+                        let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_f.fetch_max(cur, Ordering::SeqCst);
+                        let idx: usize = src.id.trim_start_matches("src:").parse().unwrap_or(0);
+                        // Reversed completion delay so later indices finish before earlier ones!
+                        let delay_ms = (20usize.saturating_sub(idx) as u64) * 5 + 15;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        in_f.fetch_sub(1, Ordering::SeqCst);
+                        if idx == 7 {
+                            None
+                        } else {
+                            Some(AgentTrackInput {
+                                id: format!("dst:{idx}"),
+                                ..src
+                            })
+                        }
+                    }
+                },
+                move |completed, matched_n, total, _name, _artist| {
+                    prog_log.lock().unwrap().push((completed, matched_n, total));
+                },
+            )
+            .await
+            .expect("concurrent transfer must succeed");
+
+            let peak = peak_in_flight.load(Ordering::SeqCst);
+            assert!(
+                (4..=PLAYLIST_TRANSFER_CONCURRENCY).contains(&peak),
+                "expected bounded 6-way concurrency (4..=6), got peak={peak}"
+            );
+            assert_eq!(matched.len(), 17, "17 of 18 tracks matched");
+            let expected_ids: Vec<String> = (0..18)
+                .filter(|&i| i != 7)
+                .map(|i| format!("dst:{i}"))
+                .collect();
+            let actual_ids: Vec<String> = matched.iter().map(|t| t.id.clone()).collect();
+            assert_eq!(
+                actual_ids, expected_ids,
+                "concurrent matching must preserve exact source playlist order"
+            );
+
+            let log = progress_log.lock().unwrap();
+            assert_eq!(log.len(), 18);
+            assert_eq!(log.last().copied(), Some((18, 17, 18)));
+        });
+
+        // 2. Immediate cancellation via AtomicBool AND AbortHandle (JoinSet drops all in-flight tasks!)
+        rt.block_on(async {
+            let tracks: Vec<AgentTrackInput> = (0..24).map(&make_track).collect();
+            let started = Arc::new(AtomicUsize::new(0));
+            let finished = Arc::new(AtomicUsize::new(0));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancel);
+            let started_c = Arc::clone(&started);
+            let finished_c = Arc::clone(&finished);
+
+            let jh = tokio::spawn(async move {
+                match_playlist_tracks_concurrent(
+                    tracks,
+                    PLAYLIST_TRANSFER_CONCURRENCY,
+                    cancel_worker,
+                    move |src| {
+                        let st = Arc::clone(&started_c);
+                        let fi = Arc::clone(&finished_c);
+                        async move {
+                            st.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            fi.fetch_add(1, Ordering::SeqCst);
+                            Some(src)
+                        }
+                    },
+                    |_, _, _, _, _| {},
+                )
+                .await
+            });
+            let abort_handle = jh.abort_handle();
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            cancel.store(true, Ordering::Release);
+            abort_handle.abort();
+            let res = jh.await;
+            assert!(
+                res.is_err() || matches!(res, Ok(None)),
+                "aborted/cancelled transfer must terminate without returning tracks"
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                started.load(Ordering::SeqCst) <= PLAYLIST_TRANSFER_CONCURRENCY + 2,
+                "aborted JoinSet must stop scheduling remaining tracks: started={}",
+                started.load(Ordering::SeqCst)
+            );
+            assert_eq!(
+                finished.load(Ordering::SeqCst),
+                0,
+                "aborted in-flight tasks must be cancelled before completing"
+            );
+        });
+
+        // 3. AppUi transfer modal lifecycle + immediate cancel on close (ExternalSmtc = zero network)
+        let mut ui = AppUi::new(0);
+        ui.detail_data = Some(ContainerDetailData {
+            id: "pl-1".to_string(),
+            kind: "ne-playlist".to_string(),
+            title: "Large Mix".to_string(),
+            subtitle: "NetEase".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: (0..12).map(&make_track).collect(),
+            related_albums: Vec::new(),
+        });
+        ui.execute_action(UiAction::OpenPlaylistTransferModal);
+        assert!(ui.transfer_modal.is_some());
+        ui.execute_action(UiAction::SelectTransferTarget(PlaybackBackend::ExternalSmtc));
+        ui.execute_action(UiAction::StartPlaylistTransfer);
+        assert!(ui.is_playlist_transfer_in_flight());
+        assert!(ui.transfer_modal.as_ref().is_some_and(|m| m.running));
+        ui.execute_action(UiAction::ClosePlaylistTransferModal);
+        assert!(ui.transfer_modal.is_none());
+        assert!(
+            !ui.is_playlist_transfer_in_flight(),
+            "closing transfer modal must immediately abort in-flight transfer handle"
+        );
+    }
+
+    #[test]
+    fn test_v0213_qq_playlist_pagination_5000_and_cover_accuracy() {
+        use am_light_lib::qq_api::{
+            paginate_qq_playlist_pages_with_fetcher, parse_qq_playlist_page, parse_qq_song_modern,
+            qq_album_cover, QqPlaylistPage, QQ_PLAYLIST_MAX_TRACKS, QQ_PLAYLIST_PAGE_SIZE,
+        };
+        use std::sync::{Arc, Mutex};
+
+        assert_eq!(QQ_PLAYLIST_MAX_TRACKS, 5000);
+        assert_eq!(QQ_PLAYLIST_PAGE_SIZE, 100);
+
+        // 1. Cover accuracy: album/mid -> album/pmid fallback, reject placeholder 000MkMni19ClKG,
+        //    and NEVER stamp playlist cover when fallback_art is None!
+        assert_eq!(
+            qq_album_cover("001ValidMid1234").as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000001ValidMid1234.jpg")
+        );
+        assert_eq!(qq_album_cover(""), None);
+        assert_eq!(qq_album_cover("000MkMni19ClKG"), None);
+
+        let song_with_pmid = json!({
+            "mid": "001SongA",
+            "name": "Song A",
+            "singer": [{"name": "Artist A"}],
+            "album": {"mid": "", "pmid": "002PmidCover99", "name": "Album A"},
+            "interval": 240
+        });
+        let tr_pmid = parse_qq_song_modern(&song_with_pmid, None).expect("parse pmid song");
+        assert_eq!(
+            tr_pmid.artwork_url.as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000002PmidCover99.jpg")
+        );
+
+        let song_placeholder_mid = json!({
+            "mid": "001SongB",
+            "name": "Song B",
+            "singer": [{"name": "Artist B"}],
+            "album": {"mid": "000MkMni19ClKG", "pmid": "003RealPmid777", "name": "Album B"},
+            "interval": 200
+        });
+        let tr_ph = parse_qq_song_modern(&song_placeholder_mid, None).expect("parse placeholder fallback");
+        assert_eq!(
+            tr_ph.artwork_url.as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000003RealPmid777.jpg")
+        );
+
+        let song_no_art = json!({
+            "mid": "001SongC",
+            "name": "Song C",
+            "singer": [{"name": "Artist C"}],
+            "album": {"mid": "000MkMni19ClKG", "name": "Unknown"},
+            "interval": 180
+        });
+        // Playlist/toplist/artist path passes None -> must stay None
+        assert_eq!(
+            parse_qq_song_modern(&song_no_art, None).unwrap().artwork_url,
+            None
+        );
+        // Placeholder fallback URL is also rejected
+        assert_eq!(
+            parse_qq_song_modern(
+                &song_no_art,
+                Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg")
+            )
+            .unwrap()
+            .artwork_url,
+            None
+        );
+        // Album path passes real album cover -> upgraded to https
+        assert_eq!(
+            parse_qq_song_modern(&song_no_art, Some("http://y.gtimg.cn/album_real.jpg"))
+                .unwrap()
+                .artwork_url
+                .as_deref(),
+            Some("https://y.gtimg.cn/album_real.jpg")
+        );
+
+        // 2. Helper to synthesize `uniform_get_Dissinfo` JSON pages
+        let make_dissinfo_page = |start: usize, count: usize, total: usize, dup_prev: bool| {
+            let mut list = Vec::with_capacity(count);
+            for i in 0..count {
+                let global_i = if dup_prev && i < 5 && start >= 5 {
+                    start - 5 + i
+                } else {
+                    start + i
+                };
+                list.push(json!({
+                    "mid": format!("qqmid_{global_i:05}"),
+                    "name": format!("Song {global_i:05}"),
+                    "singer": [{"name": "Singer"}],
+                    "album": {"mid": format!("alb_{global_i:05}"), "name": "Alb"},
+                    "interval": 200
+                }));
+            }
+            json!({
+                "pl": {
+                    "data": {
+                        "total_song_num": total,
+                        "songlist": list
+                    }
+                }
+            })
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        // 3. 350-track playlist pagination across 4 pages with overlap deduplication
+        rt.block_on(async {
+            let first = parse_qq_playlist_page(&make_dissinfo_page(0, 100, 350, false));
+            assert_eq!(first.tracks.len(), 100);
+            assert_eq!(first.total_song_num, Some(350));
+
+            let requested_offsets: Arc<Mutex<Vec<(usize, usize)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let req_c = Arc::clone(&requested_offsets);
+            let tracks = paginate_qq_playlist_pages_with_fetcher(
+                first,
+                QQ_PLAYLIST_PAGE_SIZE,
+                QQ_PLAYLIST_MAX_TRACKS,
+                move |begin, num| {
+                    let req_c = Arc::clone(&req_c);
+                    async move {
+                        req_c.lock().unwrap().push((begin, num));
+                        let rem = 350usize.saturating_sub(begin);
+                        let take = rem.min(num);
+                        // Inject 5 overlapping IDs on page 2 to verify deduplication!
+                        let json = make_dissinfo_page(begin, take, 350, begin == 100);
+                        Ok(parse_qq_playlist_page(&json))
+                    }
+                },
+            )
+            .await;
+
+            // 350 total minus 5 overlapped slots replaced by duplicates = 345 unique tracks
+            assert_eq!(tracks.len(), 345, "deduped 350-track pagination count");
+            assert_eq!(tracks[0].id, "qq:qqmid_00000");
+            assert_eq!(tracks.last().unwrap().id, "qq:qqmid_00349");
+            assert_eq!(
+                *requested_offsets.lock().unwrap(),
+                vec![(100, 100), (200, 100), (300, 100)]
+            );
+        });
+
+        // 4. 5,300-track playlist caps strictly at 5,000 tracks
+        rt.block_on(async {
+            let first = parse_qq_playlist_page(&make_dissinfo_page(0, 100, 5300, false));
+            let pages_called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pc = Arc::clone(&pages_called);
+            let tracks = paginate_qq_playlist_pages_with_fetcher(
+                first,
+                QQ_PLAYLIST_PAGE_SIZE,
+                QQ_PLAYLIST_MAX_TRACKS,
+                move |begin, num| {
+                    let pc = Arc::clone(&pc);
+                    async move {
+                        pc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let rem = 5300usize.saturating_sub(begin);
+                        let json = make_dissinfo_page(begin, rem.min(num), 5300, false);
+                        Ok(parse_qq_playlist_page(&json))
+                    }
+                },
+            )
+            .await;
+
+            assert_eq!(
+                tracks.len(),
+                QQ_PLAYLIST_MAX_TRACKS,
+                "QQ playlist must cap cleanly at 5,000 tracks"
+            );
+            assert_eq!(
+                pages_called.load(std::sync::atomic::Ordering::SeqCst),
+                49,
+                "50 total pages (1 initial + 49 extra) to reach 5,000 tracks"
+            );
+        });
+
+        // 5. Repeated page fingerprint guard terminates cleanly without infinite looping
+        rt.block_on(async {
+            let repeated_json = make_dissinfo_page(0, 100, 500, false);
+            let first = parse_qq_playlist_page(&repeated_json);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c_clone = Arc::clone(&calls);
+            let tracks = paginate_qq_playlist_pages_with_fetcher(
+                first,
+                QQ_PLAYLIST_PAGE_SIZE,
+                QQ_PLAYLIST_MAX_TRACKS,
+                move |_begin, _num| {
+                    let c_clone = Arc::clone(&c_clone);
+                    let rep = repeated_json.clone();
+                    async move {
+                        c_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(parse_qq_playlist_page(&rep))
+                    }
+                },
+            )
+            .await;
+            assert_eq!(tracks.len(), 100);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "identical page fingerprint must abort pagination immediately on first repeat"
+            );
+            let empty_page = QqPlaylistPage::default();
+            assert_eq!(empty_page.tracks.len(), 0);
+        });
+    }
+
+    #[test]
+    fn test_v0213_auto_updater_release_staging_modals_whats_new_and_settings_merge() {
+        use am_light_lib::app_ui::{format_release_notes_preview, AppSettings, AppUi, UiAction};
+        use am_light_lib::updater::{
+            build_silent_update_args, embedded_changelog_summary,
+            extract_installer_sha256_from_body, find_staged_installer_in_manifest,
+            is_newer_version, is_valid_pe_bytes, load_and_consume_post_update_summary_from,
+            merge_auto_download_setting_into_json, parse_github_release_json,
+            read_auto_download_silent_install_from_paths, sha256_hex,
+            should_trigger_pending_update, stage_installer_bytes_to_dir, PostUpdateSummary,
+            MIN_PE_BYTES,
+        };
+
+        // 1. Semver & SHA-256 sanity (NIST test vector for "abc")
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(is_newer_version("0.2.12", "v0.2.13"));
+        assert!(is_newer_version("0.2.12", "0.3.0"));
+        assert!(!is_newer_version("0.2.12", "v0.2.12"));
+        assert!(!is_newer_version("0.2.12", "v0.2.11"));
+
+        // 2. GitHub release JSON & SHA-256 body parsing (must NOT confuse AM-Light.exe hash with Setup hash!)
+        let mut fake_pe = vec![0u8; (MIN_PE_BYTES as usize) + 64];
+        fake_pe[0] = b'M';
+        fake_pe[1] = b'Z';
+        fake_pe[2..10].copy_from_slice(b"AMLight!");
+        assert!(is_valid_pe_bytes(&fake_pe));
+        assert!(!is_valid_pe_bytes(b"MZ_too_short"));
+        assert!(!is_valid_pe_bytes(&vec![0u8; 128]));
+
+        let setup_sha = sha256_hex(&fake_pe);
+        let exe_sha = sha256_hex(b"standalone-portable-am-light-exe");
+        let body = format!(
+            "## What's New\n- Faster 6-way playlist transfer\n- Crisp CJK lyrics\n\n\
+             ### Checksums\n\
+             - `AM-Light.exe` SHA-256: `{exe_sha}`\n\
+             - `AM-Light-Setup-v0.2.13-x64.exe` SHA-256: `{setup_sha}`\n"
+        );
+        assert_eq!(
+            extract_installer_sha256_from_body(&body, "AM-Light-Setup-v0.2.13-x64.exe").as_deref(),
+            Some(setup_sha.as_str())
+        );
+
+        let gh_json = json!({
+            "tag_name": "v0.2.13",
+            "name": "AM Light v0.2.13",
+            "html_url": "https://github.com/N20xDuli/AM-Light/releases/tag/v0.2.13",
+            "body": body,
+            "assets": [
+                {
+                    "name": "AM-Light.exe",
+                    "browser_download_url": "https://github.com/N20xDuli/AM-Light/releases/download/v0.2.13/AM-Light.exe"
+                },
+                {
+                    "name": "AM-Light-Setup-v0.2.13-x64.exe",
+                    "browser_download_url": "https://github.com/N20xDuli/AM-Light/releases/download/v0.2.13/AM-Light-Setup-v0.2.13-x64.exe"
+                }
+            ]
+        });
+        let rel = parse_github_release_json(&gh_json).expect("parse github release json");
+        assert_eq!(rel.version, "0.2.13");
+        assert_eq!(rel.tag, "v0.2.13");
+        assert_eq!(rel.installer_name, "AM-Light-Setup-v0.2.13-x64.exe");
+        assert_eq!(rel.expected_sha256.as_deref(), Some(setup_sha.as_str()));
+
+        let preview = format_release_notes_preview(&rel.notes, 6);
+        assert!(preview.iter().any(|l| l.contains("Faster 6-way playlist transfer")));
+        assert!(
+            preview.iter().all(|l| !l.to_ascii_lowercase().contains("sha-256")),
+            "notes preview must filter out checksum lines"
+        );
+
+        // 3. Offline staging, pending_update.json validation, semver gating & silent update args
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("am_light_v0213_updater_{uniq}"));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let upd_dir = tmp_root.join("updates");
+
+        // Reject invalid PE & mismatched SHA-256
+        assert!(stage_installer_bytes_to_dir(&upd_dir, &rel, b"not-a-pe").is_err());
+        let mut wrong_pe = fake_pe.clone();
+        wrong_pe[12] ^= 0xFF;
+        assert!(stage_installer_bytes_to_dir(&upd_dir, &rel, &wrong_pe).is_err());
+
+        // Valid PE + matching SHA-256 stages installer and pending_update.json
+        let manifest =
+            stage_installer_bytes_to_dir(&upd_dir, &rel, &fake_pe).expect("stage valid installer");
+        let manifest_path = upd_dir.join("pending_update.json");
+        assert!(manifest_path.is_file());
+        assert_eq!(
+            find_staged_installer_in_manifest(&manifest_path, "0.2.13"),
+            Some(std::path::PathBuf::from(&manifest.installer_path))
+        );
+        assert_eq!(
+            find_staged_installer_in_manifest(&manifest_path, "0.2.14"),
+            None
+        );
+
+        assert!(!should_trigger_pending_update(false, "0.2.12", &manifest));
+        assert!(!should_trigger_pending_update(true, "0.2.13", &manifest));
+        assert!(!should_trigger_pending_update(true, "0.2.14", &manifest));
+        assert!(should_trigger_pending_update(true, "0.2.12", &manifest));
+
+        let silent_args = build_silent_update_args(4242, std::path::Path::new(r"C:\Apps\AMLight"), true);
+        assert_eq!(
+            silent_args,
+            vec![
+                "--silent-update",
+                "--launch-after",
+                "--parent-pid",
+                "4242",
+                "--target-dir",
+                r"C:\Apps\AMLight"
+            ]
+        );
+
+        // Tampering staged installer fails verification immediately!
+        std::fs::write(&manifest.installer_path, &wrong_pe).expect("tamper installer");
+        assert!(!should_trigger_pending_update(true, "0.2.12", &manifest));
+
+        // 4. Post-update What's New (`just_updated_summary.json`) consume-once semantics
+        let summary_path = tmp_root.join("just_updated_summary.json");
+        let summary_disk = PostUpdateSummary {
+            version: "0.2.13".to_string(),
+            notes: "• Silent auto-update completed\n• CJK typography upgraded".to_string(),
+            installed_at: "1795832000".to_string(),
+        };
+        std::fs::write(
+            &summary_path,
+            serde_json::to_string_pretty(&summary_disk).unwrap(),
+        )
+        .unwrap();
+        let first_read = load_and_consume_post_update_summary_from(&summary_path, "0.2.13", "0.2.12")
+            .expect("must consume summary once");
+        assert_eq!(first_read.version, "0.2.13");
+        assert!(first_read.notes.contains("Silent auto-update completed"));
+        assert!(!summary_path.exists(), "summary file must be deleted after consumption");
+        // Second call with updated last_seen_version must return None
+        assert!(
+            load_and_consume_post_update_summary_from(&summary_path, "0.2.13", "0.2.13").is_none()
+        );
+        // Version bump fallback when file absent
+        let bump_read = load_and_consume_post_update_summary_from(&summary_path, "0.2.13", "0.2.12")
+            .expect("version bump must return embedded summary");
+        assert_eq!(bump_read.notes, embedded_changelog_summary("0.2.13"));
+        // Empty last_seen_version + no file -> None
+        assert!(load_and_consume_post_update_summary_from(&summary_path, "0.2.13", "").is_none());
+
+        // 5. Settings JSON merge preservation & backwards-compatibility
+        let existing_settings_json = r#"{
+  "storefront": "jp",
+  "user_token": "secret-token-keep",
+  "netease_cookie": "MUSIC_U=keep123;",
+  "qq_cookie": "uin=12345; qm_keyst=keep;",
+  "playback_volume": 0.65,
+  "hidden_sidebar_keys": ["radio"]
+}"#;
+        let merged_true = merge_auto_download_setting_into_json(Some(existing_settings_json), true);
+        let parsed_merged: AppSettings =
+            serde_json::from_str(&merged_true).expect("merged json must deserialize to AppSettings");
+        assert!(parsed_merged.auto_download_silent_install);
+        assert!(parsed_merged.auto_check_updates, "default true when omitted");
+        assert!(!parsed_merged.lyrics_auto_emphasis, "default false when omitted");
+        assert!(parsed_merged.lyrics_cjk_wave_shear, "default true when omitted");
+        assert_eq!(parsed_merged.storefront, "jp");
+        assert_eq!(parsed_merged.user_token, "secret-token-keep");
+        assert_eq!(parsed_merged.netease_cookie, "MUSIC_U=keep123;");
+        assert_eq!(parsed_merged.qq_cookie, "uin=12345; qm_keyst=keep;");
+        assert!((parsed_merged.playback_volume - 0.65).abs() < 1e-6);
+        assert_eq!(parsed_merged.hidden_sidebar_keys, vec!["radio"]);
+
+        let merged_path = tmp_root.join("settings_v2.json");
+        std::fs::write(&merged_path, &merged_true).unwrap();
+        assert!(read_auto_download_silent_install_from_paths(&[merged_path.clone()]));
+        let merged_false = merge_auto_download_setting_into_json(Some(&merged_true), false);
+        std::fs::write(&merged_path, &merged_false).unwrap();
+        assert!(!read_auto_download_silent_install_from_paths(&[merged_path]));
+
+        // 6. Update Available & What's New Modal state transitions (AppUi::new(0) never writes AppData!)
+        let mut ui = AppUi::new(0);
+        ui.settings.auto_check_updates = true;
+        ui.settings.auto_download_silent_install = false;
+        ui.settings.skipped_update_version.clear();
+
+        ui.handle_update_check_result(
+            Some(rel.clone()),
+            Some(rel.tag.clone()),
+            rel.release_url.clone(),
+            "发现新版本 v0.2.13".to_string(),
+            true,
+            false,
+        );
+        assert!(ui.update_modal.is_some(), "newer release must open update modal");
+
+        // Auto Update starts download state cleanly (no real spawn since wake_hwnd == 0)
+        ui.execute_action(UiAction::StartAutoUpdateNow);
+        assert!(ui.update_modal.as_ref().is_some_and(|m| m.downloading));
+
+        // Skip This Version persists skipped_update_version and closes modal
+        ui.execute_action(UiAction::SkipThisUpdateVersion);
+        assert!(ui.update_modal.is_none());
+        assert_eq!(ui.settings.skipped_update_version, "v0.2.13");
+
+        // Subsequent non-manual check for skipped tag stays suppressed; manual check re-opens!
+        ui.handle_update_check_result(
+            Some(rel.clone()),
+            Some(rel.tag.clone()),
+            rel.release_url.clone(),
+            "发现新版本 v0.2.13".to_string(),
+            true,
+            false,
+        );
+        assert!(
+            ui.update_modal.is_none(),
+            "skipped update version must not auto-popup again"
+        );
+        ui.handle_update_check_result(
+            Some(rel.clone()),
+            Some(rel.tag.clone()),
+            rel.release_url.clone(),
+            "发现新版本 v0.2.13".to_string(),
+            true,
+            true,
+        );
+        assert!(ui.update_modal.is_some(), "manual check must still open modal");
+
+        // Don't Remind Again disables auto_check_updates and closes modal
+        ui.execute_action(UiAction::DisableAutoCheckUpdates);
+        assert!(ui.update_modal.is_none());
+        assert!(!ui.settings.auto_check_updates);
+
+        // What's New modal dismiss records last_seen_version == CARGO_PKG_VERSION
+        ui.open_whats_new_modal(first_read);
+        assert!(ui.whats_new_modal.is_some());
+        ui.execute_action(UiAction::DismissWhatsNewModal);
+        assert!(ui.whats_new_modal.is_none());
+        assert_eq!(ui.settings.last_seen_version, env!("CARGO_PKG_VERSION"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_v0213_lyrics_cjk_typography_english_float_restrained_wave_and_defaults() {
+        use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
+        use am_light_lib::d2d_renderer::{
+            D2DRenderer, TextAlign, LYRICS_CJK_FONT_WEIGHT, LYRICS_CJK_PREFERRED_FONTS,
+            LYRICS_CJK_SIZE_SCALE, LYRICS_LATIN_FONT_WEIGHT,
+        };
+        use am_light_lib::lyrics_view::{
+            eval_latin_char_float_offset, eval_restrained_cjk_wave_motion, is_cjk_ideographic_unit,
+            should_use_latin_long_word_float, CJK_LOCALIZED_WAVE_MAX_SHEAR,
+            CJK_LOCALIZED_WAVE_SIGMA, LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC,
+        };
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        unsafe extern "system" fn unit_wnd_proc(
+            h: HWND,
+            m: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+
+        // 1. CJK typography constants & defaults
+        assert_eq!(LYRICS_CJK_FONT_WEIGHT, 500);
+        assert_eq!(LYRICS_LATIN_FONT_WEIGHT, 700);
+        assert!((1.12..=1.16).contains(&LYRICS_CJK_SIZE_SCALE));
+        assert_eq!(LYRICS_CJK_PREFERRED_FONTS[0], "PingFang SC");
+        assert!(LYRICS_CJK_PREFERRED_FONTS.contains(&"Microsoft YaHei UI"));
+        assert!(LYRICS_CJK_PREFERRED_FONTS.contains(&"Yu Gothic UI"));
+
+        let def_s = AppSettings::default();
+        assert!(!def_s.lyrics_auto_emphasis, "lyrics_auto_emphasis must default to false");
+        assert!(def_s.lyrics_cjk_wave_shear, "lyrics_cjk_wave_shear must default to true");
+
+        // 2. English long-word per-char float gating (zero shear, short words stay completely steady!)
+        assert!(LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC >= 0.75);
+        assert!(!should_use_latin_long_word_float("love", 0.35, false));
+        assert!(!should_use_latin_long_word_float("a", 1.5, false));
+        assert!(!should_use_latin_long_word_float("旅行", 1.5, false));
+        assert!(should_use_latin_long_word_float("forever", 1.2, false));
+        assert!(!should_use_latin_long_word_float("forever", 1.2, true));
+
+        assert_eq!(eval_latin_char_float_offset(0.2, 0.0, -2.0, 1.2, false), 0.0);
+        assert_eq!(eval_latin_char_float_offset(0.2, 1.0, -2.0, 1.2, false), -2.0);
+        let lead_y = eval_latin_char_float_offset(0.15, 0.30, -2.0, 1.2, false);
+        let trail_y = eval_latin_char_float_offset(0.85, 0.30, -2.0, 1.2, false);
+        assert!(
+            lead_y < trail_y - 0.5,
+            "staggered English per-char float must lift leading chars ahead of trailing chars: lead={lead_y}, trail={trail_y}"
+        );
+
+        // 3. Restrained localized CJK wave distortion + dedicated toggle
+        assert!(is_cjk_ideographic_unit("旅"));
+        assert!(!is_cjk_ideographic_unit("forever"));
+        assert!(CJK_LOCALIZED_WAVE_MAX_SHEAR <= 0.045);
+        assert!(CJK_LOCALIZED_WAVE_SIGMA <= 0.30);
+
+        // Disabled -> zero shear distortion!
+        assert_eq!(
+            eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.50, false, false),
+            (-3.2, 0.0)
+        );
+        // Enabled -> restrained shear (<= 0.036), RTL mirrors sign, zero at endpoints, localized peak
+        let (_, s0) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.0, false, true);
+        let (_, s1) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 1.0, false, true);
+        let (_, s_mid) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.50, false, true);
+        let (_, s_rtl) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.50, true, true);
+        let (_, s_edge) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.14, false, true);
+        assert_eq!(s0, 0.0);
+        assert_eq!(s1, 0.0);
+        assert!(
+            s_mid > 0.002 && s_mid <= CJK_LOCALIZED_WAVE_MAX_SHEAR,
+            "restrained CJK shear must stay within (0, 0.036]: got {s_mid}"
+        );
+        assert!(
+            s_rtl < -0.002 && (s_rtl + s_mid).abs() < 1e-5,
+            "RTL CJK wave must mirror shear sign: ltr={s_mid}, rtl={s_rtl}"
+        );
+        assert!(
+            s_edge.abs() < s_mid.abs() * 0.45,
+            "localized Gaussian wave must taper tightly away from frontier: edge={s_edge}, mid={s_mid}"
+        );
+
+        // AppUi toggle syncs directly into LyricsViewState.cjk_wave_shear
+        let mut ui = AppUi::new(0);
+        let init_cjk_wave = ui.settings.lyrics_cjk_wave_shear;
+        ui.execute_action(UiAction::ToggleLyricsCjkWaveShear);
+        assert_eq!(ui.settings.lyrics_cjk_wave_shear, !init_cjk_wave);
+        assert_eq!(ui.lyrics_view.cjk_wave_shear, !init_cjk_wave);
+        ui.execute_action(UiAction::ToggleLyricsCjkWaveShear);
+        assert_eq!(ui.settings.lyrics_cjk_wave_shear, init_cjk_wave);
+        assert_eq!(ui.lyrics_view.cjk_wave_shear, init_cjk_wave);
+
+        // 4. Live DirectWrite fallback chain + Inter integrity + CJK +14% optical sizing
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightV0213TypoHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(unit_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light V0213 Typo").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 1280, 760, 1.0).expect("D2DRenderer::new");
+            assert!(renderer.has_bundled_inter_font());
+            assert!(renderer.verify_inter_formats_all_weights());
+            assert!(
+                !renderer.lyrics_cjk_fallback_chain().is_empty(),
+                "system CJK lyrics fallback chain must resolve at least one clean CJK family"
+            );
+            let (_, cjk_h) = renderer
+                .create_lyrics_text_layout("爱又像一场旅行", 30.0, 700, 640.0, TextAlign::Left)
+                .expect("cjk lyric layout");
+            let (_, latin_h) = renderer
+                .create_lyrics_text_layout("Love is a journey", 30.0, 700, 640.0, TextAlign::Left)
+                .expect("latin lyric layout");
+            assert!(
+                cjk_h > latin_h * 1.05,
+                "CJK lyric layout height ({cjk_h}) must reflect +14% optical scale over Latin ({latin_h})"
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_v0213_unfocused_lyrics_motion_cover_and_marquee_scroll() {
+        use am_light_lib::app_ui::AppUi;
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::{
+            eval_marquee_edge_fades, eval_marquee_next_wake_sec, eval_marquee_scroll, D2DRenderer,
+            MARQUEE_DEFAULT_GAP_DIP, MARQUEE_DEFAULT_PAUSE_SEC, MARQUEE_DEFAULT_SPEED_DIP_S,
+            MARQUEE_EDGE_FADE_DIP,
+        };
+        use am_light_lib::theme::{Color, RectF};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        unsafe extern "system" fn unit_wnd_proc(
+            h: HWND,
+            m: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+
+        // 1. Unfocused Lyrics page keeps `lyrics_cover` motion playback active, while minimized pauses!
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.settings.motion_artwork_enabled = true;
+        ui.settings.reduce_motion = false;
+        ui.show_lyrics_overlay = true;
+        ui.smtc.status = "Paused".to_string();
+        ui.lyrics_view.cover_scale = 0.83;
+        ui.set_test_lyrics_motion_url(Some(
+            "https://mvod.itunes.apple.com/itunes-assets/motion/test_486.mp4".to_string(),
+        ));
+
+        ui.is_window_focused = true;
+        ui.is_window_minimized = false;
+        assert!(ui.should_play_lyrics_motion_cover());
+        assert!(ui.needs_continuous_animation());
+
+        // Losing focus MUST keep lyrics_cover playing smoothly at configured target Hz via single
+        // monotonic timer (`sync_interval = 0`) — never forced down to choppy 24 Hz stutter!
+        ui.is_window_focused = false;
+        assert!(
+            ui.should_play_lyrics_motion_cover(),
+            "unfocused Lyrics page must keep dynamic cover motion playback active"
+        );
+        assert!(ui.needs_continuous_animation());
+        let (sync, hz, interval_ns) = ui.effective_frame_pacing();
+        assert_eq!(sync, 0);
+        assert!(
+            hz >= 60 && interval_ns == Some(1_000_000_000u64 / (hz as u64)),
+            "unfocused visible Lyrics motion cover must pace smoothly (>=60Hz, sync=0): got hz={hz}, ns={interval_ns:?}"
+        );
+
+        // Minimizing MUST pause motion playback cleanly, and restoring MUST resume it!
+        ui.pause_motion_art_for_minimize();
+        assert!(ui.is_window_minimized);
+        assert!(!ui.should_play_lyrics_motion_cover());
+        assert!(!ui.needs_continuous_animation());
+
+        ui.resume_from_minimize();
+        assert!(!ui.is_window_minimized);
+        assert!(ui.should_play_lyrics_motion_cover());
+
+        // 2. Pure marquee math (`eval_marquee_scroll`, `eval_marquee_edge_fades`, `eval_marquee_next_wake_sec`)
+        assert_eq!(MARQUEE_DEFAULT_PAUSE_SEC, 3.0);
+        assert_eq!(
+            eval_marquee_scroll(2.5, 120.0, 200.0, 30.0, 44.0, 3.0),
+            (0.0, false),
+            "fitting text must stay static"
+        );
+        assert_eq!(
+            eval_marquee_edge_fades(0.0, 120.0, 200.0, 44.0, MARQUEE_EDGE_FADE_DIP),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            eval_marquee_next_wake_sec(2.5, 120.0, 200.0, 30.0, 44.0, 3.0),
+            None
+        );
+
+        // Overflowing: text_w=316, gap=44 -> loop_span=360, speed=30 -> scroll_dur=12.0s, pause=3.0s, cycle=15.0s
+        let (off0, act0) = eval_marquee_scroll(0.0, 316.0, 180.0, 30.0, 44.0, 3.0);
+        let (off_mid, act_mid) = eval_marquee_scroll(6.0, 316.0, 180.0, 30.0, 44.0, 3.0);
+        let (off_end, act_end) = eval_marquee_scroll(11.9, 316.0, 180.0, 30.0, 44.0, 3.0);
+        assert!(act0 && off0.abs() < 1e-4);
+        assert!(act_mid && (off_mid - 180.0).abs() < 1e-3);
+        assert!(act_end && (off_end - 357.0).abs() < 1e-3);
+
+        // Exact 3.0s pause after 1 full cycle: [12.0, 15.0)
+        for &(t_pause, exp_rem) in &[(12.0f32, 3.0f32), (13.5, 1.5), (14.95, 0.05)] {
+            assert_eq!(
+                eval_marquee_scroll(t_pause, 316.0, 180.0, 30.0, 44.0, 3.0),
+                (0.0, false),
+                "must pause at offset 0.0 during 3.0s rest at t={t_pause}"
+            );
+            let rem = eval_marquee_next_wake_sec(t_pause, 316.0, 180.0, 30.0, 44.0, 3.0)
+                .expect("pause must report remaining wake time");
+            assert!(
+                (rem - exp_rem).abs() < 0.02,
+                "pause wake rem at t={t_pause}: got {rem}, exp {exp_rem}"
+            );
+        }
+
+        // Cycle 2 resumes cleanly after 15.0s
+        let (off_c2, act_c2) = eval_marquee_scroll(16.0, 316.0, 180.0, 30.0, 44.0, 3.0);
+        assert!(act_c2 && (off_c2 - 30.0).abs() < 1e-3);
+
+        // Edge alpha fade transitions: rest = (0, fade), mid-scroll = (fade, fade), near wrap = (ramps down, fade)
+        let (lf_rest, rf_rest) =
+            eval_marquee_edge_fades(0.0, 316.0, 180.0, 44.0, MARQUEE_EDGE_FADE_DIP);
+        assert_eq!(lf_rest, 0.0);
+        assert!(rf_rest >= 12.0 && rf_rest <= 24.0);
+        let (lf_mid, rf_mid) =
+            eval_marquee_edge_fades(120.0, 316.0, 180.0, 44.0, MARQUEE_EDGE_FADE_DIP);
+        assert!((lf_mid - rf_mid).abs() < 1e-4 && lf_mid >= 12.0);
+        let (lf_wrap, rf_wrap) =
+            eval_marquee_edge_fades(356.0, 316.0, 180.0, 44.0, MARQUEE_EDGE_FADE_DIP);
+        assert!(lf_wrap < rf_wrap * 0.5);
+
+        // 3. AppUi MiniPlayer marquee idle/active frame-pacing integration
+        ui.show_lyrics_overlay = false;
+        ui.set_test_mini_player_marquee_metrics("Short", 90.0, 180.0, 1.0);
+        assert!(!ui.has_active_mini_player_marquee());
+        assert_eq!(ui.marquee_next_wake_ms(), None);
+
+        let text_w = 316.0;
+        let box_w = 180.0;
+        let scroll_dur = (text_w + MARQUEE_DEFAULT_GAP_DIP) / MARQUEE_DEFAULT_SPEED_DIP_S;
+        ui.set_test_mini_player_marquee_metrics("Very Long Track Title (Deluxe Remaster)", text_w, box_w, 2.0);
+        assert!(ui.has_active_mini_player_marquee());
+        assert!(ui.needs_continuous_animation());
+
+        // Inside the 3-second pause: active marquee drops to false and reports wake timer ms!
+        ui.set_test_mini_player_marquee_metrics(
+            "Very Long Track Title (Deluxe Remaster)",
+            text_w,
+            box_w,
+            scroll_dur + 1.0,
+        );
+        assert!(!ui.has_active_mini_player_marquee());
+        let wake_ms = ui
+            .marquee_next_wake_ms()
+            .expect("paused marquee must schedule one-shot wake timer");
+        assert!(
+            (1500..=2200).contains(&wake_ms),
+            "expected ~2000ms wake remaining in 3s pause, got {wake_ms}ms"
+        );
+
+        // 4. Live D2DRenderer::draw_marquee_text GPU layer + opacityBrush smoke check
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightV0213MarqueeHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(unit_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light V0213 Marquee").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                200,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 640, 200, 1.0).expect("D2DRenderer::new");
+            let long_title =
+                "Bohemian Rhapsody (2011 Remaster · Live at Wembley Stadium Extended Edition)";
+            let measured = renderer.measure_single_line_text_width(long_title, 15.0, 700);
+            assert!(measured > 260.0, "long title must overflow 160 DIP box: measured={measured}");
+            let long_scroll_dur =
+                (measured + MARQUEE_DEFAULT_GAP_DIP) / MARQUEE_DEFAULT_SPEED_DIP_S;
+
+            renderer.begin_draw(Color::rgb(12, 12, 16));
+            let fit_res = renderer.draw_marquee_text(
+                "Short",
+                RectF::new(20.0, 20.0, 160.0, 24.0),
+                15.0,
+                700,
+                Color::rgb(255, 255, 255),
+                true,
+                2.0,
+                false,
+            );
+            let scroll_res = renderer.draw_marquee_text(
+                long_title,
+                RectF::new(20.0, 60.0, 160.0, 24.0),
+                15.0,
+                700,
+                Color::rgb(255, 255, 255),
+                true,
+                2.0,
+                false,
+            );
+            let pause_res = renderer.draw_marquee_text(
+                long_title,
+                RectF::new(20.0, 100.0, 160.0, 24.0),
+                15.0,
+                700,
+                Color::rgb(255, 255, 255),
+                true,
+                long_scroll_dur + 1.0,
+                false,
+            );
+            renderer.end_draw_and_present(false);
+
+            assert!(!fit_res, "fitting title draw_marquee_text must return false");
+            assert!(scroll_res, "overflowing mid-scroll title must return true");
+            assert!(!pause_res, "overflowing title during 3s pause must return false");
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_audit_part1_lyrics_emphasis_float_ecoqos_seek_time_queue_spacing() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{AppSettings, AppUi, FpsCap, UiAction, UNIFIED_SEEK_ANTIBOUNCE_MS};
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::{
+            compute_latin_spacing_runs, D2DRenderer, LyricsLatinLetterSpacing, TextAlign,
+        };
+        use am_light_lib::lyrics::{parse_ttml_lyrics, LyricsAnimator};
+        use am_light_lib::lyrics_view::{
+            compute_conserved_progress_secs, eval_latin_char_float_offset, format_mmss_secs,
+            lyrics_click_seek_margin_sec, should_use_latin_long_word_float_ex, LyricsViewState,
+            LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC, LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP,
+            LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP,
+        };
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::RectF;
+        use am_light_lib::{
+            compute_monotonic_sw_wait_ns, desired_eco_qos_state, EcoQosGuard, EcoQosState,
+        };
+        use std::time::{Duration, Instant};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // ---- I.1: Nested TTML Explicit Emphasis Inheritance + Dual Independent Switches ----
+        let nested_ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:tts="http://www.w3.org/ns/ttml#styling"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head>
+    <styling>
+      <style xml:id="emphBold" tts:fontWeight="bold" />
+    </styling>
+  </head>
+  <body><div>
+    <p begin="1.0s" end="8.0s">
+      <span begin="1.0s" end="2.6s">plain</span>
+      <span tts:fontWeight="bold"><span begin="2.7s" end="3.5s">bold</span> <span begin="3.5s" end="4.2s">word</span></span>
+      <span tts:fontStyle="italic"><span begin="4.3s" end="5.0s">shine</span></span>
+      <span style="emphBold"><span begin="5.1s" end="5.8s">bright</span></span>
+    </p>
+  </div></body>
+</tt>"#;
+        let parsed = parse_ttml_lyrics(nested_ttml, "Apple Music TTML").expect("parse nested ttml");
+        assert_eq!(parsed.lines.len(), 1);
+        let units = &parsed.lines[0].word_cjk_units;
+        assert!(
+            units.len() >= 4,
+            "expected >=4 word units from nested TTML, got {}",
+            units.len()
+        );
+        let find_unit = |needle: &str| {
+            units
+                .iter()
+                .find(|u| u.ch_str.trim().eq_ignore_ascii_case(needle))
+                .unwrap_or_else(|| panic!("missing TTML unit `{needle}` in {units:?}"))
+        };
+        let u_plain = find_unit("plain");
+        let u_bold = find_unit("bold");
+        let u_shine = find_unit("shine");
+        let u_bright = find_unit("bright");
+
+        assert!(!u_plain.is_explicit_emphasis, "untagged sustained word is NOT explicit emphasis");
+        assert!(u_plain.is_sustained, "1.6s word must be detected as sustained");
+        assert!(!u_plain.is_emphasized(false), "auto_emphasis=false skips heuristic sustained");
+        assert!(u_plain.is_emphasized(true), "auto_emphasis=true enables heuristic sustained");
+
+        assert!(u_bold.is_explicit_emphasis, "nested <span tts:fontWeight=bold> must propagate");
+        assert!(u_bold.is_emphasized(false), "auto_emphasis=false must PRESERVE explicit bold");
+        assert!(u_shine.is_explicit_emphasis, "nested <span tts:fontStyle=italic> must propagate");
+        assert!(u_shine.is_emphasized(false));
+        assert!(u_bright.is_explicit_emphasis, "nested <span style=emphBold> must propagate");
+        assert!(u_bright.is_emphasized(false));
+
+        // Dual independent switches & exact defaults (both Default and legacy JSON without fields)
+        let def_s = AppSettings::default();
+        assert!(!def_s.lyrics_auto_emphasis);
+        assert!(def_s.lyrics_latin_long_word_float);
+        assert!(def_s.lyrics_cjk_wave_shear);
+        assert_eq!(def_s.lyrics_latin_letter_spacing, LyricsLatinLetterSpacing::Compact);
+        let legacy_s: AppSettings = serde_json::from_str(r#"{"storefront":"us"}"#).expect("legacy");
+        assert!(!legacy_s.lyrics_auto_emphasis);
+        assert!(legacy_s.lyrics_latin_long_word_float);
+        assert_eq!(legacy_s.lyrics_latin_letter_spacing, LyricsLatinLetterSpacing::Compact);
+
+        assert!((LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC - 0.80).abs() < 1e-9);
+        assert!((LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP - 1.1).abs() < 1e-6);
+        assert!((LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP - 1.6).abs() < 1e-6);
+        assert!(should_use_latin_long_word_float_ex("forever", 0.80, false, true));
+        assert!(!should_use_latin_long_word_float_ex("forever", 0.79, false, true));
+        assert!(!should_use_latin_long_word_float_ex("forever", 1.50, false, false));
+        assert!(!should_use_latin_long_word_float_ex("旅行", 1.50, false, true));
+
+        let peak_min = eval_latin_char_float_offset(0.50, 0.50, 0.0, 0.80, false).abs();
+        let peak_max = eval_latin_char_float_offset(0.50, 0.50, 0.0, 2.20, false).abs();
+        assert!(
+            (1.09..=1.12).contains(&peak_min),
+            "Plan A: 0.80s non-emphasized long English word weak float peak must be ~1.1 DIP, got {peak_min}"
+        );
+        assert!(
+            (1.58..=1.62).contains(&peak_max),
+            "Plan A: 2.20s non-emphasized long English word weak float peak must be ~1.6 DIP, got {peak_max}"
+        );
+
+        // Toggling latin_long_word_float is completely independent of auto_emphasis & cjk_wave_shear
+        let mut ui = AppUi::new(0);
+        let orig_auto = ui.settings.lyrics_auto_emphasis;
+        let orig_cjk = ui.settings.lyrics_cjk_wave_shear;
+        assert!(ui.settings.lyrics_latin_long_word_float);
+        assert!(ui.lyrics_view.latin_long_word_float);
+        ui.execute_action(UiAction::ToggleLyricsLatinLongWordFloat);
+        assert!(!ui.settings.lyrics_latin_long_word_float);
+        assert!(!ui.lyrics_view.latin_long_word_float);
+        assert_eq!(ui.settings.lyrics_auto_emphasis, orig_auto);
+        assert_eq!(ui.settings.lyrics_cjk_wave_shear, orig_cjk);
+        ui.execute_action(UiAction::ToggleLyricsLatinLongWordFloat);
+        assert!(ui.settings.lyrics_latin_long_word_float);
+        assert!(ui.lyrics_view.latin_long_word_float);
+
+        // ---- I.2: Unfocused Visible Lyrics EcoQoS + Single Monotonic High-Res Timer ----
+        assert_eq!(desired_eco_qos_state(false, true), EcoQosState::HighResponsiveness);
+        assert_eq!(desired_eco_qos_state(true, true), EcoQosState::OsDefault);
+        assert_eq!(desired_eco_qos_state(false, false), EcoQosState::OsDefault);
+        assert_eq!(desired_eco_qos_state(true, false), EcoQosState::OsDefault);
+
+        let mut guard = EcoQosGuard::new();
+        assert_eq!(guard.last_applied(), None);
+        assert_eq!(guard.check_transition(false, true), Some(EcoQosState::HighResponsiveness));
+        assert_eq!(guard.transition_count(), 1);
+        assert_eq!(guard.check_transition(false, true), None, "steady state must not re-invoke syscall");
+        assert_eq!(guard.transition_count(), 1);
+        assert_eq!(guard.check_transition(true, true), Some(EcoQosState::OsDefault));
+        assert_eq!(guard.transition_count(), 2);
+        assert_eq!(guard.check_transition(false, false), None, "already OsDefault when idle");
+        assert_eq!(guard.transition_count(), 2);
+
+        let t0 = Instant::now();
+        let period_60_ns = 1_000_000_000u64 / 60;
+        let mut deadline = None;
+        let w1 = compute_monotonic_sw_wait_ns(
+            t0 + Duration::from_millis(3),
+            t0,
+            period_60_ns,
+            &mut deadline,
+        );
+        assert!(
+            (13_000_000..=14_000_000).contains(&w1),
+            "expected ~13.67ms wait on 60Hz monotonic grid, got {w1}ns"
+        );
+        let f2_start = t0 + Duration::from_nanos(period_60_ns);
+        let w2 = compute_monotonic_sw_wait_ns(
+            f2_start + Duration::from_millis(2),
+            f2_start,
+            period_60_ns,
+            &mut deadline,
+        );
+        assert!(
+            (14_000_000..=15_000_000).contains(&w2),
+            "second frame stays locked to monotonic grid without drift: got {w2}ns"
+        );
+        // Frame overrun resets cleanly from frame_start + period (no burst catch-up)
+        let f3_start = t0 + Duration::from_millis(80);
+        let w3 = compute_monotonic_sw_wait_ns(
+            f3_start + Duration::from_millis(1),
+            f3_start,
+            period_60_ns,
+            &mut deadline,
+        );
+        assert!(
+            (15_000_000..=16_000_000).contains(&w3),
+            "overrun must re-anchor cleanly: got {w3}ns"
+        );
+
+        ui.current_monitor_hz = 144;
+        ui.settings.lyrics_fps_cap = FpsCap::VSync;
+        ui.settings.lyrics_limit_unfocused_fps = false;
+        ui.show_lyrics_overlay = true;
+        ui.is_window_minimized = false;
+        ui.is_window_focused = false;
+        assert_eq!(ui.effective_frame_pacing(), (0, 144, Some(1_000_000_000 / 144)));
+        ui.is_window_focused = true;
+        assert_eq!(ui.effective_frame_pacing(), (1, 144, None));
+
+        // ---- I.3: LyricsAnimator::commit_line_seek + Positive Margin + 450ms Anti-Bounce ----
+        let multi_ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+  <p begin="1.0s" end="4.0s"><span begin="1.0s" end="4.0s">Line zero</span></p>
+  <p begin="5.0s" end="8.0s"><span begin="5.0s" end="8.0s">Line one</span></p>
+  <p begin="10.0s" end="14.0s"><span begin="10.0s" end="14.0s">Line two</span></p>
+  <p begin="16.0s" end="20.0s"><span begin="16.0s" end="20.0s">Line three</span></p>
+</div></body></tt>"#;
+        let p_multi = parse_ttml_lyrics(multi_ttml, "TTML").expect("parse multi");
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:commit_seek", &p_multi);
+        anim.step(&p_multi, 1.5, 800.0, 1.0 / 60.0);
+        anim.on_user_wheel(-260.0);
+        for _ in 0..30 {
+            anim.step(&p_multi, 1.6, 800.0, 1.0 / 60.0);
+        }
+        let scroll_before = anim.user_scroll_offset;
+        assert!(scroll_before.abs() > 80.0, "expected manual wheel offset, got {scroll_before}");
+        assert!(anim.is_user_scrolling());
+        anim.line_states[2].stagger_delay_rem = 0.12;
+        let visual_y_before: Vec<f32> = anim
+            .line_states
+            .iter()
+            .map(|st| st.y_spring.value - scroll_before)
+            .collect();
+
+        anim.commit_line_seek(2);
+        assert_eq!(anim.user_scroll_offset, 0.0);
+        assert_eq!(anim.user_scroll_target, 0.0);
+        assert_eq!(anim.user_scroll_vel, 0.0);
+        assert!(anim.user_scroll_until.is_none());
+        assert_eq!(anim.primary_active_idx, Some(2));
+        for (i, st) in anim.line_states.iter().enumerate() {
+            assert!(
+                (st.y_spring.value - visual_y_before[i]).abs() < 1e-3,
+                "line {i} visual coordinate must stay continuous on commit_line_seek: before={}, after={}",
+                visual_y_before[i],
+                st.y_spring.value
+            );
+            assert_eq!(st.stagger_delay_rem, 0.0);
+            assert_eq!(st.y_spring.velocity, 0.0);
+        }
+
+        // Positive safety margin formula `(acoustic_lat - 0.06).max(0.025)`
+        assert!((lyrics_click_seek_margin_sec(0.0) - 0.025).abs() < 1e-9);
+        assert!((lyrics_click_seek_margin_sec(0.05) - 0.025).abs() < 1e-9);
+        assert!((lyrics_click_seek_margin_sec(0.12) - 0.06).abs() < 1e-9);
+        assert!((lyrics_click_seek_margin_sec(f64::NAN) - 0.025).abs() < 1e-9);
+
+        // Unified 450 ms anti-bounce lock prevents stale polls snapping back across backends
+        assert_eq!(UNIFIED_SEEK_ANTIBOUNCE_MS, 450);
+        for backend in [
+            PlaybackBackend::AppleMusicNative,
+            PlaybackBackend::NetEase,
+            PlaybackBackend::QQMusic,
+        ] {
+            let mut b_ui = AppUi::new(0);
+            b_ui.settings.playback_backend = backend;
+            let initial_st = SmtcState {
+                title: "AntiBounce Track".to_string(),
+                artist: "QA Artist".to_string(),
+                status: "Paused".to_string(),
+                position_sec: 12.0,
+                duration_sec: 220.0,
+                ..Default::default()
+            };
+            b_ui.on_playback_state_changed(initial_st.clone());
+            b_ui.seek_antibounce_lock = Some((48.05, Instant::now()));
+            assert!(b_ui.is_seek_antibounce_active());
+            assert_eq!(b_ui.seek_antibounce_target(), Some(48.05));
+
+            // Stale backend poll reports old 12.0s position -> must NOT bounce back!
+            b_ui.on_playback_state_changed(initial_st);
+            assert!(
+                (b_ui.smtc.position_sec - 48.05).abs() < 0.05,
+                "backend {backend:?} must hold 48.05s during 450ms anti-bounce window, got {}",
+                b_ui.smtc.position_sec
+            );
+
+            // Track change immediately clears the anti-bounce lock
+            b_ui.on_playback_state_changed(SmtcState {
+                title: "Next Track".to_string(),
+                artist: "QA Artist".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 0.5,
+                duration_sec: 180.0,
+                ..Default::default()
+            });
+            assert!(!b_ui.is_seek_antibounce_active());
+        }
+
+        // ---- I.4: Integer-Second Conserved Progress Timestamps ----
+        let dur_frac = 213.7;
+        for step in 0..=4300 {
+            let pos = (step as f64) * 0.05;
+            let (elapsed, rem, total) = compute_conserved_progress_secs(pos, dur_frac);
+            assert_eq!(total, 214);
+            assert_eq!(
+                elapsed + rem,
+                total,
+                "elapsed ({elapsed}) + rem ({rem}) must conserve total ({total}) at pos={pos}"
+            );
+        }
+        // Exact same-frame flip at integer second boundary, ZERO mid-second split at .700!
+        let (e_pre, r_pre, _) = compute_conserved_progress_secs(41.999, dur_frac);
+        let (e_at, r_at, _) = compute_conserved_progress_secs(42.000, dur_frac);
+        let (e_mid, r_mid, _) = compute_conserved_progress_secs(42.750, dur_frac);
+        assert_eq!((format_mmss_secs(e_pre), format_mmss_secs(r_pre)), ("0:41".into(), "2:53".into()));
+        assert_eq!((format_mmss_secs(e_at), format_mmss_secs(r_at)), ("0:42".into(), "2:52".into()));
+        assert_eq!((e_mid, r_mid), (e_at, r_at), "must NOT split-flip at .700 fractional dur");
+
+        // ---- I.5: Critically-Damped Smooth Lyrics Queue Scroll & Range-Gated Prefetch ----
+        let mut lv = LyricsViewState::default();
+        lv.queue_column_rect = RectF::new(680.0, 80.0, 520.0, 620.0);
+        let q_tracks: Vec<AgentTrackInput> = (0..40)
+            .map(|i| AgentTrackInput {
+                id: format!("q_{i}"),
+                catalog_id: None,
+                kind: Some("songs".to_string()),
+                name: format!("Queue Track {i}"),
+                artist_name: "Artist".to_string(),
+                album_name: "Album".to_string(),
+                duration_sec: 180.0,
+                artwork_url: Some(format!("https://example.test/cover_{i}.jpg")),
+                audio_traits: Vec::new(),
+            })
+            .collect();
+        lv.set_queue_tracks(q_tracks);
+        lv.show_queue = true;
+        assert!(!lv.has_active_queue_scroll());
+
+        let prefetch0 = lv
+            .take_visible_queue_thumb_urls_if_range_changed(760.0)
+            .expect("initial visible range must prefetch");
+        assert!(!prefetch0.is_empty());
+        assert!(
+            lv.take_visible_queue_thumb_urls_if_range_changed(760.0).is_none(),
+            "unchanged visible range must return None (zero per-frame Vec clone)"
+        );
+
+        lv.on_queue_wheel(-180.0);
+        assert!((lv.queue_scroll_target_y - 180.0).abs() < 0.01);
+        assert_eq!(lv.queue_scroll_y, 0.0, "on_queue_wheel must NOT hard-jump queue_scroll_y");
+        assert!(lv.has_active_queue_scroll());
+
+        let mut prev_y = 0.0f32;
+        for _ in 0..90 {
+            lv.step_queue_scroll(1.0 / 60.0, false);
+            assert!(
+                lv.queue_scroll_y >= prev_y - 1e-3 && lv.queue_scroll_y <= 180.5,
+                "critically-damped scroll must converge monotonically without overshoot: prev={prev_y}, cur={}",
+                lv.queue_scroll_y
+            );
+            prev_y = lv.queue_scroll_y;
+        }
+        assert!((lv.queue_scroll_y - 180.0).abs() < 0.2);
+        assert!(!lv.has_active_queue_scroll());
+        let prefetch1 = lv
+            .take_visible_queue_thumb_urls_if_range_changed(760.0)
+            .expect("scrolled row range shift must trigger prefetch once");
+        assert_ne!(prefetch0, prefetch1);
+        assert!(lv.take_visible_queue_thumb_urls_if_range_changed(760.0).is_none());
+
+        // ---- I.6: 3-Tier English Letter Spacing (Non-CJK Isolation + Persistence + Live DWrite) ----
+        assert!(compute_latin_spacing_runs("Hello World", 32.0, LyricsLatinLetterSpacing::Standard).is_empty());
+        let comp_runs = compute_latin_spacing_runs("Hello World", 32.0, LyricsLatinLetterSpacing::Compact);
+        assert_eq!(comp_runs.len(), 3, "expected Latin + space + Latin runs: {comp_runs:?}");
+        assert!((comp_runs[0].2 - (-1.024)).abs() < 1e-3);
+        assert!((comp_runs[1].2 - (-0.30)).abs() < 1e-4);
+        assert!((comp_runs[2].2 - (-1.024)).abs() < 1e-3);
+
+        let tight_runs = compute_latin_spacing_runs("Hello World", 32.0, LyricsLatinLetterSpacing::Tighter);
+        assert_eq!(tight_runs.len(), 3);
+        assert!((tight_runs[0].2 - (-1.664)).abs() < 1e-3);
+        assert!((tight_runs[1].2 - (-0.45)).abs() < 1e-4);
+
+        // Mixed CJK + Latin: CJK characters and spaces adjacent to CJK MUST stay untouched (0.0)
+        let mixed = "你好 Hello 世界 World";
+        let mixed_runs = compute_latin_spacing_runs(mixed, 34.0, LyricsLatinLetterSpacing::Compact);
+        assert_eq!(mixed_runs.len(), 2, "only the 2 isolated Latin words should get spacing: {mixed_runs:?}");
+        let utf16: Vec<u16> = mixed.encode_utf16().collect();
+        for &(start, len, sp) in &mixed_runs {
+            let slice = String::from_utf16_lossy(&utf16[start as usize..(start + len) as usize]);
+            assert!(
+                slice == "Hello" || slice == "World",
+                "spacing run must never include CJK or CJK-adjacent spaces: got `{slice}` ({sp})"
+            );
+            assert!(sp < -0.9 && sp >= -1.35);
+        }
+        assert!(compute_latin_spacing_runs("爱又像一场旅行", 34.0, LyricsLatinLetterSpacing::Tighter).is_empty());
+
+        // Serde round-trip for all 3 variants + UI action sync
+        for mode in LyricsLatinLetterSpacing::all() {
+            let mut s = AppSettings::default();
+            s.lyrics_latin_letter_spacing = mode;
+            let raw = serde_json::to_string(&s).expect("serialize settings");
+            let back: AppSettings = serde_json::from_str(&raw).expect("deserialize settings");
+            assert_eq!(back.lyrics_latin_letter_spacing, mode);
+        }
+        ui.execute_action(UiAction::SetLyricsLatinLetterSpacing(LyricsLatinLetterSpacing::Tighter));
+        assert_eq!(ui.settings.lyrics_latin_letter_spacing, LyricsLatinLetterSpacing::Tighter);
+        assert_eq!(ui.lyrics_view.latin_letter_spacing, LyricsLatinLetterSpacing::Tighter);
+
+        // Live DirectWrite verification: Latin narrows Standard > Compact > Tighter while CJK stays identical!
+        unsafe extern "system" fn part1_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightAuditPart1Host");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(part1_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Part1").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                400,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 800, 400, 1.0).expect("D2DRenderer::new");
+            let measure_w = |r: &mut D2DRenderer, txt: &str, mode: LyricsLatinLetterSpacing| -> f32 {
+                let (layout, _) = r
+                    .create_lyrics_text_layout_with_spacing(txt, 32.0, 700, 760.0, TextAlign::Left, mode)
+                    .expect("lyrics text layout");
+                let mut m = DWRITE_TEXT_METRICS::default();
+                unsafe {
+                    layout.GetMetrics(&mut m).expect("GetMetrics");
+                }
+                m.width
+            };
+            let w_std = measure_w(&mut renderer, "Forever young and wild", LyricsLatinLetterSpacing::Standard);
+            let w_cmp = measure_w(&mut renderer, "Forever young and wild", LyricsLatinLetterSpacing::Compact);
+            let w_tgh = measure_w(&mut renderer, "Forever young and wild", LyricsLatinLetterSpacing::Tighter);
+            assert!(
+                w_std > w_cmp + 8.0 && w_cmp > w_tgh + 4.0,
+                "English layout width must shrink Standard ({w_std}) > Compact ({w_cmp}) > Tighter ({w_tgh})"
+            );
+            let cjk_std = measure_w(&mut renderer, "爱又像一场旅行", LyricsLatinLetterSpacing::Standard);
+            let cjk_cmp = measure_w(&mut renderer, "爱又像一场旅行", LyricsLatinLetterSpacing::Compact);
+            let cjk_tgh = measure_w(&mut renderer, "爱又像一场旅行", LyricsLatinLetterSpacing::Tighter);
+            assert!(
+                (cjk_std - cjk_cmp).abs() < 0.05 && (cjk_cmp - cjk_tgh).abs() < 0.05,
+                "pure CJK width must stay identical across all 3 spacing tiers: {cjk_std}/{cjk_cmp}/{cjk_tgh}"
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_audit_part2_adaptive_perf_policy_and_gpu_controls() {
+        use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
+        use am_light_lib::app_ui::{AppSettings, AppUi, PageRoute};
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::D2DRenderer;
+        use am_light_lib::perf_policy::{
+            aggregate_pdh_gpu_engine_samples, compute_cpu_pct_from_deltas, PerfPolicyConfig,
+            PerfPolicyEngine, PerfPolicyMode, PerfTelemetrySnapshot, DEGRADED_HOME_MOTION_SLOT_CAP,
+            RECOVERY_HYSTERESIS_PCT,
+        };
+        use am_light_lib::smtc::SmtcState;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // 1. Settings backwards-compatibility & exact plan defaults
+        let legacy: AppSettings = serde_json::from_str(r#"{"playback_volume":0.75}"#).expect("legacy");
+        let cfg = legacy.perf_policy.clone();
+        assert_eq!(cfg.mode, PerfPolicyMode::AutoBalanced);
+        assert!(cfg.high_load_guard_enabled);
+        assert!((cfg.drop_window_sec - 2.0).abs() < 1e-6);
+        assert_eq!(cfg.hw_load_threshold_pct, 80);
+        assert!(cfg.watch_gpu && cfg.watch_cpu && cfg.watch_vram && !cfg.watch_ram);
+        assert!(cfg.degrade_disable_glass);
+        assert!(cfg.degrade_lyrics_blur_downsample);
+        assert!(cfg.degrade_limit_home_motion_slots);
+        assert!(cfg.mem_pressure_guard_enabled);
+        assert_eq!(cfg.mem_pressure_threshold_pct, 80);
+        assert_eq!(cfg.cpu_ample_ceiling_pct, 60);
+        assert!(cfg.mem_enable_aggressive_trim);
+        assert!(cfg.mem_disable_home_motion);
+        assert!(!cfg.mem_disable_lyrics_motion);
+        assert_eq!(RECOVERY_HYSTERESIS_PCT, 12);
+
+        let dirty_cfg = PerfPolicyConfig {
+            drop_window_sec: f32::NAN,
+            hw_load_threshold_pct: 10,
+            mem_pressure_threshold_pct: 99,
+            cpu_ample_ceiling_pct: 5,
+            ..PerfPolicyConfig::default()
+        }
+        .sanitized();
+        assert!((dirty_cfg.drop_window_sec - 2.0).abs() < 1e-6);
+        assert_eq!(dirty_cfg.hw_load_threshold_pct, 60);
+        assert_eq!(dirty_cfg.mem_pressure_threshold_pct, 92);
+        assert_eq!(dirty_cfg.cpu_ample_ceiling_pct, 40);
+
+        // 2. Rule A AND-logic: drops alone OR high HW alone do NOT trigger; BOTH >= 2.0s triggers!
+        let mut eng = PerfPolicyEngine::new();
+        let budget = 16.6667f32;
+        let low_hw = PerfTelemetrySnapshot {
+            cpu_pct: 35,
+            ram_pct: 45,
+            gpu_pct: 40,
+            vram_pct: 30,
+            gpu_from_pdh: true,
+        };
+        let high_gpu = PerfTelemetrySnapshot {
+            cpu_pct: 45,
+            ram_pct: 50,
+            gpu_pct: 85,
+            vram_pct: 55,
+            gpu_from_pdh: true,
+        };
+
+        // Drops alone for 5.0s -> NO trigger
+        for _ in 0..50 {
+            let d = eng.tick(0.1, 25.0, budget, low_hw, &cfg);
+            assert!(!d.rule_a_active && !d.rule_b_active);
+            assert!((d.glass_refraction_alpha - 1.0).abs() < 1e-5);
+        }
+        // High HW alone (no frame drops: frame_ms=14.0 <= budget*1.20) for 5.0s -> NO trigger
+        for _ in 0..50 {
+            let d = eng.tick(0.1, 14.0, budget, high_gpu, &cfg);
+            assert!(!d.rule_a_active && !d.rule_b_active);
+            assert!((d.glass_refraction_alpha - 1.0).abs() < 1e-5);
+        }
+        // Watch toggle isolation: watch_gpu=false ignores 95% GPU even with drops!
+        let mut no_gpu_cfg = cfg.clone();
+        no_gpu_cfg.watch_gpu = false;
+        for _ in 0..30 {
+            let d = eng.tick(0.1, 24.0, budget, high_gpu, &no_gpu_cfg);
+            assert!(!d.rule_a_active);
+        }
+
+        // BOTH drops (22.0 > 20.0) AND high GPU (85 >= 80): 1.9s NOT triggered, 2.0s TRIGGERS!
+        for _ in 0..19 {
+            let d = eng.tick(0.1, 22.0, budget, high_gpu, &cfg);
+            assert!(!d.rule_a_active, "must not trigger before 2.0s drop window");
+        }
+        let d_trig = eng.tick(0.1, 22.0, budget, high_gpu, &cfg);
+        assert!(d_trig.rule_a_active);
+        assert!(d_trig.force_lyrics_blur_downsample);
+        assert_eq!(d_trig.home_motion_slot_cap, Some(DEGRADED_HOME_MOTION_SLOT_CAP));
+        assert!(
+            d_trig.glass_refraction_alpha > 0.9,
+            "glass alpha must fade smoothly over 250ms rather than popping instantaneously"
+        );
+
+        // Smooth 250ms glass_refraction_alpha transition 1.0 -> 0.0 (5 * 0.05s)
+        let mut prev_a = d_trig.glass_refraction_alpha;
+        for step in 1..=5 {
+            let d = eng.tick(0.05, 22.0, budget, high_gpu, &cfg);
+            assert!(d.glass_refraction_alpha < prev_a + 1e-5);
+            if step < 5 {
+                assert!(
+                    d.glass_refraction_alpha > 0.05 && d.glass_refraction_alpha < 0.95,
+                    "mid-fade step {step} expected intermediate alpha, got {}",
+                    d.glass_refraction_alpha
+                );
+            }
+            prev_a = d.glass_refraction_alpha;
+        }
+        assert!(prev_a <= 0.01, "after 250ms glass_refraction_alpha must reach 0.0, got {prev_a}");
+
+        // 3. Recovery Hysteresis: 79% (below 80% trigger but >= 68% recover) MUST NOT oscillate/recover!
+        let borderline_79 = PerfTelemetrySnapshot {
+            cpu_pct: 40,
+            ram_pct: 50,
+            gpu_pct: 79,
+            vram_pct: 50,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..250 {
+            let d = eng.tick(0.1, 10.0, budget, borderline_79, &cfg);
+            assert!(
+                d.rule_a_active,
+                "Rule A must stay latched at 79% (hysteresis requires < 68% for 15s)"
+            );
+        }
+        // Drop to 67% (< 68%) with no frame drops: still active at 14.5s, recovers at 15.0s!
+        let cool_67 = PerfTelemetrySnapshot {
+            cpu_pct: 30,
+            ram_pct: 45,
+            gpu_pct: 67,
+            vram_pct: 40,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..145 {
+            let d = eng.tick(0.1, 10.0, budget, cool_67, &cfg);
+            assert!(d.rule_a_active, "must hold full 15.0s before recovering");
+        }
+        let mut recovered = false;
+        for _ in 0..6 {
+            let d = eng.tick(0.1, 10.0, budget, cool_67, &cfg);
+            if !d.rule_a_active {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "Rule A must recover after 15.0s below threshold - 12%");
+        // Smooth 250ms fade back to 1.0
+        for _ in 0..6 {
+            eng.tick(0.05, 10.0, budget, cool_67, &cfg);
+        }
+        assert!((eng.glass_refraction_alpha() - 1.0).abs() < 1e-4);
+
+        // 4. Rule B AND-logic: high RAM/VRAM + high CPU (>= 60%) does NOT trigger;
+        //    high RAM/VRAM (>= 80%) + ample CPU (< 60%) sustained 2.0s triggers!
+        eng.reset();
+        let high_mem_high_cpu = PerfTelemetrySnapshot {
+            cpu_pct: 60, // NOT < 60%
+            ram_pct: 86,
+            gpu_pct: 30,
+            vram_pct: 84,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..50 {
+            let d = eng.tick(0.1, 12.0, budget, high_mem_high_cpu, &cfg);
+            assert!(!d.rule_b_active, "Rule B must NOT trigger when CPU >= 60%");
+        }
+
+        let high_mem_ample_cpu = PerfTelemetrySnapshot {
+            cpu_pct: 42,
+            ram_pct: 82,
+            gpu_pct: 25,
+            vram_pct: 50,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..19 {
+            let d = eng.tick(0.1, 12.0, budget, high_mem_ample_cpu, &cfg);
+            assert!(!d.rule_b_active);
+        }
+        let d_b = eng.tick(0.1, 12.0, budget, high_mem_ample_cpu, &cfg);
+        assert!(d_b.rule_b_active);
+        assert!(d_b.disable_home_motion);
+        assert!(!d_b.disable_lyrics_motion, "lyrics motion preserved by default under Rule B");
+        assert!(
+            d_b.request_lightweight_trim,
+            "P1-6: Rule B entry must emit one-shot lightweight trim pulse"
+        );
+        assert!(
+            !d_b.request_aggressive_trim,
+            "P1-6: foreground active tick must NEVER emit heavy WorkingSet/DXGI trim"
+        );
+        assert!(eng.is_heavy_trim_pending());
+        // Subsequent foreground frames NEVER spam lightweight or heavy trim (even past 15s!)
+        let d_b_next = eng.tick(0.1, 12.0, budget, high_mem_ample_cpu, &cfg);
+        assert!(!d_b_next.request_lightweight_trim);
+        assert!(!d_b_next.request_aggressive_trim);
+        for _ in 0..160 {
+            let d_fg = eng.tick(0.1, 12.0, budget, high_mem_ample_cpu, &cfg);
+            assert!(
+                !d_fg.request_lightweight_trim && !d_fg.request_aggressive_trim,
+                "P1-6: active foreground rendering must never run periodic heavy trim"
+            );
+        }
+        // Only when minimized / route-switch / idle >= 30s (`heavy_trim_allowed = true`) does heavy trim fire!
+        let d_b_heavy =
+            eng.tick_with_heavy_trim_gate(0.1, 12.0, budget, high_mem_ample_cpu, &cfg, true);
+        assert!(
+            d_b_heavy.request_aggressive_trim,
+            "P1-6: deferred heavy trim must execute once heavy_trim_allowed becomes true"
+        );
+        assert!(!eng.is_heavy_trim_pending());
+
+        // Rule B hysteresis: RAM=72% (>=68%) stays active; RAM=66% (<68%) for 15s recovers!
+        let mem_72 = PerfTelemetrySnapshot {
+            cpu_pct: 35,
+            ram_pct: 72,
+            gpu_pct: 20,
+            vram_pct: 50,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..200 {
+            assert!(eng.tick(0.1, 10.0, budget, mem_72, &cfg).rule_b_active);
+        }
+        for _ in 0..151 {
+            eng.tick(0.1, 10.0, budget, cool_67, &cfg);
+        }
+        assert!(!eng.is_rule_b_active(), "Rule B must recover after 15s < 68%");
+
+        // VRAM alone >= 80% + ample CPU also triggers Rule B
+        let high_vram_ample_cpu = PerfTelemetrySnapshot {
+            cpu_pct: 28,
+            ram_pct: 50,
+            gpu_pct: 30,
+            vram_pct: 84,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..20 {
+            eng.tick(0.1, 10.0, budget, high_vram_ample_cpu, &cfg);
+        }
+        assert!(eng.is_rule_b_active());
+
+        // 5. MaxVisuals never degrades; PowerSaver stays lightweight
+        let max_cfg = PerfPolicyConfig {
+            mode: PerfPolicyMode::MaxVisuals,
+            ..cfg.clone()
+        };
+        let extreme = PerfTelemetrySnapshot {
+            cpu_pct: 98,
+            ram_pct: 96,
+            gpu_pct: 99,
+            vram_pct: 97,
+            gpu_from_pdh: true,
+        };
+        for _ in 0..40 {
+            let d = eng.tick(0.1, 50.0, budget, extreme, &max_cfg);
+            assert!(!d.rule_a_active && !d.rule_b_active);
+            assert!(!d.force_lyrics_blur_downsample);
+            assert_eq!(d.home_motion_slot_cap, None);
+            assert!(!d.disable_home_motion && !d.disable_lyrics_motion);
+        }
+        assert!((eng.glass_refraction_alpha() - 1.0).abs() < 1e-4);
+
+        let saver_cfg = PerfPolicyConfig {
+            mode: PerfPolicyMode::PowerSaver,
+            ..cfg.clone()
+        };
+        let mut saw_lightweight_trim = false;
+        let mut saw_fg_heavy_trim = false;
+        for _ in 0..10 {
+            let d = eng.tick(0.05, 8.0, budget, low_hw, &saver_cfg);
+            assert!(d.force_lyrics_blur_downsample);
+            assert_eq!(d.home_motion_slot_cap, Some(DEGRADED_HOME_MOTION_SLOT_CAP));
+            if d.request_lightweight_trim {
+                saw_lightweight_trim = true;
+            }
+            if d.request_aggressive_trim {
+                saw_fg_heavy_trim = true;
+            }
+        }
+        assert!(saw_lightweight_trim, "PowerSaver entry must trigger one-shot lightweight trim");
+        assert!(!saw_fg_heavy_trim, "PowerSaver foreground tick must NOT run heavy WorkingSet/DXGI trim");
+        assert!(
+            eng.tick_with_heavy_trim_gate(0.05, 8.0, budget, low_hw, &saver_cfg, true)
+                .request_aggressive_trim,
+            "PowerSaver deferred heavy trim must trigger once heavy_trim_allowed is true"
+        );
+        assert!(eng.glass_refraction_alpha() <= 0.01);
+
+        // 6. Telemetry pure math helpers & AppUi runtime directive wiring
+        assert_eq!(compute_cpu_pct_from_deltas(0, 0, 0), None);
+        assert_eq!(compute_cpu_pct_from_deltas(100, 100, 0), Some(0));
+        assert_eq!(compute_cpu_pct_from_deltas(50, 75, 25), Some(50));
+        assert_eq!(compute_cpu_pct_from_deltas(0, 40, 60), Some(100));
+
+        let pdh_pct = aggregate_pdh_gpu_engine_samples([
+            ("pid_100_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 32.4),
+            ("pid_200_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 49.8),
+            ("pid_100_luid_0x0_0x1_phys_0_eng_1_engtype_Copy", 18.0),
+        ]);
+        assert_eq!(pdh_pct, Some(82));
+
+        let mut ui = AppUi::new(0);
+        ui.settings.motion_artwork_enabled = true;
+        ui.settings.reduce_motion = false;
+        ui.settings.lyrics_blur_downsample = false;
+        ui.is_window_minimized = false;
+        assert!(ui.effective_home_motion_enabled());
+        assert!(ui.effective_lyrics_motion_enabled());
+        assert!(!ui.effective_lyrics_blur_downsample());
+        // Drive Rule B on AppUi
+        for _ in 0..20 {
+            ui.tick_perf_policy_for_test(0.1, 10.0, budget, high_mem_ample_cpu);
+        }
+        assert!(ui.perf_directives().rule_b_active);
+        assert!(!ui.effective_home_motion_enabled(), "Rule B disables Home motion");
+        assert!(ui.effective_lyrics_motion_enabled(), "Rule B preserves Lyrics motion by default");
+        // Drive Rule A on AppUi
+        for _ in 0..21 {
+            ui.tick_perf_policy_for_test(0.1, 24.0, budget, high_gpu);
+        }
+        assert!(ui.perf_directives().rule_a_active);
+        assert!(ui.effective_lyrics_blur_downsample());
+        assert_eq!(ui.effective_home_motion_slot_cap(), DEGRADED_HOME_MOTION_SLOT_CAP);
+
+        // 7. Live GPU D2DRenderer: smooth glass blend 0.0 (0 blurs/flushes), trim_gpu_memory, query_vram_usage_pct
+        unsafe extern "system" fn part2_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightAuditPart2Host");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(part2_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Part2").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 1280, 760, 1.0).expect("D2DRenderer::new");
+            let mut render_ui = AppUi::new(0);
+            render_ui.settings.liquid_glass_enabled = true;
+            render_ui.settings.reduce_transparency = false;
+            render_ui.settings.playback_backend = PlaybackBackend::NetEase;
+            render_ui.route = PageRoute::Home;
+            render_ui.show_lyrics_overlay = false;
+            render_ui.route_trans = 1.0;
+            render_ui.smtc = SmtcState {
+                title: "Perf Policy Glass".to_string(),
+                artist: "AM Light".to_string(),
+                status: "Paused".to_string(),
+                position_sec: 10.0,
+                duration_sec: 180.0,
+                ..Default::default()
+            };
+            render_ui.home_shelves = vec![EditorialShelf {
+                title: "Recently Played".to_string(),
+                subtitle: String::new(),
+                kind: EditorialShelfKind::SquareShelf,
+                items: (0..4)
+                    .map(|i| EditorialItem {
+                        id: format!("p2_{i}"),
+                        kind: "album".to_string(),
+                        play_kind: "album".to_string(),
+                        title: format!("Album {i}"),
+                        subtitle: "Artist".to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }];
+
+            // Drive PowerSaver (or Rule A fade) so AppUi::step_and_render_ex applies blend == 0.0 end-to-end!
+            render_ui.settings.perf_policy.mode = PerfPolicyMode::PowerSaver;
+            for _ in 0..10 {
+                render_ui.tick_perf_policy_for_test(0.05, 8.0, budget, low_hw);
+            }
+            assert!(render_ui.perf_directives().glass_refraction_alpha <= 0.01);
+            renderer.reset_frame_stats();
+            render_ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            assert!(renderer.glass_refraction_blend() <= 0.01);
+            let st_frosted = renderer.frame_stats();
+            assert_eq!(st_frosted.glass_snapshot_flushes, 0, "blend=0.0 must skip backdrop snapshot flushes");
+            assert_eq!(st_frosted.glass_snapshot_blurs, 0, "blend=0.0 must skip backdrop blur passes");
+
+            renderer.set_glass_refraction_blend(0.5);
+            assert!((renderer.glass_refraction_blend() - 0.5).abs() < 1e-6);
+            render_ui.settings.perf_policy.mode = PerfPolicyMode::MaxVisuals;
+            render_ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+
+            renderer.trim_gpu_memory();
+            if let Some(vram_pct) = renderer.query_vram_usage_pct() {
+                assert!(vram_pct <= 100, "VRAM percentage must be in 0..=100, got {vram_pct}");
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_audit_part3_hardening_cleanup_throttle_height_snap_and_dirty_rects() {
+        use am_light_lib::app_ui::{
+            PlaylistProgressThrottle, PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS,
+        };
+        use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
+        use am_light_lib::lyrics::{parse_ttml_lyrics, LyricsAnimator, NonEmphasisLyricsEffect};
+        use am_light_lib::lyrics_view::LyricsViewState;
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::{Color, RectF};
+        use am_light_lib::updater::{cleanup_stale_installers_in_dir, shared_http_client};
+        use std::time::{Duration, Instant};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // ---- III.1: Stale installer cleanup & shared HTTP Client ----
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("am_light_audit_part3_{uniq}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp updates dir");
+
+        let keep_name = "AM-Light-Setup-v0.2.13-x64.exe";
+        for f in [
+            "AM-Light-Setup-v0.2.11-x64.exe",
+            "AM-Light-Setup-v0.2.12-x64.exe",
+            "AM-Light-Setup-v0.2.13-x64.exe.part",
+            "pending_update.json.1234.1.tmp",
+            keep_name,
+            "pending_update.json",
+            "keep_notes.txt",
+        ] {
+            std::fs::write(tmp_dir.join(f), b"MZtest").expect("write mock update file");
+        }
+        let removed = cleanup_stale_installers_in_dir(&tmp_dir, Some(keep_name));
+        assert_eq!(removed, 4, "must remove exactly 2 stale installers + 1 .part + 1 .tmp");
+        assert!(tmp_dir.join(keep_name).is_file(), "active staged installer must be preserved");
+        assert!(tmp_dir.join("pending_update.json").is_file(), "manifest must be preserved");
+        assert!(tmp_dir.join("keep_notes.txt").is_file(), "unrelated files must be preserved");
+        assert!(!tmp_dir.join("AM-Light-Setup-v0.2.11-x64.exe").exists());
+        assert!(!tmp_dir.join("AM-Light-Setup-v0.2.12-x64.exe").exists());
+        assert!(!tmp_dir.join("AM-Light-Setup-v0.2.13-x64.exe.part").exists());
+        assert!(!tmp_dir.join("pending_update.json.1234.1.tmp").exists());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let c1 = shared_http_client().expect("shared client 1");
+        let c2 = shared_http_client().expect("shared client 2");
+        assert!(std::ptr::eq(c1, c2), "updater must reuse a single shared reqwest::Client");
+
+        // ---- III.2: Installer UAC --silent-update --elevated fallback contract check ----
+        let inst_src = include_str!("../installer/src/main.rs");
+        assert!(inst_src.contains("--silent-update"));
+        assert!(inst_src.contains("--elevated"));
+        assert!(inst_src.contains("ShellExecuteW"));
+        assert!(inst_src.contains("\"runas\""));
+        assert!(inst_src.contains("ERROR_ACCESS_DENIED"));
+
+        // ---- III.3: 40 ms Playlist Transfer Progress Throttle ----
+        assert_eq!(PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS, 40);
+        let mut throttle = PlaylistProgressThrottle::new(PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS);
+        let base = Instant::now();
+        assert!(throttle.should_emit_at(base, 1, 5000), "first progress event always emits");
+        assert!(!throttle.should_emit_at(base + Duration::from_millis(10), 50, 5000));
+        assert!(!throttle.should_emit_at(base + Duration::from_millis(39), 200, 5000));
+        assert!(throttle.should_emit_at(base + Duration::from_millis(40), 220, 5000));
+        assert!(!throttle.should_emit_at(base + Duration::from_millis(55), 4999, 5000));
+        assert!(
+            throttle.should_emit_at(base + Duration::from_millis(56), 5000, 5000),
+            "final completion update (completed >= total) must ALWAYS emit immediately"
+        );
+
+        // ---- III.4a: First-Frame Multi-Line Height Backfill Silent y_spring Snap ----
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+  <p begin="0.5s" end="4.0s"><span begin="0.5s" end="4.0s">First wrapped very long lyric line spanning three rows</span></p>
+  <p begin="4.5s" end="8.0s"><span begin="4.5s" end="8.0s">Second wrapped lyric line spanning two rows</span></p>
+  <p begin="8.5s" end="12.0s"><span begin="8.5s" end="12.0s">Third short line</span></p>
+</div></body></tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:height_snap", &parsed);
+        assert!(anim.needs_initial_height_snap());
+        anim.step(&parsed, 1.0, 800.0, 1.0 / 60.0);
+        // Simulate first-frame DirectWrite multi-line wrapped height backfill
+        anim.line_states[0].measured_height = 148.0;
+        anim.line_states[1].measured_height = 104.0;
+        anim.line_states[2].measured_height = 52.0;
+        anim.snap_y_layout_to_measured_heights(800.0);
+        assert!(!anim.needs_initial_height_snap());
+        for (i, st) in anim.line_states.iter().enumerate() {
+            assert_eq!(st.y_spring.velocity, 0.0, "line {i} must have zero initial velocity");
+            assert!(
+                (st.y_spring.value - st.y_spring.target).abs() < 1e-4,
+                "line {i} must be silently snapped to its target"
+            );
+            assert_eq!(st.stagger_delay_rem, 0.0);
+        }
+        let dy01 = anim.line_states[1].y_spring.value - anim.line_states[0].y_spring.value;
+        assert!(
+            dy01 >= 148.0 + 18.0,
+            "line 1 must sit cleanly below 148 DIP wrapped line 0 without overlap: dy01={dy01}"
+        );
+
+        // ---- III.4b: Non-Aurora Lyrics Partial Dirty Rects ----
+        unsafe extern "system" fn part3_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightAuditPart3Host");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(part3_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Part3").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 1280, 760, 1.0).expect("D2DRenderer::new");
+            let art_key = "https://example.test/audit_part3_art_512x512.jpg".to_string();
+            let decoded = DecodedArtworkCpu {
+                pixels: vec![0x66u8; 4 * 4 * 4],
+                width: 4,
+                height: 4,
+                palette: [
+                    Color::rgb(42, 74, 148),
+                    Color::rgb(96, 52, 132),
+                    Color::rgb(28, 92, 118),
+                    Color::rgb(18, 22, 34),
+                ],
+            };
+            assert!(renderer.upload_decoded_artwork(art_key.clone(), decoded, true));
+
+            let mut lv = LyricsViewState::default();
+            lv.music_free_blur = false; // steady aurora mesh mode -> no per-frame rebake
+            let smtc = SmtcState {
+                title: "Dirty Rect Lyric".to_string(),
+                artist: "QA".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 1.2,
+                duration_sec: 180.0,
+                ..Default::default()
+            };
+            let win_r = RectF::new(0.0, 0.0, 1280.0, 760.0);
+            // Draw enough frames (~1.5s) so aurora mesh bakes on frame 1 and corner/cover springs settle
+            for frame in 0..48 {
+                let mut f_smtc = smtc.clone();
+                f_smtc.position_sec = 1.2 + (frame as f64) * 0.05;
+                lv.step(
+                    Some(&parsed),
+                    false,
+                    "part3_key",
+                    f_smtc.position_sec,
+                    true,
+                    0.2,
+                    None,
+                    760.0,
+                    0.05,
+                    true,
+                    true,
+                );
+                renderer.begin_draw(Color::rgb(12, 12, 16));
+                lv.draw(
+                    &mut renderer,
+                    win_r,
+                    &f_smtc,
+                    Some(art_key.as_str()),
+                    Some(&parsed),
+                    "part3_key",
+                    false,
+                    false,
+                    0.0,
+                    0.2,
+                    false,
+                    false,
+                    (-100.0, -100.0),
+                    false,
+                    false,
+                    true, // reduce_motion settles layout springs cleanly
+                    false,
+                    false,
+                    true,
+                    NonEmphasisLyricsEffect::default(),
+                    false,
+                    true,
+                    true,
+                    1.0,
+                    None,
+                );
+                renderer.end_draw_and_present(false);
+            }
+            assert!(
+                !lv.last_frame_aurora_rebaked(),
+                "steady Lyrics frame with cached mesh must NOT rebake aurora"
+            );
+            let dirty = lv
+                .dynamic_dirty_rects(1280.0, 760.0)
+                .expect("non-aurora settled Lyrics frame must produce partial dirty rects");
+            assert!(!dirty.is_empty());
+            for r in &dirty {
+                assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= 1280.01 && r.bottom() <= 760.01);
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    // ========================================================================
+    // UNBYPASSABLE HARD GATE 1: Real Main-Loop Policy Wiring Long-Run (>=200 frames EACH)
+    // ========================================================================
+    #[test]
+    fn test_hard_gate_1_real_main_loop_policy_wiring_long_run() {
+        use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
+        use am_light_lib::app_ui::{AppUi, FpsCap, PageRoute};
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
+        use am_light_lib::lyrics::parse_ttml_lyrics;
+        use am_light_lib::perf_policy::{PerfPolicyMode, PerfTelemetrySnapshot};
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::Color;
+        use std::time::Duration;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        unsafe extern "system" fn hg1_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightHardGate1Host");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(hg1_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light HardGate1").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let injected_telem = PerfTelemetrySnapshot {
+            cpu_pct: 15,
+            ram_pct: 85,
+            gpu_pct: 12,
+            vram_pct: 30,
+            gpu_from_pdh: true,
+        };
+
+        let make_shelves = |with_motion: bool| -> Vec<EditorialShelf> {
+            vec![EditorialShelf {
+                title: "Recently Played".to_string(),
+                subtitle: String::new(),
+                kind: EditorialShelfKind::SquareShelf,
+                items: (0..6)
+                    .map(|i| EditorialItem {
+                        id: format!("hg1_item_{i}"),
+                        kind: "album".to_string(),
+                        play_kind: "album".to_string(),
+                        title: format!("Album {i}"),
+                        subtitle: "Artist".to_string(),
+                        artwork_url: "https://example.test/hg1_cover.jpg".to_string(),
+                        motion_video_url: with_motion
+                            .then(|| format!("https://example.test/hg1_motion_{i}.m3u8")),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }]
+        };
+
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 1280, 760, 1.0).expect("D2DRenderer::new");
+            let decoded = DecodedArtworkCpu {
+                pixels: vec![0x55u8; 8 * 8 * 4],
+                width: 8,
+                height: 8,
+                palette: [
+                    Color::rgb(38, 68, 140),
+                    Color::rgb(112, 46, 134),
+                    Color::rgb(26, 98, 124),
+                    Color::rgb(16, 20, 32),
+                ],
+            };
+            assert!(renderer.upload_decoded_artwork(
+                "https://example.test/hg1_cover.jpg".to_string(),
+                decoded,
+                true,
+            ));
+
+            // ---- (a) Home 8 Hz (dt = 0.05 / 0.125), >= 200 real step_and_render_ex frames ----
+            {
+                let mut ui = AppUi::new(0);
+                assert_eq!(ui.settings.perf_policy.mode, PerfPolicyMode::AutoBalanced);
+                assert!(
+                    !ui.settings.perf_policy.watch_ram,
+                    "P0-3: watch_ram must default to false"
+                );
+                ui.settings.liquid_glass_enabled = true;
+                ui.settings.reduce_transparency = false;
+                ui.settings.reduce_motion = false;
+                ui.settings.motion_artwork_enabled = false;
+                ui.settings.playback_backend = PlaybackBackend::NetEase;
+                ui.route = PageRoute::Home;
+                ui.show_lyrics_overlay = false;
+                ui.route_trans = 1.0;
+                ui.is_window_minimized = false;
+                ui.is_window_focused = true;
+                ui.current_monitor_hz = 144;
+                ui.home_shelves = make_shelves(false);
+                ui.smtc = SmtcState {
+                    title: "Gate1 Home 8Hz".to_string(),
+                    artist: "AM Light".to_string(),
+                    status: "Playing".to_string(),
+                    position_sec: 12.0,
+                    duration_sec: 220.0,
+                    artwork_url: Some("https://example.test/hg1_cover.jpg".to_string()),
+                    ..Default::default()
+                };
+                ui.set_perf_telemetry_override_for_test(Some(injected_telem));
+
+                for f in 0..210 {
+                    ui.note_user_interaction();
+                    let dt = if f % 2 == 0 { 0.05 } else { 0.125 };
+                    ui.smtc.position_sec += dt as f64;
+                    ui.step_and_render_ex(&mut renderer, dt, false);
+                    let d = ui.last_perf_directives();
+                    assert!(
+                        !d.rule_a_active,
+                        "Gate 1(a) Home 8Hz frame {f}: Rule A must NOT trigger at RAM=85% low GPU/CPU/VRAM"
+                    );
+                    assert!(
+                        (d.glass_refraction_alpha - 1.0).abs() < 1e-5,
+                        "Gate 1(a) Home 8Hz frame {f}: glass_refraction_alpha must stay 1.0, got {}",
+                        d.glass_refraction_alpha
+                    );
+                }
+                // P1-6 real-loop verification: Rule B activated on RAM=85% + CPU=15%, ran ONE lightweight
+                // cache shrink on entry and ZERO heavy WorkingSet/DXGI trims while user interacted!
+                assert!(ui.last_perf_directives().rule_b_active);
+                assert_eq!(
+                    ui.lightweight_mem_trim_count(),
+                    1,
+                    "P1-6: Rule B entry must execute lightweight trim exactly once"
+                );
+                assert_eq!(
+                    ui.heavy_mem_trim_count(),
+                    0,
+                    "P1-6: active foreground rendering must execute 0 heavy trims"
+                );
+                // Once idle >= 30s with no active scroll/drag, deferred heavy trim executes cleanly!
+                ui.set_last_user_interaction_elapsed_for_test(Duration::from_secs(31));
+                ui.step_and_render_ex(&mut renderer, 0.05, false);
+                assert!(
+                    ui.heavy_mem_trim_count() >= 1,
+                    "P1-6: deferred heavy trim must run once user is idle >= 30s"
+                );
+            }
+
+            // ---- (b) Home motion covers 24 Hz (dt = 0.042), >= 200 real step_and_render_ex frames ----
+            {
+                let mut ui = AppUi::new(0);
+                ui.settings.liquid_glass_enabled = true;
+                ui.settings.reduce_transparency = false;
+                ui.settings.reduce_motion = false;
+                ui.settings.motion_artwork_enabled = true;
+                ui.settings.playback_backend = PlaybackBackend::NetEase;
+                ui.route = PageRoute::Home;
+                ui.show_lyrics_overlay = false;
+                ui.route_trans = 1.0;
+                ui.is_window_minimized = false;
+                ui.is_window_focused = true;
+                ui.current_monitor_hz = 144;
+                ui.home_shelves = make_shelves(true);
+                ui.smtc = SmtcState {
+                    title: "Gate1 Home Motion 24Hz".to_string(),
+                    artist: "AM Light".to_string(),
+                    status: "Playing".to_string(),
+                    position_sec: 18.0,
+                    duration_sec: 220.0,
+                    artwork_url: Some("https://example.test/hg1_cover.jpg".to_string()),
+                    ..Default::default()
+                };
+                ui.set_perf_telemetry_override_for_test(Some(injected_telem));
+
+                for f in 0..210 {
+                    ui.note_user_interaction();
+                    ui.smtc.position_sec += 0.042;
+                    ui.step_and_render_ex(&mut renderer, 0.042, false);
+                    let d = ui.last_perf_directives();
+                    assert!(
+                        !d.rule_a_active,
+                        "Gate 1(b) Home 24Hz frame {f}: Rule A must NOT trigger"
+                    );
+                    assert!(
+                        (d.glass_refraction_alpha - 1.0).abs() < 1e-5,
+                        "Gate 1(b) Home 24Hz frame {f}: glass_refraction_alpha must stay 1.0, got {}",
+                        d.glass_refraction_alpha
+                    );
+                }
+
+                // Pure P0-3 sleep-exclusion check: 8 Hz / 24 Hz / 30 Hz power-saving dt_sec MUST NOT be fed!
+                assert!(
+                    (AppUi::compute_policy_frame_ms(true, 8, 0, true, 8, 0, 0, 2.4, 0.125) - 2.4)
+                        .abs()
+                        < 1e-4
+                );
+                assert!(
+                    (AppUi::compute_policy_frame_ms(true, 24, 0, true, 24, 0, 0, 3.1, 0.042) - 3.1)
+                        .abs()
+                        < 1e-4
+                );
+                assert!(
+                    (AppUi::compute_policy_frame_ms(true, 30, 0, true, 30, 0, 0, 2.8, 0.033) - 2.8)
+                        .abs()
+                        < 1e-4
+                );
+                // First frame waking into 144 Hz (streak < 2) also ignores wake dt sleep!
+                assert!(
+                    (AppUi::compute_policy_frame_ms(true, 144, 1, false, 8, 0, 1, 2.0, 0.125) - 2.0)
+                        .abs()
+                        < 1e-4
+                );
+            }
+
+            // ---- (c) Lyrics page 60/144 Hz (incl. occasional single-frame timer jitter), >= 200 real frames ----
+            {
+                let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+  <p begin="1.0s" end="5.0s"><span begin="1.0s" end="1.9s">Hold</span> <span begin="2.0s" end="2.4s">lo</span><span begin="2.4s" end="3.2s">ve</span> <span begin="3.3s" end="4.4s">forever</span></p>
+  <p begin="5.5s" end="9.5s"><span begin="5.5s" end="6.5s">Drift</span> <span begin="6.6s" end="7.8s">through</span> <span begin="7.9s" end="9.2s">starlight</span></p>
+</div></body></tt>"#;
+                let parsed = parse_ttml_lyrics(ttml, "Apple Music TTML").expect("parse ttml");
+
+                let mut ui = AppUi::new(0);
+                ui.settings.liquid_glass_enabled = true;
+                ui.settings.reduce_transparency = false;
+                ui.settings.reduce_motion = false;
+                ui.settings.lyrics_fps_cap = FpsCap::VSync;
+                ui.settings.playback_backend = PlaybackBackend::NetEase;
+                ui.route = PageRoute::Home;
+                ui.show_lyrics_overlay = true;
+                ui.is_window_minimized = false;
+                ui.is_window_focused = true;
+                let mut base_smtc = SmtcState {
+                    title: "Gate1 Lyrics 60/144Hz".to_string(),
+                    artist: "AM Light".to_string(),
+                    status: "Playing".to_string(),
+                    position_sec: 1.5,
+                    duration_sec: 220.0,
+                    artwork_url: Some("https://example.test/hg1_cover.jpg".to_string()),
+                    ..Default::default()
+                };
+                ui.on_playback_state_changed(base_smtc.clone());
+                ui.current_lyrics_key = "hg1:lyrics".to_string();
+                ui.current_lyrics = Some(parsed);
+                ui.set_perf_telemetry_override_for_test(Some(injected_telem));
+
+                for f in 0..220 {
+                    ui.note_user_interaction();
+                    let (hz, base_dt) = if f < 110 {
+                        (144u32, 1.0 / 144.0)
+                    } else {
+                        (60u32, 1.0 / 60.0)
+                    };
+                    ui.current_monitor_hz = hz;
+                    // Inject occasional single-frame OS timer jitter (e.g. 28 ms spike every 24th frame)
+                    let dt = if f > 0 && f % 24 == 0 { 0.028 } else { base_dt };
+                    base_smtc.position_sec = 1.5 + ((f as f64) * 0.025) % 7.5;
+                    ui.on_playback_state_changed(base_smtc.clone());
+                    ui.step_and_render_ex(&mut renderer, dt, false);
+                    let d = ui.last_perf_directives();
+                    assert!(
+                        !d.rule_a_active,
+                        "Gate 1(c) Lyrics {hz}Hz frame {f}: Rule A must NOT trigger"
+                    );
+                    assert!(
+                        (d.glass_refraction_alpha - 1.0).abs() < 1e-5,
+                        "Gate 1(c) Lyrics {hz}Hz frame {f}: glass_refraction_alpha must stay 1.0, got {}",
+                        d.glass_refraction_alpha
+                    );
+                }
+            }
+
+            assert_eq!(
+                renderer.total_d2d_end_draw_errors(),
+                0,
+                "Gate 1 640-frame run must have 0 D2D EndDraw errors"
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    // ========================================================================
+    // UNBYPASSABLE HARD GATE 2: Zero Direct2D EndDraw Errors + P2-7 Seek Scroll-Lock Release
+    // ========================================================================
+    #[test]
+    fn test_hard_gate_2_zero_d2d_end_draw_errors_and_seek_scroll_unlock() {
+        use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
+        use am_light_lib::lyrics::parse_ttml_lyrics;
+        use am_light_lib::lyrics_view::LyricsHitAction;
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::{Color, RectF};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        unsafe extern "system" fn hg2_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightHardGate2Host");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(hg2_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light HardGate2").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let ttml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">"#,
+            r#"<head><metadata><iTunesMetadata><translations><translation xml:lang="zh-Hans-CN">"#,
+            r#"<text for="L1">当夜风轻轻吹过城市的霓虹</text>"#,
+            r#"<text for="L2">这一刻的爱意在旋律里永远发光</text>"#,
+            r#"<text for="L3">远方未唱出的星光正缓缓浮现</text>"#,
+            r#"<text for="L4">穿越静谧海面与微凉的云层</text>"#,
+            r#"<text for="L5">把此刻的心跳留在无损声场之中</text>"#,
+            r#"<text for="L6">闭上双眼聆听尾音慢慢散落</text>"#,
+            r#"</translation></translations></iTunesMetadata></metadata></head><body><div>"#,
+            r#"<p begin="0.4s" end="3.4s" itunes:key="L1"><span begin="0.4s" end="1.2s">Soft</span> <span begin="1.3s" end="2.3s">breeze</span> <span begin="2.4s" end="3.4s">tonight</span></p>"#,
+            r#"<p begin="3.6s" end="8.0s" itunes:key="L2"><span begin="3.6s" end="3.95s">Hold</span> <span begin="4.0s" end="4.4s">lo</span><span begin="4.4s" end="5.2s">ve</span> <span begin="5.3s" end="6.35s">forever</span> <span begin="6.4s" end="7.8s">bright</span></p>"#,
+            r#"<p begin="8.4s" end="12.4s" itunes:key="L3"><span begin="8.4s" end="9.4s">Distant</span> <span begin="9.5s" end="10.8s">starlight</span> <span begin="10.9s" end="12.4s">waking</span></p>"#,
+            r#"<p begin="12.8s" end="16.8s" itunes:key="L4"><span begin="12.8s" end="14.0s">Across</span> <span begin="14.1s" end="15.4s">quiet</span> <span begin="15.5s" end="16.8s">waters</span></p>"#,
+            r#"<p begin="17.2s" end="21.2s" itunes:key="L5"><span begin="17.2s" end="18.6s">Keep</span> <span begin="18.7s" end="19.9s">this</span> <span begin="20.0s" end="21.2s">sound</span></p>"#,
+            r#"<p begin="21.6s" end="25.6s" itunes:key="L6"><span begin="21.6s" end="23.0s">Close</span> <span begin="23.1s" end="24.2s">your</span> <span begin="24.3s" end="25.6s">eyes</span></p>"#,
+            r#"</div></body></tt>"#,
+        );
+        let parsed = parse_ttml_lyrics(ttml, "Apple Music TTML").expect("parse hg2 ttml");
+
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 1280, 760, 1.0).expect("D2DRenderer::new");
+            let art_key = "https://example.test/hg2_art.jpg".to_string();
+            let decoded = DecodedArtworkCpu {
+                pixels: vec![0x77u8; 8 * 8 * 4],
+                width: 8,
+                height: 8,
+                palette: [
+                    Color::rgb(46, 62, 152),
+                    Color::rgb(138, 42, 126),
+                    Color::rgb(28, 108, 136),
+                    Color::rgb(14, 18, 30),
+                ],
+            };
+            assert!(renderer.upload_decoded_artwork(art_key.clone(), decoded, true));
+
+            let mut ui = AppUi::new(0);
+            ui.settings.reduce_motion = false;
+            ui.settings.lyrics_free_blur = true;
+            ui.lyrics_view.music_free_blur = true;
+            ui.settings.lyrics_auto_emphasis = false;
+            ui.settings.lyrics_latin_long_word_float = true;
+            ui.settings.playback_backend = PlaybackBackend::NetEase;
+            ui.route = PageRoute::Home;
+            ui.show_lyrics_overlay = true;
+            ui.is_window_minimized = false;
+            ui.is_window_focused = true;
+            let mut hg2_smtc = SmtcState {
+                title: "Hard Gate 2 Glow & Blur".to_string(),
+                artist: "AM Light".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 4.10,
+                duration_sec: 200.0,
+                artwork_url: Some(art_key),
+                ..Default::default()
+            };
+            ui.on_playback_state_changed(hg2_smtc.clone());
+            ui.current_lyrics_key = "hg2:lyrics".to_string();
+            ui.current_lyrics = Some(parsed);
+            ui.lyrics_view.show_lyrics = true;
+            ui.lyrics_view.show_queue = false;
+            ui.lyrics_view.show_translation = true;
+
+            renderer.reset_frame_stats();
+            let mut total_frames = 0usize;
+            let mut saw_aurora_rebake = false;
+            let mut saw_non_aurora_frame = false;
+
+            // Phase A (40 frames): Aurora rebake + active multi-syllable hard-split glow (`lo+ve` at 4.0..5.2s) + unsung depth blur
+            for f in 0..40 {
+                hg2_smtc.position_sec = 4.10 + (f as f64) * 0.04;
+                ui.on_playback_state_changed(hg2_smtc.clone());
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+                if ui.lyrics_view.last_frame_aurora_rebaked() {
+                    saw_aurora_rebake = true;
+                }
+            }
+            assert!(
+                ui.last_dirty_plan().force_full,
+                "P0-1/P0-2: expanded Lyrics fast path must use DirtyFramePlan::full()"
+            );
+
+            // Phase B (35 frames): Non-aurora cached mesh frames (lyrics_free_blur = false)
+            ui.settings.lyrics_free_blur = false;
+            ui.lyrics_view.music_free_blur = false;
+            for f in 0..35 {
+                hg2_smtc.position_sec = 4.15 + (f as f64) * 0.05;
+                ui.on_playback_state_changed(hg2_smtc.clone());
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+                if f >= 5 && !ui.lyrics_view.last_frame_aurora_rebaked() {
+                    saw_non_aurora_frame = true;
+                }
+                assert!(
+                    ui.last_dirty_plan().force_full,
+                    "P0-1/P0-2: non-aurora expanded Lyrics frame must stay DirtyFramePlan::full()"
+                );
+            }
+            assert!(saw_aurora_rebake, "expected at least one aurora rebake frame in Phase A");
+            assert!(saw_non_aurora_frame, "expected settled non-aurora frames in Phase B");
+
+            // Phase C (20 frames): Left-column button hover (PlayPause / Prev / Next / More)
+            let left_btns: Vec<RectF> = ui
+                .lyrics_view
+                .hit_zones
+                .iter()
+                .filter(|z| {
+                    matches!(
+                        z.action,
+                        LyricsHitAction::TogglePlayPause
+                            | LyricsHitAction::PrevTrack
+                            | LyricsHitAction::NextTrack
+                            | LyricsHitAction::OpenMoreMenu(_)
+                    )
+                })
+                .map(|z| z.rect)
+                .collect();
+            assert!(!left_btns.is_empty(), "left-column control hit zones must exist");
+            for f in 0..20 {
+                let r = left_btns[f % left_btns.len()];
+                ui.on_mouse_move(r.x + r.w * 0.5, r.y + r.h * 0.5);
+                hg2_smtc.position_sec = 4.5 + (f as f64) * 0.03;
+                ui.on_playback_state_changed(hg2_smtc.clone());
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+            }
+
+            // Phase D (20 frames): Volume slider drag
+            let vol_rect = ui
+                .lyrics_view
+                .hit_zones
+                .iter()
+                .find_map(|z| match z.action {
+                    LyricsHitAction::ScrubVolumeBar(r) => Some(r),
+                    _ => None,
+                })
+                .expect("LyricsHitAction::ScrubVolumeBar must exist");
+            ui.on_mouse_down(vol_rect.x + vol_rect.w * 0.30, vol_rect.y + vol_rect.h * 0.5);
+            for f in 0..18 {
+                let frac = 0.30 + (f as f32) * 0.03;
+                ui.on_mouse_move(vol_rect.x + vol_rect.w * frac, vol_rect.y + vol_rect.h * 0.5);
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+            }
+            ui.on_mouse_up(vol_rect.x + vol_rect.w * 0.80, vol_rect.y + vol_rect.h * 0.5);
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            total_frames += 2;
+
+            // Phase E (35 frames): Manual wheel scroll over lyrics -> progress bar drag/click seek
+            // verifies BOTH zero EndDraw errors AND P2-7 immediate release of 3.2s scroll lock!
+            ui.on_mouse_move(960.0, 380.0);
+            ui.on_wheel(-3.5);
+            for _ in 0..12 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+            }
+            assert!(
+                ui.lyrics_view.animator.is_user_scrolling(),
+                "wheel over lyrics column must engage manual scroll lock"
+            );
+            assert!(ui.lyrics_view.animator.user_scroll_until.is_some());
+            let scroll_before_seek = ui.lyrics_view.animator.user_scroll_offset;
+            assert!(
+                scroll_before_seek.abs() > 20.0,
+                "expected non-trivial wheel offset before seek, got {scroll_before_seek}"
+            );
+            let visual_y0_before = ui.lyrics_view.animator.line_states[0].y_spring.value - scroll_before_seek;
+
+            let prog_rect = ui
+                .lyrics_view
+                .hit_zones
+                .iter()
+                .find_map(|z| match z.action {
+                    LyricsHitAction::ScrubProgressBar(r) => Some(r),
+                    _ => None,
+                })
+                .expect("LyricsHitAction::ScrubProgressBar must exist");
+            ui.on_mouse_down(prog_rect.x + prog_rect.w * 0.40, prog_rect.y + prog_rect.h * 0.5);
+            ui.on_mouse_move(prog_rect.x + prog_rect.w * 0.55, prog_rect.y + prog_rect.h * 0.5);
+            assert!(
+                ui.lyrics_view.animator.user_scroll_until.is_none(),
+                "P2-7: progress bar drag/click must IMMEDIATELY clear 3.2s user_scroll_until lock"
+            );
+            assert!(!ui.lyrics_view.animator.is_user_scrolling());
+            assert_eq!(ui.lyrics_view.animator.user_scroll_offset, 0.0);
+            assert_eq!(ui.lyrics_view.animator.user_scroll_target, 0.0);
+            assert_eq!(ui.lyrics_view.animator.user_scroll_vel, 0.0);
+            assert!(
+                (ui.lyrics_view.animator.line_states[0].y_spring.value - visual_y0_before).abs() < 1e-2,
+                "P2-7: user_scroll_offset must fold continuously into line y_spring"
+            );
+            ui.on_mouse_up(prog_rect.x + prog_rect.w * 0.55, prog_rect.y + prog_rect.h * 0.5);
+            for _ in 0..10 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+            }
+
+            // Also verify UiAction::SeekRatio releases manual scroll lock immediately!
+            ui.on_mouse_move(960.0, 380.0);
+            ui.on_wheel(-2.5);
+            for _ in 0..8 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+            }
+            assert!(ui.lyrics_view.animator.is_user_scrolling());
+            ui.execute_action(UiAction::SeekRatio(0.32));
+            assert!(
+                ui.lyrics_view.animator.user_scroll_until.is_none()
+                    && !ui.lyrics_view.animator.is_user_scrolling()
+                    && ui.lyrics_view.animator.user_scroll_offset == 0.0,
+                "P2-7: UiAction::SeekRatio must immediately unlock manual scroll"
+            );
+            for _ in 0..5 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                total_frames += 1;
+            }
+
+            assert!(total_frames >= 120, "must run >= 120 real frames, ran {total_frames}");
+            assert_eq!(
+                renderer.frame_stats().d2d_end_draw_errors,
+                0,
+                "HARD GATE 2 FAILED: d2d_end_draw_errors must be 0 across all {total_frames} real Lyrics frames"
+            );
+            assert_eq!(
+                renderer.total_d2d_end_draw_errors(),
+                0,
+                "HARD GATE 2 FAILED: lifetime total_d2d_end_draw_errors must be 0"
+            );
+
+            // Direct self-test verifying `d2d_end_draw_errors` genuinely detects unbalanced D2D EndDraw errors!
+            renderer.begin_draw(Color::rgb(10, 10, 14));
+            renderer.push_clip(RectF::new(10.0, 10.0, 100.0, 100.0)); // intentionally unpopped
+            renderer.end_draw_and_present(false);
+            assert!(
+                renderer.frame_stats().d2d_end_draw_errors >= 1
+                    && renderer.total_d2d_end_draw_errors() >= 1,
+                "EndDraw error counter must detect D2DERR_PUSH_POP_UNBALANCED when clip stack is unbalanced"
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    // ========================================================================
+    // UNBYPASSABLE HARD GATE 3: Plan A 5-Item TTML Emphasis Matrix + Enhanced LRC + by_word=false
+    // ========================================================================
+    #[test]
+    fn test_hard_gate_3_plan_a_5_item_ttml_matrix_lrc_and_by_word_false() {
+        use am_light_lib::lyrics::{
+            parse_lrc_lyrics, parse_ttml_lyrics, NonEmphasisLyricsEffect,
+        };
+        use am_light_lib::lyrics_view::{
+            eval_lyric_unit_visual_plan, LATIN_EMPHASIS_FLOAT_PEAK_MAX_DIP,
+            LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP, LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP,
+            LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP,
+        };
+
+        // Single real-structure TTML containing all 5 Plan A matrix items + line-end trailing silence guard:
+        // (1) Single <span> short English word (0.35s)
+        // (2) Single <span> plain long English word (1.05s, < 1.45s)
+        // (3) Contiguous double-<span> hard-split melisma: lo (0.4s) + ve (0.8s) = 1.2s >= 0.75s
+        // (4) Single 1.00s slow-song CJK char
+        // (5) Single 1.50s climax sustained CJK char (mid-line)
+        // + Line 3 trailing silence (> 4.5s) guard for both CJK and Latin!
+        let matrix_ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+  <body><div>
+    <p begin="0.50s" end="3.40s" itunes:key="L1">
+      <span begin="0.50s" end="0.85s">hi</span> <span begin="0.90s" end="1.95s">forever</span> <span begin="2.00s" end="2.40s">lo</span><span begin="2.40s" end="3.20s">ve</span>
+    </p>
+    <p begin="4.00s" end="7.20s" itunes:key="L2">
+      <span begin="4.00s" end="5.00s">慢</span><span begin="5.10s" end="6.60s">歌</span><span begin="6.70s" end="7.10s">啊</span>
+    </p>
+    <p begin="8.00s" end="13.50s" itunes:key="L3">
+      <span begin="8.00s" end="13.50s">尾</span>
+    </p>
+    <p begin="14.00s" end="19.20s" itunes:key="L4">
+      <span begin="14.00s" end="19.20s">echo</span>
+    </p>
+  </div></body>
+</tt>"#;
+
+        let parsed = parse_ttml_lyrics(matrix_ttml, "Apple Music TTML").expect("parse matrix ttml");
+        assert_eq!(parsed.lines.len(), 4);
+
+        // Verify raw LyricSyllable level anti-trap: ONLY `lo` + `ve` raw <span> pair sets is_explicit_emphasis!
+        let raw_l1 = &parsed.lines[0].syllables;
+        let find_raw = |needle: &str| {
+            raw_l1
+                .iter()
+                .find(|s| s.text.trim() == needle)
+                .unwrap_or_else(|| panic!("missing raw syllable `{needle}` in {raw_l1:?}"))
+        };
+        assert!(!find_raw("hi").is_explicit_emphasis);
+        assert!(
+            !find_raw("forever").is_explicit_emphasis,
+            "ANTI-TRAP: single-<span> multi-letter English word MUST NOT be marked explicit emphasis"
+        );
+        assert!(find_raw("lo").is_explicit_emphasis);
+        assert!(find_raw("ve").is_explicit_emphasis);
+
+        // Adjacent CJK <span>s without whitespace (`慢`+`歌`+`啊`) must NEVER merge as melisma!
+        for s in &parsed.lines[1].syllables {
+            assert!(
+                !s.is_explicit_emphasis,
+                "adjacent CJK spans must never false-trigger melisma explicit emphasis: {:?}",
+                s.text
+            );
+        }
+
+        let l1_words = &parsed.lines[0].word_cjk_units;
+        let l1_chars = &parsed.lines[0].char_units;
+        let l2_words = &parsed.lines[1].word_cjk_units;
+
+        let u1_short = l1_words.iter().find(|u| u.ch_str.trim() == "hi").expect("(1) hi");
+        let u2_plain_long = l1_words
+            .iter()
+            .find(|u| u.ch_str.trim() == "forever")
+            .expect("(2) forever");
+        let u3_melisma = l1_words
+            .iter()
+            .find(|u| u.ch_str.trim() == "love")
+            .expect("(3) love");
+        let u4_slow_cjk = l2_words.iter().find(|u| u.ch_str.trim() == "慢").expect("(4) 慢");
+        let u5_climax_cjk = l2_words.iter().find(|u| u.ch_str.trim() == "歌").expect("(5) 歌");
+        let u_trail_cjk = &parsed.lines[2].word_cjk_units[0];
+        let u_trail_latin = &parsed.lines[3].word_cjk_units[0];
+
+        // ---- Case A: DEFAULT (lyrics_auto_emphasis = false, lyrics_latin_long_word_float = true) ----
+        let p1 = eval_lyric_unit_visual_plan(u1_short, false, NonEmphasisLyricsEffect::None, true, false);
+        let p2 = eval_lyric_unit_visual_plan(u2_plain_long, false, NonEmphasisLyricsEffect::None, true, false);
+        let p3 = eval_lyric_unit_visual_plan(u3_melisma, false, NonEmphasisLyricsEffect::None, true, false);
+        let p4 = eval_lyric_unit_visual_plan(u4_slow_cjk, false, NonEmphasisLyricsEffect::None, true, false);
+        let p5 = eval_lyric_unit_visual_plan(u5_climax_cjk, false, NonEmphasisLyricsEffect::None, true, false);
+
+        // ONLY (3) lo+ve has is_emphasized == true (full glow + 1.14x scale + emphasis float)!
+        assert!(p3.is_emphasized, "(3) hard-split lo+ve must be emphasized even when auto_emphasis=false");
+        assert!(p3.glow_enabled, "(3) must have full glow");
+        assert!((p3.peak_scale - 1.14).abs() < 1e-4, "(3) must have 1.14x scale, got {}", p3.peak_scale);
+        assert!(
+            p3.latin_char_float_enabled
+                && (LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP..=LATIN_EMPHASIS_FLOAT_PEAK_MAX_DIP)
+                    .contains(&p3.latin_float_peak_dip),
+            "(3) emphasis float peak must be in 2.2..=2.8 DIP, got {}",
+            p3.latin_float_peak_dip
+        );
+
+        // (2) plain long English `forever` (1.05s): NO emphasis, 0 glow, 1.0x scale, weak float 1.1..=1.6 DIP!
+        assert!(!p2.is_emphasized, "(2) forever must NOT be emphasized");
+        assert!(!p2.glow_enabled, "(2) forever must have 0 glow");
+        assert!((p2.peak_scale - 1.0).abs() < 1e-5, "(2) forever must have 1.0x scale");
+        assert!(
+            p2.latin_char_float_enabled
+                && (LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP..=LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP)
+                    .contains(&p2.latin_float_peak_dip),
+            "(2) forever weak float peak must be in 1.1..=1.6 DIP, got {}",
+            p2.latin_float_peak_dip
+        );
+
+        // (1), (4), (5) under default auto_emphasis=false: smooth sweep with 0 glow and 1.0x scale!
+        for (label, plan) in [("(1) hi", p1), ("(4) 慢", p4), ("(5) 歌", p5)] {
+            assert!(!plan.is_emphasized, "{label} must NOT be emphasized under default");
+            assert!(!plan.glow_enabled, "{label} must have 0 glow under default");
+            assert!((plan.peak_scale - 1.0).abs() < 1e-5, "{label} must have 1.0x scale under default");
+            assert!(!plan.latin_char_float_enabled, "{label} must NOT trigger Latin long-word float");
+        }
+
+        // Verify exact decoupling when `lyrics_latin_by_word == false` (`char_units`)!
+        let forever_chars: Vec<_> = l1_chars
+            .iter()
+            .filter(|u| u.start_sec >= 0.89 && u.end_sec <= 1.96)
+            .collect();
+        assert_eq!(forever_chars.len(), 7, "forever must split into 7 char_units");
+        let mut prev_u = -1.0f32;
+        for cu in &forever_chars {
+            let cp = eval_lyric_unit_visual_plan(cu, false, NonEmphasisLyricsEffect::None, true, false);
+            assert!(!cp.is_emphasized, "by_word=false forever char `{}` must NOT be emphasized", cu.ch_str);
+            assert!(!cp.glow_enabled, "by_word=false forever char `{}` must have 0 glow", cu.ch_str);
+            assert!((cp.peak_scale - 1.0).abs() < 1e-5, "by_word=false forever char `{}` must be 1.0x", cu.ch_str);
+            assert!(
+                cp.latin_char_float_enabled && (1.1..=1.6).contains(&cp.latin_float_peak_dip),
+                "by_word=false forever char `{}` must STILL get 1.1..=1.6 DIP weak float, got {:?}",
+                cu.ch_str,
+                cp
+            );
+            assert!(
+                (cu.effective_word_dur_sec() - 1.05).abs() < 0.05,
+                "parent word duration must be preserved on char_units: {}",
+                cu.effective_word_dur_sec()
+            );
+            let lu = cu.word_local_u();
+            assert!(lu > prev_u, "word_local_u must increase across forever chars: {prev_u} -> {lu}");
+            prev_u = lu;
+        }
+        let love_chars: Vec<_> = l1_chars
+            .iter()
+            .filter(|u| u.start_sec >= 1.99 && u.end_sec <= 3.21)
+            .collect();
+        assert_eq!(love_chars.len(), 4, "lo+ve must split into 4 char_units");
+        for cu in &love_chars {
+            let cp = eval_lyric_unit_visual_plan(cu, false, NonEmphasisLyricsEffect::None, true, false);
+            assert!(
+                cp.is_emphasized && cp.glow_enabled && (cp.peak_scale - 1.14).abs() < 1e-4,
+                "by_word=false lo+ve char `{}` must inherit native explicit emphasis (glow + 1.14x): {:?}",
+                cu.ch_str,
+                cp
+            );
+        }
+
+        // ---- Case B: lyrics_auto_emphasis = true ----
+        let p1_on = eval_lyric_unit_visual_plan(u1_short, true, NonEmphasisLyricsEffect::None, true, false);
+        let p2_on = eval_lyric_unit_visual_plan(u2_plain_long, true, NonEmphasisLyricsEffect::None, true, false);
+        let p3_on = eval_lyric_unit_visual_plan(u3_melisma, true, NonEmphasisLyricsEffect::None, true, false);
+        let p4_on = eval_lyric_unit_visual_plan(u4_slow_cjk, true, NonEmphasisLyricsEffect::None, true, false);
+        let p5_on = eval_lyric_unit_visual_plan(u5_climax_cjk, true, NonEmphasisLyricsEffect::None, true, false);
+
+        assert!(p3_on.is_emphasized && p3_on.glow_enabled && (p3_on.peak_scale - 1.14).abs() < 1e-4);
+        assert!(
+            p5_on.is_emphasized && p5_on.glow_enabled && (p5_on.peak_scale - 1.14).abs() < 1e-4,
+            "(5) 1.50s climax CJK char (>= 1.35s) MUST trigger emphasis when auto_emphasis=true"
+        );
+        assert!(
+            !p4_on.is_emphasized && !p4_on.glow_enabled && (p4_on.peak_scale - 1.0).abs() < 1e-5,
+            "(4) 1.00s slow-song CJK char (< 1.35s) must STILL NOT false-flash when auto_emphasis=true"
+        );
+        assert!(
+            !p2_on.is_emphasized && !p2_on.glow_enabled && (p2_on.peak_scale - 1.0).abs() < 1e-5,
+            "(2) 1.05s plain English word (< 1.45s) must STILL NOT false-flash when auto_emphasis=true"
+        );
+        assert!(!p1_on.is_emphasized && !p1_on.glow_enabled);
+
+        // ---- Case C: Line-end trailing silence guard (> 4.5s) ----
+        assert!(
+            !u_trail_cjk.is_sustained && !u_trail_cjk.is_emphasized(true),
+            "line-end 5.5s trailing CJK silence (> 4.5s) must NOT false-trigger auto emphasis"
+        );
+        assert!(
+            !u_trail_latin.is_sustained && !u_trail_latin.is_emphasized(true),
+            "line-end 5.2s trailing Latin silence (> 4.5s) must NOT false-trigger auto emphasis"
+        );
+
+        // ---- Case D: Enhanced LRC NEVER sets sustained_by_dur = true ----
+        let enhanced_lrc =
+            "[00:01.00]<00:01.00>梦 <00:03.20>醒 <00:05.50>forever <00:08.50>stay\n[00:12.00]Next line\n";
+        let plrc = parse_lrc_lyrics(enhanced_lrc, None, "Enhanced LRC").expect("parse enhanced lrc");
+        assert!(!plrc.lines.is_empty());
+        for line in &plrc.lines {
+            for syl in &line.syllables {
+                assert!(
+                    !syl.is_sustained && !syl.is_explicit_emphasis,
+                    "Enhanced LRC must NEVER set sustained_by_dur=true on `{}`",
+                    syl.text
+                );
+            }
+            for u in &line.word_cjk_units {
+                assert!(
+                    !u.is_sustained && !u.is_emphasized(false) && !u.is_emphasized(true),
+                    "Enhanced LRC unit `{}` must NEVER auto-emphasize",
+                    u.ch_str
+                );
+            }
+        }
+    }
+
+    // ========================================================================
+    // UNBYPASSABLE HARD GATE 4: Zero Disk Pollution + Real Visual PNG Export via save_backbuffer_to_png
+    // ========================================================================
+    #[test]
+    fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
+        use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
+        use am_light_lib::logger;
+        use am_light_lib::lyrics::parse_ttml_lyrics;
+        use am_light_lib::perf_policy::{self, PerfPolicyMode};
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::Color;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // 1. P1-5: Logger sandbox verification (tests NEVER touch %APPDATA%\AMLight\logs\)
+        assert!(
+            logger::is_test_sandbox_mode(),
+            "P1-5: logger must detect Cargo test runtime even across lib/bin boundary"
+        );
+        let sandbox_dir = logger::log_dir().expect("sandbox log_dir");
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let prod_logs = std::path::PathBuf::from(appdata).join("AMLight").join("logs");
+            assert_ne!(
+                sandbox_dir, prod_logs,
+                "P1-5: test log_dir must NEVER resolve to production %APPDATA%\\AMLight\\logs"
+            );
+        }
+        logger::init_logger();
+        logger::info("qa-hardgate", "hardgate 4 sandbox verification");
+
+        // Verify purge_polluted_test_crash_log_at deletes ONLY test-polluted crash logs
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("am_light_hg4_purge_{uniq}"));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let polluted_file = tmp_dir.join("crash_polluted.log");
+        let real_file = tmp_dir.join("crash_real.log");
+        std::fs::write(
+            &polluted_file,
+            "PID/TID  : 1234 / 5678 (tests::test_example_panic)\nMessage  : assertion failed\n",
+        )
+        .expect("write polluted");
+        std::fs::write(
+            &real_file,
+            "PID/TID  : 1234 / 5678 (main)\nMessage  : real production fault\n",
+        )
+        .expect("write real");
+        assert!(logger::purge_polluted_test_crash_log_at(&polluted_file));
+        assert!(!polluted_file.exists(), "polluted test crash file must be deleted");
+        assert!(!logger::purge_polluted_test_crash_log_at(&real_file));
+        assert!(real_file.exists(), "real non-test crash file must be preserved");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Output directory for real visual inspection PNGs (override via AM_LIGHT_HARDGATE_PNG_DIR; no hardcoded user paths)
+        let png_dir = std::env::var_os("AM_LIGHT_HARDGATE_PNG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("am_light_hardgate_pngs"));
+        let _ = std::fs::create_dir_all(&png_dir);
+
+        unsafe extern "system" fn hg4_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let make_hwnd = |cls_name: PCWSTR, title: PCWSTR, w: i32, h: i32| -> HWND {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                let wc = WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(hg4_wnd_proc),
+                    hInstance: hinst,
+                    lpszClassName: cls_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                CreateWindowExW(
+                    WS_EX_NOREDIRECTIONBITMAP,
+                    cls_name,
+                    title,
+                    WS_POPUP,
+                    0,
+                    0,
+                    w,
+                    h,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .expect("CreateWindowExW")
+            }
+        };
+
+        // ---- Visual PNG #1: hardgate_lyrics_plan_a.png (1280 x 760) ----
+        // Actively renders Plan A default mode (`lyrics_auto_emphasis = false`, `lyrics_latin_long_word_float = true`):
+        // multi-syllable hard-split native emphasis glow (`lo`+`ve`) alongside plain long English weak float (`forever`, 0 glow)
+        // and unsung depth-blurred lines!
+        let hwnd_lyr = make_hwnd(w!("AMLightHG4Lyrics"), w!("AM Light HG4 Lyrics"), 1280, 760);
+        {
+            let mut renderer = D2DRenderer::new(hwnd_lyr, 1280, 760, 1.0).expect("D2DRenderer::new");
+            // Synthesize rich 256x256 twilight gradient cover (BGRA) for vivid realistic aurora + cover rendering
+            let mut pixels = Vec::with_capacity(256 * 256 * 4);
+            for y in 0..256u32 {
+                for x in 0..256u32 {
+                    let fx = (x as f32) / 255.0;
+                    let fy = (y as f32) / 255.0;
+                    let cx = fx - 0.35;
+                    let cy = fy - 0.32;
+                    let glow = (-((cx * cx + cy * cy) * 6.5)).exp();
+                    let r = (28.0 + fx * 92.0 + glow * 125.0).clamp(0.0, 255.0) as u8;
+                    let g = (22.0 + fy * 64.0 + glow * 58.0).clamp(0.0, 255.0) as u8;
+                    let b = (78.0 + (1.0 - fy) * 118.0 + glow * 64.0).clamp(0.0, 255.0) as u8;
+                    pixels.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            let art_key = "https://example.test/hg4_twilight_cover.jpg".to_string();
+            let decoded = DecodedArtworkCpu {
+                pixels,
+                width: 256,
+                height: 256,
+                palette: [
+                    Color::rgb(68, 48, 158),
+                    Color::rgb(176, 62, 134),
+                    Color::rgb(34, 96, 156),
+                    Color::rgb(18, 16, 36),
+                ],
+            };
+            assert!(renderer.upload_decoded_artwork(art_key.clone(), decoded, true));
+
+            let showcase_ttml = concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">"#,
+                r#"<head><metadata><iTunesMetadata><translations><translation xml:lang="zh-Hans-CN">"#,
+                r#"<text for="L1">当午夜星光落在静谧窗台</text>"#,
+                r#"<text for="L2">紧握这份转音挚爱 直到永恒此刻</text>"#,
+                r#"<text for="L3">远方海面泛起温柔的液态微光</text>"#,
+                r#"<text for="L4">穿越城市霓虹与漫长的夜色</text>"#,
+                r#"<text for="L5">让每一道声波在空气中缓缓舒展</text>"#,
+                r#"<text for="L6">闭上双眼感受心跳与旋律同频</text>"#,
+                r#"</translation></translations></iTunesMetadata></metadata></head><body><div>"#,
+                r#"<p begin="0.40s" end="2.10s" itunes:key="L1"><span begin="0.40s" end="1.05s">Midnight</span> <span begin="1.10s" end="2.05s">starlight</span></p>"#,
+                r#"<p begin="2.20s" end="5.60s" itunes:key="L2"><span begin="2.20s" end="2.55s">Hold</span> <span begin="2.60s" end="3.65s">forever</span> <span begin="3.70s" end="4.10s">lo</span><span begin="4.10s" end="4.90s">ve</span> <span begin="4.95s" end="5.50s">now</span></p>"#,
+                r#"<p begin="6.00s" end="9.80s" itunes:key="L3"><span begin="6.00s" end="7.20s">Softly</span> <span begin="7.30s" end="8.50s">drifting</span> <span begin="8.60s" end="9.80s">waves</span></p>"#,
+                r#"<p begin="10.20s" end="14.00s" itunes:key="L4"><span begin="10.20s" end="11.40s">Through</span> <span begin="11.50s" end="12.70s">neon</span> <span begin="12.80s" end="14.00s">skies</span></p>"#,
+                r#"<p begin="14.40s" end="18.20s" itunes:key="L5"><span begin="14.40s" end="15.80s">Every</span> <span begin="15.90s" end="17.00s">note</span> <span begin="17.10s" end="18.20s">unfolds</span></p>"#,
+                r#"<p begin="18.60s" end="22.40s" itunes:key="L6"><span begin="18.60s" end="20.00s">Close</span> <span begin="20.10s" end="21.20s">your</span> <span begin="21.30s" end="22.40s">eyes</span></p>"#,
+                r#"</div></body></tt>"#,
+            );
+            let parsed = parse_ttml_lyrics(showcase_ttml, "Apple Music TTML").expect("showcase ttml");
+
+            let mut ui = AppUi::new(0);
+            ui.settings.reduce_motion = false;
+            ui.settings.lyrics_free_blur = true;
+            ui.lyrics_view.music_free_blur = true;
+            ui.settings.lyrics_auto_emphasis = false; // Plan A default!
+            ui.settings.lyrics_latin_long_word_float = true; // Plan A default!
+            ui.settings.lyrics_end_hold_glow = true;
+            ui.settings.playback_backend = PlaybackBackend::NetEase;
+            ui.route = PageRoute::Home;
+            ui.show_lyrics_overlay = true;
+            ui.is_window_minimized = false;
+            ui.is_window_focused = true;
+            let mut lyr_smtc = SmtcState {
+                title: "Twilight Melisma (Plan A QA)".to_string(),
+                artist: "AM Light Acoustic".to_string(),
+                album: "Liquid Glass Sessions".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 2.40,
+                duration_sec: 214.0,
+                artwork_url: Some(art_key),
+                ..Default::default()
+            };
+            ui.on_playback_state_changed(lyr_smtc.clone());
+            ui.current_lyrics_key = "hg4:plan-a".to_string();
+            ui.current_lyrics = Some(parsed);
+            ui.lyrics_view.show_lyrics = true;
+            ui.lyrics_view.show_queue = false;
+            ui.lyrics_view.show_translation = true;
+
+            renderer.reset_frame_stats();
+            // Advance real playhead anchor via `on_playback_state_changed` smoothly across `forever` (2.60..3.65,
+            // plain long English weak float with 0 glow) into mid-sweep of `lo+ve` (3.70..4.90, native melisma
+            // full optical bloom glow + 1.14x scale) so Line 2 centers cleanly and both contrast side-by-side!
+            for f in 0..54 {
+                lyr_smtc.position_sec = 2.40 + (f as f64) * 0.038;
+                ui.on_playback_state_changed(lyr_smtc.clone());
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+            lyr_smtc.position_sec = 4.46;
+            ui.on_playback_state_changed(lyr_smtc.clone());
+            let lyr_png = png_dir.join("hardgate_lyrics_plan_a.png");
+            renderer.pending_capture_path = Some(lyr_png.clone());
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            assert_eq!(ui.lyrics_view.animator.primary_active_idx, Some(1), "Line 2 (Hold forever love now) must be active");
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+            let lyr_bytes = std::fs::read(&lyr_png).expect("read hardgate_lyrics_plan_a.png");
+            assert!(lyr_bytes.len() > 20_000, "lyrics PNG too small: {} bytes", lyr_bytes.len());
+            assert_eq!(&lyr_bytes[0..8], b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd_lyr);
+        }
+
+        // ---- Visual PNG #2: hardgate_settings_perf_policy_expanded.png (1280 x 980) ----
+        // Renders Settings -> 性能与缓存 with 「性能策略」 expanded showing top modes,
+        // Rule A (GPU/CPU/VRAM checked, RAM unchecked by default), Rule B, and live metrics!
+        let hwnd_set = make_hwnd(w!("AMLightHG4Settings"), w!("AM Light HG4 Settings"), 1280, 980);
+        {
+            let mut renderer = D2DRenderer::new(hwnd_set, 1280, 980, 1.0).expect("D2DRenderer::new");
+            let mut ui = AppUi::new(0);
+            assert_eq!(ui.settings.perf_policy.mode, PerfPolicyMode::AutoBalanced);
+            assert!(!ui.settings.perf_policy.watch_ram);
+            ui.settings.reduce_motion = false;
+            ui.settings.playback_backend = PlaybackBackend::NetEase;
+            ui.route = PageRoute::Settings;
+            ui.show_lyrics_overlay = false;
+            ui.route_trans = 1.0;
+            ui.perf_policy_expanded = true;
+            ui.is_window_minimized = false;
+            ui.is_window_focused = true;
+            ui.banner_text = None;
+            ui.smtc = SmtcState {
+                title: "Twilight Melisma (Plan A QA)".to_string(),
+                artist: "AM Light Acoustic".to_string(),
+                status: "Paused".to_string(),
+                position_sec: 42.0,
+                duration_sec: 214.0,
+                ..Default::default()
+            };
+            perf_policy::report_frame_render_ratio(2.0, 16.67);
+
+            renderer.reset_frame_stats();
+            ui.scroll_y = 0.0;
+            ui.scroll_target_y = 0.0;
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+
+            // Locate the exact y of `TogglePerfPolicyExpanded` so the full expanded 「性能策略」 block is framed cleanly!
+            let mut target_scroll: Option<f32> = None;
+            let max_s = ui.max_scroll_y.max(2400.0);
+            let mut probe = 0.0f32;
+            while probe <= max_s + 1.0 {
+                ui.scroll_y = probe;
+                ui.scroll_target_y = probe;
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                if let Some(hit) = ui
+                    .hit_regions
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::TogglePerfPolicyExpanded))
+                {
+                    // Place the 「性能策略」 row near y = 132 DIP (keeping section header + 708 DIP body inside 980px viewport)
+                    target_scroll = Some((probe + hit.rect.y - 132.0).clamp(0.0, ui.max_scroll_y));
+                    break;
+                }
+                probe += 320.0;
+            }
+            let final_scroll = target_scroll.expect("TogglePerfPolicyExpanded hit region must be present in Settings");
+            ui.scroll_y = final_scroll;
+            ui.scroll_target_y = final_scroll;
+            for _ in 0..6 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+
+            let set_png = png_dir.join("hardgate_settings_perf_policy_expanded.png");
+            renderer.pending_capture_path = Some(set_png.clone());
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+            let set_bytes = std::fs::read(&set_png).expect("read hardgate_settings_perf_policy_expanded.png");
+            assert!(set_bytes.len() > 20_000, "settings PNG too small: {} bytes", set_bytes.len());
+            assert_eq!(&set_bytes[0..8], b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd_set);
+        }
+    }
+
+    // ========================================================================
+    // Regression + Real Visual PNG Verification:
+    //   1) 3-tier Lyrics Lift Distance (Small=0.40x, Medium=0.70x, Large=1.00x default)
+    //   2) Minimal Mode (264x264 DIP square: Discover/Library collapsed, Playlists expanded,
+    //      drilled-in sidebar-style list view, compact bottom Now Playing bar)
+    // ========================================================================
+    #[test]
+    fn test_lyrics_lift_distance_3_tiers_and_minimal_mode_visual_png() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{
+            AppSettings, AppUi, ContainerDetailData, MediaCardItem, MinimalNavPage, PageRoute,
+            UiAction,
+        };
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
+        use am_light_lib::lyrics::{parse_ttml_lyrics, LyricsAnimator, LyricsLiftDistance};
+        use am_light_lib::lyrics_view::{
+            eval_latin_char_float_offset_ex, eval_latin_char_float_offset_with_scale,
+        };
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::{Color, Theme};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // ---- Part 1: 3-Tier Lyrics Lift Distance invariants + physics + serde ----
+        assert_eq!(LyricsLiftDistance::default(), LyricsLiftDistance::Large);
+        assert_eq!(
+            LyricsLiftDistance::all(),
+            [
+                LyricsLiftDistance::Small,
+                LyricsLiftDistance::Medium,
+                LyricsLiftDistance::Large,
+            ]
+        );
+        assert!((LyricsLiftDistance::Small.scale() - 0.40).abs() < 1e-6);
+        assert!((LyricsLiftDistance::Medium.scale() - 0.70).abs() < 1e-6);
+        assert!((LyricsLiftDistance::Large.scale() - 1.00).abs() < 1e-6);
+
+        // Legacy settings_v2.json without `lyrics_lift_distance` must deserialize to Large (current max tier)!
+        let legacy: AppSettings = serde_json::from_str("{}").expect("deserialize legacy settings");
+        assert_eq!(legacy.lyrics_lift_distance, LyricsLiftDistance::Large);
+        for tier in LyricsLiftDistance::all() {
+            let mut s = AppSettings::default();
+            s.lyrics_lift_distance = tier;
+            let raw = serde_json::to_string(&s).expect("serialize settings");
+            let back: AppSettings = serde_json::from_str(&raw).expect("roundtrip settings");
+            assert_eq!(back.lyrics_lift_distance, tier);
+        }
+
+        // Verify LyricsAnimator syllable_lifts & char_lifts scale strictly proportionally: Small < Medium < Large
+        let lift_ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+  <body><div>
+    <p begin="0.40s" end="3.40s" itunes:key="L1">
+      <span begin="0.40s" end="1.60s">forever</span> <span begin="1.70s" end="2.10s">lo</span><span begin="2.10s" end="2.95s">ve</span>
+    </p>
+  </div></body>
+</tt>"#;
+        let parsed_lift = parse_ttml_lyrics(lift_ttml, "Apple Music TTML").expect("parse lift ttml");
+        let measure_tier = |tier: LyricsLiftDistance| -> (f32, f32) {
+            let mut anim = LyricsAnimator::default();
+            anim.lift_distance_scale = tier.scale();
+            anim.bind_lyrics("lift-qa", &parsed_lift);
+            for _ in 0..90 {
+                anim.step(&parsed_lift, 1.05, 760.0, 1.0 / 60.0);
+            }
+            let st = &anim.line_states[0];
+            (st.syllable_lifts[0].value, st.char_lifts[0].value)
+        };
+        let (syl_s, chr_s) = measure_tier(LyricsLiftDistance::Small);
+        let (syl_m, chr_m) = measure_tier(LyricsLiftDistance::Medium);
+        let (syl_l, chr_l) = measure_tier(LyricsLiftDistance::Large);
+        assert!(syl_l < -1.0 && chr_l < -1.0, "Large tier must lift upward: syl={syl_l}, chr={chr_l}");
+        assert!(
+            syl_s.abs() < syl_m.abs() && syl_m.abs() < syl_l.abs(),
+            "syllable lift magnitude must satisfy Small < Medium < Large: {syl_s}, {syl_m}, {syl_l}"
+        );
+        assert!(
+            chr_s.abs() < chr_m.abs() && chr_m.abs() < chr_l.abs(),
+            "char lift magnitude must satisfy Small < Medium < Large: {chr_s}, {chr_m}, {chr_l}"
+        );
+        assert!(
+            ((syl_s / syl_l) - 0.40).abs() < 0.03 && ((syl_m / syl_l) - 0.70).abs() < 0.03,
+            "syllable lift ratios must match 0.40 / 0.70: small={}, med={}",
+            syl_s / syl_l,
+            syl_m / syl_l
+        );
+        assert!(
+            ((chr_s / chr_l) - 0.40).abs() < 0.03 && ((chr_m / chr_l) - 0.70).abs() < 0.03,
+            "char lift ratios must match 0.40 / 0.70: small={}, med={}",
+            chr_s / chr_l,
+            chr_m / chr_l
+        );
+
+        // Verify staggered English float scales proportionally for BOTH weak float and emphasis float
+        for is_emph in [false, true] {
+            let f_ref = eval_latin_char_float_offset_ex(0.5, 0.5, 0.0, 1.15, false, is_emph);
+            let f_l = eval_latin_char_float_offset_with_scale(
+                0.5,
+                0.5,
+                0.0,
+                1.15,
+                false,
+                is_emph,
+                LyricsLiftDistance::Large.scale(),
+            );
+            let f_m = eval_latin_char_float_offset_with_scale(
+                0.5,
+                0.5,
+                0.0,
+                1.15,
+                false,
+                is_emph,
+                LyricsLiftDistance::Medium.scale(),
+            );
+            let f_s = eval_latin_char_float_offset_with_scale(
+                0.5,
+                0.5,
+                0.0,
+                1.15,
+                false,
+                is_emph,
+                LyricsLiftDistance::Small.scale(),
+            );
+            assert!((f_l - f_ref).abs() < 1e-5, "Large tier must match legacy max float");
+            assert!(((f_m / f_l) - 0.70).abs() < 1e-4, "Medium float must be 0.70x of Large");
+            assert!(((f_s / f_l) - 0.40).abs() < 1e-4, "Small float must be 0.40x of Large");
+        }
+
+        // ---- Part 2: Minimal Mode square geometry + sidebar accordions + drill-down list + PNG export ----
+        assert!(
+            (Theme::MINIMAL_MODE_SIZE - Theme::SIDEBAR_WIDTH).abs() < 1e-4
+                && (Theme::MINIMAL_MODE_SIZE - 264.0).abs() < 1e-4,
+            "Minimal mode square must match SIDEBAR_WIDTH (264 DIP)"
+        );
+
+        let png_dir = std::env::var_os("AM_LIGHT_HARDGATE_PNG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("am_light_hardgate_pngs"));
+        let _ = std::fs::create_dir_all(&png_dir);
+
+        unsafe extern "system" fn min_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let make_hwnd = |cls_name: PCWSTR, title: PCWSTR, w: i32, h: i32| -> HWND {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                let wc = WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(min_wnd_proc),
+                    hInstance: hinst,
+                    lpszClassName: cls_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                CreateWindowExW(
+                    WS_EX_NOREDIRECTIONBITMAP,
+                    cls_name,
+                    title,
+                    WS_POPUP,
+                    0,
+                    0,
+                    w,
+                    h,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .expect("CreateWindowExW")
+            }
+        };
+
+        let make_cover = |r0: u8, g0: u8, b0: u8, r1: u8, g1: u8, b1: u8| -> DecodedArtworkCpu {
+            let mut pixels = Vec::with_capacity(128 * 128 * 4);
+            for y in 0..128u32 {
+                for x in 0..128u32 {
+                    let t = ((x + y) as f32) / 254.0;
+                    let r = (r0 as f32 * (1.0 - t) + r1 as f32 * t) as u8;
+                    let g = (g0 as f32 * (1.0 - t) + g1 as f32 * t) as u8;
+                    let b = (b0 as f32 * (1.0 - t) + b1 as f32 * t) as u8;
+                    pixels.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            DecodedArtworkCpu {
+                pixels,
+                width: 128,
+                height: 128,
+                palette: [
+                    Color::rgb(r0, g0, b0),
+                    Color::rgb(r1, g1, b1),
+                    Color::rgb(42, 76, 138),
+                    Color::rgb(20, 18, 28),
+                ],
+            }
+        };
+
+        // 396x396 physical px @ 1.5x DPI = exact 264x264 DIP Minimal Mode square!
+        let hwnd_min = make_hwnd(w!("AMLightMinimalQA"), w!("AM Light Minimal QA"), 396, 396);
+        {
+            let mut renderer = D2DRenderer::new(hwnd_min, 396, 396, 1.5).expect("D2DRenderer::new");
+            let art_pl1 = "https://example.test/min_pl1.jpg".to_string();
+            let art_pl2 = "https://example.test/min_pl2.jpg".to_string();
+            let art_pl3 = "https://example.test/min_pl3.jpg".to_string();
+            assert!(renderer.upload_decoded_artwork(art_pl1.clone(), make_cover(214, 58, 92, 54, 42, 138), true));
+            assert!(renderer.upload_decoded_artwork(art_pl2.clone(), make_cover(36, 148, 178, 24, 52, 108), false));
+            assert!(renderer.upload_decoded_artwork(art_pl3.clone(), make_cover(224, 142, 54, 128, 38, 76), false));
+
+            let mut ui = AppUi::new(0);
+            ui.settings.playback_backend = PlaybackBackend::AppleMusicWeb;
+            ui.settings.reduce_motion = false;
+            ui.is_window_minimized = false;
+            ui.is_window_focused = true;
+            ui.show_lyrics_overlay = true; // Verify entering minimal mode closes lyrics cleanly
+            ui.sidebar_playlists = vec![
+                MediaCardItem {
+                    id: "p.fav1".to_string(),
+                    kind: "library-playlists".to_string(),
+                    title: "喜爱歌曲".to_string(),
+                    subtitle: "个人歌单".to_string(),
+                    description: String::new(),
+                    artwork_url: Some(art_pl1.clone()),
+                    badge: None,
+                    track_input: None,
+                },
+                MediaCardItem {
+                    id: "p.night2".to_string(),
+                    kind: "library-playlists".to_string(),
+                    title: "深夜电子漫游".to_string(),
+                    subtitle: "播放列表".to_string(),
+                    description: String::new(),
+                    artwork_url: Some(art_pl2.clone()),
+                    badge: None,
+                    track_input: None,
+                },
+                MediaCardItem {
+                    id: "p.focus3".to_string(),
+                    kind: "library-playlists".to_string(),
+                    title: "工作专注原声带".to_string(),
+                    subtitle: "播放列表".to_string(),
+                    description: String::new(),
+                    artwork_url: Some(art_pl3.clone()),
+                    badge: None,
+                    track_input: None,
+                },
+            ];
+            ui.on_playback_state_changed(SmtcState {
+                title: "Starlight Drift".to_string(),
+                artist: "Liquid Sessions".to_string(),
+                album: "Midnight Pulse".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 74.0,
+                duration_sec: 224.0,
+                artwork_url: Some(art_pl1.clone()),
+                ..Default::default()
+            });
+
+            // Toggle Minimal Mode ON via UiAction
+            ui.execute_action(UiAction::ToggleMinimalMode);
+            assert!(ui.minimal_mode, "ToggleMinimalMode must activate minimal_mode");
+            assert!(!ui.show_lyrics_overlay, "entering minimal mode must close full lyrics overlay");
+            assert_eq!(ui.minimal_current_page(), MinimalNavPage::Root);
+            assert!(!ui.minimal_sec_discover_open, "Discover section must be collapsed by default");
+            assert!(!ui.minimal_sec_library_open, "Library section must be collapsed by default");
+            assert!(ui.minimal_sec_playlists_open, "Playlists section must be expanded by default");
+
+            renderer.reset_frame_stats();
+            for _ in 0..8 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+            // Verify root hit regions: Discover/Library/Playlists headers, expanded playlist rows, exit + transport
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleMinimalSectionDiscover)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleMinimalSectionLibrary)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleMinimalSectionPlaylists)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleMinimalMode)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::TogglePlayPause)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::NextTrack)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ExitMinimalModeAndOpenLyrics)));
+            assert!(
+                ui.hit_regions.iter().any(|h| matches!(
+                    &h.action,
+                    UiAction::MinimalOpenRoute(PageRoute::ContainerDetail { id, .. }) if id == "p.fav1"
+                )),
+                "expanded Playlists section must expose clickable playlist rows"
+            );
+            assert!(
+                !ui.hit_regions.iter().any(|h| matches!(
+                    h.action,
+                    UiAction::MinimalOpenRoute(PageRoute::Home | PageRoute::Browse | PageRoute::Radio)
+                )),
+                "collapsed Discover section must NOT expose Home/Browse/Radio hit targets before expansion"
+            );
+
+            let root_png = png_dir.join("minimal_mode_root.png");
+            renderer.pending_capture_path = Some(root_png.clone());
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+            let root_bytes = std::fs::read(&root_png).expect("read minimal_mode_root.png");
+            assert!(root_bytes.len() > 8_000, "minimal_mode_root.png too small: {}", root_bytes.len());
+            assert_eq!(&root_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+
+            // Expand `发现` -> must expose Home, Browse, Radio integrated underneath!
+            ui.execute_action(UiAction::ToggleMinimalSectionDiscover);
+            assert!(ui.minimal_sec_discover_open);
+            for _ in 0..36 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalOpenRoute(PageRoute::Home))));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalOpenRoute(PageRoute::Browse))));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalOpenRoute(PageRoute::Radio))));
+
+            // Collapse `发现` and expand `资料库` -> verify Library items integrate cleanly inside the 264x264 square viewport!
+            ui.execute_action(UiAction::ToggleMinimalSectionDiscover);
+            assert!(!ui.minimal_sec_discover_open);
+            ui.execute_action(UiAction::ToggleMinimalSectionLibrary);
+            assert!(ui.minimal_sec_library_open);
+            for _ in 0..36 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalOpenRoute(PageRoute::LibRecent))));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalOpenRoute(PageRoute::LibArtists))));
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalOpenRoute(PageRoute::LibAlbums))));
+
+            // Drill into playlist (`ContainerDetail`) -> sidebar-style single-column compact list view!
+            let target_route = PageRoute::ContainerDetail {
+                kind: "library-playlists".to_string(),
+                id: "p.fav1".to_string(),
+                title_hint: "喜爱歌曲".to_string(),
+            };
+            ui.execute_action(UiAction::MinimalOpenRoute(target_route.clone()));
+            assert_eq!(ui.minimal_current_page(), MinimalNavPage::List(target_route));
+            ui.detail_loading = false;
+            ui.detail_data = Some(ContainerDetailData {
+                id: "p.fav1".to_string(),
+                kind: "library-playlists".to_string(),
+                title: "喜爱歌曲".to_string(),
+                subtitle: "AM Light".to_string(),
+                description: String::new(),
+                artwork_url: Some(art_pl1.clone()),
+                motion_video_url: None,
+                tracks: (0..8)
+                    .map(|idx| AgentTrackInput {
+                        id: format!("10000{idx}"),
+                        catalog_id: Some(format!("10000{idx}")),
+                        kind: Some("songs".to_string()),
+                        name: if idx == 0 {
+                            "Starlight Drift".to_string()
+                        } else {
+                            format!("Midnight Echo #{idx}")
+                        },
+                        artist_name: if idx == 0 {
+                            "Liquid Sessions".to_string()
+                        } else {
+                            format!("Artist {idx}")
+                        },
+                        album_name: "Midnight Pulse".to_string(),
+                        duration_sec: 210.0,
+                        artwork_url: Some(if idx % 2 == 0 { art_pl1.clone() } else { art_pl2.clone() }),
+                        audio_traits: Vec::new(),
+                    })
+                    .collect(),
+                related_albums: Vec::new(),
+            });
+            for _ in 0..8 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+            assert!(ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::MinimalNavigateBack)));
+            assert!(ui.hit_regions.iter().any(|h| matches!(
+                h.action,
+                UiAction::PlayDetailTracks { start_index: 0, shuffle: false }
+            )));
+            assert!(ui.minimal_max_scroll_y > 20.0, "8 tracks must exceed 160 DIP list viewport height");
+
+            let list_png = png_dir.join("minimal_mode_playlist_list.png");
+            renderer.pending_capture_path = Some(list_png.clone());
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+            let list_bytes = std::fs::read(&list_png).expect("read minimal_mode_playlist_list.png");
+            assert!(list_bytes.len() > 8_000, "minimal_mode_playlist_list.png too small: {}", list_bytes.len());
+            assert_eq!(&list_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+
+            // Test wheel scrolling inside minimal list view + back navigation + exit-to-lyrics
+            ui.mouse_pos = (132.0, 120.0);
+            ui.on_wheel(-1.0);
+            assert!(ui.minimal_scroll_target_y > 0.0, "wheel must advance minimal_scroll_target_y");
+            assert!(ui.needs_continuous_animation(), "smooth scroll must request continuous animation");
+            ui.execute_action(UiAction::MinimalNavigateBack);
+            assert_eq!(ui.minimal_current_page(), MinimalNavPage::Root);
+            ui.execute_action(UiAction::ExitMinimalModeAndOpenLyrics);
+            assert!(!ui.minimal_mode);
+            assert!(ui.show_lyrics_overlay);
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd_min);
+        }
+
+        // ---- Part 3: Settings page visual check for 3-tier Lyrics Lift Distance control ----
+        let hwnd_set = make_hwnd(w!("AMLightLiftSetQA"), w!("AM Light Lift Settings QA"), 1280, 860);
+        {
+            let mut renderer = D2DRenderer::new(hwnd_set, 1280, 860, 1.0).expect("D2DRenderer::new");
+            let mut ui = AppUi::new(0);
+            ui.settings.playback_backend = PlaybackBackend::AppleMusicWeb;
+            ui.route = PageRoute::Settings;
+            ui.route_trans = 1.0;
+            ui.banner_text = None;
+            ui.is_window_minimized = false;
+            ui.is_window_focused = true;
+
+            // Exercise UiAction::SetLyricsLiftDistance live wiring without touching disk (wake_hwnd == 0)
+            ui.execute_action(UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Medium));
+            assert_eq!(ui.settings.lyrics_lift_distance, LyricsLiftDistance::Medium);
+            assert_eq!(ui.lyrics_view.lift_distance, LyricsLiftDistance::Medium);
+            assert!((ui.lyrics_view.animator.lift_distance_scale - 0.70).abs() < 1e-6);
+
+            renderer.reset_frame_stats();
+            let mut target_scroll: Option<f32> = None;
+            let mut probe = 0.0f32;
+            while probe <= 2400.0 {
+                ui.scroll_y = probe;
+                ui.scroll_target_y = probe;
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+                if let Some(hit) = ui.hit_regions.iter().find(|h| {
+                    matches!(
+                        h.action,
+                        UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Medium)
+                    )
+                }) {
+                    target_scroll = Some((probe + hit.rect.y - 340.0).clamp(0.0, ui.max_scroll_y));
+                    break;
+                }
+                probe += 280.0;
+            }
+            let final_scroll =
+                target_scroll.expect("SetLyricsLiftDistance hit region must be rendered in Settings");
+            ui.scroll_y = final_scroll;
+            ui.scroll_target_y = final_scroll;
+            for _ in 0..6 {
+                ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            }
+            assert!(ui.hit_regions.iter().any(|h| matches!(
+                h.action,
+                UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Small)
+            )));
+            assert!(ui.hit_regions.iter().any(|h| matches!(
+                h.action,
+                UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Medium)
+            )));
+            assert!(ui.hit_regions.iter().any(|h| matches!(
+                h.action,
+                UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Large)
+            )));
+
+            let set_png = png_dir.join("settings_lyrics_lift_tiers.png");
+            renderer.pending_capture_path = Some(set_png.clone());
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+            let set_bytes = std::fs::read(&set_png).expect("read settings_lyrics_lift_tiers.png");
+            assert!(set_bytes.len() > 20_000, "settings PNG too small: {}", set_bytes.len());
+            assert_eq!(&set_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd_set);
+        }
     }
 }

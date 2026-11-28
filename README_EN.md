@@ -70,12 +70,12 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 5 Playback Ba
 
 ## Key Features
 
-### What's New in v0.2.12 — Full Playlist Sync, Windows SMTC & Performance Overhaul
+### What's New in v0.2.13 — Minimal Mode, 3-Tier Lyrics Lift, Auto-Updater & Adaptive Performance Policy
 
-- **Unlimited Cloud Playlist Sync & Exact Cover Art Accuracy**: Full cursor/offset pagination and chunked writes for Apple Music playlists (eliminating the 100-track cap), full `trackIds` batched sync with exact order preservation for NetEase Cloud playlists (eliminating the 200-track cap), and end-to-end artwork isolation across Now Playing, Tracklists, and SMTC (zero cross-track bleed or stale async overwrites).
-- **Native Windows SMTC Publisher & Structured Runtime Logging**: Publishes live metadata, cover art, timeline, and transport controls to Windows System Media Transport Controls with self-loop protection, alongside lightweight rotating runtime & crash logs (`%APPDATA%\AMLight\logs`).
-- **DXVA Hardware Motion Art & 7.5× Strip Liquid Glass VRAM Reduction**: Preserves classic Home shelf card proportions while adding 20-slot silky viewport windowing and 2-slot DXVA ping-pong decode; cuts Liquid Glass VRAM from ~20.4 MB to ~2.7 MB via single-pass strip downscale chains with zero-lag Target→Effect barriers and O(1) true-LRU GPU/DirectWrite caches.
-- **Full P0/P1/P2 CPU, Memory & Network Performance Overhaul**: O(1) revision-based scene/backdrop hashing, zero-clone modals and `Arc`-backed playlist disk cache, cancellable HLS/FLAC streaming with 100% cache reuse, 0 Hz paused WASAPI hibernation, adaptive non-Home idle cadence, and zero-allocation instant local search.
+- **Minimal Mode (`Ctrl+M` / Top-Bar Toggle)**: Shrinks the window cleanly into a sidebar-width square (`264×264` DIP) while preserving and restoring the normal desktop geometry and maximized state; displays only collapsible **Discover** (Home / New / Radio, collapsed by default), **Library** (collapsed by default), **Playlists** (expanded by default), a compact bottom Now Playing bar, and single-column sidebar-style drill-down lists.
+- **3-Tier Lyrics Lift Distance, Plan A TTML Emphasis & Typography Polish**: Adds a 3-tier **Lyrics Lift Distance** setting (*Subtle / Balanced / Pronounced*, defaulting to the previous max); natively detects multi-`<span>` TTML melisma emphasis while keeping plain long English words on a gentle shear-free/stretch-free float and defaulting auto-emphasis detection to Off; refines CJK lyrics weight/size/anti-aliasing and restrained frontier wave; keeps motion covers playing when Lyrics is unfocused and adds smooth edge-faded marquee scrolling (with a 3s pause per cycle) for long track titles.
+- **Adaptive Performance Policy & D2D Stability Hardening**: Introduces collapsible **Performance Policy** guards (Auto Balanced GPU/CPU/VRAM load guard and staged RAM pressure relief without active-frame heavy trimming), fixes VSync/paced frame timing accuracy, pairs offscreen `SetTarget` dirty-clip guards across all D2D surfaces, and unlocks manual lyrics wheel-scroll immediately on progress-bar seeks.
+- **6-Way Cancellable Playlist Transfer, QQ Music 5,000-Track Pagination & Auto-Updater**: Speeds up cross-platform large playlist copying by ~5× with immediate `AbortHandle` cancellation on close; lifts QQ Music playlist pagination to 5,000 tracks; adds startup update checks (*Update Now / Skip Version / Don't Ask Again*), optional background silent update staging for fast install on next launch, and post-update What's New summaries.
 
 ### Multi-Backend Playback & Cross-Platform Playlist Transfer
 
@@ -140,8 +140,8 @@ If third-party iOS signing tools (e.g., Sideloadly) or broken folder ACLs cause 
 
 ### Step 2: Download & Install
 
-1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.12-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
-   - Silent install: `AM-Light-Setup-v0.2.12-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.13-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
+   - Silent install: `AM-Light-Setup-v0.2.13-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - Uninstall via Windows **Installed Apps** or `Uninstall-AM-Light.exe` inside the install folder.
 2. Launch AM Light and configure your preferred playback backend and UI language under **Settings**.
 
@@ -173,7 +173,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # Build main executable (Release)
 cargo build --release --bin AM-Light
 
-# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.12-x64.exe)
+# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.13-x64.exe)
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```

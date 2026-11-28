@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ffi::c_void;
-use windows::core::{Interface, HSTRING};
+use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_IGNORE,
@@ -54,25 +54,28 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteFontFallback, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory3, IDWriteFactory5,
+    IDWriteFontCollection, IDWriteFontFallback, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
     IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextFormat3,
-    IDWriteTextLayout, IDWriteTypography, DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO,
-    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    IDWriteTextLayout, IDWriteTextLayout1, IDWriteTypography,
+    DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    IDXGIAdapter3, IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface,
+    IDXGISwapChain1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
@@ -91,6 +94,297 @@ use windows_numerics::{Matrix3x2, Vector2};
 /// Official open-source Inter v4.1 Variable Font (SIL OFL 1.1 — `assets/fonts/OFL.txt`).
 pub const INTER_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
 pub const INTER_FONT_FAMILY: &str = "Inter Variable Text";
+
+/// Preferred clean sans-serif CJK / ideographic font fallback chain for synced lyrics.
+/// Bundled Inter remains primary for Latin/numerals; DirectWrite falls back through this
+/// prioritized chain for CJK / Han / Kana / Hangul at crisp Medium weight (`500`).
+pub const LYRICS_CJK_PREFERRED_FONTS: &[&str] = &[
+    "PingFang SC",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Source Han Sans SC",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Microsoft YaHei UI",
+    "Yu Gothic UI",
+];
+
+/// Crisp Medium weight for CJK / ideographic lyrics (avoids heavy `700` Bold stroke bloat on
+/// Microsoft YaHei UI and matches Apple Music's clean Medium/SemiBold CJK lyric typography).
+pub const LYRICS_CJK_FONT_WEIGHT: u16 = 500;
+/// Standard crisp Bold weight for Inter Variable Latin lyrics.
+pub const LYRICS_LATIN_FONT_WEIGHT: u16 = 700;
+/// +14% optical scale factor for CJK / ideographic lyrics matching reference readability & proportions.
+pub const LYRICS_CJK_SIZE_SCALE: f32 = 1.14;
+
+/// Default gentle right-to-left marquee scroll speed (DIPs/sec) for overflowing track titles.
+pub const MARQUEE_DEFAULT_SPEED_DIP_S: f32 = 30.0;
+/// Seamless horizontal spacing (DIPs) between end of title and start of the repeated loop copy.
+pub const MARQUEE_DEFAULT_GAP_DIP: f32 = 44.0;
+/// Exact rest pause duration (seconds) after completing one full revolution.
+pub const MARQUEE_DEFAULT_PAUSE_SEC: f32 = 3.0;
+/// Smooth horizontal alpha-gradient fade width (DIPs) at overflowing marquee edges.
+pub const MARQUEE_EDGE_FADE_DIP: f32 = 18.0;
+
+/// Pure, unit-testable marquee scroll evaluator for overflowing single-line track titles.
+///
+/// - When `text_w <= box_w` (fits inside box) or invalid inputs, returns `(0.0, false)`.
+/// - When `text_w > box_w`, each cycle scrolls smoothly right-to-left from `0.0` to
+///   `loop_span = text_w + gap_dip` at `speed_dip_s` returning `(offset, true)`, then rests
+///   at `(0.0, false)` for exactly `pause_sec` seconds after completing one full revolution.
+pub fn eval_marquee_scroll(
+    elapsed_sec: f32,
+    text_w: f32,
+    box_w: f32,
+    speed_dip_s: f32,
+    gap_dip: f32,
+    pause_sec: f32,
+) -> (f32, bool) {
+    if !elapsed_sec.is_finite()
+        || !text_w.is_finite()
+        || !box_w.is_finite()
+        || !speed_dip_s.is_finite()
+        || !gap_dip.is_finite()
+        || !pause_sec.is_finite()
+    {
+        return (0.0, false);
+    }
+    if box_w <= 0.0 || speed_dip_s <= 0.0 || text_w <= box_w + 0.5 || elapsed_sec < 0.0 {
+        return (0.0, false);
+    }
+    let gap = gap_dip.max(0.0);
+    let pause = pause_sec.max(0.0);
+    let loop_span = text_w + gap;
+    let scroll_dur = loop_span / speed_dip_s;
+    let cycle_dur = scroll_dur + pause;
+    if cycle_dur <= 1e-6 || scroll_dur <= 1e-6 {
+        return (0.0, false);
+    }
+    let t = elapsed_sec.rem_euclid(cycle_dur);
+    if t < scroll_dur {
+        ((t * speed_dip_s).clamp(0.0, loop_span), true)
+    } else {
+        (0.0, false)
+    }
+}
+
+/// Computes horizontal edge alpha-fade widths `(left_fade_dip, right_fade_dip)` for a marquee:
+/// - Fitting (`text_w <= box_w`): `(0.0, 0.0)` (no edge mask).
+/// - Overflowing at rest (`offset <= 0.5`): `(0.0, fade)` (flush sharp left edge, faded right edge).
+/// - Overflowing while scrolling (`offset > 0.5`): smoothly ramps left fade in/out while keeping
+///   the right edge softly faded over `~16-20 DIP` (clamped to `<= 28%` of `box_w`).
+pub fn eval_marquee_edge_fades(
+    offset: f32,
+    text_w: f32,
+    box_w: f32,
+    gap_dip: f32,
+    max_fade_dip: f32,
+) -> (f32, f32) {
+    if !offset.is_finite()
+        || !text_w.is_finite()
+        || !box_w.is_finite()
+        || !gap_dip.is_finite()
+        || !max_fade_dip.is_finite()
+        || box_w <= 2.0
+        || text_w <= box_w + 0.5
+    {
+        return (0.0, 0.0);
+    }
+    let fade = max_fade_dip.clamp(6.0, 28.0).min(box_w * 0.28);
+    let loop_span = (text_w + gap_dip.max(0.0)).max(1.0);
+    let off = offset.clamp(0.0, loop_span);
+    let left_fade = if off <= 0.5 {
+        0.0
+    } else {
+        let ramp_in = ((off - 0.5) / fade.max(4.0)).clamp(0.0, 1.0);
+        let ramp_out = ((loop_span - off) / fade.max(4.0)).clamp(0.0, 1.0);
+        fade * ramp_in.min(ramp_out)
+    };
+    (left_fade, fade)
+}
+
+/// Returns the time in seconds until the marquee next needs animation frames:
+/// - `None` if text fits statically inside `box_w` (never scrolls),
+/// - `Some(0.0)` while actively scrolling right-to-left,
+/// - `Some(rem_sec)` while resting in the 3-second pause after completing a cycle.
+pub fn eval_marquee_next_wake_sec(
+    elapsed_sec: f32,
+    text_w: f32,
+    box_w: f32,
+    speed_dip_s: f32,
+    gap_dip: f32,
+    pause_sec: f32,
+) -> Option<f32> {
+    if !elapsed_sec.is_finite()
+        || !text_w.is_finite()
+        || !box_w.is_finite()
+        || !speed_dip_s.is_finite()
+        || !gap_dip.is_finite()
+        || !pause_sec.is_finite()
+        || box_w <= 0.0
+        || speed_dip_s <= 0.0
+        || text_w <= box_w + 0.5
+    {
+        return None;
+    }
+    if elapsed_sec < 0.0 {
+        return Some(-elapsed_sec);
+    }
+    let loop_span = text_w + gap_dip.max(0.0);
+    let scroll_dur = loop_span / speed_dip_s;
+    let cycle_dur = scroll_dur + pause_sec.max(0.0);
+    if cycle_dur <= 1e-6 || scroll_dur <= 1e-6 {
+        return None;
+    }
+    let t = elapsed_sec.rem_euclid(cycle_dur);
+    if t < scroll_dur {
+        Some(0.0)
+    } else {
+        Some((cycle_dur - t).max(0.0))
+    }
+}
+
+#[inline]
+fn is_cjk_lyrics_glyph(c: char) -> bool {
+    crate::lyrics::is_cjk_char(c)
+        || matches!(
+            c as u32,
+            0x3000..=0x303F // CJK Symbols & Punctuation (`、`, `。`, `「`, `」`, `《`, `》`)
+                | 0xFE30..=0xFE4F // CJK Compatibility Forms
+                | 0xFF00..=0xFF60 // Fullwidth ASCII / Punctuation
+        )
+}
+
+/// Three-tier optical letter-spacing presets for English / Latin synced lyrics.
+/// Applies ONLY to non-CJK Latin character runs (CJK / Han / Kana / Hangul stay at `0.0` DIP).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum LyricsLatinLetterSpacing {
+    /// Standard DirectWrite metrics (`0.0 DIP`).
+    Standard,
+    /// Compact Apple Music optical tracking (default: `-0.032 * font_size` clamped to `-1.35..-0.95` DIP, word spaces `-0.30` DIP).
+    #[default]
+    Compact,
+    /// Tighter editorial display tracking (`-0.052 * font_size` clamped to `-2.20..-1.65` DIP, word spaces `-0.45` DIP).
+    Tighter,
+}
+
+impl LyricsLatinLetterSpacing {
+    #[inline]
+    pub const fn all() -> [Self; 3] {
+        [Self::Standard, Self::Compact, Self::Tighter]
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Standard => 0,
+            Self::Compact => 1,
+            Self::Tighter => 2,
+        }
+    }
+}
+
+#[inline]
+fn is_latin_spacing_glyph(c: char) -> bool {
+    if c.is_whitespace() || c.is_control() || is_cjk_lyrics_glyph(c) {
+        return false;
+    }
+    let u = c as u32;
+    if u >= 0x1F000 {
+        return false; // Emoji / pictorial glyphs
+    }
+    if matches!(
+        u,
+        0x0590..=0x08FF // Hebrew / Arabic / Syriac / Thaana RTL shaping scripts
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x0300..=0x036F // Combining diacritical marks
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+    ) {
+        return false;
+    }
+    true
+}
+
+/// Computes coalesced UTF-16 `(start_u16, len_u16, trailing_spacing_dip)` runs for
+/// `IDWriteTextLayout1::SetCharacterSpacing` on non-CJK Latin text runs & English word spaces.
+/// CJK / Han / Kana / Hangul / fullwidth characters (and spaces adjacent to CJK) ALWAYS stay `0.0`
+/// and are omitted from the returned vector.
+pub fn compute_latin_spacing_runs(
+    text: &str,
+    font_size: f32,
+    mode: LyricsLatinLetterSpacing,
+) -> Vec<(u32, u32, f32)> {
+    if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
+        return Vec::new();
+    }
+    let (char_trailing, space_trailing) = match mode {
+        LyricsLatinLetterSpacing::Standard => return Vec::new(),
+        LyricsLatinLetterSpacing::Compact => ((-0.032 * font_size).clamp(-1.35, -0.95), -0.30f32),
+        LyricsLatinLetterSpacing::Tighter => ((-0.052 * font_size).clamp(-2.20, -1.65), -0.45f32),
+    };
+
+    let chars: Vec<(char, u32, u32)> = {
+        let mut v = Vec::with_capacity(text.len());
+        let mut u16_pos = 0u32;
+        for ch in text.chars() {
+            let u16_len = ch.len_utf16() as u32;
+            v.push((ch, u16_pos, u16_len));
+            u16_pos += u16_len;
+        }
+        v
+    };
+
+    let n = chars.len();
+    let mut runs: Vec<(u32, u32, f32)> = Vec::new();
+    let mut cur_run: Option<(u32, u32, f32)> = None;
+
+    for i in 0..n {
+        let (ch, u16_pos, u16_len) = chars[i];
+        let spacing_opt = if is_latin_spacing_glyph(ch) {
+            Some(char_trailing)
+        } else if ch == ' ' {
+            let left_latin = chars[..i]
+                .iter()
+                .rev()
+                .find(|(c, _, _)| !c.is_whitespace())
+                .is_some_and(|(c, _, _)| is_latin_spacing_glyph(*c));
+            let right_latin = chars[i + 1..]
+                .iter()
+                .find(|(c, _, _)| !c.is_whitespace())
+                .is_some_and(|(c, _, _)| is_latin_spacing_glyph(*c));
+            if left_latin && right_latin {
+                Some(space_trailing)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(sp) = spacing_opt {
+            if let Some((rs, rl, rsp)) = cur_run.as_mut() {
+                if (*rsp - sp).abs() < 1e-5 && *rs + *rl == u16_pos {
+                    *rl += u16_len;
+                    continue;
+                }
+                runs.push((*rs, *rl, *rsp));
+            }
+            cur_run = Some((u16_pos, u16_len, sp));
+        } else if let Some(prev) = cur_run.take() {
+            runs.push(prev);
+        }
+    }
+    if let Some(last) = cur_run {
+        runs.push(last);
+    }
+    runs
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextAlign {
@@ -140,6 +434,8 @@ pub enum SfIcon {
     WinMaximize,
     WinRestore,
     WinClose,
+    MinimalMode,
+    ExpandWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,6 +454,7 @@ struct FontKey {
     vcenter: bool,
     wrap: bool,
     mono: bool,
+    lyrics_cjk: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,6 +1058,9 @@ pub struct RenderFrameStats {
     pub present1_dirty_frames: u64,
     pub present_full_frames: u64,
     pub skipped_idle_frames: u64,
+    /// Cumulative count of `ID2D1DeviceContext::EndDraw` failures (e.g. `D2DERR_PUSH_POP_UNBALANCED`).
+    /// Preserved across per-frame glass stat resets; cleared only by `reset_frame_stats()`.
+    pub d2d_end_draw_errors: u64,
 }
 
 struct MotionDxgiSlot {
@@ -860,6 +1160,7 @@ pub struct D2DRenderer {
     mf_dxgi_device_manager: Option<IMFDXGIDeviceManager>,
     mf_dxgi_reset_token: u32,
     pub dxgi_device: IDXGIDevice,
+    dxgi_adapter3: Option<IDXGIAdapter3>,
     pub d2d_device: ID2D1Device,
     pub gpu_staging_dirty: bool,
     pub dc: ID2D1DeviceContext,
@@ -874,6 +1175,8 @@ pub struct D2DRenderer {
     pub dwrite: IDWriteFactory,
     custom_font_collection: Option<IDWriteFontCollection>,
     system_font_fallback: Option<IDWriteFontFallback>,
+    lyrics_font_fallback: Option<IDWriteFontFallback>,
+    lyrics_cjk_fallback_chain: Vec<String>,
     mono_typography: Option<IDWriteTypography>,
     bundled_inter_family: String,
     bundled_inter_loaded: bool,
@@ -989,6 +1292,9 @@ pub struct D2DRenderer {
     glass_cache_top_x_span_count: u8,
     glass_cache_bot_x_span_px: Option<(u32, u32)>,
     frame_stats: std::cell::Cell<RenderFrameStats>,
+    total_d2d_end_draw_errors: std::cell::Cell<u64>,
+    glass_refraction_blend: f32,
+    lyrics_latin_letter_spacing: LyricsLatinLetterSpacing,
     glass_disp_maps: IndexLru<(u16, u16, u16), (ID2D1Bitmap1, u32, u32)>,
     glass_anim_states: std::cell::RefCell<HashMap<u64, GlassAnimState>>,
     last_glass_surface_rects: std::cell::RefCell<Vec<RectF>>,
@@ -1009,6 +1315,8 @@ pub struct D2DRenderer {
     mesh_aurora_bake_seq: u64,
     fade_mask_key: Option<(i32, i32, i32, i32, i32, i32)>,
     fade_mask_brush: Option<ID2D1LinearGradientBrush>,
+    marquee_mask_key: Option<(i32, i32, i32, i32, i32)>,
+    marquee_mask_brush: Option<ID2D1LinearGradientBrush>,
     motion_textures: HashMap<String, MotionTextureEntry>,
     motion_lru_clock: u64,
 
@@ -1026,6 +1334,7 @@ pub struct D2DRenderer {
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,
     text_layout_cache: IndexLru<u64, IDWriteTextLayout>,
     lyrics_unit_layout_cache: IndexLru<u64, (IDWriteTextLayout, f32, f32, f32)>,
+    marquee_layout_cache: IndexLru<u64, (IDWriteTextLayout, f32)>,
 
     thumb_cache: HashMap<String, CachedArtwork>,
     hero_cache: HashMap<String, CachedArtwork>,
@@ -1187,8 +1496,11 @@ impl Drop for D2DRenderer {
         // before unregistering it from the shared DirectWrite factory!
         self.text_layout_cache.clear();
         self.lyrics_unit_layout_cache.clear();
+        self.marquee_layout_cache.clear();
+        self.marquee_mask_brush = None;
         self.ellipsis_cache.clear();
         self.font_cache.clear();
+        self.lyrics_font_fallback = None;
         self.custom_font_collection = None;
         if let Some(loader) = self.in_memory_font_loader.take() {
             unsafe {
@@ -1306,6 +1618,7 @@ impl D2DRenderer {
             let adapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter 失败: {e}"))?;
+            let dxgi_adapter3 = adapter.cast::<IDXGIAdapter3>().ok();
             let dxgi_factory: IDXGIFactory2 = adapter
                 .GetParent()
                 .map_err(|e| format!("GetParent IDXGIFactory2 失败: {e}"))?;
@@ -1374,29 +1687,192 @@ impl D2DRenderer {
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory 失败: {e}"))?;
-            let lyrics_text_params = dwrite.CreateRenderingParams().ok().and_then(|base| {
-                dwrite
-                    .CreateCustomRenderingParams(
-                        base.GetGamma(),
-                        base.GetEnhancedContrast(),
-                        base.GetClearTypeLevel(),
-                        base.GetPixelGeometry(),
+            // High-precision symmetric grayscale anti-aliasing for lyrics:
+            // - DWRITE_PIXEL_GEOMETRY_FLAT + clearTypeLevel=0.0 => pure grayscale AA, zero RGB fringing
+            // - enhancedContrast=0.0 & grayscaleEnhancedContrast=0.0 => eliminates Windows stem bloat
+            //   so CJK ideographs stay crisp, balanced, and open-countered on dark aurora backgrounds
+            // - DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC + DWRITE_GRID_FIT_MODE_DISABLED => silky smooth
+            //   2D strokes with zero integer-grid stair-stepping during scale/float animations
+            let lyrics_text_params: Option<IDWriteRenderingParams> = dwrite
+                .cast::<IDWriteFactory2>()
+                .ok()
+                .and_then(|f2| {
+                    f2.CreateCustomRenderingParams(
+                        1.8,
+                        0.0,
+                        0.0,
+                        0.0,
+                        DWRITE_PIXEL_GEOMETRY_FLAT,
                         DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                        DWRITE_GRID_FIT_MODE_DISABLED,
                     )
                     .ok()
-            });
+                    .and_then(|p2| p2.cast::<IDWriteRenderingParams>().ok())
+                })
+                .or_else(|| {
+                    dwrite
+                        .CreateCustomRenderingParams(
+                            1.8,
+                            0.0,
+                            0.0,
+                            DWRITE_PIXEL_GEOMETRY_FLAT,
+                            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                        )
+                        .ok()
+                });
 
             // Load bundled OFL Inter Variable font in-process via DirectWrite IDWriteFactory5
             // and merge it with Windows' SystemFontSet so Inter Latin/numerals + CJK/Emoji
             // fallback work seamlessly with zero temporary disk files!
             let mut custom_font_collection: Option<IDWriteFontCollection> = None;
             let mut system_font_fallback: Option<IDWriteFontFallback> = None;
+            let mut lyrics_font_fallback: Option<IDWriteFontFallback> = None;
+            let mut lyrics_cjk_fallback_chain: Vec<String> = Vec::new();
             let mut in_memory_font_loader: Option<IDWriteInMemoryFontFileLoader> = None;
             let mut bundled_inter_family = String::from("Segoe UI Variable Display");
             let mut bundled_inter_loaded = false;
 
             if let Ok(factory3) = dwrite.cast::<IDWriteFactory3>() {
                 system_font_fallback = factory3.GetSystemFontFallback().ok();
+                // Probe system font collection for preferred clean CJK sans-serif fonts.
+                // Prefer SC/Pan-CJK families that ship a true Medium/SemiBold (450..=600) face
+                // (e.g. PingFang SC, HarmonyOS Sans SC Medium, MiSans, Source Han Sans SC, Noto Sans SC),
+                // then remaining installed SC fonts, then Microsoft YaHei UI / Yu Gothic UI fallbacks.
+                let mut sys_col: Option<IDWriteFontCollection> = None;
+                let _ = dwrite.GetSystemFontCollection(&mut sys_col, false);
+                if let Some(ref col) = sys_col {
+                    let mut tier1_medium_sc: Vec<String> = Vec::new();
+                    let mut tier2_other_sc: Vec<String> = Vec::new();
+                    let mut tier3_win_fallback: Vec<String> = Vec::new();
+                    for &cand in LYRICS_CJK_PREFERRED_FONTS {
+                        let name_h = HSTRING::from(cand);
+                        let mut fam_idx = 0u32;
+                        let mut exists = windows::core::BOOL(0);
+                        if col.FindFamilyName(&name_h, &mut fam_idx, &mut exists).is_ok()
+                            && exists.as_bool()
+                        {
+                            let is_win_fallback =
+                                cand == "Microsoft YaHei UI" || cand == "Yu Gothic UI";
+                            if is_win_fallback {
+                                tier3_win_fallback.push(cand.to_string());
+                            } else {
+                                let has_true_medium = col
+                                    .GetFontFamily(fam_idx)
+                                    .ok()
+                                    .and_then(|ff| {
+                                        ff.GetFirstMatchingFont(
+                                            DWRITE_FONT_WEIGHT(LYRICS_CJK_FONT_WEIGHT as i32),
+                                            DWRITE_FONT_STRETCH_NORMAL,
+                                            DWRITE_FONT_STYLE_NORMAL,
+                                        )
+                                        .ok()
+                                    })
+                                    .map(|f| {
+                                        let w = f.GetWeight().0;
+                                        (450..=600).contains(&w)
+                                    })
+                                    .unwrap_or(false);
+                                if has_true_medium {
+                                    tier1_medium_sc.push(cand.to_string());
+                                } else {
+                                    tier2_other_sc.push(cand.to_string());
+                                }
+                            }
+                        }
+                    }
+                    lyrics_cjk_fallback_chain.extend(tier1_medium_sc);
+                    lyrics_cjk_fallback_chain.extend(tier2_other_sc);
+                    lyrics_cjk_fallback_chain.extend(tier3_win_fallback);
+                }
+
+                if !lyrics_cjk_fallback_chain.is_empty() {
+                    if let Ok(factory2) = dwrite.cast::<IDWriteFactory2>() {
+                        if let Ok(fb_builder) = factory2.CreateFontFallbackBuilder() {
+                            let cjk_hstrings: Vec<HSTRING> = lyrics_cjk_fallback_chain
+                                .iter()
+                                .map(|s| HSTRING::from(s.as_str()))
+                                .collect();
+                            let cjk_ptrs: Vec<*const u16> =
+                                cjk_hstrings.iter().map(|h| h.as_ptr()).collect();
+                            let han_ranges = [
+                                DWRITE_UNICODE_RANGE { first: 0x2E80, last: 0x303F },
+                                DWRITE_UNICODE_RANGE { first: 0x3100, last: 0x312F },
+                                DWRITE_UNICODE_RANGE { first: 0x31C0, last: 0x32FF },
+                                DWRITE_UNICODE_RANGE { first: 0x3400, last: 0x4DBF },
+                                DWRITE_UNICODE_RANGE { first: 0x4E00, last: 0x9FFF },
+                                DWRITE_UNICODE_RANGE { first: 0xF900, last: 0xFAFF },
+                                DWRITE_UNICODE_RANGE { first: 0xFE30, last: 0xFE4F },
+                                DWRITE_UNICODE_RANGE { first: 0xFF00, last: 0xFF64 },
+                                DWRITE_UNICODE_RANGE { first: 0x20000, last: 0x323AF },
+                            ];
+                            let _ = fb_builder.AddMapping(
+                                &han_ranges,
+                                &cjk_ptrs,
+                                None::<&IDWriteFontCollection>,
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                1.0,
+                            );
+
+                            // Japanese Kana: prefer Pan-CJK / Yu Gothic UI cleanly before YaHei
+                            let mut kana_names: Vec<String> = lyrics_cjk_fallback_chain
+                                .iter()
+                                .filter(|s| s.as_str() != "Microsoft YaHei UI")
+                                .cloned()
+                                .collect();
+                            if lyrics_cjk_fallback_chain
+                                .iter()
+                                .any(|s| s == "Microsoft YaHei UI")
+                            {
+                                kana_names.push("Microsoft YaHei UI".to_string());
+                            }
+                            let kana_hstrings: Vec<HSTRING> =
+                                kana_names.iter().map(|s| HSTRING::from(s.as_str())).collect();
+                            let kana_ptrs: Vec<*const u16> =
+                                kana_hstrings.iter().map(|h| h.as_ptr()).collect();
+                            let kana_ranges = [
+                                DWRITE_UNICODE_RANGE { first: 0x3040, last: 0x30FF },
+                                DWRITE_UNICODE_RANGE { first: 0x31F0, last: 0x31FF },
+                                DWRITE_UNICODE_RANGE { first: 0xFF65, last: 0xFF9F },
+                            ];
+                            let _ = fb_builder.AddMapping(
+                                &kana_ranges,
+                                &kana_ptrs,
+                                None::<&IDWriteFontCollection>,
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                1.0,
+                            );
+
+                            // Korean Hangul: append Malgun Gothic if present after Pan-CJK fonts
+                            let mut kr_names = lyrics_cjk_fallback_chain.clone();
+                            kr_names.push("Malgun Gothic".to_string());
+                            let kr_hstrings: Vec<HSTRING> =
+                                kr_names.iter().map(|s| HSTRING::from(s.as_str())).collect();
+                            let kr_ptrs: Vec<*const u16> =
+                                kr_hstrings.iter().map(|h| h.as_ptr()).collect();
+                            let hangul_ranges = [
+                                DWRITE_UNICODE_RANGE { first: 0x1100, last: 0x11FF },
+                                DWRITE_UNICODE_RANGE { first: 0x3130, last: 0x318F },
+                                DWRITE_UNICODE_RANGE { first: 0xA960, last: 0xA97F },
+                                DWRITE_UNICODE_RANGE { first: 0xAC00, last: 0xD7FF },
+                            ];
+                            let _ = fb_builder.AddMapping(
+                                &hangul_ranges,
+                                &kr_ptrs,
+                                None::<&IDWriteFontCollection>,
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                1.0,
+                            );
+
+                            if let Some(ref sys_fb) = system_font_fallback {
+                                let _ = fb_builder.AddMappings(sys_fb);
+                            }
+                            lyrics_font_fallback = fb_builder.CreateFontFallback().ok();
+                        }
+                    }
+                }
                 if let Ok(factory5) = dwrite.cast::<IDWriteFactory5>() {
                     if let Ok(mem_loader) = factory5.CreateInMemoryFontFileLoader() {
                         if dwrite.RegisterFontFileLoader(&mem_loader).is_ok() {
@@ -1894,6 +2370,7 @@ impl D2DRenderer {
                 mf_dxgi_device_manager,
                 mf_dxgi_reset_token,
                 dxgi_device,
+                dxgi_adapter3,
                 d2d_device,
                 gpu_staging_dirty: false,
                 dc,
@@ -1908,6 +2385,8 @@ impl D2DRenderer {
                 dwrite,
                 custom_font_collection,
                 system_font_fallback,
+                lyrics_font_fallback,
+                lyrics_cjk_fallback_chain,
                 mono_typography,
                 bundled_inter_family,
                 bundled_inter_loaded,
@@ -2023,6 +2502,9 @@ impl D2DRenderer {
                 glass_cache_top_x_span_count: 0,
                 glass_cache_bot_x_span_px: None,
                 frame_stats: std::cell::Cell::new(RenderFrameStats::default()),
+                total_d2d_end_draw_errors: std::cell::Cell::new(0),
+                glass_refraction_blend: 1.0,
+                lyrics_latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
                 glass_disp_maps: IndexLru::with_capacity(32),
                 glass_anim_states: std::cell::RefCell::new(HashMap::new()),
                 last_glass_surface_rects: std::cell::RefCell::new(Vec::with_capacity(24)),
@@ -2039,6 +2521,8 @@ impl D2DRenderer {
                 mesh_aurora_bake_seq: 0,
                 fade_mask_key: None,
                 fade_mask_brush: None,
+                marquee_mask_key: None,
+                marquee_mask_brush: None,
                 motion_textures: HashMap::new(),
                 motion_lru_clock: 0,
                 waterfall_bmp: None,
@@ -2053,6 +2537,7 @@ impl D2DRenderer {
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
                 lyrics_unit_layout_cache: IndexLru::with_capacity(256),
+                marquee_layout_cache: IndexLru::with_capacity(32),
                 thumb_cache: HashMap::new(),
                 hero_cache: HashMap::new(),
                 art_lru_clock: Cell::new(0),
@@ -2146,6 +2631,11 @@ impl D2DRenderer {
     }
 
     fn resume_dirty_clip(&self) {
+        // Restore dirty clip ONLY when returning to the main window backbuffer (never onto an
+        // offscreen lyrics transition sheet or when no backbuffer target is bound).
+        if self.in_lyrics_transition_sheet || self.target_bitmap.is_none() {
+            return;
+        }
         let mut ds = self.dirty_state.borrow_mut();
         if !ds.active_dirty_clip_pushed {
             if let Some(clip_px) = ds.active_dirty_clip_px {
@@ -2175,12 +2665,95 @@ impl D2DRenderer {
         self.frame_stats.get()
     }
 
+    /// Lifetime cumulative `ID2D1DeviceContext::EndDraw` error count across this renderer instance
+    /// (never cleared by per-frame stat resets).
+    pub fn total_d2d_end_draw_errors(&self) -> u64 {
+        self.total_d2d_end_draw_errors.get()
+    }
+
     pub fn reset_frame_stats(&mut self) {
         self.frame_stats.set(RenderFrameStats::default());
     }
 
     pub fn lyrics_aurora_bake_seq(&self) -> u64 {
         self.mesh_aurora_bake_seq
+    }
+
+    /// Pre-frame check matching `draw_lyrics_artwork_mesh_bg` so callers deciding `Present1`
+    /// partial dirty rects BEFORE `begin_draw_dirty` never clip an upcoming 30 Hz aurora rebake.
+    pub fn will_lyrics_aurora_rebake(&self, artwork_key: Option<&str>, free_blur: bool) -> bool {
+        if self.target_bitmap.is_none() || self.mesh_blur_effect.is_none() {
+            return true;
+        }
+        let Some(k) = artwork_key else {
+            return true;
+        };
+        let stem = crate::am_api::artwork_canonical_stem(k);
+        if !self.hero_cache.contains_key(&stem) && !self.thumb_cache.contains_key(&stem) {
+            return true;
+        }
+        if self.lyrics_mesh_bmp.is_none() || self.lyrics_mesh_out_bmp.is_none() {
+            return true;
+        }
+        if self.mesh_last_art_stem != stem || self.mesh_last_free_blur != free_blur {
+            return true;
+        }
+        self.mesh_last_bake_at
+            .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
+            .unwrap_or(true)
+    }
+
+    /// Sets adaptive Liquid Glass refraction blend alpha (`1.0` = full live optical refraction,
+    /// `0.0` = lightweight frosted translucent fallback skipping snapshot/blur/displacement).
+    pub fn set_glass_refraction_blend(&mut self, alpha: f32) {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let was_off = self.glass_refraction_blend <= 0.01;
+        let is_off = a <= 0.01;
+        self.glass_refraction_blend = a;
+        if is_off && !was_off {
+            self.invalidate_glass_snapshot_cache();
+        }
+    }
+
+    #[inline]
+    pub fn glass_refraction_blend(&self) -> f32 {
+        self.glass_refraction_blend
+    }
+
+    /// Sets the active 3-tier English/Latin lyrics letter spacing mode and invalidates
+    /// cached lyrics unit layouts & blurred line bitmaps if the mode changed.
+    pub fn set_lyrics_latin_letter_spacing(&mut self, spacing: LyricsLatinLetterSpacing) {
+        if self.lyrics_latin_letter_spacing != spacing {
+            self.lyrics_latin_letter_spacing = spacing;
+            self.clear_lyrics_line_cache();
+        }
+    }
+
+    #[inline]
+    pub fn lyrics_latin_letter_spacing(&self) -> LyricsLatinLetterSpacing {
+        self.lyrics_latin_letter_spacing
+    }
+
+    /// Queries local GPU VRAM utilization (`CurrentUsage * 100 / Budget`, clamped `0..=100`)
+    /// via `IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`.
+    /// Returns `None` cleanly on unsupported adapters or query failure without ever panicking.
+    pub fn query_vram_usage_pct(&self) -> Option<u8> {
+        let adapter3 = self.dxgi_adapter3.as_ref()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()?;
+        }
+        if info.Budget == 0 {
+            return None;
+        }
+        let pct = info.CurrentUsage.saturating_mul(100) / info.Budget;
+        Some(pct.min(100) as u8)
     }
 
     pub fn glass_snapshot_write_gen(&self) -> u64 {
@@ -2375,6 +2948,7 @@ impl D2DRenderer {
         self.invalidate_glass_snapshot_cache();
         self.unbind_glass_effect_inputs();
         self.invalidate_dirty_history_full();
+        self.in_lyrics_transition_sheet = false;
         self.backbuffer_rotated_after_present.set(false);
         unsafe {
             self.dc.SetTarget(None);
@@ -2426,9 +3000,12 @@ impl D2DRenderer {
             self.invalidate_glass_snapshot_cache();
             self.clear_lyrics_line_cache();
             self.text_layout_cache.clear();
+            self.marquee_layout_cache.clear();
             self.corner_cutout_geom = None;
             self.fade_mask_key = None;
             self.fade_mask_brush = None;
+            self.marquee_mask_key = None;
+            self.marquee_mask_brush = None;
             self.glass_capture_bmp = None;
             self.glass_cap_w = 0;
             self.glass_cap_h = 0;
@@ -2793,10 +3370,14 @@ impl D2DRenderer {
 
             let hr_end = self.dc.EndDraw(None, None);
             self.dc_flush_seq.set(self.dc_flush_seq.get().wrapping_add(1));
-            if hr_end.is_ok() {
-                if let Some(cap_path) = self.pending_capture_path.take() {
-                    let _ = self.save_backbuffer_to_png(&cap_path);
-                }
+            if hr_end.is_err() {
+                self.bump_stat(|st| st.d2d_end_draw_errors = st.d2d_end_draw_errors.saturating_add(1));
+                self.total_d2d_end_draw_errors
+                    .set(self.total_d2d_end_draw_errors.get().saturating_add(1));
+                self.in_lyrics_transition_sheet = false;
+                self.invalidate_dirty_history_full();
+            } else if let Some(cap_path) = self.pending_capture_path.take() {
+                let _ = self.save_backbuffer_to_png(&cap_path);
             }
             self.glass_snapshot_active = false;
             self.glass_snapshot_strip_mode = false;
@@ -2827,7 +3408,12 @@ impl D2DRenderer {
             };
 
             let clamped_sync = sync_interval.min(4);
-            let hr_pres = if hr_end.is_ok() && !present_rects.is_empty() {
+            let hr_pres = if hr_end.is_err() {
+                // NEVER call Present1 / Present on a corrupted/aborted Direct2D backbuffer:
+                // keep the previous valid frontbuffer visible, dirty history is invalidated,
+                // and `recreate_backbuffer_target()` below recovers cleanly for the next frame.
+                None
+            } else if !present_rects.is_empty() {
                 let mut dxgi_rects: Vec<RECT> = present_rects
                     .drain(..)
                     .map(|r| RECT {
@@ -2848,7 +3434,7 @@ impl D2DRenderer {
                     .Present1(clamped_sync, DXGI_PRESENT(0), &params);
                 if hr1.is_ok() {
                     self.bump_stat(|st| st.present1_dirty_frames += 1);
-                    hr1
+                    Some(hr1)
                 } else {
                     crate::logger::warn(
                         "d2d",
@@ -2861,16 +3447,16 @@ impl D2DRenderer {
                     if hr_fb.is_ok() {
                         self.bump_stat(|st| st.present_full_frames += 1);
                     }
-                    hr_fb
+                    Some(hr_fb)
                 }
             } else {
                 let hr_full = self.swap_chain.Present(clamped_sync, DXGI_PRESENT(0));
                 if hr_full.is_ok() {
                     self.bump_stat(|st| st.present_full_frames += 1);
                 }
-                hr_full
+                Some(hr_full)
             };
-            if hr_end.is_ok() && hr_pres.is_ok() {
+            if hr_end.is_ok() && hr_pres.as_ref().is_some_and(|h| h.is_ok()) {
                 self.backbuffer_rotated_after_present.set(true);
             }
             if self.needs_dcomp_commit {
@@ -2879,7 +3465,7 @@ impl D2DRenderer {
                     let _ = dcomp.Commit();
                 }
             }
-            if hr_end.is_err() || hr_pres.is_err() {
+            if hr_end.is_err() || hr_pres.as_ref().is_some_and(|h| h.is_err()) {
                 crate::logger::warn(
                     "d2d",
                     &format!(
@@ -4090,7 +4676,9 @@ impl D2DRenderer {
             );
         }
 
-        // 2. Crystal-Clear iPadOS 26 Translucent Optical Body (alpha ~0.20..0.28 on floating buttons!)
+        // 2. Crystal-Clear iPadOS 26 Translucent Optical Body (alpha ~0.20..0.28 on floating buttons;
+        //    smoothly intensifies into frosted translucent body when `glass_refraction_blend < 1.0`!)
+        let frost_t = (1.0 - self.glass_refraction_blend).clamp(0.0, 1.0);
         let (c_top, c_bot, rim_op, dark_sep) = match variant {
             GlassBtnVariant::ProminentLight => {
                 let boost = hover_t * 0.04;
@@ -4102,21 +4690,23 @@ impl D2DRenderer {
                 )
             }
             GlassBtnVariant::Tinted(tint) => {
-                let h_add = hover_t * 0.10;
+                let h_add = hover_t * 0.10 + frost_t * 0.14;
                 let top_c = tint
                     .lerp(Color::rgb(255, 255, 255), 0.10 + hover_t * 0.10)
-                    .with_alpha((0.58 + h_add).min(0.82));
+                    .with_alpha((0.58 + h_add).min(0.88));
                 let bot_c = tint
                     .lerp(Color::rgb(10, 10, 14), 0.10)
-                    .with_alpha((0.66 + h_add).min(0.86));
+                    .with_alpha((0.66 + h_add).min(0.92));
                 (top_c, bot_c, 1.05, 0.24)
             }
             GlassBtnVariant::Regular => {
-                if !draw_shadow {
-                    // Standalone floating crystal button (e.g. top-bar controls) — truly transparent!
+                if !draw_shadow || frost_t > 0.005 {
+                    // Standalone floating crystal button -> gracefully frosts over during 250ms blend!
+                    let top_a = (0.21 + hover_t * 0.06) + frost_t * 0.44;
+                    let bot_a = (0.27 + hover_t * 0.06) + frost_t * 0.47;
                     (
-                        Color::rgba(18, 20, 26, 0.21 + hover_t * 0.06),
-                        Color::rgba(12, 14, 20, 0.27 + hover_t * 0.06),
+                        Color::rgba(22, 24, 30, top_a.min(0.82)),
+                        Color::rgba(14, 16, 22, bot_a.min(0.88)),
                         1.05,
                         0.28,
                     )
@@ -4131,9 +4721,11 @@ impl D2DRenderer {
             }
             GlassBtnVariant::Subtle => {
                 if !draw_shadow {
+                    let top_a = (0.19 + hover_t * 0.06) + frost_t * 0.42;
+                    let bot_a = (0.25 + hover_t * 0.06) + frost_t * 0.45;
                     (
-                        Color::rgba(18, 20, 26, 0.19 + hover_t * 0.06),
-                        Color::rgba(12, 14, 20, 0.25 + hover_t * 0.06),
+                        Color::rgba(22, 24, 30, top_a.min(0.78)),
+                        Color::rgba(14, 16, 22, bot_a.min(0.84)),
                         0.95,
                         0.26,
                     )
@@ -4194,7 +4786,8 @@ impl D2DRenderer {
     ) {
         let mut used_live_backdrop = false;
         let mut anim_sample = None;
-        if !reduce_transparency && rect.w > 2.0 && rect.h > 2.0 {
+        if !reduce_transparency && self.glass_refraction_blend > 0.01 && rect.w > 2.0 && rect.h > 2.0
+        {
             let anim = self.sample_glass_anim(rect, hovered, pressed, mouse_pos);
             let (scale, hover_t, press_t, _) = anim;
             anim_sample = Some(anim);
@@ -4550,6 +5143,7 @@ impl D2DRenderer {
         self.glass_effect_cursor = 0;
         self.glass_effect_overflow_used = false;
         if reduce_transparency
+            || self.glass_refraction_blend <= 0.01
             || self.blur_effect.is_none()
             || self.width_px < 4
             || self.height_px < 4
@@ -5624,6 +6218,10 @@ impl D2DRenderer {
         if rect.w <= 2.0 || rect.h <= 2.0 || self.blur_effect.is_none() {
             return false;
         }
+        let blend = self.glass_refraction_blend.clamp(0.0, 1.0);
+        if blend <= 0.01 {
+            return false;
+        }
         if self.width_px < 4 || self.height_px < 4 {
             return false;
         }
@@ -5648,7 +6246,7 @@ impl D2DRenderer {
                     r: vib_ch(solid_bg.r),
                     g: vib_ch(solid_bg.g),
                     b: vib_ch(solid_bg.b),
-                    a: solid_bg.a,
+                    a: solid_bg.a * blend,
                 };
                 if rad >= rect.w.min(rect.h) * 0.49 && (rect.w - rect.h).abs() < 2.0 {
                     self.fill_circle(rect.center_x(), rect.center_y(), rect.w * 0.5, vib_col);
@@ -6039,7 +6637,7 @@ impl D2DRenderer {
                 };
                 let xf_bytes = mat3x2_bytes(map_xf);
                 let bezel_w_dip = (rect.w.min(rect.h) * 0.24).clamp(6.0, 20.0);
-                let max_deflect_px = (bezel_w_dip * 0.90).clamp(5.5, 16.0) * s;
+                let max_deflect_px = (bezel_w_dip * 0.90).clamp(5.5, 16.0) * s * blend;
                 let disp_scale_px = max_deflect_px * 2.0;
                 let scale_bytes = disp_scale_px.to_le_bytes();
 
@@ -6191,6 +6789,7 @@ impl D2DRenderer {
                 img_brush.SetExtendModeX(D2D1_EXTEND_MODE_CLAMP);
                 img_brush.SetExtendModeY(D2D1_EXTEND_MODE_CLAMP);
                 img_brush.SetInterpolationMode(D2D1_INTERPOLATION_MODE_LINEAR);
+                img_brush.SetOpacity(blend);
                 img_brush.SetTransform(&Matrix3x2::translation(rx_px, ry_px));
                 if rad_px >= rw_px.min(rh_px) * 0.49 && (rw_px - rh_px).abs() < 2.0 {
                     let el_px = D2D1_ELLIPSE {
@@ -6208,7 +6807,7 @@ impl D2DRenderer {
                     geometricMask: std::mem::ManuallyDrop::new(Some(outer_geom.cast().unwrap())),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                     maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
+                    opacity: blend,
                     opacityBrush: std::mem::ManuallyDrop::new(None),
                     layerOptions: D2D1_LAYER_OPTIONS1_NONE,
                 };
@@ -6268,7 +6867,12 @@ impl D2DRenderer {
             return;
         }
 
-        let refracted_drawn = self.draw_liquid_glass_backdrop_only(rect, rad, sigma, 1.0, false);
+        let blend = self.glass_refraction_blend.clamp(0.0, 1.0);
+        let refracted_drawn = if blend > 0.01 {
+            self.draw_liquid_glass_backdrop_only(rect, rad, sigma, 1.0, false)
+        } else {
+            false
+        };
         if refracted_drawn {
             self.record_live_glass_rect(rect);
             if rad > 2.0 {
@@ -6276,12 +6880,26 @@ impl D2DRenderer {
             }
         }
 
+        // Frosted translucent fallback target used smoothly during 250ms adaptive degradation (`blend -> 0.0`)
+        let frost_top = tint
+            .lerp(Color::rgb(24, 26, 34), 0.45)
+            .with_alpha(tint.a.clamp(0.68, 0.84));
+        let frost_bot = tint
+            .lerp(Color::rgb(14, 16, 22), 0.45)
+            .with_alpha((tint.a + 0.10).clamp(0.76, 0.90));
+
         if refracted_drawn {
             // Crystal-clear iPadOS 26 translucent glaze: honors restrained `tint.a` (~0.16..0.24
             // for MiniPlayer pill, ~0.40..0.46 for context menus/popovers, ~0.78 for modals)
             let base_a = tint.a.clamp(0.15, 0.78);
-            let top_glaze = tint.with_alpha((base_a * 0.82).clamp(0.12, 0.70));
-            let bot_glaze = tint.with_alpha((base_a * 1.12).clamp(0.18, 0.82));
+            let crystal_top = tint.with_alpha((base_a * 0.82).clamp(0.12, 0.70));
+            let crystal_bot = tint.with_alpha((base_a * 1.12).clamp(0.18, 0.82));
+            let (top_glaze, bot_glaze) = if blend >= 0.995 {
+                (crystal_top, crystal_bot)
+            } else {
+                let t = 1.0 - blend;
+                (crystal_top.lerp(frost_top, t), crystal_bot.lerp(frost_bot, t))
+            };
             self.fill_linear_gradient_rect(
                 rect,
                 rad,
@@ -6291,6 +6909,25 @@ impl D2DRenderer {
                 rect.bottom(),
                 top_glaze,
                 bot_glaze,
+            );
+        } else if blend <= 0.01 {
+            // Lightweight frosted translucent fallback (zero snapshot/blur/displacement GPU cost!)
+            if rad > 2.0 {
+                self.fill_rounded_rect(
+                    RectF::new(rect.x - 1.0, rect.y + 3.0, rect.w + 2.0, rect.h + 2.0),
+                    (rad + 1.0).min(rect.h * 0.5 + 1.0),
+                    Color::rgba(0, 0, 0, 0.22),
+                );
+            }
+            self.fill_linear_gradient_rect(
+                rect,
+                rad,
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.bottom(),
+                frost_top,
+                frost_bot,
             );
         } else {
             self.fill_rounded_rect(rect, rad, Theme::GLASS_OPAQUE_FALLBACK);
@@ -6358,6 +6995,11 @@ impl D2DRenderer {
         true
     }
 
+    /// Active resolved CJK fallback font chain for lyrics (empty only if no preferred system CJK fonts exist).
+    pub fn lyrics_cjk_fallback_chain(&self) -> &[String] {
+        &self.lyrics_cjk_fallback_chain
+    }
+
     fn get_or_create_format(
         &mut self,
         size: f32,
@@ -6367,6 +7009,20 @@ impl D2DRenderer {
         wrap: bool,
         mono: bool,
     ) -> Option<(IDWriteTextFormat, IDWriteInlineObject)> {
+        self.get_or_create_format_ex(size, weight, align, vcenter, wrap, mono, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_create_format_ex(
+        &mut self,
+        size: f32,
+        weight: u16,
+        align: TextAlign,
+        vcenter: bool,
+        wrap: bool,
+        mono: bool,
+        lyrics_cjk: bool,
+    ) -> Option<(IDWriteTextFormat, IDWriteInlineObject)> {
         let key = FontKey {
             size_tenths: (size * 10.0).round().clamp(60.0, 1200.0) as u16,
             weight,
@@ -6374,6 +7030,7 @@ impl D2DRenderer {
             vcenter,
             wrap,
             mono,
+            lyrics_cjk,
         };
         if let (Some(fmt), Some(ell)) = (self.font_cache.get(&key), self.ellipsis_cache.get(&key)) {
             return Some((fmt.clone(), ell.clone()));
@@ -6422,10 +7079,18 @@ impl D2DRenderer {
                 })
                 .ok()?;
 
-            // Guarantee seamless Windows CJK / Emoji fallback alongside our merged Inter font collection
-            if let Some(ref sys_fb) = self.system_font_fallback {
+            // Guarantee seamless Windows CJK / Emoji fallback alongside our merged Inter font collection.
+            // For synced lyrics (`lyrics_cjk == true`), bind the prioritized clean CJK sans-serif fallback chain!
+            let fallback_opt = if lyrics_cjk {
+                self.lyrics_font_fallback
+                    .as_ref()
+                    .or(self.system_font_fallback.as_ref())
+            } else {
+                self.system_font_fallback.as_ref()
+            };
+            if let Some(fb) = fallback_opt {
                 if let Ok(fmt1) = fmt.cast::<IDWriteTextFormat1>() {
-                    let _ = fmt1.SetFontFallback(sys_fb);
+                    let _ = fmt1.SetFontFallback(fb);
                 }
             }
             // Enable automatic optical sizing (`opsz` 14..32) on Inter Variable across UI labels & large titles
@@ -6744,6 +7409,255 @@ impl D2DRenderer {
         }
     }
 
+    fn get_or_create_marquee_layout(
+        &mut self,
+        text: &str,
+        size: f32,
+        weight: u16,
+        vcenter: bool,
+        box_h: f32,
+    ) -> Option<(IDWriteTextLayout, f32)> {
+        if text.is_empty() {
+            return None;
+        }
+        let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
+        let h_q = (box_h.max(8.0) * 2.0).round().clamp(16.0, 8000.0) as u32;
+        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in text.as_bytes() {
+            h64 ^= b as u64;
+            h64 = h64.wrapping_mul(0x0100_0000_01b3);
+        }
+        let meta: u64 = ((size_tenths as u64) << 48)
+            | ((weight as u64) << 32)
+            | ((h_q as u64) << 1)
+            | (vcenter as u64);
+        h64 ^= meta;
+        h64 = h64.wrapping_mul(0x0100_0000_01b3);
+
+        if let Some(hit) = self.marquee_layout_cache.get_touch(&h64) {
+            return Some(hit.clone());
+        }
+
+        let (fmt, _) =
+            self.get_or_create_format(size, weight, TextAlign::Left, vcenter, false, false)?;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            // Wide maxWidth prevents ellipsis trimming so we capture the full untruncated width!
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&utf16, &fmt, 16_384.0, (h_q as f32) * 0.5)
+                .ok()?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let text_w = if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace.max(metrics.width).max(0.0)
+            } else {
+                0.0
+            };
+            let entry = (layout, text_w);
+            self.marquee_layout_cache.insert(h64, entry.clone(), 32);
+            Some(entry)
+        }
+    }
+
+    /// Measures exact untruncated DirectWrite single-line text width (in DIPs), cached for marquee use.
+    pub fn measure_single_line_text_width(
+        &mut self,
+        text: &str,
+        size: f32,
+        weight: u16,
+    ) -> f32 {
+        self.get_or_create_marquee_layout(text, size, weight, true, (size + 12.0).max(20.0))
+            .map(|(_, w)| w)
+            .unwrap_or(0.0)
+    }
+
+    /// Renders a single-line track title inside `rect` with seamless right-to-left marquee scrolling
+    /// and smooth horizontal edge alpha gradient (`ID2D1Layer` + linear-gradient `opacityBrush`)
+    /// whenever the measured DirectWrite width overflows `rect.w`.
+    ///
+    /// - When the text fits inside `rect.w`: draws normally with zero layer/mask overhead, returns `false`.
+    /// - When overflowing: scrolls smoothly right-to-left (`30 DIP/s`, `44 DIP` gap) and rests at
+    ///   `offset == 0.0` for `3.0s` after every full revolution.
+    /// - Returns `true` ONLY while actively scrolling (returns `false` when fitting, `reduce_motion`,
+    ///   or resting during the 3-second pause).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_marquee_text(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        weight: u16,
+        color: Color,
+        vcenter: bool,
+        elapsed_sec: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        if text.is_empty() || rect.w <= 2.0 || rect.h <= 2.0 || color.a <= 0.001 {
+            return false;
+        }
+        let Some((layout, text_w)) =
+            self.get_or_create_marquee_layout(text, size, weight, vcenter, rect.h)
+        else {
+            return false;
+        };
+
+        let on_live_glass = color.a > 0.45
+            && (color.r + color.g + color.b) > 1.75
+            && self.is_point_on_live_glass(rect.center_x(), rect.center_y());
+
+        // Static fast-path when title fits comfortably inside `rect.w` (no scroll, no edge fade)
+        if text_w <= rect.w + 0.5 {
+            self.push_clip(rect);
+            unsafe {
+                if on_live_glass {
+                    let sh_brush = self.brush(Color::rgba(0, 0, 0, 0.42 * color.a));
+                    self.dc.DrawTextLayout(
+                        pt2(rect.x, rect.y + 1.0),
+                        &layout,
+                        sh_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+                let brush = self.brush(color);
+                self.dc.DrawTextLayout(
+                    pt2(rect.x, rect.y),
+                    &layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+            self.pop_clip();
+            return false;
+        }
+
+        let (offset, is_scrolling) = if reduce_motion {
+            (0.0, false)
+        } else {
+            eval_marquee_scroll(
+                elapsed_sec,
+                text_w,
+                rect.w,
+                MARQUEE_DEFAULT_SPEED_DIP_S,
+                MARQUEE_DEFAULT_GAP_DIP,
+                MARQUEE_DEFAULT_PAUSE_SEC,
+            )
+        };
+        let (left_fade, right_fade) = eval_marquee_edge_fades(
+            offset,
+            text_w,
+            rect.w,
+            MARQUEE_DEFAULT_GAP_DIP,
+            MARQUEE_EDGE_FADE_DIP,
+        );
+
+        let mask_key = (
+            (rect.x * 2.0).round() as i32,
+            (rect.y * 2.0).round() as i32,
+            (rect.w * 2.0).round() as i32,
+            (left_fade * 2.0).round() as i32,
+            (right_fade * 2.0).round() as i32,
+        );
+
+        let pushed_layer = unsafe {
+            if self.marquee_mask_key != Some(mask_key) || self.marquee_mask_brush.is_none() {
+                let lf = (left_fade / rect.w).clamp(0.0, 0.42);
+                let rf = (right_fade / rect.w).clamp(0.0, 0.42);
+                let p1 = lf.max(0.001);
+                let p2 = (1.0 - rf).clamp(p1 + 0.01, 0.999);
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: if lf > 0.002 { 0.0 } else { 1.0 },
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: p1,
+                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: p2,
+                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: if rf > 0.002 { 0.0 } else { 1.0 },
+                        },
+                    },
+                ];
+                if let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: pt2(rect.x, rect.y),
+                        endPoint: pt2(rect.right(), rect.y),
+                    };
+                    if let Ok(mb) = self.dc.CreateLinearGradientBrush(&props, None, &coll) {
+                        self.marquee_mask_brush = Some(mb);
+                        self.marquee_mask_key = Some(mask_key);
+                    }
+                }
+            }
+            if let Some(ref mask_brush) = self.marquee_mask_brush {
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: to_d2d_rect(rect),
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush.cast().unwrap())),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.dc.PushLayer(&layer_params, None);
+                let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+                true
+            } else {
+                self.push_clip(rect);
+                false
+            }
+        };
+
+        let loop_span = text_w + MARQUEE_DEFAULT_GAP_DIP;
+        let x1 = rect.x - offset;
+        let x2 = x1 + loop_span;
+        let opts = D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        unsafe {
+            if on_live_glass {
+                let sh_brush = self.brush(Color::rgba(0, 0, 0, 0.42 * color.a));
+                self.dc
+                    .DrawTextLayout(pt2(x1, rect.y + 1.0), &layout, sh_brush, opts);
+                if x2 < rect.right() + 2.0 {
+                    self.dc
+                        .DrawTextLayout(pt2(x2, rect.y + 1.0), &layout, sh_brush, opts);
+                }
+            }
+            let brush = self.brush(color);
+            self.dc
+                .DrawTextLayout(pt2(x1, rect.y), &layout, brush, opts);
+            if x2 < rect.right() + 2.0 {
+                self.dc
+                    .DrawTextLayout(pt2(x2, rect.y), &layout, brush, opts);
+            }
+        }
+
+        if pushed_layer {
+            self.pop_layer();
+        } else {
+            self.pop_clip();
+        }
+        is_scrolling
+    }
+
     pub fn create_lyrics_text_layout(
         &mut self,
         text: &str,
@@ -6752,16 +7666,107 @@ impl D2DRenderer {
         max_width: f32,
         align: TextAlign,
     ) -> Option<(IDWriteTextLayout, f32)> {
-        let (fmt, _) = self.get_or_create_format(font_size, weight, align, false, true, false)?;
+        let spacing = self.lyrics_latin_letter_spacing;
+        self.create_lyrics_text_layout_with_spacing(
+            text, font_size, weight, max_width, align, spacing,
+        )
+    }
+
+    pub fn create_lyrics_text_layout_with_spacing(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: u16,
+        max_width: f32,
+        align: TextAlign,
+        latin_spacing: LyricsLatinLetterSpacing,
+    ) -> Option<(IDWriteTextLayout, f32)> {
+        let (fmt, _) =
+            self.get_or_create_format_ex(font_size, weight, align, false, true, false, true)?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
+        let has_any_cjk = text.chars().any(crate::lyrics::is_cjk_char);
+        let cjk_size = (font_size * LYRICS_CJK_SIZE_SCALE).clamp(font_size, 72.0);
+        let cjk_weight = if weight >= 650 {
+            LYRICS_CJK_FONT_WEIGHT
+        } else {
+            weight.min(LYRICS_CJK_FONT_WEIGHT)
+        };
+        let spacing_runs = compute_latin_spacing_runs(text, font_size, latin_spacing);
         unsafe {
             let layout = self
                 .dwrite
                 .CreateTextLayout(&utf16, &fmt, max_width.max(40.0), 2400.0)
                 .ok()?;
+            if has_any_cjk && !utf16.is_empty() {
+                let has_latin_alnum = text
+                    .chars()
+                    .any(|c| c.is_alphanumeric() && !crate::lyrics::is_cjk_char(c));
+                if !has_latin_alnum {
+                    let full_range = DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: utf16.len() as u32,
+                    };
+                    let _ = layout
+                        .SetFontWeight(DWRITE_FONT_WEIGHT(cjk_weight as i32), full_range);
+                    let _ = layout.SetFontSize(cjk_size, full_range);
+                } else {
+                    // Mixed CJK + Latin line: keep Latin in crisp bundled Inter (`weight` / `font_size`)
+                    // while styling CJK ideographs/kana/hangul/CJK-punctuation in clean Medium (`500`) at +14% scale!
+                    let mut u16_pos = 0u32;
+                    let mut run_start: Option<u32> = None;
+                    let mut run_len = 0u32;
+                    for ch in text.chars() {
+                        let ch_u16 = ch.len_utf16() as u32;
+                        if is_cjk_lyrics_glyph(ch) {
+                            if run_start.is_none() {
+                                run_start = Some(u16_pos);
+                                run_len = ch_u16;
+                            } else {
+                                run_len += ch_u16;
+                            }
+                        } else if let Some(rs) = run_start.take() {
+                            let rng = DWRITE_TEXT_RANGE {
+                                startPosition: rs,
+                                length: run_len,
+                            };
+                            let _ = layout
+                                .SetFontWeight(DWRITE_FONT_WEIGHT(cjk_weight as i32), rng);
+                            let _ = layout.SetFontSize(cjk_size, rng);
+                            run_len = 0;
+                        }
+                        u16_pos += ch_u16;
+                    }
+                    if let Some(rs) = run_start {
+                        let rng = DWRITE_TEXT_RANGE {
+                            startPosition: rs,
+                            length: run_len,
+                        };
+                        let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(cjk_weight as i32), rng);
+                        let _ = layout.SetFontSize(cjk_size, rng);
+                    }
+                }
+            }
+            // Apply 3-tier optical English letter spacing strictly to non-CJK Latin UTF-16 runs
+            // BEFORE measuring metrics / HitTestTextRange so sweep & per-char float align 1:1!
+            if !spacing_runs.is_empty() {
+                if let Ok(layout1) = layout.cast::<IDWriteTextLayout1>() {
+                    for (start, len, trailing) in spacing_runs {
+                        let rng = DWRITE_TEXT_RANGE {
+                            startPosition: start,
+                            length: len,
+                        };
+                        let _ = layout1.SetCharacterSpacing(0.0, trailing, 0.0, rng);
+                    }
+                }
+            }
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = layout.GetMetrics(&mut metrics);
-            Some((layout, metrics.height.max(font_size * 1.18)))
+            let min_h = if has_any_cjk {
+                cjk_size * 1.22
+            } else {
+                font_size * 1.18
+            };
+            Some((layout, metrics.height.max(min_h)))
         }
     }
 
@@ -6821,6 +7826,8 @@ impl D2DRenderer {
     pub fn set_lyrics_subpixel_text_mode(&mut self, enabled: bool) {
         self.lyrics_subpixel_mode = enabled;
         unsafe {
+            self.dc
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             if enabled {
                 self.dc
                     .SetTextRenderingParams(self.lyrics_text_params.as_ref());
@@ -6843,6 +7850,7 @@ impl D2DRenderer {
             return None;
         }
         let sz_tenths = (font_size * 10.0).round().clamp(60.0, 1200.0) as u64;
+        let spacing = self.lyrics_latin_letter_spacing;
         let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in trimmed.as_bytes() {
             h64 ^= b as u64;
@@ -6850,11 +7858,19 @@ impl D2DRenderer {
         }
         h64 ^= sz_tenths << 32;
         h64 = h64.wrapping_mul(0x0100_0000_01b3);
+        h64 ^= (spacing.as_u8() as u64 + 1) << 56;
+        h64 = h64.wrapping_mul(0x0100_0000_01b3);
         if let Some(hit) = self.lyrics_unit_layout_cache.get_touch(&h64) {
             return Some(hit.clone());
         }
-        let (unit_lay, _) =
-            self.create_lyrics_text_layout(trimmed, font_size, 700, max_width, TextAlign::Left)?;
+        let (unit_lay, _) = self.create_lyrics_text_layout_with_spacing(
+            trimmed,
+            font_size,
+            700,
+            max_width,
+            TextAlign::Left,
+            spacing,
+        )?;
         let u_bounds = Self::hit_test_syllable_rects(&unit_lay, 0, trim_u16, 0.0, 0.0);
         let (ux, uy, uw) = u_bounds
             .first()
@@ -7218,7 +8234,10 @@ impl D2DRenderer {
         if self.aggressive_memory_release != enabled {
             self.aggressive_memory_release = enabled;
             if enabled {
-                self.perform_aggressive_memory_trim(true);
+                // P1-6: never stall active foreground rendering with synchronous
+                // `SetProcessWorkingSetSize` or `IDXGIDevice3::Trim()` on mode entry;
+                // perform a zero-stall lightweight cache shrink only.
+                self.trim_gpu_caches_lightweight();
             }
         }
     }
@@ -7254,6 +8273,7 @@ impl D2DRenderer {
         }
         let max_layouts = if self.aggressive_memory_release { 220 } else { 1024 };
         self.text_layout_cache.trim_to(max_layouts);
+        self.marquee_layout_cache.trim_to(16);
         if !keep_lyrics_caches {
             self.release_lyrics_gpu_surfaces();
             self.release_lyrics_transition_surfaces();
@@ -7306,6 +8326,59 @@ impl D2DRenderer {
         unsafe {
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
+    }
+
+    /// Lightweight, zero-stall GPU/LRU cache shrink safe during active playback & scrolling
+    /// (e.g. Rule B rising edge): evicts inactive/excess artwork, stale motion textures, and
+    /// secondary LRU caches WITHOUT invoking `IDXGIDevice3::Trim()`, `ID2D1Device::ClearResources()`,
+    /// or `SetProcessWorkingSetSize()`.
+    pub fn trim_gpu_caches_lightweight(&mut self) {
+        let max_thumbs = 48usize;
+        while self.thumb_cache.len() > max_thumbs {
+            if let Some(old) = self
+                .thumb_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used.get())
+                .map(|(k, _)| k.clone())
+            {
+                self.thumb_cache.remove(&old);
+            } else {
+                break;
+            }
+        }
+        let max_heroes = 4usize;
+        while self.hero_cache.len() > max_heroes {
+            if let Some(old) = self
+                .hero_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used.get())
+                .map(|(k, _)| k.clone())
+            {
+                self.hero_cache.remove(&old);
+            } else {
+                break;
+            }
+        }
+        let recent_cutoff = self.motion_lru_clock.saturating_sub(4);
+        self.motion_textures
+            .retain(|_, entry| entry.last_used_frame >= recent_cutoff);
+        self.text_layout_cache.trim_to(192);
+        self.marquee_layout_cache.trim_to(12);
+        self.lyrics_bmp_cache.trim_to(14);
+        self.lyrics_unit_layout_cache.trim_to(96);
+        self.glass_disp_maps.trim_to(8);
+        self.linear_grad_cache.borrow_mut().trim_to(16);
+        self.radial_glow_cache.borrow_mut().trim_to(16);
+        self.glass_shadow_cache.borrow_mut().trim_to(16);
+    }
+
+    /// Heavy GPU/DXGI memory trim (reserved ONLY for window minimize, route switch, or sustained
+    /// `>= 30s` idle): runs lightweight cache eviction PLUS unbinds effect inputs, releases D2D
+    /// intermediate resources, and invokes `IDXGIDevice3::Trim()`.
+    pub fn trim_gpu_memory(&mut self) {
+        self.trim_gpu_caches_lightweight();
+        self.gpu_staging_dirty = true;
+        self.trim_gpu_staging_if_dirty();
     }
 
     pub fn trim_gpu_staging_if_dirty(&mut self) {
@@ -7427,9 +8500,9 @@ impl D2DRenderer {
 
         let pad_dip = 24.0f32;
         let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
-        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 680.0);
+        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
         let px_w = ((dip_w * scale).ceil() as u32).clamp(32, 2400);
-        let px_h = ((dip_h * scale).ceil() as u32).clamp(24, 720);
+        let px_h = ((dip_h * scale).ceil() as u32).clamp(24, 880);
 
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -7462,8 +8535,11 @@ impl D2DRenderer {
                 M31: 0.0,
                 M32: 0.0,
             };
+            self.suspend_dirty_clip();
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(96.0, 96.0);
+            self.dc
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             if self.lyrics_subpixel_mode {
                 self.dc
                     .SetTextRenderingParams(self.lyrics_text_params.as_ref());
@@ -7529,6 +8605,7 @@ impl D2DRenderer {
                     .SetTextRenderingParams(self.lyrics_text_params.as_ref());
             }
             self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
 
             let max_lines = if self.aggressive_memory_release { 18 } else { 44 };
             self.lyrics_bmp_cache.insert(
@@ -7663,6 +8740,7 @@ impl D2DRenderer {
                 &border.to_le_bytes(),
             );
 
+            self.suspend_dirty_clip();
             self.dc.SetTarget(&b_bmp);
             self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&Matrix3x2::identity());
@@ -7689,6 +8767,7 @@ impl D2DRenderer {
                 self.dc.SetDpi(dpi, dpi);
             }
             self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
 
             if let Some(entry) = self.lyrics_bmp_cache.get_mut_peek(&key) {
                 entry.blurred_bmp = Some(b_bmp);
@@ -7753,10 +8832,10 @@ impl D2DRenderer {
         }
         let pad_dip = 56.0f32;
         let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2600.0);
-        let dip_h = (total_h + pad_dip * 2.0).clamp(48.0, 720.0);
+        let dip_h = (total_h + pad_dip * 2.0).clamp(48.0, 860.0);
         let scale = 1.0f32;
         let req_px_w = ((dip_w * scale).ceil() as u32).clamp(64, 2560);
-        let req_px_h = ((dip_h * scale).ceil() as u32).clamp(48, 768);
+        let req_px_h = ((dip_h * scale).ceil() as u32).clamp(48, 896);
 
         unsafe {
             let need_alloc = {
@@ -7768,7 +8847,7 @@ impl D2DRenderer {
             };
             if need_alloc {
                 let alloc_w = ((req_px_w + 127) & !127).clamp(128, 2560);
-                let alloc_h = ((req_px_h + 63) & !63).clamp(64, 768);
+                let alloc_h = ((req_px_h + 63) & !63).clamp(64, 896);
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -7815,9 +8894,15 @@ impl D2DRenderer {
             self.active_glow_slots[slot].pad_dip = pad_dip;
             self.offscreen_base_scale = scale;
 
+            if self.active_glow_slots[slot].bitmap.is_none() {
+                return None;
+            }
+            self.suspend_dirty_clip();
             let bmp_ref = self.active_glow_slots[slot].bitmap.as_ref()?;
             self.dc.SetTarget(bmp_ref);
             self.dc.SetDpi(96.0, 96.0);
+            self.dc
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             if self.lyrics_subpixel_mode {
                 self.dc
                     .SetTextRenderingParams(self.lyrics_text_params.as_ref());
@@ -7836,11 +8921,14 @@ impl D2DRenderer {
     pub fn end_active_lyrics_glow_slot(&mut self) {
         self.offscreen_base_scale = 1.0;
         unsafe {
-            if let Some(main_tgt) = self.active_draw_target() {
+            let restored = if let Some(main_tgt) = self.active_draw_target() {
                 self.dc.SetTarget(main_tgt);
                 let dpi = 96.0 * self.dpi_scale;
                 self.dc.SetDpi(dpi, dpi);
-            }
+                true
+            } else {
+                false
+            };
             if self.lyrics_subpixel_mode {
                 self.dc
                     .SetTextRenderingParams(self.lyrics_text_params.as_ref());
@@ -7849,6 +8937,9 @@ impl D2DRenderer {
                     .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
             }
             self.dc.SetTransform(&Matrix3x2::identity());
+            if restored {
+                self.resume_dirty_clip();
+            }
         }
     }
 
@@ -7922,6 +9013,7 @@ impl D2DRenderer {
 
         unsafe {
             // Flush Pass 1 glyph emission commands into `src_bmp` before sampling it in GaussianBlur!
+            self.suspend_dirty_clip();
             self.flush_dc();
             self.dc.SetTarget(baked_bmp);
             self.dc.SetDpi(96.0, 96.0);
@@ -8356,6 +9448,7 @@ impl D2DRenderer {
         };
         let main_dpi = 96.0 * self.dpi_scale;
         unsafe {
+            self.suspend_dirty_clip();
             self.dc.SetTarget(fg);
             self.dc.SetDpi(main_dpi, main_dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
@@ -8392,6 +9485,7 @@ impl D2DRenderer {
         let slide_px = slide_y_dip * self.dpi_scale;
 
         unsafe {
+            self.suspend_dirty_clip();
             let Some(ref main_tgt) = self.target_bitmap else {
                 return;
             };
@@ -8399,12 +9493,14 @@ impl D2DRenderer {
                 self.dc.SetTarget(main_tgt);
                 self.dc.SetDpi(main_dpi, main_dpi);
                 self.dc.SetTransform(&Matrix3x2::identity());
+                self.resume_dirty_clip();
                 return;
             };
             if a <= 0.004 {
                 self.dc.SetTarget(main_tgt);
                 self.dc.SetDpi(main_dpi, main_dpi);
                 self.dc.SetTransform(&Matrix3x2::identity());
+                self.resume_dirty_clip();
                 return;
             }
 
@@ -8570,6 +9666,7 @@ impl D2DRenderer {
             let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
             self.dc.SetDpi(main_dpi, main_dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
         }
     }
 
@@ -8643,6 +9740,10 @@ impl D2DRenderer {
             self.row_fx_slots[slot].used_dip_h = total_dip_h;
             self.row_fx_slots[slot].pad_dip = pad_dip;
 
+            if self.row_fx_slots[slot].bitmap.is_none() {
+                return None;
+            }
+            self.suspend_dirty_clip();
             let bmp_ref = self.row_fx_slots[slot].bitmap.as_ref()?;
             self.dc.SetTarget(bmp_ref);
             self.dc.SetDpi(dpi, dpi);
@@ -8839,6 +9940,7 @@ impl D2DRenderer {
             };
 
             if need_rebake {
+                self.suspend_dirty_clip();
                 self.dc.SetTarget(src_bmp);
                 self.dc.SetDpi(96.0, 96.0);
                 self.dc.SetTransform(&Matrix3x2::identity());
@@ -9086,6 +10188,7 @@ impl D2DRenderer {
                     self.dc.SetDpi(dpi, dpi);
                 }
                 self.dc.SetTransform(&Matrix3x2::identity());
+                self.resume_dirty_clip();
                 self.mesh_last_bake_at = Some(std::time::Instant::now());
                 self.mesh_last_art_stem = stem;
                 self.mesh_last_free_blur = free_blur;
@@ -10575,6 +11678,26 @@ impl D2DRenderer {
                     color,
                     1.40,
                 );
+            }
+            SfIcon::MinimalMode => {
+                // Crisp Apple-style compact mini-window / PiP glyph: outer frame + anchored inner mini square
+                let outer = RectF::new(cx - s * 0.58, cy - s * 0.48, s * 1.16, s * 0.96);
+                self.stroke_rounded_rect(outer, 2.2, color, 1.30);
+                let inner = RectF::new(cx - s * 0.42, cy - s * 0.30, s * 0.42, s * 0.60);
+                self.fill_rounded_rect(inner, 1.2, color.with_alpha(color.a * 0.88));
+            }
+            SfIcon::ExpandWindow => {
+                // Crisp expand-out diagonal arrows inside frame (restore from Minimal Mode to full window)
+                let outer = RectF::new(cx - s * 0.56, cy - s * 0.48, s * 1.12, s * 0.96);
+                self.stroke_rounded_rect(outer, 2.2, color, 1.25);
+                // Top-right outward arrow head + diagonal shaft
+                let x0 = cx - s * 0.22;
+                let y0 = cy + s * 0.18;
+                let x1 = cx + s * 0.28;
+                let y1 = cy - s * 0.22;
+                self.draw_line(x0, y0, x1, y1, color, 1.35);
+                self.draw_line(x1 - s * 0.24, y1, x1, y1, color, 1.35);
+                self.draw_line(x1, y1, x1, y1 + s * 0.24, color, 1.35);
             }
         }
         let _ = D2D1_BEZIER_SEGMENT::default();

@@ -109,17 +109,156 @@ impl LoggerSink {
     }
 }
 
+fn env_test_log_dir() -> Option<PathBuf> {
+    let val = std::env::var_os("AM_LIGHT_TEST_LOG_DIR")?;
+    if val.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(val))
+}
+
+fn is_test_thread_name(name: &str) -> bool {
+    name.starts_with("tests::") || name.contains("::tests::")
+}
+
+/// Detects Cargo test harness executables reliably even when `am_light_lib` itself is compiled
+/// WITHOUT `#[cfg(test)]` (e.g. `cargo test --bin AM-Light`), without false-matching production
+/// `AM-Light.exe`.
+fn is_cargo_test_exe_path(exe: &Path) -> bool {
+    let in_deps_dir = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("deps"));
+    if in_deps_dir {
+        return true;
+    }
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    if lower.starts_with("am_light-") || lower.starts_with("am_light_lib-") {
+        return true;
+    }
+    if lower.starts_with("am-light-") {
+        if let Some(suffix) = lower.rsplit('-').next() {
+            if suffix.len() >= 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_cargo_test_args() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        arg == "--test-threads"
+            || arg.starts_with("--test-threads=")
+            || arg == "--nocapture"
+            || arg == "--exact"
+            || arg == "--show-output"
+    })
+}
+
+/// Returns `true` whenever running inside unit/integration tests (lib or bin crate), so logging
+/// and panic hooks NEVER touch `%APPDATA%\AMLight\logs\`.
+pub fn is_test_sandbox_mode() -> bool {
+    if cfg!(test) || env_test_log_dir().is_some() {
+        return true;
+    }
+    if std::thread::current()
+        .name()
+        .is_some_and(is_test_thread_name)
+    {
+        return true;
+    }
+    if std::env::current_exe()
+        .ok()
+        .is_some_and(|p| is_cargo_test_exe_path(&p))
+    {
+        return true;
+    }
+    has_cargo_test_args()
+}
+
+fn test_sandbox_log_dir() -> PathBuf {
+    let dir = env_test_log_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("am_light_test_logs_{}", std::process::id())));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn production_appdata_log_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)?;
+    Some(base.join("AMLight").join("logs"))
+}
+
 pub fn log_dir() -> Option<PathBuf> {
+    if let Some(dir) = env_test_log_dir() {
+        let _ = fs::create_dir_all(&dir);
+        return Some(dir);
+    }
+    if std::thread::current()
+        .name()
+        .is_some_and(is_test_thread_name)
+    {
+        return Some(test_sandbox_log_dir());
+    }
     LOG_DIR_CACHE
         .get_or_init(|| {
-            let base = std::env::var_os("APPDATA")
-                .or_else(|| std::env::var_os("LOCALAPPDATA"))
-                .map(PathBuf::from)?;
-            let dir = base.join("AMLight").join("logs");
+            if is_test_sandbox_mode() {
+                return Some(test_sandbox_log_dir());
+            }
+            let dir = production_appdata_log_dir()?;
             let _ = fs::create_dir_all(&dir);
             Some(dir)
         })
         .clone()
+}
+
+/// Pure helper returning `true` when crash log contents contain a unit-test thread signature
+/// (e.g. `(tests::test_`), distinguishing test-polluted crash files from real user crashes.
+pub fn is_polluted_test_crash_log_content(content: &str) -> bool {
+    content.contains("(tests::test_") || content.contains("(tests::")
+}
+
+/// Deletes a polluted test `crash_latest.log` at `path` ONLY if it exists and contains a unit-test
+/// thread signature (`(tests::test_`). Real production crash logs and all other files are untouched.
+pub fn purge_polluted_test_crash_log_at(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if !is_polluted_test_crash_log_content(&text) {
+        return false;
+    }
+    if fs::remove_file(path).is_ok() {
+        if crash_log_path().as_deref() == Some(path) {
+            HAS_CRASH_LOG_CACHE.store(false, Ordering::Release);
+            CRASH_LOG_CHECKED.store(true, Ordering::Release);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Inspects `%APPDATA%\AMLight\logs\crash_latest.log` and removes ONLY that file if it was
+/// polluted by a unit test thread (`(tests::test_`), updating `HAS_CRASH_LOG_CACHE`.
+/// NEVER touches `settings_v2.json` or real non-test crash logs.
+pub fn purge_polluted_test_crash_log_in_appdata() -> bool {
+    let Some(dir) = production_appdata_log_dir() else {
+        return false;
+    };
+    let path = dir.join("crash_latest.log");
+    let removed = purge_polluted_test_crash_log_at(&path);
+    if removed && !is_test_sandbox_mode() {
+        HAS_CRASH_LOG_CACHE.store(false, Ordering::Release);
+        CRASH_LOG_CHECKED.store(true, Ordering::Release);
+    }
+    removed
 }
 
 pub fn log_file_path() -> Option<PathBuf> {
@@ -209,38 +348,44 @@ fn append_line(level: &str, tag: &str, msg: &str, force_flush: bool, sync_disk: 
     }
 }
 
-fn write_crash_report(report: &str) {
-    if let Some(p) = crash_log_path() {
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&p)
-        {
-            let _ = f.write_all(report.as_bytes());
-            let _ = f.flush();
-            let _ = f.sync_all();
+fn write_crash_report_to_dir(dir: &Path, report: &str, update_cache: bool) {
+    let crash_p = dir.join("crash_latest.log");
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&crash_p)
+    {
+        let _ = f.write_all(report.as_bytes());
+        let _ = f.flush();
+        let _ = f.sync_all();
+        if update_cache {
             HAS_CRASH_LOG_CACHE.store(true, Ordering::Release);
             CRASH_LOG_CHECKED.store(true, Ordering::Release);
         }
     }
-    if let Some(p) = log_file_path() {
-        match LOG_SINK.try_lock() {
-            Ok(mut sink) => {
-                sink.write_bytes(&p, report.as_bytes(), true, true);
-            }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                let mut sink = poisoned.into_inner();
-                sink.write_bytes(&p, report.as_bytes(), true, true);
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) {
-                    let _ = f.write_all(report.as_bytes());
-                    let _ = f.flush();
-                    let _ = f.sync_all();
-                }
+    let log_p = dir.join("amlight.log");
+    match LOG_SINK.try_lock() {
+        Ok(mut sink) => {
+            sink.write_bytes(&log_p, report.as_bytes(), true, true);
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let mut sink = poisoned.into_inner();
+            sink.write_bytes(&log_p, report.as_bytes(), true, true);
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_p) {
+                let _ = f.write_all(report.as_bytes());
+                let _ = f.flush();
+                let _ = f.sync_all();
             }
         }
+    }
+}
+
+fn write_crash_report(report: &str) {
+    if let Some(dir) = log_dir() {
+        write_crash_report_to_dir(&dir, report, true);
     }
 }
 
@@ -351,8 +496,14 @@ unsafe extern "system" fn unhandled_exception_filter(
 
 /// Initializes rolling file logger, Rust panic hook (persisting panic location & backtrace before
 /// `panic = "abort"` terminates), and Win32 `SetUnhandledExceptionFilter`.
+/// In production mode, purges any legacy unit-test-polluted `%APPDATA%\AMLight\logs\crash_latest.log`.
 pub fn init() {
     INIT_ONCE.call_once(|| {
+        if !is_test_sandbox_mode() {
+            let _ = purge_polluted_test_crash_log_in_appdata();
+            let _ = refresh_crash_log_cache();
+        }
+
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
             let thread = std::thread::current();
@@ -387,7 +538,13 @@ pub fn init() {
                 payload,
                 bt
             );
-            write_crash_report(&report);
+            // P1-5: NEVER write test-thread or test-sandbox panics into `%APPDATA%\AMLight\logs\`.
+            if is_test_thread_name(tname) || is_test_sandbox_mode() {
+                let sandbox = test_sandbox_log_dir();
+                write_crash_report_to_dir(&sandbox, &report, is_test_sandbox_mode());
+            } else {
+                write_crash_report(&report);
+            }
             prev_hook(panic_info);
         }));
 
@@ -403,6 +560,11 @@ pub fn init() {
             &format!("AM Light v{} logger initialized", env!("CARGO_PKG_VERSION")),
         );
     });
+}
+
+/// Alias for `init()`.
+pub fn init_logger() {
+    init();
 }
 
 pub fn open_logs_folder() -> Result<(), String> {

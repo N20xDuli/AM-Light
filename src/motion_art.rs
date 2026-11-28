@@ -194,12 +194,20 @@ struct WorkerSharedState {
     failed_urls: HashMap<String, Instant>,
     dxva: Option<DxvaDeviceBundle>,
     dxva_generation: u64,
+    viewport_slot_cap: Option<usize>,
     global_enabled: bool,
     shutdown: bool,
     worker_exited: bool,
 }
 
 impl WorkerSharedState {
+    #[inline]
+    fn effective_viewport_slot_cap(&self) -> usize {
+        self.viewport_slot_cap
+            .unwrap_or(MAX_VIEWPORT_SLOTS)
+            .clamp(1, MAX_VIEWPORT_SLOTS)
+    }
+
     fn next_warm_tick(&mut self) -> u64 {
         self.warm_lru_tick = self.warm_lru_tick.wrapping_add(1);
         self.warm_lru_tick
@@ -504,6 +512,42 @@ impl MotionArtManager {
         }
     }
 
+    /// Dynamically caps simultaneously active viewport-visible motion cover slots (e.g. from
+    /// Adaptive Performance Policy Rule A / PowerSaver). Pass `None` to restore `MAX_VIEWPORT_SLOTS`.
+    pub fn set_viewport_slot_cap(&self, cap: Option<usize>) {
+        let norm = cap.map(|c| c.clamp(1, MAX_VIEWPORT_SLOTS));
+        if let Ok(mut guard) = self.state.0.lock() {
+            if guard.viewport_slot_cap != norm {
+                guard.viewport_slot_cap = norm;
+                guard.last_visible_input.clear();
+                guard.last_visible_enabled = false;
+                guard.slots_version = guard.slots_version.wrapping_add(1);
+                self.state.1.notify_all();
+            }
+        }
+    }
+
+    /// Immediately evicts all warm-paused LRU motion cover snapshots (and any inactive cached
+    /// frame textures) to reclaim RAM/VRAM when triggered by aggressive memory trim / Rule B.
+    pub fn trim_warm_slots(&self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            let had_warm = !guard.warm_slots.is_empty();
+            guard.warm_slots.clear();
+            let active_keys: HashSet<String> = guard
+                .slots
+                .iter()
+                .filter(|(_, r)| r.active && !r.url.is_empty())
+                .map(|(k, _)| k.clone())
+                .collect();
+            let before_frames = guard.frames.len();
+            guard.frames.retain(|k, _| active_keys.contains(k));
+            if had_warm || guard.frames.len() != before_frames {
+                guard.slots_version = guard.slots_version.wrapping_add(1);
+                self.state.1.notify_all();
+            }
+        }
+    }
+
     pub fn slot_key_for_url(url: &str) -> String {
         format!("u_{}", hash_url_key(url.trim()))
     }
@@ -530,6 +574,7 @@ impl MotionArtManager {
         let mut stale_handles: Vec<tokio::task::AbortHandle> = Vec::new();
         if let Ok(mut guard) = self.state.0.lock() {
             let effective_active = guard.global_enabled;
+            let slot_cap = guard.effective_viewport_slot_cap();
             // Zero-allocation fast path when visible target list matches last deduplicated input
             let same_input = guard.last_visible_enabled == effective_active && {
                 let mut input_it = visible.iter().filter_map(|(raw, target_px)| {
@@ -544,7 +589,7 @@ impl MotionArtManager {
                 let mut eq = true;
                 let mut seen_count = 0usize;
                 for (cu, cd) in input_it.by_ref() {
-                    if seen_count >= MAX_VIEWPORT_SLOTS {
+                    if seen_count >= slot_cap {
                         break;
                     }
                     match prev_it.next() {
@@ -566,11 +611,11 @@ impl MotionArtManager {
                 }
             } else {
                 let mut desired: Vec<(String, String, u32)> =
-                    Vec::with_capacity(visible.len().min(MAX_VIEWPORT_SLOTS));
+                    Vec::with_capacity(visible.len().min(slot_cap));
                 let mut desired_keys: HashSet<String> =
-                    HashSet::with_capacity(visible.len().min(MAX_VIEWPORT_SLOTS));
+                    HashSet::with_capacity(visible.len().min(slot_cap));
                 let mut next_visible_input: Vec<(String, u32)> =
-                    Vec::with_capacity(visible.len().min(MAX_VIEWPORT_SLOTS));
+                    Vec::with_capacity(visible.len().min(slot_cap));
                 for (raw, target_px) in visible {
                     let clean = raw.trim();
                     if clean.is_empty() {
@@ -581,7 +626,7 @@ impl MotionArtManager {
                         let bucket = bucket_target_dim(*target_px);
                         desired.push((key, clean.to_string(), bucket));
                         next_visible_input.push((clean.to_string(), bucket));
-                        if desired.len() >= MAX_VIEWPORT_SLOTS {
+                        if desired.len() >= slot_cap {
                             break;
                         }
                     }

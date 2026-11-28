@@ -1,0 +1,1252 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/N20xDuli/AM-Light/releases/latest";
+
+/// Minimum byte length required for a valid Windows PE installer file (`MZ` header).
+pub const MIN_PE_BYTES: u64 = 64;
+
+const PENDING_MANIFEST_FILE: &str = "pending_update.json";
+const POST_UPDATE_SUMMARY_FILE: &str = "just_updated_summary.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseUpdateInfo {
+    pub version: String,
+    pub tag: String,
+    pub name: String,
+    pub notes: String,
+    pub installer_url: String,
+    pub installer_name: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdateManifest {
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub installer_path: String,
+    pub installer_name: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub downloaded_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostUpdateSummary {
+    pub version: String,
+    pub notes: String,
+    #[serde(default)]
+    pub installed_at: String,
+}
+
+// ============================================================================
+// Semver & Version Helpers
+// ============================================================================
+
+pub fn normalize_version(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .trim()
+        .to_string()
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .split('-')
+        .next()?
+        .split('+')
+        .next()?
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut parts = cleaned.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ============================================================================
+// Standard AppData / LocalAppData Paths
+// ============================================================================
+
+pub fn updates_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("AMLight").join("updates"))
+}
+
+pub fn pending_update_manifest_path() -> Option<PathBuf> {
+    updates_dir().map(|d| d.join(PENDING_MANIFEST_FILE))
+}
+
+pub fn post_update_summary_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("AMLight").join(POST_UPDATE_SUMMARY_FILE))
+}
+
+pub fn app_settings_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    for key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(key) {
+            let p = PathBuf::from(base).join("AMLight").join("settings_v2.json");
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
+}
+
+// ============================================================================
+// Zero-Dependency Pure-Rust SHA-256 (FIPS 180-4) & PE Validation
+// ============================================================================
+
+struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
+    const H_INIT: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H_INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([
+                block[off],
+                block[off + 1],
+                block[off + 2],
+                block[off + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            Self::compress_block(&mut self.state, &block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress_block(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress_block(&mut self.state, &block);
+            self.buf = [0u8; 64];
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress_block(&mut self.state, &block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("无法打开文件校验 SHA-256: {e}"))?;
+    let mut h = Sha256Hasher::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件校验 SHA-256 失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize_hex())
+}
+
+pub fn is_valid_pe_bytes(bytes: &[u8]) -> bool {
+    (bytes.len() as u64) >= MIN_PE_BYTES && bytes[0] == b'M' && bytes[1] == b'Z'
+}
+
+pub fn is_valid_pe_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < MIN_PE_BYTES {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 2];
+    f.read_exact(&mut hdr).is_ok() && hdr == *b"MZ"
+}
+
+fn normalize_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| raw.trim().strip_prefix("SHA256:"))
+        .unwrap_or(raw.trim())
+        .trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn verify_staged_installer(path: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
+    if !is_valid_pe_file(path) {
+        return Err("安装包文件不存在或不是有效的 Windows 可执行文件 (PE/MZ)".to_string());
+    }
+    if let Some(exp_raw) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+        let exp = normalize_sha256_digest(exp_raw)
+            .ok_or_else(|| "期望的 SHA-256 摘要格式无效".to_string())?;
+        let actual = sha256_file_hex(path)?;
+        if actual != exp {
+            return Err(format!(
+                "安装包 SHA-256 校验失败 (期望 {}, 实际 {})",
+                &exp[..12],
+                &actual[..12]
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// GitHub Release JSON & Checksum Parsing
+// ============================================================================
+
+fn find_hex64_in_str(s: &str) -> Option<String> {
+    for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(tok.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn mentions_non_setup_exe(line_lower: &str, installer_lower: &str) -> bool {
+    if !installer_lower.is_empty() && line_lower.contains(installer_lower) {
+        return false;
+    }
+    if line_lower.contains("am-light-setup") {
+        return false;
+    }
+    line_lower.contains("am-light.exe")
+}
+
+/// Extracts an optional 64-char SHA-256 hex digest associated with the setup installer
+/// from GitHub Release markdown notes without confusing it with `AM-Light.exe`.
+pub fn extract_installer_sha256_from_body(body: &str, installer_name: &str) -> Option<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let inst_low = installer_name.trim().to_ascii_lowercase();
+
+    // Pass 1: Same line mentions the exact installer filename.
+    if !inst_low.is_empty() {
+        for line in &lines {
+            if line.to_ascii_lowercase().contains(&inst_low) {
+                if let Some(hex) = find_hex64_in_str(line) {
+                    return Some(hex);
+                }
+            }
+        }
+        // Pass 2: Line mentions exact installer filename; SHA-256 appears within the next 4 lines.
+        for (idx, line) in lines.iter().enumerate() {
+            if line.to_ascii_lowercase().contains(&inst_low) {
+                for next in lines.iter().skip(idx + 1).take(4) {
+                    let nl = next.to_ascii_lowercase();
+                    if mentions_non_setup_exe(&nl, &inst_low) {
+                        break;
+                    }
+                    if let Some(hex) = find_hex64_in_str(next) {
+                        return Some(hex);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Line mentions `am-light-setup` (same line or within next 4 lines).
+    for (idx, line) in lines.iter().enumerate() {
+        let ll = line.to_ascii_lowercase();
+        if ll.contains("am-light-setup") {
+            if let Some(hex) = find_hex64_in_str(line) {
+                return Some(hex);
+            }
+            for next in lines.iter().skip(idx + 1).take(4) {
+                let nl = next.to_ascii_lowercase();
+                if mentions_non_setup_exe(&nl, &inst_low) {
+                    break;
+                }
+                if let Some(hex) = find_hex64_in_str(next) {
+                    return Some(hex);
+                }
+            }
+        }
+    }
+
+    // Pass 4: Fallback if body has exactly one SHA-256 line not tied to standalone AM-Light.exe.
+    let mut sha_hits: Vec<String> = Vec::new();
+    for line in &lines {
+        let ll = line.to_ascii_lowercase();
+        if (ll.contains("sha-256") || ll.contains("sha256"))
+            && !mentions_non_setup_exe(&ll, &inst_low)
+        {
+            if let Some(hex) = find_hex64_in_str(line) {
+                if !sha_hits.contains(&hex) {
+                    sha_hits.push(hex);
+                }
+            }
+        }
+    }
+    if sha_hits.len() == 1 {
+        return sha_hits.into_iter().next();
+    }
+    None
+}
+
+pub fn parse_github_release_json(json: &Value) -> Result<ReleaseUpdateInfo, String> {
+    let tag = json
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub Release 响应缺少 tag_name".to_string())?
+        .to_string();
+    if parse_semver(&tag).is_none() {
+        return Err(format!("无效的版本号标签: {tag}"));
+    }
+    let version = normalize_version(&tag);
+    let name = json
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tag)
+        .to_string();
+    let notes = json
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string);
+
+    let mut picked: Option<(u8, String, String, Option<String>)> = None;
+    if let Some(assets) = json.get("assets").and_then(Value::as_array) {
+        for asset in assets {
+            let Some(aname) = asset
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(url) = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://"))
+            else {
+                continue;
+            };
+            let low = aname.to_ascii_lowercase();
+            let priority = if low.starts_with("am-light-setup-") && low.ends_with("-x64.exe") {
+                3u8
+            } else if low.starts_with("am-light-setup") && low.ends_with(".exe") {
+                2u8
+            } else if low.contains("setup") && low.ends_with(".exe") {
+                1u8
+            } else {
+                0u8
+            };
+            if priority > 0 && picked.as_ref().is_none_or(|(p, _, _, _)| priority > *p) {
+                let asset_digest = asset
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_sha256_digest);
+                picked = Some((priority, aname.to_string(), url.to_string(), asset_digest));
+            }
+        }
+    }
+
+    let (installer_name, installer_url, asset_sha) = match picked {
+        Some((_, n, u, d)) => (n, u, d),
+        None => (String::new(), String::new(), None),
+    };
+    let expected_sha256 =
+        asset_sha.or_else(|| extract_installer_sha256_from_body(&notes, &installer_name));
+
+    Ok(ReleaseUpdateInfo {
+        version,
+        tag,
+        name,
+        notes,
+        installer_url,
+        installer_name,
+        expected_sha256,
+        release_url,
+    })
+}
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct DownloadInProgressGuard;
+
+impl DownloadInProgressGuard {
+    fn acquire() -> Self {
+        DOWNLOAD_IN_PROGRESS.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for DownloadInProgressGuard {
+    fn drop(&mut self) {
+        DOWNLOAD_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+/// Returns a single process-wide shared `reqwest::Client` reused across all updater HTTP calls.
+pub fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(client) = SHARED_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(4)
+        .user_agent(format!("AM-Light/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| built))
+}
+
+fn cleanup_stale_updates_on_check(info: &ReleaseUpdateInfo) {
+    if DOWNLOAD_IN_PROGRESS.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(dir) = updates_dir() else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    if is_newer_version(env!("CARGO_PKG_VERSION"), &info.version) {
+        let keep = sanitize_installer_filename(info);
+        let _ = cleanup_stale_installers_in_dir(&dir, Some(&keep));
+    } else {
+        let manifest_path = dir.join(PENDING_MANIFEST_FILE);
+        if let Ok(txt) = fs::read_to_string(&manifest_path) {
+            if let Ok(manifest) = serde_json::from_str::<PendingUpdateManifest>(&txt) {
+                if !is_newer_version(env!("CARGO_PKG_VERSION"), &manifest.version) {
+                    let _ = fs::remove_file(&manifest_path);
+                }
+            }
+        }
+        let _ = cleanup_stale_installers_in_dir(&dir, None);
+    }
+}
+
+pub async fn fetch_latest_release_info() -> Result<ReleaseUpdateInfo, String> {
+    let client = shared_http_client()?;
+    let resp = client
+        .get(GITHUB_LATEST_RELEASE_API)
+        .timeout(Duration::from_secs(12))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("网络请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("检查更新失败: HTTP {}", resp.status().as_u16()));
+    }
+    let json = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("解析更新信息失败: {e}"))?;
+    let info = parse_github_release_json(&json)?;
+    cleanup_stale_updates_on_check(&info);
+    Ok(info)
+}
+
+// ============================================================================
+// Atomic Disk Writes, Staging & Streaming Installer Download
+// ============================================================================
+
+fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmpfile");
+    let tmp_path = path.with_file_name(format!("{fname}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时文件失败: {e}"));
+    }
+    if fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(24));
+    if fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(path);
+    if fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!("原子替换文件失败: {}", path.display()))
+}
+
+fn sanitize_installer_filename(info: &ReleaseUpdateInfo) -> String {
+    let raw = info
+        .installer_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !raw.is_empty()
+        && raw.to_ascii_lowercase().ends_with(".exe")
+        && !raw.contains("..")
+    {
+        raw.to_string()
+    } else {
+        let ver = normalize_version(&info.version);
+        let safe_ver = if ver.is_empty() {
+            "latest".to_string()
+        } else {
+            ver.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_")
+        };
+        format!("AM-Light-Setup-v{safe_ver}-x64.exe")
+    }
+}
+
+/// Deletes stale `AM-Light-Setup-*.exe`, leftover `.part`, and `.tmp` files in `dir`,
+/// keeping `keep_filename` (if provided) and `pending_update.json`.
+/// Returns the number of deleted files.
+pub fn cleanup_stale_installers_in_dir(dir: &Path, keep_filename: Option<&str>) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let keep = keep_filename.map(str::trim).filter(|s| !s.is_empty());
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(PENDING_MANIFEST_FILE) {
+            continue;
+        }
+        if keep.is_some_and(|k| name.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        let is_stale_installer =
+            low.starts_with("am-light-setup") && (low.ends_with(".exe") || low.ends_with(".part"));
+        let is_leftover_temp = low.ends_with(".part") || low.ends_with(".tmp");
+        if (is_stale_installer || is_leftover_temp) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn write_pending_manifest(dir: &Path, manifest: &PendingUpdateManifest) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("序列化更新清单失败: {e}"))?;
+    write_bytes_atomically(&dir.join(PENDING_MANIFEST_FILE), body.as_bytes())
+}
+
+/// Offline-testable staging helper: validates PE `MZ` header and optional SHA-256,
+/// atomically writes `<updates_dir>\<installer_name>`, and persists `pending_update.json`.
+pub fn stage_installer_bytes_to_dir(
+    updates_dir: &Path,
+    info: &ReleaseUpdateInfo,
+    bytes: &[u8],
+) -> Result<PendingUpdateManifest, String> {
+    if !is_valid_pe_bytes(bytes) {
+        return Err("下载的安装包无效（缺少 Windows PE MZ 文件头）".to_string());
+    }
+    let computed_sha = sha256_hex(bytes);
+    if let Some(exp_raw) = info.expected_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+        let exp = normalize_sha256_digest(exp_raw)
+            .ok_or_else(|| "期望的 SHA-256 摘要格式无效".to_string())?;
+        if computed_sha != exp {
+            return Err(format!(
+                "安装包 SHA-256 校验失败 (期望 {}, 实际 {})",
+                &exp[..12],
+                &computed_sha[..12]
+            ));
+        }
+    }
+    fs::create_dir_all(updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    let installer_name = sanitize_installer_filename(info);
+    let final_path = updates_dir.join(&installer_name);
+    let part_path = updates_dir.join(format!("{installer_name}.part"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&part_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("写入安装包临时文件失败: {e}"));
+    }
+    if fs::rename(&part_path, &final_path).is_err() {
+        let _ = fs::remove_file(&final_path);
+        if let Err(e) = fs::rename(&part_path, &final_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("替换安装包文件失败: {e}"));
+        }
+    }
+    let manifest = PendingUpdateManifest {
+        version: normalize_version(&info.version),
+        tag: info.tag.clone(),
+        notes: info.notes.clone(),
+        installer_path: final_path.to_string_lossy().into_owned(),
+        installer_name: installer_name.clone(),
+        expected_sha256: Some(computed_sha),
+        downloaded_at_unix: current_unix_secs(),
+    };
+    write_pending_manifest(updates_dir, &manifest)?;
+    let _ = cleanup_stale_installers_in_dir(updates_dir, Some(&installer_name));
+    Ok(manifest)
+}
+
+/// Streams the GitHub release setup executable into `%LOCALAPPDATA%\AMLight\updates\<name>.part`,
+/// verifies PE `MZ` header and optional SHA-256, atomically renames to `.exe`, and writes
+/// `pending_update.json` atomically.
+pub async fn download_installer_for_silent_update<F>(
+    info: &ReleaseUpdateInfo,
+    mut progress_cb: F,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<PendingUpdateManifest, String>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    let _dl_guard = DownloadInProgressGuard::acquire();
+
+    if !info.installer_url.starts_with("https://") {
+        return Err("发布页未提供有效的 HTTPS 安装包下载链接".to_string());
+    }
+    let dir = updates_dir().ok_or_else(|| "无法定位 LOCALAPPDATA 更新缓存目录".to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+
+    let installer_name = sanitize_installer_filename(info);
+    let final_path = dir.join(&installer_name);
+
+    // Fast-path: reuse already verified staged installer if identical file is already on disk.
+    if verify_staged_installer(&final_path, info.expected_sha256.as_deref()).is_ok() {
+        let existing_len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let computed_sha = sha256_file_hex(&final_path).ok();
+        let manifest = PendingUpdateManifest {
+            version: normalize_version(&info.version),
+            tag: info.tag.clone(),
+            notes: info.notes.clone(),
+            installer_path: final_path.to_string_lossy().into_owned(),
+            installer_name: installer_name.clone(),
+            expected_sha256: info
+                .expected_sha256
+                .as_deref()
+                .and_then(normalize_sha256_digest)
+                .or(computed_sha),
+            downloaded_at_unix: current_unix_secs(),
+        };
+        write_pending_manifest(&dir, &manifest)?;
+        let _ = cleanup_stale_installers_in_dir(&dir, Some(&installer_name));
+        progress_cb(existing_len, Some(existing_len));
+        return Ok(manifest);
+    }
+
+    let client = shared_http_client()?;
+
+    let mut resp = client
+        .get(&info.installer_url)
+        .timeout(Duration::from_secs(300))
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .map_err(|e| format!("下载安装包失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("下载安装包 HTTP {}", resp.status().as_u16()));
+    }
+
+    let total_len = resp.content_length();
+    let part_path = dir.join(format!("{installer_name}.part"));
+    let mut part_file =
+        File::create(&part_path).map_err(|e| format!("创建下载临时文件失败: {e}"))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut downloaded = 0u64;
+    let mut header_buf = [0u8; 2];
+    let mut header_filled = 0usize;
+
+    progress_cb(0, total_len);
+
+    loop {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            drop(part_file);
+            let _ = fs::remove_file(&part_path);
+            return Err("cancelled".to_string());
+        }
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if header_filled < 2 {
+                    let take = (2 - header_filled).min(chunk.len());
+                    header_buf[header_filled..header_filled + take]
+                        .copy_from_slice(&chunk[..take]);
+                    header_filled += take;
+                }
+                if let Err(e) = part_file.write_all(&chunk) {
+                    drop(part_file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!("写入下载数据失败: {e}"));
+                }
+                hasher.update(&chunk);
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                progress_cb(downloaded, total_len);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(part_file);
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("安装包下载中断: {e}"));
+            }
+        }
+    }
+
+    if let Err(e) = part_file.sync_all() {
+        drop(part_file);
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("同步下载文件失败: {e}"));
+    }
+    drop(part_file);
+
+    if downloaded < MIN_PE_BYTES || header_filled < 2 || header_buf != *b"MZ" {
+        let _ = fs::remove_file(&part_path);
+        return Err("下载的安装包无效（文件不完整或缺少 PE MZ 头）".to_string());
+    }
+
+    let computed_sha = hasher.finalize_hex();
+    if let Some(exp_raw) = info.expected_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+        let exp = normalize_sha256_digest(exp_raw)
+            .ok_or_else(|| "期望的 SHA-256 摘要格式无效".to_string())?;
+        if computed_sha != exp {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "安装包 SHA-256 校验失败 (期望 {}, 实际 {})",
+                &exp[..12],
+                &computed_sha[..12]
+            ));
+        }
+    }
+
+    if fs::rename(&part_path, &final_path).is_err() {
+        let _ = fs::remove_file(&final_path);
+        if let Err(e) = fs::rename(&part_path, &final_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("保存已下载安装包失败: {e}"));
+        }
+    }
+
+    let manifest = PendingUpdateManifest {
+        version: normalize_version(&info.version),
+        tag: info.tag.clone(),
+        notes: info.notes.clone(),
+        installer_path: final_path.to_string_lossy().into_owned(),
+        installer_name: installer_name.clone(),
+        expected_sha256: Some(computed_sha),
+        downloaded_at_unix: current_unix_secs(),
+    };
+    write_pending_manifest(&dir, &manifest)?;
+    let _ = cleanup_stale_installers_in_dir(&dir, Some(&installer_name));
+    Ok(manifest)
+}
+
+// ============================================================================
+// Staged Update Inspection, Settings Merge & Silent Update Launching
+// ============================================================================
+
+pub fn find_staged_installer_in_manifest(
+    manifest_path: &Path,
+    target_version: &str,
+) -> Option<PathBuf> {
+    let txt = fs::read_to_string(manifest_path).ok()?;
+    let manifest: PendingUpdateManifest = serde_json::from_str(&txt).ok()?;
+    if normalize_version(&manifest.version) != normalize_version(target_version) {
+        return None;
+    }
+    let path = PathBuf::from(&manifest.installer_path);
+    verify_staged_installer(&path, manifest.expected_sha256.as_deref())
+        .ok()
+        .map(|()| path)
+}
+
+pub fn find_staged_installer_for_version(target_version: &str) -> Option<PathBuf> {
+    let manifest_path = pending_update_manifest_path()?;
+    find_staged_installer_in_manifest(&manifest_path, target_version)
+}
+
+pub fn should_trigger_pending_update(
+    auto_download_silent_install: bool,
+    current_version: &str,
+    manifest: &PendingUpdateManifest,
+) -> bool {
+    if !auto_download_silent_install {
+        return false;
+    }
+    if !is_newer_version(current_version, &manifest.version) {
+        return false;
+    }
+    let path = Path::new(&manifest.installer_path);
+    verify_staged_installer(path, manifest.expected_sha256.as_deref()).is_ok()
+}
+
+/// Reads `auto_download_silent_install` from the most recently modified valid `settings_v2.json`
+/// in `paths` (matching `AppSettings::load_from_paths_raw` recency precedence).
+pub fn read_auto_download_silent_install_from_paths(paths: &[PathBuf]) -> bool {
+    let mut best: Option<(SystemTime, bool)> = None;
+    for p in paths {
+        let Ok(txt) = fs::read_to_string(p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let enabled = obj
+            .get("auto_download_silent_install")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mtime = fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _)| mtime >= *bt) {
+            best = Some((mtime, enabled));
+        }
+    }
+    best.map(|(_, b)| b).unwrap_or(false)
+}
+
+/// Safely merges `"auto_download_silent_install": <enabled>` into an existing `settings_v2.json`
+/// object string while preserving 100% of all other keys and nested values.
+pub fn merge_auto_download_setting_into_json(existing_json: Option<&str>, enabled: bool) -> String {
+    let mut obj = existing_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_else(Map::new);
+    obj.insert(
+        "auto_download_silent_install".to_string(),
+        Value::Bool(enabled),
+    );
+    serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| {
+        format!(
+            "{{\n  \"auto_download_silent_install\": {}\n}}\n",
+            if enabled { "true" } else { "false" }
+        )
+    })
+}
+
+pub fn build_silent_update_args(
+    parent_pid: u32,
+    target_dir: &Path,
+    launch_after: bool,
+) -> Vec<String> {
+    let mut args = vec!["--silent-update".to_string()];
+    if launch_after {
+        args.push("--launch-after".to_string());
+    }
+    args.push("--parent-pid".to_string());
+    args.push(parent_pid.to_string());
+    args.push("--target-dir".to_string());
+    args.push(target_dir.to_string_lossy().into_owned());
+    args
+}
+
+/// Early startup hook called at the very beginning of `main()` before window creation.
+/// Returns `true` if a staged newer installer was spawned in silent-update mode (caller should exit immediately).
+pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> bool {
+    if std::env::args().skip(1).any(|a| {
+        a.eq_ignore_ascii_case("--no-auto-update") || a.eq_ignore_ascii_case("--skip-auto-update")
+    }) {
+        return false;
+    }
+
+    let enabled = read_auto_download_silent_install_from_paths(&app_settings_paths());
+    if !enabled {
+        return false;
+    }
+
+    let Some(manifest_path) = pending_update_manifest_path() else {
+        return false;
+    };
+    let Ok(txt) = fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<PendingUpdateManifest>(&txt) else {
+        return false;
+    };
+
+    // Clean up obsolete pending manifests and old staged installers once current version has caught up or surpassed it.
+    if !is_newer_version(current_version, &manifest.version) {
+        let _ = fs::remove_file(&manifest_path);
+        if let Some(dir) = manifest_path.parent() {
+            let _ = cleanup_stale_installers_in_dir(dir, None);
+        }
+        return false;
+    }
+
+    if !should_trigger_pending_update(enabled, current_version, &manifest) {
+        return false;
+    }
+
+    let Some(target_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return false;
+    };
+
+    let installer_path = PathBuf::from(&manifest.installer_path);
+    let args = build_silent_update_args(std::process::id(), &target_dir, true);
+
+    let mut cmd = std::process::Command::new(&installer_path);
+    cmd.args(&args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */);
+    }
+
+    match cmd.spawn() {
+        Ok(_) => {
+            crate::logger::info(
+                "updater",
+                &format!(
+                    "Launched staged silent updater {} -> v{} in {}",
+                    installer_path.display(),
+                    manifest.version,
+                    target_dir.display()
+                ),
+            );
+            true
+        }
+        Err(e) => {
+            crate::logger::warn(
+                "updater",
+                &format!("Failed to spawn staged silent updater: {e}"),
+            );
+            false
+        }
+    }
+}
+
+/// Immediately spawns a verified installer executable in silent-update mode so the running app
+/// can close cleanly via `WM_CLOSE`, be atomically replaced, and relaunch into the new version.
+pub fn launch_installer_silent_now(
+    installer_path: &Path,
+    target_dir: Option<&Path>,
+    info: Option<&ReleaseUpdateInfo>,
+) -> Result<(), String> {
+    verify_staged_installer(
+        installer_path,
+        info.and_then(|i| i.expected_sha256.as_deref()),
+    )?;
+
+    if let (Some(rel), Some(dir)) = (info, updates_dir()) {
+        let manifest = PendingUpdateManifest {
+            version: normalize_version(&rel.version),
+            tag: rel.tag.clone(),
+            notes: rel.notes.clone(),
+            installer_path: installer_path.to_string_lossy().into_owned(),
+            installer_name: sanitize_installer_filename(rel),
+            expected_sha256: rel.expected_sha256.clone(),
+            downloaded_at_unix: current_unix_secs(),
+        };
+        let _ = write_pending_manifest(&dir, &manifest);
+    }
+
+    let resolved_dir = match target_dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_exe()
+            .map_err(|e| format!("无法获取当前程序路径: {e}"))?
+            .parent()
+            .ok_or_else(|| "无法获取当前程序目录".to_string())?
+            .to_path_buf(),
+    };
+
+    let args = build_silent_update_args(std::process::id(), &resolved_dir, true);
+    let mut cmd = std::process::Command::new(installer_path);
+    cmd.args(&args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("启动自动更新安装程序失败: {e}"))?;
+    Ok(())
+}
+
+// ============================================================================
+// Post-Update Summary ("What's New" / 更新概要)
+// ============================================================================
+
+pub fn embedded_changelog_summary(version: &str) -> String {
+    let ver = normalize_version(version);
+    format!(
+        "AM Light v{ver} 更新概要 / What's New:\n\
+         • 新增极简模式（侧栏宽度正方形窗口、发现/资料库/播放列表分组下钻与底部播放栏，Ctrl+M 切换）\n\
+         • 歌词上浮距离支持三档调节（轻柔 / 适中 / 明显），重构 TTML 原生多音节强调与英文长词微飘动效\n\
+         • 优化中/日/韩歌词字重、字号与抗锯齿，中文波浪动效更克制；歌词页失焦保持动态封面，长曲名边缘渐变滚动\n\
+         • 新增自适应性能策略（硬件负载与内存压力分级保护）及 D2D 离屏脏区稳定性修复\n\
+         • 跨平台歌单迁移升级 6 路并发加速匹配（支持即时中止），QQ 音乐歌单分页同步上限提升至 5,000 首\n\
+         • 新增启动自动检查更新、后台静默更新安装及更新概要提示"
+    )
+}
+
+/// Consumes `just_updated_summary.json` if present (and matching or newer than `current_version`),
+/// or falls back to the built-in summary when `last_seen_version` is non-empty and differs from
+/// `current_version`. Purely path-parameterized so unit tests never touch live AppData.
+pub fn load_and_consume_post_update_summary_from(
+    summary_path: &Path,
+    current_version: &str,
+    last_seen_version: &str,
+) -> Option<PostUpdateSummary> {
+    let cur_norm = normalize_version(current_version);
+    if summary_path.is_file() {
+        let parsed = fs::read_to_string(summary_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<PostUpdateSummary>(&txt).ok());
+        // Always consume once so stale/invalid marker files never loop forever.
+        let _ = fs::remove_file(summary_path);
+
+        if let Some(mut summary) = parsed {
+            let sum_norm = normalize_version(&summary.version);
+            let version_ok = sum_norm.is_empty()
+                || sum_norm == cur_norm
+                || match (parse_semver(&cur_norm), parse_semver(&sum_norm)) {
+                    (Some(cur), Some(sum)) => sum >= cur,
+                    _ => true,
+                };
+            if version_ok {
+                if sum_norm.is_empty() {
+                    summary.version = cur_norm.clone();
+                } else {
+                    summary.version = sum_norm;
+                }
+                if summary.notes.trim().is_empty() {
+                    summary.notes = embedded_changelog_summary(&summary.version);
+                }
+                return Some(summary);
+            }
+        }
+    }
+
+    let seen_norm = normalize_version(last_seen_version);
+    if !seen_norm.is_empty() && seen_norm != cur_norm {
+        return Some(PostUpdateSummary {
+            version: cur_norm.clone(),
+            notes: embedded_changelog_summary(&cur_norm),
+            installed_at: String::new(),
+        });
+    }
+
+    None
+}
+
+pub fn load_and_consume_post_update_summary(
+    current_version: &str,
+    last_seen_version: &str,
+) -> Option<PostUpdateSummary> {
+    if let Some(path) = post_update_summary_path() {
+        load_and_consume_post_update_summary_from(&path, current_version, last_seen_version)
+    } else {
+        let cur_norm = normalize_version(current_version);
+        let seen_norm = normalize_version(last_seen_version);
+        if !seen_norm.is_empty() && seen_norm != cur_norm {
+            Some(PostUpdateSummary {
+                version: cur_norm.clone(),
+                notes: embedded_changelog_summary(&cur_norm),
+                installed_at: String::new(),
+            })
+        } else {
+            None
+        }
+    }
+}

@@ -1,22 +1,29 @@
 #![windows_subsystem = "windows"]
 
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const AM_LIGHT_EXE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_am_light.exe"));
 const AMP_PROXY_DLL_BYTES: &[u8] = include_bytes!("../../c_proxy/amp_proxy.dll");
 
 const APP_NAME: &str = "AM Light";
-const APP_VERSION: &str = "0.2.12";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_PUBLISHER: &str = "AM Light";
 const UNINSTALL_KEY_SUB: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AMLight";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
@@ -37,7 +44,9 @@ const WM_SETFONT: u32 = 0x0030;
 const WM_COMMAND: u32 = 0x0111;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
+const BST_UNCHECKED: usize = 0;
 const BST_CHECKED: usize = 1;
+const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -56,6 +65,7 @@ const IDC_CHK_LAUNCH: usize = 1005;
 const IDC_STATUS_LBL: usize = 1006;
 const IDC_INSTALL_BTN: usize = 1007;
 const IDC_CANCEL_BTN: usize = 1008;
+const IDC_CHK_AUTO_UPDATE: usize = 1009;
 
 const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF; // 0x80000001u32 as i32 as isize
 const KEY_ALL_ACCESS: u32 = 0x000F_003F;
@@ -64,6 +74,7 @@ const REG_DWORD: u32 = 4;
 
 const CSIDL_PROGRAMS: i32 = 0x0002;
 const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
+const CSIDL_APPDATA: i32 = 0x001A;
 const CSIDL_LOCAL_APPDATA: i32 = 0x001C;
 const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
 const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
@@ -73,6 +84,7 @@ static H_DIR_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_CHK_DESKTOP: AtomicIsize = AtomicIsize::new(0);
 static H_CHK_STARTMENU: AtomicIsize = AtomicIsize::new(0);
 static H_CHK_LAUNCH: AtomicIsize = AtomicIsize::new(0);
+static H_CHK_AUTO_UPDATE: AtomicIsize = AtomicIsize::new(0);
 static H_STATUS_LBL: AtomicIsize = AtomicIsize::new(0);
 static H_INSTALL_BTN: AtomicIsize = AtomicIsize::new(0);
 static H_FONT_TITLE: AtomicIsize = AtomicIsize::new(0);
@@ -180,7 +192,14 @@ extern "system" {
     fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
     fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    fn MoveFileExW(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+    fn GetLastError() -> u32;
     fn Sleep(dw_milliseconds: u32);
 }
 
@@ -258,6 +277,14 @@ extern "system" {
         dw_flags: u32,
         psz_path: *mut u16,
     ) -> i32;
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
 #[link(name = "ole32")]
@@ -481,12 +508,528 @@ fn ensure_medium_integrity(dir: &Path) {
         .output();
 }
 
+fn appdata_amlight_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| special_folder(CSIDL_APPDATA))
+        .map(|p| p.join("AMLight"))
+}
+
+fn local_appdata_amlight_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| special_folder(CSIDL_LOCAL_APPDATA))
+        .map(|p| p.join("AMLight"))
+}
+
+fn settings_json_paths() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(d) = appdata_amlight_dir() {
+        out.push(d.join("settings_v2.json"));
+    }
+    if let Some(d) = local_appdata_amlight_dir() {
+        let p = d.join("settings_v2.json");
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn pending_update_manifest_path() -> Option<PathBuf> {
+    local_appdata_amlight_dir().map(|d| d.join("updates").join("pending_update.json"))
+}
+
+fn post_update_summary_path() -> Option<PathBuf> {
+    appdata_amlight_dir().map(|d| d.join("just_updated_summary.json"))
+}
+
+fn embedded_changelog_summary(version: &str) -> String {
+    format!(
+        "AM Light v{version} 更新概要 / What's New:\n\
+         • 歌单迁移支持 6 路并发加速匹配，取消或关闭弹窗可立即中止后台任务\n\
+         • QQ 音乐歌单支持完整分页同步（最高 5,000 首）并修复单曲封面精度\n\
+         • 新增启动自动检查更新、后台静默更新与更新概要提示\n\
+         • 优化中/日/韩歌词字重、字号与抗锯齿，英文长词逐字上浮且中文波浪动效更克制\n\
+         • 歌词页失焦时动态封面保持流畅播放，长歌名支持平滑滚动与边缘渐变"
+    )
+}
+
+enum WritePayloadError {
+    AccessDenied(String),
+    Other(String),
+}
+
+impl WritePayloadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::AccessDenied(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn is_access_denied_io_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn move_file_replace_err(src: &Path, dst: &Path) -> Result<(), u32> {
+    let ws = to_w(&src.to_string_lossy());
+    let wd = to_w(&dst.to_string_lossy());
+    let ok = unsafe {
+        MoveFileExW(
+            ws.as_ptr(),
+            wd.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) != 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn move_file_replace(src: &Path, dst: &Path) -> bool {
+    move_file_replace_err(src, dst).is_ok()
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp_path = path.with_file_name(format!("{fname}.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时文件失败: {e}"));
+    }
+    if move_file_replace(&tmp_path, path) {
+        return Ok(());
+    }
+    unsafe {
+        Sleep(25);
+    }
+    if move_file_replace(&tmp_path, path) {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp_path);
+    fs::write(path, bytes).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+}
+
+fn write_payload_atomic_with_retry_ex(
+    target_path: &Path,
+    bytes: &[u8],
+    max_wait_ms: u32,
+    kill_am_light_halfway: bool,
+) -> Result<(), WritePayloadError> {
+    if let Some(parent) = target_path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            let msg = format!("无法创建目录 {}: {e}", parent.display());
+            return if is_access_denied_io_error(&e) {
+                Err(WritePayloadError::AccessDenied(msg))
+            } else {
+                Err(WritePayloadError::Other(msg))
+            };
+        }
+    }
+    let fname = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("AM-Light.exe");
+    let new_path = target_path.with_file_name(format!("{fname}.new"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&new_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&new_path);
+        let msg = format!("写入 {} 失败: {e}", new_path.display());
+        return if is_access_denied_io_error(&e) {
+            Err(WritePayloadError::AccessDenied(msg))
+        } else {
+            Err(WritePayloadError::Other(msg))
+        };
+    }
+
+    let start = Instant::now();
+    let mut tried_terminate = false;
+    loop {
+        let last_win32_err = match move_file_replace_err(&new_path, target_path) {
+            Ok(()) => return Ok(()),
+            Err(err_code) => err_code,
+        };
+        let elapsed_ms = start.elapsed().as_millis() as u32;
+        if elapsed_ms >= max_wait_ms {
+            let _ = fs::remove_file(&new_path);
+            let msg = format!(
+                "替换 {} 超时（Win32 错误码 {last_win32_err}，文件可能权限不足或仍被占用）",
+                target_path.display()
+            );
+            return if last_win32_err == ERROR_ACCESS_DENIED {
+                Err(WritePayloadError::AccessDenied(msg))
+            } else {
+                Err(WritePayloadError::Other(msg))
+            };
+        }
+        if kill_am_light_halfway && !tried_terminate && elapsed_ms >= max_wait_ms / 2 {
+            tried_terminate = true;
+            terminate_running_am_light();
+        }
+        unsafe {
+            Sleep(150);
+        }
+    }
+}
+
+fn write_payload_atomic_with_retry(
+    target_path: &Path,
+    bytes: &[u8],
+    max_wait_ms: u32,
+    kill_am_light_halfway: bool,
+) -> Result<(), String> {
+    write_payload_atomic_with_retry_ex(target_path, bytes, max_wait_ms, kill_am_light_halfway)
+        .map_err(WritePayloadError::into_message)
+}
+
+fn wait_for_parent_exit(parent_pid: u32, timeout_ms: u32) {
+    if parent_pid == 0 {
+        return;
+    }
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, parent_pid);
+        if !h.is_null() {
+            let res = WaitForSingleObject(h, timeout_ms);
+            let _ = CloseHandle(h);
+            if res == WAIT_OBJECT_0 {
+                Sleep(120);
+            }
+        } else {
+            Sleep(150);
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Dependency Lossless JSON Object Helpers (Top-Level Safe)
+// ============================================================================
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    if start + 4 > bytes.len() {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[start..start + 4] {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    let mut seg_start = i;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push_str(std::str::from_utf8(&bytes[seg_start..i]).ok()?);
+                return Some((out, i + 1));
+            }
+            b'\\' => {
+                out.push_str(std::str::from_utf8(&bytes[seg_start..i]).ok()?);
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let u1 = parse_hex4(bytes, i + 1)?;
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && bytes.get(i + 1) == Some(&b'\\')
+                            && bytes.get(i + 2) == Some(&b'u')
+                        {
+                            if let Some(u2) = parse_hex4(bytes, i + 3) {
+                                if (0xDC00..=0xDFFF).contains(&u2) {
+                                    i += 6;
+                                    let cp = 0x10000
+                                        + ((((u1 as u32) - 0xD800) << 10)
+                                            | ((u2 as u32) - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    }
+                                    i += 1;
+                                    seg_start = i;
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(u1 as u32) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => return None,
+                }
+                i += 1;
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = skip_ws(bytes, start);
+    let first = *bytes.get(i)?;
+    match first {
+        b'"' => parse_json_string(bytes, i).map(|(_, end)| end),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        let (_, end) = parse_json_string(bytes, i)?;
+                        i = end;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let begin = i;
+            while i < bytes.len()
+                && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                i += 1;
+            }
+            (i > begin).then_some(i)
+        }
+    }
+}
+
+fn find_top_level_field_value_span(src: &str, target_key: &str) -> Result<Option<(usize, usize)>, ()> {
+    let bytes = src.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return Err(());
+    }
+    i += 1;
+    loop {
+        i = skip_ws(bytes, i);
+        if bytes.get(i) == Some(&b'}') {
+            return Ok(None);
+        }
+        let (key, next_i) = parse_json_string(bytes, i).ok_or(())?;
+        i = skip_ws(bytes, next_i);
+        if bytes.get(i) != Some(&b':') {
+            return Err(());
+        }
+        i = skip_ws(bytes, i + 1);
+        let val_start = i;
+        let val_end = skip_json_value(bytes, val_start).ok_or(())?;
+        if key == target_key {
+            return Ok(Some((val_start, val_end)));
+        }
+        i = skip_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => return Ok(None),
+            _ => return Err(()),
+        }
+    }
+}
+
+fn json_read_top_level_bool(src: &str, key: &str) -> Option<bool> {
+    let body = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    let (s, e) = find_top_level_field_value_span(body, key).ok()??;
+    match body[s..e].trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn json_read_top_level_string(src: &str, key: &str) -> Option<String> {
+    let body = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    let (s, _) = find_top_level_field_value_span(body, key).ok()??;
+    parse_json_string(body.as_bytes(), s).map(|(val, _)| val)
+}
+
+fn json_merge_top_level_bool(existing: Option<&str>, key: &str, value: bool) -> Result<String, ()> {
+    let val_lit = if value { "true" } else { "false" };
+    let Some(raw) = existing else {
+        return Ok(format!("{{\n  \"{key}\": {val_lit}\n}}\n"));
+    };
+    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if body.trim().is_empty() {
+        return Ok(format!("{{\n  \"{key}\": {val_lit}\n}}\n"));
+    }
+    match find_top_level_field_value_span(body, key)? {
+        Some((s, e)) => Ok(format!("{}{}{}", &body[..s], val_lit, &body[e..])),
+        None => {
+            let open_brace = body.find('{').ok_or(())?;
+            let close_brace = body.rfind('}').ok_or(())?;
+            if close_brace <= open_brace {
+                return Err(());
+            }
+            let inner = body[open_brace + 1..close_brace].trim();
+            if inner.is_empty() {
+                return Ok(format!("{{\n  \"{key}\": {val_lit}\n}}\n"));
+            }
+            let prefix_trimmed = body[..close_brace].trim_end();
+            let trailing = &body[close_brace + 1..];
+            if prefix_trimmed.ends_with(',') {
+                Ok(format!(
+                    "{prefix_trimmed}\n  \"{key}\": {val_lit}\n}}{trailing}"
+                ))
+            } else {
+                Ok(format!(
+                    "{prefix_trimmed},\n  \"{key}\": {val_lit}\n}}{trailing}"
+                ))
+            }
+        }
+    }
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn read_existing_auto_update_pref() -> bool {
+    let mut candidates: Vec<(SystemTime, bool)> = Vec::new();
+    for p in settings_json_paths() {
+        if let Ok(txt) = fs::read_to_string(&p) {
+            if let Some(val) = json_read_top_level_bool(&txt, "auto_download_silent_install") {
+                let mtime = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                candidates.push((mtime, val));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.first().map(|(_, v)| *v).unwrap_or(true)
+}
+
+fn persist_auto_update_pref(enabled: bool) {
+    let paths = settings_json_paths();
+    let mut latest_existing: Option<(SystemTime, String)> = None;
+    for p in &paths {
+        if let Ok(txt) = fs::read_to_string(p) {
+            if !txt.trim().is_empty() {
+                let mtime = fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                if latest_existing.as_ref().is_none_or(|(bt, _)| mtime >= *bt) {
+                    latest_existing = Some((mtime, txt));
+                }
+            }
+        }
+    }
+    let merged = match json_merge_top_level_bool(
+        latest_existing.as_ref().map(|(_, s)| s.as_str()),
+        "auto_download_silent_install",
+        enabled,
+    ) {
+        Ok(s) => s,
+        Err(()) => return,
+    };
+
+    if let Some(primary) = paths.first() {
+        let _ = write_file_atomic(primary, merged.as_bytes());
+    }
+    for mirror in paths.iter().skip(1) {
+        if mirror.is_file() {
+            let _ = write_file_atomic(mirror, merged.as_bytes());
+        }
+    }
+}
+
+fn write_post_update_summary(version: &str, notes: &str) {
+    let Some(path) = post_update_summary_path() else {
+        return;
+    };
+    let installed_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default();
+    let json = format!(
+        "{{\n  \"version\": {},\n  \"notes\": {},\n  \"installed_at\": {}\n}}\n",
+        json_escape_str(version),
+        json_escape_str(notes),
+        json_escape_str(&installed_at),
+    );
+    let _ = write_file_atomic(&path, json.as_bytes());
+}
+
 struct InstallOpts {
     dir: PathBuf,
     desktop_shortcut: bool,
     startmenu_shortcut: bool,
     launch_after: bool,
     register_app: bool,
+    auto_download_silent_install: Option<bool>,
+    write_summary: bool,
 }
 
 fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
@@ -500,10 +1043,9 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
     let target_dll = opts.dir.join("amp_proxy.dll");
     let uninstaller_exe = opts.dir.join("Uninstall-AM-Light.exe");
 
-    fs::write(&target_exe, AM_LIGHT_EXE_BYTES)
-        .map_err(|e| format!("写入 {} 失败: {e}", target_exe.display()))?;
-    fs::write(&target_dll, AMP_PROXY_DLL_BYTES)
-        .map_err(|e| format!("写入 {} 失败: {e}", target_dll.display()))?;
+    write_payload_atomic_with_retry(&target_exe, AM_LIGHT_EXE_BYTES, 4000, true)?;
+    let _ = write_payload_atomic_with_retry(&target_dll, AMP_PROXY_DLL_BYTES, 1500, false)
+        .or_else(|_| fs::write(&target_dll, AMP_PROXY_DLL_BYTES).map_err(|e| format!("写入 {} 失败: {e}", target_dll.display())));
 
     if let Ok(self_exe) = std::env::current_exe() {
         if self_exe != uninstaller_exe {
@@ -546,12 +1088,186 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
         write_uninstall_registry(&opts.dir, &target_exe, &uninstaller_exe);
     }
 
+    // Persist auto-update setting & post-update summary BEFORE launching AM-Light.exe!
+    if let Some(auto_upd) = opts.auto_download_silent_install {
+        persist_auto_update_pref(auto_upd);
+    }
+    if opts.write_summary {
+        write_post_update_summary(APP_VERSION, &embedded_changelog_summary(APP_VERSION));
+    }
+
     if opts.launch_after {
         let _ = std::process::Command::new(&target_exe)
             .current_dir(&opts.dir)
             .spawn();
     }
     Ok(target_exe)
+}
+
+fn build_elevated_silent_update_args(
+    target_dir: &Path,
+    parent_pid: Option<u32>,
+    launch_after: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--silent-update".to_string(),
+        "--elevated".to_string(),
+    ];
+    if launch_after {
+        args.push("--launch-after".to_string());
+    }
+    if let Some(pid) = parent_pid {
+        args.push("--parent-pid".to_string());
+        args.push(pid.to_string());
+    }
+    args.push("--target-dir".to_string());
+    args.push(target_dir.to_string_lossy().into_owned());
+    args
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_elevated_silent_update_cmdline(
+    target_dir: &Path,
+    parent_pid: Option<u32>,
+    launch_after: bool,
+) -> String {
+    build_elevated_silent_update_args(target_dir, parent_pid, launch_after)
+        .into_iter()
+        .map(|a| quote_windows_arg(&a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn relaunch_silent_update_elevated(
+    target_dir: &Path,
+    parent_pid: Option<u32>,
+    launch_after: bool,
+) -> Result<(), String> {
+    let self_exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取安装程序路径以提权更新: {e}"))?;
+    let params = build_elevated_silent_update_cmdline(target_dir, parent_pid, launch_after);
+    let verb_w = to_w("runas");
+    let file_w = to_w(&self_exe.to_string_lossy());
+    let params_w = to_w(&params);
+    let ret = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ptr(),
+            null(),
+            SW_HIDE,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("UAC 提权更新启动失败 (ShellExecuteW={ret})"))
+    }
+}
+
+fn perform_silent_update(
+    target_dir: &Path,
+    parent_pid: Option<u32>,
+    launch_after: bool,
+    already_elevated: bool,
+) -> Result<(), String> {
+    if AM_LIGHT_EXE_BYTES.len() < 1024 {
+        return Err("安装包未内置有效 AM-Light.exe 负载。".to_string());
+    }
+    if let Some(pid) = parent_pid {
+        wait_for_parent_exit(pid, 8000);
+    }
+    if let Err(e) = fs::create_dir_all(target_dir) {
+        if is_access_denied_io_error(&e) && !already_elevated {
+            return relaunch_silent_update_elevated(target_dir, parent_pid, launch_after);
+        }
+        return Err(format!("无法创建目标目录 {}: {e}", target_dir.display()));
+    }
+
+    let target_exe = target_dir.join("AM-Light.exe");
+    let target_dll = target_dir.join("amp_proxy.dll");
+    let uninstaller_exe = target_dir.join("Uninstall-AM-Light.exe");
+
+    match write_payload_atomic_with_retry_ex(&target_exe, AM_LIGHT_EXE_BYTES, 5000, true) {
+        Ok(()) => {}
+        Err(WritePayloadError::AccessDenied(msg)) => {
+            if !already_elevated {
+                return relaunch_silent_update_elevated(target_dir, parent_pid, launch_after);
+            }
+            return Err(msg);
+        }
+        Err(WritePayloadError::Other(msg)) => return Err(msg),
+    }
+    let _ = write_payload_atomic_with_retry(&target_dll, AMP_PROXY_DLL_BYTES, 1200, false);
+
+    if uninstaller_exe.exists() {
+        if let Ok(self_exe) = std::env::current_exe() {
+            if self_exe != uninstaller_exe {
+                let _ = fs::copy(&self_exe, &uninstaller_exe);
+            }
+        }
+        write_uninstall_registry(target_dir, &target_exe, &uninstaller_exe);
+    }
+
+    let mut summary_notes = String::new();
+    if let Some(manifest_path) = pending_update_manifest_path() {
+        if let Ok(txt) = fs::read_to_string(&manifest_path) {
+            if let Some(n) = json_read_top_level_string(&txt, "notes") {
+                if !n.trim().is_empty() {
+                    summary_notes = n;
+                }
+            }
+        }
+        let _ = fs::remove_file(&manifest_path);
+    }
+    if summary_notes.trim().is_empty() {
+        summary_notes = embedded_changelog_summary(APP_VERSION);
+    }
+    write_post_update_summary(APP_VERSION, &summary_notes);
+
+    if launch_after {
+        let _ = std::process::Command::new(&target_exe)
+            .current_dir(target_dir)
+            .spawn();
+    }
+    Ok(())
 }
 
 fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
@@ -739,12 +1455,29 @@ unsafe extern "system" fn setup_wnd_proc(
             SendMessageW(h_chk_l, BM_SETCHECK, BST_CHECKED, 0);
             H_CHK_LAUNCH.store(h_chk_l as isize, Ordering::Release);
 
+            let h_chk_u = CreateWindowExW(
+                0,
+                cls_btn.as_ptr(),
+                to_w("自动下载更新并在下次启动时静默安装").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                px(24), px(236), px(448), px(22),
+                hwnd, IDC_CHK_AUTO_UPDATE as *mut c_void, hinst, null_mut(),
+            );
+            set_font_all(h_chk_u, f_body);
+            let auto_upd_init = if read_existing_auto_update_pref() {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            SendMessageW(h_chk_u, BM_SETCHECK, auto_upd_init, 0);
+            H_CHK_AUTO_UPDATE.store(h_chk_u as isize, Ordering::Release);
+
             let h_stat = CreateWindowExW(
                 0,
                 cls_static.as_ptr(),
                 to_w("准备就绪，将安装到用户本地目录（无需管理员权限）。").as_ptr(),
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
-                px(24), px(244), px(448), px(20),
+                px(24), px(272), px(448), px(20),
                 hwnd, IDC_STATUS_LBL as *mut c_void, hinst, null_mut(),
             );
             set_font_all(h_stat, f_body);
@@ -755,7 +1488,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 cls_btn.as_ptr(),
                 to_w("立即安装").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                px(272), px(274), px(96), px(32),
+                px(272), px(302), px(96), px(32),
                 hwnd, IDC_INSTALL_BTN as *mut c_void, hinst, null_mut(),
             );
             set_font_all(h_inst, f_body);
@@ -766,7 +1499,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 cls_btn.as_ptr(),
                 to_w("取消").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                px(376), px(274), px(96), px(32),
+                px(376), px(302), px(96), px(32),
                 hwnd, IDC_CANCEL_BTN as *mut c_void, hinst, null_mut(),
             );
             set_font_all(h_cancel, f_body);
@@ -820,6 +1553,7 @@ unsafe extern "system" fn setup_wnd_proc(
                     let h_chk_d = H_CHK_DESKTOP.load(Ordering::Acquire) as *mut c_void;
                     let h_chk_s = H_CHK_STARTMENU.load(Ordering::Acquire) as *mut c_void;
                     let h_chk_l = H_CHK_LAUNCH.load(Ordering::Acquire) as *mut c_void;
+                    let h_chk_u = H_CHK_AUTO_UPDATE.load(Ordering::Acquire) as *mut c_void;
                     let h_stat = H_STATUS_LBL.load(Ordering::Acquire) as *mut c_void;
                     let h_btn = H_INSTALL_BTN.load(Ordering::Acquire) as *mut c_void;
 
@@ -829,6 +1563,8 @@ unsafe extern "system" fn setup_wnd_proc(
                     } else {
                         PathBuf::from(dir_txt)
                     };
+                    let auto_upd = SendMessageW(h_chk_u, BM_GETCHECK, 0, 0)
+                        == BST_CHECKED as isize;
                     let opts = InstallOpts {
                         dir,
                         desktop_shortcut: SendMessageW(h_chk_d, BM_GETCHECK, 0, 0)
@@ -838,6 +1574,8 @@ unsafe extern "system" fn setup_wnd_proc(
                         launch_after: SendMessageW(h_chk_l, BM_GETCHECK, 0, 0)
                             == BST_CHECKED as isize,
                         register_app: true,
+                        auto_download_silent_install: Some(auto_upd),
+                        write_summary: true,
                     };
 
                     let _ = EnableWindow(h_btn, 0);
@@ -932,7 +1670,7 @@ fn run_gui_installer() {
 
         let sc = dpi_scale();
         let win_w = (508.0 * sc).round() as i32;
-        let win_h = (358.0 * sc).round() as i32;
+        let win_h = (386.0 * sc).round() as i32;
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
         let pos_x = ((scr_w - win_w) / 2).max(20);
@@ -976,15 +1714,36 @@ fn main() {
         .is_some_and(|n| n.contains("uninstall"));
 
     let mut silent = false;
+    let mut silent_update = false;
+    let mut elevated = false;
+    let mut launch_after_flag = false;
+    let mut parent_pid: Option<u32> = None;
     let mut uninstall = invoked_as_uninstaller;
     let mut no_shortcuts = false;
     let mut no_launch = false;
     let mut dir_override: Option<PathBuf> = None;
+    let mut target_dir_override: Option<PathBuf> = None;
 
     let mut i = 1usize;
     while i < args.len() {
         let a = args[i].as_str();
-        if a.eq_ignore_ascii_case("--silent") || a.eq_ignore_ascii_case("/S") {
+        if a.eq_ignore_ascii_case("--silent-update") {
+            silent_update = true;
+        } else if a.eq_ignore_ascii_case("--elevated") {
+            elevated = true;
+        } else if a.eq_ignore_ascii_case("--launch-after") {
+            launch_after_flag = true;
+        } else if let Some(pid_s) = a.strip_prefix("--parent-pid=") {
+            parent_pid = pid_s.trim().parse::<u32>().ok();
+        } else if a.eq_ignore_ascii_case("--parent-pid") && i + 1 < args.len() {
+            parent_pid = args[i + 1].trim().parse::<u32>().ok();
+            i += 1;
+        } else if let Some(d) = a.strip_prefix("--target-dir=") {
+            target_dir_override = Some(PathBuf::from(d));
+        } else if a.eq_ignore_ascii_case("--target-dir") && i + 1 < args.len() {
+            target_dir_override = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if a.eq_ignore_ascii_case("--silent") || a.eq_ignore_ascii_case("/S") {
             silent = true;
         } else if a.eq_ignore_ascii_case("--uninstall") {
             uninstall = true;
@@ -999,6 +1758,16 @@ fn main() {
             i += 1;
         }
         i += 1;
+    }
+
+    if silent_update {
+        let target_dir = target_dir_override
+            .or(dir_override)
+            .unwrap_or_else(default_install_dir);
+        if perform_silent_update(&target_dir, parent_pid, launch_after_flag, elevated).is_err() {
+            std::process::exit(1);
+        }
+        return;
     }
 
     if uninstall {
@@ -1046,11 +1815,13 @@ fn main() {
 
     if silent {
         let opts = InstallOpts {
-            dir: dir_override.unwrap_or_else(default_install_dir),
+            dir: dir_override.or(target_dir_override).unwrap_or_else(default_install_dir),
             desktop_shortcut: !no_shortcuts,
             startmenu_shortcut: !no_shortcuts,
             launch_after: !no_launch,
             register_app: !no_shortcuts,
+            auto_download_silent_install: None,
+            write_summary: true,
         };
         if perform_install(&opts).is_err() {
             std::process::exit(1);
@@ -1059,4 +1830,52 @@ fn main() {
     }
 
     run_gui_installer();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_silent_update_args_preserve_flags_and_quote_program_files() {
+        let target = Path::new(r"C:\Program Files\AM-Light");
+        let args = build_elevated_silent_update_args(target, Some(4242), true);
+        assert_eq!(
+            args,
+            vec![
+                "--silent-update",
+                "--elevated",
+                "--launch-after",
+                "--parent-pid",
+                "4242",
+                "--target-dir",
+                r"C:\Program Files\AM-Light",
+            ]
+        );
+        let cmdline = build_elevated_silent_update_cmdline(target, Some(4242), true);
+        assert_eq!(
+            cmdline,
+            r#"--silent-update --elevated --launch-after --parent-pid 4242 --target-dir "C:\Program Files\AM-Light""#
+        );
+    }
+
+    #[test]
+    fn elevated_silent_update_args_omit_optional_flags_and_escape_trailing_slash() {
+        let target = Path::new(r"C:\Program Files\AM-Light\");
+        let args = build_elevated_silent_update_args(target, None, false);
+        assert_eq!(
+            args,
+            vec![
+                "--silent-update",
+                "--elevated",
+                "--target-dir",
+                r"C:\Program Files\AM-Light\",
+            ]
+        );
+        let cmdline = build_elevated_silent_update_cmdline(target, None, false);
+        assert_eq!(
+            cmdline,
+            r#"--silent-update --elevated --target-dir "C:\Program Files\AM-Light\\""#
+        );
+    }
 }

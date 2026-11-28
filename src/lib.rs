@@ -12,9 +12,11 @@ pub mod logger;
 pub mod lyrics;
 pub mod motion_art;
 pub mod netease_api;
+pub mod perf_policy;
 pub mod qq_api;
 pub mod smtc;
 pub mod theme;
+pub mod updater;
 
 #[cfg(target_os = "windows")]
 pub mod app_ui;
@@ -29,10 +31,149 @@ pub mod visualizers;
 #[cfg(target_os = "windows")]
 pub mod web_am_player;
 
+/// Windows 11 EcoQoS / background timer-resolution power throttling mode for the UI process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcoQosState {
+    /// Restores OS default power throttling & timer coalescing (`ControlMask = 0, StateMask = 0`).
+    OsDefault,
+    /// Disables EcoQoS execution-speed throttling & background timer-resolution coalescing
+    /// (`ControlMask = EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, StateMask = 0`).
+    HighResponsiveness,
+}
+
+/// Pure decision function for EcoQoS / timer-resolution guard:
+/// - Window visible (`!is_minimized`) AND animating -> `HighResponsiveness` (prevents Windows 11
+///   background EcoQoS 15.6-32ms timer coalescing & small-core throttling while Lyrics/UI animates)
+/// - Minimized OR idle -> `OsDefault` immediately to preserve battery/power saving!
+#[inline]
+pub fn desired_eco_qos_state(is_minimized: bool, is_animating: bool) -> EcoQosState {
+    if !is_minimized && is_animating {
+        EcoQosState::HighResponsiveness
+    } else {
+        EcoQosState::OsDefault
+    }
+}
+
+/// Caches the last applied EcoQoS state so `SetProcessInformation(ProcessPowerThrottling)`
+/// is invoked strictly on state transitions (zero per-frame syscall overhead).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EcoQosGuard {
+    last_applied: Option<EcoQosState>,
+    transition_count: u64,
+}
+
+impl EcoQosGuard {
+    pub const fn new() -> Self {
+        Self {
+            last_applied: None,
+            transition_count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn last_applied(&self) -> Option<EcoQosState> {
+        self.last_applied
+    }
+
+    #[inline]
+    pub fn transition_count(&self) -> u64 {
+        self.transition_count
+    }
+
+    /// Evaluates the next state; returns `Some(state)` ONLY when a transition occurs.
+    pub fn check_transition(
+        &mut self,
+        is_minimized: bool,
+        is_animating: bool,
+    ) -> Option<EcoQosState> {
+        let desired = desired_eco_qos_state(is_minimized, is_animating);
+        if self.last_applied == Some(desired) {
+            None
+        } else {
+            self.last_applied = Some(desired);
+            self.transition_count = self.transition_count.saturating_add(1);
+            Some(desired)
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn apply(&mut self, is_minimized: bool, is_animating: bool) -> bool {
+        let Some(next) = self.check_transition(is_minimized, is_animating) else {
+            return false;
+        };
+        apply_process_power_throttling(next);
+        true
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_process_power_throttling(state: EcoQosState) {
+    use std::ffi::c_void;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    };
+    let mask =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let info = match state {
+        EcoQosState::HighResponsiveness => PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        },
+        EcoQosState::OsDefault => PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        },
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &info as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// Computes the remaining wait duration (in nanoseconds) against a single monotonic deadline grid
+/// for `sync_interval = 0` software-paced frames (e.g. unfocused visible Lyrics page), eliminating
+/// `Present(1, 0)` + `hr_timer` beat-frequency jitter and cumulative wakeup drift.
+pub fn compute_monotonic_sw_wait_ns(
+    now: std::time::Instant,
+    frame_start: std::time::Instant,
+    period_ns: u64,
+    next_deadline: &mut Option<std::time::Instant>,
+) -> u64 {
+    let period = std::time::Duration::from_nanos(period_ns.max(1_000_000));
+    let deadline = match *next_deadline {
+        Some(prev) => {
+            let candidate = prev + period;
+            if candidate > now {
+                // Re-anchor cleanly if target refresh rate increased sharply so we never over-sleep
+                let max_future = frame_start + period + (period / 2);
+                if candidate > max_future {
+                    frame_start + period
+                } else {
+                    candidate
+                }
+            } else {
+                // Frame overran its budget: advance cleanly from current frame without burst catch-up
+                frame_start + period
+            }
+        }
+        None => frame_start + period,
+    };
+    *next_deadline = Some(deadline);
+    deadline.saturating_duration_since(now).as_nanos() as u64
+}
+
 #[cfg(target_os = "windows")]
 mod win_app {
     use crate::am_agent;
-    use crate::app_ui::{AppUi, PageRoute, UiAction};
+    use crate::app_ui::{AppUi, PageRoute, UiAction, WM_APP_SYNC_MINIMAL_WINDOW};
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
     use crate::binaural_dsp;
     use crate::d2d_renderer::D2DRenderer;
@@ -68,18 +209,18 @@ mod win_app {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsIconic,
-        IsZoomed, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, MINMAXINFO, MSG,
-        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PeekMessageW, PostQuitMessage, QS_INPUT,
-        QS_POSTMESSAGE,
-        RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HTBOTTOM, HTBOTTOMLEFT,
-        HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-        IDC_ARROW, IDC_HAND, IDC_IBEAM, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WM_ACTIVATE,
-        WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
+        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
+        MsgWaitForMultipleObjectsEx, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
+        PeekMessageW, PostQuitMessage, QS_INPUT, QS_POSTMESSAGE, RegisterClassExW, SetCursor,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, PM_REMOVE, SM_CXSCREEN,
+        SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_ACTIVATE, WM_CHAR, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_TIMER, WM_WINDOWPOSCHANGED,
         WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
         WS_SYSMENU, WS_THICKFRAME,
@@ -87,6 +228,7 @@ mod win_app {
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
+    const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
 
     struct WindowContext {
         renderer: D2DRenderer,
@@ -99,6 +241,8 @@ mod win_app {
         last_mon_poll: Instant,
         monitor_hz: u32,
         force_mon_refresh: bool,
+        /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
+        saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
     }
 
     thread_local! {
@@ -266,10 +410,12 @@ mod win_app {
                 }
 
                 let mut interactive = false;
+                let mut in_minimal = false;
                 WIN_CTX.with(|cell| {
                     if let Ok(borrow) = cell.try_borrow() {
                         if let Some(ctx) = borrow.as_ref() {
                             interactive = ctx.ui.is_interactive_at(lx, ly);
+                            in_minimal = ctx.ui.minimal_mode;
                         }
                     }
                 });
@@ -277,7 +423,12 @@ mod win_app {
                 if interactive {
                     return LRESULT(HTCLIENT as isize);
                 }
-                if ly < crate::app_ui::TOP_BAR_GUARD_H {
+                let drag_h = if in_minimal {
+                    42.0
+                } else {
+                    crate::app_ui::TOP_BAR_GUARD_H
+                };
+                if ly < drag_h {
                     return LRESULT(HTCAPTION as isize);
                 }
                 LRESULT(HTCLIENT as isize)
@@ -371,8 +522,22 @@ mod win_app {
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
                 let scale = dpi_scale_for_hwnd(hwnd);
-                mmi.ptMinTrackSize.x = (780.0 * scale) as i32;
-                mmi.ptMinTrackSize.y = (540.0 * scale) as i32;
+                let mut in_minimal = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(ctx) = borrow.as_ref() {
+                            in_minimal = ctx.ui.minimal_mode;
+                        }
+                    }
+                });
+                if in_minimal {
+                    let sq = (crate::theme::Theme::MINIMAL_MODE_SIZE * scale).round() as i32;
+                    mmi.ptMinTrackSize.x = sq;
+                    mmi.ptMinTrackSize.y = sq;
+                } else {
+                    mmi.ptMinTrackSize.x = (780.0 * scale) as i32;
+                    mmi.ptMinTrackSize.y = (540.0 * scale) as i32;
+                }
                 let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -422,7 +587,16 @@ mod win_app {
             }
 
             WM_TIMER => {
-                if wparam.0 == SIZEMOVE_TIMER_ID && !IsIconic(hwnd).as_bool() {
+                if wparam.0 == MARQUEE_WAKE_TIMER_ID {
+                    let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                } else if wparam.0 == SIZEMOVE_TIMER_ID && !IsIconic(hwnd).as_bool() {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -454,25 +628,38 @@ mod win_app {
                 let w_px = (lparam.0 as u32) & 0xFFFF;
                 let h_px = ((lparam.0 as u32) >> 16) & 0xFFFF;
                 let iconic = IsIconic(hwnd).as_bool();
-                if w_px > 0 && h_px > 0 {
+                if iconic {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
-                                if !iconic {
-                                    // Real-time live layout + non-blocking D2D/DComp present during resize/restore!
-                                    let dt = ctx
-                                        .last_modal_render
-                                        .elapsed()
-                                        .as_secs_f32()
-                                        .clamp(0.001, 0.033);
-                                    ctx.last_modal_render = Instant::now();
-                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
-                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
-                                    ctx.dirty = false;
-                                } else {
-                                    ctx.dirty = true;
+                                let was_min = ctx.ui.is_window_minimized;
+                                ctx.ui.pause_motion_art_for_minimize();
+                                if !was_min
+                                    && (ctx.ui.is_aggressive_memory_trim_enabled()
+                                        || ctx.ui.has_pending_heavy_mem_trim())
+                                {
+                                    ctx.ui.run_heavy_memory_trim_on_minimize(&mut ctx.renderer);
                                 }
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                } else if w_px > 0 && h_px > 0 {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.ui.resume_from_minimize();
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                // Real-time live layout + non-blocking D2D/DComp present during resize/restore!
+                                let dt = ctx
+                                    .last_modal_render
+                                    .elapsed()
+                                    .as_secs_f32()
+                                    .clamp(0.001, 0.033);
+                                ctx.last_modal_render = Instant::now();
+                                let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                ctx.dirty = false;
                             }
                         }
                     });
@@ -535,9 +722,20 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            if deactivated && ctx.ui.settings.aggressive_memory_release {
-                                ctx.renderer
-                                    .perform_aggressive_memory_trim(ctx.ui.show_lyrics_overlay);
+                            ctx.ui.is_window_focused = !deactivated;
+                            if deactivated {
+                                // P1-6: Restrict heavy SetProcessWorkingSetSize / IDXGIDevice3::Trim()
+                                // to minimized state; visible unfocused windows (e.g. second-monitor
+                                // Lyrics) only run zero-stall lightweight cache shrink!
+                                if IsIconic(hwnd).as_bool() {
+                                    if ctx.ui.is_aggressive_memory_trim_enabled()
+                                        || ctx.ui.has_pending_heavy_mem_trim()
+                                    {
+                                        ctx.ui.run_heavy_memory_trim_on_minimize(&mut ctx.renderer);
+                                    }
+                                } else if ctx.ui.is_aggressive_memory_trim_enabled() {
+                                    ctx.ui.run_lightweight_memory_trim(&mut ctx.renderer);
+                                }
                             }
                             ctx.dirty = true;
                         }
@@ -736,7 +934,19 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             if vk == VK_ESCAPE.0 {
-                                if ctx.ui.show_lyrics_overlay {
+                                if ctx.ui.whats_new_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::DismissWhatsNewModal);
+                                    handled = true;
+                                } else if ctx.ui.update_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::CloseUpdateModal);
+                                    handled = true;
+                                } else if ctx.ui.transfer_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::ClosePlaylistTransferModal);
+                                    handled = true;
+                                } else if ctx.ui.listen_together.modal_open {
+                                    ctx.ui.execute_action(UiAction::CloseListenTogetherModal);
+                                    handled = true;
+                                } else if ctx.ui.show_lyrics_overlay {
                                     ctx.ui.show_lyrics_overlay = false;
                                     ctx.ui.update_viz_subscription();
                                     handled = true;
@@ -748,12 +958,20 @@ mod win_app {
                                     ctx.ui.search_focused = false;
                                     ctx.ui.search_sel_anchor = None;
                                     handled = true;
+                                } else if ctx.ui.minimal_mode
+                                    && ctx.ui.minimal_nav_stack.len() > 1
+                                {
+                                    ctx.ui.execute_action(UiAction::MinimalNavigateBack);
+                                    handled = true;
                                 } else if ctx.ui.route == PageRoute::LibAlbums
                                     && ctx.ui.albums_cover_flow
                                 {
                                     ctx.ui.albums_cover_flow = false;
                                     handled = true;
                                 }
+                            } else if ctrl && vk == b'M' as u16 {
+                                ctx.ui.execute_action(UiAction::ToggleMinimalMode);
+                                handled = true;
                             } else if !ctx.ui.search_focused
                                 && !ctx.ui.show_lyrics_overlay
                                 && ctx.ui.route == PageRoute::LibAlbums
@@ -785,6 +1003,7 @@ mod win_app {
                                 }
                             }
                             if handled {
+                                ctx.ui.note_user_interaction();
                                 ctx.dirty = true;
                             }
                         }
@@ -842,6 +1061,111 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_APP_SYNC_MINIMAL_WINDOW => {
+                let mut action: Option<(bool, Option<(i32, i32, i32, i32, bool)>)> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            let enter = ctx.ui.minimal_mode;
+                            if enter {
+                                if ctx.saved_normal_window.is_none() {
+                                    let was_max = IsZoomed(hwnd).as_bool();
+                                    let mut wp = WINDOWPLACEMENT {
+                                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                                        ..Default::default()
+                                    };
+                                    let rc = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                                        wp.rcNormalPosition
+                                    } else {
+                                        let mut wr = RECT::default();
+                                        let _ = GetWindowRect(hwnd, &mut wr);
+                                        wr
+                                    };
+                                    let rw = (rc.right - rc.left).max(780);
+                                    let rh = (rc.bottom - rc.top).max(540);
+                                    ctx.saved_normal_window =
+                                        Some((rc.left, rc.top, rw, rh, was_max));
+                                }
+                                action = Some((true, None));
+                            } else {
+                                action = Some((false, ctx.saved_normal_window.take()));
+                            }
+                        }
+                    }
+                });
+
+                if let Some((enter, saved)) = action {
+                    let scale = dpi_scale_for_hwnd(hwnd);
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let has_mon = GetMonitorInfoW(hmon, &mut mi).as_bool();
+                    if enter {
+                        if IsZoomed(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let mut cur_rc = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut cur_rc);
+                        let sq = (crate::theme::Theme::MINIMAL_MODE_SIZE * scale).round() as i32;
+                        let (nx, ny) = if has_mon {
+                            let max_x = (mi.rcWork.right - sq).max(mi.rcWork.left);
+                            let max_y = (mi.rcWork.bottom - sq).max(mi.rcWork.top);
+                            (
+                                cur_rc.left.clamp(mi.rcWork.left, max_x),
+                                cur_rc.top.clamp(mi.rcWork.top, max_y),
+                            )
+                        } else {
+                            (cur_rc.left, cur_rc.top)
+                        };
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            nx,
+                            ny,
+                            sq,
+                            sq,
+                            SWP_NOZORDER | SWP_FRAMECHANGED,
+                        );
+                    } else {
+                        let (rx, ry, rw, rh, was_max) = saved.unwrap_or_else(|| {
+                            let dw = (1240.0 * scale).round() as i32;
+                            let dh = (800.0 * scale).round() as i32;
+                            if has_mon {
+                                let x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left - dw) / 2).max(20);
+                                let y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top - dh) / 2).max(20);
+                                (x, y, dw, dh, false)
+                            } else {
+                                (80, 60, dw, dh, false)
+                            }
+                        });
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            SWP_NOZORDER | SWP_FRAMECHANGED,
+                        );
+                        if was_max {
+                            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                        }
+                    }
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+
             windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
                 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
                 let hdrop = HDROP(wparam.0 as *mut c_void);
@@ -869,6 +1193,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.abort_background_tasks_on_exit();
                             ctx.ui.flush_pending_disk_writes_sync();
                         }
                     }
@@ -1143,6 +1468,8 @@ mod win_app {
             );
             ui.current_monitor_hz = init_mon_hz;
             ui.is_window_focused = GetForegroundWindow() == hwnd;
+            ui.is_window_minimized = IsIconic(hwnd).as_bool();
+            ui.start_startup_tasks();
 
             WIN_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(WindowContext {
@@ -1156,6 +1483,7 @@ mod win_app {
                     last_mon_poll: init_mon_poll,
                     monitor_hz: init_mon_hz,
                     force_mon_refresh: false,
+                    saved_normal_window: None,
                 });
             });
 
@@ -1172,6 +1500,8 @@ mod win_app {
             .ok();
 
             let mut last_frame = Instant::now();
+            let mut next_sw_deadline: Option<Instant> = None;
+            let mut eco_qos_guard = crate::EcoQosGuard::new();
             let mut msg = MSG::default();
             let mut running = true;
 
@@ -1196,6 +1526,18 @@ mod win_app {
                             );
                             ctx.ui.current_monitor_hz = ctx.monitor_hz;
                             ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
+                            if is_minimized {
+                                let was_min = ctx.ui.is_window_minimized;
+                                ctx.ui.pause_motion_art_for_minimize();
+                                if !was_min
+                                    && (ctx.ui.is_aggressive_memory_trim_enabled()
+                                        || ctx.ui.has_pending_heavy_mem_trim())
+                                {
+                                    ctx.ui.run_heavy_memory_trim_on_minimize(&mut ctx.renderer);
+                                }
+                            } else if ctx.ui.is_window_minimized {
+                                ctx.ui.resume_from_minimize();
+                            }
                             if ctx.ui.drain_messages(&mut ctx.renderer) {
                                 ctx.dirty = true;
                             }
@@ -1205,6 +1547,9 @@ mod win_app {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
                     }
                 });
+
+                // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
+                eco_qos_guard.apply(is_minimized, animating);
 
                 if animating {
                     let frame_start = Instant::now();
@@ -1242,13 +1587,14 @@ mod win_app {
                         }
                     });
 
-                    // Hybrid Hardware VBlank (`Present(sync_interval)`) + precision hr_timer fallback:
-                    // - When `sync_interval > 0` (`VSync` or exact divisor like 240/60=4, 144/72=2),
-                    //   only sleep via hr_timer if Present returned early without waiting for VBlank (e.g. occluded).
-                    // - When `sync_interval == 0`, sleep precisely to `sw_target_ns`.
+                    // Single-source pacing:
+                    // - Focused hardware VSync (`sync_interval > 0`): driven by DXGI VBlank; only guard occluded early return.
+                    // - Unfocused visible Lyrics & software-paced paths (`sync_interval == 0`): driven SOLELY by the
+                    //   monotonic high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with zero beat-frequency jitter!
                     let (sync_interval, resolved_hz, sw_target_ns) = pacing;
-                    let elapsed_ns = frame_start.elapsed().as_nanos() as u64;
                     let wait_ns = if sync_interval > 0 {
+                        next_sw_deadline = None;
+                        let elapsed_ns = frame_start.elapsed().as_nanos() as u64;
                         let min_ns = 1_000_000_000u64 / (resolved_hz.max(30) as u64);
                         if elapsed_ns + 1_800_000 < min_ns {
                             min_ns.saturating_sub(elapsed_ns)
@@ -1256,8 +1602,14 @@ mod win_app {
                             0
                         }
                     } else if let Some(target_ns) = sw_target_ns {
-                        target_ns.saturating_sub(elapsed_ns)
+                        crate::compute_monotonic_sw_wait_ns(
+                            Instant::now(),
+                            frame_start,
+                            target_ns,
+                            &mut next_sw_deadline,
+                        )
                     } else {
+                        next_sw_deadline = None;
                         0
                     };
 
@@ -1278,7 +1630,10 @@ mod win_app {
                                         MWMO_INPUTAVAILABLE,
                                     );
                                 } else {
-                                    let _ = WaitForSingleObject(th, 40);
+                                    let wait_ms = ((wait_ns / 1_000_000) as u32)
+                                        .saturating_add(16)
+                                        .clamp(20, 200);
+                                    let _ = WaitForSingleObject(th, wait_ms);
                                 }
                             }
                         } else {
@@ -1286,6 +1641,7 @@ mod win_app {
                         }
                     }
                 } else {
+                    next_sw_deadline = None;
                     // === IDLE / SILENT STATE: Monitor-paced non-blocking present if dirty (prevents 300-1000Hz
                     //     paused mouse-move Present(0, 0) GPU storms!), then block in kernel `GetMessageW` (0.00% CPU/GPU!) ===
                     let (should_draw, idle_mon_hz) = if is_minimized {
@@ -1351,6 +1707,7 @@ mod win_app {
                         }
                     }
 
+                    let mut marquee_wake_ms: Option<u32> = None;
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -1359,11 +1716,20 @@ mod win_app {
                                     ctx.ui.lyrics_view.release_gpu_caches(&mut ctx.renderer);
                                     ctx.renderer.release_row_fx_surfaces();
                                     ctx.renderer.trim_gpu_staging_if_dirty();
+                                } else {
+                                    marquee_wake_ms = ctx.ui.marquee_next_wake_ms();
                                 }
                             }
                         }
                     });
+                    if let Some(ms) = marquee_wake_ms {
+                        let _ = SetTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID, ms, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                    }
 
+                    // Restore OS default power throttling before blocking in GetMessageW!
+                    eco_qos_guard.apply(is_minimized, false);
                     // Kernel-blocking wait: zero CPU, zero GPU until next OS input or async wakeup message!
                     let ret = GetMessageW(&mut msg, None, 0, 0);
                     if ret.0 <= 0 {
@@ -1385,6 +1751,7 @@ mod win_app {
                 }
             }
 
+            eco_qos_guard.apply(true, false);
             if let Some(th) = hr_timer {
                 let _ = windows::Win32::Foundation::CloseHandle(th);
             }

@@ -968,6 +968,338 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "頭外定位と初期反射レンダリング（2系統の出力エンドポイントが必要）",
             "외부화 두부 그림자 및 초기 반사 렌더링 (출력 엔드포인트 2개 필요)"
         ]),
+
+        // --- CJK Lyrics Wave Distortion, Auto-Update Modals & Settings ---
+        ("中文/日文等方块字扭曲动效", [
+            "中文/日文等方塊字扭曲動效",
+            "CJK Ideograph Wave Distortion",
+            "中国語・日本語の波形歪み演出",
+            "한·중·일 문자 웨이브 왜곡 효과"
+        ]),
+        ("启动时自动检查更新", [
+            "啟動時自動檢查更新",
+            "Check for Updates on Launch",
+            "起動時に自動でアップデート確認",
+            "시작 시 자동으로 업데이트 확인"
+        ]),
+        ("自动下载更新并在下次启动时静默安装", [
+            "自動下載更新並在下次啟動時靜默安裝",
+            "Auto-Download & Silently Install on Next Launch",
+            "自動ダウンロードして次回起動時にサイレント更新",
+            "업데이트 자동 다운로드 및 다음 시작 시 자동 설치"
+        ]),
+        ("开启自动静默更新后，检测到新版本将在后台下载并校验安装包，下次启动时自动完成安装；歌词动效参考了 LyricsBlossom。", [
+            "開啟自動靜默更新後，偵測到新版本將在背景下載並校驗安裝包，下次啟動時自動完成安裝；歌詞動效參考了 LyricsBlossom。",
+            "When silent auto-update is enabled, new releases download and verify in the background and install automatically on next launch; lyrics inspired by LyricsBlossom.",
+            "自動サイレント更新を有効にすると新バージョンを裏で検証・取得し次回起動時に自動更新します。歌詞演出は LyricsBlossom を参考にしています。",
+            "자동 무인 업데이트를 켜면 새 버전을 백그라운드에서 다운로드·검증 후 다음 시작 시 자동 설치합니다. 가사 모션은 LyricsBlossom을 참고했습니다."
+        ]),
+        ("发现新版本", ["發現新版本", "Update Available", "新しいバージョンが利用可能", "새 업데이트 사용 가능"]),
+        ("自动更新", ["自動更新", "Auto Update", "自動アップデート", "자동 업데이트"]),
+        ("立即自动更新", ["立即自動更新", "Install Update Now", "今すぐ自動更新", "지금 자동 업데이트"]),
+        ("跳过本次更新", ["跳過本次更新", "Skip This Version", "このバージョンをスキップ", "이번 버전 건너뛰기"]),
+        ("不再提示", ["不再提示", "Don't Remind Again", "今後通知しない", "다시 알리지 않음"]),
+        ("正在下载更新安装包...", [
+            "正在下載更新安裝包...",
+            "Downloading update installer...",
+            "アップデータをダウンロード中...",
+            "업데이트 설치 파일 다운로드 중..."
+        ]),
+        ("正在准备静默更新并重启...", [
+            "正在準備靜默更新並重新啟動...",
+            "Launching silent update & restarting...",
+            "サイレント更新を準備して再起動中...",
+            "자동 업데이트 실행 및 재시작 준비 중..."
+        ]),
+        ("已下载就绪，点击「自动更新」立即静默安装", [
+            "已下載就緒，點擊「自動更新」立即靜默安裝",
+            "Ready to install — click Auto Update to apply now",
+            "準備完了。「自動アップデート」ですぐに更新できます",
+            "설치 준비 완료 — '자동 업데이트'를 눌러 즉시 설치하세요"
+        ]),
+        ("更新概要", ["更新概要", "What's New", "アップデート概要", "업데이트 요약"]),
+        ("已更新至最新版本", ["已更新至最新版本", "Updated to the Latest Version", "最新バージョンに更新されました", "최신 버전으로 업데이트되었습니다"]),
+        ("知道了", ["知道了", "Got It", "了解", "확인"]),
+        ("下载中...", ["下載中...", "Downloading...", "ダウンロード中...", "다운로드 중..."]),
+        ("停止并关闭", ["停止並關閉", "Stop & Close", "中止して閉じる", "중지 및 닫기"]),
+        ("点击「自动更新」下载并静默安装最新安装包，更新完成后自动重启。", [
+            "點擊「自動更新」下載並靜默安裝最新安裝包，更新完成後自動重新啟動。",
+            "Click Auto Update to download and silently install the update, then relaunch automatically.",
+            "「自動アップデート」をクリックして最新版を取得・サイレント更新後に自動再起動します。",
+            "'자동 업데이트'를 눌러 최신 설치 파일을 다운로드·자동 설치 후 자동으로 재시작합니다."
+        ]),
+        ("• 体验优化与问题修复", [
+            "• 體驗最佳化與問題修復",
+            "• Experience improvements and bug fixes",
+            "• パフォーマンス改善と不具合修正",
+            "• 사용 경험 개선 및 버그 수정"
+        ]),
+
+        // --- Lyrics Long-Word Float, Latin Letter Spacing & Adaptive Performance Policy ---
+        ("英文长词单字符飘动", [
+            "英文長詞單字元飄動",
+            "English Long-Word Per-Letter Float",
+            "長い英単語の文字ごと浮遊演出",
+            "긴 영문 단어 글자별 부유 모션"
+        ]),
+        ("英文歌词字间距", [
+            "英文歌詞字間距",
+            "English Lyrics Letter Spacing",
+            "英文歌詞の文字間隔",
+            "영문 가사 자간"
+        ]),
+        ("标准 (0 px)", [
+            "標準 (0 px)",
+            "Standard (0 px)",
+            "標準 (0 px)",
+            "표준 (0 px)"
+        ]),
+        ("紧凑 (-1 px)", [
+            "緊湊 (-1 px)",
+            "Compact (-1 px)",
+            "コンパクト (-1 px)",
+            "좁게 (-1 px)"
+        ]),
+        ("更紧 (-2 px)", [
+            "更緊 (-2 px)",
+            "Tighter (-2 px)",
+            "より狭く (-2 px)",
+            "더 좁게 (-2 px)"
+        ]),
+        ("歌词上浮距离", [
+            "歌詞上浮距離",
+            "Lyrics Lift Distance",
+            "歌詞の浮き上がり幅",
+            "가사 부유 높이"
+        ]),
+        ("轻柔", [
+            "輕柔",
+            "Low",
+            "弱",
+            "약하게"
+        ]),
+        ("适中", [
+            "適中",
+            "Medium",
+            "中",
+            "보통"
+        ]),
+        ("明显", [
+            "明顯",
+            "High",
+            "強",
+            "강하게"
+        ]),
+        ("极简模式", [
+            "極簡模式",
+            "Minimal Mode",
+            "ミニマルモード",
+            "미니멀 모드"
+        ]),
+        ("退出极简模式", [
+            "退出極簡模式",
+            "Exit Minimal Mode",
+            "ミニマルモード終了",
+            "미니멀 모드 종료"
+        ]),
+        ("发现", [
+            "探索",
+            "Discover",
+            "見つける",
+            "둘러보기"
+        ]),
+        ("返回", [
+            "返回",
+            "Back",
+            "戻る",
+            "뒤로"
+        ]),
+        ("暂无播放列表", [
+            "尚無播放清單",
+            "No playlists yet",
+            "プレイリストなし",
+            "재생목록 없음"
+        ]),
+        ("暂无内容", [
+            "尚無內容",
+            "No items yet",
+            "項目なし",
+            "항목 없음"
+        ]),
+        ("加载中…", [
+            "載入中…",
+            "Loading…",
+            "読み込み中…",
+            "불러오는 중…"
+        ]),
+        ("性能策略", [
+            "效能策略",
+            "Performance Policy",
+            "パフォーマンスポリシー",
+            "성능 정책"
+        ]),
+        ("自动均衡", [
+            "自動均衡",
+            "Auto Balanced",
+            "自動バランス",
+            "자동 균형"
+        ]),
+        ("极致视觉", [
+            "極致視覺",
+            "Max Visuals",
+            "最高ビジュアル",
+            "최고 시각 효과"
+        ]),
+        ("省电轻量", [
+            "省電輕量",
+            "Power Saver",
+            "省電力・軽量",
+            "절전 경량"
+        ]),
+        ("策略模式", [
+            "策略模式",
+            "Policy Mode",
+            "ポリシーモード",
+            "정책 모드"
+        ]),
+        ("降级保护中", [
+            "降級保護中",
+            "Degrading",
+            "負荷軽減中",
+            "성능 보호 중"
+        ]),
+        ("内存释放中", [
+            "記憶體釋放中",
+            "Memory Trim",
+            "メモリ解放中",
+            "메모리 해제 중"
+        ]),
+        ("高负载降级中", [
+            "高負載降級中",
+            "High-Load Guard Active",
+            "高負荷軽減中",
+            "고부하 보호 활성"
+        ]),
+        ("高负载 + 内存释放", [
+            "高負載 + 記憶體釋放",
+            "High-Load + Memory Trim",
+            "高負荷軽減＋メモリ解放",
+            "고부하 + 메모리 해제"
+        ]),
+        ("运行正常", [
+            "執行正常",
+            "Normal",
+            "正常",
+            "정상"
+        ]),
+        ("常开不降级", [
+            "常開不降級",
+            "Always Max",
+            "常に最高画質",
+            "항상 최고 화질"
+        ]),
+        ("省电轻量生效", [
+            "省電輕量生效",
+            "Lightweight Active",
+            "省電力モード有効",
+            "절전 모드 활성"
+        ]),
+        ("综合高负载掉帧保护", [
+            "綜合高負載掉幀保護",
+            "High-Load Frame-Drop Protection",
+            "高負荷フレーム落ち保護",
+            "고부하 프레임 드롭 보호"
+        ]),
+        ("连续掉帧且硬件负载达阈值时自动平滑降级", [
+            "連續掉幀且硬體負載達閾值時自動平滑降級",
+            "Smoothly degrades effects when sustained frame drops coincide with high HW load",
+            "連続フレーム落ちと高負荷が重なった際に自動で軽量化します",
+            "지속적인 프레임 드롭과 높은 하드웨어 부하가 겹치면 부드럽게 효과를 낮춥니다"
+        ]),
+        ("掉帧持续窗口", [
+            "掉幀持續視窗",
+            "Drop Duration Window",
+            "フレーム落ち判定時間",
+            "프레임 드롭 감지 창"
+        ]),
+        ("硬件负载阈值", [
+            "硬體負載閾值",
+            "Hardware Load Threshold",
+            "ハードウェア負荷しきい値",
+            "하드웨어 부하 임계값"
+        ]),
+        ("参与判定指标", [
+            "參與判定指標",
+            "Monitored Metrics",
+            "監視する指標",
+            "감시 지표"
+        ]),
+        ("自动关闭液态玻璃实时折射", [
+            "自動關閉液態玻璃即時折射",
+            "Auto-Disable Liquid Glass Refraction",
+            "リキッドガラス屈折を自動オフ",
+            "리퀴드 글래스 실시간 굴절 자동 끄기"
+        ]),
+        ("自动降低歌词离屏模糊采样率", [
+            "自動降低歌詞離屏模糊取樣率",
+            "Auto-Downsample Lyrics Blur",
+            "歌詞ぼかしサンプリングを自動低減",
+            "가사 오프스크린 블러 자동 다운샘플링"
+        ]),
+        ("自动收缩主页并发动态封面路数", [
+            "自動收縮首頁並行動態封面路數",
+            "Auto-Cap Home Motion Art Slots",
+            "ホーム動的カバー同時数を自動制限",
+            "홈 동시 모션 커버 수 자동 축소"
+        ]),
+        ("内存紧张但 CPU 充裕专项释放", [
+            "記憶體緊張但 CPU 充裕專項釋放",
+            "Memory-Tight / CPU-Ample Targeted Trim",
+            "メモリ逼迫・CPU余裕時の専用解放",
+            "메모리 부족 · CPU 여유 시 전용 해제"
+        ]),
+        ("内存或显存高压且 CPU 充裕时主动回收显存与动态封面", [
+            "記憶體或顯存高壓且 CPU 充裕時主動回收顯存與動態封面",
+            "Proactively trims VRAM & motion covers when RAM/VRAM is tight while CPU has headroom",
+            "RAM/VRAM逼迫かつCPU余裕時にキャッシュや動的カバーを自動解放します",
+            "RAM/VRAM은 부족하지만 CPU 여유가 있을 때 캐시와 모션 커버를 자동 정리합니다"
+        ]),
+        ("内存高压阈值", [
+            "記憶體高壓閾值",
+            "Memory Pressure Threshold",
+            "メモリ高負荷しきい値",
+            "메모리 압박 임계값"
+        ]),
+        ("CPU 充裕上限", [
+            "CPU 充裕上限",
+            "CPU Headroom Ceiling",
+            "CPU余裕の上限",
+            "CPU 여유 상한"
+        ]),
+        ("自动开启激进内存释放", [
+            "自動開啟激進記憶體釋放",
+            "Auto-Enable Aggressive Memory Trim",
+            "メモリ積極解放を自動オン",
+            "적극적 메모리 해제 자동 켜기"
+        ]),
+        ("自动关闭主页动态封面", [
+            "自動關閉首頁動態封面",
+            "Auto-Disable Home Motion Art",
+            "ホーム動的カバーを自動オフ",
+            "홈 모션 커버 자동 끄기"
+        ]),
+        ("自动关闭歌词页动态封面", [
+            "自動關閉歌詞頁動態封面",
+            "Auto-Disable Lyrics Motion Art",
+            "歌詞画面の動的カバーを自動オフ",
+            "가사 화면 모션 커버 자동 끄기"
+        ]),
+        ("实时硬件负载", [
+            "即時硬體負載",
+            "Live Telemetry",
+            "リアルタイム負荷",
+            "실시간 하드웨어 부하"
+        ]),
     ];
 
     let mut map = HashMap::with_capacity(entries.len() * 2);
@@ -1020,7 +1352,7 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
         Some(
             '待' | '偏' | '一' | '房' | '主' | '邀' | '私' | '黑' | '实' | '播' | '前'
                 | '声' | 'F' | '自' | '垂' | '当' | '源' | '正' | 'A' | '个' | '“'
-                | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检'
+                | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检' | '发' | '版'
         )
     );
     if !may_match_prefix && !has_mid_dot {
@@ -1163,6 +1495,26 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
             ResolvedLang::Ko => format!("곡 매칭 중... 일치 {rest}"),
             ResolvedLang::ZhCn => input.to_string(),
         });
+    }
+    if let Some(rest) = input.strip_prefix("发现新版本 ") {
+        let p = pick(lang, ["發現新版本 ", "Update Available: ", "新バージョン ", "새 버전 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("当前版本 ") {
+        let p = pick(lang, ["目前版本 ", "Current ", "現在 ", "현재 버전 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("正在下载更新 ") {
+        let p = pick(lang, ["正在下載更新 ", "Downloading update ", "アップデートをダウンロード中 ", "업데이트 다운로드 중 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已更新至 ") {
+        let p = pick(lang, ["已更新至 ", "Updated to ", "更新完了: ", "업데이트 완료: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("版本 ") {
+        let p = pick(lang, ["版本 ", "Version ", "バージョン ", "버전 "]);
+        return Cow::Owned(format!("{p}{rest}"));
     }
     if let Some(rest) = input.strip_prefix("AM Light · ") {
         let sub = translate_ui_text_for(rest, lang);

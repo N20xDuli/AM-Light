@@ -31,6 +31,40 @@ pub struct LyricSubSpan {
     pub end_sec: f64,
 }
 
+/// Three-tier vertical lift / float distance scale for active lyrics.
+/// `Large` (`1.00×`, default) preserves the exact current release maximum lift distance;
+/// `Medium` (`0.70×`) and `Small` (`0.40×`) proportionally tone down all active glyph/word lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LyricsLiftDistance {
+    Small,
+    Medium,
+    #[default]
+    Large,
+}
+
+impl LyricsLiftDistance {
+    pub const fn all() -> [Self; 3] {
+        [Self::Small, Self::Medium, Self::Large]
+    }
+
+    #[inline]
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.40,
+            Self::Medium => 0.70,
+            Self::Large => 1.00,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Small => "轻柔",
+            Self::Medium => "适中",
+            Self::Large => "明显",
+        }
+    }
+}
+
 /// How non-emphasized lyrics (normal words/characters without TTML emphasis or sustained duration)
 /// behave while active: by default they lift gently upward and sweep cleanly without glow or zoom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -77,6 +111,22 @@ pub struct LyricCharUnit {
     pub is_explicit_emphasis: bool,
     #[serde(default)]
     pub sub_spans: Vec<LyricSubSpan>,
+    /// Enclosing word start timestamp (seconds); populated in both `word_cjk_units` and
+    /// `char_units` so `lyrics_latin_long_word_float` stays decoupled from `lyrics_latin_by_word`.
+    #[serde(default)]
+    pub parent_word_start_sec: f64,
+    /// Enclosing word end timestamp (seconds).
+    #[serde(default)]
+    pub parent_word_end_sec: f64,
+    /// 0-based character index within the enclosing word (`0` for whole-word / single-char units).
+    #[serde(default)]
+    pub word_char_idx: u16,
+    /// Number of non-whitespace characters in the enclosing word.
+    #[serde(default)]
+    pub word_char_count: u16,
+    /// Number of non-CJK alphanumeric characters in the enclosing word (`>= 2` for multi-char Latin words).
+    #[serde(default)]
+    pub word_alnum_count: u16,
 }
 
 pub const SLOW_NON_EMPH_MIN_DUR_SEC: f64 = 0.55;
@@ -304,6 +354,50 @@ impl LyricCharUnit {
         } else {
             self.is_explicit_emphasis
         }
+    }
+
+    /// Returns the total duration (seconds) of this unit's enclosing word (matching parent word
+    /// duration in both `lyrics_latin_by_word = true` and `lyrics_latin_by_word = false` modes).
+    #[inline]
+    pub fn effective_word_dur_sec(&self) -> f64 {
+        let parent_span = if self.parent_word_end_sec > self.parent_word_start_sec {
+            self.parent_word_end_sec - self.parent_word_start_sec
+        } else {
+            0.0
+        };
+        let own_span = (self.end_sec - self.start_sec).max(0.0);
+        self.word_dur_sec.max(parent_span).max(own_span)
+    }
+
+    /// Normalized `[0.0 .. 1.0]` intra-word horizontal position for single-character units.
+    #[inline]
+    pub fn word_local_u(&self) -> f32 {
+        if self.word_char_count <= 1 {
+            0.5
+        } else {
+            (((self.word_char_idx as f32) + 0.5) / (self.word_char_count as f32)).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Sweep progress `[0.0 .. 1.0]` across the enclosing parent word at `t_sec` (used in
+    /// single-character mode when `lyrics_latin_by_word == false` so Latin long-word float
+    /// follows the exact same staggered wave curve across all letters of the parent word).
+    #[inline]
+    pub fn parent_word_sweep_progress(&self, t_sec: f64) -> f32 {
+        if self.word_char_count <= 1 || self.parent_word_end_sec <= self.parent_word_start_sec {
+            return self.sweep_progress(t_sec);
+        }
+        if t_sec <= self.parent_word_start_sec {
+            return 0.0;
+        }
+        if t_sec >= self.parent_word_end_sec {
+            return 1.0;
+        }
+        if self.sub_spans.len() > 1 {
+            return self.sweep_progress(t_sec);
+        }
+        let dur = (self.parent_word_end_sec - self.parent_word_start_sec).max(0.025);
+        ((t_sec - self.parent_word_start_sec) / dur).clamp(0.0, 1.0) as f32
     }
 
     /// Computes `[0.0 .. 1.0]` karaoke sweep progress at `t_sec`, preserving exact piecewise
@@ -623,8 +717,13 @@ pub struct LyricsAnimator {
     pub hovered_line: Option<usize>,
     /// When `true` (default), CJK scripts animate per `字` while English/Latin scripts animate per `word`.
     pub latin_by_word: bool,
+    /// Vertical lift distance multiplier (`0.40` = Small, `0.70` = Medium, `1.00` = Large / current max).
+    pub lift_distance_scale: f32,
     interlude_latched: Option<Option<usize>>,
     layout_initialized: bool,
+    heights_backfilled: bool,
+    last_anchor_idx: usize,
+    last_viewport_h: f32,
     last_playhead_sec: f64,
     clamp_reset_seq: u64,
     /// Reusable per-frame layout scratch buffer (eliminates per-frame `Vec<f32>` heap allocation in `step()`).
@@ -648,8 +747,12 @@ impl Default for LyricsAnimator {
             pressed_line: None,
             hovered_line: None,
             latin_by_word: true,
+            lift_distance_scale: LyricsLiftDistance::Large.scale(),
             interlude_latched: None,
             layout_initialized: false,
+            heights_backfilled: false,
+            last_anchor_idx: 0,
+            last_viewport_h: 720.0,
             last_playhead_sec: -1.0,
             clamp_reset_seq: 0,
             rel_y_scratch: Vec::new(),
@@ -696,6 +799,8 @@ impl LyricsAnimator {
         self.hovered_line = None;
         self.interlude_latched = None;
         self.layout_initialized = false;
+        self.heights_backfilled = false;
+        self.last_anchor_idx = 0;
         self.last_playhead_sec = -1.0;
         self.interlude = InterludeDotsState::default();
         self.interlude_height_spring.snap(0.0);
@@ -734,6 +839,123 @@ impl LyricsAnimator {
 
     pub fn reset_layout_snap(&mut self) {
         self.layout_initialized = false;
+        self.heights_backfilled = false;
+    }
+
+    /// Commits a user click-to-seek on `target_line_idx`:
+    /// folds any active manual wheel scroll offset directly into every line's visual coordinate,
+    /// zeros cascade stagger delays and manual scroll state immediately, and locks the clicked
+    /// line as primary anchor so it glides smoothly from its exact on-screen position into the
+    /// 24% focal spot instead of flying off-screen or freezing for 3.2s.
+    pub fn commit_line_seek(&mut self, target_line_idx: usize) {
+        let offset = self.user_scroll_offset;
+        for st in &mut self.line_states {
+            if offset.abs() > 1e-4 {
+                st.y_spring.value -= offset;
+                st.y_spring.target -= offset;
+                st.pending_target_y -= offset;
+            }
+            st.y_spring.velocity = 0.0;
+            st.stagger_delay_rem = 0.0;
+            st.max_word_t = -1.0;
+        }
+        self.user_scroll_offset = 0.0;
+        self.user_scroll_target = 0.0;
+        self.user_scroll_vel = 0.0;
+        self.user_scroll_until = None;
+        self.interlude_latched = None;
+        self.last_playhead_sec = -1.0;
+        self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
+        if target_line_idx < self.line_states.len() {
+            self.primary_active_idx = Some(target_line_idx);
+            self.secondary_active_idx = None;
+            self.last_anchor_idx = target_line_idx;
+        }
+    }
+
+    /// Releases the 3.2s manual wheel-scroll lock immediately upon progress-bar drag or click seek:
+    /// smoothly folds any active `user_scroll_offset` into every line's visual `y_spring.value`,
+    /// zeros cascade stagger delays and manual scroll state, and resets monotonic word clamps so
+    /// the next `step()` immediately glides to the newly seeked playhead instead of stalling 3.2s.
+    pub fn release_user_scroll_for_seek(&mut self) {
+        let offset = self.user_scroll_offset;
+        let had_manual_scroll = offset.abs() > 1e-4
+            || self.user_scroll_target.abs() > 1e-4
+            || self.user_scroll_vel.abs() > 1e-4
+            || self.user_scroll_until.is_some();
+        for st in &mut self.line_states {
+            if offset.abs() > 1e-4 {
+                st.y_spring.value -= offset;
+                st.y_spring.target -= offset;
+                st.pending_target_y -= offset;
+            }
+            if had_manual_scroll {
+                st.y_spring.velocity = 0.0;
+            }
+            st.stagger_delay_rem = 0.0;
+            st.max_word_t = -1.0;
+        }
+        self.user_scroll_offset = 0.0;
+        self.user_scroll_target = 0.0;
+        self.user_scroll_vel = 0.0;
+        self.user_scroll_until = None;
+        self.interlude_latched = None;
+        self.last_playhead_sec = -1.0;
+        self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn needs_initial_height_snap(&self) -> bool {
+        !self.heights_backfilled
+    }
+
+    /// Silently snaps every line's `y_spring` (`value`, `target`, `pending_target_y`, zero velocity,
+    /// zero stagger delay) after real multi-line wrapped heights are backfilled into
+    /// `line_states[i].measured_height` on frame 1 after track/lyrics change or viewport resize.
+    /// Eliminates track-switch frame-1 overlap and frame-2 spring micro-jump!
+    pub fn snap_y_layout_to_measured_heights(&mut self, viewport_h: f32) {
+        let n = self.line_states.len();
+        if n == 0 {
+            self.heights_backfilled = true;
+            return;
+        }
+        let eff_vp_h = if viewport_h > 1.0 {
+            self.last_viewport_h = viewport_h;
+            viewport_h
+        } else {
+            self.last_viewport_h.max(400.0)
+        };
+        let anchor_idx = self
+            .primary_active_idx
+            .unwrap_or(self.last_anchor_idx)
+            .min(n - 1);
+        let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
+        let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
+
+        self.rel_y_scratch.clear();
+        self.rel_y_scratch.reserve(n);
+        let mut cursor = 0.0f32;
+        let interlude_after = self.interlude.after_line_idx;
+        if interlude_after.is_none() && self.interlude_height_spring.value > 0.5 {
+            cursor += self.interlude_height_spring.value;
+        }
+        for i in 0..n {
+            self.rel_y_scratch.push(cursor);
+            cursor += self.line_states[i].measured_height + dyn_line_spacing;
+            if interlude_after == Some(i) && self.interlude_height_spring.value > 0.5 {
+                cursor += self.interlude_height_spring.value;
+            }
+        }
+        let selected_screen_y = (eff_vp_h * 0.24).clamp(68.0, 380.0);
+        let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
+        for i in 0..n {
+            let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
+            let st = &mut self.line_states[i];
+            st.y_spring.snap(desired_y);
+            st.pending_target_y = desired_y;
+            st.stagger_delay_rem = 0.0;
+        }
+        self.heights_backfilled = true;
     }
 
     pub fn on_user_wheel(&mut self, delta_px: f32) {
@@ -993,6 +1215,8 @@ impl LyricsAnimator {
         let line_changed = self.primary_active_idx != active_1;
         self.primary_active_idx = active_1;
         self.secondary_active_idx = active_2;
+        self.last_anchor_idx = anchor_idx;
+        self.last_viewport_h = viewport_h;
 
         // Responsive vertical rhythm for large/fullscreen windows
         let vp_scale = (viewport_h / 720.0).clamp(0.92, 1.55);
@@ -1098,12 +1322,15 @@ impl LyricsAnimator {
                 let lift_dt = if is_sel { dt_sec } else { (dt_sec * 2.5).min(0.05) };
                 let mut any_lift_active = is_sel && line.has_word_sync;
 
+                let lift_scale = self.lift_distance_scale.clamp(0.0, 1.0);
+                let syl_lift_px = Self::SYLLABLE_LIFT_PX * lift_scale;
+
                 if st.syllable_lifts.len() != line.syllables.len() {
                     st.syllable_lifts = vec![Spring1D::syllable_lift(0.0); line.syllables.len()];
                 }
                 for (s_idx, syl) in line.syllables.iter().enumerate() {
                     let lift_target = if is_sel && line.has_word_sync && t_word >= syl.start_sec {
-                        -Self::SYLLABLE_LIFT_PX
+                        -syl_lift_px
                     } else {
                         0.0
                     };
@@ -1126,7 +1353,7 @@ impl LyricsAnimator {
                 }
                 for (b_idx, bsyl) in line.bg_syllables.iter().enumerate() {
                     let lift_target = if is_sel && line.has_word_sync && t_word >= bsyl.start_sec {
-                        -(Self::SYLLABLE_LIFT_PX * 0.8)
+                        -(syl_lift_px * 0.8)
                     } else {
                         0.0
                     };
@@ -1144,7 +1371,7 @@ impl LyricsAnimator {
                 }
 
                 // Step per-unit (`字` for CJK; `word` or `char` for Latin per user switch!) lift springs!
-                let char_lift_dist = Self::CHAR_LIFT_PX * vp_scale.clamp(0.95, 1.35);
+                let char_lift_dist = Self::CHAR_LIFT_PX * lift_scale * vp_scale.clamp(0.95, 1.35);
                 let active_units = line.units_for_mode(self.latin_by_word);
                 if st.char_lifts.len() != active_units.len() {
                     st.char_lifts = vec![Spring1D::char_lift(0.0); active_units.len()];
@@ -1357,17 +1584,23 @@ pub fn is_cjk_char(c: char) -> bool {
 
 /// Subdivides multi-character syllables/words into individual character (`字`) units across ALL scripts
 /// (used when the user explicitly disables English per-word mode).
+/// Also backfills parent-word boundaries (`parent_word_start_sec`, `parent_word_end_sec`, `word_dur_sec`,
+/// `word_char_idx`, `word_char_count`, `word_alnum_count`) across contiguous non-CJK characters so
+/// `lyrics_latin_long_word_float` stays 100% decoupled from `lyrics_latin_by_word == false`!
 pub fn build_char_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<LyricCharUnit> {
     let mut out = Vec::new();
+    let mut meta: Vec<(bool, bool)> = Vec::new(); // (preceded_by_ws, is_cjk)
+    let mut saw_ws = true;
     for syl in syllables {
         if syl.utf16_len == 0 || syl.text.is_empty() {
             continue;
         }
-        let mut clusters: Vec<(u32, u32, String, f64)> = Vec::new();
+        let mut clusters: Vec<(u32, u32, String, f64, bool, bool)> = Vec::new();
         let mut rel_u16 = 0u32;
         for ch in syl.text.chars() {
             let cu16 = ch.len_utf16() as u32;
             if ch.is_whitespace() {
+                saw_ws = true;
                 rel_u16 += cu16;
                 continue;
             }
@@ -1379,38 +1612,101 @@ pub fn build_char_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<Lyric
                     continue;
                 }
             }
-            let w = if ch.is_alphanumeric() || is_cjk_char(ch) {
+            let cjk = is_cjk_char(ch);
+            let w = if ch.is_alphanumeric() || cjk {
                 1.0
             } else {
                 0.35
             };
-            clusters.push((rel_u16, cu16, ch.to_string(), w));
+            clusters.push((rel_u16, cu16, ch.to_string(), w, saw_ws, cjk));
+            saw_ws = false;
             rel_u16 += cu16;
         }
         if clusters.is_empty() {
             continue;
         }
-        let word_dur = (syl.end_sec - syl.start_sec).max(0.03);
+        let span_dur = (syl.end_sec - syl.start_sec).max(0.03);
         let total_w: f64 = clusters.iter().map(|c| c.3).sum::<f64>().max(0.01);
         let mut acc_t = syl.start_sec;
-        for (rel_s, u16_len, ch_str, w) in clusters {
-            let dt = word_dur * (w / total_w);
+        for (rel_s, u16_len, ch_str, w, prec_ws, cjk) in clusters {
+            let dt = span_dur * (w / total_w);
             let c_start = acc_t;
             let c_end = (acc_t + dt).max(c_start + 0.015);
             acc_t += dt;
+            let is_alnum_non_cjk = !cjk && ch_str.chars().any(|c| !is_cjk_char(c) && c.is_alphanumeric());
             out.push(LyricCharUnit {
                 ch_str,
                 start_sec: c_start,
                 end_sec: c_end,
-                word_dur_sec: word_dur,
+                word_dur_sec: span_dur,
                 utf16_start: syl.utf16_start + rel_s,
                 utf16_len: u16_len,
                 is_sustained: syl.is_sustained,
                 is_explicit_emphasis: syl.is_explicit_emphasis,
                 sub_spans: Vec::new(),
+                parent_word_start_sec: c_start,
+                parent_word_end_sec: c_end,
+                word_char_idx: 0,
+                word_char_count: 1,
+                word_alnum_count: u16::from(is_alnum_non_cjk),
             });
+            meta.push((prec_ws, cjk));
         }
     }
+
+    // Backfill parent-word timing & intra-word character position across contiguous non-CJK runs
+    // (matching the exact word boundaries of `build_word_cjk_units_from_syllables`, including
+    // multi-<span> melisma words like `lo`+`ve` and multi-word spans like `In the night`!).
+    let mut i = 0usize;
+    while i < out.len() {
+        if meta[i].1 {
+            out[i].parent_word_start_sec = out[i].start_sec;
+            out[i].parent_word_end_sec = out[i].end_sec;
+            out[i].word_char_idx = 0;
+            out[i].word_char_count = 1;
+            out[i].word_alnum_count = 0;
+            i += 1;
+            continue;
+        }
+        let g_start = i;
+        let mut g_end = i + 1;
+        while g_end < out.len()
+            && !meta[g_end].1
+            && !meta[g_end].0
+            && out[g_end - 1].utf16_start + out[g_end - 1].utf16_len == out[g_end].utf16_start
+        {
+            g_end += 1;
+        }
+        let w_start = out[g_start..g_end]
+            .iter()
+            .map(|u| u.start_sec)
+            .fold(f64::INFINITY, f64::min);
+        let w_end = out[g_start..g_end]
+            .iter()
+            .map(|u| u.end_sec)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let w_dur = (w_end - w_start).max(0.03);
+        let w_count = (g_end - g_start).min(u16::MAX as usize) as u16;
+        let w_alnum = out[g_start..g_end]
+            .iter()
+            .filter(|u| {
+                u.ch_str
+                    .chars()
+                    .any(|c| !is_cjk_char(c) && c.is_alphanumeric())
+            })
+            .count()
+            .min(u16::MAX as usize) as u16;
+        for (k, u) in out[g_start..g_end].iter_mut().enumerate() {
+            u.word_dur_sec = w_dur;
+            u.parent_word_start_sec = w_start;
+            u.parent_word_end_sec = w_end;
+            u.word_char_idx = k.min(u16::MAX as usize) as u16;
+            u.word_char_count = w_count;
+            u.word_alnum_count = w_alnum;
+        }
+        i = g_end;
+    }
+
     out
 }
 
@@ -1531,6 +1827,11 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
                     is_sustained: a.is_sustained,
                     is_explicit_emphasis: a.is_explicit_emphasis,
                     sub_spans: Vec::new(),
+                    parent_word_start_sec: a.start_sec,
+                    parent_word_end_sec: a.end_sec,
+                    word_char_idx: 0,
+                    word_char_count: 1,
+                    word_alnum_count: 0,
                 });
                 unit_atom_spans.push(vec![(a.weight, a.start_sec, a.end_sec)]);
             }
@@ -1564,6 +1865,11 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
                     is_sustained: a.is_sustained,
                     is_explicit_emphasis: a.is_explicit_emphasis,
                     sub_spans: Vec::new(),
+                    parent_word_start_sec: a.start_sec,
+                    parent_word_end_sec: a.end_sec,
+                    word_char_idx: 0,
+                    word_char_count: 1,
+                    word_alnum_count: 0,
                 });
                 unit_atom_spans.push(vec![(a.weight, a.start_sec, a.end_sec)]);
                 last_was_cjk = false;
@@ -1599,6 +1905,11 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
                     is_sustained: a.is_sustained,
                     is_explicit_emphasis: a.is_explicit_emphasis,
                     sub_spans: Vec::new(),
+                    parent_word_start_sec: a.start_sec,
+                    parent_word_end_sec: a.end_sec,
+                    word_char_idx: 0,
+                    word_char_count: 1,
+                    word_alnum_count: 0,
                 });
                 unit_atom_spans.push(vec![(a.weight, a.start_sec, a.end_sec)]);
             }
@@ -1607,6 +1918,17 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
     }
 
     for (unit, spans) in out.iter_mut().zip(unit_atom_spans.into_iter()) {
+        unit.parent_word_start_sec = unit.start_sec;
+        unit.parent_word_end_sec = unit.end_sec;
+        unit.word_char_idx = 0;
+        let non_ws_cnt = unit.ch_str.chars().filter(|c| !c.is_whitespace()).count();
+        let alnum_cnt = unit
+            .ch_str
+            .chars()
+            .filter(|c| !is_cjk_char(*c) && c.is_alphanumeric())
+            .count();
+        unit.word_char_count = non_ws_cnt.min(u16::MAX as usize) as u16;
+        unit.word_alnum_count = alnum_cnt.min(u16::MAX as usize) as u16;
         if spans.len() > 1 {
             let tot_w: f64 = spans.iter().map(|s| s.0).sum::<f64>().max(0.01);
             let mut acc_w = 0.0f64;
@@ -1629,29 +1951,197 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
     out
 }
 
-fn recompute_utf16_offsets(text: &mut String, syllables: &mut [LyricSyllable]) {
+/// Plan A native TTML multi-syllable melisma minimum merged word duration (seconds).
+/// A contiguous non-CJK word split into `>= 2` raw non-punctuation `<span>` syllables whose
+/// merged duration reaches `>= 0.75s` is classified as native hard-marked emphasis
+/// (`is_explicit_emphasis = true`), active even when `lyrics_auto_emphasis == false`.
+pub const TTML_MELISMA_MIN_DUR_SEC: f64 = 0.75;
+/// Plan A raised `lyrics_auto_emphasis` minimum duration for a single CJK character (Han/Kana/Hangul).
+pub const AUTO_EMPH_CJK_MIN_DUR_SEC: f64 = 1.35;
+/// Maximum duration cap for mid-line auto-detected sustained notes (guards corrupted timestamps).
+pub const AUTO_EMPH_CJK_MAX_DUR_SEC: f64 = 12.0;
+/// Plan A raised `lyrics_auto_emphasis` minimum duration for a single-`<span>` Latin/alphabetic word.
+pub const AUTO_EMPH_LATIN_MIN_DUR_SEC: f64 = 1.45;
+/// Minimum alphabetic character count for single-`<span>` Latin auto-emphasis.
+pub const AUTO_EMPH_LATIN_MIN_ALPHA_LEN: usize = 2;
+/// Maximum alphabetic character count for single-`<span>` Latin auto-emphasis.
+pub const AUTO_EMPH_LATIN_MAX_ALPHA_LEN: usize = 8;
+/// Minimum average seconds per alphabetic character for single-`<span>` Latin auto-emphasis.
+pub const AUTO_EMPH_LATIN_MIN_AVG_CHAR_SEC: f64 = 0.30;
+/// Line-end trailing silence guard: final syllable of a line with duration `> 4.5s` is excluded
+/// from heuristic `sustained_by_dur` so inter-line silence gaps never false-flash.
+pub const AUTO_EMPH_LINE_END_SILENCE_GUARD_SEC: f64 = 4.5;
+
+#[inline]
+fn is_melisma_word_piece_syllable(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut has_alnum = false;
+    for ch in trimmed.chars() {
+        // CJK characters are written without spaces between adjacent `<span>`s (`慢` + `啊`),
+        // so they must NEVER be merged as a multi-syllable split of a single word.
+        if is_cjk_char(ch) {
+            return false;
+        }
+        if ch.is_alphanumeric() {
+            has_alnum = true;
+        }
+    }
+    has_alnum
+}
+
+#[inline]
+fn is_word_join_punct(ch: char) -> bool {
+    matches!(ch, '\'' | '’' | '-')
+}
+
+#[inline]
+fn is_pure_word_join_punct_syllable(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty() && trimmed.chars().all(is_word_join_punct)
+}
+
+#[inline]
+fn can_join_raw_syllables_without_ws(prev_text: &str, next_text: &str) -> bool {
+    let Some(prev_last) = prev_text.chars().last() else {
+        return false;
+    };
+    let Some(next_first) = next_text.chars().next() else {
+        return false;
+    };
+    if prev_last.is_whitespace() || next_first.is_whitespace() {
+        return false;
+    }
+    if is_cjk_char(prev_last) || is_cjk_char(next_first) {
+        return false;
+    }
+    let prev_ok = prev_last.is_alphanumeric() || is_word_join_punct(prev_last);
+    let next_ok = next_first.is_alphanumeric() || is_word_join_punct(next_first);
+    prev_ok && next_ok
+}
+
+/// Detects TTML native multi-syllable hard-split melismas at the RAW `LyricSyllable` (`<span>`)
+/// level BEFORE character splitting (never using `LyricCharUnit::sub_spans.len()`!).
+/// Any contiguous non-whitespace non-CJK word composed of `>= 2` non-pure-punctuation raw `<span>`
+/// syllables whose merged duration (`last_end - first_start`) is `>= 0.75s` marks every syllable
+/// in that word with `is_explicit_emphasis = true` and `is_sustained = true`.
+fn mark_ttml_melisma_explicit_emphasis(syllables: &mut [LyricSyllable]) {
+    let n = syllables.len();
+    let mut i = 0usize;
+    while i < n {
+        if !is_melisma_word_piece_syllable(&syllables[i].text) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        let mut non_punct_count = 1usize;
+        while end + 1 < n {
+            let prev_txt = syllables[end].text.as_str();
+            let next_txt = syllables[end + 1].text.as_str();
+            if !can_join_raw_syllables_without_ws(prev_txt, next_txt) {
+                break;
+            }
+            if is_melisma_word_piece_syllable(next_txt) {
+                end += 1;
+                non_punct_count += 1;
+            } else if is_pure_word_join_punct_syllable(next_txt) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let mut eff_end = end;
+        while eff_end > start && !is_melisma_word_piece_syllable(&syllables[eff_end].text) {
+            eff_end -= 1;
+        }
+        if non_punct_count >= 2 {
+            let first_start = syllables[start..=eff_end]
+                .iter()
+                .map(|s| s.start_sec)
+                .fold(f64::INFINITY, f64::min);
+            let last_end = syllables[start..=eff_end]
+                .iter()
+                .map(|s| s.end_sec)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let merged_dur = last_end - first_start;
+            if merged_dur.is_finite() && (TTML_MELISMA_MIN_DUR_SEC..=30.0).contains(&merged_dur) {
+                for syl in &mut syllables[start..=eff_end] {
+                    syl.is_explicit_emphasis = true;
+                    syl.is_sustained = true;
+                }
+            }
+        }
+        i = end + 1;
+    }
+}
+
+fn recompute_utf16_offsets_ex(
+    text: &mut String,
+    syllables: &mut [LyricSyllable],
+    allow_auto_sustained: bool,
+) {
     let mut rebuilt = String::new();
     let mut u16_cursor = 0u32;
-    for syl in syllables.iter_mut() {
+    let last_non_empty_idx = syllables
+        .iter()
+        .rposition(|s| !s.text.trim().is_empty());
+
+    for (idx, syl) in syllables.iter_mut().enumerate() {
         let u16_len = syl.text.encode_utf16().count() as u32;
         syl.utf16_start = u16_cursor;
         syl.utf16_len = u16_len;
-        let dur = syl.end_sec - syl.start_sec;
-        let trimmed_chars = syl.text.trim().chars().count();
-        let avg_char_dur = dur / (trimmed_chars.max(1) as f64);
-        // Preserve explicit TTML emphasis markup; otherwise detect genuinely sustained vocal notes:
-        // - Long held note >= 1.00s on a concise word/syllable (<= 8 chars), OR
-        // - Clearly drawn-out vowel/syllable >= 0.85s with >= 0.42s per character
-        let sustained_by_dur = trimmed_chars > 0
-            && (((1.00..=30.0).contains(&dur) && trimmed_chars <= 8)
-                || ((0.85..=30.0).contains(&dur)
-                    && trimmed_chars <= 6
-                    && avg_char_dur >= 0.42));
-        syl.is_sustained = syl.is_explicit_emphasis || syl.is_sustained || sustained_by_dur;
+
+        if allow_auto_sustained {
+            let dur = syl.end_sec - syl.start_sec;
+            let is_line_end_trailing = last_non_empty_idx == Some(idx);
+            let max_dur = if is_line_end_trailing {
+                AUTO_EMPH_LINE_END_SILENCE_GUARD_SEC
+            } else {
+                AUTO_EMPH_CJK_MAX_DUR_SEC
+            };
+            let trimmed = syl.text.trim();
+            let cjk_chars = trimmed.chars().filter(|&c| is_cjk_char(c)).count();
+            let non_cjk_alpha_chars = trimmed
+                .chars()
+                .filter(|&c| !is_cjk_char(c) && c.is_alphabetic())
+                .count();
+            let sustained_by_dur = if !dur.is_finite() || dur <= 0.0 || dur > max_dur {
+                false
+            } else if cjk_chars == 1 && non_cjk_alpha_chars == 0 {
+                // Plan A raised CJK single-character auto-emphasis threshold: >= 1.35s
+                dur >= AUTO_EMPH_CJK_MIN_DUR_SEC
+            } else if cjk_chars == 0
+                && (AUTO_EMPH_LATIN_MIN_ALPHA_LEN..=AUTO_EMPH_LATIN_MAX_ALPHA_LEN)
+                    .contains(&non_cjk_alpha_chars)
+            {
+                // Plan A raised single-<span> Latin word auto-emphasis threshold:
+                // >= 1.45s AND alphabetic length 2..=8 AND avg >= 0.30s/char (single word only)
+                let is_single_word = !trimmed.chars().any(char::is_whitespace);
+                let avg_char_dur = dur / (non_cjk_alpha_chars as f64);
+                is_single_word
+                    && dur >= AUTO_EMPH_LATIN_MIN_DUR_SEC
+                    && avg_char_dur >= AUTO_EMPH_LATIN_MIN_AVG_CHAR_SEC
+            } else {
+                false
+            };
+            syl.is_sustained = syl.is_explicit_emphasis || syl.is_sustained || sustained_by_dur;
+        } else {
+            // Enhanced LRC infers ends from the next token start (not real vocal holds):
+            // NEVER set heuristic `sustained_by_dur = true`.
+            syl.is_sustained = syl.is_explicit_emphasis;
+        }
+
         rebuilt.push_str(&syl.text);
         u16_cursor += u16_len;
     }
     *text = rebuilt;
+}
+
+fn recompute_utf16_offsets(text: &mut String, syllables: &mut [LyricSyllable]) {
+    recompute_utf16_offsets_ex(text, syllables, true);
 }
 
 /// Subdivides a line `[start_sec, end_sec]` into natural grapheme/word syllables when explicitly requested
@@ -1792,8 +2282,8 @@ fn strip_ttml_aux_role_spans(fragment: &str) -> String {
 pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics> {
     static P_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"(?s)<p\b([^>]*)>(.*?)</p>").expect("valid p regex"));
-    static SPAN_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?s)<span\b([^>]*)>(.*?)</span>").expect("valid span regex"));
+    static STYLE_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<style\b([^>]*)/?>").expect("valid style regex"));
     static SW_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?s)<songwriter\b[^>]*>(.*?)</songwriter>").expect("valid songwriter regex")
     });
@@ -1829,6 +2319,23 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         let name = strip_all_xml_tags(&cap[1]).trim().to_string();
         if !name.is_empty() && !songwriters.contains(&name) {
             songwriters.push(name);
+        }
+    }
+
+    // Collect any `<style xml:id="..." tts:fontWeight="bold" .../>` emphasis style IDs declared in `<styling>`
+    let mut emph_style_ids: Vec<String> = Vec::new();
+    for s_cap in STYLE_RE.captures_iter(ttml) {
+        let s_attrs = &s_cap[1];
+        if attrs_have_explicit_emphasis(s_attrs, &[]) {
+            if let Some(id) = extract_xml_attr(s_attrs, "xml:id")
+                .or_else(|| extract_xml_attr(s_attrs, "id"))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if !emph_style_ids.iter().any(|existing| existing == id) {
+                    emph_style_ids.push(id.to_string());
+                }
+            }
         }
     }
 
@@ -1903,91 +2410,123 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             false
         };
 
+        let p_outer_emph = attrs_have_explicit_emphasis(p_attrs, &emph_style_ids);
+
         let mut inline_translation: Option<String> = None;
         let mut bg_syllables: Vec<LyricSyllable> = Vec::new();
         let mut bg_text_opt: Option<String> = None;
 
-        // Extract nested `<span ttm:role="x-translation">`, `<span ttm:role="x-bg">`, and strip `<span ttm:role="x-roman">`
+        // Extract nested `<span ttm:role="x-translation">`, `<span ttm:role="x-bg">`, and strip `<span ttm:role="x-roman">`,
+        // while tracking outer emphasis stack so `<span tts:fontWeight="bold"><span ttm:role="x-bg">...</span></span>` inherits too!
         let mut cleaned_body = String::with_capacity(p_body.len());
+        let mut outer_emph_stack: Vec<bool> = Vec::new();
         let mut cursor = 0usize;
-        while let Some(rel_open) = p_body[cursor..].find("<span") {
-            let open_idx = cursor + rel_open;
-            cleaned_body.push_str(&p_body[cursor..open_idx]);
-            let Some(rel_gt) = p_body[open_idx..].find('>') else {
-                cleaned_body.push_str(&p_body[open_idx..]);
-                cursor = p_body.len();
+        while cursor < p_body.len() {
+            let Some(rel_lt) = p_body[cursor..].find('<') else {
+                cleaned_body.push_str(&p_body[cursor..]);
                 break;
             };
-            let head = &p_body[open_idx..open_idx + rel_gt + 1];
-            let role = extract_xml_attr(head, "ttm:role").unwrap_or("");
-            if role == "x-translation" || role == "x-bg" || role == "x-roman" {
-                if head.ends_with("/>") {
-                    cursor = open_idx + rel_gt + 1;
+            let lt_idx = cursor + rel_lt;
+            cleaned_body.push_str(&p_body[cursor..lt_idx]);
+            let Some(rel_gt) = p_body[lt_idx..].find('>') else {
+                cleaned_body.push_str(&p_body[lt_idx..]);
+                break;
+            };
+            let tag_end = lt_idx + rel_gt + 1;
+            let head = &p_body[lt_idx..tag_end];
+            if is_ttml_span_close_tag(head) {
+                outer_emph_stack.pop();
+                cleaned_body.push_str(head);
+                cursor = tag_end;
+                continue;
+            }
+            if is_ttml_span_open_tag(head) {
+                let role = extract_xml_attr(head, "ttm:role").unwrap_or("");
+                let self_close = is_self_closing_xml_tag(head);
+                if role == "x-translation" || role == "x-bg" || role == "x-roman" {
+                    if self_close {
+                        cursor = tag_end;
+                        continue;
+                    }
+                    // Find matching `</span>` accounting for nested syllable `<span>` inside `x-bg` / `x-roman`!
+                    let mut depth = 1i32;
+                    let mut scan = tag_end;
+                    let inner_start = scan;
+                    let mut inner_end = p_body.len();
+                    while scan < p_body.len() {
+                        if let Some(sub_rel_lt) = p_body[scan..].find('<') {
+                            let sub_lt = scan + sub_rel_lt;
+                            let Some(sub_rel_gt) = p_body[sub_lt..].find('>') else {
+                                scan = p_body.len();
+                                break;
+                            };
+                            let sub_end = sub_lt + sub_rel_gt + 1;
+                            let sub_tag = &p_body[sub_lt..sub_end];
+                            if is_ttml_span_open_tag(sub_tag) {
+                                if !is_self_closing_xml_tag(sub_tag) {
+                                    depth += 1;
+                                }
+                            } else if is_ttml_span_close_tag(sub_tag) {
+                                depth -= 1;
+                                if depth == 0 {
+                                    inner_end = sub_lt;
+                                    scan = sub_end;
+                                    break;
+                                }
+                            }
+                            scan = sub_end;
+                        } else {
+                            scan = p_body.len();
+                        }
+                    }
+                    let inner = &p_body[inner_start..inner_end];
+                    if role == "x-translation" {
+                        let tr = strip_all_xml_tags(inner).trim().to_string();
+                        if !tr.is_empty() {
+                            inline_translation = Some(tr);
+                        }
+                    } else if role == "x-bg" {
+                        let inherited_bg_emph = p_outer_emph
+                            || outer_emph_stack.last().copied().unwrap_or(false)
+                            || attrs_have_explicit_emphasis(head, &emph_style_ids);
+                        let bg_vocal_only = strip_ttml_aux_role_spans(inner);
+                        let mut bg_syls = parse_ttml_inline_spans_ex(
+                            &bg_vocal_only,
+                            inherited_bg_emph,
+                            &emph_style_ids,
+                        );
+                        let mut bg_str = String::new();
+                        if !bg_syls.is_empty() {
+                            mark_ttml_melisma_explicit_emphasis(&mut bg_syls);
+                            recompute_utf16_offsets(&mut bg_str, &mut bg_syls);
+                            let trimmed = bg_str.trim();
+                            if !trimmed.is_empty() {
+                                bg_text_opt = Some(trimmed.to_string());
+                                bg_syllables = bg_syls;
+                            }
+                        } else {
+                            let raw_bg = strip_all_xml_tags(&bg_vocal_only).trim().to_string();
+                            if !raw_bg.is_empty() {
+                                bg_text_opt = Some(raw_bg);
+                            }
+                        }
+                    }
+                    cursor = scan;
                     continue;
                 }
-                // Find matching `</span>` accounting for nested syllable `<span>` inside `x-bg` / `x-roman`!
-                let mut depth = 1i32;
-                let mut scan = open_idx + rel_gt + 1;
-                let inner_start = scan;
-                let mut inner_end = p_body.len();
-                while scan < p_body.len() {
-                    if p_body[scan..].starts_with("<span") {
-                        let sub_self_close = p_body[scan..]
-                            .find('>')
-                            .is_some_and(|g| p_body[scan..scan + g + 1].ends_with("/>"));
-                        if !sub_self_close {
-                            depth += 1;
-                        }
-                        scan += 5;
-                    } else if p_body[scan..].starts_with("</span>") {
-                        depth -= 1;
-                        if depth == 0 {
-                            inner_end = scan;
-                            scan += 7;
-                            break;
-                        }
-                        scan += 7;
-                    } else {
-                        let ch_len = p_body[scan..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                        scan += ch_len;
-                    }
+                if !self_close {
+                    let parent_emph = outer_emph_stack.last().copied().unwrap_or(false);
+                    let cur_emph =
+                        parent_emph || attrs_have_explicit_emphasis(head, &emph_style_ids);
+                    outer_emph_stack.push(cur_emph);
                 }
-                let inner = &p_body[inner_start..inner_end];
-                if role == "x-translation" {
-                    let tr = strip_all_xml_tags(inner).trim().to_string();
-                    if !tr.is_empty() {
-                        inline_translation = Some(tr);
-                    }
-                } else if role == "x-bg" {
-                    let bg_vocal_only = strip_ttml_aux_role_spans(inner);
-                    let mut bg_syls = parse_ttml_inline_spans(&bg_vocal_only, &SPAN_RE);
-                    let mut bg_str = String::new();
-                    if !bg_syls.is_empty() {
-                        recompute_utf16_offsets(&mut bg_str, &mut bg_syls);
-                        let trimmed = bg_str.trim();
-                        if !trimmed.is_empty() {
-                            bg_text_opt = Some(trimmed.to_string());
-                            bg_syllables = bg_syls;
-                        }
-                    } else {
-                        let raw_bg = strip_all_xml_tags(&bg_vocal_only).trim().to_string();
-                        if !raw_bg.is_empty() {
-                            bg_text_opt = Some(raw_bg);
-                        }
-                    }
-                }
-                cursor = scan;
-            } else {
-                cleaned_body.push_str(head);
-                cursor = open_idx + rel_gt + 1;
             }
-        }
-        if cursor < p_body.len() {
-            cleaned_body.push_str(&p_body[cursor..]);
+            cleaned_body.push_str(head);
+            cursor = tag_end;
         }
         p_body = cleaned_body;
 
-        let mut syllables = parse_ttml_inline_spans(&p_body, &SPAN_RE);
+        let mut syllables = parse_ttml_inline_spans_ex(&p_body, p_outer_emph, &emph_style_ids);
         let has_word = !syllables.is_empty();
         if has_word {
             // Normalize `<p>`-relative span timestamps if authored relative to `p_begin`
@@ -2013,6 +2552,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
 
         let mut main_text = String::new();
         let (start_sec, end_sec) = if has_word {
+            mark_ttml_melisma_explicit_emphasis(&mut syllables);
             recompute_utf16_offsets(&mut main_text, &mut syllables);
             let s0 = p_begin.unwrap_or_else(|| syllables.first().map(|s| s.start_sec).unwrap_or(0.0));
             let s1 = p_end.unwrap_or_else(|| syllables.last().map(|s| s.end_sec).unwrap_or(s0 + 3.0));
@@ -2094,88 +2634,267 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
     })
 }
 
-fn parse_ttml_inline_spans(fragment: &str, span_re: &Regex) -> Vec<LyricSyllable> {
-    let mut out: Vec<LyricSyllable> = Vec::new();
-    let mut last_end_idx = 0usize;
-    let mut pending_prefix = String::new();
+#[inline]
+fn is_ttml_span_open_tag(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    if b.len() < 6 || b[0] != b'<' || !b[1..5].eq_ignore_ascii_case(b"span") {
+        return false;
+    }
+    matches!(b[5], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+}
 
-    for cap in span_re.captures_iter(fragment) {
-        let m = cap.get(0).unwrap();
-        // Preserve inter-span spaces & punctuation (`<span>Hello</span>! <span>World</span>`)!
-        let between_raw = strip_all_xml_tags(&fragment[last_end_idx..m.start()]);
-        if !between_raw.is_empty() {
-            // Collapse XML indentation newlines into single spaces while keeping spaces/punctuation intact
-            let mut norm = String::with_capacity(between_raw.len());
-            let mut prev_ws = false;
-            for ch in between_raw.chars() {
-                if ch == '\r' || ch == '\n' || ch == '\t' {
-                    if !prev_ws {
-                        norm.push(' ');
-                        prev_ws = true;
-                    }
-                } else {
-                    prev_ws = ch.is_whitespace();
-                    norm.push(ch);
-                }
-            }
-            if let Some(prev) = out.last_mut() {
-                prev.text.push_str(&norm);
-            } else {
-                let lead = norm.trim_start();
-                if !lead.is_empty() {
-                    pending_prefix.push_str(lead);
-                }
-            }
-        }
-        last_end_idx = m.end();
+#[inline]
+fn is_ttml_span_close_tag(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    if b.len() < 7 || b[0] != b'<' || b[1] != b'/' || !b[2..6].eq_ignore_ascii_case(b"span") {
+        return false;
+    }
+    matches!(b[6], b' ' | b'\t' | b'\r' | b'\n' | b'>')
+}
 
-        let attrs = &cap[1];
-        let role = extract_xml_attr(attrs, "ttm:role").unwrap_or("");
-        if role == "x-translation" || role == "x-bg" || role == "x-roman" {
-            continue;
+#[inline]
+fn is_self_closing_xml_tag(tag: &str) -> bool {
+    let trimmed = tag.trim_end();
+    trimmed.ends_with("/>")
+}
+
+fn attrs_have_explicit_emphasis(attrs: &str, emph_style_ids: &[String]) -> bool {
+    let lower_attrs = attrs.to_ascii_lowercase();
+    if lower_attrs.contains("emphasis") {
+        let explicit_none = extract_xml_attr(attrs, "tts:textEmphasis")
+            .or_else(|| extract_xml_attr(attrs, "textEmphasis"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+        if !explicit_none {
+            return true;
         }
-        let lower_attrs = attrs.to_ascii_lowercase();
-        let explicit_emph = lower_attrs.contains("emphasis")
-            || extract_xml_attr(attrs, "tts:fontStyle")
-                .is_some_and(|v| v.eq_ignore_ascii_case("italic"))
-            || extract_xml_attr(attrs, "tts:fontWeight")
-                .is_some_and(|v| v.eq_ignore_ascii_case("bold"));
-        let Some(b) = extract_xml_attr(attrs, "begin").and_then(parse_timestamp_str) else {
-            continue;
-        };
-        let e = extract_xml_attr(attrs, "end")
-            .and_then(parse_timestamp_str)
-            .or_else(|| {
-                extract_xml_attr(attrs, "dur")
-                    .and_then(parse_timestamp_str)
-                    .map(|d| b + d)
-            })
-            .unwrap_or(b + 0.22);
-        let mut txt = strip_all_xml_tags(&cap[2]);
-        if !pending_prefix.is_empty() {
-            pending_prefix.push_str(&txt);
-            txt = std::mem::take(&mut pending_prefix);
+    }
+    if extract_xml_attr(attrs, "tts:fontStyle")
+        .or_else(|| extract_xml_attr(attrs, "fontStyle"))
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("italic") || t.eq_ignore_ascii_case("oblique")
+        })
+    {
+        return true;
+    }
+    if extract_xml_attr(attrs, "tts:fontWeight")
+        .or_else(|| extract_xml_attr(attrs, "fontWeight"))
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("bold")
+                || t.eq_ignore_ascii_case("bolder")
+                || t.parse::<u32>().is_ok_and(|w| w >= 600)
+        })
+    {
+        return true;
+    }
+    if extract_xml_attr(attrs, "ttm:role")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("x-emphasis"))
+    {
+        return true;
+    }
+    if !emph_style_ids.is_empty() {
+        if let Some(style_val) = extract_xml_attr(attrs, "style") {
+            if style_val
+                .split_whitespace()
+                .any(|tok| emph_style_ids.iter().any(|id| id == tok))
+            {
+                return true;
+            }
         }
-        if txt.is_empty() {
-            continue;
+    }
+    false
+}
+
+fn normalize_inter_span_xml_text(raw: &str) -> String {
+    let unescaped = unescape_xml_entities(raw);
+    let mut norm = String::with_capacity(unescaped.len());
+    let mut prev_ws = false;
+    for ch in unescaped.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            if !prev_ws {
+                norm.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = ch.is_whitespace();
+            norm.push(ch);
         }
-        out.push(LyricSyllable {
-            text: txt,
-            start_sec: b,
-            end_sec: e.max(b + 0.03),
-            utf16_start: 0,
-            utf16_len: 0,
-            is_sustained: explicit_emph,
-            is_explicit_emphasis: explicit_emph,
-        });
+    }
+    norm
+}
+
+/// Proper recursive/stack-based TTML inline `<span>` traversal:
+/// - Propagates explicit emphasis (`tts:fontWeight="bold"`, `tts:fontStyle="italic"`,
+///   emphasis attributes, or `<style>` emphasis IDs) from ANY outer `<span>` (or `<p>`)
+///   down to all nested `<span begin="..." end="...">` syllable/word children!
+/// - Also supports inner untimed emphasis spans nested inside a timed `<span>`!
+/// - Preserves inter-span whitespace & punctuation verbatim and skips excluded auxiliary role subtrees.
+fn parse_ttml_inline_spans_ex(
+    fragment: &str,
+    inherited_emph: bool,
+    emph_style_ids: &[String],
+) -> Vec<LyricSyllable> {
+    struct SpanFrame {
+        emph: bool,
+        skip_subtree: bool,
+        timing: Option<(f64, f64)>,
+        emitted_child_syllable: bool,
+        own_text: String,
+        child_untimed_emph: bool,
     }
 
-    if last_end_idx < fragment.len() {
-        let tail = strip_all_xml_tags(&fragment[last_end_idx..]).trim_end().to_string();
-        if !tail.is_empty() {
-            if let Some(last) = out.last_mut() {
-                last.text.push_str(&tail);
+    let mut out: Vec<LyricSyllable> = Vec::new();
+    let mut stack: Vec<SpanFrame> = Vec::new();
+    let mut pending_prefix = String::new();
+    let mut pending_inter_text = String::new();
+
+    let flush_inter_text = |out: &mut Vec<LyricSyllable>, pending_inter: &mut String| {
+        if !pending_inter.is_empty() {
+            if let Some(prev) = out.last_mut() {
+                prev.text.push_str(pending_inter);
             }
+            pending_inter.clear();
+        }
+    };
+
+    let mut pos = 0usize;
+    while pos < fragment.len() {
+        if fragment[pos..].starts_with("<!--") {
+            if let Some(end_rel) = fragment[pos + 4..].find("-->") {
+                pos += 4 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let next_lt = fragment[pos..].find('<');
+        let text_end = match next_lt {
+            Some(rel) => pos + rel,
+            None => fragment.len(),
+        };
+        if text_end > pos {
+            let raw_chunk = &fragment[pos..text_end];
+            let in_skip = stack.last().is_some_and(|f| f.skip_subtree);
+            if !in_skip {
+                let top_emph = stack.last().map(|f| f.emph).unwrap_or(inherited_emph);
+                let active_timed_idx = stack
+                    .iter()
+                    .rposition(|f| f.timing.is_some());
+                if let Some(t_idx) = active_timed_idx.filter(|&idx| !stack[idx].emitted_child_syllable)
+                {
+                    let unescaped = unescape_xml_entities(raw_chunk);
+                    if !unescaped.is_empty() {
+                        if top_emph && !unescaped.trim().is_empty() {
+                            stack[t_idx].child_untimed_emph = true;
+                        }
+                        stack[t_idx].own_text.push_str(&unescaped);
+                    }
+                } else {
+                    let norm = normalize_inter_span_xml_text(raw_chunk);
+                    if !norm.is_empty() {
+                        if !out.is_empty() {
+                            pending_inter_text.push_str(&norm);
+                        } else {
+                            let lead = norm.trim_start();
+                            if !lead.is_empty() {
+                                pending_prefix.push_str(lead);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = text_end;
+            continue;
+        }
+
+        // Handle `<...>` XML tag starting at `pos`
+        let Some(gt_rel) = fragment[pos..].find('>') else {
+            break;
+        };
+        let tag_end = pos + gt_rel + 1;
+        let tag = &fragment[pos..tag_end];
+        pos = tag_end;
+
+        if is_ttml_span_open_tag(tag) {
+            if is_self_closing_xml_tag(tag) {
+                continue;
+            }
+            let attrs_end = tag.len().saturating_sub(1);
+            let attrs = &tag[5..attrs_end];
+            let parent_skip = stack.last().is_some_and(|f| f.skip_subtree);
+            let role = extract_xml_attr(attrs, "ttm:role").unwrap_or("");
+            let skip_subtree =
+                parent_skip || role == "x-translation" || role == "x-bg" || role == "x-roman";
+            let parent_emph = stack.last().map(|f| f.emph).unwrap_or(inherited_emph);
+            let self_emph = !skip_subtree && attrs_have_explicit_emphasis(attrs, emph_style_ids);
+            let emph = parent_emph || self_emph;
+            let timing = if skip_subtree {
+                None
+            } else {
+                extract_xml_attr(attrs, "begin")
+                    .and_then(parse_timestamp_str)
+                    .map(|b| {
+                        let e = extract_xml_attr(attrs, "end")
+                            .and_then(parse_timestamp_str)
+                            .or_else(|| {
+                                extract_xml_attr(attrs, "dur")
+                                    .and_then(parse_timestamp_str)
+                                    .map(|d| b + d)
+                            })
+                            .unwrap_or(b + 0.22);
+                        (b, e.max(b + 0.03))
+                    })
+            };
+            if timing.is_some() {
+                flush_inter_text(&mut out, &mut pending_inter_text);
+            }
+            stack.push(SpanFrame {
+                emph,
+                skip_subtree,
+                timing,
+                emitted_child_syllable: false,
+                own_text: String::new(),
+                child_untimed_emph: false,
+            });
+        } else if is_ttml_span_close_tag(tag) {
+            if let Some(frame) = stack.pop() {
+                if !frame.skip_subtree && !frame.emitted_child_syllable {
+                    if let Some((b, e)) = frame.timing {
+                        let mut txt = frame.own_text;
+                        if !pending_prefix.is_empty() {
+                            pending_prefix.push_str(&txt);
+                            txt = std::mem::take(&mut pending_prefix);
+                        }
+                        if !txt.is_empty() {
+                            flush_inter_text(&mut out, &mut pending_inter_text);
+                            let explicit_emph = frame.emph || frame.child_untimed_emph;
+                            out.push(LyricSyllable {
+                                text: txt,
+                                start_sec: b,
+                                end_sec: e,
+                                utf16_start: 0,
+                                utf16_len: 0,
+                                is_sustained: explicit_emph,
+                                is_explicit_emphasis: explicit_emph,
+                            });
+                            for anc in &mut stack {
+                                if anc.timing.is_some() {
+                                    anc.emitted_child_syllable = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Any other inline XML tag (e.g. `<br/>`, `<ruby>`) is ignored cleanly
+    }
+
+    let tail = pending_inter_text.trim_end();
+    if !tail.is_empty() {
+        if let Some(last) = out.last_mut() {
+            last.text.push_str(tail);
         }
     }
     out
@@ -2506,7 +3225,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
                 if let Some(last_s) = syllables.last() {
                     end_sec = end_sec.max(last_s.end_sec).min(next_start.max(start_sec + 0.25));
                 }
-                recompute_utf16_offsets(&mut main_text, &mut syllables);
+                recompute_utf16_offsets_ex(&mut main_text, &mut syllables, false);
             } else {
                 syllables.clear();
             }
