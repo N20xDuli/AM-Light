@@ -2880,6 +2880,7 @@ mod tests {
                 motion_video_url: None,
                 tracks: new.clone(),
                 related_albums: Vec::new(),
+                release_sections: Vec::new(),
             },
             1700000000,
         );
@@ -3839,7 +3840,8 @@ lo48.m3u8\n";
         assert_eq!(legacy.netease_quality, NetEaseQuality::ExHigh);
         assert_eq!(legacy.qq_quality, QQQuality::Mp3_320);
 
-        // 2. Roundtrip serialization of all 5 PlaybackBackend variants + headings & motion support
+        // 2. Roundtrip serialization of all 8 PlaybackBackend variants + headings & motion support
+        assert_eq!(PlaybackBackend::ALL.len(), 8);
         for &be in &PlaybackBackend::ALL {
             let s = serde_json::to_string(&be).unwrap();
             let back: PlaybackBackend = serde_json::from_str(&s).unwrap();
@@ -3853,6 +3855,9 @@ lo48.m3u8\n";
         assert!(PlaybackBackend::AppleMusicWeb.supports_motion_artwork());
         assert!(!PlaybackBackend::NetEase.supports_motion_artwork());
         assert!(!PlaybackBackend::QQMusic.supports_motion_artwork());
+        assert!(!PlaybackBackend::Spotify.supports_motion_artwork());
+        assert!(!PlaybackBackend::Spotify.uses_native_stream_player());
+        assert_eq!(PlaybackBackend::Spotify.mode_tag(), "spotify");
 
         // 3. UI backend switching updates settings, global active backend, clears stale caches cleanly
         let mut ui = AppUi::new(0);
@@ -3871,6 +3876,10 @@ lo48.m3u8\n";
         ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicWeb));
         assert_eq!(ui.settings.playback_backend, PlaybackBackend::AppleMusicWeb);
         assert_eq!(get_active_playback_backend(), PlaybackBackend::AppleMusicWeb);
+
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Spotify));
+        assert_eq!(ui.settings.playback_backend, PlaybackBackend::Spotify);
+        assert_eq!(get_active_playback_backend(), PlaybackBackend::Spotify);
 
         ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::ExternalSmtc));
         assert_eq!(ui.settings.playback_backend, PlaybackBackend::ExternalSmtc);
@@ -4040,7 +4049,8 @@ lo48.m3u8\n";
         ui.cover_launch_anim = None;
         assert!(ui.pending_detail_artwork.is_some());
 
-        // 3. Backend switch after paused Apple Music Native strictly isolates stale AM state
+        // 3. Seamless source switching preserves active playback & queue until new source starts playing,
+        //    and strictly isolates stale snapshots from non-playing engines once switched!
         ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
         ui.smtc = SmtcState {
             active: true,
@@ -4055,8 +4065,18 @@ lo48.m3u8\n";
         };
         ui.switch_playback_backend(PlaybackBackend::NetEase);
         assert_eq!(ui.settings.playback_backend, PlaybackBackend::NetEase);
-        assert!(ui.smtc.title.is_empty(), "switching backend must clear departed backend metadata");
-        // Stale AM Native snapshot must be rejected while on NetEase
+        assert_eq!(
+            ui.effective_playing_backend(),
+            PlaybackBackend::AppleMusicNative,
+            "switching browse source while a track is loaded must preserve the active playing engine"
+        );
+        assert_eq!(
+            ui.smtc.title, "AM Track",
+            "switching browse source must not wipe active track metadata until new source plays"
+        );
+        // Once playback switches to NetEase, stale AM Native snapshots must be strictly rejected
+        ui.activate_playing_backend(PlaybackBackend::NetEase);
+        ui.smtc = SmtcState::default();
         ui.on_playback_state_changed(SmtcState {
             active: true,
             title: "Stale AM Track".to_string(),
@@ -4098,6 +4118,7 @@ lo48.m3u8\n";
             motion_video_url: None,
             tracks: Vec::new(),
             related_albums: Vec::new(),
+            release_sections: Vec::new(),
         };
         assert_eq!(artist_det.kind, "ne-artist");
         assert!(!matches!(ui.route, PageRoute::Settings));
@@ -4160,6 +4181,7 @@ lo48.m3u8\n";
             motion_video_url: None,
             tracks: vec![sample_tr.clone()],
             related_albums: Vec::new(),
+            release_sections: Vec::new(),
         });
         ui.execute_action(UiAction::OpenPlaylistTransferModal);
         assert!(ui.transfer_modal.is_some());
@@ -6627,6 +6649,7 @@ lo48.m3u8\n";
             is_trial: false,
             referer: String::new(),
             cookie: None,
+            ..Default::default()
         };
         let t0 = Instant::now();
         let mut last_spec = None;
@@ -7200,6 +7223,7 @@ lo48.m3u8\n";
                 motion_video_url: None,
                 tracks: make_tracks("DetailTrack"),
                 related_albums: Vec::new(),
+                release_sections: Vec::new(),
             });
             ui.step_and_render_ex(&mut renderer, 0.0, false);
             ui.step_and_render_ex(&mut renderer, 0.0, false);
@@ -8268,6 +8292,11 @@ avc_1080.m3u8
             "Settled Home with >=5 active motion covers must lock pacing to 42ms/24Hz video cadence"
         );
 
+        // Re-anchor playhead right before idle-skip measurement so wall-clock elapsed during
+        // the 4 prime frames never lands on a MiniPlayer progress pixel bucket boundary!
+        ui.on_playback_state_changed(mk_smtc(30.0));
+        ui.step_and_render_ex(&mut renderer, 0.0, false);
+
         // Reset counters & step 10 settled playing frames with ZERO visual changes -> 100% idle-skipped!
         renderer.reset_frame_stats();
         ui.reset_cadence_stats();
@@ -8872,12 +8901,47 @@ avc_1080.m3u8
             "叶惠美",
             "周杰伦"
         ));
-        assert!(motion_album_candidate_matches(
+        assert!(!motion_album_candidate_matches(
             "Anti-Hero",
             "Taylor Swift",
             "Midnights",
             "Midnights (3am Edition)",
             "Taylor Swift"
+        ));
+        assert!(motion_album_candidate_matches(
+            "Anti-Hero",
+            "Taylor Swift",
+            "Midnights (3am Edition)",
+            "Midnights (3am Edition)",
+            "Taylor Swift"
+        ));
+        assert!(!motion_album_candidate_matches(
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            "Positions",
+            "Ariana Grande"
+        ));
+        assert!(!motion_album_candidate_matches(
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            "Positions (Deluxe)",
+            "Ariana Grande"
+        ));
+        assert!(motion_album_candidate_matches(
+            "positions",
+            "Ariana Grande",
+            "Positions (Deluxe)",
+            "Positions (Deluxe)",
+            "Ariana Grande"
+        ));
+        assert!(!motion_album_candidate_matches(
+            "七里香",
+            "周杰伦",
+            "七里香",
+            "地表最強",
+            "周杰伦"
         ));
         assert!(!motion_album_candidate_matches(
             "晴天",
@@ -9476,8 +9540,11 @@ avc_1080.m3u8
             ..Default::default()
         };
         // Frame 1 warms cold 200-line DirectWrite layout cache + 2560x1440 GPU surfaces,
-        // Frame 2 runs warm (<10ms) to anchor a fresh 33ms aurora gate timestamp!
-        for _ in 0..2 {
+        // Frame 2 runs warm (<10ms) after the 33ms gate expires to anchor a fresh aurora timestamp!
+        for iter in 0..2 {
+            if iter == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(36));
+            }
             r.begin_draw(Color::rgb(12, 12, 16));
             lv.draw(
                 &mut r,
@@ -9833,6 +9900,7 @@ avc_1080.m3u8
             quality_label: "FLAC".to_string(),
             nominal_bitrate_kbps: 1411,
             is_trial: false,
+            ..Default::default()
         };
         let specs = inspect_audio_file_specs_from_header(40_000_000, &flac_head, &dummy_stream, 44_100, 2, 240.0);
         assert_eq!(specs.codec, "FLAC");
@@ -10090,6 +10158,7 @@ avc_1080.m3u8
             motion_video_url: None,
             tracks: (0..12).map(&make_track).collect(),
             related_albums: Vec::new(),
+            release_sections: Vec::new(),
         });
         ui.execute_action(UiAction::OpenPlaylistTransferModal);
         assert!(ui.transfer_modal.is_some());
@@ -13551,6 +13620,7 @@ avc_1080.m3u8
                     })
                     .collect(),
                 related_albums: Vec::new(),
+                release_sections: Vec::new(),
             });
             for _ in 0..8 {
                 ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
@@ -13652,5 +13722,2020 @@ avc_1080.m3u8
         unsafe {
             let _ = DestroyWindow(hwnd_set);
         }
+    }
+
+    fn build_valid_stereo_44100_16bit_flac(num_frames: u32) -> Vec<u8> {
+        fn flac_crc8(data: &[u8]) -> u8 {
+            let mut crc = 0u8;
+            for &b in data {
+                crc ^= b;
+                for _ in 0..8 {
+                    if (crc & 0x80) != 0 {
+                        crc = (crc << 1) ^ 0x07;
+                    } else {
+                        crc <<= 1;
+                    }
+                }
+            }
+            crc
+        }
+        fn flac_crc16(data: &[u8]) -> u16 {
+            let mut crc = 0u16;
+            for &b in data {
+                crc ^= (b as u16) << 8;
+                for _ in 0..8 {
+                    if (crc & 0x8000) != 0 {
+                        crc = (crc << 1) ^ 0x8005;
+                    } else {
+                        crc <<= 1;
+                    }
+                }
+            }
+            crc
+        }
+
+        let block_size = 4096u32;
+        let total_samples = (num_frames as u64) * (block_size as u64);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        // STREAMINFO metadata block (last=1, type=0, len=34)
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        out.extend_from_slice(&(block_size as u16).to_be_bytes());
+        out.extend_from_slice(&(block_size as u16).to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        let packed: u64 = ((44100u64) << 44)
+            | (1u64 << 41)
+            | (15u64 << 36)
+            | (total_samples & ((1u64 << 36) - 1));
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+
+        for frame_idx in 0..num_frames {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&[0xFF, 0xF8, 0xC9, 0x18, frame_idx as u8]);
+            let crc8 = flac_crc8(&frame);
+            frame.push(crc8);
+            for ch in 0..2 {
+                frame.push(0x02);
+                for s in 0..block_size {
+                    let t = ((frame_idx * block_size + s) as f32) / 44100.0;
+                    let freq = if ch == 0 { 440.0 } else { 554.37 };
+                    let sample = ((2.0 * PI * freq * t).sin() * 14000.0) as i16;
+                    frame.extend_from_slice(&sample.to_be_bytes());
+                }
+            }
+            let crc16 = flac_crc16(&frame);
+            frame.extend_from_slice(&crc16.to_be_bytes());
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    #[test]
+    fn test_am_import_aes128_ncm_decrypt_flac_to_alac_and_tagging() {
+        use am_light_lib::am_import::{
+            aes128_decrypt_block, aes128_encrypt_block, build_ncm_payload_for_test,
+            convert_flac_to_alac_file, decrypt_ncm_bytes, detect_audio_format, embed_m4a_tags,
+            embed_mp3_tags, parse_flac_streaminfo, resolve_am_auto_add_dir,
+            stage_file_into_am_auto_add, AudioTagMetadata, DetectedAudioFormat,
+        };
+
+        // 1. NIST FIPS-197 AES-128 Appendix B reference vector
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let pt: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
+            0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34,
+        ];
+        let ct_expected: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb,
+            0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32,
+        ];
+        let ct = aes128_encrypt_block(&pt, &key);
+        assert_eq!(ct, ct_expected, "AES-128 encrypt must match FIPS-197 vector");
+        assert_eq!(
+            aes128_decrypt_block(&ct, &key),
+            pt,
+            "AES-128 decrypt must invert FIPS-197 vector"
+        );
+
+        // 2. Synthesize real valid 16-bit 44.1kHz stereo FLAC -> wrap into NCM -> decrypt back to FLAC!
+        let flac_bytes = build_valid_stereo_44100_16bit_flac(4);
+        let info = parse_flac_streaminfo(&flac_bytes).expect("valid FLAC STREAMINFO");
+        assert_eq!(info.sample_rate, 44100);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits_per_sample, 16);
+
+        let fake_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let ncm_flac = build_ncm_payload_for_test(
+            &flac_bytes,
+            "flac",
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            Some(&fake_png),
+        );
+        assert_eq!(detect_audio_format(&ncm_flac, "ncm"), DetectedAudioFormat::Ncm);
+        let dec = decrypt_ncm_bytes(&ncm_flac).expect("NCM -> FLAC decrypt must succeed");
+        assert_eq!(dec.format, DetectedAudioFormat::Flac);
+        assert_eq!(dec.audio_bytes, flac_bytes);
+        assert_eq!(dec.title.as_deref(), Some("晴天"));
+        assert_eq!(dec.artist.as_deref(), Some("周杰伦"));
+        assert_eq!(dec.album.as_deref(), Some("叶惠美"));
+        assert_eq!(dec.cover_bytes.as_deref(), Some(fake_png.as_slice()));
+
+        let mp3_payload = [0xFFu8, 0xFB, 0x90, 0x64, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66].repeat(32);
+        let ncm_mp3 = build_ncm_payload_for_test(&mp3_payload, "mp3", "七里香", "周杰伦", "七里香", None);
+        let dec_mp3 = decrypt_ncm_bytes(&ncm_mp3).expect("NCM -> MP3 decrypt");
+        assert_eq!(dec_mp3.format, DetectedAudioFormat::Mp3);
+        assert_eq!(dec_mp3.audio_bytes, mp3_payload);
+
+        // 3. Real Windows Media Foundation FLAC -> ALAC (.m4a) lossless conversion + iTunes MP4 tagging!
+        let tmp_dir = std::env::temp_dir().join("am_light_test_flac_to_alac");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create test temp dir");
+        let flac_path = tmp_dir.join("input.flac");
+        let alac_path = tmp_dir.join("output_alac.m4a");
+        std::fs::write(&flac_path, &dec.audio_bytes).expect("write test flac");
+
+        convert_flac_to_alac_file(&flac_path, &alac_path)
+            .expect("Windows Media Foundation FLAC -> ALAC (.m4a) conversion must succeed");
+        let raw_m4a = std::fs::read(&alac_path).expect("read ALAC m4a");
+        assert!(raw_m4a.len() > 256, "ALAC file too small: {}", raw_m4a.len());
+        assert_eq!(&raw_m4a[4..8], b"ftyp", "ALAC output must be a valid MP4/M4A container");
+        assert!(
+            raw_m4a.windows(4).any(|w| w == b"alac"),
+            "ALAC output must contain an `alac` sample entry atom"
+        );
+
+        let tag_meta = AudioTagMetadata {
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            cover_bytes: Some(fake_png.clone()),
+        };
+        embed_m4a_tags(&alac_path, &tag_meta).expect("embed_m4a_tags must succeed");
+        let tagged_m4a = std::fs::read(&alac_path).expect("read tagged m4a");
+        assert!(tagged_m4a.windows(4).any(|w| w == b"ilst"));
+        assert!(tagged_m4a.windows(4).any(|w| w == b"covr"));
+        assert!(tagged_m4a.windows("晴天".len()).any(|w| w == "晴天".as_bytes()));
+        assert!(tagged_m4a.windows("周杰伦".len()).any(|w| w == "周杰伦".as_bytes()));
+
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::core::HSTRING;
+            use windows::Win32::Media::MediaFoundation::{
+                MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFShutdown,
+                MFStartup, MFAudioFormat_PCM, MFSTARTUP_NOSOCKET, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+                MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION,
+            };
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).expect("MFStartup verify");
+            let decoded_frames = {
+                let h = HSTRING::from(alac_path.as_os_str());
+                let rdr = MFCreateSourceReaderFromURL(&h, None)
+                    .expect("MediaFoundation must reopen tagged ALAC .m4a cleanly");
+                let mt = MFCreateMediaType().unwrap();
+                mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).unwrap();
+                mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).unwrap();
+                rdr.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &mt)
+                    .expect("MSAlacDecoder must decode tagged ALAC .m4a to PCM");
+                let mut frames = 0u32;
+                loop {
+                    let mut flags = 0u32;
+                    let mut samp = None;
+                    rdr.ReadSample(
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        None,
+                        Some(&mut samp),
+                    )
+                    .expect("ReadSample on tagged ALAC .m4a");
+                    if samp.is_some() {
+                        frames += 1;
+                    }
+                    if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                        break;
+                    }
+                }
+                frames
+            };
+            assert!(decoded_frames > 0, "tagged ALAC .m4a must decode >0 audio samples");
+            let _ = MFShutdown();
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+
+        // 4. MP3 ID3v2.3 tag writer & atomic staging into `Automatically Add to Apple Music`
+        let mp3_path = tmp_dir.join("song.mp3");
+        std::fs::write(&mp3_path, &mp3_payload).expect("write test mp3");
+        embed_mp3_tags(&mp3_path, &tag_meta).expect("embed_mp3_tags must succeed");
+        let tagged_mp3 = std::fs::read(&mp3_path).expect("read tagged mp3");
+        assert_eq!(&tagged_mp3[0..3], b"ID3");
+        assert!(tagged_mp3.windows(4).any(|w| w == b"TIT2"));
+        assert!(tagged_mp3.windows(4).any(|w| w == b"APIC"));
+        assert!(tagged_mp3.ends_with(&mp3_payload));
+
+        let fake_lib_root = tmp_dir.join("FakeAM").join("Apple Music Library.musiclibrary");
+        let auto_add = resolve_am_auto_add_dir(Some(&fake_lib_root.to_string_lossy()));
+        assert!(
+            auto_add
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("Automatically Add")),
+            "unexpected auto-add dir: {}",
+            auto_add.display()
+        );
+        let staged1 = stage_file_into_am_auto_add(
+            &alac_path,
+            "周杰伦/方文山",
+            "晴天:Live?",
+            "m4a",
+            Some(&fake_lib_root.to_string_lossy()),
+        )
+        .expect("stage 1 must succeed");
+        assert!(staged1.is_file());
+        let staged2 = stage_file_into_am_auto_add(
+            &alac_path,
+            "周杰伦/方文山",
+            "晴天:Live?",
+            "m4a",
+            Some(&fake_lib_root.to_string_lossy()),
+        )
+        .expect("stage 2 atomic deduplication must succeed");
+        assert_eq!(staged1, staged2);
+        assert!(staged2.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_netease_vip_privilege_classification_and_am_search_merge_ranking() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::am_import::merge_am_and_netease_search_songs;
+        use am_light_lib::netease_api::{
+            inspect_ne_track_access, parse_ne_song, parse_song_detail_response, NeDownloadAccess,
+            NePlayAccess,
+        };
+
+        let free_song = parse_ne_song(
+            &json!({
+                "id": 1001, "name": "Free Song", "ar": [{"name": "Artist"}], "al": {"name": "Alb"},
+                "dt": 210000, "fee": 0, "privilege": {"st": 0, "pl": 320000, "dl": 320000, "fee": 0}
+            }),
+            None,
+        )
+        .unwrap();
+        let acc_free = inspect_ne_track_access(&free_song);
+        assert!(acc_free.is_netease && !acc_free.requires_vip);
+        assert_eq!(acc_free.play, NePlayAccess::Full);
+        assert_eq!(acc_free.download, NeDownloadAccess::Downloadable);
+        assert_eq!(acc_free.row_badge_text(), None);
+
+        let vip_trial = parse_ne_song(
+            &json!({
+                "id": 1002, "name": "VIP Preview Only", "ar": [{"name": "Artist"}], "al": {"name": "Alb"},
+                "dt": 210000, "fee": 1, "privilege": {"st": 0, "pl": 0, "dl": 0, "fee": 1, "payed": 0}
+            }),
+            None,
+        )
+        .unwrap();
+        let acc_trial = inspect_ne_track_access(&vip_trial);
+        assert!(acc_trial.requires_vip);
+        assert_eq!(acc_trial.play, NePlayAccess::TrialOnly);
+        assert_eq!(acc_trial.download, NeDownloadAccess::Restricted);
+        assert_eq!(acc_trial.row_badge_text(), Some("VIP 试听"));
+
+        let vip_full_no_dl = parse_ne_song(
+            &json!({
+                "id": 1003, "name": "VIP Stream Only", "ar": [{"name": "Artist"}], "al": {"name": "Alb"},
+                "dt": 210000, "fee": 1, "privilege": {"st": 0, "pl": 999000, "dl": 0, "fee": 1, "payed": 0}
+            }),
+            None,
+        )
+        .unwrap();
+        let acc_stream_only = inspect_ne_track_access(&vip_full_no_dl);
+        assert!(acc_stream_only.requires_vip);
+        assert_eq!(acc_stream_only.play, NePlayAccess::Full);
+        assert_eq!(acc_stream_only.download, NeDownloadAccess::Restricted);
+        assert_eq!(acc_stream_only.row_badge_text(), Some("VIP·不可下"));
+
+        let vip_full_dl = parse_ne_song(
+            &json!({
+                "id": 1004, "name": "VIP Full DL", "ar": [{"name": "Artist"}], "al": {"name": "Alb"},
+                "dt": 210000, "fee": 1, "privilege": {"st": 0, "pl": 999000, "dl": 999000, "fee": 1, "payed": 0}
+            }),
+            None,
+        )
+        .unwrap();
+        let acc_vip_ok = inspect_ne_track_access(&vip_full_dl);
+        assert!(acc_vip_ok.requires_vip);
+        assert_eq!(acc_vip_ok.play, NePlayAccess::Full);
+        assert_eq!(acc_vip_ok.download, NeDownloadAccess::Downloadable);
+        assert_eq!(acc_vip_ok.row_badge_text(), Some("VIP"));
+
+        let no_copy = parse_ne_song(
+            &json!({
+                "id": 1005, "name": "No Copyright", "ar": [{"name": "Artist"}], "al": {"name": "Alb"},
+                "dt": 210000, "fee": 0, "privilege": {"st": -200, "pl": 0, "dl": 0, "fee": 0}
+            }),
+            None,
+        )
+        .unwrap();
+        let acc_nc = inspect_ne_track_access(&no_copy);
+        assert_eq!(acc_nc.play, NePlayAccess::Unavailable);
+        assert_eq!(acc_nc.download, NeDownloadAccess::Restricted);
+        assert_eq!(acc_nc.row_badge_text(), Some("无版权"));
+
+        let detail_tracks = parse_song_detail_response(&json!({
+            "songs": [{"id": 2001, "name": "Detail Paid", "ar": [{"name": "A"}], "al": {"name": "B"}, "dt": 200000, "fee": 4}],
+            "privileges": [{"id": 2001, "st": 0, "pl": 0, "dl": 0, "fee": 4, "payed": 0}]
+        }));
+        assert_eq!(detail_tracks.len(), 1);
+        let acc_det = inspect_ne_track_access(&detail_tracks[0]);
+        assert!(acc_det.requires_vip && acc_det.is_paid_album);
+        assert_eq!(acc_det.play, NePlayAccess::TrialOnly);
+        assert_eq!(acc_det.row_badge_text(), Some("付费试听"));
+
+        let mk_tr = |id: &str, name: &str, artist: &str, dur: f64| AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: Some(id.to_string()),
+            kind: None,
+            name: name.to_string(),
+            artist_name: artist.to_string(),
+            album_name: String::new(),
+            duration_sec: dur,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+
+        let merged_same = merge_am_and_netease_search_songs(
+            "晴天 周杰伦",
+            vec![
+                mk_tr("1440818842", "晴天", "周杰伦", 269.0),
+                mk_tr("1440818999", "晴天 (钢琴版)", "周杰伦", 240.0),
+            ],
+            vec![
+                mk_tr("ne:186016", "晴天", "周杰伦", 269.5),
+                mk_tr("ne:999001", "晴天 (Live)", "周杰伦", 285.0),
+            ],
+        );
+        assert!(
+            !merged_same.iter().any(|t| t.id == "ne:186016"),
+            "identical NetEase duplicate must be hidden when Apple Music already has the exact track"
+        );
+        assert_eq!(merged_same[0].id, "1440818842", "Apple Music exact match must rank #1");
+        let pos_am_orig = merged_same.iter().position(|t| t.id == "1440818842").unwrap();
+        let pos_ne_live = merged_same.iter().position(|t| t.id == "ne:999001").unwrap();
+        assert!(pos_am_orig < pos_ne_live, "similar NetEase version must rank behind Apple Music");
+
+        let merged_exclusive = merge_am_and_netease_search_songs(
+            "网易云独占神曲",
+            vec![mk_tr("111111", "完全不相关的歌", "路人甲", 200.0)],
+            vec![mk_tr("ne:888888", "网易云独占神曲", "独立音乐人", 225.0)],
+        );
+        assert_eq!(
+            merged_exclusive[0].id, "ne:888888",
+            "NetEase exact overlap hit missing from Apple Music must shoot to #1"
+        );
+    }
+
+    #[test]
+    fn test_playlist_transfer_fallback_toggle_and_unmatched_splitter() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{
+            match_playlist_tracks_with_unmatched, ContainerDetailData, UiAction,
+        };
+        use am_light_lib::backends::PlaybackBackend;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::NetEase;
+        ui.detail_data = Some(ContainerDetailData {
+            kind: "ne-playlist".to_string(),
+            id: "12345".to_string(),
+            title: "测试跨平台歌单".to_string(),
+            subtitle: "Tester".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: vec![AgentTrackInput {
+                id: "ne:101".to_string(),
+                name: "歌曲A".to_string(),
+                artist_name: "歌手A".to_string(),
+                duration_sec: 200.0,
+                ..Default::default()
+            }],
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+
+        ui.execute_action(UiAction::OpenPlaylistTransferModal);
+        let tm = ui.transfer_modal.as_ref().expect("transfer modal open");
+        assert_eq!(tm.target_backend, PlaybackBackend::AppleMusicNative);
+        assert!(!tm.fallback_download_to_am_library);
+
+        ui.execute_action(UiAction::ToggleTransferFallbackUpload);
+        assert!(ui.transfer_modal.as_ref().unwrap().fallback_download_to_am_library);
+        assert!(ui.settings.transfer_fallback_am_upload);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let src_tracks = vec![
+            AgentTrackInput { id: "ne:1".into(), name: "Hit1".into(), artist_name: "A".into(), ..Default::default() },
+            AgentTrackInput { id: "ne:2".into(), name: "Miss1".into(), artist_name: "B".into(), ..Default::default() },
+            AgentTrackInput { id: "ne:3".into(), name: "Hit2".into(), artist_name: "C".into(), ..Default::default() },
+            AgentTrackInput { id: "ne:4".into(), name: "Miss2".into(), artist_name: "D".into(), ..Default::default() },
+        ];
+        let (matched, unmatched) = rt
+            .block_on(match_playlist_tracks_with_unmatched(
+                src_tracks,
+                2,
+                Arc::new(AtomicBool::new(false)),
+                |tr| async move {
+                    if tr.name.starts_with("Hit") {
+                        Some(AgentTrackInput {
+                            id: format!("am_{}", tr.name),
+                            name: tr.name,
+                            artist_name: tr.artist_name,
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    }
+                },
+                |_, _, _, _, _| {},
+            ))
+            .expect("not cancelled");
+        assert_eq!(
+            matched.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["am_Hit1", "am_Hit2"]
+        );
+        assert_eq!(
+            unmatched.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["ne:2", "ne:4"]
+        );
+    }
+
+    #[test]
+    fn test_am_merged_search_and_transfer_modal_visual_render_png() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{ContainerDetailData, MediaCardItem, PageRoute, UiAction};
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::D2DRenderer;
+        use am_light_lib::netease_api::parse_ne_song;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        unsafe extern "system" fn qa_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightFallbackUiQaHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(qa_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Fallback UI QA").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                800,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let png_dir = std::env::temp_dir().join("am_light_fallback_ui_qa");
+        let _ = std::fs::create_dir_all(&png_dir);
+
+        {
+            let mut r = D2DRenderer::new(hwnd, 1280, 800, 1.0).expect("D2DRenderer::new");
+            let mut ui = AppUi::new(0);
+            ui.settings = AppSettings::default();
+            ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+            ui.settings.user_token = "demo_token_for_qa".to_string();
+            ui.route = PageRoute::Search;
+            ui.search_query = "晴天 周杰伦".to_string();
+            ui.search_completed_query = "晴天 周杰伦".to_string();
+            ui.search_filter = 1;
+            ui.sidebar_playlists = vec![
+                MediaCardItem {
+                    id: "p.qa1".into(),
+                    kind: "library-playlists".into(),
+                    title: "华语经典收藏".into(),
+                    subtitle: "播放列表".into(),
+                    description: String::new(),
+                    artwork_url: None,
+                    badge: None,
+                    track_input: None,
+                },
+                MediaCardItem {
+                    id: "p.qa2".into(),
+                    kind: "library-playlists".into(),
+                    title: "夜间专注".into(),
+                    subtitle: "播放列表".into(),
+                    description: String::new(),
+                    artwork_url: None,
+                    badge: None,
+                    track_input: None,
+                },
+            ];
+
+            let am_tr = AgentTrackInput {
+                id: "1440818842".into(),
+                catalog_id: Some("1440818842".into()),
+                kind: Some("songs".into()),
+                name: "晴天".into(),
+                artist_name: "周杰伦".into(),
+                album_name: "叶惠美".into(),
+                duration_sec: 269.0,
+                artwork_url: None,
+                audio_traits: vec!["lossless".into()],
+            };
+            let ne_free = parse_ne_song(
+                &json!({
+                    "id": 1001, "name": "晴天 (木吉他版)", "ar": [{"name": "独立音乐人"}],
+                    "al": {"name": "翻唱合集"}, "dt": 251000, "fee": 0,
+                    "privilege": {"st": 0, "pl": 320000, "dl": 320000, "fee": 0}
+                }),
+                None,
+            )
+            .unwrap();
+            let ne_vip_ok = parse_ne_song(
+                &json!({
+                    "id": 1002, "name": "晴天 (Live 2024)", "ar": [{"name": "周杰伦"}],
+                    "al": {"name": "演唱会现场"}, "dt": 286000, "fee": 1,
+                    "privilege": {"st": 0, "pl": 999000, "dl": 999000, "fee": 1}
+                }),
+                None,
+            )
+            .unwrap();
+            let ne_vip_trial = parse_ne_song(
+                &json!({
+                    "id": 1003, "name": "晴天 (黑胶限定 Remix)", "ar": [{"name": "DJ Remix"}],
+                    "al": {"name": "VIP 专辑"}, "dt": 240000, "fee": 1,
+                    "privilege": {"st": 0, "pl": 0, "dl": 0, "fee": 1, "payed": 0}
+                }),
+                None,
+            )
+            .unwrap();
+            let ne_nocopy = parse_ne_song(
+                &json!({
+                    "id": 1004, "name": "晴天 (绝版 Demo)", "ar": [{"name": "周杰伦"}],
+                    "al": {"name": "绝版"}, "dt": 195000, "fee": 0,
+                    "privilege": {"st": -200, "pl": 0, "dl": 0, "fee": 0}
+                }),
+                None,
+            )
+            .unwrap();
+            ui.search_songs = vec![am_tr, ne_free, ne_vip_ok.clone(), ne_vip_trial, ne_nocopy];
+
+            for _ in 0..3 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            let dots_hit = ui
+                .hit_regions
+                .iter()
+                .find(|h| matches!(&h.action, UiAction::OpenTrackContextMenu { track, .. } if track.id == "ne:1002"))
+                .expect("NetEase track context menu trigger must exist")
+                .rect;
+            ui.execute_action(UiAction::OpenTrackContextMenu {
+                track: ne_vip_ok,
+                anchor: dots_hit,
+            });
+            ui.execute_action(UiAction::ToggleContextPlaylistSubmenu);
+            for _ in 0..8 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            let search_png = png_dir.join("am_merged_search_and_ctx_menu.png");
+            r.pending_capture_path = Some(search_png.clone());
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert_eq!(r.total_d2d_end_draw_errors(), 0);
+            assert!(std::fs::read(&search_png).unwrap().len() > 20_000);
+
+            ui.execute_action(UiAction::CloseContextMenu);
+            ui.settings.playback_backend = PlaybackBackend::NetEase;
+            ui.detail_data = Some(ContainerDetailData {
+                kind: "ne-playlist".into(),
+                id: "999".into(),
+                title: "我喜欢的华语歌单".into(),
+                subtitle: "网易云歌单".into(),
+                description: String::new(),
+                artwork_url: None,
+                motion_video_url: None,
+                tracks: ui.search_songs.clone(),
+                related_albums: Vec::new(),
+                release_sections: Vec::new(),
+            });
+            ui.execute_action(UiAction::OpenPlaylistTransferModal);
+            ui.execute_action(UiAction::ToggleTransferFallbackUpload);
+            for _ in 0..4 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            let modal_png = png_dir.join("playlist_transfer_fallback_modal.png");
+            r.pending_capture_path = Some(modal_png.clone());
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert_eq!(r.total_d2d_end_draw_errors(), 0);
+            assert!(std::fs::read(&modal_png).unwrap().len() > 20_000);
+        }
+
+        let _ = std::fs::remove_dir_all(&png_dir);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_multi_source_playback_controls_seamless_switch_and_local_am_upload() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::am_import::{
+            copy_staged_files_to_am_auto_add, import_local_audio_file_to_am_library,
+            list_staged_am_auto_add_files, make_pending_entry_key, parse_flac_metadata,
+            remove_staging_file_if_owned, AmPendingSyncEntry, AmSyncVerifyStatus,
+        };
+        use am_light_lib::app_ui::{
+            get_active_playback_backend, get_active_playing_backend, AppSettings, AppUi, PageRoute,
+            TrackListSource, UiAction,
+        };
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::D2DRenderer;
+        use am_light_lib::smtc::SmtcState;
+        use windows::core::w;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.playing_backend = None;
+        ui.search_songs = vec![
+            AgentTrackInput {
+                id: "1440857781".to_string(),
+                catalog_id: Some("1440857781".to_string()),
+                name: "七里香".to_string(),
+                artist_name: "周杰伦".to_string(),
+                album_name: "七里香".to_string(),
+                duration_sec: 299.0,
+                ..Default::default()
+            },
+            AgentTrackInput {
+                id: "ne:186016".to_string(),
+                catalog_id: Some("186016".to_string()),
+                kind: Some("ne-song".to_string()),
+                name: "晴天".to_string(),
+                artist_name: "周杰伦".to_string(),
+                album_name: "叶惠美".to_string(),
+                duration_sec: 269.0,
+                audio_traits: vec!["netease-source".to_string(), "ne-play:full".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        ui.execute_action(UiAction::PlayTrackList {
+            source: TrackListSource::SearchSongs,
+            index: 1,
+        });
+        assert_eq!(ui.settings.playback_backend, PlaybackBackend::AppleMusicNative);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(get_active_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(ui.smtc.backend_mode, "netease");
+
+        // Stale Apple Music agent snapshot MUST be rejected while NetEase track plays!
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            title: "Stale AM Song".to_string(),
+            status: "Paused".to_string(),
+            position_sec: 99.0,
+            duration_sec: 200.0,
+            backend_mode: "agent".to_string(),
+            adam_id: Some("1440857781".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(ui.smtc.title, "晴天", "stale AM agent state must be dropped");
+
+        // Live NetEase playback progress update MUST be accepted & drive the progress bar!
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 32.5,
+            duration_sec: 269.0,
+            backend_mode: "netease".to_string(),
+            adam_id: Some("ne:186016".to_string()),
+            position_is_calibrated: true,
+            ..Default::default()
+        });
+        assert!(!ui.playback_loading);
+        assert_eq!(ui.smtc.status, "Playing");
+        assert!((ui.smtc.position_sec - 32.5).abs() < 0.01);
+        assert!(ui.should_publish_smtc());
+
+        ui.execute_action(UiAction::SeekRatio(0.5));
+        assert!(
+            (ui.smtc.position_sec - 134.5).abs() < 0.2,
+            "SeekRatio(0.5) on 269s NetEase track under AM backend must seek to ~134.5s, got {}",
+            ui.smtc.position_sec
+        );
+
+        // Switching browse source (AM -> QQ -> Local -> Bilibili) MUST NOT interrupt NetEase playback!
+        let queued_am = AgentTrackInput {
+            id: "1440857781".to_string(),
+            catalog_id: Some("1440857781".to_string()),
+            name: "七里香".to_string(),
+            artist_name: "周杰伦".to_string(),
+            duration_sec: 299.0,
+            ..Default::default()
+        };
+        ui.play_next_queue.push_back(queued_am);
+        ui.switch_playback_backend(PlaybackBackend::QQMusic);
+        assert_eq!(ui.settings.playback_backend, PlaybackBackend::QQMusic);
+        assert_eq!(get_active_playback_backend(), PlaybackBackend::QQMusic);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(get_active_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(ui.smtc.title, "晴天");
+        assert_eq!(ui.smtc.status, "Playing");
+        assert_eq!(ui.play_next_queue.len(), 1);
+
+        ui.switch_playback_backend(PlaybackBackend::Local);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        ui.switch_playback_backend(PlaybackBackend::Bilibili);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(ui.smtc.title, "晴天");
+
+        // Clicking Play on a QQ Music track now takes over with strict single-song mutual exclusion!
+        let qq_track = AgentTrackInput {
+            id: "qq:002lzYCa14usQ5".to_string(),
+            catalog_id: Some("002lzYCa14usQ5".to_string()),
+            kind: Some("qq-song".to_string()),
+            name: "稻香".to_string(),
+            artist_name: "周杰伦".to_string(),
+            duration_sec: 223.0,
+            ..Default::default()
+        };
+        ui.execute_action(UiAction::PlaySingleTrack(qq_track));
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::QQMusic);
+        assert_eq!(get_active_playing_backend(), PlaybackBackend::QQMusic);
+        assert_eq!(ui.smtc.backend_mode, "qqmusic");
+        assert!(ui.play_next_queue.is_empty());
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            title: "晴天".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 140.0,
+            duration_sec: 269.0,
+            backend_mode: "netease".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(ui.smtc.title, "稻香");
+
+        // 3. Direct local FLAC -> ALAC (.m4a) staging into am_staging + atomic dedup + copy to Auto-Add!
+        let mut flac_bytes = build_minimal_valid_flac_with_vorbis_and_cover(
+            "夜曲",
+            "周杰伦",
+            "十一月的萧邦",
+            &[
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            ],
+        );
+        let parsed = parse_flac_metadata(&flac_bytes);
+        assert_eq!(parsed.title.as_deref(), Some("夜曲"));
+        assert_eq!(parsed.artist.as_deref(), Some("周杰伦"));
+        assert_eq!(parsed.album.as_deref(), Some("十一月的萧邦"));
+        assert!(parsed.cover_bytes.as_ref().is_some_and(|c| c.starts_with(b"\x89PNG")));
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "amlight_local_upload_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let fake_lib_music = tmp_root.join("Apple Music").join("Media").join("Music");
+        std::fs::create_dir_all(&fake_lib_music).unwrap();
+        let src_flac = tmp_root.join("raw_input_01.flac");
+        std::fs::write(&src_flac, &flac_bytes).unwrap();
+        flac_bytes.clear();
+
+        let lib_hint_url = format!("file:///{}", fake_lib_music.to_string_lossy().replace('\\', "/"));
+        let res1 = import_local_audio_file_to_am_library(&src_flac, Some(&lib_hint_url))
+            .expect("local FLAC -> ALAC upload #1");
+        assert!(res1.converted_alac, "local FLAC must losslessly convert to ALAC");
+        assert_eq!(res1.title, "夜曲");
+        assert_eq!(res1.artist, "周杰伦");
+        assert!(res1.final_path.is_file());
+        let out_m4a_bytes = std::fs::read(&res1.final_path).unwrap();
+        assert!(out_m4a_bytes.windows(4).any(|w| w == [0xA9, b'n', b'a', b'm']));
+        assert!(out_m4a_bytes.windows(4).any(|w| w == b"covr"));
+
+        // Import the exact same file a second time -> atomic dedup in staging!
+        let res2 = import_local_audio_file_to_am_library(&src_flac, Some(&lib_hint_url))
+            .expect("local FLAC -> ALAC upload #2");
+        assert_eq!(res1.final_path, res2.final_path);
+
+        // Copy staged file into Auto-Add via sync handoff -> exactly 1 deduplicated file in Auto-Add!
+        let mut sync_entries = vec![AmPendingSyncEntry {
+            id: make_pending_entry_key(&res1.artist, &res1.title),
+            title: res1.title.clone(),
+            artist: res1.artist.clone(),
+            album: res1.album.clone(),
+            duration_sec: 226.0,
+            artwork_url: None,
+            staged_path: res1.final_path.to_string_lossy().to_string(),
+            source_track_id: format!("am-pending:{}", make_pending_entry_key(&res1.artist, &res1.title)),
+            source_platform: "本地文件".to_string(),
+            output_format: "ALAC (.m4a)".to_string(),
+            target_playlists: Vec::new(),
+            linked_playlist_ids: Vec::new(),
+            added_at_unix: 1_700_000_000,
+            status: AmSyncVerifyStatus::PendingLocal,
+            synced_lib_id: None,
+            auto_add_filename: String::new(),
+            pre_sync_existing_ids: Vec::new(),
+            last_error: String::new(),
+        }];
+        let outcomes = copy_staged_files_to_am_auto_add(&mut sync_entries, Some(&lib_hint_url))
+            .expect("copy staged to auto-add");
+        assert_eq!(outcomes.len(), 1);
+        assert!(!sync_entries[0].auto_add_filename.is_empty());
+        let staged_list = list_staged_am_auto_add_files(Some(&lib_hint_url));
+        assert_eq!(staged_list.len(), 1, "Auto-Add folder must contain exactly 1 deduplicated file");
+        let _ = remove_staging_file_if_owned(&res1.final_path.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        // 4. Verify Direct2D LibSongs page renders Upload Audio + Sync Library buttons with 0 errors
+        let hwnd: HWND = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("AMLightLocalUploadQA"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1200,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut r = D2DRenderer::new(hwnd, 1200, 800, 1.0).expect("D2DRenderer::new");
+            ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+            ui.settings.user_token = "demo_tok".to_string();
+            ui.am_auto_add_pending_count = 2;
+            ui.route = PageRoute::LibSongs;
+            ui.route_trans = 1.0;
+            ui.lib_songs = vec![
+                AgentTrackInput {
+                    id: "1440857781".to_string(),
+                    catalog_id: Some("1440857781".to_string()),
+                    name: "七里香".to_string(),
+                    artist_name: "周杰伦".to_string(),
+                    album_name: "七里香".to_string(),
+                    duration_sec: 299.0,
+                    ..Default::default()
+                },
+                AgentTrackInput {
+                    id: "i.local_001".to_string(),
+                    name: "夜曲".to_string(),
+                    artist_name: "周杰伦".to_string(),
+                    album_name: "十一月的萧邦".to_string(),
+                    duration_sec: 226.0,
+                    ..Default::default()
+                },
+            ];
+            let qa_png = std::env::temp_dir().join("amlight_qa_lib_songs_upload.png");
+            r.pending_capture_path = Some(qa_png.clone());
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert_eq!(r.total_d2d_end_draw_errors(), 0);
+            assert!(std::fs::read(&qa_png).unwrap_or_default().len() > 15_000);
+            let _ = std::fs::remove_file(&qa_png);
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::UploadLocalFilesToAmLibrary)),
+                "LibSongs page must expose UploadLocalFilesToAmLibrary button"
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::SyncAmLibraryAndVerify { playlist_id: None })),
+                "LibSongs page must expose SyncAmLibraryAndVerify button when files are staged"
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        ui.playing_backend = None;
+        ui.switch_playback_backend(PlaybackBackend::AppleMusicNative);
+        am_light_lib::app_ui::set_active_playing_backend(PlaybackBackend::AppleMusicNative);
+    }
+
+    #[test]
+    fn test_hybrid_playlist_red_dot_downloads_sync_button_and_verification() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::am_import::{
+            check_local_am_media_ingested, make_pending_entry_key, merge_hybrid_tracks,
+            upsert_pending_sync_entry, AmPendingSyncEntry, AmSyncVerifyStatus, LocalIngestState,
+        };
+        use am_light_lib::app_ui::{
+            AppSettings, AppUi, ContainerDetailData, MediaCardItem, PageRoute, TrackListSource,
+            UiAction,
+        };
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::d2d_renderer::D2DRenderer;
+        use am_light_lib::downloads;
+        use windows::core::w;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        // 1. Local ingestion verification logic: Pending vs Ingested vs RejectedNotAdded!
+        let tmp_root = std::env::temp_dir().join(format!(
+            "amlight_sync_verify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let media_music = tmp_root.join("Apple Music").join("Media").join("Music");
+        let auto_add = tmp_root
+            .join("Apple Music")
+            .join("Media")
+            .join("Automatically Add to Apple Music");
+        std::fs::create_dir_all(&media_music).unwrap();
+        std::fs::create_dir_all(&auto_add).unwrap();
+        let staged_file = auto_add.join("周杰伦 - 晴天.m4a");
+        std::fs::write(&staged_file, b"fake_alac_payload_bytes").unwrap();
+        let lib_hint = format!(
+            "file:///{}",
+            media_music.to_string_lossy().replace('\\', "/")
+        );
+
+        let entry_ne = AmPendingSyncEntry {
+            id: make_pending_entry_key("周杰伦", "晴天"),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            duration_sec: 269.0,
+            artwork_url: None,
+            staged_path: staged_file.to_string_lossy().to_string(),
+            source_track_id: "ne:186016".to_string(),
+            source_platform: "网易云音乐".to_string(),
+            output_format: "ALAC (.m4a)".to_string(),
+            target_playlists: vec![("p.hybrid_01".to_string(), "华语混合精选".to_string())],
+            linked_playlist_ids: Vec::new(),
+            added_at_unix: 1_700_000_000,
+            status: AmSyncVerifyStatus::PendingLocal,
+            synced_lib_id: None,
+            auto_add_filename: "周杰伦 - 晴天.m4a".to_string(),
+            pre_sync_existing_ids: Vec::new(),
+            last_error: String::new(),
+        };
+        let items_before = downloads::list_downloads(Some(&lib_hint))
+            .map(|d| d.items)
+            .unwrap_or_default();
+        assert_eq!(
+            check_local_am_media_ingested(&entry_ne, &items_before, Some(&lib_hint)),
+            LocalIngestState::Pending,
+            "file still sitting in Auto-Add with nothing in Media/Music must be Pending"
+        );
+
+        // Simulate Apple Music rejecting the file into `Not Added/2026-12-01/周杰伦 - 晴天.m4a`!
+        let _ = std::fs::remove_file(&staged_file);
+        let not_added_dir = auto_add.join("Not Added").join("2026-12-01");
+        std::fs::create_dir_all(&not_added_dir).unwrap();
+        std::fs::write(not_added_dir.join("周杰伦 - 晴天.m4a"), b"fake_alac_payload_bytes").unwrap();
+        let rej_state = check_local_am_media_ingested(&entry_ne, &items_before, Some(&lib_hint));
+        assert!(
+            matches!(rej_state, LocalIngestState::RejectedNotAdded(_)),
+            "file moved into Not Added must be detected as RejectedNotAdded, got {:?}",
+            rej_state
+        );
+        let _ = std::fs::remove_dir_all(auto_add.join("Not Added"));
+
+        // Simulate Apple Music copying it into Media/Music/周杰伦/叶惠美/01 晴天.m4a!
+        let copied_dir = media_music.join("周杰伦").join("叶惠美");
+        std::fs::create_dir_all(&copied_dir).unwrap();
+        std::fs::write(copied_dir.join("01 晴天.m4a"), b"fake_alac_payload_bytes").unwrap();
+        let items_after = downloads::list_downloads(Some(&lib_hint))
+            .map(|d| d.items)
+            .unwrap_or_default();
+        assert_eq!(
+            check_local_am_media_ingested(&entry_ne, &items_after, Some(&lib_hint)),
+            LocalIngestState::Ingested,
+            "file copied into Apple Music Media/Music must verify as Ingested"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        // 2. Pending sync ledger upsert deduplicates & merges multiple target playlists cleanly
+        let mut ledger = Vec::new();
+        upsert_pending_sync_entry(&mut ledger, entry_ne.clone());
+        let mut entry_ne_pl2 = entry_ne.clone();
+        entry_ne_pl2.target_playlists = vec![("p.hybrid_02".to_string(), "通勤歌单".to_string())];
+        upsert_pending_sync_entry(&mut ledger, entry_ne_pl2);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].target_playlists.len(), 2);
+
+        let entry_local = AmPendingSyncEntry {
+            id: make_pending_entry_key("周杰伦", "夜曲"),
+            title: "夜曲".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "十一月的萧邦".to_string(),
+            duration_sec: 226.0,
+            artwork_url: None,
+            staged_path: "C:\\fake\\周杰伦 - 夜曲.m4a".to_string(),
+            source_track_id: format!("am-pending:{}", make_pending_entry_key("周杰伦", "夜曲")),
+            source_platform: "本地文件".to_string(),
+            output_format: "ALAC (.m4a)".to_string(),
+            target_playlists: vec![("p.hybrid_01".to_string(), "华语混合精选".to_string())],
+            linked_playlist_ids: Vec::new(),
+            added_at_unix: 1_700_000_010,
+            status: AmSyncVerifyStatus::LocalIngestedAwaitingCloud,
+            synced_lib_id: None,
+            auto_add_filename: String::new(),
+            pre_sync_existing_ids: Vec::new(),
+            last_error: String::new(),
+        };
+        upsert_pending_sync_entry(&mut ledger, entry_local);
+
+        // 3. Hybrid tracklist merge + cloud deduplication
+        let cloud_tracks = vec![AgentTrackInput {
+            id: "1440857781".to_string(),
+            catalog_id: Some("1440857781".to_string()),
+            name: "七里香".to_string(),
+            artist_name: "周杰伦".to_string(),
+            album_name: "七里香".to_string(),
+            duration_sec: 299.0,
+            ..Default::default()
+        }];
+        let merged = merge_hybrid_tracks(&cloud_tracks, &ledger, Some("p.hybrid_01"));
+        assert_eq!(merged.len(), 3, "hybrid playlist must show 1 AM + 2 pending tracks");
+        assert!(merged[1].audio_traits.iter().any(|t| t == "am-pending-sync"));
+        assert!(merged[2].audio_traits.iter().any(|t| t == "am-pending-sync"));
+
+        let mut cloud_after = cloud_tracks.clone();
+        cloud_after.push(AgentTrackInput {
+            id: "i.cloud_999".to_string(),
+            name: "晴天".to_string(),
+            artist_name: "周杰伦".to_string(),
+            duration_sec: 269.0,
+            ..Default::default()
+        });
+        let merged_after = merge_hybrid_tracks(&cloud_after, &ledger, Some("p.hybrid_01"));
+        assert_eq!(merged_after.len(), 3, "already-synced cloud track must never duplicate");
+
+        // 4. UI Hybrid Playlist + Sync Button + Sidebar Red Dot + Downloads Sync Library Button + Playback
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.settings.user_token = "demo_tok".to_string();
+        ui.am_pending_sync = ledger;
+        ui.sidebar_playlists = vec![MediaCardItem {
+            id: "p.hybrid_01".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "华语混合精选".to_string(),
+            subtitle: "播放列表".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }];
+        ui.detail_data = Some(ContainerDetailData {
+            id: "p.hybrid_01".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "华语混合精选".to_string(),
+            subtitle: "混合播放列表 · 含网易云/本地待同步曲目".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: cloud_tracks,
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+        assert_eq!(ui.pending_am_sync_count(), 2);
+        assert_eq!(ui.pending_sync_count_for_playlist("p.hybrid_01"), 2);
+        assert_eq!(ui.detail_tracks_with_hybrid().len(), 3);
+
+        // Clicking NetEase pending track (index 1) inside hybrid AM playlist routes cleanly to NetEase
+        // AND activates unified hybrid queue containing ALL 3 tracks (never slicing away AM or Local tracks)!
+        ui.execute_action(UiAction::PlayTrackList {
+            source: TrackListSource::DetailTracks,
+            index: 1,
+        });
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(ui.smtc.title, "晴天");
+        assert!(ui.hybrid_queue_active);
+        assert_eq!(ui.hybrid_queue.len(), 3);
+        assert_eq!(ui.hybrid_queue_index, 1);
+
+        // Clicking Apple Music track (index 0) inside hybrid AM playlist switches cleanly back to AM!
+        ui.execute_action(UiAction::PlayTrackList {
+            source: TrackListSource::DetailTracks,
+            index: 0,
+        });
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::AppleMusicNative);
+        assert_eq!(ui.smtc.title, "七里香");
+        assert!(ui.hybrid_queue_active);
+        assert_eq!(ui.hybrid_queue_index, 0);
+
+        // Render both Hybrid Playlist Detail page & Downloads page via headless Direct2D!
+        let hwnd: HWND = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("AMLightHybridSyncQA"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1240,
+                820,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        {
+            let mut r = D2DRenderer::new(hwnd, 1240, 820, 1.0).expect("D2DRenderer::new");
+
+            ui.route = PageRoute::ContainerDetail {
+                kind: "library-playlists".to_string(),
+                id: "p.hybrid_01".to_string(),
+                title_hint: "华语混合精选".to_string(),
+            };
+            ui.route_trans = 1.0;
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let pl_png = std::env::temp_dir().join("amlight_qa_hybrid_playlist.png");
+            r.pending_capture_path = Some(pl_png.clone());
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert_eq!(r.total_d2d_end_draw_errors(), 0);
+            assert!(
+                ui.hit_regions.iter().any(|h| matches!(
+                    &h.action,
+                    UiAction::SyncAmLibraryAndVerify { playlist_id: Some(pid) } if pid == "p.hybrid_01"
+                )),
+                "Hybrid playlist page MUST display playlist-scoped Sync button"
+            );
+            assert!(std::fs::read(&pl_png).unwrap_or_default().len() > 15_000);
+            let _ = std::fs::remove_file(&pl_png);
+
+            ui.route = PageRoute::LibDownloads;
+            ui.route_trans = 1.0;
+            ui.am_sync_last_report = Some((
+                "同步部分完成：云端已验证 0 首，本地已入库待云端确认 1 首，未确认 1 首".to_string(),
+                false,
+            ));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let dl_png = std::env::temp_dir().join("amlight_qa_downloads_sync.png");
+            r.pending_capture_path = Some(dl_png.clone());
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert_eq!(r.total_d2d_end_draw_errors(), 0);
+            assert!(
+                ui.hit_regions.iter().any(|h| matches!(
+                    &h.action,
+                    UiAction::SyncAmLibraryAndVerify { playlist_id: None }
+                )),
+                "Downloads page MUST display Sync Library button"
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(&h.action, UiAction::RetrySyncSinglePendingTrack(_))),
+                "Downloads page MUST expose per-row Retry button"
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(&h.action, UiAction::DeletePendingSyncEntry(_))),
+                "Downloads page MUST expose per-row Delete button"
+            );
+            assert!(std::fs::read(&dl_png).unwrap_or_default().len() > 15_000);
+            let _ = std::fs::remove_file(&dl_png);
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        ui.playing_backend = None;
+        ui.switch_playback_backend(PlaybackBackend::AppleMusicNative);
+        am_light_lib::app_ui::set_active_playing_backend(PlaybackBackend::AppleMusicNative);
+    }
+
+    #[test]
+    fn test_virtual_playlist_sidebar_detail_context_menu_and_cleanup() {
+        use am_light_lib::am_import::{
+            make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus, VirtualPlaylist,
+        };
+        use am_light_lib::app_ui::{AppSettings, AppUi, PageRoute, UiAction};
+        use am_light_lib::backends::PlaybackBackend;
+
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.settings.user_token.clear(); // Pure offline / unauthenticated virtual playlist!
+
+        let vp = VirtualPlaylist {
+            id: "am-virtual:test_offline_01".to_string(),
+            name: "离线混合歌单".to_string(),
+            created_at_ms: 1_700_000_000_000,
+        };
+        ui.am_virtual_playlists = vec![vp.clone()];
+        let key_a = make_pending_entry_key("Artist A", "Virtual Song A");
+        let key_b = make_pending_entry_key("Artist B", "Virtual Song B");
+        ui.am_pending_sync = vec![
+            AmPendingSyncEntry {
+                id: key_a.clone(),
+                title: "Virtual Song A".to_string(),
+                artist: "Artist A".to_string(),
+                album: "Alb A".to_string(),
+                duration_sec: 180.0,
+                artwork_url: None,
+                staged_path: String::new(),
+                source_track_id: "ne:50001".to_string(),
+                source_platform: "网易云音乐".to_string(),
+                output_format: "ALAC (.m4a)".to_string(),
+                target_playlists: vec![(vp.id.clone(), vp.name.clone())],
+                linked_playlist_ids: Vec::new(),
+                added_at_unix: 1_700_000_001,
+                status: AmSyncVerifyStatus::PendingLocal,
+                synced_lib_id: None,
+                auto_add_filename: String::new(),
+                pre_sync_existing_ids: Vec::new(),
+                last_error: String::new(),
+            },
+            AmPendingSyncEntry {
+                id: key_b.clone(),
+                title: "Virtual Song B".to_string(),
+                artist: "Artist B".to_string(),
+                album: "Alb B".to_string(),
+                duration_sec: 210.0,
+                artwork_url: None,
+                staged_path: String::new(),
+                source_track_id: "qq:00123".to_string(),
+                source_platform: "QQ 音乐".to_string(),
+                output_format: "ALAC (.m4a)".to_string(),
+                target_playlists: vec![(vp.id.clone(), vp.name.clone())],
+                linked_playlist_ids: Vec::new(),
+                added_at_unix: 1_700_000_002,
+                status: AmSyncVerifyStatus::PendingLocal,
+                synced_lib_id: None,
+                auto_add_filename: String::new(),
+                pre_sync_existing_ids: Vec::new(),
+                last_error: String::new(),
+            },
+        ];
+
+        // 1. Virtual playlist appears in sidebar playlists even with empty user_token
+        let pls = ui.sidebar_playlists_with_virtual();
+        assert!(pls.iter().any(|p| p.id == vp.id && p.kind == "am-virtual-playlist"));
+
+        // 2. Navigating to the virtual playlist opens immediately (0ms) with both tracks
+        ui.navigate_to(PageRoute::ContainerDetail {
+            kind: "am-virtual-playlist".to_string(),
+            id: vp.id.clone(),
+            title_hint: vp.name.clone(),
+        });
+        assert_eq!(ui.detail_data.as_ref().map(|d| d.id.as_str()), Some(vp.id.as_str()));
+        assert_eq!(ui.detail_tracks_with_hybrid().len(), 2);
+
+        // 3. OpenPlaylistTransferModal & OpenDetailContextMenu both read detail_tracks_with_hybrid()
+        ui.execute_action(UiAction::OpenPlaylistTransferModal);
+        assert_eq!(ui.transfer_modal.as_ref().map(|m| m.source_tracks.len()), Some(2));
+        ui.execute_action(UiAction::ClosePlaylistTransferModal);
+
+        // 4. Adding a pending track to another playlist updates target_playlists in-place (never sends invalid AM ID!)
+        let track_a = ui.detail_tracks_with_hybrid()[0].clone();
+        ui.execute_action(UiAction::AddTrackToPlaylist {
+            playlist_id: "p.other_pl".to_string(),
+            playlist_name: "其他歌单".to_string(),
+            track: track_a,
+        });
+        let ent_a = ui.am_pending_sync.iter().find(|e| e.id == key_a).unwrap();
+        assert!(ent_a.target_playlists.iter().any(|(pid, _)| pid == "p.other_pl"));
+
+        // 5. Removing track A from virtual playlist unlinks ONLY that playlist
+        ui.execute_action(UiAction::RemovePendingTrackFromPlaylist {
+            entry_id: key_a.clone(),
+            playlist_id: vp.id.clone(),
+        });
+        assert_eq!(ui.detail_tracks_with_hybrid().len(), 1);
+        assert!(ui.am_pending_sync.iter().any(|e| e.id == key_a));
+
+        // 6. Deleting track B removes entry completely
+        ui.execute_action(UiAction::DeletePendingSyncEntry(key_b.clone()));
+        assert!(!ui.am_pending_sync.iter().any(|e| e.id == key_b));
+        assert_eq!(ui.detail_tracks_with_hybrid().len(), 0);
+
+        // 6b. Adding an Apple Music track to a virtual playlist stores it as `VerifiedSynced`
+        //     (never creates a bogus pending upload or red dot!), keeps it visible & playable
+        //     in the virtual playlist, and context menu offers 「移出虚拟歌单」 without 「重试同步此曲」!
+        let am_track = am_light_lib::am_agent::AgentTrackInput {
+            id: "1440857781".to_string(),
+            catalog_id: Some("1440857781".to_string()),
+            kind: Some("songs".to_string()),
+            name: "七里香".to_string(),
+            artist_name: "周杰伦".to_string(),
+            album_name: "七里香".to_string(),
+            duration_sec: 299.0,
+            ..Default::default()
+        };
+        let key_am = make_pending_entry_key("周杰伦", "七里香");
+        ui.execute_action(UiAction::AddTrackToPlaylist {
+            playlist_id: vp.id.clone(),
+            playlist_name: vp.name.clone(),
+            track: am_track,
+        });
+        let ent_am = ui
+            .am_pending_sync
+            .iter()
+            .find(|e| e.id == key_am)
+            .expect("AM track added to virtual playlist must be stored in ledger");
+        assert_eq!(ent_am.status, AmSyncVerifyStatus::VerifiedSynced);
+        assert_eq!(ent_am.synced_lib_id.as_deref(), Some("1440857781"));
+        assert_eq!(
+            ui.pending_sync_count_for_playlist(&vp.id),
+            0,
+            "VerifiedSynced AM track in virtual playlist must not create a fake pending red dot"
+        );
+        // Verify VerifiedSynced AM track stays visible & playable via Apple Music in the virtual playlist,
+        // and context menu offers 「移出虚拟歌单」 without 「重试同步此曲」 or 「移除待上传」!
+        let vp_tracks = ui.detail_tracks_with_hybrid();
+        let vp_am_tr = vp_tracks
+            .iter()
+            .find(|t| t.name == "七里香")
+            .cloned()
+            .expect("VerifiedSynced AM track must appear in virtual playlist");
+        assert_eq!(vp_am_tr.id, "1440857781");
+        assert!(
+            !vp_am_tr.audio_traits.iter().any(|t| t == "am-pending-sync"),
+            "VerifiedSynced AM track in virtual playlist must not carry fake am-pending-sync trait"
+        );
+        {
+            use am_light_lib::d2d_renderer::D2DRenderer;
+            use am_light_lib::theme::RectF;
+            use windows::core::w;
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+            };
+            let hwnd = unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("AMLightVirtualCtxQA"),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    900,
+                    640,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("CreateWindowExW")
+            };
+            {
+                let mut r = D2DRenderer::new(hwnd, 900, 640, 1.0).expect("D2DRenderer::new");
+                ui.execute_action(UiAction::OpenTrackContextMenu {
+                    track: vp_am_tr,
+                    anchor: RectF::new(400.0, 220.0, 28.0, 28.0),
+                });
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                assert!(
+                    ui.hit_regions.iter().any(|h| matches!(
+                        &h.action,
+                        UiAction::RemovePendingTrackFromPlaylist { entry_id, playlist_id }
+                            if entry_id == &key_am && playlist_id == &vp.id
+                    )),
+                    "VerifiedSynced track in virtual playlist must offer 「移出虚拟歌单」"
+                );
+                assert!(
+                    !ui.hit_regions
+                        .iter()
+                        .any(|h| matches!(&h.action, UiAction::RetrySyncSinglePendingTrack(_))),
+                    "VerifiedSynced track must NOT show 「重试同步此曲」"
+                );
+                assert!(
+                    !ui.hit_regions
+                        .iter()
+                        .any(|h| matches!(&h.action, UiAction::DeletePendingSyncEntry(_))),
+                    "VerifiedSynced track must NOT show 「移除待上传」"
+                );
+                ui.execute_action(UiAction::CloseContextMenu);
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+
+        // 7. Deleting virtual playlist removes it from am_virtual_playlists and navigates cleanly
+        ui.execute_action(UiAction::DeleteVirtualPlaylist(vp.id.clone()));
+        assert!(!ui.am_virtual_playlists.iter().any(|p| p.id == vp.id));
+        assert_eq!(ui.route, PageRoute::LibPlaylists);
+    }
+
+    #[test]
+    fn test_hybrid_queue_unified_playback_next_prev_shuffle_and_eof_advance() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::am_import::{
+            make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus,
+        };
+        use am_light_lib::app_ui::{
+            AppSettings, AppUi, ContainerDetailData, TrackListSource, UiAction,
+        };
+        use am_light_lib::backends::PlaybackBackend;
+        use am_light_lib::smtc::SmtcState;
+
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.playing_backend = None;
+
+        // Build a mixed hybrid playlist with: [0] AM catalog, [1] NetEase pending, [2] QQ pending
+        let key_ne = make_pending_entry_key("NE Artist", "NE Track");
+        let key_qq = make_pending_entry_key("QQ Artist", "QQ Track");
+        ui.am_pending_sync = vec![
+            AmPendingSyncEntry {
+                id: key_ne,
+                title: "NE Track".to_string(),
+                artist: "NE Artist".to_string(),
+                album: "NE Alb".to_string(),
+                duration_sec: 200.0,
+                artwork_url: None,
+                staged_path: String::new(),
+                source_track_id: "ne:77001".to_string(),
+                source_platform: "网易云音乐".to_string(),
+                output_format: "ALAC (.m4a)".to_string(),
+                target_playlists: vec![("p.mix1".to_string(), "Mixed".to_string())],
+                linked_playlist_ids: Vec::new(),
+                added_at_unix: 10,
+                status: AmSyncVerifyStatus::PendingLocal,
+                synced_lib_id: None,
+                auto_add_filename: String::new(),
+                pre_sync_existing_ids: Vec::new(),
+                last_error: String::new(),
+            },
+            AmPendingSyncEntry {
+                id: key_qq,
+                title: "QQ Track".to_string(),
+                artist: "QQ Artist".to_string(),
+                album: "QQ Alb".to_string(),
+                duration_sec: 190.0,
+                artwork_url: None,
+                staged_path: String::new(),
+                source_track_id: "qq:00qq99".to_string(),
+                source_platform: "QQ 音乐".to_string(),
+                output_format: "ALAC (.m4a)".to_string(),
+                target_playlists: vec![("p.mix1".to_string(), "Mixed".to_string())],
+                linked_playlist_ids: Vec::new(),
+                added_at_unix: 20,
+                status: AmSyncVerifyStatus::PendingLocal,
+                synced_lib_id: None,
+                auto_add_filename: String::new(),
+                pre_sync_existing_ids: Vec::new(),
+                last_error: String::new(),
+            },
+        ];
+        ui.detail_data = Some(ContainerDetailData {
+            id: "p.mix1".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "Mixed".to_string(),
+            subtitle: "Playlist".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: vec![AgentTrackInput {
+                id: "1440857781".to_string(),
+                catalog_id: Some("1440857781".to_string()),
+                name: "AM Track".to_string(),
+                artist_name: "AM Artist".to_string(),
+                duration_sec: 240.0,
+                ..Default::default()
+            }],
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+
+        // Start playback from index 0 (AM) — unified queue preserves all 3 mixed-source tracks!
+        ui.execute_action(UiAction::PlayDetailTracks {
+            start_index: 0,
+            shuffle: false,
+        });
+        assert!(ui.hybrid_queue_active);
+        assert_eq!(ui.hybrid_queue.len(), 3);
+        assert_eq!(ui.hybrid_queue_index, 0);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::AppleMusicNative);
+        assert_eq!(ui.smtc.title, "AM Track");
+
+        // Next -> transitions seamlessly across engines from Apple Music to NetEase!
+        ui.execute_action(UiAction::NextTrack);
+        assert_eq!(ui.hybrid_queue_index, 1);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(ui.smtc.title, "NE Track");
+
+        // Next -> transitions seamlessly from NetEase to QQ Music!
+        ui.execute_action(UiAction::NextTrack);
+        assert_eq!(ui.hybrid_queue_index, 2);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::QQMusic);
+        assert_eq!(ui.smtc.title, "QQ Track");
+
+        // Prev -> goes back to NetEase!
+        ui.execute_action(UiAction::PrevTrack);
+        assert_eq!(ui.hybrid_queue_index, 1);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+        assert_eq!(ui.smtc.title, "NE Track");
+
+        // Simulate NetEase track playing to 199.5s (clearing optimistic buffering) then hitting natural EOF
+        // -> hybrid queue must seamlessly auto-advance across engines to index 2 (QQ Track)!
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            status: "Playing".to_string(),
+            title: "NE Track".to_string(),
+            artist: "NE Artist".to_string(),
+            duration_sec: 200.0,
+            position_sec: 199.5,
+            backend_mode: "netease".to_string(),
+            adam_id: Some("ne:77001".to_string()),
+            ..Default::default()
+        });
+        assert!(!ui.playback_loading);
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            status: "Paused".to_string(),
+            title: "NE Track".to_string(),
+            artist: "NE Artist".to_string(),
+            duration_sec: 200.0,
+            position_sec: 200.0,
+            backend_mode: "netease".to_string(),
+            adam_id: Some("ne:77001".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(ui.hybrid_queue_index, 2);
+        assert_eq!(ui.effective_playing_backend(), PlaybackBackend::QQMusic);
+        assert_eq!(ui.smtc.title, "QQ Track");
+
+        // Shuffle keeps all 3 mixed tracks (never slices!)
+        ui.execute_action(UiAction::PlayDetailTracks {
+            start_index: 0,
+            shuffle: true,
+        });
+        assert!(ui.hybrid_queue_active);
+        assert_eq!(ui.hybrid_queue.len(), 3);
+
+        // Playing a single-source track list deactivates hybrid_queue_active cleanly
+        ui.search_songs = vec![AgentTrackInput {
+            id: "1440857781".to_string(),
+            catalog_id: Some("1440857781".to_string()),
+            name: "Pure AM".to_string(),
+            artist_name: "AM Artist".to_string(),
+            ..Default::default()
+        }];
+        ui.execute_action(UiAction::PlayTrackList {
+            source: TrackListSource::SearchSongs,
+            index: 0,
+        });
+        assert!(!ui.hybrid_queue_active);
+
+        ui.playing_backend = None;
+        am_light_lib::app_ui::set_active_playing_backend(PlaybackBackend::AppleMusicNative);
+    }
+
+    #[test]
+    fn test_swr_cache_invalidation_and_passive_reconciliation_clears_ghost_dots() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::am_import::{
+            make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus,
+        };
+        use am_light_lib::app_ui::{AppSettings, AppUi, ContainerDetailData, PageRoute};
+        use am_light_lib::backends::PlaybackBackend;
+
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+
+        let key = make_pending_entry_key("周杰伦", "晴天");
+        ui.am_pending_sync = vec![AmPendingSyncEntry {
+            id: key.clone(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            duration_sec: 269.0,
+            artwork_url: None,
+            staged_path: String::new(),
+            source_track_id: "ne:186016".to_string(),
+            source_platform: "网易云音乐".to_string(),
+            output_format: "ALAC (.m4a)".to_string(),
+            target_playlists: vec![("p.pl_reconcile".to_string(), "周杰伦精选".to_string())],
+            linked_playlist_ids: Vec::new(),
+            added_at_unix: 100,
+            status: AmSyncVerifyStatus::LocalIngestedAwaitingCloud,
+            synced_lib_id: None,
+            auto_add_filename: String::new(),
+            pre_sync_existing_ids: Vec::new(),
+            last_error: String::new(),
+        }];
+        assert_eq!(ui.pending_sync_count_for_playlist("p.pl_reconcile"), 1);
+
+        // Put a stale cached detail entry into SWR memory cache and invalidate it
+        let stale_detail = ContainerDetailData {
+            id: "p.pl_reconcile".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "周杰伦精选".to_string(),
+            subtitle: "播放列表".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: Vec::new(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        };
+        ui.settings.page_cache_enabled = true;
+        ui.put_detail_mem_cache(
+            PlaybackBackend::AppleMusicNative,
+            "library-playlists",
+            "p.pl_reconcile",
+            stale_detail,
+        );
+        assert!(
+            ui.get_detail_mem_cache("library-playlists", "p.pl_reconcile").is_some(),
+            "cache entry must exist prior to invalidation"
+        );
+        ui.invalidate_am_library_caches(&["p.pl_reconcile".to_string()], true);
+        assert!(
+            ui.get_detail_mem_cache("library-playlists", "p.pl_reconcile").is_none(),
+            "invalidate_am_library_caches must evict affected playlist from detail_mem_cache"
+        );
+
+        // Passive reconciliation: when fresh cloud playlist detail loads containing "晴天" by "周杰伦",
+        // the pending entry auto-reconciles to VerifiedSynced and red dot count drops to 0!
+        ui.route = PageRoute::ContainerDetail {
+            kind: "library-playlists".to_string(),
+            id: "p.pl_reconcile".to_string(),
+            title_hint: "周杰伦精选".to_string(),
+        };
+        let fresh_cloud_detail = ContainerDetailData {
+            id: "p.pl_reconcile".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "周杰伦精选".to_string(),
+            subtitle: "播放列表".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: vec![AgentTrackInput {
+                id: "i.cloud_sunny_day".to_string(),
+                name: "晴天".to_string(),
+                artist_name: "周杰伦".to_string(),
+                album_name: "叶惠美".to_string(),
+                duration_sec: 269.0,
+                ..Default::default()
+            }],
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        };
+        ui.apply_loaded_container_detail(fresh_cloud_detail);
+        assert_eq!(
+            ui.pending_sync_count_for_playlist("p.pl_reconcile"),
+            0,
+            "passive reconciliation must clear ghost red dot once track appears in cloud playlist"
+        );
+        assert!(
+            ui.am_pending_sync.is_empty()
+                || ui
+                    .am_pending_sync
+                    .iter()
+                    .all(|e| e.status == AmSyncVerifyStatus::VerifiedSynced),
+            "reconciled pending entry must be cleared or marked VerifiedSynced"
+        );
+    }
+
+    #[test]
+    fn test_transfer_modal_bottom_buttons_always_show_sync_without_overlap() {
+        use am_light_lib::app_ui::compute_transfer_modal_bottom_buttons;
+        use am_light_lib::theme::RectF;
+
+        for modal_w in [560.0f32, 512.0f32, 480.0f32] {
+            let modal = RectF::new(100.0, 100.0, modal_w, 392.0);
+            // Case 1: BOTH fallback_imported > 0 AND matched_tracks non-empty -> ALL 4 buttons MUST exist with 0 overlap!
+            let b = compute_transfer_modal_bottom_buttons(modal, true, true, false);
+            let dir = b.dir_btn.expect("dir_btn must exist");
+            let sync = b.sync_btn.expect("sync_btn must ALWAYS exist when fallback_imported > 0");
+            let play = b.play_btn.expect("play_btn must exist when matched_tracks non-empty");
+            assert!(
+                b.close_btn.right() < dir.x,
+                "modal_w={modal_w}: close_btn overlaps dir_btn"
+            );
+            assert!(
+                dir.right() < sync.x,
+                "modal_w={modal_w}: dir_btn overlaps sync_btn"
+            );
+            assert!(
+                sync.right() < play.x,
+                "modal_w={modal_w}: sync_btn overlaps play_btn"
+            );
+            assert!(
+                play.right() <= modal.right() - 23.5,
+                "modal_w={modal_w}: play_btn overflows modal right padding"
+            );
+
+            // Case 2: fallback only -> dir_btn + sync_btn exist, play_btn is None
+            let b_fb = compute_transfer_modal_bottom_buttons(modal, true, false, false);
+            assert!(b_fb.dir_btn.is_some());
+            assert!(b_fb.sync_btn.is_some());
+            assert!(b_fb.play_btn.is_none());
+        }
+    }
+
+    #[test]
+    fn test_scoped_dropped_audio_files_local_vs_apple_music_and_cancel_sync() {
+        use am_light_lib::am_import::{
+            make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus,
+        };
+        use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
+        use am_light_lib::backends::PlaybackBackend;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "amlight_drop_scope_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wav_path = tmp.join("LocalDrop - TestChime.wav");
+        // Write a tiny valid 44-byte WAV header + 16 zero PCM bytes
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 16).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        // 1. In PlaybackBackend::Local, dropping local audio files MUST play locally, NEVER hijack into AM upload!
+        let mut ui = AppUi::new(0);
+        ui.settings = AppSettings::default();
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.am_pending_sync.clear();
+        ui.handle_dropped_audio_files(vec![wav_path.clone()]);
+        assert!(
+            !ui.local_am_upload_running,
+            "Local backend drop must NOT start AM Library upload"
+        );
+        assert!(
+            ui.am_pending_sync.is_empty(),
+            "Local backend drop must NOT add pending AM sync entries"
+        );
+        assert_eq!(
+            ui.effective_playing_backend(),
+            PlaybackBackend::Local,
+            "Local backend drop must play immediately via Local engine"
+        );
+
+        // 2. CancelAmLibrarySync cleanly cancels in-flight sync and restores Syncing entries to PendingLocal!
+        ui.am_sync_running = true;
+        ui.am_pending_sync = vec![AmPendingSyncEntry {
+            id: make_pending_entry_key("Artist", "Track"),
+            title: "Track".to_string(),
+            artist: "Artist".to_string(),
+            album: String::new(),
+            duration_sec: 120.0,
+            artwork_url: None,
+            staged_path: String::new(),
+            source_track_id: "ne:999".to_string(),
+            source_platform: "网易云音乐".to_string(),
+            output_format: "ALAC (.m4a)".to_string(),
+            target_playlists: Vec::new(),
+            linked_playlist_ids: Vec::new(),
+            added_at_unix: 100,
+            status: AmSyncVerifyStatus::Syncing,
+            synced_lib_id: None,
+            auto_add_filename: String::new(),
+            pre_sync_existing_ids: Vec::new(),
+            last_error: String::new(),
+        }];
+        ui.execute_action(UiAction::CancelAmLibrarySync);
+        assert!(!ui.am_sync_running);
+        assert_eq!(ui.am_pending_sync[0].status, AmSyncVerifyStatus::PendingLocal);
+        assert!(ui.am_sync_status_text.is_none());
+
+        // 3. `AmSyncVerifyFinished` defensively resets any entry left in `Syncing` back to `PendingLocal`
+        ui.am_sync_running = true;
+        ui.am_pending_sync[0].status = AmSyncVerifyStatus::Syncing;
+        let _ = ui.tx.send(am_light_lib::app_ui::AsyncMsg::AmSyncVerifyFinished {
+            verified_count: 0,
+            local_only_count: 0,
+            failed_count: 1,
+            playlist_linked_count: 0,
+            playlist_id: None,
+            affected_playlist_ids: Vec::new(),
+            summary: "✗ Token expired".to_string(),
+            is_err: true,
+        });
+        {
+            use am_light_lib::d2d_renderer::D2DRenderer;
+            use windows::core::w;
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+            };
+            let hwnd = unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("AMLightSyncFinishedQA"),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    640,
+                    480,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("CreateWindowExW")
+            };
+            {
+                let mut r = D2DRenderer::new(hwnd, 640, 480, 1.0).expect("D2DRenderer::new");
+                ui.drain_messages(&mut r);
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        assert!(!ui.am_sync_running);
+        assert_eq!(
+            ui.am_pending_sync[0].status,
+            AmSyncVerifyStatus::PendingLocal,
+            "AmSyncVerifyFinished must never leave any entry stranded in Syncing"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        ui.playing_backend = None;
+        am_light_lib::app_ui::set_active_playing_backend(PlaybackBackend::AppleMusicNative);
+    }
+
+    fn build_minimal_valid_flac_with_vorbis_and_cover(
+        title: &str,
+        artist: &str,
+        album: &str,
+        png_bytes: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&4096u16.to_be_bytes());
+        si[2..4].copy_from_slice(&4096u16.to_be_bytes());
+        let sr: u32 = 44_100;
+        let ch_m1: u32 = 1;
+        let bps_m1: u32 = 15;
+        let total_samples: u64 = 4096;
+        si[10] = ((sr >> 12) & 0xFF) as u8;
+        si[11] = ((sr >> 4) & 0xFF) as u8;
+        si[12] = (((sr & 0x0F) << 4) | ((ch_m1 & 0x07) << 1) | ((bps_m1 >> 4) & 0x01)) as u8;
+        si[13] = (((bps_m1 & 0x0F) << 4) | (((total_samples >> 32) & 0x0F) as u32)) as u8;
+        si[14..18].copy_from_slice(&(total_samples as u32).to_be_bytes());
+        out.extend_from_slice(&si);
+
+        let mut vc = Vec::new();
+        let vendor = b"AM-Light-Test";
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        vc.extend_from_slice(vendor);
+        let tags = [
+            format!("TITLE={title}"),
+            format!("ARTIST={artist}"),
+            format!("ALBUM={album}"),
+        ];
+        vc.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+        for t in &tags {
+            vc.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            vc.extend_from_slice(t.as_bytes());
+        }
+        let vc_len = vc.len() as u32;
+        out.push(0x04);
+        out.push(((vc_len >> 16) & 0xFF) as u8);
+        out.push(((vc_len >> 8) & 0xFF) as u8);
+        out.push((vc_len & 0xFF) as u8);
+        out.extend_from_slice(&vc);
+
+        let mut pic = Vec::new();
+        pic.extend_from_slice(&3u32.to_be_bytes());
+        let mime = b"image/png";
+        pic.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+        pic.extend_from_slice(mime);
+        pic.extend_from_slice(&0u32.to_be_bytes());
+        pic.extend_from_slice(&1u32.to_be_bytes());
+        pic.extend_from_slice(&1u32.to_be_bytes());
+        pic.extend_from_slice(&24u32.to_be_bytes());
+        pic.extend_from_slice(&0u32.to_be_bytes());
+        pic.extend_from_slice(&(png_bytes.len() as u32).to_be_bytes());
+        pic.extend_from_slice(png_bytes);
+        let pic_len = pic.len() as u32;
+        out.push(0x86);
+        out.push(((pic_len >> 16) & 0xFF) as u8);
+        out.push(((pic_len >> 8) & 0xFF) as u8);
+        out.push((pic_len & 0xFF) as u8);
+        out.extend_from_slice(&pic);
+
+        let hdr = [0xFFu8, 0xF8, 0xC9, 0x18, 0x00];
+        let mut crc8 = 0u8;
+        for &b in &hdr {
+            crc8 ^= b;
+            for _ in 0..8 {
+                crc8 = if (crc8 & 0x80) != 0 { (crc8 << 1) ^ 0x07 } else { crc8 << 1 };
+            }
+        }
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&hdr);
+        frame.push(crc8);
+        frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+        frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+        let mut crc16 = 0u16;
+        for &b in &frame {
+            crc16 ^= (b as u16) << 8;
+            for _ in 0..8 {
+                crc16 = if (crc16 & 0x8000) != 0 { (crc16 << 1) ^ 0x8005 } else { crc16 << 1 };
+            }
+        }
+        frame.extend_from_slice(&crc16.to_be_bytes());
+        out.extend_from_slice(&frame);
+        out
+    }
+
+    #[test]
+    fn test_v0214_release_metadata_tray_tooltip_and_app_defaults() {
+        use am_light_lib::app_ui::{AppSettings, CloseWindowAction, APP_VERSION};
+        use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
+        use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
+
+        assert_eq!(APP_VERSION, "0.2.14");
+        assert!(is_newer_version("0.2.13", "v0.2.14"));
+        assert!(!is_newer_version("0.2.14", "v0.2.14"));
+
+        let notes = embedded_changelog_summary("0.2.14");
+        assert!(notes.contains("系统托盘"));
+        assert!(notes.contains("跟随系统默认"));
+        assert!(notes.contains("心动模式"));
+        assert!(notes.contains("私人 FM"));
+
+        assert_eq!(format_tray_tooltip(""), "AM Light");
+        assert_eq!(format_tray_tooltip("夜曲"), "AM Light - 夜曲");
+        let tip_buf = encode_tray_tip_utf16(&format_tray_tooltip(&"歌".repeat(150)));
+        assert_eq!(tip_buf[127], 0);
+
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.close_window_action, CloseWindowAction::Ask);
+        assert!(defaults.follow_system_default_output);
+        assert!(defaults.preferred_output_device_id.is_empty());
     }
 }

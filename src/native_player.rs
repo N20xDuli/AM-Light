@@ -1,11 +1,11 @@
 #![cfg(target_os = "windows")]
 
 use crate::am_agent::AgentTrackInput;
-use crate::audio_viz::{StreamAudioSpecs, WM_APP_AUDIO_WAKE};
+use crate::audio_viz::{self, StreamAudioSpecs, WM_APP_AUDIO_WAKE};
 use crate::backends::ResolvedAudioStream;
 use crate::smtc::SmtcState;
 use once_cell::sync::Lazy;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,15 +13,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEXTENSIBLE,
+    eConsole, eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::MediaFoundation::{
     MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFShutdown, MFStartup,
-    MFAudioFormat_Float, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_NUM_CHANNELS,
+    MFAudioFormat_Float, MFSTARTUP_FULL, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
 };
@@ -41,7 +43,8 @@ const TICKS_PER_SEC: f64 = 10_000_000.0;
 
 static STREAM_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -61,6 +64,7 @@ struct PlayerShared {
     paused: bool,
     switching_track: bool,
     repeat: bool,
+    stop_after_current: bool,
     backend_tag: String,
     queue: Vec<AgentTrackInput>,
     queue_index: usize,
@@ -74,6 +78,8 @@ struct PlayerShared {
     auto_advance_cb: Option<AutoAdvanceCb>,
     worker_stop: Option<Arc<AtomicBool>>,
     worker_join: Option<JoinHandle<()>>,
+    proxy_stop: Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>,
+    proxy_join: Option<JoinHandle<()>>,
 }
 
 impl Default for PlayerShared {
@@ -83,6 +89,7 @@ impl Default for PlayerShared {
             paused: false,
             switching_track: false,
             repeat: false,
+            stop_after_current: false,
             backend_tag: "netease".to_string(),
             queue: Vec::new(),
             queue_index: 0,
@@ -96,8 +103,18 @@ impl Default for PlayerShared {
             auto_advance_cb: None,
             worker_stop: None,
             worker_join: None,
+            proxy_stop: None,
+            proxy_join: None,
         }
     }
+}
+
+fn stop_range_proxy_locked(g: &mut PlayerShared) -> Option<JoinHandle<()>> {
+    if let Some((flag, tx)) = g.proxy_stop.take() {
+        flag.store(true, Ordering::Release);
+        let _ = tx.send(true);
+    }
+    g.proxy_join.take()
 }
 
 static PLAYER: Lazy<Mutex<PlayerShared>> = Lazy::new(|| Mutex::new(PlayerShared::default()));
@@ -201,6 +218,14 @@ pub fn set_repeat(repeat: bool) {
     }
 }
 
+/// Arms or disarms "stop after current track" (Sleep Timer `EndOfTrack` mode) so natural EOF
+/// pauses cleanly at track end without firing `auto_advance_cb` into the next queued track.
+pub fn set_stop_after_current(enable: bool) {
+    if let Ok(mut g) = PLAYER.lock() {
+        g.stop_after_current = enable;
+    }
+}
+
 pub fn set_auto_advance_callback(cb: AutoAdvanceCb) {
     if let Ok(mut g) = PLAYER.lock() {
         g.auto_advance_cb = Some(cb);
@@ -212,6 +237,84 @@ pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
         .lock()
         .map(|g| g.queue.clone())
         .unwrap_or_default()
+}
+
+fn queue_track_dedup_key(tr: &AgentTrackInput) -> Option<String> {
+    let raw = tr.id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("ne-song:") {
+        let clean = rest.trim();
+        return (!clean.is_empty()).then(|| format!("ne:{clean}"));
+    }
+    if let Some(rest) = raw.strip_prefix("ne:") {
+        let clean = rest.trim();
+        return (!clean.is_empty()).then(|| format!("ne:{clean}"));
+    }
+    if tr.kind.as_deref() == Some("ne-song") {
+        return Some(format!("ne:{raw}"));
+    }
+    Some(raw.to_string())
+}
+
+fn append_queue_tracks_locked(g: &mut PlayerShared, new_tracks: Vec<AgentTrackInput>) -> usize {
+    if !g.active || g.queue.is_empty() || new_tracks.is_empty() {
+        return 0;
+    }
+    let mut existing: HashSet<String> = HashSet::with_capacity(g.queue.len() + new_tracks.len());
+    for tr in &g.queue {
+        if let Some(key) = queue_track_dedup_key(tr) {
+            existing.insert(key);
+        }
+    }
+    let mut appended = 0usize;
+    for tr in new_tracks {
+        if let Some(key) = queue_track_dedup_key(&tr) {
+            if !existing.insert(key) {
+                continue;
+            }
+        }
+        g.queue.push(tr);
+        appended += 1;
+    }
+    appended
+}
+
+/// Appends deduplicated tracks to the active `native_player` queue without interrupting playback
+/// or changing the current track index, bumping `STATE_SEQ`. Returns how many new tracks were appended.
+pub fn append_queue_tracks(new_tracks: Vec<AgentTrackInput>) -> usize {
+    if new_tracks.is_empty() {
+        return 0;
+    }
+    let appended = {
+        let Ok(mut g) = PLAYER.lock() else {
+            return 0;
+        };
+        append_queue_tracks_locked(&mut g, new_tracks)
+    };
+    if appended > 0 {
+        wake_ui();
+    }
+    appended
+}
+
+/// Returns `(current_index, queue_len, track_ids)` for the active `native_player` queue.
+pub fn get_queue_progress() -> (usize, usize, Vec<String>) {
+    let Ok(g) = PLAYER.lock() else {
+        return (0, 0, Vec::new());
+    };
+    if !g.active || g.queue.is_empty() {
+        return (0, 0, Vec::new());
+    }
+    let idx = g.queue_index.min(g.queue.len().saturating_sub(1));
+    let ids = g.queue.iter().map(|t| t.id.clone()).collect();
+    (idx, g.queue.len(), ids)
+}
+
+/// Wakes any active native playback thread so it immediately observes `audio_viz` output-device changes.
+pub fn notify_output_device_changed() {
+    notify_player_worker();
 }
 
 /// Inserts a track immediately after the currently playing track in the native playback queue
@@ -233,20 +336,25 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
 }
 
 /// Immediately silences any outgoing track and freezes playhead at `0.0s` while the incoming
-/// NetEase / QQ track resolves & downloads, preventing old `40s` playhead bleed into the next song's lyrics!
+/// NetEase / QQ / Local / Bilibili track resolves & downloads, preventing old `40s` playhead bleed into the next song's lyrics!
 pub fn begin_track_transition() {
     PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     cancel_active_stream_download();
-    if let Ok(mut g) = PLAYER.lock() {
+    let proxy_join = if let Ok(mut g) = PLAYER.lock() {
         if let Some(ref flag) = g.worker_stop {
             flag.store(true, Ordering::Release);
         }
+        let pj = stop_range_proxy_locked(&mut g);
         g.switching_track = true;
         g.paused = true;
         g.position_sec = 0.0;
         g.pending_seek_sec = None;
         g.last_updated = Instant::now();
-    }
+        pj
+    } else {
+        None
+    };
+    retire_worker_join_async(proxy_join);
     notify_player_worker();
     wake_ui();
 }
@@ -317,9 +425,49 @@ fn stream_cache_dir() -> PathBuf {
     dir
 }
 
-pub const STREAM_CACHE_EXTENSIONS: &[&str] = &["flac", "m4a", "mp3", "wav", "ogg", "aac"];
+pub const STREAM_CACHE_EXTENSIONS: &[&str] = &["flac", "m4a", "mp3", "wav", "ogg", "opus", "aac", "wma"];
 pub const STREAM_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const STREAM_DOWNLOAD_CANCELLED_PREFIX: &str = "cancelled: ";
+
+fn build_candidate_urls(stream: &ResolvedAudioStream) -> Vec<String> {
+    let mut urls = Vec::with_capacity(1 + stream.fallback_urls.len());
+    let primary = stream.url.trim();
+    if !primary.is_empty() {
+        urls.push(primary.to_string());
+    }
+    for u in &stream.fallback_urls {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && !urls.iter().any(|existing| existing == trimmed) {
+            urls.push(trimmed.to_string());
+        }
+    }
+    urls
+}
+
+fn apply_stream_headers(
+    mut req: reqwest::RequestBuilder,
+    referer: &str,
+    cookie: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    let r = referer.trim();
+    if !r.is_empty() {
+        req = req.header("Referer", r);
+    }
+    if let Some(ck) = cookie {
+        let c = ck.trim();
+        if !c.is_empty() {
+            req = req.header("Cookie", c);
+        }
+    }
+    for (k, v) in extra_headers {
+        let kn = k.trim();
+        if !kn.is_empty() {
+            req = req.header(kn, v.as_str());
+        }
+    }
+    req
+}
 
 pub fn is_download_cancelled_err(err: &str) -> bool {
     err.starts_with(STREAM_DOWNLOAD_CANCELLED_PREFIX)
@@ -478,17 +626,24 @@ async fn download_stream_to_cache_with_key(
     let safe_ext: &'static str = match ext.as_str() {
         "flac" => "flac",
         "mp3" => "mp3",
-        "m4a" => "m4a",
+        "m4a" | "m4s" | "mp4" | "m4b" | "alac" => "m4a",
         "aac" => "aac",
         "wav" => "wav",
         "ogg" => "ogg",
+        "opus" => "opus",
+        "wma" => "wma",
         _ => "mp3",
     };
 
+    let candidate_urls = build_candidate_urls(stream);
+    if candidate_urls.is_empty() {
+        return Err("音频流地址为空".to_string());
+    }
+
     let my_gen = cancel_active_stream_download_inner();
-    let url = stream.url.clone();
     let referer = stream.referer.clone();
     let cookie = stream.cookie.clone();
+    let extra_headers = stream.extra_headers.clone();
     let dir_task = dir.clone();
 
     let join_handle = tokio::spawn(async move {
@@ -512,19 +667,40 @@ async fn download_stream_to_cache_with_key(
             committed: false,
         };
 
-        let mut req = STREAM_HTTP.get(&url).header("Referer", &referer);
-        if let Some(ref ck) = cookie {
-            if !ck.trim().is_empty() {
-                req = req.header("Cookie", ck.trim());
+        let mut resp_opt = None;
+        let mut last_err = String::from("拉取音频流失败");
+        for (idx, cand_url) in candidate_urls.iter().enumerate() {
+            if ACTIVE_DOWNLOAD_GEN.load(Ordering::Acquire) != my_gen {
+                return Err(format!("{STREAM_DOWNLOAD_CANCELLED_PREFIX}superseded"));
+            }
+            let req = apply_stream_headers(
+                STREAM_HTTP.get(cand_url),
+                &referer,
+                cookie.as_deref(),
+                &extra_headers,
+            );
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    resp_opt = Some(resp);
+                    break;
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    last_err = format!("音频流返回 HTTP {code}");
+                    let retryable = code == 403 || code == 404 || code == 410 || code >= 500;
+                    if !retryable || idx + 1 >= candidate_urls.len() {
+                        return Err(last_err);
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("拉取音频流失败: {e}");
+                    if idx + 1 >= candidate_urls.len() {
+                        return Err(last_err);
+                    }
+                }
             }
         }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("拉取音频流失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("音频流返回 HTTP {}", resp.status().as_u16()));
-        }
+        let mut resp = resp_opt.ok_or(last_err)?;
         if ACTIVE_DOWNLOAD_GEN.load(Ordering::Acquire) != my_gen {
             return Err(format!("{STREAM_DOWNLOAD_CANCELLED_PREFIX}superseded"));
         }
@@ -705,6 +881,12 @@ pub fn detect_audio_magic_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
         return Some("ogg");
     }
+    // ASF / WMA header GUID: 30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C
+    if bytes.len() >= 8
+        && bytes[0..8] == [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11]
+    {
+        return Some("wma");
+    }
     if bytes.len() >= 3 && (&bytes[0..3] == b"ID3" || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)) {
         return Some("mp3");
     }
@@ -732,8 +914,83 @@ pub fn parse_flac_streaminfo(bytes: &[u8]) -> Option<(u32, u16, u16)> {
     }
 }
 
-fn read_audio_file_header(path: &Path) -> (u64, [u8; 64], usize) {
-    let mut head_buf = [0u8; 64];
+/// Parses WAV `RIFF`/`WAVE` `fmt ` chunk to extract authentic `(sample_rate, channels, bits_per_sample)`.
+/// In standard 44-byte canonical WAV, `bits_per_sample` sits at byte offset +34 (`12 + 8 + 14`).
+pub fn parse_wav_fmt(bytes: &[u8]) -> Option<(u32, u16, u16)> {
+    if bytes.len() < 36 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        if chunk_id == b"fmt " && data_start + 16 <= bytes.len() {
+            let channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]);
+            let sr = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ]);
+            let bps = u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+            if sr >= 8000 && channels >= 1 && bps >= 8 {
+                return Some((sr, channels, bps));
+            }
+            return None;
+        }
+        let advance = 8usize
+            .saturating_add(chunk_size)
+            .saturating_add(chunk_size & 1);
+        if advance == 0 || pos.saturating_add(advance) <= pos {
+            break;
+        }
+        pos = pos.saturating_add(advance);
+    }
+    None
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Detects embedded lossless / Dolby codec atoms (`alac`, `fLaC`, `ec-3`, `ac-3`) inside MP4/M4A headers.
+fn detect_mp4_audio_atom(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    if contains_subslice(bytes, b"alac") {
+        return Some("alac");
+    }
+    if contains_subslice(bytes, b"fLaC") {
+        return Some("flac");
+    }
+    if contains_subslice(bytes, b"ec-3") || contains_subslice(bytes, b"ac-3") {
+        return Some("ec-3");
+    }
+    None
+}
+
+fn is_http_media_url(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let t = s.trim_start();
+    (t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://"))
+        || (t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://"))
+}
+
+fn read_audio_file_header(path: &Path) -> (u64, Vec<u8>, usize) {
+    if is_http_media_url(path) {
+        return (0, Vec::new(), 0);
+    }
+    let mut head_buf = vec![0u8; 4096];
     match File::open(path) {
         Ok(mut f) => {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -744,37 +1001,88 @@ fn read_audio_file_header(path: &Path) -> (u64, [u8; 64], usize) {
                     Ok(k) => n += k,
                 }
             }
+            head_buf.truncate(n);
             (len, head_buf, n)
         }
-        Err(_) => (0, head_buf, 0),
+        Err(_) => (0, Vec::new(), 0),
     }
 }
 
-pub fn inspect_audio_file_specs_from_header(
+fn inspect_audio_file_specs_with_native_bps(
     file_len: u64,
     head: &[u8],
     stream: &ResolvedAudioStream,
     decoded_sr: u32,
     decoded_ch: u16,
+    native_bps: Option<u16>,
     duration_sec: f64,
 ) -> StreamAudioSpecs {
     let ext = detect_audio_magic_ext(head)
         .unwrap_or(stream.file_ext.as_str())
+        .trim()
+        .trim_start_matches('.')
         .to_ascii_lowercase();
-
-    let (codec, codec_label, sample_rate_hz, bit_depth, is_lossless) = if ext == "flac" {
-        if let Some((sr, _ch, bps)) = parse_flac_streaminfo(head) {
-            ("FLAC", "FLAC 无损", sr, Some(bps), true)
-        } else {
-            ("FLAC", "FLAC 无损", decoded_sr.max(44100), Some(16), true)
-        }
-    } else if ext == "m4a" || ext == "aac" {
-        ("AAC", "AAC / M4A", decoded_sr.max(44100), None, false)
-    } else if ext == "wav" {
-        ("PCM", "WAV 无损", decoded_sr.max(44100), Some(16), true)
+    let codec_hint = stream.codec.trim().to_ascii_lowercase();
+    let mp4_atom = if matches!(ext.as_str(), "m4a" | "mp4" | "m4s" | "m4b" | "alac") {
+        detect_mp4_audio_atom(head)
     } else {
-        ("MP3", "MP3", decoded_sr.max(44100), None, false)
+        None
     };
+
+    let (codec, codec_label, sample_rate_hz, bit_depth, is_lossless) =
+        if ext == "flac" || mp4_atom == Some("flac") || codec_hint == "flac" {
+            if let Some((sr, _ch, bps)) = parse_flac_streaminfo(head) {
+                ("FLAC", "FLAC 无损", sr, Some(bps), true)
+            } else {
+                (
+                    "FLAC",
+                    "FLAC 无损",
+                    decoded_sr.max(44100),
+                    native_bps.or(Some(16)),
+                    true,
+                )
+            }
+        } else if ext == "alac" || mp4_atom == Some("alac") || codec_hint == "alac" {
+            (
+                "ALAC",
+                "ALAC 无损",
+                decoded_sr.max(44100),
+                native_bps.or(Some(16)),
+                true,
+            )
+        } else if mp4_atom == Some("ec-3")
+            || codec_hint.contains("dolby")
+            || matches!(codec_hint.as_str(), "ec-3" | "eac3" | "ac-3")
+        {
+            ("EC-3", "杜比音频", decoded_sr.max(48000), None, false)
+        } else if ext == "wav" || matches!(codec_hint.as_str(), "pcm" | "wav") {
+            if let Some((sr, _ch, bps)) = parse_wav_fmt(head) {
+                ("PCM", "WAV 无损", sr, Some(bps), true)
+            } else {
+                (
+                    "PCM",
+                    "WAV 无损",
+                    decoded_sr.max(44100),
+                    native_bps.or(Some(16)),
+                    true,
+                )
+            }
+        } else if ext == "opus"
+            || codec_hint == "opus"
+            || (ext == "ogg" && contains_subslice(head, b"OpusHead"))
+        {
+            ("Opus", "Opus", decoded_sr.max(48000), None, false)
+        } else if ext == "ogg" || matches!(codec_hint.as_str(), "ogg" | "vorbis") {
+            ("Ogg", "Ogg Vorbis", decoded_sr.max(44100), None, false)
+        } else if ext == "wma" || codec_hint == "wma" {
+            ("WMA", "WMA", decoded_sr.max(44100), None, false)
+        } else if matches!(ext.as_str(), "m4a" | "aac" | "mp4" | "m4s" | "m4b")
+            || codec_hint == "aac"
+        {
+            ("AAC", "AAC / M4A", decoded_sr.max(44100), None, false)
+        } else {
+            ("MP3", "MP3", decoded_sr.max(44100), None, false)
+        };
 
     let measured_kbps = if duration_sec > 1.0 && file_len > 0 {
         ((file_len as f64 * 8.0) / (duration_sec * 1000.0)).round() as u32
@@ -783,8 +1091,10 @@ pub fn inspect_audio_file_specs_from_header(
     };
     let bitrate_kbps = if measured_kbps >= 32 {
         measured_kbps
+    } else if stream.nominal_bitrate_kbps >= 32 {
+        stream.nominal_bitrate_kbps
     } else {
-        stream.nominal_bitrate_kbps.max(128)
+        128
     };
     let is_hires = is_lossless && (sample_rate_hz > 48_000 || bit_depth.unwrap_or(16) >= 24);
     let tier_label = if stream.is_trial {
@@ -793,6 +1103,8 @@ pub fn inspect_audio_file_specs_from_header(
         "高解析度无损".to_string()
     } else if is_lossless {
         "无损".to_string()
+    } else if codec == "EC-3" {
+        "杜比音效".to_string()
     } else if bitrate_kbps >= 280 {
         "极高音质".to_string()
     } else {
@@ -831,6 +1143,25 @@ pub fn inspect_audio_file_specs_from_header(
     }
 }
 
+pub fn inspect_audio_file_specs_from_header(
+    file_len: u64,
+    head: &[u8],
+    stream: &ResolvedAudioStream,
+    decoded_sr: u32,
+    decoded_ch: u16,
+    duration_sec: f64,
+) -> StreamAudioSpecs {
+    inspect_audio_file_specs_with_native_bps(
+        file_len,
+        head,
+        stream,
+        decoded_sr,
+        decoded_ch,
+        None,
+        duration_sec,
+    )
+}
+
 pub fn inspect_audio_file_specs(
     path: &Path,
     stream: &ResolvedAudioStream,
@@ -849,27 +1180,747 @@ pub fn inspect_audio_file_specs(
     )
 }
 
+// ============================================================================
+// Localhost HTTP Range Proxy for Zero-Buffer Streaming (Bilibili / WebDAV / Subsonic)
+// ============================================================================
+
+struct RangeProxyConfig {
+    candidate_urls: Vec<String>,
+    referer: String,
+    cookie: Option<String>,
+    extra_headers: Vec<(String, String)>,
+    default_content_type: &'static str,
+}
+
+struct RangeProxyObserved {
+    active_url_idx: usize,
+    content_length: Option<u64>,
+    content_type: Option<String>,
+    head_buf: Vec<u8>,
+}
+
+impl Default for RangeProxyObserved {
+    fn default() -> Self {
+        Self {
+            active_url_idx: 0,
+            content_length: None,
+            content_type: None,
+            head_buf: Vec::new(),
+        }
+    }
+}
+
+struct RangeProxyServer {
+    local_url: String,
+    stop: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    observed: Arc<Mutex<RangeProxyObserved>>,
+    join: Option<JoinHandle<()>>,
+    armed: bool,
+}
+
+impl RangeProxyServer {
+    fn start(stream: ResolvedAudioStream) -> Result<Self, String> {
+        let candidate_urls = build_candidate_urls(&stream);
+        if candidate_urls.is_empty() {
+            return Err("音频流地址为空".to_string());
+        }
+        let (url_ext, default_ct) = range_proxy_ext_and_mime(&stream);
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("绑定本地流代理端口失败: {e}"))?;
+        let addr = std_listener
+            .local_addr()
+            .map_err(|e| format!("读取本地流代理地址失败: {e}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("配置本地流代理非阻塞失败: {e}"))?;
+
+        let local_url = format!("http://127.0.0.1:{}/stream.{url_ext}", addr.port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let observed = Arc::new(Mutex::new(RangeProxyObserved::default()));
+        let cfg = Arc::new(RangeProxyConfig {
+            candidate_urls,
+            referer: stream.referer,
+            cookie: stream.cookie,
+            extra_headers: stream.extra_headers,
+            default_content_type: default_ct,
+        });
+
+        let stop_bg = Arc::clone(&stop);
+        let obs_bg = Arc::clone(&observed);
+        let join = thread::Builder::new()
+            .name(format!("am-range-proxy-{}", addr.port()))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                        return;
+                    };
+                    let mut rx = shutdown_rx;
+                    loop {
+                        if stop_bg.load(Ordering::Acquire) || *rx.borrow() {
+                            break;
+                        }
+                        let accepted = tokio::select! {
+                            _ = rx.wait_for(|&v| v) => break,
+                            res = listener.accept() => res,
+                        };
+                        match accepted {
+                            Ok((socket, _peer)) => {
+                                let _ = socket.set_nodelay(true);
+                                let cfg_c = Arc::clone(&cfg);
+                                let obs_c = Arc::clone(&obs_bg);
+                                let stop_c = Arc::clone(&stop_bg);
+                                let rx_c = rx.clone();
+                                tokio::spawn(async move {
+                                    handle_range_proxy_conn(socket, cfg_c, obs_c, stop_c, rx_c).await;
+                                });
+                            }
+                            Err(_) => {
+                                if stop_bg.load(Ordering::Acquire) || *rx.borrow() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                    drop(listener);
+                });
+                rt.shutdown_timeout(Duration::from_millis(150));
+            })
+            .map_err(|e| format!("启动本地流代理线程失败: {e}"))?;
+
+        Ok(Self {
+            local_url,
+            stop,
+            shutdown_tx,
+            observed,
+            join: Some(join),
+            armed: true,
+        })
+    }
+
+    fn disarm_and_take_parts(
+        &mut self,
+    ) -> (
+        String,
+        Arc<Mutex<RangeProxyObserved>>,
+        Arc<AtomicBool>,
+        tokio::sync::watch::Sender<bool>,
+        Option<JoinHandle<()>>,
+    ) {
+        self.armed = false;
+        (
+            self.local_url.clone(),
+            Arc::clone(&self.observed),
+            Arc::clone(&self.stop),
+            self.shutdown_tx.clone(),
+            self.join.take(),
+        )
+    }
+
+    #[cfg(test)]
+    fn shutdown(&mut self) {
+        self.armed = false;
+        self.stop.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for RangeProxyServer {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.shutdown_tx.send(true);
+            retire_worker_join_async(self.join.take());
+        }
+    }
+}
+
+fn range_proxy_ext_and_mime(stream: &ResolvedAudioStream) -> (&'static str, &'static str) {
+    let ext = stream
+        .file_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "flac" => ("flac", "audio/flac"),
+        "m4a" | "m4s" | "mp4" | "m4b" | "alac" => ("m4a", "audio/mp4"),
+        "aac" => ("aac", "audio/aac"),
+        "mp3" | "mpeg" => ("mp3", "audio/mpeg"),
+        "wav" | "pcm" => ("wav", "audio/wav"),
+        "ogg" | "opus" => ("ogg", "audio/ogg"),
+        "wma" => ("wma", "audio/x-ms-wma"),
+        _ => match stream.codec.trim().to_ascii_lowercase().as_str() {
+            "flac" => ("flac", "audio/flac"),
+            "mp3" => ("mp3", "audio/mpeg"),
+            "wav" | "pcm" => ("wav", "audio/wav"),
+            "ogg" | "opus" => ("ogg", "audio/ogg"),
+            "wma" => ("wma", "audio/x-ms-wma"),
+            _ => ("m4a", "audio/mp4"),
+        },
+    }
+}
+
+fn parse_content_range_bounds(header_val: &str) -> (Option<(u64, u64)>, Option<u64>) {
+    // Format: "bytes 100-199/4096" or "bytes 100-199/*"
+    let trimmed = header_val.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .unwrap_or(trimmed)
+        .trim();
+    let Some((range_part, total_part)) = rest.split_once('/') else {
+        return (None, None);
+    };
+    let total = total_part.trim().parse::<u64>().ok();
+    let bounds = range_part.trim().split_once('-').and_then(|(s, e)| {
+        let start = s.trim().parse::<u64>().ok()?;
+        let end = e.trim().parse::<u64>().ok()?;
+        if end >= start {
+            Some((start, end))
+        } else {
+            None
+        }
+    });
+    (bounds, total)
+}
+
+fn parse_byte_range_header(range: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let trimmed = range.trim();
+    let rest = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        &trimmed[6..]
+    } else {
+        return None;
+    };
+    let first = rest.split(',').next()?.trim();
+    let (s, e) = first.split_once('-')?;
+    let start = if s.trim().is_empty() {
+        None
+    } else {
+        Some(s.trim().parse::<u64>().ok()?)
+    };
+    let end = if e.trim().is_empty() {
+        None
+    } else {
+        Some(e.trim().parse::<u64>().ok()?)
+    };
+    if start.is_none() && end.is_none() {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+fn is_failover_http_status(code: u16) -> bool {
+    code == 403 || code == 404 || code == 410 || code >= 500
+}
+
+fn pick_proxy_content_type(
+    upstream_ct: Option<&str>,
+    fallback: &'static str,
+) -> String {
+    if let Some(raw) = upstream_ct {
+        let clean = raw.split(';').next().unwrap_or("").trim();
+        if clean.len() >= 6 && clean[..6].eq_ignore_ascii_case("audio/") {
+            return clean.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+fn http_status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        410 => "Gone",
+        416 => "Range Not Satisfiable",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+async fn send_upstream_with_failover(
+    cfg: &RangeProxyConfig,
+    obs: &Mutex<RangeProxyObserved>,
+    method: reqwest::Method,
+    range_hdr: Option<&str>,
+    stop: &AtomicBool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<reqwest::Response, (u16, String)> {
+    let total_cands = cfg.candidate_urls.len();
+    if total_cands == 0 {
+        return Err((502, "no upstream url".to_string()));
+    }
+    let start_idx = obs
+        .lock()
+        .map(|g| g.active_url_idx % total_cands)
+        .unwrap_or(0);
+    let mut last_err = (502u16, "upstream request failed".to_string());
+
+    for attempt in 0..total_cands {
+        if stop.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            return Err((503, "proxy stopped".to_string()));
+        }
+        let idx = (start_idx + attempt) % total_cands;
+        let url = &cfg.candidate_urls[idx];
+        let mut req = apply_stream_headers(
+            STREAM_HTTP.request(method.clone(), url),
+            &cfg.referer,
+            cfg.cookie.as_deref(),
+            &cfg.extra_headers,
+        );
+        if let Some(r) = range_hdr {
+            req = req.header("Range", r);
+        }
+        let send_res = tokio::select! {
+            _ = shutdown_rx.wait_for(|&v| v) => {
+                return Err((503, "proxy stopped".to_string()));
+            }
+            res = req.send() => res,
+        };
+        match send_res {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if resp.status().is_success() || code == 206 {
+                    if let Ok(mut g) = obs.lock() {
+                        g.active_url_idx = idx;
+                    }
+                    return Ok(resp);
+                }
+                last_err = (code, format!("upstream HTTP {code}"));
+                if is_failover_http_status(code) && attempt + 1 < total_cands {
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(e) => {
+                last_err = (502, e.to_string());
+                if attempt + 1 < total_cands {
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn write_http_error(socket: &mut tokio::net::TcpStream, code: u16) {
+    let reason = http_status_reason(code);
+    let resp = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+}
+
+async fn handle_range_proxy_conn(
+    mut socket: tokio::net::TcpStream,
+    cfg: Arc<RangeProxyConfig>,
+    obs: Arc<Mutex<RangeProxyObserved>>,
+    stop: Arc<AtomicBool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    // 1. Read HTTP/1.x request header up to \r\n\r\n (bounded to 16 KiB)
+    let mut req_buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if stop.load(Ordering::Acquire) || *shutdown_rx.borrow() || req_buf.len() >= 16_384 {
+            return;
+        }
+        let read_res = tokio::select! {
+            _ = shutdown_rx.wait_for(|&v| v) => return,
+            res = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut tmp)) => res,
+        };
+        match read_res {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return,
+            Ok(Ok(n)) => {
+                req_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            }
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&req_buf[..header_end]);
+    let mut lines = header_text.lines();
+    let Some(req_line) = lines.next() else {
+        write_http_error(&mut socket, 400).await;
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method_str = parts.next().unwrap_or("");
+    let _path_str = parts.next().unwrap_or("/");
+
+    let mut range_hdr: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                let rv = v.trim();
+                if !rv.is_empty() {
+                    range_hdr = Some(rv.to_string());
+                }
+            }
+        }
+    }
+
+    if method_str.eq_ignore_ascii_case("HEAD") {
+        // Check cached metadata first
+        let cached = obs
+            .lock()
+            .ok()
+            .and_then(|g| g.content_length.map(|cl| (cl, g.content_type.clone())));
+        if let Some((cl, ct_opt)) = cached {
+            let ct = ct_opt.unwrap_or_else(|| cfg.default_content_type.to_string());
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(hdr.as_bytes()).await;
+            return;
+        }
+
+        // Probe upstream via HEAD first; if rejected (405/501) or missing Content-Length, probe GET bytes=0-0
+        let mut resolved_len: Option<u64> = None;
+        let mut resolved_ct: Option<String> = None;
+        let mut last_err_code = 502u16;
+
+        match send_upstream_with_failover(
+            &cfg,
+            &obs,
+            reqwest::Method::HEAD,
+            None,
+            &stop,
+            &mut shutdown_rx,
+        )
+        .await
+        {
+            Ok(resp) => {
+                let up_ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok());
+                resolved_ct = Some(pick_proxy_content_type(up_ct, cfg.default_content_type));
+                resolved_len = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .or_else(|| resp.content_length())
+                    .filter(|&n| n > 0);
+            }
+            Err((code, _)) => {
+                last_err_code = code;
+            }
+        }
+
+        if resolved_len.is_none() {
+            match send_upstream_with_failover(
+                &cfg,
+                &obs,
+                reqwest::Method::GET,
+                Some("bytes=0-0"),
+                &stop,
+                &mut shutdown_rx,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let up_ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok());
+                    resolved_ct = Some(pick_proxy_content_type(up_ct, cfg.default_content_type));
+                    if let Some(cr) = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        let (_, total) = parse_content_range_bounds(cr);
+                        if total.is_some() {
+                            resolved_len = total;
+                        }
+                    }
+                    if resolved_len.is_none() && resp.status().as_u16() == 200 {
+                        resolved_len = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .or_else(|| resp.content_length())
+                            .filter(|&n| n > 0);
+                    }
+                }
+                Err((code, _)) => {
+                    if resolved_ct.is_none() {
+                        write_http_error(&mut socket, if code != 0 { code } else { last_err_code })
+                            .await;
+                        return;
+                    }
+                }
+            }
+        }
+
+        let ct = resolved_ct.unwrap_or_else(|| cfg.default_content_type.to_string());
+        if let Ok(mut g) = obs.lock() {
+            if let Some(cl) = resolved_len {
+                g.content_length = Some(cl);
+            }
+            g.content_type = Some(ct.clone());
+        }
+        let mut hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n"
+        );
+        if let Some(cl) = resolved_len {
+            hdr.push_str(&format!("Content-Length: {cl}\r\n"));
+        }
+        hdr.push_str("Connection: close\r\n\r\n");
+        let _ = socket.write_all(hdr.as_bytes()).await;
+        return;
+    }
+
+    if !method_str.eq_ignore_ascii_case("GET") {
+        write_http_error(&mut socket, 405).await;
+        return;
+    }
+
+    let mut resp = match send_upstream_with_failover(
+        &cfg,
+        &obs,
+        reqwest::Method::GET,
+        range_hdr.as_deref(),
+        &stop,
+        &mut shutdown_rx,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err((code, _)) => {
+            write_http_error(&mut socket, code).await;
+            return;
+        }
+    };
+
+    let up_status = resp.status().as_u16();
+    let up_ct_str = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let ct = pick_proxy_content_type(up_ct_str, cfg.default_content_type);
+    let up_content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+    let mut up_content_length = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| resp.content_length());
+
+    if let Some(ref cr) = up_content_range {
+        let (bounds, total) = parse_content_range_bounds(cr);
+        if up_content_length.is_none() {
+            if let Some((s, e)) = bounds {
+                up_content_length = Some(e.saturating_sub(s) + 1);
+            }
+        }
+        if let Ok(mut g) = obs.lock() {
+            if let Some(t) = total {
+                g.content_length = Some(t);
+            }
+            g.content_type = Some(ct.clone());
+        }
+    } else if up_status == 200 {
+        if let Ok(mut g) = obs.lock() {
+            if let Some(cl) = up_content_length {
+                g.content_length = Some(cl);
+            }
+            g.content_type = Some(ct.clone());
+        }
+    }
+
+    // Fallback emulation if client asked for Range: bytes=start-end, but upstream ignored Range and returned 200 OK
+    if let (Some(ref r_hdr), 200) = (&range_hdr, up_status) {
+        if let Some((Some(req_start), req_end_opt)) = parse_byte_range_header(r_hdr) {
+            if req_start > 0 || req_end_opt.is_some() {
+                if let Some(total) = up_content_length {
+                    if req_start >= total {
+                        let resp_416 = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp_416.as_bytes()).await;
+                        return;
+                    }
+                    let actual_end = req_end_opt.map(|e| e.min(total - 1)).unwrap_or(total - 1);
+                    if actual_end >= req_start {
+                        let slice_len = actual_end - req_start + 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {req_start}-{actual_end}/{total}\r\nContent-Length: {slice_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        if socket.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut stream_pos = 0u64;
+                        let mut sent = 0u64;
+                        let mut cap_head: Vec<u8> = Vec::new();
+                        while sent < slice_len {
+                            let next = tokio::select! {
+                                _ = shutdown_rx.wait_for(|&v| v) => break,
+                                res = resp.chunk() => res,
+                            };
+                            match next {
+                                Ok(Some(chunk)) => {
+                                    if cap_head.len() < 4096 {
+                                        let need = 4096 - cap_head.len();
+                                        cap_head.extend_from_slice(&chunk[..need.min(chunk.len())]);
+                                    }
+                                    let c_start = stream_pos;
+                                    let c_end = stream_pos.saturating_add(chunk.len() as u64);
+                                    stream_pos = c_end;
+                                    let want_start = req_start.max(c_start);
+                                    let want_end = (actual_end + 1).min(c_end);
+                                    if want_start < want_end {
+                                        let lo = (want_start - c_start) as usize;
+                                        let hi = (want_end - c_start) as usize;
+                                        let wres = tokio::select! {
+                                            _ = shutdown_rx.wait_for(|&v| v) => break,
+                                            res = socket.write_all(&chunk[lo..hi]) => res,
+                                        };
+                                        if wres.is_err() {
+                                            break;
+                                        }
+                                        sent = sent.saturating_add((hi - lo) as u64);
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                        if !cap_head.is_empty() {
+                            if let Ok(mut g) = obs.lock() {
+                                if g.head_buf.len() < cap_head.len() {
+                                    g.head_buf = cap_head;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard streaming passthrough (206 Partial Content or 200 OK) — ZERO full-file buffering!
+    let status_line = if up_status == 206 {
+        "HTTP/1.1 206 Partial Content\r\n"
+    } else {
+        "HTTP/1.1 200 OK\r\n"
+    };
+    let mut hdr = format!("{status_line}Content-Type: {ct}\r\nAccept-Ranges: bytes\r\n");
+    if up_status == 206 {
+        if let Some(ref cr) = up_content_range {
+            hdr.push_str(&format!("Content-Range: {cr}\r\n"));
+        }
+    }
+    if let Some(cl) = up_content_length {
+        hdr.push_str(&format!("Content-Length: {cl}\r\n"));
+    }
+    hdr.push_str("Connection: close\r\n\r\n");
+    if socket.write_all(hdr.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let starts_at_zero = up_status == 200
+        || up_content_range
+            .as_deref()
+            .is_some_and(|cr| parse_content_range_bounds(cr).0.is_some_and(|(s, _)| s == 0));
+    let mut cap_head: Vec<u8> = if starts_at_zero {
+        Vec::with_capacity(4096)
+    } else {
+        Vec::new()
+    };
+
+    loop {
+        if stop.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            break;
+        }
+        let next = tokio::select! {
+            _ = shutdown_rx.wait_for(|&v| v) => break,
+            res = resp.chunk() => res,
+        };
+        match next {
+            Ok(Some(chunk)) => {
+                if starts_at_zero && cap_head.len() < 4096 {
+                    let need = 4096 - cap_head.len();
+                    cap_head.extend_from_slice(&chunk[..need.min(chunk.len())]);
+                    if cap_head.len() >= 64 {
+                        if let Ok(mut g) = obs.lock() {
+                            if g.head_buf.len() < cap_head.len() {
+                                g.head_buf = cap_head.clone();
+                            }
+                        }
+                    }
+                }
+                let write_res = tokio::select! {
+                    _ = shutdown_rx.wait_for(|&v| v) => break,
+                    res = socket.write_all(&chunk) => res,
+                };
+                if write_res.is_err() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if starts_at_zero && !cap_head.is_empty() {
+        if let Ok(mut g) = obs.lock() {
+            if g.head_buf.len() < cap_head.len() {
+                g.head_buf = cap_head;
+            }
+        }
+    }
+}
+
 pub fn stop_and_clear() {
     PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     cancel_active_stream_download();
-    let join_handle = {
+    let (join_handle, proxy_join) = {
         let Ok(mut g) = PLAYER.lock() else { return };
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
+        let pj = stop_range_proxy_locked(&mut g);
         g.active = false;
         g.paused = false;
         g.switching_track = false;
+        g.stop_after_current = false;
         g.position_sec = 0.0;
         g.duration_sec = 0.0;
         g.pending_seek_sec = None;
         g.audio_quality = None;
         g.stream_specs = None;
         NATIVE_ACTIVE.store(false, Ordering::Release);
-        g.worker_join.take()
+        (g.worker_join.take(), pj)
     };
     notify_player_worker();
     retire_worker_join_async(join_handle);
+    retire_worker_join_async(proxy_join);
     wake_ui();
 }
 
@@ -880,24 +1931,26 @@ pub fn start_playback_file(
     stream: ResolvedAudioStream,
     local_file_path: PathBuf,
 ) -> Result<SmtcState, String> {
-    let prev_join = {
+    let (prev_join, prev_proxy) = {
         let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
-        g.worker_join.take()
+        let pj = stop_range_proxy_locked(&mut g);
+        (g.worker_join.take(), pj)
     };
     let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     notify_player_worker();
     retire_worker_join_async(prev_join);
+    retire_worker_join_async(prev_proxy);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
-    let path_clone = local_file_path.clone();
+    let source_str = local_file_path.to_string_lossy().into_owned();
     let stream_clone = stream.clone();
     let tag_owned = backend_tag.to_string();
 
-    // Inspect 64-byte audio header ONCE outside `PLAYER` lock and pass cached bytes to render worker!
+    // Inspect audio header ONCE outside `PLAYER` lock and pass cached bytes to render worker!
     let preview_dur_sec = if let Some((ref q, idx)) = tracks {
         q.get(idx.min(q.len().saturating_sub(1)))
             .map(|t| t.duration_sec)
@@ -957,10 +2010,12 @@ pub fn start_playback_file(
     let join = thread::Builder::new()
         .name(format!("am-native-audio-{gen}"))
         .spawn(move || {
-            if let Err(err) = render_audio_file_loop(
-                &path_clone,
+            if let Err(err) = render_audio_source_loop(
+                &source_str,
                 &stream_clone,
                 (file_len, head_buf, head_len),
+                None,
+                None,
                 gen,
                 &stop_clone,
             ) {
@@ -970,6 +2025,123 @@ pub fn start_playback_file(
             }
         })
         .map_err(|e| format!("启动音频播放线程失败: {e}"))?;
+
+    if let Ok(mut g) = PLAYER.lock() {
+        g.worker_join = Some(join);
+    }
+    wake_ui();
+    Ok(get_playback_state())
+}
+
+/// Starts instant zero-buffer HTTP Range streaming playback through an ephemeral localhost proxy
+/// (`http://127.0.0.1:<port>/stream.<ext>`) fed directly to Windows Media Foundation.
+/// Supports `Referer` / `Cookie` / `extra_headers` (`Authorization`, etc.), `Range` seeking (`206`),
+/// and automatic `fallback_urls` CDN failover without downloading multi-hour files into RAM/disk.
+pub fn start_playback_range_stream(
+    backend_tag: &str,
+    tracks: Option<(Vec<AgentTrackInput>, usize)>,
+    jump_index: Option<usize>,
+    stream: ResolvedAudioStream,
+) -> Result<SmtcState, String> {
+    let (prev_join, prev_proxy) = {
+        let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
+        if let Some(flag) = g.worker_stop.take() {
+            flag.store(true, Ordering::Release);
+        }
+        let pj = stop_range_proxy_locked(&mut g);
+        (g.worker_join.take(), pj)
+    };
+    let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    notify_player_worker();
+    retire_worker_join_async(prev_join);
+    retire_worker_join_async(prev_proxy);
+
+    let mut proxy = RangeProxyServer::start(stream.clone())?;
+    let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
+        proxy.disarm_and_take_parts();
+    let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
+    let proxy_worker_drop = (proxy_stop_flag, proxy_shutdown_tx);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+    let stream_clone = stream.clone();
+    let tag_owned = backend_tag.to_string();
+
+    let preview_dur_sec = if let Some((ref q, idx)) = tracks {
+        q.get(idx.min(q.len().saturating_sub(1)))
+            .map(|t| t.duration_sec)
+            .unwrap_or(0.0)
+    } else if let Ok(g) = PLAYER.lock() {
+        let idx = jump_index
+            .map(|i| i.min(g.queue.len().saturating_sub(1)))
+            .unwrap_or(g.queue_index);
+        g.queue.get(idx).map(|t| t.duration_sec).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let initial_specs = inspect_audio_file_specs_from_header(
+        0,
+        &[],
+        &stream,
+        44100,
+        2,
+        preview_dur_sec,
+    );
+
+    {
+        let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
+        if let Some((q, idx)) = tracks {
+            if !q.is_empty() {
+                g.queue_index = idx.min(q.len() - 1);
+                g.queue = q;
+            }
+        } else if let Some(idx) = jump_index {
+            if !g.queue.is_empty() {
+                g.queue_index = idx.min(g.queue.len() - 1);
+            }
+        }
+        g.backend_tag = tag_owned;
+        g.active = true;
+        g.paused = false;
+        g.switching_track = false;
+        g.position_sec = 0.0;
+        g.duration_sec = g
+            .queue
+            .get(g.queue_index)
+            .map(|t| t.duration_sec)
+            .unwrap_or(0.0);
+        g.pending_seek_sec = None;
+        g.audio_quality = Some(stream.quality_label.clone());
+        g.stream_specs = Some(initial_specs);
+        g.last_updated = Instant::now();
+        g.worker_stop = Some(stop_flag);
+        g.proxy_stop = Some(proxy_stop_pair);
+        g.proxy_join = proxy_join;
+        NATIVE_ACTIVE.store(true, Ordering::Release);
+    }
+
+    if let Ok(mut e) = LAST_ERROR.write() {
+        *e = None;
+    }
+
+    let join = thread::Builder::new()
+        .name(format!("am-native-stream-{gen}"))
+        .spawn(move || {
+            if let Err(err) = render_audio_source_loop(
+                &local_url,
+                &stream_clone,
+                (0, Vec::new(), 0),
+                Some(observed),
+                Some(proxy_worker_drop),
+                gen,
+                &stop_clone,
+            ) {
+                if let Ok(mut e) = LAST_ERROR.write() {
+                    *e = Some(err);
+                }
+            }
+        })
+        .map_err(|e| format!("启动流媒体播放线程失败: {e}"))?;
 
     if let Ok(mut g) = PLAYER.lock() {
         g.worker_join = Some(join);
@@ -1036,7 +2208,10 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
             Ok(SmtcState::default())
         }
         "next" | "prev" => {
-            let next_req: Option<(AutoAdvanceCb, String, usize, AgentTrackInput)> = {
+            let (next_req, prev_proxy): (
+                Option<(AutoAdvanceCb, String, usize, AgentTrackInput)>,
+                Option<JoinHandle<()>>,
+            ) = {
                 let mut g = PLAYER.lock().map_err(|_| "mutex".to_string())?;
                 if g.queue.is_empty() {
                     return Ok(get_playback_state());
@@ -1063,6 +2238,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 if let Some(ref flag) = g.worker_stop {
                     flag.store(true, Ordering::Release);
                 }
+                let pj = stop_range_proxy_locked(&mut g);
                 let tr = g.queue[next_idx].clone();
                 g.queue_index = next_idx;
                 g.position_sec = 0.0;
@@ -1072,8 +2248,9 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.pending_seek_sec = None;
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
-                g.auto_advance_cb.clone().map(|cb| (cb, tag, next_idx, tr))
+                (g.auto_advance_cb.clone().map(|cb| (cb, tag, next_idx, tr)), pj)
             };
+            retire_worker_join_async(prev_proxy);
             cancel_active_stream_download();
             notify_player_worker();
             wake_ui();
@@ -1096,13 +2273,223 @@ fn make_i64_propvariant(val: i64) -> PROPVARIANT {
     pv
 }
 
-fn render_audio_file_loop(
-    file_path: &Path,
+fn resolve_natural_eof_locked(
+    g: &mut PlayerShared,
+) -> Option<(AutoAdvanceCb, String, usize, AgentTrackInput)> {
+    if g.stop_after_current {
+        g.stop_after_current = false;
+        g.paused = true;
+        g.switching_track = false;
+        g.position_sec = g.duration_sec;
+        g.last_updated = Instant::now();
+        return None;
+    }
+    if g.queue.is_empty() {
+        g.paused = true;
+        None
+    } else if g.repeat && g.queue.len() == 1 {
+        g.position_sec = 0.0;
+        g.switching_track = true;
+        g.paused = true;
+        let tr = g.queue[g.queue_index].clone();
+        let tag = g.backend_tag.clone();
+        let idx = g.queue_index;
+        g.auto_advance_cb.clone().map(|cb| (cb, tag, idx, tr))
+    } else if g.queue_index + 1 < g.queue.len() {
+        g.queue_index += 1;
+        g.position_sec = 0.0;
+        g.switching_track = true;
+        g.paused = true;
+        let tr = g.queue[g.queue_index].clone();
+        let tag = g.backend_tag.clone();
+        let idx = g.queue_index;
+        g.auto_advance_cb.clone().map(|cb| (cb, tag, idx, tr))
+    } else if g.repeat {
+        g.queue_index = 0;
+        g.position_sec = 0.0;
+        g.switching_track = true;
+        g.paused = true;
+        let tr = g.queue[0].clone();
+        let tag = g.backend_tag.clone();
+        g.auto_advance_cb.clone().map(|cb| (cb, tag, 0, tr))
+    } else {
+        g.paused = true;
+        g.position_sec = g.duration_sec;
+        None
+    }
+}
+
+struct EventHandleGuard {
+    handle: HANDLE,
+}
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = PLAYER_WAKE.0.lock() {
+            if g.1 == self.handle.0 as usize {
+                g.1 = 0;
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+struct WasapiRenderSession {
+    active_device_id: String,
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    out_sr: u32,
+    out_ch: usize,
+    buf_frames: u32,
+    evt_guard: Option<EventHandleGuard>,
+    use_event_callback: bool,
+}
+
+unsafe fn read_immdevice_id(dev: &IMMDevice) -> String {
+    match dev.GetId() {
+        Ok(pwstr) => {
+            let s = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+            s
+        }
+        Err(_) => String::new(),
+    }
+}
+
+unsafe fn get_default_render_endpoint(
+    enumerator: &IMMDeviceEnumerator,
+) -> Result<IMMDevice, String> {
+    enumerator
+        .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
+        .map_err(|e| format!("找不到默认音频输出设备: {e}"))
+}
+
+unsafe fn query_default_render_device_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    let dev = get_default_render_endpoint(enumerator).ok()?;
+    let id = read_immdevice_id(&dev);
+    (!id.is_empty()).then_some(id)
+}
+
+unsafe fn open_wasapi_render_session(
+    enumerator: &IMMDeviceEnumerator,
+    preferred_device_id: Option<&str>,
+) -> Result<WasapiRenderSession, String> {
+    let dev: IMMDevice = if let Some(pid) = preferred_device_id
+        .map(str::trim)
+        .filter(|s| !audio_viz::is_follow_system_default_device_id(s))
+    {
+        let h_id = HSTRING::from(pid);
+        match enumerator.GetDevice(&h_id) {
+            Ok(d) => d,
+            Err(_) => get_default_render_endpoint(enumerator)?,
+        }
+    } else {
+        get_default_render_endpoint(enumerator)?
+    };
+
+    let active_device_id = read_immdevice_id(&dev);
+    let mut client: IAudioClient = dev
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
+    let wfx_ptr = client
+        .GetMixFormat()
+        .map_err(|e| format!("GetMixFormat 失败: {e}"))?;
+    struct WfxGuard(*mut windows::Win32::Media::Audio::WAVEFORMATEX);
+    impl Drop for WfxGuard {
+        fn drop(&mut self) {
+            unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
+        }
+    }
+    let _wfx_g = WfxGuard(wfx_ptr);
+    let wfx = std::ptr::read_unaligned(wfx_ptr);
+    let out_sr = wfx.nSamplesPerSec.max(8000);
+    let out_ch = wfx.nChannels.max(1) as usize;
+    let is_float = if wfx.wFormatTag as u32 == WAVE_FORMAT_IEEE_FLOAT {
+        true
+    } else if wfx.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE_TAG {
+        let ext = std::ptr::read_unaligned(wfx_ptr as *const WAVEFORMATEXTENSIBLE);
+        let sf = ext.SubFormat;
+        sf == SUBTYPE_IEEE_FLOAT
+    } else {
+        false
+    };
+    if !is_float || wfx.wBitsPerSample != 32 {
+        return Err("默认音频设备混合格式非 32-bit Float，暂不支持输出".to_string());
+    }
+
+    let evt_guard = CreateEventW(None, false, false, PCWSTR::null())
+        .ok()
+        .map(|handle| EventHandleGuard { handle });
+    let mut use_event_callback = false;
+    if let Some(ref eg) = evt_guard {
+        if client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                600_000,
+                0,
+                wfx_ptr,
+                None,
+            )
+            .is_ok()
+            && client.SetEventHandle(eg.handle).is_ok()
+        {
+            if let Ok(mut g) = PLAYER_WAKE.0.lock() {
+                g.1 = eg.handle.0 as usize;
+            }
+            use_event_callback = true;
+        }
+    }
+    if !use_event_callback {
+        client = dev
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
+        client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 600_000, 0, wfx_ptr, None)
+            .map_err(|e| format!("WASAPI Initialize 失败: {e}"))?;
+    }
+
+    let buf_frames = client
+        .GetBufferSize()
+        .map_err(|e| format!("GetBufferSize: {e}"))?;
+    let render: IAudioRenderClient = client
+        .GetService()
+        .map_err(|e| format!("IAudioRenderClient: {e}"))?;
+
+    Ok(WasapiRenderSession {
+        active_device_id,
+        client,
+        render,
+        out_sr,
+        out_ch,
+        buf_frames,
+        evt_guard,
+        use_event_callback,
+    })
+}
+
+fn render_audio_source_loop(
+    source_url_or_path: &str,
     stream: &ResolvedAudioStream,
-    cached_header: (u64, [u8; 64], usize),
+    cached_header: (u64, Vec<u8>, usize),
+    proxy_observed: Option<Arc<Mutex<RangeProxyObserved>>>,
+    proxy_exit_signal: Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>,
     gen: u64,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    struct ProxyExitGuard(Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>);
+    impl Drop for ProxyExitGuard {
+        fn drop(&mut self) {
+            if let Some((flag, tx)) = self.0.take() {
+                flag.store(true, Ordering::Release);
+                let _ = tx.send(true);
+            }
+        }
+    }
+    let _proxy_guard = ProxyExitGuard(proxy_exit_signal);
+
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         struct ComGuard(bool);
@@ -1115,7 +2502,7 @@ fn render_audio_file_loop(
         }
         let _com = ComGuard(com_ok);
 
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)
             .map_err(|e| format!("MediaFoundation 初始化失败: {e}"))?;
         struct MfGuard;
         impl Drop for MfGuard {
@@ -1127,9 +2514,33 @@ fn render_audio_file_loop(
         }
         let _mf = MfGuard;
 
-        let hpath = HSTRING::from(file_path.as_os_str());
+        let hpath = HSTRING::from(source_url_or_path);
         let reader = MFCreateSourceReaderFromURL(&hpath, None)
-            .map_err(|e| format!("无法解码音频文件: {e}"))?;
+            .map_err(|e| format!("无法解码音频流: {e}"))?;
+
+        // Query native compressed/lossless audio stream attributes BEFORE requesting f32 PCM decode
+        let mut native_sr = 0u32;
+        let mut native_ch = 0u16;
+        let mut native_bps: Option<u16> = None;
+        if let Ok(native_ty) =
+            reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0)
+        {
+            if let Ok(sr) = native_ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+                if sr >= 8000 {
+                    native_sr = sr;
+                }
+            }
+            if let Ok(ch) = native_ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) {
+                if ch >= 1 {
+                    native_ch = ch as u16;
+                }
+            }
+            if let Ok(bps) = native_ty.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) {
+                if (8..=64).contains(&bps) {
+                    native_bps = Some(bps as u16);
+                }
+            }
+        }
 
         let req_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
         let _ = req_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
@@ -1159,20 +2570,36 @@ fn render_audio_file_loop(
             }
         }
 
-        // Update real decoded specs & duration from cached 64-byte header (zero second File::open!)
+        // Update real decoded specs & duration from cached header or Range proxy observed bytes
         {
             let fallback_dur = if file_dur_sec > 0.5 {
                 file_dur_sec
             } else {
                 PLAYER.lock().map(|g| g.duration_sec).unwrap_or(0.0)
             };
-            let (file_len, ref head_buf, head_len) = cached_header;
-            let specs = inspect_audio_file_specs_from_header(
-                file_len,
-                &head_buf[..head_len],
+            let (eff_len, eff_head): (u64, Vec<u8>) = if let Some(ref obs) = proxy_observed {
+                if let Ok(g) = obs.lock() {
+                    (g.content_length.unwrap_or(0), g.head_buf.clone())
+                } else {
+                    (0, Vec::new())
+                }
+            } else {
+                let (file_len, ref head_buf, head_len) = cached_header;
+                (file_len, head_buf[..head_len.min(head_buf.len())].to_vec())
+            };
+            let disp_sr = if native_sr >= 8000 { native_sr } else { src_sr };
+            let disp_ch = if native_ch >= 1 {
+                native_ch
+            } else {
+                src_ch as u16
+            };
+            let specs = inspect_audio_file_specs_with_native_bps(
+                eff_len,
+                &eff_head,
                 stream,
-                src_sr,
-                src_ch as u16,
+                disp_sr,
+                disp_ch,
+                native_bps,
                 fallback_dur,
             );
             if let Ok(mut g) = PLAYER.lock() {
@@ -1190,99 +2617,22 @@ fn render_audio_file_loop(
             wake_ui();
         }
 
-        // Open WASAPI shared audio render endpoint (prefer EVENTCALLBACK with safe timer fallback)
+        // Open WASAPI shared audio render endpoint (respecting preferred output device or Follow System Default)
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
-        let dev = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| format!("找不到默认音频输出设备: {e}"))?;
-        let mut client: IAudioClient = dev
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
-        let wfx_ptr = client
-            .GetMixFormat()
-            .map_err(|e| format!("GetMixFormat 失败: {e}"))?;
-        struct WfxGuard(*mut windows::Win32::Media::Audio::WAVEFORMATEX);
-        impl Drop for WfxGuard {
-            fn drop(&mut self) {
-                unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
-            }
-        }
-        let _wfx_g = WfxGuard(wfx_ptr);
-        let wfx = std::ptr::read_unaligned(wfx_ptr);
-        let out_sr = wfx.nSamplesPerSec.max(8000);
-        let out_ch = wfx.nChannels.max(1) as usize;
-        let is_float = if wfx.wFormatTag as u32 == WAVE_FORMAT_IEEE_FLOAT {
-            true
-        } else if wfx.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE_TAG {
-            let ext = std::ptr::read_unaligned(wfx_ptr as *const WAVEFORMATEXTENSIBLE);
-            let sf = ext.SubFormat;
-            sf == SUBTYPE_IEEE_FLOAT
-        } else {
-            false
-        };
-        if !is_float || wfx.wBitsPerSample != 32 {
-            return Err("默认音频设备混合格式非 32-bit Float，暂不支持输出".to_string());
-        }
-
-        struct EventHandleGuard {
-            handle: HANDLE,
-        }
-        impl Drop for EventHandleGuard {
-            fn drop(&mut self) {
-                if let Ok(mut g) = PLAYER_WAKE.0.lock() {
-                    if g.1 == self.handle.0 as usize {
-                        g.1 = 0;
-                    }
-                }
-                unsafe {
-                    let _ = CloseHandle(self.handle);
-                }
-            }
-        }
-
-        let evt_guard = CreateEventW(None, false, false, PCWSTR::null())
-            .ok()
-            .map(|handle| EventHandleGuard { handle });
-        let mut use_event_callback = false;
-        if let Some(ref eg) = evt_guard {
-            if client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    600_000,
-                    0,
-                    wfx_ptr,
-                    None,
-                )
-                .is_ok()
-                && client.SetEventHandle(eg.handle).is_ok()
-            {
-                if let Ok(mut g) = PLAYER_WAKE.0.lock() {
-                    g.1 = eg.handle.0 as usize;
-                }
-                use_event_callback = true;
-            }
-        }
-        if !use_event_callback {
-            client = dev
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
-            client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 600_000, 0, wfx_ptr, None)
-                .map_err(|e| format!("WASAPI Initialize 失败: {e}"))?;
-        }
-
-        let buf_frames = client
-            .GetBufferSize()
-            .map_err(|e| format!("GetBufferSize: {e}"))?;
-        let render: IAudioRenderClient = client
-            .GetService()
-            .map_err(|e| format!("IAudioRenderClient: {e}"))?;
-        let _ = client.Start();
+        let mut last_dev_epoch = audio_viz::output_device_epoch();
+        let mut cur_preferred_id = audio_viz::get_preferred_output_device_id();
+        let mut wasapi: Option<WasapiRenderSession> = Some(open_wasapi_render_session(
+            &enumerator,
+            cur_preferred_id.as_deref(),
+        )?);
+        let mut step_src_per_out = (src_sr as f64) / (wasapi.as_ref().unwrap().out_sr as f64);
+        let _ = wasapi.as_ref().unwrap().client.Start();
         let mut client_running = true;
         let mut need_reset_on_resume = false;
+        let mut last_default_probe = Instant::now();
+        let mut consecutive_rebind_errs = 0usize;
 
         // Decoded stereo f32 ring buffer at `src_sr`
         let mut pcm_stereo: VecDeque<[f32; 2]> = VecDeque::with_capacity(src_sr as usize);
@@ -1290,7 +2640,6 @@ fn render_audio_file_loop(
         let mut resamp_phase = 0.0f64;
         let mut prev_lr = [0.0f32; 2];
         let mut cur_lr = [0.0f32; 2];
-        let step_src_per_out = (src_sr as f64) / (out_sr as f64);
         let mut played_src_frames: f64 = 0.0;
         let mut seek_base_sec: f64 = 0.0;
         let mut last_state_sync = Instant::now();
@@ -1316,9 +2665,11 @@ fn render_audio_file_loop(
                     played_src_frames = 0.0;
                     seek_base_sec = target_sec.max(0.0);
                     if client_running && !paused {
-                        let _ = client.Stop();
-                        let _ = client.Reset();
-                        let _ = client.Start();
+                        if let Some(ref s) = wasapi {
+                            let _ = s.client.Stop();
+                            let _ = s.client.Reset();
+                            let _ = s.client.Start();
+                        }
                         need_reset_on_resume = false;
                     } else {
                         need_reset_on_resume = true;
@@ -1329,7 +2680,9 @@ fn render_audio_file_loop(
             // Zero-wakeup pause: stop IAudioClient and park on Condvar (0 wakeups/s instead of 83 Hz silence pumping!)
             if paused {
                 if client_running {
-                    let _ = client.Stop();
+                    if let Some(ref s) = wasapi {
+                        let _ = s.client.Stop();
+                    }
                     client_running = false;
                 }
                 let (lock, cvar) = &*PLAYER_WAKE;
@@ -1356,13 +2709,74 @@ fn render_audio_file_loop(
                 continue;
             }
 
-            if !client_running {
-                if need_reset_on_resume {
-                    let _ = client.Reset();
-                    need_reset_on_resume = false;
+            // Live WASAPI output-device rebind when user switches output device / toggles "跟随系统默认"
+            // or changes the Windows OS default audio output device while playing.
+            let mut need_rebind = false;
+            let epoch_now = audio_viz::output_device_epoch();
+            if epoch_now != last_dev_epoch {
+                last_dev_epoch = epoch_now;
+                cur_preferred_id = audio_viz::get_preferred_output_device_id();
+                last_default_probe = Instant::now();
+                let active_id = wasapi
+                    .as_ref()
+                    .map(|s| s.active_device_id.as_str())
+                    .unwrap_or("");
+                let desired_id = match cur_preferred_id.as_deref() {
+                    Some(pid) => Some(pid.to_string()),
+                    None => query_default_render_device_id(&enumerator),
+                };
+                if desired_id.as_deref() != Some(active_id) || active_id.is_empty() {
+                    need_rebind = true;
                 }
-                let _ = client.Start();
-                client_running = true;
+            } else if cur_preferred_id.is_none()
+                && last_default_probe.elapsed() >= Duration::from_millis(650)
+            {
+                last_default_probe = Instant::now();
+                if let (Some(def_id), Some(ref s)) =
+                    (query_default_render_device_id(&enumerator), &wasapi)
+                {
+                    if def_id != s.active_device_id {
+                        need_rebind = true;
+                    }
+                }
+            }
+
+            if need_rebind || wasapi.is_none() {
+                if let Some(ref s) = wasapi {
+                    let _ = s.client.Stop();
+                }
+                wasapi = None;
+                client_running = false;
+                need_reset_on_resume = false;
+                cur_preferred_id = audio_viz::get_preferred_output_device_id();
+                match open_wasapi_render_session(&enumerator, cur_preferred_id.as_deref()) {
+                    Ok(new_s) => {
+                        step_src_per_out = (src_sr as f64) / (new_s.out_sr as f64);
+                        let _ = new_s.client.Start();
+                        wasapi = Some(new_s);
+                        client_running = true;
+                        consecutive_rebind_errs = 0;
+                    }
+                    Err(_) => {
+                        consecutive_rebind_errs += 1;
+                        if consecutive_rebind_errs >= 3 {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(60));
+                        continue;
+                    }
+                }
+            }
+
+            if !client_running {
+                if let Some(ref s) = wasapi {
+                    if need_reset_on_resume {
+                        let _ = s.client.Reset();
+                        need_reset_on_resume = false;
+                    }
+                    let _ = s.client.Start();
+                    client_running = true;
+                }
             }
 
             // 2. Refill decoded PCM ring buffer if below ~0.25s
@@ -1411,14 +2825,20 @@ fn render_audio_file_loop(
                 }
             }
 
-            // 3. Render into WASAPI buffer
-            let Ok(padding) = client.GetCurrentPadding() else {
-                break;
+            // 3. Render into WASAPI buffer (recover cleanly on device invalidation/unplug)
+            let Some(ref s) = wasapi else {
+                continue;
             };
-            let avail = buf_frames.saturating_sub(padding);
+            let Ok(padding) = s.client.GetCurrentPadding() else {
+                let _ = s.client.Stop();
+                wasapi = None;
+                client_running = false;
+                continue;
+            };
+            let avail = s.buf_frames.saturating_sub(padding);
             if avail < 64 {
-                if use_event_callback {
-                    if let Some(ref eg) = evt_guard {
+                if s.use_event_callback {
+                    if let Some(ref eg) = s.evt_guard {
                         let _ = WaitForSingleObject(eg.handle, 25);
                     }
                 } else {
@@ -1426,9 +2846,13 @@ fn render_audio_file_loop(
                 }
                 continue;
             }
-            let Ok(ptr) = render.GetBuffer(avail) else {
-                break;
+            let Ok(ptr) = s.render.GetBuffer(avail) else {
+                let _ = s.client.Stop();
+                wasapi = None;
+                client_running = false;
+                continue;
             };
+            let out_ch = s.out_ch;
             let out_slice =
                 std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * out_ch);
 
@@ -1460,9 +2884,13 @@ fn render_audio_file_loop(
                     }
                 }
             }
-            if render.ReleaseBuffer(avail, 0).is_err() {
-                break;
+            if s.render.ReleaseBuffer(avail, 0).is_err() {
+                let _ = s.client.Stop();
+                wasapi = None;
+                client_running = false;
+                continue;
             }
+            consecutive_rebind_errs = 0;
 
             // 4. Sync exact playhead back to shared snapshot every ~45ms
             if last_state_sync.elapsed() >= Duration::from_millis(45) {
@@ -1484,7 +2912,9 @@ fn render_audio_file_loop(
             }
         }
 
-        let _ = client.Stop();
+        if let Some(ref s) = wasapi {
+            let _ = s.client.Stop();
+        }
 
         // Trigger seamless auto-advance or repeat on natural track completion
         if natural_finished
@@ -1493,39 +2923,7 @@ fn render_audio_file_loop(
         {
             let next_req: Option<(AutoAdvanceCb, String, usize, AgentTrackInput)> = {
                 if let Ok(mut g) = PLAYER.lock() {
-                    if g.queue.is_empty() {
-                        g.paused = true;
-                        None
-                    } else if g.repeat && g.queue.len() == 1 {
-                        g.position_sec = 0.0;
-                        g.switching_track = true;
-                        g.paused = true;
-                        let tr = g.queue[g.queue_index].clone();
-                        let tag = g.backend_tag.clone();
-                        let idx = g.queue_index;
-                        g.auto_advance_cb.clone().map(|cb| (cb, tag, idx, tr))
-                    } else if g.queue_index + 1 < g.queue.len() {
-                        g.queue_index += 1;
-                        g.position_sec = 0.0;
-                        g.switching_track = true;
-                        g.paused = true;
-                        let tr = g.queue[g.queue_index].clone();
-                        let tag = g.backend_tag.clone();
-                        let idx = g.queue_index;
-                        g.auto_advance_cb.clone().map(|cb| (cb, tag, idx, tr))
-                    } else if g.repeat {
-                        g.queue_index = 0;
-                        g.position_sec = 0.0;
-                        g.switching_track = true;
-                        g.paused = true;
-                        let tr = g.queue[0].clone();
-                        let tag = g.backend_tag.clone();
-                        g.auto_advance_cb.clone().map(|cb| (cb, tag, 0, tr))
-                    } else {
-                        g.paused = true;
-                        g.position_sec = g.duration_sec;
-                        None
-                    }
+                    resolve_natural_eof_locked(&mut g)
                 } else {
                     None
                 }
@@ -1537,4 +2935,505 @@ fn render_audio_file_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    fn spawn_mock_upstream_http(
+        payload: Vec<u8>,
+        always_403: bool,
+        ignore_range: bool,
+        recorded_headers: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    ) -> (String, Arc<AtomicBool>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+        let port = listener.local_addr().expect("mock addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking mock listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone sock"));
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let method = req_line.split_whitespace().next().unwrap_or("GET");
+                        let mut hdrs = HashMap::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        if let Ok(mut rec) = recorded_headers.lock() {
+                            rec.push(hdrs.clone());
+                        }
+                        if always_403 {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            continue;
+                        }
+                        let total = payload.len();
+                        if method.eq_ignore_ascii_case("HEAD") {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if !ignore_range {
+                            if let Some(r_val) = hdrs.get("range") {
+                                if let Some((Some(s), e_opt)) = parse_byte_range_header(r_val) {
+                                    let start = (s as usize).min(total.saturating_sub(1));
+                                    let end = e_opt
+                                        .map(|e| (e as usize).min(total.saturating_sub(1)))
+                                        .unwrap_or(total.saturating_sub(1));
+                                    let slice = &payload[start..=end];
+                                    let resp = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(slice);
+                                    continue;
+                                }
+                            }
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&payload);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}/audio.m4s"), stop, join)
+    }
+
+    #[test]
+    fn range_proxy_serves_head_get_range_headers_and_failover() {
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let rec_403 = Arc::new(Mutex::new(Vec::new()));
+        let rec_ok = Arc::new(Mutex::new(Vec::new()));
+        let (url_403, stop_403, join_403) =
+            spawn_mock_upstream_http(Vec::new(), true, false, Arc::clone(&rec_403));
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, false, Arc::clone(&rec_ok));
+
+        let stream = ResolvedAudioStream {
+            url: url_403,
+            fallback_urls: vec![url_ok],
+            referer: "https://www.bilibili.com".to_string(),
+            cookie: Some("buvid3=TEST_BUVID".to_string()),
+            extra_headers: vec![("Authorization".to_string(), "Basic dXNlcjpwYXNz".to_string())],
+            file_ext: "m4s".to_string(),
+            codec: "AAC".to_string(),
+            quality_label: "B站音频 192k".to_string(),
+            nominal_bitrate_kbps: 192,
+            use_range_stream: true,
+            ..Default::default()
+        };
+
+        let mut proxy = RangeProxyServer::start(stream).expect("start range proxy");
+        assert!(proxy.local_url.ends_with("/stream.m4a"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("test client");
+
+            // 1. HEAD triggers 403 -> fallback_urls failover and returns Content-Length + Accept-Ranges
+            let head_resp = client.head(&proxy.local_url).send().await.expect("HEAD");
+            assert_eq!(head_resp.status().as_u16(), 200);
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok()),
+                Some("4096")
+            );
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get("accept-ranges")
+                    .and_then(|v| v.to_str().ok()),
+                Some("bytes")
+            );
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("audio/mp4")
+            );
+
+            // 2. Range GET: bytes=100-199 -> 206 Partial Content
+            let range_resp = client
+                .get(&proxy.local_url)
+                .header("Range", "bytes=100-199")
+                .send()
+                .await
+                .expect("Range GET");
+            assert_eq!(range_resp.status().as_u16(), 206);
+            assert_eq!(
+                range_resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok()),
+                Some("bytes 100-199/4096")
+            );
+            assert_eq!(
+                range_resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok()),
+                Some("100")
+            );
+            let slice_bytes = range_resp.bytes().await.expect("range bytes");
+            assert_eq!(&slice_bytes[..], &payload[100..200]);
+
+            // 3. Full GET -> 200 OK
+            let full_resp = client.get(&proxy.local_url).send().await.expect("Full GET");
+            assert_eq!(full_resp.status().as_u16(), 200);
+            let full_bytes = full_resp.bytes().await.expect("full bytes");
+            assert_eq!(&full_bytes[..], &payload[..]);
+        });
+
+        // Verify custom headers forwarded to healthy fallback upstream & 403 primary was only hit once
+        {
+            let h403 = rec_403.lock().unwrap();
+            assert_eq!(h403.len(), 1, "primary 403 URL should be bypassed after failover");
+            let hok = rec_ok.lock().unwrap();
+            assert!(hok.len() >= 3);
+            for h in hok.iter() {
+                assert_eq!(
+                    h.get("referer").map(String::as_str),
+                    Some("https://www.bilibili.com")
+                );
+                assert_eq!(h.get("cookie").map(String::as_str), Some("buvid3=TEST_BUVID"));
+                assert_eq!(
+                    h.get("authorization").map(String::as_str),
+                    Some("Basic dXNlcjpwYXNz")
+                );
+            }
+        }
+
+        proxy.shutdown();
+        stop_403.store(true, Ordering::Release);
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_403.join();
+        let _ = join_ok.join();
+    }
+
+    #[test]
+    fn range_proxy_emulates_range_when_upstream_ignores_range() {
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i & 0xFF) as u8).collect();
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, true, Arc::clone(&rec));
+
+        let stream = ResolvedAudioStream {
+            url: url_ok,
+            file_ext: "flac".to_string(),
+            codec: "FLAC".to_string(),
+            use_range_stream: true,
+            ..Default::default()
+        };
+        let mut proxy = RangeProxyServer::start(stream).expect("start proxy");
+        assert!(proxy.local_url.ends_with("/stream.flac"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("client");
+            let resp = client
+                .get(&proxy.local_url)
+                .header("Range", "bytes=100-199")
+                .send()
+                .await
+                .expect("emulated range GET");
+            assert_eq!(resp.status().as_u16(), 206);
+            assert_eq!(
+                resp.headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok()),
+                Some("bytes 100-199/1024")
+            );
+            let bytes = resp.bytes().await.expect("bytes");
+            assert_eq!(&bytes[..], &payload[100..200]);
+        });
+
+        proxy.shutdown();
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_ok.join();
+    }
+
+    #[test]
+    fn inspect_audio_specs_wav_mp4_atoms_ogg_opus_wma_and_http_skip() {
+        // 1. Canonical 44-byte WAV header: 96kHz, 2ch, 24-bit (bit depth at offset +34)
+        let mut wav = vec![0u8; 44];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[4..8].copy_from_slice(&36u32.to_le_bytes());
+        wav[8..12].copy_from_slice(b"WAVE");
+        wav[12..16].copy_from_slice(b"fmt ");
+        wav[16..20].copy_from_slice(&16u32.to_le_bytes());
+        wav[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        wav[22..24].copy_from_slice(&2u16.to_le_bytes()); // stereo
+        wav[24..28].copy_from_slice(&96_000u32.to_le_bytes());
+        wav[34..36].copy_from_slice(&24u16.to_le_bytes()); // bit depth at offset +34!
+        let wav_stream = ResolvedAudioStream {
+            file_ext: "wav".to_string(),
+            ..Default::default()
+        };
+        let wav_specs = inspect_audio_file_specs_from_header(10_000_000, &wav, &wav_stream, 44100, 2, 18.0);
+        assert_eq!(wav_specs.codec, "PCM");
+        assert_eq!(wav_specs.sample_rate_hz, 96_000);
+        assert_eq!(wav_specs.bit_depth, Some(24));
+        assert!(wav_specs.hires_catalog_trait);
+
+        // 2. MP4 with ALAC atom
+        let mut mp4_alac = vec![0u8; 64];
+        mp4_alac[4..8].copy_from_slice(b"ftyp");
+        mp4_alac[8..12].copy_from_slice(b"M4A ");
+        mp4_alac[24..28].copy_from_slice(b"alac");
+        let m4a_stream = ResolvedAudioStream {
+            file_ext: "m4a".to_string(),
+            ..Default::default()
+        };
+        let alac_specs = inspect_audio_file_specs_from_header(0, &mp4_alac, &m4a_stream, 48_000, 2, 180.0);
+        assert_eq!(alac_specs.codec, "ALAC");
+        assert_eq!(alac_specs.bit_depth, Some(16));
+
+        // 3. MP4 with fLaC atom
+        let mut mp4_flac = vec![0u8; 64];
+        mp4_flac[4..8].copy_from_slice(b"ftyp");
+        mp4_flac[28..32].copy_from_slice(b"fLaC");
+        let flac_mp4_specs = inspect_audio_file_specs_from_header(0, &mp4_flac, &m4a_stream, 96_000, 2, 180.0);
+        assert_eq!(flac_mp4_specs.codec, "FLAC");
+        assert!(flac_mp4_specs.hires_catalog_trait);
+
+        // 4. MP4 with ec-3 (Dolby) atom
+        let mut mp4_ec3 = vec![0u8; 64];
+        mp4_ec3[4..8].copy_from_slice(b"ftyp");
+        mp4_ec3[32..36].copy_from_slice(b"ec-3");
+        let ec3_specs = inspect_audio_file_specs_from_header(0, &mp4_ec3, &m4a_stream, 48_000, 2, 180.0);
+        assert_eq!(ec3_specs.codec, "EC-3");
+
+        // 5. Ogg Vorbis / Opus / WMA must never be mislabeled as MP3
+        let mut opus_head = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x13OpusHead".to_vec();
+        opus_head.resize(64, 0);
+        let ogg_stream = ResolvedAudioStream {
+            file_ext: "ogg".to_string(),
+            ..Default::default()
+        };
+        let opus_specs = inspect_audio_file_specs_from_header(0, &opus_head, &ogg_stream, 48_000, 2, 180.0);
+        assert_eq!(opus_specs.codec, "Opus");
+
+        let vorbis_specs = inspect_audio_file_specs_from_header(0, b"OggS\x00\x02vorbis", &ogg_stream, 44_100, 2, 180.0);
+        assert_eq!(vorbis_specs.codec, "Ogg");
+
+        let wma_stream = ResolvedAudioStream {
+            file_ext: "wma".to_string(),
+            ..Default::default()
+        };
+        let wma_specs = inspect_audio_file_specs_from_header(0, &[], &wma_stream, 44_100, 2, 180.0);
+        assert_eq!(wma_specs.codec, "WMA");
+
+        // 6. HTTP URL must skip File::open cleanly
+        let (len, buf, n) = read_audio_file_header(Path::new("http://127.0.0.1:45678/stream.m4a"));
+        assert_eq!(len, 0);
+        assert_eq!(n, 0);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn stop_after_current_suppresses_auto_advance_and_repeat_on_eof() {
+        let mk_track = |id: &str, dur: f64| AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: None,
+            kind: None,
+            name: id.to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: dur,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+
+        let mut shared = PlayerShared {
+            active: true,
+            paused: false,
+            switching_track: false,
+            repeat: true,
+            stop_after_current: true,
+            backend_tag: "bilibili".to_string(),
+            queue: vec![mk_track("bili:BV1:1", 120.0), mk_track("bili:BV1:2", 180.0)],
+            queue_index: 0,
+            duration_sec: 120.0,
+            position_sec: 119.5,
+            auto_advance_cb: Some(Arc::new(|_, _, _| {})),
+            ..Default::default()
+        };
+
+        // With stop_after_current armed, EOF must pause at duration_sec without advancing or repeating
+        let next = resolve_natural_eof_locked(&mut shared);
+        assert!(next.is_none(), "must NOT invoke auto_advance_cb when stop_after_current is armed");
+        assert!(!shared.stop_after_current, "flag must auto-disarm after firing");
+        assert!(shared.paused);
+        assert!(!shared.switching_track);
+        assert_eq!(shared.queue_index, 0);
+        assert!((shared.position_sec - 120.0).abs() < 1e-6);
+
+        // On subsequent EOF with stop_after_current disarmed, normal auto-advance resumes
+        shared.paused = false;
+        let next2 = resolve_natural_eof_locked(&mut shared);
+        assert!(next2.is_some());
+        let (_, tag, idx, tr) = next2.unwrap();
+        assert_eq!(tag, "bilibili");
+        assert_eq!(idx, 1);
+        assert_eq!(tr.id, "bili:BV1:2");
+        assert_eq!(shared.queue_index, 1);
+    }
+
+    #[test]
+    fn append_queue_tracks_deduplicates_preserves_index_and_bumps_seq() {
+        let mk_ne = |id: &str, kind: Option<&str>| AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: None,
+            kind: kind.map(str::to_string),
+            name: format!("Track {id}"),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: 200.0,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+
+        struct PlayerResetGuard;
+        impl Drop for PlayerResetGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = PLAYER.lock() {
+                    g.active = false;
+                    g.paused = false;
+                    g.queue.clear();
+                    g.queue_index = 0;
+                    g.position_sec = 0.0;
+                }
+                NATIVE_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+        let _guard = PlayerResetGuard;
+
+        // Inactive player: append returns 0 and get_queue_progress returns empty
+        {
+            let mut g = PLAYER.lock().unwrap();
+            g.active = false;
+            g.queue = vec![mk_ne("ne:1", Some("ne-song"))];
+            g.queue_index = 0;
+        }
+        assert_eq!(get_queue_progress(), (0, 0, Vec::new()));
+        let seq_inactive = state_seq();
+        assert_eq!(append_queue_tracks(vec![mk_ne("ne:2", Some("ne-song"))]), 0);
+        assert_eq!(state_seq(), seq_inactive);
+
+        // Active player at index 1 with 3 tracks
+        {
+            let mut g = PLAYER.lock().unwrap();
+            g.active = true;
+            g.paused = false;
+            g.position_sec = 42.5;
+            g.queue = vec![
+                mk_ne("ne:100", Some("ne-song")),
+                mk_ne("ne:200", Some("ne-song")),
+                mk_ne("ne:300", Some("ne-song")),
+            ];
+            g.queue_index = 1;
+        }
+        assert_eq!(
+            get_queue_progress(),
+            (
+                1,
+                3,
+                vec![
+                    "ne:100".to_string(),
+                    "ne:200".to_string(),
+                    "ne:300".to_string()
+                ]
+            )
+        );
+
+        let seq_before = state_seq();
+        // Mix of existing IDs (exact, ne-song prefix, raw numeric ne-song) + fresh IDs + intra-batch duplicate
+        let added = append_queue_tracks(vec![
+            mk_ne("ne:100", Some("ne-song")),
+            mk_ne("ne-song:200", Some("ne-song")),
+            mk_ne("300", Some("ne-song")),
+            mk_ne("ne:400", Some("ne-song")),
+            mk_ne("ne:400", Some("ne-song")),
+            mk_ne("ne:500", Some("ne-song")),
+        ]);
+        assert_eq!(added, 2);
+        assert!(state_seq() > seq_before, "STATE_SEQ must bump when new tracks are appended");
+
+        // Current index, playback position, and active/paused state must remain untouched
+        let (idx, len, ids) = get_queue_progress();
+        assert_eq!(idx, 1);
+        assert_eq!(len, 5);
+        assert_eq!(
+            ids,
+            vec!["ne:100", "ne:200", "ne:300", "ne:400", "ne:500"]
+        );
+        {
+            let g = PLAYER.lock().unwrap();
+            assert!(g.active);
+            assert!(!g.paused);
+            assert!((g.position_sec - 42.5).abs() < 1e-6);
+        }
+
+        // Appending only duplicates must return 0 and NOT bump STATE_SEQ
+        let seq_after = state_seq();
+        assert_eq!(
+            append_queue_tracks(vec![
+                mk_ne("ne:400", Some("ne-song")),
+                mk_ne("ne:500", Some("ne-song")),
+            ]),
+            0
+        );
+        assert_eq!(state_seq(), seq_after);
+    }
 }

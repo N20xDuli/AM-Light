@@ -1,6 +1,6 @@
 [package]
 name = "am-light"
-version = "0.2.13"
+version = "0.2.14"
 description = "Apple Music desktop client with native Direct2D UI, synced lyrics, and audio visualizer"
 authors = ["N20xDuli"]
 license = "MIT"
@@ -73,6 +73,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

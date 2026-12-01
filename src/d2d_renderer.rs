@@ -436,6 +436,10 @@ pub enum SfIcon {
     WinClose,
     MinimalMode,
     ExpandWindow,
+    NetEaseCloud,
+    UploadCloud,
+    ListenTogetherPeople,
+    Heartbeat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -487,6 +491,11 @@ enum IconGeomKind {
     RefreshArc,
     SparklesFill,
     WinRestoreBack,
+    NetEaseSwirl,
+    UploadArrow,
+    ListenTogetherPeople,
+    HeartOutline,
+    HeartbeatPulse,
 }
 
 struct LruNode<K, V> {
@@ -11337,6 +11346,107 @@ impl D2DRenderer {
                         false,
                     );
                 }
+                IconGeomKind::NetEaseSwirl => {
+                    // Signature NetEase Cloud Music treble-clef / vinyl swirl centered inside circular badge
+                    let mut pts = Vec::with_capacity(28);
+                    // Outer C-spiral around bottom/left/right
+                    for i in 0..=16 {
+                        let a = -0.32 * PI + (i as f32 / 16.0) * (1.42 * PI);
+                        pts.push((0.50 * a.cos(), 0.08 + 0.48 * a.sin()));
+                    }
+                    // Sweep up into treble stem + top hook
+                    pts.push((0.12, -0.56));
+                    pts.push((0.36, -0.44));
+                    pts.push((0.16, -0.18));
+                    pts.push((0.02, 0.14));
+                    pts.push((-0.14, 0.24));
+                    pts.push((-0.24, 0.08));
+                    pts.push((-0.10, -0.06));
+                    add_poly(&pts, false, false);
+                }
+                IconGeomKind::UploadArrow => {
+                    add_poly(&[(-0.32, -0.04), (0.0, -0.38), (0.32, -0.04)], false, false);
+                }
+                IconGeomKind::ListenTogetherPeople => {
+                    // Foreground person rounded shoulder arch closed cleanly across the bottom
+                    // (centered at x = +0.11, matching foreground head circle at (+0.11, -0.36), r = 0.30)
+                    sink.BeginFigure(pt2(-0.53, 0.66), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt2(-0.53, 0.44));
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.53, 0.08),
+                        point2: pt2(-0.26, -0.05),
+                        point3: pt2(0.11, -0.05),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.48, -0.05),
+                        point2: pt2(0.75, 0.08),
+                        point3: pt2(0.75, 0.44),
+                    });
+                    sink.AddLine(pt2(0.75, 0.66));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                    // Background (left-rear) person: continuous open head C-arc -> neck pinch -> curved left shoulder
+                    let bh_cx = -0.29f32;
+                    let bh_cy = -0.36f32;
+                    let bh_r = 0.265f32;
+                    let a_start = -0.58 * PI;
+                    let a_end = -1.42 * PI; // sweeps counter-clockwise through -PI (leftmost) to +0.58*PI
+                    let steps = 14usize;
+                    let p0 = (bh_cx + bh_r * a_start.cos(), bh_cy + bh_r * a_start.sin());
+                    sink.BeginFigure(pt2(p0.0, p0.1), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for k in 1..=steps {
+                        let a = a_start + (k as f32 / steps as f32) * (a_end - a_start);
+                        sink.AddLine(pt2(bh_cx + bh_r * a.cos(), bh_cy + bh_r * a.sin()));
+                    }
+                    // Smooth left shoulder arc descending from the neck pinch, stopping slightly above front baseline
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.64, -0.09),
+                        point2: pt2(-0.80, 0.05),
+                        point3: pt2(-0.80, 0.25),
+                    });
+                    sink.AddLine(pt2(-0.80, 0.48));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                IconGeomKind::HeartOutline => {
+                    // Clean SF Symbols-style symmetric heart outline
+                    sink.BeginFigure(pt2(0.0, -0.34), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.16, -0.76),
+                        point2: pt2(0.74, -0.72),
+                        point3: pt2(0.74, -0.18),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.74, 0.26),
+                        point2: pt2(0.32, 0.50),
+                        point3: pt2(0.0, 0.68),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.32, 0.50),
+                        point2: pt2(-0.74, 0.26),
+                        point3: pt2(-0.74, -0.18),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.74, -0.72),
+                        point2: pt2(-0.16, -0.76),
+                        point3: pt2(0.0, -0.34),
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
+                IconGeomKind::HeartbeatPulse => {
+                    // Crisp inner ECG pulse waveform centered inside HeartOutline
+                    add_poly(
+                        &[
+                            (-0.44, 0.02),
+                            (-0.21, 0.02),
+                            (-0.08, -0.22),
+                            (0.08, 0.26),
+                            (0.21, 0.02),
+                            (0.44, 0.02),
+                        ],
+                        false,
+                        false,
+                    );
+                }
             }
 
             sink.Close().ok()?;
@@ -11699,8 +11809,50 @@ impl D2DRenderer {
                 self.draw_line(x1 - s * 0.24, y1, x1, y1, color, 1.35);
                 self.draw_line(x1, y1, x1, y1 + s * 0.24, color, 1.35);
             }
+            SfIcon::NetEaseCloud => {
+                // Iconic NetEase Cloud Music circular badge (Red = free, Gold = VIP, Gray = unavailable)
+                // with crisp white treble-swirl glyph inside!
+                let rad = s * 0.90;
+                self.fill_circle(cx, cy, rad, color);
+                self.stroke_circle(cx, cy, rad, Color::rgba(255, 255, 255, 0.22 * color.a), 0.75);
+                let glyph_col = Color::rgba(255, 255, 255, (color.a * 0.96).clamp(0.0, 1.0));
+                let sw_ne = (s * 0.165).clamp(1.15, 1.85);
+                self.stroke_cached_icon_geom(IconGeomKind::NetEaseSwirl, cx, cy, s, glyph_col, sw_ne);
+            }
+            SfIcon::UploadCloud => {
+                self.stroke_circle(cx, cy, s * 0.74, color, sw);
+                self.draw_line(cx, cy + s * 0.34, cx, cy - s * 0.32, color, sw);
+                self.stroke_cached_icon_geom(IconGeomKind::UploadArrow, cx, cy, s, color, sw);
+            }
+            SfIcon::ListenTogetherPeople => {
+                // Crisp dual-person outline icon: foreground head circle + rounded shoulder arch
+                // paired with tucked left-rear open head arc & curved shoulder.
+                let sw_p = (s * 0.165).clamp(1.30, 2.05);
+                self.stroke_circle(cx + s * 0.11, cy - s * 0.36, s * 0.30, color, sw_p);
+                self.stroke_cached_icon_geom(
+                    IconGeomKind::ListenTogetherPeople,
+                    cx,
+                    cy,
+                    s,
+                    color,
+                    sw_p,
+                );
+            }
+            SfIcon::Heartbeat => {
+                // Heart outline with subtle internal ECG waveform (NetEase 心动模式)
+                let sw_h = (s * 0.165).clamp(1.30, 2.05);
+                let sw_ecg = (sw_h * 0.86).clamp(1.15, 1.80);
+                self.stroke_cached_icon_geom(IconGeomKind::HeartOutline, cx, cy, s, color, sw_h);
+                self.stroke_cached_icon_geom(
+                    IconGeomKind::HeartbeatPulse,
+                    cx,
+                    cy,
+                    s,
+                    color,
+                    sw_ecg,
+                );
+            }
         }
-        let _ = D2D1_BEZIER_SEGMENT::default();
         let _ = D2D_SIZE_F::default();
     }
 

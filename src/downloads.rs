@@ -23,6 +23,9 @@ pub struct DownloadedTrackItem {
     pub modified_unix: u64,
 }
 
+/// Alias for `DownloadedTrackItem` used by pre-fetched media snapshot callers.
+pub type DownloadedTrack = DownloadedTrackItem;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadsOverview {
@@ -88,9 +91,31 @@ pub fn resolve_media_music_dir(library_hint: Option<&str>) -> PathBuf {
                 p
             };
 
-            if base.ends_with("Media\\Music") || base.ends_with("Media/Music") {
+            let last_name = base
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let parent_name = base
+                .parent()
+                .and_then(|par| par.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+
+            // Already pointing at `...\Media\Music` or `...\Media.localized\Music`
+            if last_name.eq_ignore_ascii_case("Music")
+                && (parent_name.eq_ignore_ascii_case("Media")
+                    || parent_name.eq_ignore_ascii_case("Media.localized"))
+            {
                 return base;
             }
+
+            // Already pointing at `...\Media` or `...\Media.localized`: never double-append `Media\Media\Music`!
+            if last_name.eq_ignore_ascii_case("Media")
+                || last_name.eq_ignore_ascii_case("Media.localized")
+            {
+                return base.join("Music");
+            }
+
             let candidate = base.join("Media").join("Music");
             if candidate.exists() {
                 return candidate;
@@ -521,5 +546,44 @@ pub fn open_media_folder(library_hint: Option<&str>) -> Result<String, String> {
     #[cfg(not(target_os = "windows"))]
     {
         Err("仅支持 Windows 平台".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_media_music_dir_never_double_appends_media() {
+        assert_eq!(
+            resolve_media_music_dir(Some(r"D:\AppleMusic\Media")),
+            PathBuf::from(r"D:\AppleMusic\Media\Music")
+        );
+        assert_eq!(
+            resolve_media_music_dir(Some(r"D:\AppleMusic\Media\")),
+            PathBuf::from(r"D:\AppleMusic\Media\Music")
+        );
+        assert_eq!(
+            resolve_media_music_dir(Some("file:///D:/AppleMusic/Media/")),
+            PathBuf::from(r"D:\AppleMusic\Media\Music")
+        );
+        assert_eq!(
+            resolve_media_music_dir(Some(r"D:\AppleMusic\Media.localized")),
+            PathBuf::from(r"D:\AppleMusic\Media.localized\Music")
+        );
+        assert_eq!(
+            resolve_media_music_dir(Some(r"D:\AppleMusic\Media\Music")),
+            PathBuf::from(r"D:\AppleMusic\Media\Music")
+        );
+        assert_eq!(
+            resolve_media_music_dir(Some(r"D:\AppleMusic\Media.localized\Music")),
+            PathBuf::from(r"D:\AppleMusic\Media.localized\Music")
+        );
+        assert_eq!(
+            resolve_media_music_dir(Some(
+                "file:///C:/Users/Test/Music/Apple%20Music/Apple%20Music%20Library.musiclibrary"
+            )),
+            PathBuf::from(r"C:\Users\Test\Music\Apple Music\Media\Music")
+        );
     }
 }

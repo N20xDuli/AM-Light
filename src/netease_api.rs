@@ -217,10 +217,12 @@ pub fn build_cookie_header(user_cookie: Option<&str>) -> String {
 }
 
 pub fn strip_ne_id(raw: &str) -> String {
-    raw.trim()
-        .strip_prefix("ne:")
-        .or_else(|| raw.trim().strip_prefix("ne-song:"))
-        .unwrap_or(raw.trim())
+    let t = raw.trim();
+    t.strip_prefix("ne:")
+        .or_else(|| t.strip_prefix("ne-song:"))
+        .or_else(|| t.strip_prefix("ne-playlist:"))
+        .unwrap_or(t)
+        .trim()
         .to_string()
 }
 
@@ -351,7 +353,123 @@ fn format_play_count(n: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NePlayAccess {
+    Full,
+    TrialOnly,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeDownloadAccess {
+    Downloadable,
+    Restricted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetEaseTrackAccess {
+    pub is_netease: bool,
+    pub requires_vip: bool,
+    pub is_paid_album: bool,
+    pub play: NePlayAccess,
+    pub download: NeDownloadAccess,
+}
+
+impl NetEaseTrackAccess {
+    /// Short pill label displayed on track rows when notable (returns `None` for normal free tracks).
+    pub fn row_badge_text(self) -> Option<&'static str> {
+        if !self.is_netease {
+            return None;
+        }
+        match (self.play, self.download, self.requires_vip, self.is_paid_album) {
+            (NePlayAccess::Unavailable, _, _, _) => Some("无版权"),
+            (NePlayAccess::TrialOnly, _, _, true) => Some("付费试听"),
+            (NePlayAccess::TrialOnly, _, _, false) => Some("VIP 试听"),
+            (NePlayAccess::Full, NeDownloadAccess::Restricted, true, true) => Some("付费·不可下"),
+            (NePlayAccess::Full, NeDownloadAccess::Restricted, true, false) => Some("VIP·不可下"),
+            (NePlayAccess::Full, NeDownloadAccess::Restricted, false, _) => Some("不可下载"),
+            (NePlayAccess::Full, NeDownloadAccess::Downloadable, true, true) => Some("数字专辑"),
+            (NePlayAccess::Full, NeDownloadAccess::Downloadable, true, false) => Some("VIP"),
+            (NePlayAccess::Full, NeDownloadAccess::Downloadable, false, _) => None,
+        }
+    }
+
+    /// Detailed Chinese status summary for context menus and user reminders.
+    pub fn detail_summary(self) -> &'static str {
+        if !self.is_netease {
+            return "";
+        }
+        match (self.play, self.download, self.requires_vip, self.is_paid_album) {
+            (NePlayAccess::Unavailable, _, _, _) => "网易云音源 · 暂无版权 / 不可播放 / 不可下载",
+            (NePlayAccess::TrialOnly, _, _, true) => "网易云数字专辑 · 仅可试听片段 · 不可下载",
+            (NePlayAccess::TrialOnly, _, _, false) => "网易云 VIP · 仅可试听片段 · 不可下载",
+            (NePlayAccess::Full, NeDownloadAccess::Restricted, true, true) => {
+                "网易云数字专辑 · 可完整播放 · 不可下载"
+            }
+            (NePlayAccess::Full, NeDownloadAccess::Restricted, true, false) => {
+                "网易云 VIP · 可完整播放 · 不可下载"
+            }
+            (NePlayAccess::Full, NeDownloadAccess::Restricted, false, _) => {
+                "网易云音源 · 可完整播放 · 不可下载"
+            }
+            (NePlayAccess::Full, NeDownloadAccess::Downloadable, true, true) => {
+                "网易云数字专辑 · 可完整播放 · 可下载"
+            }
+            (NePlayAccess::Full, NeDownloadAccess::Downloadable, true, false) => {
+                "网易云 VIP · 可完整播放 · 可下载"
+            }
+            (NePlayAccess::Full, NeDownloadAccess::Downloadable, false, _) => {
+                "网易云音源 · 可完整播放 · 可下载"
+            }
+        }
+    }
+}
+
+/// Inspects structured NetEase VIP / playback / download privilege traits embedded on a track.
+pub fn inspect_ne_track_access(tr: &AgentTrackInput) -> NetEaseTrackAccess {
+    let is_ne = tr.id.starts_with("ne:") || tr.kind.as_deref() == Some("ne-song");
+    if !is_ne {
+        return NetEaseTrackAccess {
+            is_netease: false,
+            requires_vip: false,
+            is_paid_album: false,
+            play: NePlayAccess::Full,
+            download: NeDownloadAccess::Downloadable,
+        };
+    }
+    let has = |tag: &str| tr.audio_traits.iter().any(|t| t == tag);
+    let requires_vip = has("vip") || has("ne:paid-album");
+    let is_paid_album = has("ne:paid-album");
+    let play = if has("ne:play-none") {
+        NePlayAccess::Unavailable
+    } else if has("ne:play-trial") {
+        NePlayAccess::TrialOnly
+    } else {
+        NePlayAccess::Full
+    };
+    let download = if has("ne:dl-none") || play != NePlayAccess::Full {
+        NeDownloadAccess::Restricted
+    } else {
+        NeDownloadAccess::Downloadable
+    };
+    NetEaseTrackAccess {
+        is_netease: true,
+        requires_vip,
+        is_paid_album,
+        play,
+        download,
+    }
+}
+
 pub fn parse_ne_song(v: &Value, fallback_art: Option<&str>) -> Option<AgentTrackInput> {
+    parse_ne_song_with_privilege(v, v.get("privilege"), fallback_art)
+}
+
+pub fn parse_ne_song_with_privilege(
+    v: &Value,
+    privilege_opt: Option<&Value>,
+    fallback_art: Option<&str>,
+) -> Option<AgentTrackInput> {
     let raw_id = v.get("id").and_then(extract_positive_i64)?;
     let name = v.get("name").and_then(Value::as_str)?.trim().to_string();
     if name.is_empty() {
@@ -417,10 +535,70 @@ pub fn parse_ne_song(v: &Value, fallback_art: Option<&str>) -> Option<AgentTrack
     } else if v.get("sq").is_some_and(|x| !x.is_null()) {
         audio_traits.push("lossless".to_string());
     }
-    let fee = v.get("fee").and_then(Value::as_i64).unwrap_or(0);
-    if fee == 1 {
+
+    let priv_v = privilege_opt.filter(|p| p.is_object());
+    let fee = priv_v
+        .and_then(|p| p.get("fee").and_then(Value::as_i64))
+        .or_else(|| v.get("fee").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let no_copyright = v.get("noCopyrightRcmd").is_some_and(|x| !x.is_null());
+
+    if fee == 1 || fee == 4 {
         audio_traits.push("vip".to_string());
     }
+    if fee == 4 {
+        audio_traits.push("ne:paid-album".to_string());
+    }
+
+    let (play_tag, dl_tag) = if let Some(p) = priv_v {
+        let st = p.get("st").and_then(Value::as_i64).unwrap_or(0);
+        let pl = p.get("pl").and_then(Value::as_i64).unwrap_or(-1);
+        let dl = p.get("dl").and_then(Value::as_i64).unwrap_or(-1);
+        let payed = p.get("payed").and_then(Value::as_i64).unwrap_or(0);
+        let has_trial_priv = p
+            .get("freeTrialPrivilege")
+            .and_then(Value::as_object)
+            .is_some_and(|ft| {
+                ft.get("resConsumable").and_then(Value::as_bool) != Some(true)
+                    || ft.get("listenType").is_some_and(|x| !x.is_null())
+            });
+
+        if st < 0 || (no_copyright && pl <= 0) {
+            ("ne:play-none", "ne:dl-none")
+        } else if pl > 0 {
+            let can_dl = if dl > 0 {
+                true
+            } else if dl == 0 {
+                fee == 0 || fee == 8 || payed > 0
+            } else {
+                true
+            };
+            ("ne:play-full", if can_dl { "ne:dl-ok" } else { "ne:dl-none" })
+        } else if pl == 0 {
+            if (fee == 1 || fee == 4) && payed == 0 {
+                if has_trial_priv || !no_copyright {
+                    ("ne:play-trial", "ne:dl-none")
+                } else {
+                    ("ne:play-none", "ne:dl-none")
+                }
+            } else {
+                ("ne:play-none", "ne:dl-none")
+            }
+        } else if fee == 1 || fee == 4 {
+            ("ne:play-trial", "ne:dl-none")
+        } else {
+            ("ne:play-full", "ne:dl-ok")
+        }
+    } else if no_copyright {
+        ("ne:play-none", "ne:dl-none")
+    } else if fee == 1 || fee == 4 {
+        ("ne:play-trial", "ne:dl-none")
+    } else {
+        ("ne:play-full", "ne:dl-ok")
+    };
+
+    audio_traits.push(play_tag.to_string());
+    audio_traits.push(dl_tag.to_string());
 
     Some(AgentTrackInput {
         id: format!("ne:{raw_id}"),
@@ -1077,24 +1255,629 @@ pub async fn fetch_radio_shelves(cookie: Option<&str>) -> Result<(Vec<EditorialS
     Ok((shelves, cards))
 }
 
-pub async fn fetch_station_tracks(station_id: &str, cookie: Option<&str>) -> Result<Vec<AgentTrackInput>, String> {
-    if station_id == "fm" {
-        let j = ne_get_json("https://music.163.com/api/v1/radio/get", cookie).await?;
-        let mut tracks = Vec::new();
-        if let Some(arr) = j.get("data").and_then(Value::as_array) {
-            for v in arr {
-                if let Some(tr) = parse_ne_song(v, None) {
-                    tracks.push(tr);
+/// Parses tracks from a single `/api/v1/radio/get` JSON payload.
+pub fn parse_personal_fm_response(json: &Value) -> Vec<AgentTrackInput> {
+    json.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_ne_song_with_privilege(v, v.get("privilege"), None))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Filters and appends fresh tracks from one FM batch into `out`, skipping any track whose
+/// canonical ID is already in `seen_ids` (supporting both `"ne:123"` and `"123"`),
+/// returning how many new unique tracks were added.
+pub fn merge_fresh_fm_tracks(
+    incoming: Vec<AgentTrackInput>,
+    seen_ids: &mut HashSet<String>,
+    out: &mut Vec<AgentTrackInput>,
+) -> usize {
+    let mut added = 0usize;
+    for tr in incoming {
+        let key = strip_ne_id(&tr.id);
+        if key.is_empty() {
+            continue;
+        }
+        if seen_ids.insert(key) {
+            out.push(tr);
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Builds a canonical exclusion set from mixed `"ne:123"` / `"123"` IDs.
+fn build_fm_seen_set(exclude_ids: &[String], extra_cap: usize) -> HashSet<String> {
+    let mut seen = HashSet::with_capacity(exclude_ids.len().saturating_add(extra_cap));
+    for raw in exclude_ids {
+        let key = strip_ne_id(raw);
+        if !key.is_empty() {
+            seen.insert(key);
+        }
+    }
+    seen
+}
+
+/// Fetches a deduplicated batch of NetEase Personal FM tracks (`/api/v1/radio/get`),
+/// calling the endpoint multiple times (with short ~80ms spacing so NetEase rotates recommendations)
+/// until `target_count` fresh tracks (not in `exclude_ids`) are gathered or max rounds (5) reached.
+pub async fn fetch_personal_fm_batch(
+    cookie: Option<&str>,
+    exclude_ids: &[String],
+    target_count: usize,
+) -> Result<Vec<AgentTrackInput>, String> {
+    if target_count == 0 {
+        return Ok(Vec::new());
+    }
+    const MAX_ROUNDS: usize = 5;
+    let target = target_count.min(30);
+
+    let norm_cookie = cookie
+        .map(normalize_netease_cookie)
+        .filter(|s| !s.is_empty());
+    let eff_cookie = norm_cookie
+        .as_deref()
+        .or_else(|| cookie.map(str::trim).filter(|s| !s.is_empty()));
+
+    let mut seen_ids = build_fm_seen_set(exclude_ids, target);
+    let mut out = Vec::with_capacity(target);
+    let mut last_err: Option<String> = None;
+    let mut consecutive_errs = 0usize;
+
+    for round in 0..MAX_ROUNDS {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let url = format!("https://music.163.com/api/v1/radio/get?timestamp={ts}&r={round}");
+        match ne_get_json(&url, eff_cookie).await {
+            Ok(j) => {
+                consecutive_errs = 0;
+                let batch = parse_personal_fm_response(&j);
+                if batch.is_empty() {
+                    let code = j.get("code").and_then(Value::as_i64).unwrap_or(200);
+                    if code == 301 {
+                        last_err = Some("请先登录网易云音乐账号以获取私人 FM 推荐".to_string());
+                    } else if code != 200 {
+                        last_err = Some(format!("网易云私人 FM 接口返回异常 (code {code})"));
+                    }
+                } else {
+                    merge_fresh_fm_tracks(batch, &mut seen_ids, &mut out);
+                }
+                if out.len() >= target {
+                    break;
+                }
+            }
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+                consecutive_errs += 1;
+                if out.is_empty() && consecutive_errs >= 2 {
+                    break;
                 }
             }
         }
-        if !tracks.is_empty() {
-            return Ok(enrich_tracks_missing_artwork(tracks, cookie).await);
+    }
+
+    if out.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
         }
+        return Ok(Vec::new());
+    }
+
+    Ok(enrich_tracks_missing_artwork(out, eff_cookie).await)
+}
+
+pub async fn fetch_station_tracks(station_id: &str, cookie: Option<&str>) -> Result<Vec<AgentTrackInput>, String> {
+    if station_id == "fm" {
+        let tracks = fetch_personal_fm_batch(cookie, &[], 9).await?;
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+        return Err("未能获取网易云私人 FM 曲目，请稍后重试".to_string());
     }
     // Numeric playlist-backed radio channel (e.g. 19723756 / 3778678)
     let det = fetch_container_detail("ne-playlist", station_id, "网易云电台", cookie).await?;
     Ok(det.tracks)
+}
+
+/// Returns `true` if a NetEase playlist represents the user's "我喜欢的音乐" (Liked Songs).
+/// NetEase marks the user's liked playlist with `specialType == 5`.
+/// When `special_type` is `None`, falls back to matching standard NetEase liked-playlist titles.
+pub fn is_liked_music_playlist(title: &str, special_type: Option<i64>) -> bool {
+    if let Some(st) = special_type {
+        return st == 5;
+    }
+    let t = title.trim();
+    if t.is_empty() || t.contains("不喜欢") || t.contains("不喜歡") {
+        return false;
+    }
+    if t == "我喜欢的音乐"
+        || t == "我喜歡的音樂"
+        || t.ends_with("喜欢的音乐")
+        || t.ends_with("喜歡的音樂")
+        || t == "お気に入りの音楽"
+        || t == "좋아요 표시한 음악"
+    {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    low == "my favorite music" || low == "liked songs" || low == "favorite songs"
+}
+
+fn extract_cookie_kv_value(cookie: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    for seg in cookie.split(';') {
+        let t = seg.trim();
+        if let Some(v) = t.strip_prefix(&prefix) {
+            return v.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn parse_heartbeat_response_with_meta(
+    json: &Value,
+) -> Result<(Vec<AgentTrackInput>, Vec<i64>, HashSet<i64>), String> {
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if code == 301 {
+        return Err("请先登录网易云音乐账号后再开启心动模式".to_string());
+    }
+    let arr_opt = json
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| json.pointer("/data/list").and_then(Value::as_array));
+
+    let Some(arr) = arr_opt else {
+        if code != 200 {
+            let msg = json
+                .get("message")
+                .or_else(|| json.get("msg"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("网易云心动模式接口返回异常");
+            return Err(format!("开启心动模式失败 (code {code}): {msg}"));
+        }
+        return Ok((Vec::new(), Vec::new(), HashSet::new()));
+    };
+
+    if arr.is_empty() && code != 200 {
+        let msg = json
+            .get("message")
+            .or_else(|| json.get("msg"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("网易云心动模式接口返回异常");
+        return Err(format!("开启心动模式失败 (code {code}): {msg}"));
+    }
+
+    let mut seen_ids = HashSet::with_capacity(arr.len());
+    let mut tracks = Vec::with_capacity(arr.len());
+    let mut need_enrich_ids = Vec::new();
+    let mut missing_priv_ids = HashSet::new();
+
+    for item in arr {
+        let song_v = if let Some(si) = item.get("songInfo") {
+            if si.is_object() {
+                si
+            } else if item.get("name").is_some() {
+                item
+            } else {
+                continue;
+            }
+        } else {
+            item
+        };
+        let priv_v = song_v
+            .get("privilege")
+            .filter(|p| p.is_object())
+            .or_else(|| item.get("privilege").filter(|p| p.is_object()));
+
+        let Some(tr) = parse_ne_song_with_privilege(song_v, priv_v, None) else {
+            continue;
+        };
+        let key = strip_ne_id(&tr.id);
+        if key.is_empty() || !seen_ids.insert(key) {
+            continue;
+        }
+        let lacking_priv = priv_v.is_none();
+        let lacking_art = tr.artwork_url.is_none();
+        if lacking_priv || lacking_art {
+            if let Some(num_id) = track_numeric_id(&tr) {
+                need_enrich_ids.push(num_id);
+                if lacking_priv {
+                    missing_priv_ids.insert(num_id);
+                }
+            }
+        }
+        tracks.push(tr);
+    }
+
+    Ok((tracks, need_enrich_ids, missing_priv_ids))
+}
+
+/// Parses a `/api/playmode/intelligence/list` JSON response into deduplicated tracks,
+/// supporting both wrapped `data[].songInfo` entries and direct song objects.
+pub fn parse_heartbeat_tracks_json(json: &Value) -> Result<Vec<AgentTrackInput>, String> {
+    parse_heartbeat_response_with_meta(json).map(|(tracks, _, _)| tracks)
+}
+
+async fn enrich_heartbeat_tracks(
+    tracks: Vec<AgentTrackInput>,
+    need_enrich_ids: &[i64],
+    missing_priv_ids: &HashSet<i64>,
+    cookie: Option<&str>,
+) -> Vec<AgentTrackInput> {
+    if need_enrich_ids.is_empty() {
+        return tracks;
+    }
+    let Ok(fetched) = fetch_songs_detail_batch(need_enrich_ids, cookie).await else {
+        return tracks;
+    };
+    let mut by_id: HashMap<i64, AgentTrackInput> = HashMap::with_capacity(fetched.len());
+    for tr in fetched {
+        if let Some(id) = track_numeric_id(&tr) {
+            by_id.insert(id, tr);
+        }
+    }
+    tracks
+        .into_iter()
+        .map(|mut tr| {
+            if let Some(id) = track_numeric_id(&tr) {
+                if let Some(rich) = by_id.get(&id) {
+                    if tr.artwork_url.is_none() && rich.artwork_url.is_some() {
+                        tr.artwork_url = rich.artwork_url.clone();
+                    }
+                    if missing_priv_ids.contains(&id) && !rich.audio_traits.is_empty() {
+                        tr.audio_traits = rich.audio_traits.clone();
+                    }
+                    if tr.artist_name.trim().is_empty() && !rich.artist_name.trim().is_empty() {
+                        tr.artist_name = rich.artist_name.clone();
+                    }
+                    if tr.album_name.trim().is_empty() && !rich.album_name.trim().is_empty() {
+                        tr.album_name = rich.album_name.clone();
+                    }
+                    if tr.duration_sec <= 0.5 && rich.duration_sec > 0.5 {
+                        tr.duration_sec = rich.duration_sec;
+                    }
+                }
+            }
+            tr
+        })
+        .collect()
+}
+
+async fn fetch_heartbeat_eapi_fallback(
+    clean_sid: &str,
+    clean_pid: &str,
+    clean_start: &str,
+    norm_cookie: &str,
+) -> Result<Value, String> {
+    let music_u = extract_cookie_kv_value(norm_cookie, "MUSIC_U");
+    let csrf = extract_cookie_kv_value(norm_cookie, "__csrf");
+    let now_ms = crate::listen_together::now_unix_ms();
+    let req_id = format!("{}_{:04}", now_ms, now_ms % 10_000);
+    let body = serde_json::json!({
+        "songId": clean_sid,
+        "type": "fromPlayOne",
+        "playlistId": clean_pid,
+        "startMusicId": clean_start,
+        "count": 1,
+        "header": {
+            "osver": "Microsoft-Windows-10-Professional-build-22631-64bit",
+            "deviceId": "amlight-win-desktop",
+            "os": "pc",
+            "appver": "3.0.18.203152",
+            "versioncode": "140",
+            "mobilename": "",
+            "buildver": (now_ms / 1000).to_string(),
+            "resolution": "1920x1080",
+            "__csrf": csrf,
+            "channel": "netease",
+            "requestId": req_id,
+            "MUSIC_U": music_u,
+        }
+    });
+    let payload_str =
+        serde_json::to_string(&body).map_err(|e| format!("序列化心动模式请求失败: {e}"))?;
+    let params_hex =
+        crate::listen_together::eapi_encrypt_params("/api/playmode/intelligence/list", &payload_str);
+
+    let mut last_err = String::from("网易云心动模式 EAPI 请求失败");
+    for endpoint in [
+        "https://interfacepc.music.163.com/eapi/playmode/intelligence/list",
+        "https://interface.music.163.com/eapi/playmode/intelligence/list",
+    ] {
+        match ne_post_form_json(endpoint, &[("params", params_hex.clone())], Some(norm_cookie))
+            .await
+        {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Fetches NetEase Heartbeat / Intelligence Mode tracks (`/api/playmode/intelligence/list`).
+/// Requires logged-in NetEase cookie + liked playlist ID (`pid`) + seed song ID (`song_id`, raw numeric or `ne:...`).
+pub async fn fetch_heartbeat_tracks(
+    song_id: &str,
+    playlist_id: &str,
+    start_song_id: Option<&str>,
+    cookie: &str,
+) -> Result<Vec<AgentTrackInput>, String> {
+    let norm_cookie = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm_cookie) {
+        return Err("请先登录网易云音乐账号后再开启心动模式".to_string());
+    }
+
+    let clean_sid = strip_ne_id(song_id);
+    let clean_pid = strip_ne_id(playlist_id);
+    if clean_pid.is_empty() || !clean_pid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("未找到有效的「我喜欢的音乐」歌单 ID".to_string());
+    }
+    if clean_sid.is_empty() || !clean_sid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("「我喜欢的音乐」歌单中暂无可用于开启心动模式的歌曲".to_string());
+    }
+    let clean_start = start_song_id
+        .map(strip_ne_id)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| clean_sid.clone());
+
+    let mut last_err: Option<String> = None;
+
+    // 1. Primary: POST form to `/api/playmode/intelligence/list`
+    let form = [
+        ("songId", clean_sid.clone()),
+        ("type", "fromPlayOne".to_string()),
+        ("playlistId", clean_pid.clone()),
+        ("startMusicId", clean_start.clone()),
+        ("count", "1".to_string()),
+    ];
+    match ne_post_form_json(
+        "https://music.163.com/api/playmode/intelligence/list",
+        &form,
+        Some(&norm_cookie),
+    )
+    .await
+    {
+        Ok(json) => match parse_heartbeat_response_with_meta(&json) {
+            Ok((tracks, enrich_ids, missing_priv)) if !tracks.is_empty() => {
+                return Ok(
+                    enrich_heartbeat_tracks(tracks, &enrich_ids, &missing_priv, Some(&norm_cookie))
+                        .await,
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if json.get("code").and_then(Value::as_i64) == Some(301) {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        },
+        Err(e) => {
+            last_err = Some(e);
+        }
+    }
+
+    // 2. Fallback: GET `/api/playmode/intelligence/list` with `id`/`pid`/`sid` query params
+    let query_url = format!(
+        "https://music.163.com/api/playmode/intelligence/list?id={clean_sid}&pid={clean_pid}&sid={clean_start}&songId={clean_sid}&playlistId={clean_pid}&startMusicId={clean_start}&type=fromPlayOne&count=1"
+    );
+    match ne_get_json(&query_url, Some(&norm_cookie)).await {
+        Ok(json) => match parse_heartbeat_response_with_meta(&json) {
+            Ok((tracks, enrich_ids, missing_priv)) if !tracks.is_empty() => {
+                return Ok(
+                    enrich_heartbeat_tracks(tracks, &enrich_ids, &missing_priv, Some(&norm_cookie))
+                        .await,
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if json.get("code").and_then(Value::as_i64) == Some(301) {
+                    return Err(e);
+                }
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+            }
+        },
+        Err(e) => {
+            if last_err.is_none() {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // 3. Fallback: PC EAPI `/eapi/playmode/intelligence/list`
+    match fetch_heartbeat_eapi_fallback(&clean_sid, &clean_pid, &clean_start, &norm_cookie).await {
+        Ok(json) => match parse_heartbeat_response_with_meta(&json) {
+            Ok((tracks, enrich_ids, missing_priv)) if !tracks.is_empty() => {
+                return Ok(
+                    enrich_heartbeat_tracks(tracks, &enrich_ids, &missing_priv, Some(&norm_cookie))
+                        .await,
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if json.get("code").and_then(Value::as_i64) == Some(301) {
+                    return Err(e);
+                }
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+            }
+        },
+        Err(e) => {
+            if last_err.is_none() {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        "未能获取心动模式歌单，请确认已登录且「我喜欢的音乐」中有歌曲".to_string()
+    }))
+}
+
+fn extract_liked_playlist_id_from_user_playlists(json: &Value, uid: u64) -> Option<String> {
+    let arr = json.get("playlist").and_then(Value::as_array)?;
+    let item_uid = |item: &Value| item.pointer("/creator/userId").and_then(Value::as_u64);
+    let item_id = |item: &Value| item.get("id").and_then(extract_positive_i64).map(|n| n.to_string());
+    let item_st = |item: &Value| item.get("specialType").and_then(Value::as_i64);
+    fn item_name(item: &Value) -> &str {
+        item.get("name").and_then(Value::as_str).unwrap_or_default()
+    }
+
+    // 1. Owned playlist with specialType == 5
+    if let Some(found) = arr.iter().find(|it| item_st(it) == Some(5) && item_uid(it) == Some(uid)) {
+        if let Some(id) = item_id(found) {
+            return Some(id);
+        }
+    }
+    // 2. Any playlist with specialType == 5
+    if let Some(found) = arr.iter().find(|it| item_st(it) == Some(5)) {
+        if let Some(id) = item_id(found) {
+            return Some(id);
+        }
+    }
+    // 3. Owned playlist matching liked title
+    if let Some(found) = arr
+        .iter()
+        .find(|it| item_uid(it) == Some(uid) && is_liked_music_playlist(item_name(it), None))
+    {
+        if let Some(id) = item_id(found) {
+            return Some(id);
+        }
+    }
+    // 4. Fallback title match
+    arr.iter()
+        .find(|it| is_liked_music_playlist(item_name(it), None))
+        .and_then(item_id)
+}
+
+/// Finds the logged-in user's "我喜欢的音乐" (`specialType == 5`) playlist ID + first song ID for 1-click Heartbeat launch.
+pub async fn fetch_user_liked_playlist_seed(
+    uid: u64,
+    cookie: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let norm_cookie = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm_cookie) {
+        return Err("请先登录网易云音乐账号后再开启心动模式".to_string());
+    }
+    let effective_uid = if uid > 0 {
+        uid
+    } else {
+        let acct = verify_account(&norm_cookie).await?;
+        if !acct.logged_in || acct.uid == 0 {
+            return Err("请先登录网易云音乐账号后再开启心动模式".to_string());
+        }
+        acct.uid
+    };
+
+    let url = format!("https://music.163.com/api/user/playlist?uid={effective_uid}&limit=50&offset=0");
+    let json = ne_get_json(&url, Some(&norm_cookie)).await?;
+    if json.get("code").and_then(Value::as_i64) == Some(301) {
+        return Err("请先登录网易云音乐账号后再开启心动模式".to_string());
+    }
+    let Some(liked_pid) = extract_liked_playlist_id_from_user_playlists(&json, effective_uid)
+    else {
+        return Ok(None);
+    };
+
+    let det_url = format!("https://music.163.com/api/v6/playlist/detail?id={liked_pid}&n=10&s=0");
+    let first_song_id = match ne_get_json(&det_url, Some(&norm_cookie)).await {
+        Ok(det_json) => det_json.get("playlist").and_then(|pl| {
+            // Prefer first inline track with non-negative privilege status, falling back to first track or trackIds[0]
+            if let Some(tracks) = pl.get("tracks").and_then(Value::as_array) {
+                if let Some(id) = tracks
+                    .iter()
+                    .find(|t| {
+                        t.pointer("/privilege/st")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            >= 0
+                    })
+                    .and_then(|t| t.get("id").and_then(extract_positive_i64))
+                {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = tracks
+                    .iter()
+                    .find_map(|t| t.get("id").and_then(extract_positive_i64))
+                {
+                    return Some(id.to_string());
+                }
+            }
+            extract_playlist_track_ids(pl, 1)
+                .first()
+                .map(|id| id.to_string())
+        }),
+        Err(_) => None,
+    };
+
+    Ok(Some((liked_pid, first_song_id)))
+}
+
+/// Fast single-roundtrip NetEase song search used when merging NetEase songs into Apple Music search.
+pub async fn search_songs_only(
+    query: &str,
+    limit: usize,
+    cookie: Option<&str>,
+) -> Result<Vec<AgentTrackInput>, String> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lim = limit.clamp(1, 30);
+    let enc: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+    let u_songs = format!("https://music.163.com/api/cloudsearch/pc?s={enc}&type=1&limit={lim}&offset=0");
+    let mut songs = Vec::new();
+    if let Ok(j) = ne_post_form_json(&u_songs, &[], cookie).await {
+        if let Some(arr) = j.pointer("/result/songs").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(tr) = parse_ne_song(v, None) {
+                    songs.push(tr);
+                }
+            }
+        }
+    }
+    if songs.is_empty() {
+        let u_legacy = format!("https://music.163.com/api/search/get/?s={enc}&type=1&limit={lim}&offset=0");
+        if let Ok(j) = ne_post_form_json(&u_legacy, &[], cookie).await {
+            if let Some(arr) = j.pointer("/result/songs").and_then(Value::as_array) {
+                let ids: Vec<i64> = arr
+                    .iter()
+                    .filter_map(|v| v.get("id").and_then(Value::as_i64))
+                    .take(lim)
+                    .collect();
+                if !ids.is_empty() {
+                    if let Ok(enriched) = fetch_songs_detail_batch(&ids, cookie).await {
+                        if !enriched.is_empty() {
+                            return Ok(enriched);
+                        }
+                    }
+                }
+                for v in arr {
+                    if let Some(tr) = parse_ne_song(v, None) {
+                        songs.push(tr);
+                    }
+                }
+            }
+        }
+    }
+    Ok(songs)
 }
 
 pub async fn search_catalog(
@@ -1313,11 +2096,30 @@ pub fn build_song_detail_c_param(chunk_ids: &[i64]) -> String {
     out
 }
 
-/// Parses tracks from a `/api/v3/song/detail` JSON response (never stamping a shared fallback cover).
+/// Parses tracks from a `/api/v3/song/detail` JSON response (never stamping a shared fallback cover)
+/// and joins matching entries from the sibling `privileges` array for accurate VIP/play/download status.
 pub fn parse_song_detail_response(json: &Value) -> Vec<AgentTrackInput> {
+    let mut priv_by_id: HashMap<i64, &Value> = HashMap::new();
+    if let Some(parr) = json.get("privileges").and_then(Value::as_array) {
+        for p in parr {
+            if let Some(pid) = p.get("id").and_then(extract_positive_i64) {
+                priv_by_id.insert(pid, p);
+            }
+        }
+    }
     json.get("songs")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| parse_ne_song(v, None)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let pid = v.get("id").and_then(extract_positive_i64);
+                    let priv_opt = v
+                        .get("privilege")
+                        .or_else(|| pid.and_then(|id| priv_by_id.get(&id).copied()));
+                    parse_ne_song_with_privilege(v, priv_opt, None)
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -2167,6 +2969,7 @@ pub async fn resolve_song_stream(
                         quality_label: qlabel,
                         nominal_bitrate_kbps: (br / 1000).max(128),
                         is_trial,
+                        ..Default::default()
                     });
                 }
             }
@@ -2196,6 +2999,7 @@ pub async fn resolve_song_stream(
                     quality_label: if is_trial { "VIP 试听".to_string() } else { quality.label().to_string() },
                     nominal_bitrate_kbps: (br / 1000).max(128),
                     is_trial,
+                    ..Default::default()
                 });
             }
         }
@@ -2239,4 +3043,229 @@ pub async fn fetch_lyrics_by_id(raw_song_id: &str, cookie: Option<&str>) -> Opti
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn liked_music_playlist_detection_matches_special_type_and_titles() {
+        assert!(is_liked_music_playlist("自定义歌单名", Some(5)));
+        assert!(!is_liked_music_playlist("我喜欢的音乐", Some(0)));
+        assert!(!is_liked_music_playlist("飙升榜", Some(10)));
+
+        assert!(is_liked_music_playlist("我喜欢的音乐", None));
+        assert!(is_liked_music_playlist("小明喜欢的音乐", None));
+        assert!(is_liked_music_playlist("小美喜歡的音樂", None));
+        assert!(is_liked_music_playlist("My Favorite Music", None));
+        assert!(is_liked_music_playlist("Liked Songs", None));
+
+        assert!(!is_liked_music_playlist("我不喜欢的音乐", None));
+        assert!(!is_liked_music_playlist("华语流行热歌榜", None));
+        assert!(!is_liked_music_playlist("   ", None));
+    }
+
+    #[test]
+    fn parse_heartbeat_response_handles_song_info_direct_and_dedup() {
+        let payload = json!({
+            "code": 200,
+            "message": "success",
+            "data": [
+                {
+                    "id": 186016,
+                    "recommended": false,
+                    "songInfo": {
+                        "id": 186016,
+                        "name": "晴天",
+                        "ar": [{"id": 6452, "name": "周杰伦"}],
+                        "al": {
+                            "id": 18905,
+                            "name": "叶惠美",
+                            "picUrl": "http://p1.music.126.net/abc/109951165.jpg"
+                        },
+                        "dt": 269000,
+                        "fee": 1,
+                        "privilege": {
+                            "id": 186016,
+                            "fee": 1,
+                            "payed": 0,
+                            "st": 0,
+                            "pl": 320000,
+                            "dl": 0
+                        }
+                    }
+                },
+                {
+                    "id": 999999,
+                    "recommended": true,
+                    "songInfo": null
+                },
+                {
+                    "id": 186016,
+                    "recommended": true,
+                    "songInfo": {
+                        "id": 186016,
+                        "name": "晴天 (duplicate)",
+                        "ar": [{"name": "周杰伦"}],
+                        "al": {"name": "叶惠美"},
+                        "dt": 269000
+                    }
+                },
+                {
+                    "id": 27591651,
+                    "recommended": true,
+                    "privilege": {
+                        "id": 27591651,
+                        "fee": 0,
+                        "st": 0,
+                        "pl": 320000,
+                        "dl": 320000
+                    },
+                    "songInfo": {
+                        "id": 27591651,
+                        "name": "夜曲",
+                        "ar": [{"name": "周杰伦"}],
+                        "al": {
+                            "name": "十一月的萧邦",
+                            "picUrl": "https://p2.music.126.net/def/209951165.jpg"
+                        },
+                        "dt": 226000,
+                        "fee": 0
+                    }
+                },
+                {
+                    "id": 300123,
+                    "name": "直出单曲",
+                    "artists": [{"name": "测试歌手"}],
+                    "album": {
+                        "name": "测试专辑",
+                        "picUrl": "https://p1.music.126.net/xyz/309951165.jpg"
+                    },
+                    "duration": 180000,
+                    "fee": 0
+                }
+            ]
+        });
+
+        let tracks = parse_heartbeat_tracks_json(&payload).expect("parse heartbeat");
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].id, "ne:186016");
+        assert_eq!(tracks[0].name, "晴天");
+        assert_eq!(tracks[0].artist_name, "周杰伦");
+        assert_eq!(
+            tracks[0].artwork_url.as_deref(),
+            Some("https://p1.music.126.net/abc/109951165.jpg?param=480y480")
+        );
+        let access0 = inspect_ne_track_access(&tracks[0]);
+        assert!(access0.requires_vip);
+        assert_eq!(access0.play, NePlayAccess::Full);
+        assert_eq!(access0.download, NeDownloadAccess::Restricted);
+
+        assert_eq!(tracks[1].id, "ne:27591651");
+        assert_eq!(tracks[1].name, "夜曲");
+        let access1 = inspect_ne_track_access(&tracks[1]);
+        assert!(!access1.requires_vip);
+        assert_eq!(access1.play, NePlayAccess::Full);
+        assert_eq!(access1.download, NeDownloadAccess::Downloadable);
+
+        assert_eq!(tracks[2].id, "ne:300123");
+        assert_eq!(tracks[2].name, "直出单曲");
+        assert_eq!(tracks[2].artist_name, "测试歌手");
+    }
+
+    #[test]
+    fn parse_heartbeat_response_handles_login_required_and_error_codes() {
+        let unauth = json!({ "code": 301, "msg": "需要登录" });
+        let err = parse_heartbeat_tracks_json(&unauth).unwrap_err();
+        assert!(err.contains("请先登录网易云音乐账号"));
+
+        let failed = json!({ "code": 400, "message": "参数错误" });
+        let err2 = parse_heartbeat_tracks_json(&failed).unwrap_err();
+        assert!(err2.contains("400"));
+        assert!(err2.contains("参数错误"));
+    }
+
+    #[test]
+    fn extract_liked_playlist_prefers_owned_special_type_5() {
+        let playlists = json!({
+            "code": 200,
+            "playlist": [
+                {
+                    "id": 1111,
+                    "name": "朋友喜欢的音乐",
+                    "specialType": 5,
+                    "creator": { "userId": 99999 }
+                },
+                {
+                    "id": 2222,
+                    "name": "我的红心歌单",
+                    "specialType": 5,
+                    "creator": { "userId": 42 }
+                },
+                {
+                    "id": 3333,
+                    "name": "通勤歌单",
+                    "specialType": 0,
+                    "creator": { "userId": 42 }
+                }
+            ]
+        });
+        assert_eq!(
+            extract_liked_playlist_id_from_user_playlists(&playlists, 42).as_deref(),
+            Some("2222")
+        );
+    }
+
+    #[test]
+    fn personal_fm_batch_dedup_excludes_both_prefixed_and_raw_ids() {
+        let r1 = json!({
+            "code": 200,
+            "data": [
+                { "id": 101, "name": "Song 101", "artists": [{"name": "A"}], "album": {"name": "Alb"}, "duration": 200000 },
+                { "id": 102, "name": "Song 102", "artists": [{"name": "A"}], "album": {"name": "Alb"}, "duration": 200000 },
+                { "id": 103, "name": "Song 103", "artists": [{"name": "A"}], "album": {"name": "Alb"}, "duration": 200000 }
+            ]
+        });
+        let r2 = json!({
+            "code": 200,
+            "data": [
+                { "id": 102, "name": "Song 102 dup", "artists": [{"name": "A"}], "album": {"name": "Alb"}, "duration": 200000 },
+                { "id": 104, "name": "Song 104", "artists": [{"name": "B"}], "album": {"name": "Alb"}, "duration": 210000 },
+                { "id": 105, "name": "Song 105", "artists": [{"name": "B"}], "album": {"name": "Alb"}, "duration": 210000 }
+            ]
+        });
+        let r3 = json!({
+            "code": 200,
+            "data": [
+                { "id": 105, "name": "Song 105 dup", "artists": [{"name": "B"}], "album": {"name": "Alb"}, "duration": 210000 },
+                { "id": 106, "name": "Song 106", "artists": [{"name": "C"}], "album": {"name": "Alb"}, "duration": 220000 },
+                { "id": 107, "name": "Song 107", "artists": [{"name": "C"}], "album": {"name": "Alb"}, "duration": 220000 }
+            ]
+        });
+
+        let exclude = vec!["ne:101".to_string(), "103".to_string()];
+        let mut seen = build_fm_seen_set(&exclude, 9);
+        let mut out = Vec::new();
+
+        assert_eq!(merge_fresh_fm_tracks(parse_personal_fm_response(&r1), &mut seen, &mut out), 1);
+        assert_eq!(merge_fresh_fm_tracks(parse_personal_fm_response(&r2), &mut seen, &mut out), 2);
+        assert_eq!(merge_fresh_fm_tracks(parse_personal_fm_response(&r3), &mut seen, &mut out), 2);
+
+        let ids: Vec<&str> = out.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["ne:102", "ne:104", "ne:105", "ne:106", "ne:107"]);
+    }
+
+    #[test]
+    fn fetch_heartbeat_rejects_empty_cookie_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let err = rt
+            .block_on(fetch_heartbeat_tracks("ne:186016", "12345", None, ""))
+            .unwrap_err();
+        assert!(err.contains("请先登录网易云音乐账号"));
+    }
 }

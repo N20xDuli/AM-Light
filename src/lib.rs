@@ -1,13 +1,17 @@
 pub mod am_agent;
 pub mod am_api;
+pub mod am_import;
+pub mod amp_compat;
 pub mod audio_viz;
 pub mod backends;
+pub mod bilibili_api;
 pub mod binaural_dsp;
 pub mod bplist;
 pub mod downloads;
 pub mod drm_fix;
 pub mod i18n;
 pub mod listen_together;
+pub mod local_media;
 pub mod logger;
 pub mod lyrics;
 pub mod motion_art;
@@ -15,6 +19,7 @@ pub mod netease_api;
 pub mod perf_policy;
 pub mod qq_api;
 pub mod smtc;
+pub mod spotify_api;
 pub mod theme;
 pub mod updater;
 
@@ -26,6 +31,8 @@ pub mod d2d_renderer;
 pub mod lyrics_view;
 #[cfg(target_os = "windows")]
 pub mod native_player;
+#[cfg(target_os = "windows")]
+pub mod spotify_player;
 #[cfg(target_os = "windows")]
 pub mod visualizers;
 #[cfg(target_os = "windows")]
@@ -170,10 +177,43 @@ pub fn compute_monotonic_sw_wait_ns(
     deadline.saturating_duration_since(now).as_nanos() as u64
 }
 
+/// Formats the Windows notification-area tooltip for the current playing track.
+pub fn format_tray_tooltip(track_title: &str) -> String {
+    let trimmed = track_title.trim();
+    if trimmed.is_empty() {
+        "AM Light".to_string()
+    } else {
+        format!("AM Light - {trimmed}")
+    }
+}
+
+/// Encodes a tray tooltip into `NOTIFYICONDATAW.szTip` (`[u16; 128]`), safely truncated to at most
+/// 127 UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
+    let mut buf = [0u16; 128];
+    let mut len = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut tmp);
+        if len + units.len() > 127 {
+            break;
+        }
+        for &u in units.iter() {
+            buf[len] = u;
+            len += 1;
+        }
+    }
+    buf[len] = 0;
+    buf
+}
+
 #[cfg(target_os = "windows")]
 mod win_app {
     use crate::am_agent;
-    use crate::app_ui::{AppUi, PageRoute, UiAction, WM_APP_SYNC_MINIMAL_WINDOW};
+    use crate::app_ui::{
+        AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_MINIMAL_WINDOW,
+        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+    };
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
     use crate::binaural_dsp;
     use crate::d2d_renderer::D2DRenderer;
@@ -207,25 +247,40 @@ mod win_app {
         GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
         TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_OEM_COMMA, VK_SHIFT,
     };
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
-        MsgWaitForMultipleObjectsEx, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
-        PeekMessageW, PostQuitMessage, QS_INPUT, QS_POSTMESSAGE, RegisterClassExW, SetCursor,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE,
-        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-        HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, PM_REMOVE, SM_CXSCREEN,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
+        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
+        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        IDC_ARROW, IDC_HAND, IDC_IBEAM, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN,
         SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_ACTIVATE, WM_CHAR, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-        WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+        WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
-        WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_TIMER, WM_WINDOWPOSCHANGED,
-        WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
+        WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING,
+        WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const WM_TRAYICON: u32 = WM_APP + 42;
+    const TRAY_ICON_UID: u32 = 1;
+    const IDM_TRAY_SHOW: usize = 40001;
+    const IDM_TRAY_PLAY_PAUSE: usize = 40002;
+    const IDM_TRAY_PREV: usize = 40003;
+    const IDM_TRAY_NEXT: usize = 40004;
+    const IDM_TRAY_EXIT: usize = 40005;
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
     const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
@@ -243,10 +298,156 @@ mod win_app {
         force_mon_refresh: bool,
         /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
+        /// Set true when exiting via Tray menu "退出 AM Light" or confirmed close exit.
+        force_exit: bool,
+        tray_added: bool,
+        tray_icon: HICON,
+        taskbar_created_msg: u32,
+        last_tray_tooltip: String,
     }
 
     thread_local! {
         static WIN_CTX: RefCell<Option<WindowContext>> = const { RefCell::new(None) };
+    }
+
+    fn encode_wide_nul(text: &str) -> Vec<u16> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        wide
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: hicon,
+            szTip: crate::encode_tray_tip_utf16(tooltip),
+            ..Default::default()
+        };
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    }
+
+    unsafe fn update_tray_tooltip(hwnd: HWND, tooltip: &str) {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_TIP,
+            szTip: crate::encode_tray_tip_utf16(tooltip),
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn remove_tray_icon(hwnd: HWND) {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe fn restore_and_focus_window(hwnd: HWND) {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    ctx.ui.resume_from_minimize();
+                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                    ctx.dirty = true;
+                }
+            }
+        });
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+
+    unsafe fn show_tray_context_menu(hwnd: HWND) {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let lbl_show = encode_wide_nul(&crate::i18n::translate_ui_text("显示主窗口"));
+        let lbl_play = encode_wide_nul(&crate::i18n::translate_ui_text("播放 / 暂停"));
+        let lbl_prev = encode_wide_nul(&crate::i18n::translate_ui_text("上一首"));
+        let lbl_next = encode_wide_nul(&crate::i18n::translate_ui_text("下一首"));
+        let lbl_exit = encode_wide_nul(&crate::i18n::translate_ui_text("退出 AM Light"));
+
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_SHOW, PCWSTR(lbl_show.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PLAY_PAUSE, PCWSTR(lbl_play.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PREV, PCWSTR(lbl_prev.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_NEXT, PCWSTR(lbl_next.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_EXIT, PCWSTR(lbl_exit.as_ptr()));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            hmenu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+
+        match chosen {
+            IDM_TRAY_SHOW => restore_and_focus_window(hwnd),
+            IDM_TRAY_PLAY_PAUSE => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(UiAction::TogglePlayPause);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+            }
+            IDM_TRAY_PREV => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(UiAction::PrevTrack);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+            }
+            IDM_TRAY_NEXT => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(UiAction::NextTrack);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+            }
+            IDM_TRAY_EXIT => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.force_exit = true;
+                        }
+                    }
+                });
+                let _ = DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
     }
 
     fn dpi_scale_for_hwnd(hwnd: HWND) -> f32 {
@@ -934,7 +1135,13 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             if vk == VK_ESCAPE.0 {
-                                if ctx.ui.whats_new_modal.is_some() {
+                                if ctx.ui.close_prompt_open {
+                                    ctx.ui.execute_action(UiAction::ClosePromptCancel);
+                                    handled = true;
+                                } else if ctx.ui.show_output_device_popover {
+                                    ctx.ui.execute_action(UiAction::CloseOutputDevicePopover);
+                                    handled = true;
+                                } else if ctx.ui.whats_new_modal.is_some() {
                                     ctx.ui.execute_action(UiAction::DismissWhatsNewModal);
                                     handled = true;
                                 } else if ctx.ui.update_modal.is_some() {
@@ -957,6 +1164,9 @@ mod win_app {
                                 } else if ctx.ui.search_focused {
                                     ctx.ui.search_focused = false;
                                     ctx.ui.search_sel_anchor = None;
+                                    handled = true;
+                                } else if ctx.ui.has_nas_editor_focus() {
+                                    ctx.ui.blur_nas_editor();
                                     handled = true;
                                 } else if ctx.ui.minimal_mode
                                     && ctx.ui.minimal_nav_stack.len() > 1
@@ -1169,16 +1379,44 @@ mod win_app {
             windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
                 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
                 let hdrop = HDROP(wparam.0 as *mut c_void);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut audio_paths: Vec<std::path::PathBuf> = Vec::new();
+                let mut first_lyrics_path: Option<std::path::PathBuf> = None;
                 let mut path_buf = [0u16; 520];
-                let len = DragQueryFileW(hdrop, 0, Some(&mut path_buf));
-                if len > 0 {
-                    let path_str = String::from_utf16_lossy(&path_buf[..len as usize]);
-                    let path = std::path::PathBuf::from(path_str);
+                for i in 0..count.min(256) {
+                    let len = DragQueryFileW(hdrop, i, Some(&mut path_buf));
+                    if len > 0 {
+                        let path_str = String::from_utf16_lossy(&path_buf[..len as usize]);
+                        let path = std::path::PathBuf::from(path_str);
+                        let is_local_extra_audio = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "aac" | "mp4" | "ogg" | "opus" | "wma" | "m4b"
+                                )
+                            });
+                        if crate::am_import::is_supported_local_audio_path(&path)
+                            || is_local_extra_audio
+                        {
+                            audio_paths.push(path);
+                        } else if first_lyrics_path.is_none() {
+                            first_lyrics_path = Some(path);
+                        }
+                    }
+                }
+                if !audio_paths.is_empty() || first_lyrics_path.is_some() {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                if ctx.ui.import_lyrics_from_path(&path) {
+                                if !audio_paths.is_empty() {
+                                    ctx.ui.handle_dropped_audio_files(audio_paths);
                                     ctx.dirty = true;
+                                } else if let Some(ref lyr_p) = first_lyrics_path {
+                                    if ctx.ui.import_lyrics_from_path(lyr_p) {
+                                        ctx.dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -1188,11 +1426,107 @@ mod win_app {
                 LRESULT(0)
             }
 
-            WM_DESTROY => {
-                crate::logger::info("window", "WM_DESTROY received, shutting down");
+            WM_TRAYICON => {
+                let event = (lparam.0 as u32) & 0xFFFF;
+                match event {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        restore_and_focus_window(hwnd);
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        show_tray_context_menu(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_HIDE_WINDOW => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_FORCE_EXIT => {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            ctx.force_exit = true;
+                        }
+                    }
+                });
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_UPDATE_TOOLTIP => {
+                let mut tip_update: Option<String> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ctx.tray_added {
+                                let next_tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
+                                if next_tip != ctx.last_tray_tooltip {
+                                    ctx.last_tray_tooltip = next_tip.clone();
+                                    tip_update = Some(next_tip);
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some(tip) = tip_update {
+                    update_tray_tooltip(hwnd, &tip);
+                }
+                LRESULT(0)
+            }
+
+            WM_CLOSE => {
+                let mut decision: Option<CloseWindowAction> = None;
+                let mut already_forced = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ctx.force_exit {
+                                already_forced = true;
+                            } else {
+                                let d = ctx.ui.request_close_window_from_wm_close();
+                                if d == CloseWindowAction::Exit {
+                                    ctx.force_exit = true;
+                                } else if d == CloseWindowAction::Ask {
+                                    ctx.dirty = true;
+                                }
+                                decision = Some(d);
+                            }
+                        }
+                    }
+                });
+                if already_forced {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                match decision {
+                    Some(CloseWindowAction::Ask) => {
+                        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                            restore_and_focus_window(hwnd);
+                        } else {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    Some(CloseWindowAction::MinimizeToTray) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    Some(CloseWindowAction::Exit) | None => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_DESTROY => {
+                crate::logger::info("window", "WM_DESTROY received, shutting down");
+                remove_tray_icon(hwnd);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.tray_added = false;
                             ctx.ui.abort_background_tasks_on_exit();
                             ctx.ui.flush_pending_disk_writes_sync();
                         }
@@ -1201,11 +1535,35 @@ mod win_app {
                 crate::smtc::shutdown_publisher();
                 crate::native_player::stop_and_clear();
                 crate::web_am_player::shutdown();
+                crate::spotify_player::shutdown();
                 PostQuitMessage(0);
                 LRESULT(0)
             }
 
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let mut readd_info: Option<(HICON, String)> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(ctx) = borrow.as_ref() {
+                            if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+                                readd_info = Some((ctx.tray_icon, ctx.last_tray_tooltip.clone()));
+                            }
+                        }
+                    }
+                });
+                if let Some((hicon, tip)) = readd_info {
+                    let ok = add_tray_icon(hwnd, hicon, &tip);
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.tray_added = ok;
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 
@@ -1471,6 +1829,10 @@ mod win_app {
             ui.is_window_minimized = IsIconic(hwnd).as_bool();
             ui.start_startup_tasks();
 
+            let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let init_tray_tip = crate::format_tray_tooltip("");
+            let tray_added = add_tray_icon(hwnd, icon, &init_tray_tip);
+
             WIN_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(WindowContext {
                     renderer,
@@ -1484,6 +1846,11 @@ mod win_app {
                     monitor_hz: init_mon_hz,
                     force_mon_refresh: false,
                     saved_normal_window: None,
+                    force_exit: false,
+                    tray_added,
+                    tray_icon: icon,
+                    taskbar_created_msg,
+                    last_tray_tooltip: init_tray_tip,
                 });
             });
 
@@ -1506,7 +1873,7 @@ mod win_app {
             let mut running = true;
 
             while running {
-                let is_minimized = IsIconic(hwnd).as_bool();
+                let is_minimized = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
                 let mut animating = false;
 
                 WIN_CTX.with(|cell| {
@@ -1774,4 +2141,33 @@ mod win_app {
 pub fn run() {
     #[cfg(target_os = "windows")]
     win_app::run_native_app();
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::{encode_tray_tip_utf16, format_tray_tooltip};
+
+    #[test]
+    fn tray_tooltip_formatting_and_utf16_truncation_safety() {
+        assert_eq!(format_tray_tooltip(""), "AM Light");
+        assert_eq!(format_tray_tooltip("   "), "AM Light");
+        assert_eq!(format_tray_tooltip("晴天"), "AM Light - 晴天");
+
+        // 126 ASCII chars + 1 supplementary emoji (2 UTF-16 units) must stop at 126, never splitting the surrogate!
+        let boundary = format!("{}🎵", "a".repeat(126));
+        let encoded = encode_tray_tip_utf16(&boundary);
+        let nul_pos = encoded.iter().position(|&u| u == 0).expect("NUL terminator");
+        assert_eq!(nul_pos, 126);
+        assert_eq!(
+            String::from_utf16(&encoded[..nul_pos]).expect("valid UTF-16"),
+            "a".repeat(126)
+        );
+
+        // Long CJK title truncates cleanly at 127 UTF-16 code units + NUL
+        let long_cjk = format_tray_tooltip(&"星".repeat(200));
+        let encoded_cjk = encode_tray_tip_utf16(&long_cjk);
+        let nul_cjk = encoded_cjk.iter().position(|&u| u == 0).expect("NUL terminator");
+        assert_eq!(nul_cjk, 127);
+        assert!(String::from_utf16(&encoded_cjk[..nul_cjk]).is_ok());
+    }
 }

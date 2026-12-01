@@ -3292,6 +3292,99 @@ pub fn parse_any_lyrics_file(content: &str) -> Option<ParsedLyrics> {
     parse_lrc_lyrics(trimmed, None, "本地 LRC 歌词")
 }
 
+static LOCAL_TRACK_PATHS: Lazy<std::sync::RwLock<HashMap<String, std::path::PathBuf>>> =
+    Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
+
+/// Registers the backing filesystem path for a local/SMB track ID (e.g. `local:<hash>`)
+/// so `fetch_lyrics_with_pref_ex` can discover sibling `.ttml`/`.yrc`/`.lrc` sidecar files
+/// without coupling `lyrics.rs` to `local_media.rs`.
+pub fn register_local_track_path(track_id: &str, path: std::path::PathBuf) {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = LOCAL_TRACK_PATHS.write() {
+        map.insert(id.to_string(), path);
+    }
+}
+
+fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    LOCAL_TRACK_PATHS.read().ok()?.get(id).cloned()
+}
+
+fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Checks for sidecar `.ttml` / `.yrc` / `.lrc` lyric files sitting next to `audio_path`
+/// (e.g. `song.flac` -> `song.ttml` or `song.lrc`), preferring word-synced formats first.
+pub fn parse_sidecar_lyrics_for_audio_path(audio_path: &std::path::Path) -> Option<ParsedLyrics> {
+    const SIDECAR_EXTS: &[&str] = &["ttml", "yrc", "lrc"];
+    for ext in SIDECAR_EXTS {
+        let candidate = audio_path.with_extension(ext);
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let text = decode_sidecar_lyrics_bytes(&bytes);
+        if let Some(parsed) = parse_any_lyrics_file(&text) {
+            if !parsed.lines.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when a Bilibili audio track title/album clearly denotes ASMR, white noise,
+/// sleep aid, audiobook, or talk radio/podcast so fuzzy online music-lyrics lookup is skipped.
+pub fn is_non_music_bili_audio(title: &str, album: &str) -> bool {
+    const NON_MUSIC_CUES: &[&str] = &[
+        "asmr",
+        "白噪音",
+        "助眠",
+        "雨声",
+        "雨聲",
+        "掏耳朵",
+        "触发音",
+        "觸發音",
+        "有声书",
+        "有聲書",
+        "故事",
+        "电台",
+        "電台",
+        "播客",
+        "催眠",
+        "哄睡",
+        "无人声",
+        "無人聲",
+        "环境音",
+        "環境音",
+    ];
+    let combined = format!("{} {}", title.to_lowercase(), album.to_lowercase());
+    NON_MUSIC_CUES.iter().any(|cue| combined.contains(cue))
+}
+
 // ============================================================================
 // Multi-Source Async Fetcher (Apple Music TTML -> AMLL TTML -> NetEase YRC -> LRCLIB)
 // ============================================================================
@@ -3705,8 +3798,30 @@ pub async fn fetch_lyrics_with_pref_ex(
     // official Apple Music `/syllable-lyrics`, `AMLL`, or `NetEase YRC` word-by-word lyrics!
     let mut line_fallback: Option<ParsedLyrics> = None;
 
-    // Direct native-backend exact song ID fast-path (`ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC)
+    // Direct native-backend fast-paths:
+    // - `local:` / registered local path: check sibling `.ttml` / `.yrc` / `.lrc` sidecar files FIRST!
+    // - `bili:` with ASMR / white noise / podcast cues: skip noisy music-lyrics fuzzy search!
+    // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC
     if let Some(raw_aid) = adam_id.as_deref().map(str::trim) {
+        if pref == LyricsSourcePref::Auto {
+            if let Some(local_path) = lookup_local_track_path(raw_aid) {
+                let parsed_opt = tokio::task::spawn_blocking(move || {
+                    parse_sidecar_lyrics_for_audio_path(&local_path)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(parsed) = parsed_opt {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+            }
+            if raw_aid.starts_with("bili:") && is_non_music_bili_audio(&title, &album) {
+                return None;
+            }
+        }
         if raw_aid.starts_with("ne:") && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase) {
             if let Some(parsed) = crate::netease_api::fetch_lyrics_by_id(raw_aid, None).await {
                 if parsed.is_syllable_synced || pref == LyricsSourcePref::NetEase {
@@ -4648,4 +4763,54 @@ pub fn is_effectively_instrumental_or_empty(lyrics: Option<&ParsedLyrics>) -> bo
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod local_and_bili_lyrics_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_lyrics_reads_lrc_and_prefers_ttml_and_registers_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "am_light_sidecar_lyr_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let audio = dir.join("night_rain.flac");
+        let lrc = dir.join("night_rain.lrc");
+        let ttml = dir.join("night_rain.ttml");
+        let _ = std::fs::write(&audio, b"fLaC");
+        let _ = std::fs::write(&lrc, "[00:01.00]First line\n[00:05.00]Second line\n");
+
+        register_local_track_path("local:test_sidecar_01", audio.clone());
+        assert_eq!(
+            lookup_local_track_path("local:test_sidecar_01"),
+            Some(audio.clone())
+        );
+
+        let parsed_lrc =
+            parse_sidecar_lyrics_for_audio_path(&audio).expect("sidecar .lrc must parse");
+        assert_eq!(parsed_lrc.lines.len(), 2);
+        assert_eq!(parsed_lrc.lines[0].text, "First line");
+
+        // Adding a sibling `.ttml` should take precedence over `.lrc`
+        let sample_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:02.000">Hello </span><span begin="00:02.000" end="00:04.000">World</span></p></div></body></tt>"#;
+        let _ = std::fs::write(&ttml, sample_ttml);
+        let parsed_ttml =
+            parse_sidecar_lyrics_for_audio_path(&audio).expect("sidecar .ttml must parse");
+        assert!(parsed_ttml.is_syllable_synced);
+        assert!(parsed_ttml.source_name.contains("TTML"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bili_non_music_audio_filter_matches_asmr_and_allows_songs() {
+        assert!(is_non_music_bili_audio("【ASMR】超解压掏耳朵助眠触发音", ""));
+        assert!(is_non_music_bili_audio("雷雨白噪音 3小时无人声环境音", ""));
+        assert!(is_non_music_bili_audio("P1 第一章", "深夜电台睡前故事有声书"));
+        assert!(is_non_music_bili_audio("科技播客 Vol.42", ""));
+        assert!(!is_non_music_bili_audio("晴天", "周杰伦音乐合集"));
+        assert!(!is_non_music_bili_audio("稻香 (4K Hi-Res)", "音乐区热门"));
+    }
 }

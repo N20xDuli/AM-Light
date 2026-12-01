@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const AM_LIGHT_EXE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_am_light.exe"));
@@ -17,6 +18,12 @@ const APP_NAME: &str = "AM Light";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_PUBLISHER: &str = "AM Light";
 const UNINSTALL_KEY_SUB: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AMLight";
+const APPLE_MUSIC_MS_STORE_URI: &str = "ms-windows-store://pdp/?ProductId=9PFHDD62MXS1";
+const APPLE_MUSIC_MS_STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9PFHDD62MXS1";
+const APPLE_MUSIC_PKG_PREFIX: &str = "AppleInc.AppleMusicWin_";
+const APPMODEL_PACKAGES_SUBKEY: &str =
+    "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+const RECOMMENDED_AM_MIN_BRANCH: (u16, u16, u16, u16) = (1, 1792, 0, 0);
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -37,6 +44,7 @@ const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const ES_AUTOHSCROLL: u32 = 0x0000_0080;
 const SS_LEFT: u32 = 0x0000_0000;
+const SS_NOPREFIX: u32 = 0x0000_0080;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
@@ -66,9 +74,14 @@ const IDC_STATUS_LBL: usize = 1006;
 const IDC_INSTALL_BTN: usize = 1007;
 const IDC_CANCEL_BTN: usize = 1008;
 const IDC_CHK_AUTO_UPDATE: usize = 1009;
+const IDC_AM_NOTICE_LBL: usize = 1010;
+const IDC_OPEN_AM_STORE_BTN: usize = 1011;
 
 const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF; // 0x80000001u32 as i32 as isize
 const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+const KEY_READ: u32 = 0x0002_0019;
+const ERROR_MORE_DATA: i32 = 234;
+const ERROR_NO_MORE_ITEMS: i32 = 259;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
 
@@ -89,6 +102,7 @@ static H_STATUS_LBL: AtomicIsize = AtomicIsize::new(0);
 static H_INSTALL_BTN: AtomicIsize = AtomicIsize::new(0);
 static H_FONT_TITLE: AtomicIsize = AtomicIsize::new(0);
 static H_FONT_BODY: AtomicIsize = AtomicIsize::new(0);
+static GUI_AM_UPGRADE_NOTICE: OnceLock<Option<String>> = OnceLock::new();
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -324,6 +338,23 @@ extern "system" {
     ) -> i32;
     fn RegCloseKey(h_key: isize) -> i32;
     fn RegDeleteTreeW(h_key: isize, lp_sub_key: *const u16) -> i32;
+    fn RegOpenKeyExW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut isize,
+    ) -> i32;
+    fn RegEnumKeyExW(
+        h_key: isize,
+        dw_index: u32,
+        lp_name: *mut u16,
+        lpcch_name: *mut u32,
+        lp_reserved: *mut u32,
+        lp_class: *mut u16,
+        lpcch_class: *mut u32,
+        lpft_last_write_time: *mut c_void,
+    ) -> i32;
 }
 
 fn to_w(s: &str) -> Vec<u16> {
@@ -498,6 +529,169 @@ fn write_uninstall_registry(install_dir: &Path, target_exe: &Path, uninstaller_e
         set_dword("NoRepair", 1);
         let _ = RegCloseKey(h_key);
     }
+}
+
+fn parse_quad_version(s: &str) -> Option<(u16, u16, u16, u16)> {
+    let mut parts = s.trim().split('.');
+    let parse_part = |p: Option<&str>| -> Option<u16> {
+        let p = p?;
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u16>().ok()
+    };
+    let a = parse_part(parts.next())?;
+    let b = parse_part(parts.next())?;
+    let c = parse_part(parts.next())?;
+    let d = parse_part(parts.next())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, b, c, d))
+}
+
+fn format_quad_version(v: (u16, u16, u16, u16)) -> String {
+    format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)
+}
+
+fn parse_apple_music_package_version(key_name: &str) -> Option<(u16, u16, u16, u16)> {
+    let trimmed = key_name.trim();
+    if trimmed.len() <= APPLE_MUSIC_PKG_PREFIX.len()
+        || !trimmed
+            .get(..APPLE_MUSIC_PKG_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(APPLE_MUSIC_PKG_PREFIX))
+    {
+        return None;
+    }
+    let rest = &trimmed[APPLE_MUSIC_PKG_PREFIX.len()..];
+    let ver_str = rest.split('_').next()?;
+    parse_quad_version(ver_str)
+}
+
+fn detect_installed_apple_music_version() -> Option<(u16, u16, u16, u16)> {
+    unsafe {
+        let mut h_key: isize = 0;
+        let sub = to_w(APPMODEL_PACKAGES_SUBKEY);
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            KEY_READ,
+            &mut h_key,
+        );
+        if rc != 0 || h_key == 0 {
+            return None;
+        }
+        let mut best: Option<(u16, u16, u16, u16)> = None;
+        let mut index: u32 = 0;
+        let mut name_buf = [0u16; 512];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let enum_rc = RegEnumKeyExW(
+                h_key,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            if enum_rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            index += 1;
+            if enum_rc != 0 {
+                if enum_rc == ERROR_MORE_DATA {
+                    continue;
+                }
+                break;
+            }
+            let actual_len = (name_len as usize).min(name_buf.len());
+            let key_name = String::from_utf16_lossy(&name_buf[..actual_len]);
+            if let Some(ver) = parse_apple_music_package_version(&key_name) {
+                if best.is_none_or(|b| ver > b) {
+                    best = Some(ver);
+                }
+            }
+        }
+        let _ = RegCloseKey(h_key);
+        best
+    }
+}
+
+fn evaluate_apple_music_upgrade_notice(ver: Option<(u16, u16, u16, u16)>) -> Option<String> {
+    match ver {
+        Some(v) if v >= RECOMMENDED_AM_MIN_BRANCH => None,
+        Some(v) => Some(format!(
+            "建议升级 Apple Music：检测到旧版 {}（旧指令表分支）。虽保留兼容模式，但旧版 AMPLibraryAgent 维护调试成本高，强烈建议经 Microsoft Store 升级至 1.1792+ 最新版。",
+            format_quad_version(v)
+        )),
+        None => Some(
+            "提示：未检测到 Microsoft Store 版 Apple Music。若使用本地 Apple Music 后端，建议通过 Microsoft Store 安装 1.1792+ 最新版以获得完整兼容与最佳体验。"
+                .to_string(),
+        ),
+    }
+}
+
+fn build_install_complete_message(
+    version: &str,
+    install_dir: &Path,
+    am_ver: Option<(u16, u16, u16, u16)>,
+) -> String {
+    let mut msg = format!(
+        "AM Light v{} 已成功安装到：\n{}",
+        version,
+        install_dir.display()
+    );
+    if evaluate_apple_music_upgrade_notice(am_ver).is_some() {
+        match am_ver {
+            Some(v) => {
+                msg.push_str(&format!(
+                    "\n\n提示：当前 Apple Music（{}）低于 1.1792+ 分支，建议通过 Microsoft Store 更新至最新版。",
+                    format_quad_version(v)
+                ));
+            }
+            None => {
+                msg.push_str(
+                    "\n\n提示：未检测到 Microsoft Store 版 Apple Music，若使用本地后端建议前往商店安装 1.1792+ 最新版。",
+                );
+            }
+        }
+    }
+    msg
+}
+
+fn format_install_summary_text(
+    app_version: &str,
+    install_dir: &Path,
+    am_ver: Option<(u16, u16, u16, u16)>,
+) -> String {
+    let mut out = format!(
+        "AM Light v{app_version}\nInstallDir: {}\nAppleMusicVersion: {}\n",
+        install_dir.display(),
+        am_ver
+            .map(format_quad_version)
+            .unwrap_or_else(|| "not detected".to_string()),
+    );
+    if let Some(notice) = evaluate_apple_music_upgrade_notice(am_ver) {
+        out.push_str("AppleMusicUpgradeNotice: ");
+        out.push_str(&notice);
+        out.push('\n');
+        out.push_str("AppleMusicStoreUri: ");
+        out.push_str(APPLE_MUSIC_MS_STORE_URI);
+        out.push('\n');
+    }
+    out
+}
+
+fn write_install_summary_txt(
+    install_dir: &Path,
+    app_version: &str,
+    am_ver: Option<(u16, u16, u16, u16)>,
+) {
+    let summary = format_install_summary_text(app_version, install_dir, am_ver);
+    let _ = write_file_atomic(&install_dir.join("install-summary.txt"), summary.as_bytes());
 }
 
 fn ensure_medium_integrity(dir: &Path) {
@@ -1093,7 +1287,9 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
         persist_auto_update_pref(auto_upd);
     }
     if opts.write_summary {
+        let am_ver = detect_installed_apple_music_version();
         write_post_update_summary(APP_VERSION, &embedded_changelog_summary(APP_VERSION));
+        write_install_summary_txt(&opts.dir, APP_VERSION, am_ver);
     }
 
     if opts.launch_after {
@@ -1261,6 +1457,8 @@ fn perform_silent_update(
         summary_notes = embedded_changelog_summary(APP_VERSION);
     }
     write_post_update_summary(APP_VERSION, &summary_notes);
+    let am_ver = detect_installed_apple_music_version();
+    write_install_summary_txt(target_dir, APP_VERSION, am_ver);
 
     if launch_after {
         let _ = std::process::Command::new(&target_exe)
@@ -1286,7 +1484,12 @@ fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
         }
     }
 
-    for fname in ["AM-Light.exe", "amp_proxy.dll", "settings.json"] {
+    for fname in [
+        "AM-Light.exe",
+        "amp_proxy.dll",
+        "settings.json",
+        "install-summary.txt",
+    ] {
         let p = dir.join(fname);
         if p.exists() {
             let _ = fs::remove_file(&p);
@@ -1472,23 +1675,51 @@ unsafe extern "system" fn setup_wnd_proc(
             SendMessageW(h_chk_u, BM_SETCHECK, auto_upd_init, 0);
             H_CHK_AUTO_UPDATE.store(h_chk_u as isize, Ordering::Release);
 
+            let upgrade_notice = GUI_AM_UPGRADE_NOTICE.get().and_then(|n| n.as_deref());
+            let y_off = if let Some(notice) = upgrade_notice {
+                let h_notice = CreateWindowExW(
+                    0,
+                    cls_static.as_ptr(),
+                    to_w(notice).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                    px(24), px(266), px(448), px(64),
+                    hwnd, IDC_AM_NOTICE_LBL as *mut c_void, hinst, null_mut(),
+                );
+                set_font_all(h_notice, f_body);
+                72
+            } else {
+                0
+            };
+
             let h_stat = CreateWindowExW(
                 0,
                 cls_static.as_ptr(),
                 to_w("准备就绪，将安装到用户本地目录（无需管理员权限）。").as_ptr(),
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
-                px(24), px(272), px(448), px(20),
+                px(24), px(272 + y_off), px(448), px(20),
                 hwnd, IDC_STATUS_LBL as *mut c_void, hinst, null_mut(),
             );
             set_font_all(h_stat, f_body);
             H_STATUS_LBL.store(h_stat as isize, Ordering::Release);
+
+            if upgrade_notice.is_some() {
+                let h_store = CreateWindowExW(
+                    0,
+                    cls_btn.as_ptr(),
+                    to_w("前往商店更新 Apple Music").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                    px(24), px(302 + y_off), px(208), px(32),
+                    hwnd, IDC_OPEN_AM_STORE_BTN as *mut c_void, hinst, null_mut(),
+                );
+                set_font_all(h_store, f_body);
+            }
 
             let h_inst = CreateWindowExW(
                 0,
                 cls_btn.as_ptr(),
                 to_w("立即安装").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                px(272), px(302), px(96), px(32),
+                px(272), px(302 + y_off), px(96), px(32),
                 hwnd, IDC_INSTALL_BTN as *mut c_void, hinst, null_mut(),
             );
             set_font_all(h_inst, f_body);
@@ -1499,7 +1730,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 cls_btn.as_ptr(),
                 to_w("取消").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                px(376), px(302), px(96), px(32),
+                px(376), px(302 + y_off), px(96), px(32),
                 hwnd, IDC_CANCEL_BTN as *mut c_void, hinst, null_mut(),
             );
             set_font_all(h_cancel, f_body);
@@ -1585,14 +1816,12 @@ unsafe extern "system" fn setup_wnd_proc(
                     match perform_install(&opts) {
                         Ok(_) => {
                             let _ = SetWindowTextW(h_stat, to_w("安装成功！").as_ptr());
+                            let am_ver = detect_installed_apple_music_version();
+                            let complete_msg =
+                                build_install_complete_message(APP_VERSION, &opts.dir, am_ver);
                             MessageBoxW(
                                 hwnd,
-                                to_w(&format!(
-                                    "AM Light v{} 已成功安装到：\n{}",
-                                    APP_VERSION,
-                                    opts.dir.display()
-                                ))
-                                .as_ptr(),
+                                to_w(&complete_msg).as_ptr(),
                                 to_w("安装完成").as_ptr(),
                                 MB_OK | MB_ICONINFORMATION,
                             );
@@ -1608,6 +1837,30 @@ unsafe extern "system" fn setup_wnd_proc(
                                 MB_OK | MB_ICONERROR,
                             );
                         }
+                    }
+                    0
+                }
+                IDC_OPEN_AM_STORE_BTN => {
+                    let verb = to_w("open");
+                    let uri = to_w(APPLE_MUSIC_MS_STORE_URI);
+                    let ret = ShellExecuteW(
+                        hwnd,
+                        verb.as_ptr(),
+                        uri.as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                    if ret <= 32 {
+                        let fallback = to_w(APPLE_MUSIC_MS_STORE_WEB_URL);
+                        let _ = ShellExecuteW(
+                            hwnd,
+                            verb.as_ptr(),
+                            fallback.as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOWNORMAL,
+                        );
                     }
                     0
                 }
@@ -1668,9 +1921,15 @@ fn run_gui_installer() {
             return;
         }
 
+        let has_upgrade_notice = GUI_AM_UPGRADE_NOTICE
+            .get_or_init(|| {
+                evaluate_apple_music_upgrade_notice(detect_installed_apple_music_version())
+            })
+            .is_some();
+
         let sc = dpi_scale();
         let win_w = (508.0 * sc).round() as i32;
-        let win_h = (386.0 * sc).round() as i32;
+        let win_h = ((if has_upgrade_notice { 458.0 } else { 386.0 }) * sc).round() as i32;
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
         let pos_x = ((scr_w - win_w) / 2).max(20);
@@ -1877,5 +2136,117 @@ mod tests {
             cmdline,
             r#"--silent-update --elevated --target-dir "C:\Program Files\AM-Light\\""#
         );
+    }
+
+    #[test]
+    fn parse_quad_version_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_quad_version("1.1792.39942.0"), Some((1, 1792, 39942, 0)));
+        assert_eq!(parse_quad_version(" 1.1792.0.0 "), Some((1, 1792, 0, 0)));
+        assert_eq!(parse_quad_version("0.0.0.0"), Some((0, 0, 0, 0)));
+        assert_eq!(parse_quad_version("65535.1.2.3"), Some((65535, 1, 2, 3)));
+
+        assert_eq!(parse_quad_version(""), None);
+        assert_eq!(parse_quad_version("1.1792.0"), None);
+        assert_eq!(parse_quad_version("1.1792.0.0.1"), None);
+        assert_eq!(parse_quad_version("1.70000.0.0"), None);
+        assert_eq!(parse_quad_version("1.1792.x.0"), None);
+        assert_eq!(parse_quad_version("+1.1792.0.0"), None);
+        assert_eq!(parse_quad_version("1.-1.0.0"), None);
+    }
+
+    #[test]
+    fn parse_apple_music_package_version_extracts_msix_quad_version() {
+        assert_eq!(
+            parse_apple_music_package_version(
+                "AppleInc.AppleMusicWin_1.1792.39942.0_x64__nzyj5cx40ttqa"
+            ),
+            Some((1, 1792, 39942, 0))
+        );
+        assert_eq!(
+            parse_apple_music_package_version(
+                "appleinc.applemusicwin_1.1536.28741.0_x64__nzyj5cx40ttqa"
+            ),
+            Some((1, 1536, 28741, 0))
+        );
+        assert_eq!(
+            parse_apple_music_package_version(
+                "AppleInc.AppleTVWin_1.1792.39942.0_x64__nzyj5cx40ttqa"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_apple_music_package_version("AppleInc.AppleMusicWin_nzyj5cx40ttqa"),
+            None
+        );
+        assert_eq!(
+            parse_apple_music_package_version("AppleInc.AppleMusicWin_1.1792.bad_x64"),
+            None
+        );
+        assert_eq!(parse_apple_music_package_version("中文测试"), None);
+    }
+
+    #[test]
+    fn evaluate_apple_music_upgrade_notice_respects_1_1792_branch_threshold() {
+        // Below 1.1792.0.0 -> outdated notice
+        let old = evaluate_apple_music_upgrade_notice(Some((1, 1536, 28741, 0)))
+            .expect("pre-1.1792 version should emit upgrade notice");
+        assert!(old.contains("1.1536.28741.0"));
+        assert!(old.contains("1.1792+"));
+        assert!(old.contains("Microsoft Store"));
+
+        let just_below = evaluate_apple_music_upgrade_notice(Some((1, 1791, 65535, 65535)))
+            .expect("1.1791.x should emit upgrade notice");
+        assert!(just_below.contains("1.1791.65535.65535"));
+
+        // At and above 1.1792.0.0 -> no warning
+        assert_eq!(evaluate_apple_music_upgrade_notice(Some((1, 1792, 0, 0))), None);
+        assert_eq!(
+            evaluate_apple_music_upgrade_notice(Some((1, 1792, 39942, 0))),
+            None
+        );
+        assert_eq!(evaluate_apple_music_upgrade_notice(Some((2, 0, 0, 0))), None);
+
+        // Missing -> install recommendation
+        let missing = evaluate_apple_music_upgrade_notice(None)
+            .expect("missing Apple Music should emit install notice");
+        assert!(missing.contains("未检测到"));
+        assert!(missing.contains("Microsoft Store"));
+        assert!(missing.contains("1.1792+"));
+    }
+
+    #[test]
+    fn install_complete_message_and_summary_reflect_apple_music_status() {
+        let dir = Path::new(r"C:\Users\Test\AppData\Local\Programs\AM-Light");
+
+        let ok_msg = build_install_complete_message("0.2.13", dir, Some((1, 1792, 39942, 0)));
+        assert!(!ok_msg.contains("1.1792+"));
+        let ok_sum = format_install_summary_text("0.2.13", dir, Some((1, 1792, 39942, 0)));
+        assert!(ok_sum.contains("AppleMusicVersion: 1.1792.39942.0"));
+        assert!(!ok_sum.contains("AppleMusicUpgradeNotice:"));
+
+        let old_msg = build_install_complete_message("0.2.13", dir, Some((1, 1536, 28741, 0)));
+        assert!(old_msg.contains("1.1536.28741.0"));
+        assert!(old_msg.contains("1.1792+"));
+        let old_sum = format_install_summary_text("0.2.13", dir, Some((1, 1536, 28741, 0)));
+        assert!(old_sum.contains("AppleMusicVersion: 1.1536.28741.0"));
+        assert!(old_sum.contains("AppleMusicUpgradeNotice:"));
+        assert!(old_sum.contains(APPLE_MUSIC_MS_STORE_URI));
+
+        let none_msg = build_install_complete_message("0.2.13", dir, None);
+        assert!(none_msg.contains("未检测到"));
+        assert!(none_msg.contains("1.1792+"));
+        let none_sum = format_install_summary_text("0.2.13", dir, None);
+        assert!(none_sum.contains("AppleMusicVersion: not detected"));
+        assert!(none_sum.contains("AppleMusicUpgradeNotice:"));
+        assert!(none_sum.contains(APPLE_MUSIC_MS_STORE_URI));
+    }
+
+    #[test]
+    fn detect_installed_apple_music_version_round_trips_if_present() {
+        let detected = detect_installed_apple_music_version();
+        println!("detected Apple Music version: {:?}", detected);
+        if let Some(ver) = detected {
+            assert_eq!(parse_quad_version(&format_quad_version(ver)), Some(ver));
+        }
     }
 }

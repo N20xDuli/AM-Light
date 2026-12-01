@@ -1648,6 +1648,7 @@ pub async fn resolve_song_stream(
                     quality_label: qlabel.to_string(),
                     nominal_bitrate_kbps: kbps,
                     is_trial: false,
+                    ..Default::default()
                 });
             }
         }
@@ -1688,6 +1689,7 @@ pub async fn resolve_song_stream(
                 quality_label: "M4A 标准".to_string(),
                 nominal_bitrate_kbps: 96,
                 is_trial: false,
+                ..Default::default()
             });
         }
     }

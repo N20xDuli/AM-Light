@@ -1169,15 +1169,34 @@ pub fn launch_installer_silent_now(
 
 pub fn embedded_changelog_summary(version: &str) -> String {
     let ver = normalize_version(version);
-    format!(
-        "AM Light v{ver} 更新概要 / What's New:\n\
-         • 新增极简模式（侧栏宽度正方形窗口、发现/资料库/播放列表分组下钻与底部播放栏，Ctrl+M 切换）\n\
-         • 歌词上浮距离支持三档调节（轻柔 / 适中 / 明显），重构 TTML 原生多音节强调与英文长词微飘动效\n\
-         • 优化中/日/韩歌词字重、字号与抗锯齿，中文波浪动效更克制；歌词页失焦保持动态封面，长曲名边缘渐变滚动\n\
-         • 新增自适应性能策略（硬件负载与内存压力分级保护）及 D2D 离屏脏区稳定性修复\n\
-         • 跨平台歌单迁移升级 6 路并发加速匹配（支持即时中止），QQ 音乐歌单分页同步上限提升至 5,000 首\n\
-         • 新增启动自动检查更新、后台静默更新安装及更新概要提示"
-    )
+    match ver.as_str() {
+        "0.2.13" => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             • 新增极简模式（侧栏宽度正方形窗口、发现/资料库/播放列表分组下钻与底部播放栏，Ctrl+M 切换）\n\
+             • 歌词上浮距离支持三档调节（轻柔 / 适中 / 明显），重构 TTML 原生多音节强调与英文长词微飘动效\n\
+             • 优化中/日/韩歌词字重、字号与抗锯齿，中文波浪动效更克制；歌词页失焦保持动态封面，长曲名边缘渐变滚动\n\
+             • 新增自适应性能策略（硬件负载与内存压力分级保护）及 D2D 离屏脏区稳定性修复\n\
+             • 跨平台歌单迁移升级 6 路并发加速匹配（支持即时中止），QQ 音乐歌单分页同步上限提升至 5,000 首\n\
+             • 新增启动自动检查更新、后台静默更新安装及更新概要提示"
+        ),
+        "0.2.14" | _ => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【已修复 Bug】\n\
+             • 修复 Live 曲目动态封面串为正式专辑动态封面的问题（Issue #2）\n\
+             • 歌手主页补全 5 大官方发行视图（专辑 / EP 与单曲 / 现场专辑 / 合辑 / 精选集）\n\
+             • 全面适配新版 AMPLibraryAgent 1.1792+ 命令表兼容与启动/错播检测\n\
+             • 修复自传 iCloud 曲目播放、混合歌单双向切歌及云端上传检测多项问题\n\
+             • 修复网易云音乐私人 FM 仅 3 首限制，支持自动无限续播\n\
+             【新增功能】\n\
+             • 新增本地硬盘与 NAS 原生播放器（支持 SMB 共享 / WebDAV / Subsonic / Navidrome）\n\
+             • 新增 B 站纯音频流播放器与定时关闭功能，适合 ASMR / 白噪音 / 故事电台\n\
+             • 新增 Windows 系统托盘图标与首次关闭窗口询问（最小化到托盘或直接退出）\n\
+             • 音频输出设备升级为悬浮选择窗，新增「跟随系统默认」动态切换\n\
+             • 网易云音乐新增「心动模式」一键开启，顶部「一起听」双人图标优化并在歌词页自动隐藏\n\
+             【实验性 / 测试功能说明】\n\
+             • 「多源上传资料库 / 虚拟歌单」与「Spotify 播放引擎（内置 Edge Widevine）」目前均为测试/实验性功能，可能存在较多 Bug，欢迎提交 Issue 反馈！"
+        ),
+    }
 }
 
 /// Consumes `just_updated_summary.json` if present (and matching or newer than `current_version`),
@@ -1248,5 +1267,33 @@ pub fn load_and_consume_post_update_summary(
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_changelog_summary_v0214_covers_key_features() {
+        let s14 = embedded_changelog_summary("v0.2.14");
+        assert!(s14.contains("v0.2.14"));
+        assert!(s14.contains("已修复 Bug"));
+        assert!(s14.contains("Issue #2"));
+        assert!(s14.contains("系统托盘"));
+        assert!(s14.contains("跟随系统默认"));
+        assert!(s14.contains("心动模式"));
+        assert!(s14.contains("私人 FM"));
+        assert!(s14.contains("一起听"));
+        assert!(s14.contains("AMPLibraryAgent"));
+        assert!(s14.contains("NAS"));
+        assert!(s14.contains("多源上传资料库"));
+        assert!(s14.contains("Spotify"));
+        assert!(s14.contains("实验性"));
+        assert!(s14.contains("Bug"));
+
+        let s13 = embedded_changelog_summary("0.2.13");
+        assert!(s13.contains("v0.2.13"));
+        assert!(s13.contains("极简模式"));
     }
 }

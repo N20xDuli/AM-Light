@@ -2539,10 +2539,98 @@ static INSPECTOR_PAUSED: AtomicBool = AtomicBool::new(false);
 static AUTO_RESET_SILENCE: AtomicBool = AtomicBool::new(true);
 static FORCE_REBIND_CAPTURE: AtomicBool = AtomicBool::new(false);
 static CAPTURE_TARGET_OVERRIDE: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+static PREFERRED_OUTPUT_DEVICE_ID: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+static OUTPUT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static WAKE_COND: Lazy<(Mutex<bool>, Condvar)> = Lazy::new(|| (Mutex::new(false), Condvar::new()));
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 
+/// Sentinel output device ID representing "Follow Windows system default audio output device".
+pub const FOLLOW_SYSTEM_DEFAULT_DEVICE_ID: &str = "__system_default__";
+
 pub const WM_APP_AUDIO_WAKE: u32 = 0x8000 + 41;
+
+/// Returns `true` when `device_id` represents "Follow System Default" output mode
+/// (`""` or `FOLLOW_SYSTEM_DEFAULT_DEVICE_ID`).
+pub fn is_follow_system_default_device_id(device_id: &str) -> bool {
+    let trimmed = device_id.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID)
+}
+
+/// Sets the preferred audio output device ID for AM-Light.
+/// - `None` (or `Some("")` / `Some(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID)`): follow Windows OS default dynamically.
+/// - `Some(id)`: pin preferred output to a specific WASAPI endpoint ID.
+/// Bumps `output_device_epoch()` and signals the loopback visualizer to rebind when changed.
+pub fn set_preferred_output_device_id(device_id: Option<String>) {
+    let normalized = device_id.and_then(|s| {
+        let t = s.trim();
+        if is_follow_system_default_device_id(t) {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+    let changed = if let Ok(mut g) = PREFERRED_OUTPUT_DEVICE_ID.write() {
+        if *g != normalized {
+            *g = normalized;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        INSPECTOR_RESET.store(true, Ordering::Release);
+        FORCE_REBIND_CAPTURE.store(true, Ordering::Release);
+        notify_worker_wake();
+    }
+}
+
+/// Returns the currently pinned output device ID, or `None` when in "Follow System Default" mode.
+pub fn get_preferred_output_device_id() -> Option<String> {
+    PREFERRED_OUTPUT_DEVICE_ID
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// Returns `true` when AM-Light is currently in "Follow System Default" output mode.
+pub fn is_following_system_default_output() -> bool {
+    get_preferred_output_device_id().is_none()
+}
+
+/// Monotonically increasing counter bumped whenever preferred output device, PolicyConfig default
+/// routing, or observed Windows OS default audio device changes.
+pub fn output_device_epoch() -> u64 {
+    OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Switches AM-Light into "Follow System Default" mode without overriding Windows's OS default
+/// audio endpoint. Clears any preferred output pin and capture override, forces WASAPI loopback
+/// and native render rebind to the current Windows OS default endpoint, and returns the fresh device list.
+pub fn apply_follow_system_default_output() -> Result<Vec<AudioOutputDevice>, String> {
+    if let Ok(mut g) = PREFERRED_OUTPUT_DEVICE_ID.write() {
+        *g = None;
+    }
+    if let Ok(mut g) = CAPTURE_TARGET_OVERRIDE.write() {
+        *g = None;
+    }
+    OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    INSPECTOR_RESET.store(true, Ordering::Release);
+    FORCE_REBIND_CAPTURE.store(true, Ordering::Release);
+    notify_worker_wake();
+    list_output_devices()
+}
+
+#[cfg(target_os = "windows")]
+fn effective_capture_target_id() -> Option<String> {
+    CAPTURE_TARGET_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(get_preferred_output_device_id)
+}
 
 pub fn register_wake_hwnd(hwnd_val: usize) {
     WAKE_HWND.store(hwnd_val, Ordering::Release);
@@ -3406,6 +3494,108 @@ mod win {
         }
     }
 
+    unsafe fn read_system_default_device_id_on_enumerator(
+        enumerator: *mut c_void,
+    ) -> Option<String> {
+        let e_vtbl = *(enumerator as *const *const *const c_void);
+        let get_default: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(4)));
+        let mut def_dev: *mut c_void = null_mut();
+        if get_default(enumerator, 0, 1, &mut def_dev) < 0 || def_dev.is_null() {
+            def_dev = null_mut();
+            if get_default(enumerator, 0, 0, &mut def_dev) < 0 || def_dev.is_null() {
+                return None;
+            }
+        }
+        let id = read_device_id(def_dev);
+        release_com(def_dev);
+        if id.is_empty() {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
+    unsafe fn get_system_default_audio_device_id() -> Option<String> {
+        let mut enumerator: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR,
+            null_mut(),
+            0x17,
+            &IID_IMMDEVICE_ENUMERATOR,
+            &mut enumerator,
+        ) < 0
+            || enumerator.is_null()
+        {
+            return None;
+        }
+        let id = read_system_default_device_id_on_enumerator(enumerator);
+        release_com(enumerator);
+        id
+    }
+
+    /// Returns the current Windows OS default audio render device ID/name and format (if any).
+    pub fn get_system_default_audio_device() -> Option<AudioOutputDevice> {
+        unsafe {
+            let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
+            let _ = crate::am_agent::init_process_com_security();
+            let mut enumerator: *mut c_void = null_mut();
+            if CoCreateInstance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                null_mut(),
+                0x17,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enumerator,
+            ) < 0
+                || enumerator.is_null()
+            {
+                return None;
+            }
+            let e_vtbl = *(enumerator as *const *const *const c_void);
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(4)));
+            let mut def_dev: *mut c_void = null_mut();
+            if get_default(enumerator, 0, 1, &mut def_dev) < 0 || def_dev.is_null() {
+                def_dev = null_mut();
+                if get_default(enumerator, 0, 0, &mut def_dev) < 0 || def_dev.is_null() {
+                    release_com(enumerator);
+                    return None;
+                }
+            }
+            let id = read_device_id(def_dev);
+            let name = read_device_friendly_name(def_dev);
+            let (sr, bits, ch, is_float) = read_device_mix_format(def_dev);
+            let spatial_audio_active = read_device_spatial_support(def_dev, ch);
+            release_com(def_dev);
+            release_com(enumerator);
+            if id.is_empty() && name.is_empty() {
+                return None;
+            }
+            Some(AudioOutputDevice {
+                id,
+                name,
+                is_default: true,
+                sample_rate: sr,
+                bit_depth: bits,
+                channels: ch,
+                format_tag: if is_float {
+                    "IEEE Float".to_string()
+                } else {
+                    "PCM".to_string()
+                },
+                spatial_audio_active,
+            })
+        }
+    }
+
     pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
@@ -3423,12 +3613,6 @@ mod win {
             }
 
             let e_vtbl = *(enumerator as *const *const *const c_void);
-            let get_default: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                *mut *mut c_void,
-            ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(4)));
             let enum_eps: unsafe extern "system" fn(
                 *mut c_void,
                 u32,
@@ -3436,12 +3620,7 @@ mod win {
                 *mut *mut c_void,
             ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(3)));
 
-            let mut def_dev: *mut c_void = null_mut();
-            let mut default_id = String::new();
-            if get_default(enumerator, 0, 1, &mut def_dev) >= 0 && !def_dev.is_null() {
-                default_id = read_device_id(def_dev);
-                release_com(def_dev);
-            }
+            let default_id = read_system_default_device_id_on_enumerator(enumerator).unwrap_or_default();
 
             let mut collection: *mut c_void = null_mut();
             let hr_list = enum_eps(enumerator, 0, 1, &mut collection);
@@ -3494,6 +3673,9 @@ mod win {
 
     pub fn set_output_device(device_id: &str) -> Result<Vec<AudioOutputDevice>, String> {
         let trimmed = device_id.trim();
+        if trimmed.eq_ignore_ascii_case(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID) {
+            return apply_follow_system_default_output();
+        }
         if trimmed.is_empty() {
             return Err("设备 ID 不能为空".to_string());
         }
@@ -3537,6 +3719,7 @@ mod win {
             }
         }
 
+        OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
         INSPECTOR_RESET.store(true, Ordering::Release);
         FORCE_REBIND_CAPTURE.store(true, Ordering::Release);
         notify_worker_wake();
@@ -3879,14 +4062,17 @@ mod win {
             ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(5)));
 
             let mut dev: *mut c_void = null_mut();
-            if let Some(oid) = override_id.filter(|s| !s.is_empty()) {
+            if let Some(oid) = override_id.filter(|s| !is_follow_system_default_device_id(s)) {
                 let mut wide: Vec<u16> = oid.encode_utf16().collect();
                 wide.push(0);
                 let _ = get_device(enumerator, wide.as_ptr(), &mut dev);
             }
             if dev.is_null() && (get_default(enumerator, 0, 1, &mut dev) < 0 || dev.is_null()) {
-                release_com(enumerator);
-                return None;
+                dev = null_mut();
+                if get_default(enumerator, 0, 0, &mut dev) < 0 || dev.is_null() {
+                    release_com(enumerator);
+                    return None;
+                }
             }
             release_com(enumerator);
 
@@ -4124,37 +4310,31 @@ mod win {
                         }
                     }
 
-                    if last_dev_check.elapsed() > Duration::from_millis(2500) {
+                    if last_dev_check.elapsed() > Duration::from_millis(1000) {
                         last_dev_check = Instant::now();
-                        let ovr = CAPTURE_TARGET_OVERRIDE
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone());
+                        let ovr = effective_capture_target_id();
                         if let Some(ref cur) = cap {
                             if let Some(ref oid) = ovr {
                                 if &cur.dev_id != oid {
                                     if let Some(old) = cap.take() {
                                         old.close();
                                     }
+                                    INSPECTOR_RESET.store(true, Ordering::Release);
                                 }
-                            } else if let Ok(devs) = list_output_devices() {
-                                if let Some(def) = devs.iter().find(|d| d.is_default) {
-                                    if def.id != cur.dev_id {
-                                        if let Some(old) = cap.take() {
-                                            old.close();
-                                        }
-                                        INSPECTOR_RESET.store(true, Ordering::Release);
+                            } else if let Some(def_id) = get_system_default_audio_device_id() {
+                                if def_id != cur.dev_id {
+                                    if let Some(old) = cap.take() {
+                                        old.close();
                                     }
+                                    OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                                    INSPECTOR_RESET.store(true, Ordering::Release);
                                 }
                             }
                         }
                     }
 
                     if cap.is_none() {
-                        let ovr = CAPTURE_TARGET_OVERRIDE
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone());
+                        let ovr = effective_capture_target_id();
                         cap = LoopbackCapture::open_target(ovr.as_deref());
                         if let Some(ref c) = cap {
                             accum = ForensicAccumulator::new(c.sample_rate);
@@ -4555,10 +4735,19 @@ mod win {
     pub fn is_default_endpoint_spatial_ready() -> bool {
         true
     }
+    pub fn get_system_default_audio_device() -> Option<AudioOutputDevice> {
+        None
+    }
     pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
         Ok(Vec::new())
     }
-    pub fn set_output_device(_device_id: &str) -> Result<Vec<AudioOutputDevice>, String> {
+    pub fn set_output_device(device_id: &str) -> Result<Vec<AudioOutputDevice>, String> {
+        if device_id
+            .trim()
+            .eq_ignore_ascii_case(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID)
+        {
+            return apply_follow_system_default_output();
+        }
         Err("仅支持 Windows 平台".to_string())
     }
     pub fn ensure_loopback_worker() {}
@@ -4566,8 +4755,8 @@ mod win {
 }
 
 pub use win::{
-    ensure_loopback_worker, is_default_endpoint_spatial_ready, list_output_devices,
-    set_output_device, wake_registered_ui_window,
+    ensure_loopback_worker, get_system_default_audio_device, is_default_endpoint_spatial_ready,
+    list_output_devices, set_output_device, wake_registered_ui_window,
 };
 
 #[doc(hidden)]
@@ -4673,5 +4862,48 @@ pub fn feed_synthetic_stereo_for_capture(
             fs.clip_count = 0;
             fs.analyzed_frames = accum.analyzed_frames;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follow_system_default_device_state_and_epoch() {
+        assert_eq!(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID, "__system_default__");
+        assert!(is_follow_system_default_device_id(""));
+        assert!(is_follow_system_default_device_id("  "));
+        assert!(is_follow_system_default_device_id(
+            FOLLOW_SYSTEM_DEFAULT_DEVICE_ID
+        ));
+        assert!(is_follow_system_default_device_id("__SYSTEM_DEFAULT__"));
+        assert!(!is_follow_system_default_device_id("{0.0.0.00000000}.{abc}"));
+
+        // Start clean
+        set_preferred_output_device_id(None);
+        assert!(is_following_system_default_output());
+        assert_eq!(get_preferred_output_device_id(), None);
+        let ep0 = output_device_epoch();
+
+        // Pin specific device
+        set_preferred_output_device_id(Some("{0.0.0.00000000}.{test-dac}".to_string()));
+        assert!(!is_following_system_default_output());
+        assert_eq!(
+            get_preferred_output_device_id().as_deref(),
+            Some("{0.0.0.00000000}.{test-dac}")
+        );
+        let ep1 = output_device_epoch();
+        assert!(ep1 > ep0, "pinning a device must bump output_device_epoch");
+
+        // Idempotent set does not spuriously bump epoch
+        set_preferred_output_device_id(Some("{0.0.0.00000000}.{test-dac}".to_string()));
+        assert_eq!(output_device_epoch(), ep1);
+
+        // Sentinel switches back to Follow System Default and bumps epoch
+        set_preferred_output_device_id(Some(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID.to_string()));
+        assert!(is_following_system_default_output());
+        assert_eq!(get_preferred_output_device_id(), None);
+        assert!(output_device_epoch() > ep1);
     }
 }

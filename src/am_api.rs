@@ -250,6 +250,108 @@ pub fn artwork_canonical_stem(url: &str) -> String {
     artwork_canonical_stem_ref(url).to_string()
 }
 
+static ARTWORK_AUTH_HEADERS: Lazy<std::sync::RwLock<Vec<(String, String, String)>>> =
+    Lazy::new(|| std::sync::RwLock::new(Vec::new()));
+
+/// Registers an HTTP auth/custom header for artwork URLs matching `url_prefix` (e.g. WebDAV Basic Auth).
+/// Deduplicates by `(url_prefix, header_name)` case-insensitively on header name so credential updates replace cleanly.
+pub fn register_artwork_auth_header(url_prefix: &str, header_name: &str, header_value: &str) {
+    let prefix = url_prefix.trim();
+    let name = header_name.trim();
+    if prefix.is_empty() || name.is_empty() {
+        return;
+    }
+    if let Ok(mut list) = ARTWORK_AUTH_HEADERS.write() {
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|(p, n, _)| p == prefix && n.eq_ignore_ascii_case(name))
+        {
+            existing.2 = header_value.to_string();
+        } else {
+            list.push((prefix.to_string(), name.to_string(), header_value.to_string()));
+        }
+    }
+}
+
+fn sanitize_local_artwork_key(raw: &str) -> String {
+    let t = raw.trim();
+    if !t.is_empty()
+        && t.len() <= 96
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        t.to_string()
+    } else {
+        format!("{:016x}", fnv1a_64(t))
+    }
+}
+
+/// Caches embedded or sidecar local artwork bytes into `ART_DISK_DIR/{cache_key}.img`
+/// (skipping redundant writes if already present) and returns `"local-art://{cache_key}"`.
+pub fn cache_local_artwork_bytes(cache_key: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let dir = ART_DISK_DIR.as_ref()?;
+    let safe_key = sanitize_local_artwork_key(cache_key);
+    let target = dir.join(format!("{safe_key}.img"));
+    let already_ok = std::fs::metadata(&target)
+        .map(|m| m.is_file() && m.len() >= 16)
+        .unwrap_or(false);
+    if !already_ok {
+        write_artwork_cache_file_atomic(&target, bytes).ok()?;
+    }
+    Some(format!("local-art://{safe_key}"))
+}
+
+fn normalize_artwork_fetch_url(url: &str) -> String {
+    let t = url.trim();
+    if t.starts_with("//") && t.to_ascii_lowercase().contains("hdslb.com") {
+        return format!("https:{t}");
+    }
+    if t.len() > 7 && t[..7].eq_ignore_ascii_case("http://") {
+        let rest = &t[7..];
+        let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+        if host == "hdslb.com" || host.ends_with(".hdslb.com") {
+            return format!("https://{rest}");
+        }
+    }
+    t.to_string()
+}
+
+fn parse_file_artwork_path(url: &str) -> Option<std::path::PathBuf> {
+    let trimmed = url.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme().eq_ignore_ascii_case("file") {
+            if let Ok(pb) = parsed.to_file_path() {
+                return Some(pb);
+            }
+        }
+    }
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
+    let cleaned = if decoded.starts_with('/')
+        && decoded.len() >= 3
+        && decoded.as_bytes()[2] == b':'
+    {
+        decoded[1..].to_string()
+    } else if !decoded.starts_with('/') && !decoded.starts_with('\\') && decoded.contains('/') {
+        // UNC file://server/share/cover.jpg -> \\server\share\cover.jpg
+        format!("\\\\{}", decoded.replace('/', "\\"))
+    } else {
+        decoded
+    };
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(cleaned))
+    }
+}
+
 /// Fetches album/playlist artwork bytes with bounded disk-read concurrency (`ART_DISK_READ_SEM(8)`),
 /// atomic `.tmp -> rename` disk caching, periodic runtime LRU pruning (`640 files / 64 MiB`),
 /// and immediate post-semaphore `art_epoch` cancellation checks to eliminate HOL blocking and
@@ -268,9 +370,61 @@ pub async fn fetch_artwork_bytes_if_current(
         return Err("CANCELLED".to_string());
     }
 
+    let trimmed_url = url.trim();
+
+    // Fast-path 1: cached embedded/sidecar local artwork (`local-art://<cache_key>`)
+    if let Some(raw_key) = trimmed_url.strip_prefix("local-art://") {
+        let safe_key = sanitize_local_artwork_key(raw_key);
+        let p = ART_DISK_DIR
+            .as_ref()
+            .ok_or_else(|| "本地封面缓存目录不可用".to_string())?
+            .join(format!("{safe_key}.img"));
+        let disk_permit = ART_DISK_READ_SEM
+            .acquire()
+            .await
+            .map_err(|e| format!("disk semaphore closed: {e}"))?;
+        if is_stale() {
+            return Err("CANCELLED".to_string());
+        }
+        let read_res = tokio::task::spawn_blocking(move || std::fs::read(p)).await;
+        drop(disk_permit);
+        if is_stale() {
+            return Err("CANCELLED".to_string());
+        }
+        match read_res {
+            Ok(Ok(bytes)) if bytes.len() >= 16 => return Ok(bytes),
+            _ => return Err("本地封面缓存缺失".to_string()),
+        }
+    }
+
+    // Fast-path 2: direct local/SMB image (`file://...`)
+    if trimmed_url.len() >= 7 && trimmed_url[..7].eq_ignore_ascii_case("file://") {
+        let path = parse_file_artwork_path(trimmed_url)
+            .ok_or_else(|| "无效的本地封面文件路径".to_string())?;
+        let disk_permit = ART_DISK_READ_SEM
+            .acquire()
+            .await
+            .map_err(|e| format!("disk semaphore closed: {e}"))?;
+        if is_stale() {
+            return Err("CANCELLED".to_string());
+        }
+        let read_res = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
+        drop(disk_permit);
+        if is_stale() {
+            return Err("CANCELLED".to_string());
+        }
+        match read_res {
+            Ok(Ok(bytes)) if bytes.len() >= 16 => return Ok(bytes),
+            Ok(Err(e)) => return Err(format!("读取本地封面失败: {e}")),
+            _ => return Err("本地封面内容无效".to_string()),
+        }
+    }
+
+    let effective_url = normalize_artwork_fetch_url(trimmed_url);
+
     let disk_path = ART_DISK_DIR
         .as_ref()
-        .map(|d| d.join(format!("{:016x}.img", fnv1a_64(url))));
+        .map(|d| d.join(format!("{:016x}.img", fnv1a_64(&effective_url))));
 
     // Check local NVMe disk cache FIRST behind bounded disk-read semaphore — NEVER block cache hits
     // behind slow network semaphore slots, and NEVER flood blocking pool with 100+ concurrent NTFS reads!
@@ -315,24 +469,41 @@ pub async fn fetch_artwork_bytes_if_current(
         return Err("CANCELLED".to_string());
     }
 
-    let referer = if url.contains("126.net") || url.contains("163.com") {
+    let referer = if effective_url.contains("hdslb.com") || effective_url.contains("bilibili.com") {
+        "https://www.bilibili.com".to_string()
+    } else if effective_url.contains("126.net") || effective_url.contains("163.com") {
         "https://music.163.com/".to_string()
-    } else if url.contains("gtimg.cn") || url.contains("qq.com") {
+    } else if effective_url.contains("gtimg.cn") || effective_url.contains("qq.com") {
         "https://y.qq.com/".to_string()
     } else {
         format!("{WEB_ORIGIN}/")
     };
 
+    let matched_auth_headers: Vec<(String, String)> = ARTWORK_AUTH_HEADERS
+        .read()
+        .map(|list| {
+            list.iter()
+                .filter(|(prefix, _, _)| {
+                    effective_url.starts_with(prefix.as_str())
+                        || trimmed_url.starts_with(prefix.as_str())
+                })
+                .map(|(_, k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
     for attempt in 0..2 {
         if is_stale() {
             return Err("CANCELLED".to_string());
         }
-        let res = HTTP_CLIENT
-            .get(url)
+        let mut req = HTTP_CLIENT
+            .get(&effective_url)
             .timeout(Duration::from_secs(8))
-            .header("Referer", &referer)
-            .send()
-            .await;
+            .header("Referer", &referer);
+        for (h_name, h_val) in &matched_auth_headers {
+            req = req.header(h_name.as_str(), h_val.as_str());
+        }
+        let res = req.send().await;
         match res {
             Ok(resp) if resp.status().is_success() => {
                 let bytes = resp
@@ -1979,6 +2150,161 @@ pub async fn resolve_artist_by_name(
     Some((id, name))
 }
 
+/// Canonical Apple Music catalog artist release views in display order: `(view_key, zh_cn_title)`.
+pub const ARTIST_RELEASE_VIEWS: &[(&str, &str)] = &[
+    ("full-albums", "专辑"),
+    ("singles", "单曲与 EP"),
+    ("live-albums", "现场专辑"),
+    ("compilation-albums", "合辑"),
+    ("appears-on-albums", "参与作品"),
+];
+
+/// Builds the single-request multi-view Apple Music catalog artist path (URL-encoding `[` / `]` as `%5B`/`%5D`).
+/// Fetches `top-songs` (limit 20) plus all 5 release views (limit 100 each) with `extend=audioTraits`.
+pub fn build_catalog_artist_views_path(storefront: &str, artist_id: &str, locale: &str) -> String {
+    let sf = {
+        let s = storefront.trim();
+        if s.is_empty() {
+            "cn"
+        } else {
+            s
+        }
+    };
+    let id = artist_id.trim();
+    let loc = {
+        let l = locale.trim();
+        if l.is_empty() {
+            "zh-Hans-CN"
+        } else {
+            l
+        }
+    };
+    let mut views = String::from("top-songs");
+    let mut limits = String::from("limit%5Bartists:top-songs%5D=20");
+    for (view_key, _) in ARTIST_RELEASE_VIEWS {
+        views.push(',');
+        views.push_str(view_key);
+        limits.push_str("&limit%5Bartists:");
+        limits.push_str(view_key);
+        limits.push_str("%5D=100");
+    }
+    format!("v1/catalog/{sf}/artists/{id}?views={views}&{limits}&extend=audioTraits&l={loc}")
+}
+
+/// Builds the view-specific pagination path for `fetch_am_remaining_pages` when a view returns `next` (>100 items):
+/// `v1/catalog/{sf}/artists/{id}/view/{view_key}?limit=100&extend=audioTraits&l={locale}`
+pub fn build_catalog_artist_view_page_path(
+    storefront: &str,
+    artist_id: &str,
+    view_key: &str,
+    locale: &str,
+) -> String {
+    let sf = {
+        let s = storefront.trim();
+        if s.is_empty() {
+            "cn"
+        } else {
+            s
+        }
+    };
+    let id = artist_id.trim();
+    let vk = view_key.trim();
+    let loc = {
+        let l = locale.trim();
+        if l.is_empty() {
+            "zh-Hans-CN"
+        } else {
+            l
+        }
+    };
+    format!("v1/catalog/{sf}/artists/{id}/view/{vk}?limit=100&extend=audioTraits&l={loc}")
+}
+
+/// Extracts a 4-digit release year from Apple Music `attributes.releaseDate` (e.g. `"2021-10-30"` -> `Some("2021")`).
+pub fn extract_release_year(item: &serde_json::Value) -> Option<String> {
+    let raw = item
+        .pointer("/attributes/releaseDate")
+        .or_else(|| item.get("releaseDate"))
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.len() < 4 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes.get(4).is_none_or(|b| !b.is_ascii_digit())
+    {
+        Some(raw[..4].to_string())
+    } else {
+        None
+    }
+}
+
+fn select_best_resolved_album_candidate<'a>(
+    arr: &'a [Value],
+    album_name: &str,
+    artist_name: &str,
+) -> Option<&'a Value> {
+    let alb = album_name.trim();
+    if alb.is_empty() {
+        return None;
+    }
+    let want_ed = crate::backends::normalize_edition_preserving_text(alb);
+    if want_ed.is_empty() {
+        return None;
+    }
+    let want_tags = crate::backends::edition_tag_mask(alb);
+    let art = artist_name.trim();
+
+    let is_matching_edition = |n: &Value| -> bool {
+        let Some(cand_name) = n
+            .pointer("/attributes/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        crate::backends::normalize_edition_preserving_text(cand_name) == want_ed
+            && crate::backends::edition_tag_mask(cand_name) == want_tags
+    };
+
+    if art.is_empty() {
+        return arr.iter().find(|n| is_matching_edition(n));
+    }
+
+    // Prefer exact edition-preserving album match whose artist also matches.
+    if let Some(exact) = arr.iter().find(|n| {
+        if !is_matching_edition(n) {
+            return false;
+        }
+        let cand_art = n
+            .pointer("/attributes/artistName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        artist_tokens_match(art, cand_art)
+    }) {
+        return Some(exact);
+    }
+
+    // Allow compilation/soundtrack albums credited to Various Artists / 群星 (or omitted artist)
+    // when the edition-preserving album name and edition tags still strictly match.
+    arr.iter().find(|n| {
+        if !is_matching_edition(n) {
+            return false;
+        }
+        let cand_art = n
+            .pointer("/attributes/artistName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        cand_art.is_empty()
+            || cand_art.eq_ignore_ascii_case("various artists")
+            || cand_art == "群星"
+    })
+}
+
 /// Resolves an Apple Music album ID & canonical name from album/artist strings.
 pub async fn resolve_album_by_name(
     album_name: &str,
@@ -1997,18 +2323,10 @@ pub async fn resolve_album_by_name(
         format!("{alb} {}", artist_name.trim())
     };
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let path = format!("v1/catalog/{sf}/search?term={enc}&types=albums&limit=5&l=zh-Hans-CN");
+    let path = format!("v1/catalog/{sf}/search?term={enc}&types=albums&limit=10&l=zh-Hans-CN");
     let json = fetch_am_api(path, user_token, None, Some(sf.to_string())).await.ok()?;
     let arr = json.pointer("/results/albums/data").and_then(Value::as_array)?;
-    let want = crate::backends::normalize_match_text(alb);
-    let best = arr
-        .iter()
-        .find(|n| {
-            n.pointer("/attributes/name")
-                .and_then(Value::as_str)
-                .is_some_and(|nm| crate::backends::normalize_match_text(nm) == want)
-        })
-        .or_else(|| arr.first())?;
+    let best = select_best_resolved_album_candidate(arr, alb, artist_name)?;
     let id = best.get("id").and_then(Value::as_str)?.trim().to_string();
     let name = best
         .pointer("/attributes/name")
@@ -2063,6 +2381,675 @@ pub async fn search_best_song_match(
         }
     }
     best.map(|(_, tr)| tr)
+}
+
+// ============================================================================
+// Apple Music Personal Cloud Library Detection & Playlist Membership Dedup
+// ============================================================================
+
+/// Structured match returned when locating an uploaded or matched song in the user's
+/// personal Apple Music Cloud Library (`i.*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibrarySongMatch {
+    pub library_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_sec: f64,
+}
+
+/// Typed error surface for Apple Music Cloud Library checks so callers can stop on expired
+/// tokens (`401`/`403`), back off on rate limiting (`429`), and retry transient failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryCheckError {
+    AuthExpired,
+    RateLimited,
+    Transient(String),
+}
+
+impl std::fmt::Display for LibraryCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthExpired => write!(f, "Apple Music 登录态已过期 (HTTP 401/403)，请重新登录或更新 Token"),
+            Self::RateLimited => write!(f, "Apple Music 接口触发限流 (HTTP 429)，请稍后重试"),
+            Self::Transient(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+async fn fetch_am_api_status(
+    path: &str,
+    user_token: &str,
+    storefront_hint: Option<&str>,
+) -> Result<(reqwest::StatusCode, String), LibraryCheckError> {
+    let normalized_user = normalize_user_token(user_token);
+    if normalized_user.is_empty() {
+        return Err(LibraryCheckError::AuthExpired);
+    }
+    let url = build_amp_url(path).map_err(LibraryCheckError::Transient)?;
+    let mut effective_dev = get_public_dev_token(false, storefront_hint)
+        .await
+        .map_err(LibraryCheckError::Transient)?
+        .token;
+
+    let mut refreshed_dev = false;
+    for attempt in 0..=1usize {
+        match send_amp_get(&url, &effective_dev, Some(&normalized_user)).await {
+            Ok((mut status, mut body)) => {
+                if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_dev {
+                    refreshed_dev = true;
+                    invalidate_dev_token_cache();
+                    if let Ok(fresh) = get_public_dev_token(true, storefront_hint).await {
+                        effective_dev = fresh.token;
+                        if let Ok(retry) =
+                            send_amp_get(&url, &effective_dev, Some(&normalized_user)).await
+                        {
+                            status = retry.0;
+                            body = retry.1;
+                        }
+                    }
+                }
+                match status.as_u16() {
+                    401 | 403 => return Err(LibraryCheckError::AuthExpired),
+                    429 => return Err(LibraryCheckError::RateLimited),
+                    200..=299 | 404 => return Ok((status, body)),
+                    500 | 502 | 503 | 504 if attempt == 0 => {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    _ => {
+                        return Err(LibraryCheckError::Transient(format_apple_api_error(
+                            status, &body,
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                return Err(LibraryCheckError::Transient(e));
+            }
+        }
+    }
+    Err(LibraryCheckError::Transient("请求 Apple Music 资料库接口失败".to_string()))
+}
+
+fn parse_library_song_match_node(node: &Value) -> Option<LibrarySongMatch> {
+    let node_type = node.get("type").and_then(Value::as_str).unwrap_or_default();
+    if !node_type.is_empty() && node_type != "library-songs" && node_type != "songs" {
+        return None;
+    }
+    let library_id = node.get("id").and_then(Value::as_str)?.trim().to_string();
+    if library_id.is_empty() {
+        return None;
+    }
+    let attrs = node.get("attributes")?;
+    let title = attrs.get("name").and_then(Value::as_str)?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = attrs
+        .get("artistName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let album = attrs
+        .get("albumName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let dur_ms = attrs
+        .get("durationInMillis")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let duration_sec = if dur_ms > 0.0 { dur_ms / 1000.0 } else { 0.0 };
+    Some(LibrarySongMatch {
+        library_id,
+        title,
+        artist,
+        album,
+        duration_sec,
+    })
+}
+
+fn collect_library_songs_from_node(
+    node: &Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<LibrarySongMatch>,
+) {
+    if let Some(m) = parse_library_song_match_node(node) {
+        if seen.insert(m.library_id.clone()) {
+            out.push(m);
+        }
+        return;
+    }
+    // `v1/me/library/recently-added?include=tracks` returns `library-albums` / `library-playlists`
+    // containing nested `relationships.tracks.data` with the actual `library-songs` items!
+    if let Some(tracks) = node
+        .pointer("/relationships/tracks/data")
+        .and_then(Value::as_array)
+    {
+        for child in tracks {
+            if let Some(m) = parse_library_song_match_node(child) {
+                if seen.insert(m.library_id.clone()) {
+                    out.push(m);
+                }
+            }
+        }
+    }
+}
+
+fn lib_has_ascii_word(raw: &str, target_lower: &str) -> bool {
+    let mut tok = String::new();
+    for ch in raw.chars() {
+        let folded = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            _ => ch,
+        };
+        if folded.is_ascii_alphanumeric() {
+            tok.push(folded.to_ascii_lowercase());
+        } else if !tok.is_empty() {
+            if tok == target_lower {
+                return true;
+            }
+            tok.clear();
+        }
+    }
+    tok == target_lower
+}
+
+fn lib_extra_edition_flags(raw: &str) -> u32 {
+    let mut f = 0u32;
+    if lib_has_ascii_word(raw, "dj") {
+        f |= 1 << 0;
+    }
+    if lib_has_ascii_word(raw, "cover") || raw.contains("翻唱") {
+        f |= 1 << 1;
+    }
+    if lib_has_ascii_word(raw, "piano") || raw.contains("钢琴版") {
+        f |= 1 << 2;
+    }
+    if raw.contains("混音") {
+        f |= 1 << 3;
+    }
+    if raw.contains("木吉他") {
+        f |= 1 << 4;
+    }
+    f
+}
+
+fn lib_artists_compatible(src_artist: &str, cand_artist: &str) -> bool {
+    let sa = crate::backends::normalize_match_text(src_artist);
+    let ca = crate::backends::normalize_match_text(cand_artist);
+    if sa.is_empty() || ca.is_empty() {
+        return false;
+    }
+    if sa == ca || sa.contains(&ca) || ca.contains(&sa) {
+        return true;
+    }
+    let split_parts = |raw: &str| -> Vec<String> {
+        raw.split(&['/', ',', '&', '、', '，'][..])
+            .map(crate::backends::normalize_match_text)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let pa = split_parts(src_artist);
+    let pb = split_parts(cand_artist);
+    pa.iter()
+        .any(|xa| pb.iter().any(|xb| xa == xb || xa.contains(xb) || xb.contains(xa)))
+}
+
+fn clean_library_search_term(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let folded = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            _ => ch,
+        };
+        if folded.is_alphanumeric() {
+            out.push(folded);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Fetches a fast snapshot of the user's personal Apple Music Cloud Library songs by querying:
+/// 1. `v1/me/library/recently-added?limit=25&include=tracks` (detects newly uploaded tracks within
+///    seconds without waiting 2–10 minutes for `v1/me/library/search` indexing lag!)
+/// 2. Paginated `v1/me/library/songs?limit=100` up to a safe cap (10 pages / 1,000 songs).
+pub async fn fetch_library_songs_snapshot(
+    user_token: &str,
+    storefront: &str,
+) -> Result<Vec<LibrarySongMatch>, LibraryCheckError> {
+    let sf_hint = (!storefront.trim().is_empty()).then_some(storefront.trim());
+    let mut out: Vec<LibrarySongMatch> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut recent_ok = false;
+
+    // Stage 1: Recently Added (up to 2 pages = 50 recent library additions with nested album tracks)
+    let recent_init = "v1/me/library/recently-added?limit=25&include=tracks&l=zh-Hans-CN";
+    let mut recent_path = recent_init.to_string();
+    for _ in 0..2usize {
+        match fetch_am_api_status(&recent_path, user_token, sf_hint).await {
+            Ok((status, body)) => {
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    break;
+                }
+                recent_ok = true;
+                let Ok(json) = serde_json::from_str::<Value>(&body) else {
+                    break;
+                };
+                if let Some(arr) = json.get("data").and_then(Value::as_array) {
+                    for node in arr {
+                        collect_library_songs_from_node(node, &mut seen, &mut out);
+                    }
+                }
+                let Some(next_href) = json
+                    .get("next")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    break;
+                };
+                let next_p = build_next_amp_path(recent_init, next_href);
+                if next_p == recent_path {
+                    break;
+                }
+                recent_path = next_p;
+            }
+            Err(LibraryCheckError::AuthExpired) => return Err(LibraryCheckError::AuthExpired),
+            Err(LibraryCheckError::RateLimited) => return Err(LibraryCheckError::RateLimited),
+            Err(LibraryCheckError::Transient(_)) => break,
+        }
+    }
+
+    // Stage 2: Paginated `v1/me/library/songs` (safe cap: 10 pages = 1,000 tracks)
+    const MAX_SNAPSHOT_PAGES: usize = 10;
+    let songs_init = "v1/me/library/songs?limit=100&l=zh-Hans-CN";
+    let mut songs_path = songs_init.to_string();
+    let mut last_transient: Option<LibraryCheckError> = None;
+
+    for _ in 0..MAX_SNAPSHOT_PAGES {
+        match fetch_am_api_status(&songs_path, user_token, sf_hint).await {
+            Ok((status, body)) => {
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    break;
+                }
+                let json = serde_json::from_str::<Value>(&body)
+                    .map_err(|e| LibraryCheckError::Transient(format!("解析资料库曲目 JSON 失败: {e}")))?;
+                let mut page_added = 0usize;
+                if let Some(arr) = json.get("data").and_then(Value::as_array) {
+                    for node in arr {
+                        let before = out.len();
+                        collect_library_songs_from_node(node, &mut seen, &mut out);
+                        if out.len() > before {
+                            page_added += 1;
+                        }
+                    }
+                }
+                let Some(next_href) = json
+                    .get("next")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    break;
+                };
+                if page_added == 0 {
+                    break;
+                }
+                let next_p = build_next_amp_path(songs_init, next_href);
+                if next_p == songs_path {
+                    break;
+                }
+                songs_path = next_p;
+            }
+            Err(LibraryCheckError::AuthExpired) => return Err(LibraryCheckError::AuthExpired),
+            Err(LibraryCheckError::RateLimited) => return Err(LibraryCheckError::RateLimited),
+            Err(err @ LibraryCheckError::Transient(_)) => {
+                last_transient = Some(err);
+                break;
+            }
+        }
+    }
+
+    if out.is_empty() && !recent_ok {
+        if let Some(err) = last_transient {
+            return Err(err);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Strictly matches a track against a snapshot of personal Cloud Library songs, enforcing:
+/// - `exclude_ids` exclusion (prevents pre-existing songs from falsely matching a newly uploaded edition)
+/// - Bidirectional `edition_tag_mask` + DJ/Cover/Piano/Remix parity (Studio NEVER matches Live/Remix/Acoustic!)
+/// - `normalize_edition_preserving_text` + normalized base title equality
+/// - Non-wildcard artist matching (empty artist never matches arbitrary artists)
+/// - Duration tolerance (`<= 12s` when both durations are > 10s)
+pub fn match_library_song_in_snapshot<'a>(
+    snapshot: &'a [LibrarySongMatch],
+    title: &str,
+    artist: &str,
+    duration_sec: f64,
+    exclude_ids: &std::collections::HashSet<String>,
+) -> Option<&'a LibrarySongMatch> {
+    let clean_t = title.trim();
+    if clean_t.is_empty() {
+        return None;
+    }
+    let src_ep = crate::backends::normalize_edition_preserving_text(clean_t);
+    let src_ep_compact = src_ep.replace(' ', "");
+    let src_base = crate::backends::normalize_match_text(clean_t);
+    if src_base.is_empty() {
+        return None;
+    }
+    let src_mask = crate::backends::edition_tag_mask(clean_t);
+    let src_extra = lib_extra_edition_flags(clean_t);
+    let src_artist_trimmed = artist.trim();
+
+    let mut best: Option<(f32, &'a LibrarySongMatch)> = None;
+
+    for cand in snapshot {
+        if cand.library_id.trim().is_empty() || exclude_ids.contains(&cand.library_id) {
+            continue;
+        }
+        let cand_t = cand.title.trim();
+        if cand_t.is_empty() {
+            continue;
+        }
+
+        // 1. Strict bidirectional edition parity (Live, Remix, Acoustic, Deluxe, Instrumental, DJ, Cover, etc.)
+        if crate::backends::edition_tag_mask(cand_t) != src_mask
+            || lib_extra_edition_flags(cand_t) != src_extra
+        {
+            continue;
+        }
+
+        // 2. Edition-preserving OR base-title equality (zero loose substring false positives!)
+        let cand_ep = crate::backends::normalize_edition_preserving_text(cand_t);
+        let cand_ep_compact = cand_ep.replace(' ', "");
+        let cand_base = crate::backends::normalize_match_text(cand_t);
+        if cand_base.is_empty() {
+            continue;
+        }
+        let exact_ep = cand_ep == src_ep || cand_ep_compact == src_ep_compact;
+        if !exact_ep && cand_base != src_base {
+            continue;
+        }
+
+        // 3. Artist compatibility (never wildcard-match empty artist against an arbitrary artist!)
+        let cand_artist_trimmed = cand.artist.trim();
+        if !src_artist_trimmed.is_empty() {
+            if cand_artist_trimmed.is_empty()
+                || !lib_artists_compatible(src_artist_trimmed, cand_artist_trimmed)
+            {
+                continue;
+            }
+        } else {
+            // When source artist is empty, require exact edition-preserving title AND either
+            // matching empty candidate artist OR tight duration confirmation (<= 5s) with title >= 2 chars.
+            if !exact_ep {
+                continue;
+            }
+            if !cand_artist_trimmed.is_empty() {
+                let dur_confirmed = duration_sec > 10.0
+                    && cand.duration_sec > 10.0
+                    && (duration_sec - cand.duration_sec).abs() <= 5.0
+                    && src_base.chars().count() >= 2;
+                if !dur_confirmed {
+                    continue;
+                }
+            }
+        }
+
+        // 4. Duration tolerance gate when both durations are known
+        if duration_sec > 10.0 && cand.duration_sec > 10.0 {
+            let diff = (duration_sec - cand.duration_sec).abs();
+            if diff > 12.0 {
+                continue;
+            }
+        }
+
+        let mut score = crate::backends::match_track_score(
+            clean_t,
+            artist,
+            duration_sec,
+            cand_t,
+            &cand.artist,
+            cand.duration_sec,
+        );
+        if exact_ep {
+            score += 0.30;
+        }
+        if duration_sec > 10.0 && cand.duration_sec > 10.0 {
+            let diff = (duration_sec - cand.duration_sec).abs() as f32;
+            score += (12.0 - diff).max(0.0) * 0.01;
+        }
+
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, cand));
+        }
+    }
+
+    best.map(|(_, m)| m)
+}
+
+/// Searches the user's personal Apple Music Cloud Library (`v1/me/library/search`) with cleaned
+/// query terms, explicit error classification (`AuthExpired` / `RateLimited` / `Transient`),
+/// strict edition-tag parity, duration tolerance, and `exclude_ids` filtering.
+pub async fn search_library_song_checked(
+    user_token: &str,
+    storefront: &str,
+    title: &str,
+    artist: &str,
+    duration_sec: f64,
+    exclude_ids: &std::collections::HashSet<String>,
+) -> Result<Option<LibrarySongMatch>, LibraryCheckError> {
+    let clean_t = title.trim();
+    if clean_t.is_empty() {
+        return Ok(None);
+    }
+    let sf_hint = (!storefront.trim().is_empty()).then_some(storefront.trim());
+    let primary_artist = artist
+        .split(&['/', ',', '&', '、', '，'][..])
+        .next()
+        .unwrap_or(artist)
+        .trim();
+
+    let cleaned_title = clean_library_search_term(clean_t);
+    let cleaned_artist = clean_library_search_term(primary_artist);
+    let base_title_clean = clean_library_search_term(&crate::backends::normalize_match_text(clean_t));
+
+    let mut queries: Vec<String> = Vec::new();
+    let mut push_q = |q: String| {
+        let qt = q.trim().to_string();
+        if !qt.is_empty() && !queries.iter().any(|x| x.eq_ignore_ascii_case(&qt)) {
+            queries.push(qt);
+        }
+    };
+
+    if !cleaned_artist.is_empty() {
+        push_q(format!("{cleaned_title} {cleaned_artist}"));
+    }
+    push_q(cleaned_title.clone());
+    if !base_title_clean.is_empty() && !base_title_clean.eq_ignore_ascii_case(&cleaned_title) {
+        if !cleaned_artist.is_empty() {
+            push_q(format!("{base_title_clean} {cleaned_artist}"));
+        } else {
+            push_q(base_title_clean);
+        }
+    }
+
+    let mut candidates: Vec<LibrarySongMatch> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut last_transient: Option<LibraryCheckError> = None;
+    let mut any_success = false;
+
+    for q in queries {
+        let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let path = format!("v1/me/library/search?term={enc}&types=library-songs&limit=25&l=zh-Hans-CN");
+        match fetch_am_api_status(&path, user_token, sf_hint).await {
+            Ok((status, body)) => {
+                any_success = true;
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    continue;
+                }
+                let Ok(json) = serde_json::from_str::<Value>(&body) else {
+                    continue;
+                };
+                if let Some(arr) = json
+                    .pointer("/results/library-songs/data")
+                    .and_then(Value::as_array)
+                {
+                    for node in arr {
+                        collect_library_songs_from_node(node, &mut seen, &mut candidates);
+                    }
+                }
+                if let Some(hit) = match_library_song_in_snapshot(
+                    &candidates,
+                    clean_t,
+                    artist,
+                    duration_sec,
+                    exclude_ids,
+                ) {
+                    return Ok(Some(hit.clone()));
+                }
+            }
+            Err(LibraryCheckError::AuthExpired) => return Err(LibraryCheckError::AuthExpired),
+            Err(LibraryCheckError::RateLimited) => return Err(LibraryCheckError::RateLimited),
+            Err(err @ LibraryCheckError::Transient(_)) => {
+                last_transient = Some(err);
+            }
+        }
+    }
+
+    if !any_success {
+        if let Some(err) = last_transient {
+            return Err(err);
+        }
+    }
+
+    Ok(match_library_song_in_snapshot(
+        &candidates,
+        clean_t,
+        artist,
+        duration_sec,
+        exclude_ids,
+    )
+    .cloned())
+}
+
+/// Fetches all track IDs currently belonging to an Apple Music cloud library playlist so sync
+/// callers can deduplicate before calling `POST .../tracks` (preventing duplicate rows on retry).
+/// Returns an empty `HashSet` if the newly created playlist has 0 tracks (Apple HTTP 404).
+pub async fn fetch_library_playlist_track_ids(
+    user_token: &str,
+    storefront: &str,
+    playlist_id: &str,
+) -> Result<std::collections::HashSet<String>, LibraryCheckError> {
+    let pid = playlist_id.trim();
+    if pid.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sf_hint = (!storefront.trim().is_empty()).then_some(storefront.trim());
+    let init_path = format!(
+        "v1/me/library/playlists/{pid}/tracks?include=catalog&limit=100&l=zh-Hans-CN"
+    );
+    let mut cur_path = init_path.clone();
+    let mut ids: HashSet<String> = HashSet::new();
+
+    for _ in 0..50usize {
+        let (status, body) = fetch_am_api_status(&cur_path, user_token, sf_hint).await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            break;
+        }
+        let json = serde_json::from_str::<Value>(&body).map_err(|e| {
+            LibraryCheckError::Transient(format!("解析歌单曲目列表 JSON 失败: {e}"))
+        })?;
+        let mut page_count = 0usize;
+        if let Some(arr) = json.get("data").and_then(Value::as_array) {
+            page_count = arr.len();
+            for node in arr {
+                if let Some(id) = node.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    ids.insert(id.to_string());
+                }
+                if let Some(pid_play) = node
+                    .pointer("/attributes/playParams/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ids.insert(pid_play.to_string());
+                }
+                if let Some(cid) = node
+                    .pointer("/attributes/playParams/catalogId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ids.insert(cid.to_string());
+                }
+                if let Some(cat_id) = node
+                    .pointer("/relationships/catalog/data/0/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ids.insert(cat_id.to_string());
+                }
+            }
+        }
+        let Some(next_href) = json
+            .get("next")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            break;
+        };
+        if page_count == 0 {
+            break;
+        }
+        let next_p = build_next_amp_path(&init_path, next_href);
+        if next_p == cur_path {
+            break;
+        }
+        cur_path = next_p;
+    }
+
+    Ok(ids)
+}
+
+/// Convenience wrapper around `search_library_song_checked` returning only the matched `library_id`.
+pub async fn search_library_song_id(
+    title: &str,
+    artist: &str,
+    duration_sec: f64,
+    user_token: Option<String>,
+    storefront_hint: Option<String>,
+) -> Option<String> {
+    let utok = user_token.filter(|s| !normalize_user_token(s).is_empty())?;
+    let sf = storefront_hint.as_deref().unwrap_or("cn");
+    let empty = HashSet::new();
+    search_library_song_checked(&utok, sf, title, artist, duration_sec, &empty)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.library_id)
 }
 
 /// Apple Music `POST /v1/me/stations/next-tracks/{station_id}` strictly enforces `limit <= 10`
@@ -3916,14 +4903,16 @@ pub fn is_apple_catalog_numeric_id(raw: &str) -> bool {
     !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn strip_album_edition_suffix(raw: &str) -> &str {
+fn strip_single_suffix(raw: &str) -> Option<&str> {
     let t = raw.trim();
-    for sep in [" - Single", " - EP", " - single", " - ep", " – Single", " – EP"] {
-        if let Some(prefix) = t.strip_suffix(sep) {
-            return prefix.trim();
+    for sep in [" - ", " – ", " — ", " － "] {
+        if let Some((prefix, suffix)) = t.rsplit_once(sep) {
+            if suffix.trim().eq_ignore_ascii_case("single") {
+                return Some(prefix.trim());
+            }
         }
     }
-    t
+    None
 }
 
 fn artist_tokens_match(want_artist: &str, cand_artist: &str) -> bool {
@@ -3954,8 +4943,10 @@ fn artist_tokens_match(want_artist: &str, cand_artist: &str) -> bool {
 }
 
 /// Strictly validates whether an Apple Music album search candidate matches the playing track's
-/// artist AND album (or single title when album is absent) before adopting its editorial motion video.
-/// Prevents unrelated albums' motion covers from overwriting the playing song's real cover artwork.
+/// artist AND exact edition-preserving album (or `<title> - Single` when album is absent) with
+/// bidirectional edition-tag parity before adopting its editorial motion video.
+/// Prevents unrelated albums or different editions (e.g., Studio/Deluxe vs Vevo Live EP) from
+/// overwriting the playing song's real cover artwork.
 pub fn motion_album_candidate_matches(
     want_title: &str,
     want_artist: &str,
@@ -3966,30 +4957,84 @@ pub fn motion_album_candidate_matches(
     if !artist_tokens_match(want_artist, cand_artist_name) {
         return false;
     }
-    let cand_norm = crate::backends::normalize_match_text(strip_album_edition_suffix(cand_album_name));
+    let cand_norm = crate::backends::normalize_edition_preserving_text(cand_album_name);
     if cand_norm.is_empty() {
         return false;
     }
-    let alb_norm = crate::backends::normalize_match_text(strip_album_edition_suffix(want_album));
-    if !alb_norm.is_empty() {
-        if cand_norm == alb_norm {
-            return true;
+    let want_album_trimmed = want_album.trim();
+    if !want_album_trimmed.is_empty() {
+        let alb_norm = crate::backends::normalize_edition_preserving_text(want_album_trimmed);
+        if alb_norm.is_empty() || cand_norm != alb_norm {
+            return false;
         }
-        let min_chars = cand_norm.chars().count().min(alb_norm.chars().count());
-        return min_chars >= 3 && (cand_norm.contains(&alb_norm) || alb_norm.contains(&cand_norm));
+        let want_tags = crate::backends::edition_tag_mask(want_title)
+            | crate::backends::edition_tag_mask(want_album_trimmed);
+        let cand_tags = crate::backends::edition_tag_mask(cand_album_name);
+        return want_tags == cand_tags;
     }
-    let title_norm = crate::backends::normalize_match_text(strip_album_edition_suffix(want_title));
-    !title_norm.is_empty() && cand_norm == title_norm
+
+    // Only when `want_album` is empty (single-track metadata with no album name) allow matching
+    // `want_title` against `<want_title>` or `<want_title> - Single`, still enforcing strict
+    // edition-preserving equality and bidirectional edition-tag parity.
+    let want_title_trimmed = want_title.trim();
+    let title_norm = crate::backends::normalize_edition_preserving_text(want_title_trimmed);
+    if title_norm.is_empty() {
+        return false;
+    }
+    let want_tags = crate::backends::edition_tag_mask(want_title_trimmed);
+    if cand_norm == title_norm && crate::backends::edition_tag_mask(cand_album_name) == want_tags {
+        return true;
+    }
+    if let Some(cand_single_base) = strip_single_suffix(cand_album_name) {
+        let base_norm = crate::backends::normalize_edition_preserving_text(cand_single_base);
+        return !base_norm.is_empty()
+            && base_norm == title_norm
+            && crate::backends::edition_tag_mask(cand_single_base) == want_tags;
+    }
+    false
 }
 
-pub async fn fetch_album_motion_video_url(
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MotionVideoLookup {
+    Found(String),
+    ConfirmedNoMotion,
+    NotFound,
+}
+
+fn parse_motion_video_lookup_from_json(json: &Value) -> MotionVideoLookup {
+    let Some(root) = json.pointer("/data/0") else {
+        return MotionVideoLookup::NotFound;
+    };
+    if let Some(attrs) = root.get("attributes") {
+        if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
+            return MotionVideoLookup::Found(v);
+        }
+    }
+    if let Some(attrs) = root.pointer("/relationships/albums/data/0/attributes") {
+        if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
+            return MotionVideoLookup::Found(v);
+        }
+    }
+    if let Some(inc) = json.get("included").and_then(Value::as_array) {
+        for item in inc {
+            if let Some(attrs) = item.get("attributes") {
+                if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
+                    return MotionVideoLookup::Found(v);
+                }
+            }
+        }
+    }
+    MotionVideoLookup::ConfirmedNoMotion
+}
+
+async fn fetch_album_motion_video_lookup(
     storefront: &str,
     album_or_song_id: &str,
     is_song: bool,
-) -> Option<String> {
+) -> MotionVideoLookup {
     let clean_id = album_or_song_id.trim();
     if !is_apple_catalog_numeric_id(clean_id) {
-        return None;
+        return MotionVideoLookup::NotFound;
     }
     let sf = if storefront.trim().is_empty() {
         "cn"
@@ -4003,29 +5048,16 @@ pub async fn fetch_album_motion_video_url(
     } else {
         format!("v1/catalog/{sf}/albums/{clean_id}?extend=editorialVideo&l=zh-Hans-CN")
     };
-    let json = fetch_am_api(path, None, None, Some(sf.to_string()))
-        .await
-        .ok()?;
+    let Ok(json) = fetch_am_api(path, None, None, Some(sf.to_string())).await else {
+        return MotionVideoLookup::NotFound;
+    };
 
-    if let Some(attrs) = json.pointer("/data/0/attributes") {
-        if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
-            return Some(v);
-        }
+    match parse_motion_video_lookup_from_json(&json) {
+        MotionVideoLookup::Found(v) => return MotionVideoLookup::Found(v),
+        MotionVideoLookup::NotFound => return MotionVideoLookup::NotFound,
+        MotionVideoLookup::ConfirmedNoMotion => {}
     }
-    if let Some(attrs) = json.pointer("/data/0/relationships/albums/data/0/attributes") {
-        if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
-            return Some(v);
-        }
-    }
-    if let Some(inc) = json.get("included").and_then(Value::as_array) {
-        for item in inc {
-            if let Some(attrs) = item.get("attributes") {
-                if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
-                    return Some(v);
-                }
-            }
-        }
-    }
+
     if is_song {
         if let Some(alb_id) = json
             .pointer("/data/0/relationships/albums/data/0/id")
@@ -4038,13 +5070,24 @@ pub async fn fetch_album_motion_video_url(
             if let Ok(alb_json) = fetch_am_api(alb_path, None, None, Some(sf.to_string())).await {
                 if let Some(attrs) = alb_json.pointer("/data/0/attributes") {
                     if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
-                        return Some(v);
+                        return MotionVideoLookup::Found(v);
                     }
                 }
             }
         }
     }
-    None
+    MotionVideoLookup::ConfirmedNoMotion
+}
+
+pub async fn fetch_album_motion_video_url(
+    storefront: &str,
+    album_or_song_id: &str,
+    is_song: bool,
+) -> Option<String> {
+    match fetch_album_motion_video_lookup(storefront, album_or_song_id, is_song).await {
+        MotionVideoLookup::Found(v) => Some(v),
+        MotionVideoLookup::ConfirmedNoMotion | MotionVideoLookup::NotFound => None,
+    }
 }
 
 /// Returns the ordered list of Apple Music storefronts to probe sequentially for motion artwork:
@@ -4063,13 +5106,21 @@ pub fn ordered_motion_probe_storefronts(storefront: &str) -> Vec<String> {
     }
 }
 
-pub async fn fetch_track_motion_video_url(
+async fn resolve_track_motion_video_url_with_probes<IdF, IdFut, SearchF, SearchFut>(
     storefront: &str,
     adam_id: Option<&str>,
     title: &str,
     artist: &str,
     album: &str,
-) -> Option<String> {
+    id_probe: IdF,
+    album_search: SearchF,
+) -> Option<String>
+where
+    IdF: Fn(String, String) -> IdFut,
+    IdFut: std::future::Future<Output = MotionVideoLookup>,
+    SearchF: Fn(String, String) -> SearchFut,
+    SearchFut: std::future::Future<Output = Option<Vec<Value>>>,
+{
     // P1-5: Query the active storefront FIRST and only fall back to `"us"` on miss,
     // halving per-track-switch motion probe API requests on non-US accounts!
     let storefronts = ordered_motion_probe_storefronts(storefront);
@@ -4077,10 +5128,21 @@ pub async fn fetch_track_motion_video_url(
         .map(str::trim)
         .filter(|s| is_apple_catalog_numeric_id(s))
     {
+        let mut confirmed_no_motion = false;
         for try_sf in &storefronts {
-            if let Some(url) = fetch_album_motion_video_url(try_sf, id, true).await {
-                return Some(url);
+            match id_probe(try_sf.clone(), id.to_string()).await {
+                MotionVideoLookup::Found(url) => return Some(url),
+                MotionVideoLookup::ConfirmedNoMotion => {
+                    confirmed_no_motion = true;
+                }
+                MotionVideoLookup::NotFound => {}
             }
+        }
+        // Authoritative ID gate: once the exact numeric catalog ID is confirmed to exist
+        // with no editorialVideo across exact-ID storefront probes, return None immediately
+        // and NEVER fall through to fuzzy album text search.
+        if confirmed_no_motion {
+            return None;
         }
     }
     let query_raw = if !album.trim().is_empty() && !artist.trim().is_empty() {
@@ -4091,20 +5153,14 @@ pub async fn fetch_track_motion_video_url(
         return None;
     };
     let encoded: String = url::form_urlencoded::byte_serialize(query_raw.as_bytes()).collect();
-    let title_s = title.trim().to_string();
-    let artist_s = artist.trim().to_string();
-    let album_s = album.trim().to_string();
+    let title_s = title.trim();
+    let artist_s = artist.trim();
+    let album_s = album.trim();
     for try_sf in storefronts {
-        let search_path = format!(
-            "v1/catalog/{try_sf}/search?types=albums&term={encoded}&limit=5&extend=editorialVideo&l=zh-Hans-CN"
-        );
-        let Ok(json) = fetch_am_api(search_path, None, None, Some(try_sf)).await else {
+        let Some(albums) = album_search(try_sf, encoded.clone()).await else {
             continue;
         };
-        let Some(albums) = json.pointer("/results/albums/data").and_then(Value::as_array) else {
-            continue;
-        };
-        for alb in albums {
+        for alb in &albums {
             if let Some(attrs) = alb.get("attributes") {
                 if let Some(v) = extract_editorial_motion_video_from_attrs(attrs) {
                     let cand_name = attrs
@@ -4116,9 +5172,9 @@ pub async fn fetch_track_motion_video_url(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if motion_album_candidate_matches(
-                        &title_s,
-                        &artist_s,
-                        &album_s,
+                        title_s,
+                        artist_s,
+                        album_s,
                         cand_name,
                         cand_artist,
                     ) {
@@ -4129,4 +5185,522 @@ pub async fn fetch_track_motion_video_url(
         }
     }
     None
+}
+
+pub async fn fetch_track_motion_video_url(
+    storefront: &str,
+    adam_id: Option<&str>,
+    title: &str,
+    artist: &str,
+    album: &str,
+) -> Option<String> {
+    resolve_track_motion_video_url_with_probes(
+        storefront,
+        adam_id,
+        title,
+        artist,
+        album,
+        |try_sf, id| async move { fetch_album_motion_video_lookup(&try_sf, &id, true).await },
+        |try_sf, encoded| async move {
+            let search_path = format!(
+                "v1/catalog/{try_sf}/search?types=albums&term={encoded}&limit=5&extend=editorialVideo&l=zh-Hans-CN"
+            );
+            let json = fetch_am_api(search_path, None, None, Some(try_sf))
+                .await
+                .ok()?;
+            json.pointer("/results/albums/data")
+                .and_then(Value::as_array)
+                .cloned()
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn artist_release_views_and_path_builders_match_amp_contract() {
+        assert_eq!(
+            ARTIST_RELEASE_VIEWS,
+            &[
+                ("full-albums", "专辑"),
+                ("singles", "单曲与 EP"),
+                ("live-albums", "现场专辑"),
+                ("compilation-albums", "合辑"),
+                ("appears-on-albums", "参与作品"),
+            ]
+        );
+
+        assert_eq!(
+            build_catalog_artist_views_path("cn", "412778295", "zh-Hans-CN"),
+            "v1/catalog/cn/artists/412778295?views=top-songs,full-albums,singles,live-albums,compilation-albums,appears-on-albums&limit%5Bartists:top-songs%5D=20&limit%5Bartists:full-albums%5D=100&limit%5Bartists:singles%5D=100&limit%5Bartists:live-albums%5D=100&limit%5Bartists:compilation-albums%5D=100&limit%5Bartists:appears-on-albums%5D=100&extend=audioTraits&l=zh-Hans-CN"
+        );
+        assert_eq!(
+            build_catalog_artist_view_page_path("cn", "412778295", "live-albums", "zh-Hans-CN"),
+            "v1/catalog/cn/artists/412778295/view/live-albums?limit=100&extend=audioTraits&l=zh-Hans-CN"
+        );
+
+        // Blank storefront/locale fallbacks
+        assert_eq!(
+            build_catalog_artist_view_page_path(" ", "412778295", "singles", ""),
+            "v1/catalog/cn/artists/412778295/view/singles?limit=100&extend=audioTraits&l=zh-Hans-CN"
+        );
+
+        assert_eq!(
+            extract_release_year(&json!({ "attributes": { "releaseDate": "2021-10-30" } })),
+            Some("2021".to_string())
+        );
+        assert_eq!(
+            extract_release_year(&json!({ "attributes": { "releaseDate": "2004" } })),
+            Some("2004".to_string())
+        );
+        assert_eq!(
+            extract_release_year(&json!({ "attributes": { "releaseDate": "2021-10-30T00:00:00Z" } })),
+            Some("2021".to_string())
+        );
+        assert_eq!(
+            extract_release_year(&json!({ "attributes": { "releaseDate": "TBD" } })),
+            None
+        );
+        assert_eq!(
+            extract_release_year(&json!({ "attributes": {} })),
+            None
+        );
+    }
+
+    #[test]
+    fn motion_album_candidate_matches_enforces_edition_equality_and_bidirectional_parity() {
+        // Issue #2 regression: Vevo Live EP must NEVER match studio or Deluxe Positions
+        assert!(!motion_album_candidate_matches(
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            "Positions",
+            "Ariana Grande",
+        ));
+        assert!(!motion_album_candidate_matches(
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            "Positions (Deluxe)",
+            "Ariana Grande",
+        ));
+        // Even if album metadata is truncated to "Positions", live track title blocks studio Positions
+        assert!(!motion_album_candidate_matches(
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions",
+            "Positions",
+            "Ariana Grande",
+        ));
+        // Exact Vevo Live EP matches itself (including en-dash normalization)
+        assert!(motion_album_candidate_matches(
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            "Positions (Vevo Live Performances) – EP",
+            "Ariana Grande",
+        ));
+        // Exact Deluxe matches exact Deluxe, but never plain studio album (both directions)
+        assert!(motion_album_candidate_matches(
+            "positions",
+            "Ariana Grande",
+            "Positions (Deluxe)",
+            "Positions (Deluxe)",
+            "Ariana Grande",
+        ));
+        assert!(!motion_album_candidate_matches(
+            "positions",
+            "Ariana Grande",
+            "Positions",
+            "Positions (Deluxe)",
+            "Ariana Grande",
+        ));
+        assert!(!motion_album_candidate_matches(
+            "positions",
+            "Ariana Grande",
+            "Positions (Deluxe)",
+            "Positions",
+            "Ariana Grande",
+        ));
+        // Standard vs 3am Edition have different artwork
+        assert!(!motion_album_candidate_matches(
+            "Anti-Hero",
+            "Taylor Swift",
+            "Midnights",
+            "Midnights (3am Edition)",
+            "Taylor Swift",
+        ));
+        assert!(motion_album_candidate_matches(
+            "Anti-Hero",
+            "Taylor Swift",
+            "Midnights (3am Edition)",
+            "Midnights (3am Edition)",
+            "Taylor Swift",
+        ));
+        // Jay Chou studio vs live concert
+        assert!(!motion_album_candidate_matches(
+            "七里香",
+            "周杰伦",
+            "七里香",
+            "地表最強",
+            "周杰伦",
+        ));
+        // Empty album allows `<title> - Single` ONLY when edition tags match bidirectionally
+        assert!(motion_album_candidate_matches(
+            "Hello",
+            "Adele",
+            "",
+            "Hello - Single",
+            "Adele",
+        ));
+        assert!(!motion_album_candidate_matches(
+            "Hello",
+            "Adele",
+            "",
+            "Hello (Live) - Single",
+            "Adele",
+        ));
+        assert!(!motion_album_candidate_matches(
+            "Hello (Live)",
+            "Adele",
+            "",
+            "Hello - Single",
+            "Adele",
+        ));
+        assert!(!motion_album_candidate_matches(
+            "Hello",
+            "Adele",
+            "",
+            "Hello - EP",
+            "Adele",
+        ));
+    }
+
+    #[test]
+    fn parse_motion_video_lookup_distinguishes_found_confirmed_none_and_not_found() {
+        let with_video = json!({
+            "data": [{
+                "id": "1553944254",
+                "attributes": {
+                    "editorialVideo": {
+                        "motionDetailSquare": { "video": "https://mvod.itunes.apple.com/studio.m3u8" }
+                    }
+                }
+            }]
+        });
+        assert_eq!(
+            parse_motion_video_lookup_from_json(&with_video),
+            MotionVideoLookup::Found("https://mvod.itunes.apple.com/studio.m3u8".to_string())
+        );
+
+        let no_video = json!({
+            "data": [{
+                "id": "1849204391",
+                "attributes": { "name": "safety net (feat. Ty Dolla $ign) [live from Vevo]" },
+                "relationships": { "albums": { "data": [{ "id": "1849204134", "attributes": { "name": "Positions (Vevo Live Performances) - EP" } }] } }
+            }]
+        });
+        assert_eq!(
+            parse_motion_video_lookup_from_json(&no_video),
+            MotionVideoLookup::ConfirmedNoMotion
+        );
+
+        let empty = json!({ "data": [] });
+        assert_eq!(
+            parse_motion_video_lookup_from_json(&empty),
+            MotionVideoLookup::NotFound
+        );
+    }
+
+    #[test]
+    fn authoritative_id_gate_never_falls_back_to_fuzzy_search_after_confirmed_no_motion() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // 1. Live track 1849204391 exists in cn & us with ConfirmedNoMotion:
+        //    probed exact ID in cn and us, NEVER calls fuzzy album_search, returns None.
+        let id_calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let id_calls_c = id_calls.clone();
+        let search_calls_c = search_calls.clone();
+        let res = rt.block_on(resolve_track_motion_video_url_with_probes(
+            "cn",
+            Some("1849204391"),
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            move |sf, id| {
+                let log = id_calls_c.clone();
+                async move {
+                    log.lock().unwrap().push((sf, id));
+                    MotionVideoLookup::ConfirmedNoMotion
+                }
+            },
+            move |_sf, _enc| {
+                let cnt = search_calls_c.clone();
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    Some(vec![json!({
+                        "attributes": {
+                            "name": "Positions (Vevo Live Performances) - EP",
+                            "artistName": "Ariana Grande",
+                            "editorialVideo": {
+                                "motionDetailSquare": { "video": "https://mvod.itunes.apple.com/wrong.m3u8" }
+                            }
+                        }
+                    })])
+                }
+            },
+        ));
+        assert_eq!(res, None);
+        assert_eq!(
+            *id_calls.lock().unwrap(),
+            vec![
+                ("cn".to_string(), "1849204391".to_string()),
+                ("us".to_string(), "1849204391".to_string()),
+            ]
+        );
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            0,
+            "fuzzy album search MUST NOT run after exact ID confirmed no motion"
+        );
+
+        // 2. ConfirmedNoMotion in cn, but exact same numeric ID has motion in fallback us -> returns us URL!
+        let search_calls_2 = Arc::new(AtomicUsize::new(0));
+        let search_calls_2c = search_calls_2.clone();
+        let res2 = rt.block_on(resolve_track_motion_video_url_with_probes(
+            "cn",
+            Some("1553944254"),
+            "positions",
+            "Ariana Grande",
+            "Positions (Deluxe)",
+            |sf, _id| async move {
+                if sf == "us" {
+                    MotionVideoLookup::Found("https://mvod.itunes.apple.com/us_exact.m3u8".to_string())
+                } else {
+                    MotionVideoLookup::ConfirmedNoMotion
+                }
+            },
+            move |_sf, _enc| {
+                let cnt = search_calls_2c.clone();
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+            },
+        ));
+        assert_eq!(
+            res2.as_deref(),
+            Some("https://mvod.itunes.apple.com/us_exact.m3u8")
+        );
+        assert_eq!(search_calls_2.load(Ordering::SeqCst), 0);
+
+        // 3. When adam_id is None (or NotFound in all storefronts), hardened search runs and
+        //    still rejects studio Positions (Deluxe) for Vevo Live EP while accepting exact match.
+        let res3 = rt.block_on(resolve_track_motion_video_url_with_probes(
+            "cn",
+            None,
+            "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+            "Ariana Grande",
+            "Positions (Vevo Live Performances) - EP",
+            |_sf, _id| async { MotionVideoLookup::NotFound },
+            |_sf, _enc| async {
+                Some(vec![json!({
+                    "attributes": {
+                        "name": "Positions (Deluxe)",
+                        "artistName": "Ariana Grande",
+                        "editorialVideo": {
+                            "motionDetailSquare": { "video": "https://mvod.itunes.apple.com/deluxe.m3u8" }
+                        }
+                    }
+                })])
+            },
+        ));
+        assert_eq!(res3, None);
+    }
+
+    #[test]
+    fn resolve_album_candidate_preserves_editions_without_blind_first_fallback() {
+        let candidates = vec![
+            json!({
+                "id": "1537476578",
+                "attributes": { "name": "Positions", "artistName": "Ariana Grande" }
+            }),
+            json!({
+                "id": "1553944254",
+                "attributes": { "name": "Positions (Deluxe)", "artistName": "Ariana Grande" }
+            }),
+        ];
+
+        // Live EP absent from candidates -> MUST return None (never blindly pick arr.first())
+        assert!(select_best_resolved_album_candidate(
+            &candidates,
+            "Positions (Vevo Live Performances) - EP",
+            "Ariana Grande"
+        )
+        .is_none());
+
+        // Exact Deluxe resolves to 1553944254, NOT arr.first() (1537476578)
+        let deluxe = select_best_resolved_album_candidate(
+            &candidates,
+            "Positions (Deluxe)",
+            "Ariana Grande",
+        )
+        .expect("exact Deluxe album must resolve");
+        assert_eq!(deluxe.get("id").and_then(Value::as_str), Some("1553944254"));
+
+        // Exact studio Positions resolves to 1537476578
+        let studio = select_best_resolved_album_candidate(
+            &candidates,
+            "Positions",
+            "Ariana Grande",
+        )
+        .expect("exact studio album must resolve");
+        assert_eq!(studio.get("id").and_then(Value::as_str), Some("1537476578"));
+
+        // Wrong artist must not match
+        assert!(select_best_resolved_album_candidate(
+            &candidates,
+            "Positions",
+            "Different Artist"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn artwork_helpers_normalize_hdslb_dedup_auth_and_read_local_file() {
+        assert_eq!(
+            normalize_artwork_fetch_url("http://i0.hdslb.com/bfs/archive/abc.jpg"),
+            "https://i0.hdslb.com/bfs/archive/abc.jpg"
+        );
+        assert_eq!(
+            normalize_artwork_fetch_url("//i2.hdslb.com/bfs/archive/xyz.png"),
+            "https://i2.hdslb.com/bfs/archive/xyz.png"
+        );
+        assert_eq!(
+            normalize_artwork_fetch_url("http://192.168.1.10:5244/dav/cover.jpg"),
+            "http://192.168.1.10:5244/dav/cover.jpg"
+        );
+
+        register_artwork_auth_header(
+            "http://nas.local/webdav/",
+            "Authorization",
+            "Basic AAA",
+        );
+        register_artwork_auth_header(
+            "http://nas.local/webdav/",
+            "authorization",
+            "Basic BBB",
+        );
+        {
+            let guard = ARTWORK_AUTH_HEADERS.read().unwrap();
+            let matches: Vec<_> = guard
+                .iter()
+                .filter(|(p, _, _)| p == "http://nas.local/webdav/")
+                .collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].2, "Basic BBB");
+        }
+
+        // Test `file://` artwork read from temp file (clean up immediately)
+        let tmp_img = std::env::temp_dir().join(format!(
+            "am_light_art_test_{}.jpg",
+            std::process::id()
+        ));
+        let fake_jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        std::fs::write(&tmp_img, fake_jpg).expect("write temp art");
+        let file_url = url::Url::from_file_path(&tmp_img)
+            .expect("file url")
+            .to_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let loaded = rt
+            .block_on(fetch_artwork_bytes_if_current(&file_url, true, None))
+            .expect("load file:// art");
+        let _ = std::fs::remove_file(&tmp_img);
+        assert_eq!(&loaded[..], &fake_jpg[..]);
+    }
+
+    #[test]
+    fn match_library_song_in_snapshot_enforces_edition_parity_duration_and_excludes() {
+        let snapshot = vec![
+            LibrarySongMatch {
+                library_id: "i.studio_old".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                album: "叶惠美".to_string(),
+                duration_sec: 269.0,
+            },
+            LibrarySongMatch {
+                library_id: "i.live_new".to_string(),
+                title: "晴天 (Live)".to_string(),
+                artist: "周杰伦".to_string(),
+                album: "地表最强演唱会".to_string(),
+                duration_sec: 295.0,
+            },
+            LibrarySongMatch {
+                library_id: "i.remix".to_string(),
+                title: "晴天 (Remix)".to_string(),
+                artist: "周杰伦".to_string(),
+                album: "Remix".to_string(),
+                duration_sec: 270.0,
+            },
+            LibrarySongMatch {
+                library_id: "i.other_artist".to_string(),
+                title: "晴天".to_string(),
+                artist: "其他歌手".to_string(),
+                album: "合集".to_string(),
+                duration_sec: 210.0,
+            },
+        ];
+
+        let empty = HashSet::new();
+
+        // Studio query must NEVER match Live or Remix; matches studio_old cleanly
+        let hit_studio = match_library_song_in_snapshot(&snapshot, "晴天", "周杰伦", 269.0, &empty)
+            .expect("studio must match studio");
+        assert_eq!(hit_studio.library_id, "i.studio_old");
+
+        // Excluding pre-existing studio_old must return None (NEVER fall back to Live or Remix!)
+        let mut excluded = HashSet::new();
+        excluded.insert("i.studio_old".to_string());
+        assert!(
+            match_library_song_in_snapshot(&snapshot, "晴天", "周杰伦", 269.0, &excluded).is_none(),
+            "excluded studio track must NOT falsely match Live/Remix/other artist"
+        );
+
+        // Live query matches Live (including fullwidth punctuation) and NEVER studio
+        let hit_live =
+            match_library_song_in_snapshot(&snapshot, "晴天（Live）", "周杰伦", 294.0, &empty)
+                .expect("live must match live");
+        assert_eq!(hit_live.library_id, "i.live_new");
+
+        // Acoustic query must NOT match studio, live, or remix
+        assert!(
+            match_library_song_in_snapshot(&snapshot, "晴天 (Acoustic)", "周杰伦", 269.0, &empty)
+                .is_none()
+        );
+
+        // Wildcard empty-artist must NOT match unrelated song with different duration
+        assert!(
+            match_library_song_in_snapshot(&snapshot, "晴天", "", 0.0, &empty).is_none(),
+            "empty artist without duration confirmation must not wildcard-match"
+        );
+
+        // Large duration mismatch (>12s) must reject
+        assert!(
+            match_library_song_in_snapshot(&snapshot, "晴天", "周杰伦", 180.0, &empty).is_none(),
+            "duration delta >12s must not match"
+        );
+    }
 }

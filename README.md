@@ -5,7 +5,7 @@
 # AM Light
 
 **原生 Rust + Direct2D / DirectComposition 打造的轻量级多平台桌面音乐播放器**  
-亚像素逐字歌词 · 实时 WASAPI 音频鉴真可视化 · 五大播放后端 · 视口动态封面 · 五国界面语言
+亚像素逐字歌词 · 实时 WASAPI 音频鉴真可视化 · 八大播放后端 · 视口动态封面 · 五国界面语言
 
 <p>
   <a href="https://github.com/N20xDuli/AM-Light/releases">
@@ -61,7 +61,7 @@
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-en.png" alt="多播放后端与多语言设置（English 界面）" width="100%" />
       <br />
-      <sub><b>多播放后端 & 多语言设置（English 示例）</b> · 五大音源热切换、五国语言即时生效与内置 DRM 诊断</sub>
+      <sub><b>多播放后端 & 多语言设置（English 示例）</b> · 八大音源热切换、五国语言即时生效与内置 DRM 诊断</sub>
     </td>
   </tr>
 </table>
@@ -70,24 +70,30 @@
 
 ## 核心特性
 
-### v0.2.13 极简模式、歌词动效与三档上浮、自动更新及自适应性能策略
+### v0.2.14 本地 / NAS、B 站音频、系统托盘与输出悬窗、AMPLibraryAgent 1.1792+ 兼容及多项修复
 
-- **全新极简模式（`Ctrl+M` / 右上角一键切换）**：窗口自动收缩至侧栏宽度的正方形（`264×264` DIP）并记忆/还原原窗口位置与最大化状态；默认仅展示「发现」（集成主页/新发现/广播，默认折叠）、「资料库」（默认折叠）、「播放列表」（默认展开）与底部紧凑正在播放栏，点击任意分组或歌单后以类侧栏单列列表下钻浏览。
-- **歌词三档上浮距离、TTML 原生强调重构与字体精修**：在设置中新增「歌词上浮距离」（轻柔 / 适中 / 明显，当前最大档为默认）；原生识别 TTML 同词多 `<span>` 转音硬切分强调，普通英文长词采用零斜切/零拉伸轻量微飘，自动检测歌词强调默认关闭；优化中/日/韩歌词字重、字号与抗锯齿，中文波浪动效独立可控且更克制；歌词页失焦保持动态封面播放，超长曲名支持边缘渐变平滑滚动（每圈停顿 3 秒）。
-- **自适应性能策略与 D2D 渲染加固**：新增「性能策略」分级调度（均衡模式 / 高负载保护 / 内存压力分级释放），修正在节能节拍下的掉帧误判并避免活跃渲染期触发重量级内存整理；全量配对保护离屏 `SetTarget` 脏区状态与手动滚轮后拖动进度条即时解锁回弹。
-- **6 路并发跨平台歌单迁移、QQ 5,000 首分页 & 自动静默更新**：跨平台大歌单复制提速 5× 且关闭弹窗可立即取消后台任务；QQ 音乐歌单分页同步上限对齐至 5,000 首；新增启动自动检查更新（支持自动更新 / 跳过此版本 / 不再提示）、后台静默下载与下次启动快速更新，以及更新后变更概要弹窗。
+- **本地硬盘 / NAS 原生播放器 & B 站纯音频流（含定时关闭）**：新增「本地与 NAS」后端，支持本地目录、SMB 共享（`\\nas\share`）、WebDAV 与 Subsonic / Navidrome 曲库，采用原生 MediaFoundation + WASAPI 直出；新增「B 站音频」后端，仅拉取 DASH 纯音频轨（不下载视频画面），适合 ASMR、白噪音、故事电台与多 P 合集，支持扫码同步收藏夹并内置定时关闭功能。
+- **系统托盘、输出设备悬窗 & 网易云体验升级**：新增 Windows 系统托盘图标与首次关闭窗口询问（最小化到托盘或直接退出）；音频输出设备切换升级为悬浮选择窗，新增「跟随系统默认」动态跟随系统输出；网易云音乐新增「心动模式」一键开启、修复私人 FM 仅 3 首限制实现自动无限续播，并优化顶部「一起听」双人图标及歌词页自动隐藏。
+- **AMPLibraryAgent `1.1792+` 兼容与关键 Bug 修复**：全面适配微软商店版 Apple Music `1.1792+` 命令表偏移，内置启动多版本自检、升级引导与异常错播诊断（Issue #4）；修复 Live 曲目动态封面被正式专辑动态封面覆盖（Issue #2），歌手主页「专辑与单曲」补齐 5 大官方发行视图（专辑 / EP 与单曲 / 现场专辑 / 合辑 / 精选集），并修复自传 iCloud 曲目播放、混合歌单双向切歌竞态与连接过渡态「正在连接…」误报。
+- **⚠️ 实验性 / 测试功能（可能存在较多 Bug）**：新增 **「多源上传至 Apple Music 资料库 / 虚拟歌单」** 与 **「Spotify 网页引擎后端（内置 Edge Widevine）」**。这两项功能目前均处于 **测试 / 实验性阶段（Experimental）**，可能存在较多 Bug、限流、匹配误差或不稳定表现，欢迎提交 Issue 反馈。
 
 ### 多播放后端与跨平台歌单复制
 
-在 **「设置 -> 播放后端与音乐源」** 一键切换音源，主页、新发现、电台、搜索与曲库视图自动适配对应平台；支持不同平台间歌单**逐首智能匹配与一键复制**。
+在 **「设置 -> 播放后端与音乐源」** 一键切换 **八大播放后端**，主页、新发现、电台、搜索与曲库视图自动适配对应平台；支持不同平台间歌单**逐首智能匹配与一键复制**。
 
 | 播放后端 | 播放链路 | 核心能力 |
 | :--- | :--- | :--- |
-| **Apple Music 原生** | 本地微软商店版 `AMPLibraryAgent` | Hi-Res 无损 / ALAC 完整曲库、内置 DRM 一键修复、个人资料库同步 |
+| **Apple Music 原生** | 本地微软商店版 `AMPLibraryAgent` | Hi-Res 无损 / ALAC 完整曲库、兼容 `1.1792+` 新版服务与自检诊断、内置 DRM 一键修复、个人资料库同步 |
 | **Apple Music 网页版** | 本机 Edge 独立配置 + MusicKit JS | 免安装微软商店客户端、Widevine 完整播放、自动同步网页 Token |
-| **网易云音乐** | MediaFoundation + WASAPI 原生直出 | 原生 Direct2D 扫码/Cookie 登录与 VIP 等级展示、**一起听（与手机端互通、口令短链加入、互关一键邀请）**、YRC 逐字歌词 |
-| **QQ 音乐** | MediaFoundation + WASAPI 原生直出 | 巅峰榜 / 新歌 / 电台浏览、Cookie 解锁高音质并在无权限时平滑降级 |
+| **网易云音乐** | MediaFoundation + WASAPI 原生直出 | 原生 Direct2D 扫码/Cookie 登录与 VIP 等级展示、**心动模式 & 无限私人 FM**、**一起听（与手机端互通、口令短链加入、互关一键邀请）**、YRC 逐字歌词 |
+| **QQ 音乐** | MediaFoundation + WASAPI 原生直出 | 巅峰榜 / 新歌 / 电台浏览、5,000 首分页同步、Cookie 解锁高音质并在无权限时平滑降级 |
+| **本地与 NAS** | MediaFoundation + WASAPI 原生直出 | 本机硬盘目录、SMB 共享（`\\nas\share`）、WebDAV 与 Subsonic / Navidrome 原生扫描与无损直出 |
+| **B 站音频** | MediaFoundation + WASAPI 原生直出 | 仅拉取 DASH 纯音频流、支持 BV 号 / 收藏夹 / 多 P 合集与定时关闭，适合 ASMR、白噪音与故事电台 |
+| **Spotify（实验性 / 测试）** | 本机 Edge Widevine + Spotify Web API | ⚠️ **实验性 / 测试功能（可能存在较多 Bug）**：内置 Edge 网页引擎播放与控制 Spotify 曲库、歌单与随心听 |
 | **外置 SMTC 接管** | Windows SMTC 系统媒体会话 | 零焦点抢占接管 Spotify / 浏览器 / 任意播放器，完整复用歌词与可视化 |
+
+> [!NOTE]
+> **实验性 / 测试功能提示**：**「多源上传至 Apple Music 资料库 / 虚拟歌单」** 与 **「Spotify 网页引擎后端」** 当前仍为 **测试 / 实验性功能（Experimental）**，可能存在较多 Bug、接口限流或状态不同步问题，使用前请做好预期并欢迎提交 Issue 协助改进。
 
 ### 原生多语言界面（免重启即时生效）
 
@@ -128,7 +134,7 @@
 
 > [!TIP]
 > **不想安装微软商店版 Apple Music？**  
-> 您也可以直接启动 AM Light，前往 **「设置 -> 播放后端与音乐源」** 切换至 **Apple Music 网页版**、**网易云音乐**、**QQ 音乐** 或 **外置 SMTC**。
+> 您也可以直接启动 AM Light，前往 **「设置 -> 播放后端与音乐源」** 切换至 **Apple Music 网页版**、**网易云音乐**、**QQ 音乐**、**本地与 NAS**、**B 站音频**、**Spotify（实验性）** 或 **外置 SMTC**。
 
 ### 若原版 Apple Music 无法播放 / 点歌秒切
 
@@ -140,8 +146,8 @@
 
 ### 第二步：下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.2.13-x64.exe`）并运行安装。
-   - 静默安装：`AM-Light-Setup-v0.2.13-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.2.14-x64.exe`）并运行安装。
+   - 静默安装：`AM-Light-Setup-v0.2.14-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - 卸载方式：通过 Windows「已安装的应用」或安装目录下的 `Uninstall-AM-Light.exe` 卸载。
 2. 启动 AM Light，在 **「设置」** 中可随时切换播放后端与界面语言。
 
@@ -173,7 +179,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # 构建主程序（Release）
 cargo build --release --bin AM-Light
 
-# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.2.13-x64.exe）
+# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.2.14-x64.exe）
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```

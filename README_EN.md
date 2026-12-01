@@ -5,7 +5,7 @@
 # AM Light
 
 **Lightweight Native Multi-Backend Desktop Music Player Built with Rust & Direct2D / DirectComposition**  
-Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 5 Playback Backends · Viewport Motion Art · 5 UI Languages
+Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 8 Playback Backends · Viewport Motion Art · 5 UI Languages
 
 <p>
   <a href="https://github.com/N20xDuli/AM-Light/releases">
@@ -61,7 +61,7 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 5 Playback Ba
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-en.png" alt="Multi-Backend and Multi-Language Settings" width="100%" />
       <br />
-      <sub><b>Multi-Backend & Multi-Language Settings</b> · Instant 5-backend switching, 5 UI languages with live reload & built-in DRM diagnostics</sub>
+      <sub><b>Multi-Backend & Multi-Language Settings</b> · Instant 8-backend switching, 5 UI languages with live reload & built-in DRM diagnostics</sub>
     </td>
   </tr>
 </table>
@@ -70,24 +70,30 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 5 Playback Ba
 
 ## Key Features
 
-### What's New in v0.2.13 — Minimal Mode, 3-Tier Lyrics Lift, Auto-Updater & Adaptive Performance Policy
+### What's New in v0.2.14 — Local/NAS & Bilibili Audio, System Tray, Output Popover, AMPLibraryAgent 1.1792+ Compat & Fixes
 
-- **Minimal Mode (`Ctrl+M` / Top-Bar Toggle)**: Shrinks the window cleanly into a sidebar-width square (`264×264` DIP) while preserving and restoring the normal desktop geometry and maximized state; displays only collapsible **Discover** (Home / New / Radio, collapsed by default), **Library** (collapsed by default), **Playlists** (expanded by default), a compact bottom Now Playing bar, and single-column sidebar-style drill-down lists.
-- **3-Tier Lyrics Lift Distance, Plan A TTML Emphasis & Typography Polish**: Adds a 3-tier **Lyrics Lift Distance** setting (*Subtle / Balanced / Pronounced*, defaulting to the previous max); natively detects multi-`<span>` TTML melisma emphasis while keeping plain long English words on a gentle shear-free/stretch-free float and defaulting auto-emphasis detection to Off; refines CJK lyrics weight/size/anti-aliasing and restrained frontier wave; keeps motion covers playing when Lyrics is unfocused and adds smooth edge-faded marquee scrolling (with a 3s pause per cycle) for long track titles.
-- **Adaptive Performance Policy & D2D Stability Hardening**: Introduces collapsible **Performance Policy** guards (Auto Balanced GPU/CPU/VRAM load guard and staged RAM pressure relief without active-frame heavy trimming), fixes VSync/paced frame timing accuracy, pairs offscreen `SetTarget` dirty-clip guards across all D2D surfaces, and unlocks manual lyrics wheel-scroll immediately on progress-bar seeks.
-- **6-Way Cancellable Playlist Transfer, QQ Music 5,000-Track Pagination & Auto-Updater**: Speeds up cross-platform large playlist copying by ~5× with immediate `AbortHandle` cancellation on close; lifts QQ Music playlist pagination to 5,000 tracks; adds startup update checks (*Update Now / Skip Version / Don't Ask Again*), optional background silent update staging for fast install on next launch, and post-update What's New summaries.
+- **Local / NAS Native Player & Bilibili Audio-Only Mode (with Sleep Timer)**: Adds a **Local & NAS** backend supporting local folders, SMB shares (`\\nas\share`), WebDAV, and Subsonic / Navidrome libraries via native MediaFoundation + WASAPI; adds a **Bilibili Audio** backend that streams DASH audio-only tracks without downloading video (ideal for ASMR, white noise, story radio, and multi-part series, with QR favorites sync) plus a built-in Sleep Timer.
+- **System Tray, Output Device Popover & NetEase Upgrades**: Adds a Windows system tray icon with a first-close dialog (*Minimize to Tray* vs *Exit*); upgrades audio output device selection to a floating popover with dynamic **Follow System Default** switching; adds 1-click **Heartbeat Mode**, removes the 3-track Private FM limit for continuous infinite playback on NetEase Cloud, and refines the two-person **Listen Together** header icon (auto-hidden on the Lyrics view).
+- **AMPLibraryAgent `1.1792+` Compatibility & Key Bug Fixes**: Full command-table offset compatibility for Microsoft Store Apple Music `1.1792+` with startup version self-checks, upgrade hints, and wrong-track diagnostics (Issue #4); fixes Live tracks being overwritten by studio album motion artwork (Issue #2), completes all 5 official Artist discography sections (*Albums / Singles & EPs / Live Albums / Compilations / Appears On*), and resolves iCloud uploaded track playback failures, mixed-playlist next/previous races, and transient "Connecting…" false warnings.
+- **⚠️ Experimental / Beta Features (May Contain Bugs)**: Introduces **Multi-Source Library Upload / Virtual Playlists** and the **Spotify Web Engine Backend (Built-in Edge Widevine)**. Both features are **Experimental / Testing** and may contain bugs, API rate limits, matching errors, or instability — please open an Issue to share feedback.
 
 ### Multi-Backend Playback & Cross-Platform Playlist Transfer
 
-Switch seamlessly between **5 playback backends** under **Settings → Playback Backend & Music Source**. Home, New, Radio, Search, and Library pages automatically adapt to the active platform, with **track-by-track cross-platform playlist matching and copying**.
+Switch seamlessly between **8 playback backends** under **Settings → Playback Backend & Music Source**. Home, New, Radio, Search, and Library pages automatically adapt to the active platform, with **track-by-track cross-platform playlist matching and copying**.
 
 | Backend | Playback Engine | Highlights |
 | :--- | :--- | :--- |
-| **Apple Music Native** | Official Store `AMPLibraryAgent` IPC | Hi-Res Lossless / ALAC playback, built-in 1-Click DRM repair, cloud library sync |
+| **Apple Music Native** | Official Store `AMPLibraryAgent` IPC | Hi-Res Lossless / ALAC playback, `1.1792+` compatibility & self-check diagnostics, built-in 1-Click DRM repair, cloud library sync |
 | **Apple Music Web** | Isolated Edge + MusicKit JS | No Store client required, Widevine playback, 1-click Web Token sync |
-| **NetEase Cloud** | Native MediaFoundation + WASAPI | Built-in Direct2D QR/Cookie login & VIP badge, **Listen Together (phone cross-sync, short-link join, mutual friend invites)**, YRC word lyrics |
-| **QQ Music** | Native MediaFoundation + WASAPI | Top Charts / Radio / Search, browser Cookie unlock with graceful quality fallback |
+| **NetEase Cloud** | Native MediaFoundation + WASAPI | Built-in Direct2D QR/Cookie login & VIP badge, **Heartbeat Mode & Infinite Private FM**, **Listen Together (phone cross-sync, short-link join, mutual friend invites)**, YRC word lyrics |
+| **QQ Music** | Native MediaFoundation + WASAPI | Top Charts / Radio / Search, 5,000-track playlist pagination, browser Cookie unlock with graceful quality fallback |
+| **Local & NAS** | Native MediaFoundation + WASAPI | Local folders, SMB shares (`\\nas\share`), WebDAV, and Subsonic / Navidrome native library scanning & lossless playback |
+| **Bilibili Audio** | Native MediaFoundation + WASAPI | DASH audio-only streaming (no video), BV / Favorites / multi-part series support & Sleep Timer for ASMR, white noise & radio |
+| **Spotify (Experimental)** | Isolated Edge Widevine + Spotify Web API | ⚠️ **Experimental / Testing (may contain bugs)**: browse and play Spotify tracks, playlists & radio via built-in Edge web engine |
 | **External SMTC** | Windows System Media Transport | Non-intrusive bridge for Spotify, browsers, or any player with full lyrics & visualizer |
+
+> [!NOTE]
+> **Experimental / Beta Features Notice**: **Multi-Source Library Upload / Virtual Playlists** and the **Spotify Web Engine Backend** are currently **Experimental / Testing features** and may exhibit bugs, rate limiting, or synchronization quirks. Feedback and bug reports via GitHub Issues are welcome.
 
 ### Native Multi-Language Support (Zero-Restart Live Switch)
 
@@ -128,7 +134,7 @@ When using the default **Apple Music Native** backend (powered by the official M
 
 > [!TIP]
 > **Prefer not to install the Store Apple Music app?**  
-> Launch AM Light directly and go to **Settings → Playback Backend & Music Source** to switch to **Apple Music Web**, **NetEase Cloud**, **QQ Music**, or **External SMTC**.
+> Launch AM Light directly and go to **Settings → Playback Backend & Music Source** to switch to **Apple Music Web**, **NetEase Cloud**, **QQ Music**, **Local & NAS**, **Bilibili Audio**, **Spotify (Experimental)**, or **External SMTC**.
 
 ### Fixing Official Apple Music 0:00 Stall / Instant Track Skip (DRM)
 
@@ -140,8 +146,8 @@ If third-party iOS signing tools (e.g., Sideloadly) or broken folder ACLs cause 
 
 ### Step 2: Download & Install
 
-1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.13-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
-   - Silent install: `AM-Light-Setup-v0.2.13-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.14-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
+   - Silent install: `AM-Light-Setup-v0.2.14-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - Uninstall via Windows **Installed Apps** or `Uninstall-AM-Light.exe` inside the install folder.
 2. Launch AM Light and configure your preferred playback backend and UI language under **Settings**.
 
@@ -173,7 +179,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # Build main executable (Release)
 cargo build --release --bin AM-Light
 
-# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.13-x64.exe)
+# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.14-x64.exe)
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```
