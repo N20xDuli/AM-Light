@@ -14,6 +14,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D4?style=flat-square" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20Direct2D%20%2F%20DComp-18181B?style=flat-square" alt="Rust Direct2D" />
   <img src="https://img.shields.io/badge/i18n-%E7%AE%80%E4%BD%93%20%7C%20%E7%B9%81%E9%AB%94%20%7C%20EN%20%7C%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%7C%20%ED%95%9C%EA%B5%AD%EC%96%B4-6366F1?style=flat-square" alt="5 UI Languages" />
+  <img src="https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-1124966703-12B7F5?style=flat-square" alt="QQ 交流群 1124966703" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="MIT License" />
   </a>
@@ -70,12 +71,13 @@
 
 ## 核心特性
 
-### v0.2.14 本地 / NAS、B 站音频、系统托盘与输出悬窗、AMPLibraryAgent 1.1792+ 兼容及多项修复
+### v0.2.16 Apple Music 网页后端升级静默后台零渲染引擎（标注不推荐）、本地播放与暂停时钟修复、歌词页高清封面与导航重构
 
-- **本地硬盘 / NAS 原生播放器 & B 站纯音频流（含定时关闭）**：新增「本地与 NAS」后端，支持本地目录、SMB 共享（`\\nas\share`）、WebDAV 与 Subsonic / Navidrome 曲库，采用原生 MediaFoundation + WASAPI 直出；新增「B 站音频」后端，仅拉取 DASH 纯音频轨（不下载视频画面），适合 ASMR、白噪音、故事电台与多 P 合集，支持扫码同步收藏夹并内置定时关闭功能。
-- **系统托盘、输出设备悬窗 & 网易云体验升级**：新增 Windows 系统托盘图标与首次关闭窗口询问（最小化到托盘或直接退出）；音频输出设备切换升级为悬浮选择窗，新增「跟随系统默认」动态跟随系统输出；网易云音乐新增「心动模式」一键开启、修复私人 FM 仅 3 首限制实现自动无限续播，并优化顶部「一起听」双人图标及歌词页自动隐藏。
-- **AMPLibraryAgent `1.1792+` 兼容与关键 Bug 修复**：全面适配微软商店版 Apple Music `1.1792+` 命令表偏移，内置启动多版本自检、升级引导与异常错播诊断（Issue #4）；修复 Live 曲目动态封面被正式专辑动态封面覆盖（Issue #2），歌手主页「专辑与单曲」补齐 5 大官方发行视图（专辑 / EP 与单曲 / 现场专辑 / 合辑 / 精选集），并修复自传 iCloud 曲目播放、混合歌单双向切歌竞态与连接过渡态「正在连接…」误报。
-- **⚠️ 实验性 / 测试功能（可能存在较多 Bug）**：新增 **「多源上传至 Apple Music 资料库 / 虚拟歌单」** 与 **「Spotify 网页引擎后端（内置 Edge Widevine）」**。这两项功能目前均处于 **测试 / 实验性阶段（Experimental）**，可能存在较多 Bug、限流、匹配误差或不稳定表现，欢迎提交 Issue 反馈。
+- **Apple Music 网页版升级后台零渲染引擎（⚠️ 不推荐）**：Apple Music 网页后端升级为默认无窗静默后台零渲染音频引擎，支持登录 Apple ID 后自动切回后台隐藏窗口，并新增 Edge 独立配置文件锁残留自愈机制；因网页端音质上限仅为 **AAC 256kbps** 且依赖本机 Edge 浏览器进程，现已在界面与文档中明确标注为 **「不推荐」**，建议优先使用 **Apple Music 原生** 无损后端。
+- **本地音乐与全后端播放稳定性修复**：修复本地音乐含中文及 `#` 路径（如 `MC#`）播放时切片崩溃卡死、点击「下一首」偶发无声以及 `.ogg` 缺少解码器时的错误提示；修复播放中点击暂停导致进度条倒退与歌词抽搐（覆盖全播放后端与歌词时钟），并精简播放准备期加载态（移除封面转圈遮罩，仅保留播放控件加载动画）。
+- **歌词页高清封面、动效升级与交互修复**：新增歌词页封面/动态封面清晰度三档设置（自动 / 开启压缩 / 关闭压缩），2K/4K 高分屏自动启用高清动态与静态封面；歌词加载态升级为呼吸三点动效与匹配成功模糊渐入过渡，底部新增永久自动隐藏的 iPadOS 风格小白条；修复多声部（`x-bg`）歌词模糊异常、全屏/歌词页切换后左上角「编辑」按钮弹簧震荡抽搐以及顶部右侧点击不可见歌词误跳转。
+- **返回导航重构、待播队列与系统托盘修复**：重构返回导航并支持页面滚动位置恢复、鼠标侧键与 `Alt+←` 快捷返回，修复详情页连续返回数据错位与 Apple Music 艺人头像无法显示；修复点击关闭按钮未正确最小化到系统托盘的问题；Apple Music 原生「下一首播放」支持即时插入待播清单，多艺人曲目支持自由选择前往任意一位艺人主页，并补充杜比全景声标注搁置说明。
+- **⚠️ 实验性 / 不推荐功能说明**：**「多源上传至 Apple Music 资料库 / 虚拟歌单」** 与 **「Spotify 网页引擎后端（内置 Edge Widevine）」** 目前仍处于 **测试 / 实验性阶段（Experimental）**，可能存在较多 Bug、限流或不稳定表现；**「Apple Music 网页版」** 标记为 **不推荐**，欢迎提交 Issue 或加入 QQ 交流群 `1124966703` 反馈。
 
 ### 多播放后端与跨平台歌单复制
 
@@ -84,7 +86,7 @@
 | 播放后端 | 播放链路 | 核心能力 |
 | :--- | :--- | :--- |
 | **Apple Music 原生** | 本地微软商店版 `AMPLibraryAgent` | Hi-Res 无损 / ALAC 完整曲库、兼容 `1.1792+` 新版服务与自检诊断、内置 DRM 一键修复、个人资料库同步 |
-| **Apple Music 网页版** | 本机 Edge 独立配置 + MusicKit JS | 免安装微软商店客户端、Widevine 完整播放、自动同步网页 Token |
+| **Apple Music 网页版（不推荐）** | 本机 Edge 后台零渲染引擎 + MusicKit JS | ⚠️ **不推荐（优先建议 Apple Music 原生无损后端）**：已升级静默后台零渲染引擎、登录后自动隐藏与 Edge 配置锁残留自愈、自动同步 Token；但音质上限仅 AAC 256kbps 且依赖本机浏览器进程 |
 | **网易云音乐** | MediaFoundation + WASAPI 原生直出 | 原生 Direct2D 扫码/Cookie 登录与 VIP 等级展示、**心动模式 & 无限私人 FM**、**一起听（与手机端互通、口令短链加入、互关一键邀请）**、YRC 逐字歌词 |
 | **QQ 音乐** | MediaFoundation + WASAPI 原生直出 | 巅峰榜 / 新歌 / 电台浏览、5,000 首分页同步、Cookie 解锁高音质并在无权限时平滑降级 |
 | **本地与 NAS** | MediaFoundation + WASAPI 原生直出 | 本机硬盘目录、SMB 共享（`\\nas\share`）、WebDAV 与 Subsonic / Navidrome 原生扫描与无损直出 |
@@ -93,7 +95,9 @@
 | **外置 SMTC 接管** | Windows SMTC 系统媒体会话 | 零焦点抢占接管 Spotify / 浏览器 / 任意播放器，完整复用歌词与可视化 |
 
 > [!NOTE]
-> **实验性 / 测试功能提示**：**「多源上传至 Apple Music 资料库 / 虚拟歌单」** 与 **「Spotify 网页引擎后端」** 当前仍为 **测试 / 实验性功能（Experimental）**，可能存在较多 Bug、接口限流或状态不同步问题，使用前请做好预期并欢迎提交 Issue 协助改进。
+> **后端建议与实验性功能提示**：
+> - **Apple Music 网页版（不推荐）**：虽已升级无窗后台零渲染引擎与 Edge 配置锁残留自愈，但受限于网页版 **AAC 256kbps 音质上限** 及本机 Edge 进程依赖，**强烈建议优先使用「Apple Music 原生」无损后端**。
+> - **实验性 / 测试功能**：**「多源上传至 Apple Music 资料库 / 虚拟歌单」** 与 **「Spotify 网页引擎后端」** 当前仍为 **测试 / 实验性功能（Experimental）**，可能存在较多 Bug、接口限流或状态不同步问题，欢迎提交 Issue 协助改进。
 
 ### 原生多语言界面（免重启即时生效）
 
@@ -134,7 +138,7 @@
 
 > [!TIP]
 > **不想安装微软商店版 Apple Music？**  
-> 您也可以直接启动 AM Light，前往 **「设置 -> 播放后端与音乐源」** 切换至 **Apple Music 网页版**、**网易云音乐**、**QQ 音乐**、**本地与 NAS**、**B 站音频**、**Spotify（实验性）** 或 **外置 SMTC**。
+> 您也可以直接启动 AM Light，前往 **「设置 -> 播放后端与音乐源」** 切换至 **网易云音乐**、**QQ 音乐**、**本地与 NAS**、**B 站音频**、**外置 SMTC**，或备选的 **Apple Music 网页版（不推荐：音质上限 AAC 256kbps 且依赖本机 Edge 进程，建议优先使用原生无损后端）** / **Spotify（实验性）**。
 
 ### 若原版 Apple Music 无法播放 / 点歌秒切
 
@@ -146,14 +150,14 @@
 
 ### 第二步：下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.2.14-x64.exe`）并运行安装。
-   - 静默安装：`AM-Light-Setup-v0.2.14-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.2.16-x64.exe`）并运行安装。
+   - 静默安装：`AM-Light-Setup-v0.2.16-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - 卸载方式：通过 Windows「已安装的应用」或安装目录下的 `Uninstall-AM-Light.exe` 卸载。
 2. 启动 AM Light，在 **「设置」** 中可随时切换播放后端与界面语言。
 
 ### 第三步：同步云端歌单与个人资料库（可选）
 
-- **Apple Music**：在浏览器登录 https://music.apple.com，从开发者工具复制 `media-user-token`（或完整 Cookie），在 **「设置 -> Apple Music 账号与地区」** 点击 **「粘贴保存」** 并 **「验证」**；若使用「Apple Music 网页版」后端，登录后可一键 **「同步网页 Token」**。
+- **Apple Music**：在浏览器登录 https://music.apple.com，从开发者工具复制 `media-user-token`（或完整 Cookie），在 **「设置 -> Apple Music 账号与地区」** 点击 **「粘贴保存」** 并 **「验证」**；若使用「Apple Music 网页版（不推荐）」后端，登录后可一键 **「同步网页 Token」**。
 - **网易云音乐**：在 **「设置 -> 网易云音乐账号与音质」** 点击 **「扫码登录」**，使用手机 App 扫码即可同步歌单、每日推荐与 VIP 音质。
 - **QQ 音乐**：在 **「设置 -> QQ 音乐账号与音质」** 粘贴浏览器 Cookie（含 `uin` 与 `qm_keyst`）即可同步个人歌单与高音质。
 - **隐私说明**：所有账号凭据、Token 与本地缓存**仅保存在您本机用户目录**，本仓库与发行安装包中不包含任何个人会话或凭据。
@@ -179,10 +183,17 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # 构建主程序（Release）
 cargo build --release --bin AM-Light
 
-# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.2.14-x64.exe）
+# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.2.16-x64.exe）
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```
+
+---
+
+## 交流与反馈
+
+- **QQ 交流群**：`1124966703`
+- **问题反馈 / 功能建议**：[GitHub Issues](https://github.com/N20xDuli/AM-Light/issues)
 
 ---
 

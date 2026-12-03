@@ -9,14 +9,14 @@ use crate::am_import;
 use crate::amp_compat::{self, AmpCompatReport, AmpProfileId, CommandResolutionSource};
 use crate::audio_viz::{self, AudioOutputDevice, LiveVisualizerSnapshot};
 use crate::backends::{
-    BilibiliQuality, LocalNasSource, LocalSourceKind, NetEaseQrState, NetEaseQuality,
+    self, BilibiliQuality, LocalNasSource, LocalSourceKind, NetEaseQrState, NetEaseQuality,
     PlaybackBackend, QQQuality, WebAmStatus,
 };
 use crate::bilibili_api;
 use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
 use crate::d2d_renderer::{
-    D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsLatinLetterSpacing, SfIcon, TextAlign,
-    BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
+    self, D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsLatinLetterSpacing, SfIcon,
+    TextAlign, BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
 };
 use crate::downloads::{self, DownloadsOverview};
 use crate::drm_fix::{self, DrmDiagReport};
@@ -28,7 +28,7 @@ use crate::listen_together::{
 use crate::local_media;
 use crate::lyrics::{self, LyricsLiftDistance, NonEmphasisLyricsEffect, ParsedLyrics};
 use crate::lyrics_view::{lyrics_click_seek_margin_sec, LyricsHitAction, LyricsViewState};
-use crate::motion_art::{MotionArtManager, MotionTelemetry, MAX_VIEWPORT_SLOTS};
+use crate::motion_art::{self, MotionArtManager, MotionTelemetry, MAX_VIEWPORT_SLOTS};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 use crate::native_player;
@@ -56,6 +56,8 @@ pub const WM_APP_TRAY_HIDE_WINDOW: u32 = 0x801C;
 pub const WM_APP_TRAY_FORCE_EXIT: u32 = 0x801D;
 /// Custom Win32 message posted when playing track changes so `wnd_proc` refreshes the tray tooltip.
 pub const WM_APP_TRAY_UPDATE_TOOLTIP: u32 = 0x801E;
+/// Custom Win32 message posted by single-instance handoff so `wnd_proc` restores & focuses a tray-hidden window cleanly.
+pub const WM_APP_TRAY_RESTORE_WINDOW: u32 = 0x801F;
 
 static ACTIVE_PLAYBACK_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ACTIVE_PLAYING_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -385,6 +387,23 @@ fn default_playback_volume() -> f64 {
 }
 
 pub const TOP_BAR_GUARD_H: f32 = 58.0;
+pub const AM_LIBRARY_ARTISTS_PATH: &str =
+    "v1/me/library/artists?limit=100&include=catalog&l=zh-Hans-CN";
+
+fn is_artist_media_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "artists"
+            | "artist"
+            | "library-artists"
+            | "ne-artist"
+            | "qq-artist"
+            | "local-artist"
+            | "subsonic-artist"
+            | "bili-up"
+            | "sp-artist"
+    )
+}
 
 /// Action taken when the user clicks the main window close (`×`) button or presses Alt+F4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -393,6 +412,28 @@ pub enum CloseWindowAction {
     Ask,
     MinimizeToTray,
     Exit,
+}
+
+/// Clarity / compression policy for the Lyrics page static cover & `lyrics_cover` motion art slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LyricsCoverClarityMode {
+    #[default]
+    Auto,
+    Compressed,
+    Uncompressed,
+}
+
+/// Returns `true` when the Lyrics page cover & `lyrics_cover` motion art should bypass standard
+/// compression (1400px static hero decode / 1080p AVC motion tier).
+pub fn should_disable_lyrics_cover_compression(
+    mode: LyricsCoverClarityMode,
+    phys_size: (u32, u32),
+) -> bool {
+    match mode {
+        LyricsCoverClarityMode::Uncompressed => true,
+        LyricsCoverClarityMode::Compressed => false,
+        LyricsCoverClarityMode::Auto => phys_size.0 >= 2560 || phys_size.1 >= 1440,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,7 +448,7 @@ pub struct AppSettings {
     pub smtc_publish_enabled: bool,
     #[serde(default)]
     pub playback_backend: PlaybackBackend,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub web_am_hide_window: bool,
     #[serde(default)]
     pub netease_cookie: String,
@@ -493,6 +534,8 @@ pub struct AppSettings {
     pub perf_policy: PerfPolicyConfig,
     #[serde(default = "default_true")]
     pub motion_artwork_enabled: bool,
+    #[serde(default)]
+    pub lyrics_cover_clarity: LyricsCoverClarityMode,
     #[serde(default = "default_true")]
     pub live_eq_icon_spectrum: bool,
     #[serde(default)]
@@ -540,7 +583,7 @@ impl Default for AppSettings {
             use_builtin_service: true,
             smtc_publish_enabled: true,
             playback_backend: PlaybackBackend::AppleMusicNative,
-            web_am_hide_window: false,
+            web_am_hide_window: true,
             netease_cookie: String::new(),
             netease_uid: 0,
             netease_nickname: String::new(),
@@ -585,6 +628,7 @@ impl Default for AppSettings {
             lyrics_blur_downsample: false,
             perf_policy: PerfPolicyConfig::default(),
             motion_artwork_enabled: true,
+            lyrics_cover_clarity: LyricsCoverClarityMode::Auto,
             live_eq_icon_spectrum: true,
             aggressive_memory_release: false,
             reduce_motion: false,
@@ -854,6 +898,12 @@ pub enum PageRoute {
     Settings,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavHistoryEntry {
+    pub route: PageRoute,
+    pub scroll_y: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MinimalNavPage {
     /// Root Minimal Mode sidebar: Discover (collapsed), Library (collapsed), Playlists (expanded).
@@ -915,7 +965,19 @@ pub struct ContextMenuState {
     pub anchor: RectF,
     pub target: ContextMenuTarget,
     pub show_playlist_submenu: bool,
+    pub show_artist_submenu: bool,
     pub from_lyrics: bool,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+    pub menu_rect: RectF,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtistPickerModal {
+    pub artists: Vec<String>,
+    pub source_title: String,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
 }
 
 pub const PLAYLIST_TRANSFER_CONCURRENCY: usize = 6;
@@ -1749,6 +1811,7 @@ pub enum UiAction {
     ToggleLyricsCjkWaveShear,
     ToggleLyricsEndHoldGlow,
     ToggleLyricsBlurDownsample,
+    SetLyricsCoverClarity(LyricsCoverClarityMode),
     // Collapsible Adaptive Performance Policy actions
     TogglePerfPolicyExpanded,
     SetPerfPolicyMode(PerfPolicyMode),
@@ -1789,12 +1852,19 @@ pub enum UiAction {
     CloseContextMenu,
     PlayNextTrack(AgentTrackInput),
     ToggleContextPlaylistSubmenu,
+    ToggleContextArtistSubmenu,
     AddTrackToPlaylist {
         playlist_id: String,
         playlist_name: String,
         track: AgentTrackInput,
     },
     GoToArtistByName(String),
+    GoToArtistExact(String),
+    OpenArtistPicker {
+        artists: Vec<String>,
+        source_title: String,
+    },
+    CloseArtistPicker,
     GoToAlbumByName {
         album_name: String,
         artist_name: String,
@@ -1932,7 +2002,8 @@ pub struct AppUi {
 
     // Navigation, Page Transitions & Smooth Inertial Scroll
     pub route: PageRoute,
-    pub nav_history: Vec<PageRoute>,
+    pub nav_history: Vec<NavHistoryEntry>,
+    detail_history_cache: Vec<(String, ContainerDetailData)>,
     pub route_trans: f32,
     pub route_trans_dir: f32,
     pub lyrics_open_spring: lyrics::Spring1D,
@@ -2039,6 +2110,8 @@ pub struct AppUi {
     detail_mem_lru_seq: u64,
     lyrics_queue_version: u64,
     lyrics_queue_sync_epoch: u64,
+    last_lyrics_queue_sig: (u8, u64, u64, usize, u64, bool, u64, usize),
+    last_queue_backend: Option<PlaybackBackend>,
     pub downloads_info: DownloadsOverview,
     pub downloads_paused: bool,
 
@@ -2141,6 +2214,9 @@ pub struct AppUi {
     pub is_window_focused: bool,
     pub is_window_minimized: bool,
     pub current_monitor_hz: u32,
+    pub current_monitor_phys_size: (u32, u32),
+    pub latched_lyrics_uncompressed: bool,
+    latched_lyrics_clarity_track_key: String,
 
     // Pointer, Dragging & Hit-testing
     pub mouse_pos: (f32, f32),
@@ -2162,6 +2238,7 @@ pub struct AppUi {
     smtc_anchor_calibrated: bool,
     pub smtc_optimistic_seek: Option<(f64, Instant)>,
     pub seek_antibounce_lock: Option<(f64, Instant)>,
+    pub optimistic_pause_until: Option<Instant>,
     smtc_seek_pre_univ: i64,
     pub lyrics_fetched_with_dur: f64,
     lyrics_req_seq: u64,
@@ -2244,6 +2321,7 @@ pub struct AppUi {
     pub pending_detail_motion_url: Option<String>,
     // Unified `•••` Liquid Glass Context Menu + Cross-Platform Playlist Transfer Modal + Play Next Queue
     pub context_menu: Option<ContextMenuState>,
+    pub artist_picker_modal: Option<ArtistPickerModal>,
     pub transfer_modal: Option<PlaylistTransferState>,
     playlist_transfer_abort: Option<tokio::task::AbortHandle>,
     playlist_transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -2268,9 +2346,12 @@ pub struct AppUi {
     pub queue_scroll_vel_y: f32,
     pub queue_max_scroll_y: f32,
     pub play_next_queue: std::collections::VecDeque<AgentTrackInput>,
+    #[cfg(test)]
+    test_base_queue: Option<Vec<AgentTrackInput>>,
     pub last_mouse_move_at: Instant,
     pub last_user_interaction_at: Instant,
     has_active_glass_motion: bool,
+    pub last_glass_refraction_blend: f32,
     toggle_slide_anims: HashMap<u64, f32>,
     has_settling_toggle: bool,
     context_menu_open_spring: lyrics::Spring1D,
@@ -2875,7 +2956,12 @@ impl AppUi {
         };
         sync_am_pending_runtime_paths(&init_pending_sync);
         let init_volume = settings.playback_volume.clamp(0.0, 1.0);
+        let init_latched_uncompressed = should_disable_lyrics_cover_compression(
+            settings.lyrics_cover_clarity,
+            (1920, 1080),
+        );
         set_active_playing_backend(settings.playback_backend);
+        web_am_player::set_seed_user_token(&settings.user_token);
         let mut ui = Self {
             settings,
             rt,
@@ -2884,6 +2970,7 @@ impl AppUi {
             wake_hwnd,
             route: PageRoute::Home,
             nav_history: Vec::new(),
+            detail_history_cache: Vec::with_capacity(16),
             route_trans: 1.0,
             route_trans_dir: 1.0,
             lyrics_open_spring: lyrics::Spring1D::new(0.0, 1.0, 168.0, 26.2),
@@ -2993,6 +3080,8 @@ impl AppUi {
             detail_mem_lru_seq: 0,
             lyrics_queue_version: 1,
             lyrics_queue_sync_epoch: 0,
+            last_lyrics_queue_sig: (u8::MAX, 0, 0, 0, 0, false, 0, 0),
+            last_queue_backend: None,
             downloads_info: DownloadsOverview::default(),
             downloads_paused: false,
             playing_backend: None,
@@ -3035,7 +3124,7 @@ impl AppUi {
             sleep_timer: SleepTimerMode::Off,
             sleep_timer_gen: 0,
             sleep_timer_abort: None,
-            web_am_status: WebAmStatus::default(),
+            web_am_status: web_am_player::get_status(),
             spotify_status: spotify_player::SpotifyWebStatus::default(),
             spotify_account: init_spotify_account,
             spotify_token_box_focused: false,
@@ -3077,6 +3166,9 @@ impl AppUi {
             is_window_focused: true,
             is_window_minimized: false,
             current_monitor_hz: 60,
+            current_monitor_phys_size: (1920, 1080),
+            latched_lyrics_uncompressed: init_latched_uncompressed,
+            latched_lyrics_clarity_track_key: String::new(),
             mouse_pos: (-100.0, -100.0),
             mouse_down: false,
             active_drag: None,
@@ -3094,6 +3186,7 @@ impl AppUi {
             smtc_anchor_calibrated: false,
             smtc_optimistic_seek: None,
             seek_antibounce_lock: None,
+            optimistic_pause_until: None,
             smtc_seek_pre_univ: 0,
             lyrics_fetched_with_dur: 0.0,
             lyrics_req_seq: 0,
@@ -3178,6 +3271,7 @@ impl AppUi {
             pending_detail_artwork: None,
             pending_detail_motion_url: None,
             context_menu: None,
+            artist_picker_modal: None,
             transfer_modal: None,
             playlist_transfer_abort: None,
             playlist_transfer_cancel: None,
@@ -3202,9 +3296,12 @@ impl AppUi {
             queue_scroll_vel_y: 0.0,
             queue_max_scroll_y: 0.0,
             play_next_queue: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            test_base_queue: None,
             last_mouse_move_at: now,
             last_user_interaction_at: now,
             has_active_glass_motion: false,
+            last_glass_refraction_blend: 1.0,
             toggle_slide_anims: HashMap::with_capacity(24),
             has_settling_toggle: false,
             context_menu_open_spring: lyrics::Spring1D::new(1.0, 1.0, 340.0, 26.5),
@@ -3253,35 +3350,44 @@ impl AppUi {
             let rt_handle = ui.rt.handle().clone();
             let adv_tx = ui.tx.clone();
             let adv_hwnd = wake_hwnd;
-            native_player::set_auto_advance_callback(std::sync::Arc::new(move |tag, idx, track| {
-                let expected_be = native_tag_to_backend(&tag);
-                if get_active_playing_backend() != expected_be {
-                    return;
-                }
-                let tx_i = adv_tx.clone();
-                let hwnd_i = adv_hwnd;
-                rt_handle.spawn(async move {
+            native_player::set_auto_advance_gen_callback(std::sync::Arc::new(
+                move |tag, idx, track, expected_gen| {
+                    let expected_be = native_tag_to_backend(&tag);
                     if get_active_playing_backend() != expected_be {
                         return;
                     }
-                    let res = resolve_and_start_native_track(&tag, None, Some(idx), &track).await;
-                    if get_active_playing_backend() != expected_be {
-                        native_player::stop_and_clear();
-                        return;
-                    }
-                    match res {
-                        Ok(st) => {
-                            let _ = tx_i.send(AsyncMsg::PlaybackUpdated(st));
+                    let tx_i = adv_tx.clone();
+                    let hwnd_i = adv_hwnd;
+                    rt_handle.spawn(async move {
+                        if get_active_playing_backend() != expected_be {
+                            return;
                         }
-                        Err(e) => {
-                            if !native_player::is_download_cancelled_err(&e) {
-                                let _ = tx_i.send(AsyncMsg::BannerError(e));
+                        let res = resolve_and_start_native_track(
+                            &tag,
+                            None,
+                            Some(idx),
+                            &track,
+                            Some(expected_gen),
+                        )
+                        .await;
+                        if get_active_playing_backend() != expected_be {
+                            native_player::stop_and_clear();
+                            return;
+                        }
+                        match res {
+                            Ok(st) => {
+                                let _ = tx_i.send(AsyncMsg::PlaybackUpdated(st));
+                            }
+                            Err(e) => {
+                                if !native_player::is_download_cancelled_err(&e) {
+                                    let _ = tx_i.send(AsyncMsg::BannerError(e));
+                                }
                             }
                         }
-                    }
-                    Self::post_ui_wake(hwnd_i);
-                });
-            }));
+                        Self::post_ui_wake(hwnd_i);
+                    });
+                },
+            ));
             ui.fetch_initial_data();
             if let Some(arg_os) = std::env::args_os().nth(1) {
                 let p = PathBuf::from(arg_os);
@@ -3303,19 +3409,6 @@ impl AppUi {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void)),
                     audio_viz::WM_APP_AUDIO_WAKE,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-            }
-        }
-    }
-
-    fn post_window_close(hwnd_val: usize) {
-        if hwnd_val != 0 {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void)),
-                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
                     windows::Win32::Foundation::WPARAM(0),
                     windows::Win32::Foundation::LPARAM(0),
                 );
@@ -4152,6 +4245,16 @@ impl AppUi {
                     }
                     polled
                 } else {
+                    if web_am_player::is_active()
+                        && (browse_be == PlaybackBackend::AppleMusicWeb
+                            || web_am_player::has_pending_login_auto_hide())
+                    {
+                        let _ = web_am_player::poll_playback_state().await;
+                        if let Some(ws) = web_am_player::take_status_if_changed() {
+                            let _ = tx.send(AsyncMsg::WebAmStatusUpdated(ws));
+                            status_pushed = true;
+                        }
+                    }
                     if browse_be == PlaybackBackend::Spotify && sp_running {
                         let _ = spotify_player::poll_and_sync_state().await;
                         if let Some(ss) = spotify_player::take_status_if_changed() {
@@ -4609,6 +4712,7 @@ impl AppUi {
         self.sidebar_playlists.len().hash(&mut h);
         self.settings.hidden_sidebar_keys.hash(&mut h);
         self.settings.liquid_glass_enabled.hash(&mut h);
+        ((r.glass_refraction_blend().clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         self.settings.reduce_transparency.hash(&mut h);
         self.settings.reduce_motion.hash(&mut h);
         self.settings.motion_artwork_enabled.hash(&mut h);
@@ -5073,9 +5177,101 @@ impl AppUi {
 
     const SWR_FRESH_TTL_SECS: u64 = 120;
     const DETAIL_MEM_CACHE_MAX: usize = 64;
+    const DETAIL_HISTORY_CACHE_MAX: usize = 16;
 
     fn detail_cache_key(backend: PlaybackBackend, kind: &str, id: &str) -> String {
         format!("{backend:?}:{kind}:{id}")
+    }
+
+    pub fn detail_cache_key_for_route(
+        backend: PlaybackBackend,
+        route: &PageRoute,
+    ) -> Option<String> {
+        match route {
+            PageRoute::ContainerDetail { kind, id, .. } => {
+                Some(Self::detail_cache_key(backend, kind, id))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_detail_kind_compatible_with_backend(kind: &str, backend: PlaybackBackend) -> bool {
+        match backend {
+            PlaybackBackend::NetEase => kind.starts_with("ne-"),
+            PlaybackBackend::QQMusic => kind.starts_with("qq-"),
+            PlaybackBackend::Local => {
+                kind.starts_with("local-")
+                    || kind.starts_with("subsonic-")
+                    || kind.starts_with("webdav-")
+            }
+            PlaybackBackend::Bilibili => kind.starts_with("bili-"),
+            PlaybackBackend::Spotify => kind.starts_with("sp-"),
+            PlaybackBackend::AppleMusicNative
+            | PlaybackBackend::AppleMusicWeb
+            | PlaybackBackend::ExternalSmtc => {
+                !kind.starts_with("ne-")
+                    && !kind.starts_with("qq-")
+                    && !kind.starts_with("local-")
+                    && !kind.starts_with("subsonic-")
+                    && !kind.starts_with("webdav-")
+                    && !kind.starts_with("bili-")
+                    && !kind.starts_with("sp-")
+            }
+        }
+    }
+
+    pub fn is_route_compatible_with_backend(route: &PageRoute, backend: PlaybackBackend) -> bool {
+        match route {
+            PageRoute::ContainerDetail { kind, .. } => {
+                Self::is_detail_kind_compatible_with_backend(kind, backend)
+            }
+            _ => true,
+        }
+    }
+
+    fn put_detail_history_cache(&mut self, key: String, data: ContainerDetailData) {
+        if let Some(pos) = self.detail_history_cache.iter().position(|(k, _)| k == &key) {
+            self.detail_history_cache.remove(pos);
+        }
+        self.detail_history_cache.push((key, data));
+        while self.detail_history_cache.len() > Self::DETAIL_HISTORY_CACHE_MAX {
+            self.detail_history_cache.remove(0);
+        }
+    }
+
+    fn get_detail_history_cache(&mut self, key: &str) -> Option<ContainerDetailData> {
+        if let Some(pos) = self.detail_history_cache.iter().position(|(k, _)| k == key) {
+            let (k, data) = self.detail_history_cache.remove(pos);
+            let cloned = data.clone();
+            self.detail_history_cache.push((k, data));
+            Some(cloned)
+        } else {
+            None
+        }
+    }
+
+    fn cache_current_detail_for_history(&mut self) {
+        let PageRoute::ContainerDetail {
+            ref kind, ref id, ..
+        } = self.route
+        else {
+            return;
+        };
+        let Some(data) = self
+            .detail_data
+            .as_ref()
+            .filter(|d| d.id == *id)
+            .cloned()
+        else {
+            return;
+        };
+        let be = self.settings.playback_backend;
+        let route_key = Self::detail_cache_key(be, kind, id);
+        let data_key = Self::detail_cache_key(be, &data.kind, &data.id);
+        if data_key != route_key {
+            self.put_detail_history_cache(data_key, data.clone());
+        }
+        self.put_detail_history_cache(route_key, data);
     }
 
     fn lib_route_cache_key(backend: PlaybackBackend, route_key: &str) -> String {
@@ -5157,12 +5353,17 @@ impl AppUi {
     }
 
     fn sync_lyrics_queue_if_needed(&mut self, force: bool) {
-        if !force && self.lyrics_queue_sync_epoch == self.lyrics_queue_version {
+        let sig = self.compute_queue_sig();
+        if !force
+            && self.lyrics_queue_sync_epoch == self.lyrics_queue_version
+            && self.last_lyrics_queue_sig == sig
+        {
             return;
         }
-        let tracks = self.active_queue_tracks();
-        self.lyrics_view.set_queue_tracks(tracks);
+        let tracks = self.active_queue_tracks_cached();
+        self.lyrics_view.set_queue_tracks(tracks.to_vec());
         self.lyrics_queue_sync_epoch = self.lyrics_queue_version;
+        self.last_lyrics_queue_sig = self.cached_queue_sig;
     }
 
     fn is_counter_active(counter: &std::sync::atomic::AtomicU32) -> bool {
@@ -5338,7 +5539,7 @@ impl AppUi {
                             true,
                         );
                         let art_fut = am_api::fetch_am_paginated_data(
-                            "v1/me/library/artists?limit=100&l=zh-Hans-CN",
+                            AM_LIBRARY_ARTISTS_PATH,
                             Some(tok),
                             Some(sf),
                             15,
@@ -5623,6 +5824,10 @@ impl AppUi {
         if self.playback_loading
             || self.active_drag.is_some()
             || self.playlist_diff_anim.is_some()
+            || self.win_max_trans < 0.998
+            || self.cover_launch_anim.is_some()
+            || (self.last_glass_refraction_blend > 0.004
+                && self.last_glass_refraction_blend < 0.996)
             || (!self.settings.reduce_motion && self.is_showing_loading_skeleton())
         {
             return true;
@@ -5940,13 +6145,15 @@ impl AppUi {
             if self.should_play_lyrics_motion_cover() && self.last_lyrics_motion_url.is_some() {
                 return true;
             }
-            if self.lyrics_view.has_active_marquee() {
+            if self
+                .lyrics_view
+                .has_active_animation(self.lyrics_loading, self.settings.reduce_motion)
+            {
                 return true;
             }
-            if self.lyrics_view.has_active_layout_motion() {
-                return true;
-            }
-            if self.lyrics_view.has_active_queue_scroll() {
+            if self.lyrics_view.needs_bottom_pill_idle_timer()
+                && self.last_mouse_move_at.elapsed().as_secs_f32() < 3.0
+            {
                 return true;
             }
             if self.settings.lyrics_immersive_mode
@@ -6003,11 +6210,12 @@ impl AppUi {
     /// Used by `WM_NCHITTEST` (so empty immersive top-bar drags window while buttons remain clickable)
     /// and `WM_SETCURSOR` (for crisp pointer cursor feedback).
     pub fn is_interactive_at(&self, lx: f32, ly: f32) -> bool {
-        if self.close_prompt_open {
+        if self.close_prompt_open || self.artist_picker_modal.is_some() {
             return true;
         }
         if self.show_lyrics_overlay {
             if self.close_prompt_open
+                || self.artist_picker_modal.is_some()
                 || self.context_menu.is_some()
                 || self.listen_together.modal_open
                 || self.update_modal.is_some()
@@ -6054,7 +6262,11 @@ impl AppUi {
 
     /// Returns true if `(lx, ly)` hovers the editable text area of the search box or NAS editor (`IDC_IBEAM`).
     pub fn is_text_cursor_at(&self, lx: f32, ly: f32) -> bool {
-        if self.show_lyrics_overlay || self.close_prompt_open || self.show_output_device_popover {
+        if self.show_lyrics_overlay
+            || self.close_prompt_open
+            || self.artist_picker_modal.is_some()
+            || self.show_output_device_popover
+        {
             return false;
         }
         if self.route == PageRoute::Settings
@@ -6163,6 +6375,16 @@ impl AppUi {
                 self.on_playback_state_changed(st);
                 changed = true;
             }
+        }
+        if let Some(err) = native_player::take_last_error() {
+            if playing_be.uses_native_stream_player() && self.playback_loading {
+                self.playback_loading = false;
+                self.playback_loading_started = None;
+                self.playback_loading_track_id = None;
+                self.playback_loading_container_id = None;
+            }
+            self.set_banner(err, true);
+            changed = true;
         }
         if self.netease_personal_fm_active {
             self.maybe_refill_netease_personal_fm();
@@ -6390,7 +6612,7 @@ impl AppUi {
                                 ) {
                                     Ok(()) => {
                                         self.flush_pending_disk_writes_sync();
-                                        Self::post_window_close(self.wake_hwnd);
+                                        Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_FORCE_EXIT);
                                     }
                                     Err(e) => {
                                         if let Some(ref mut modal) = self.update_modal {
@@ -6772,6 +6994,10 @@ impl AppUi {
                         let det_id = detail.id.clone();
                         let det_title = detail.title.clone();
                         self.put_detail_mem_cache(backend, &det_kind, &det_id, detail.clone());
+                        self.put_detail_history_cache(
+                            Self::detail_cache_key(backend, &det_kind, &det_id),
+                            detail.clone(),
+                        );
                         self.pending_detail_id = det_id.clone();
                         self.pending_detail_title = det_title.clone();
                         self.pending_detail_artwork = detail.artwork_url.clone();
@@ -6797,6 +7023,9 @@ impl AppUi {
                         if self.settings.user_token.is_empty() && !self.settings.token_cleared_by_user {
                             let _ = self.apply_pasted_user_token(&tok);
                         }
+                    }
+                    if let Some(notice) = web_am_player::take_auto_hidden_notice() {
+                        self.set_banner(notice, false);
                     }
                     self.web_am_status = st;
                 }
@@ -6832,6 +7061,10 @@ impl AppUi {
                         let det_id = detail.id.clone();
                         let det_title = detail.title.clone();
                         self.put_detail_mem_cache(backend, &det_kind, &det_id, detail.clone());
+                        self.put_detail_history_cache(
+                            Self::detail_cache_key(backend, &det_kind, &det_id),
+                            detail.clone(),
+                        );
                         self.pending_detail_id = det_id.clone();
                         self.pending_detail_title = det_title.clone();
                         self.pending_detail_artwork = detail.artwork_url.clone();
@@ -6932,6 +7165,14 @@ impl AppUi {
                     match res {
                         Ok(data) => {
                             if backend == self.settings.playback_backend {
+                                let data_hist_key =
+                                    Self::detail_cache_key(backend, &data.kind, &data.id);
+                                self.put_detail_history_cache(data_hist_key, data.clone());
+                                if req_kind != data.kind || expected_id != data.id {
+                                    let req_hist_key =
+                                        Self::detail_cache_key(backend, &req_kind, &expected_id);
+                                    self.put_detail_history_cache(req_hist_key, data.clone());
+                                }
                                 if self.settings.page_cache_enabled {
                                     let shared = std::sync::Arc::new(data.clone());
                                     self.put_detail_mem_cache_arc(
@@ -7004,6 +7245,37 @@ impl AppUi {
                     Err(e) => self.set_banner(e, true),
                 },
                 AsyncMsg::PlaybackUpdated(mut st) => {
+                    // Monotonic native-stream guard: never let an out-of-order/stale async snapshot
+                    // (e.g. intermediate `"Paused"` from `control("next")` or older track) clobber
+                    // the live authoritative `native_player` state!
+                    if matches!(
+                        st.backend_mode.as_str(),
+                        "netease" | "qqmusic" | "local" | "am-pending" | "bilibili"
+                    ) && native_player::is_active()
+                    {
+                        let cur_seq = native_player::state_seq();
+                        let live = native_player::get_playback_state();
+                        let same_live_track = (!st.title.is_empty()
+                            && st.title == live.title
+                            && st.artist == live.artist)
+                            || (st.adam_id.is_some() && st.adam_id == live.adam_id);
+                        let user_pause_active = self
+                            .optimistic_pause_until
+                            .is_some_and(|u| Instant::now() < u);
+                        let stale_paused_vs_live_playing = st.status == "Paused"
+                            && live.status == "Playing"
+                            && same_live_track
+                            && !user_pause_active;
+                        let stale_old_track =
+                            !same_live_track && live.active && !live.title.is_empty();
+                        if cur_seq > self.last_native_seq
+                            || stale_paused_vs_live_playing
+                            || stale_old_track
+                        {
+                            self.last_native_seq = cur_seq;
+                            st = live;
+                        }
+                    }
                     let prev_ne_id = self
                         .smtc
                         .adam_id
@@ -7186,6 +7458,7 @@ impl AppUi {
                             if !tok.is_empty() {
                                 self.settings.user_token = tok;
                                 self.settings.token_cleared_by_user = false;
+                                web_am_player::set_seed_user_token(&self.settings.user_token);
                                 tok_restored = true;
                                 dirty = true;
                                 synced_parts.push("已恢复资料库授权 Token".to_string());
@@ -7353,9 +7626,13 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::ResolvedArtistNav { kind, id, name } => {
-                    self.show_lyrics_overlay = false;
+                    if self.show_lyrics_overlay {
+                        self.show_lyrics_overlay = false;
+                        self.update_viz_subscription();
+                    }
                     self.context_menu = None;
                     self.show_more_popover = false;
+                    self.artist_picker_modal = None;
                     self.pending_detail_id = id.clone();
                     self.pending_detail_title = name.clone();
                     self.pending_detail_artwork = None;
@@ -7367,9 +7644,13 @@ impl AppUi {
                     });
                 }
                 AsyncMsg::ResolvedAlbumNav { kind, id, name } => {
-                    self.show_lyrics_overlay = false;
+                    if self.show_lyrics_overlay {
+                        self.show_lyrics_overlay = false;
+                        self.update_viz_subscription();
+                    }
                     self.context_menu = None;
                     self.show_more_popover = false;
+                    self.artist_picker_modal = None;
                     self.pending_detail_id = id.clone();
                     self.pending_detail_title = name.clone();
                     self.pending_detail_artwork = None;
@@ -8043,7 +8324,7 @@ impl AppUi {
         changed
     }
 
-    fn set_banner(&mut self, msg: String, is_err: bool) {
+    pub fn set_banner(&mut self, msg: String, is_err: bool) {
         self.set_banner_with_duration(msg, is_err, BANNER_DEFAULT_DURATION_MS);
     }
 
@@ -8169,6 +8450,7 @@ impl AppUi {
         self.loading_cmd_epoch = am_agent::prepare_optimistic_play_epoch();
         self.smtc_optimistic_seek = None;
         self.seek_antibounce_lock = None;
+        self.optimistic_pause_until = None;
         if let Some(tr) = track {
             let aid = if tr.id.starts_with("ne:")
                 || tr.id.starts_with("qq:")
@@ -8216,6 +8498,7 @@ impl AppUi {
             );
             if !self.smtc.title.is_empty() && new_key != self.current_lyrics_key {
                 self.current_lyrics_key = new_key.clone();
+                self.latch_lyrics_cover_clarity_for_track(&new_key);
                 self.dispatch_lyrics_fetch(
                     new_key,
                     self.smtc.adam_id.clone(),
@@ -8235,7 +8518,6 @@ impl AppUi {
         // Strictly accept updates ONLY from the currently active playing engine (not the browse view!),
         // so playing NetEase/Local inline under Apple Music OR switching browse source never drops updates!
         let active_be = self.effective_playing_backend();
-        self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
         if !st.backend_mode.is_empty() {
             let mode_matches = match active_be {
                 PlaybackBackend::AppleMusicNative => {
@@ -8254,6 +8536,19 @@ impl AppUi {
             if !mode_matches {
                 return;
             }
+        }
+
+        let now_entry = Instant::now();
+        if self.optimistic_pause_until.is_some_and(|u| now_entry >= u) {
+            self.optimistic_pause_until = None;
+        }
+        let prev_mk = smtc_meta_key(&self.smtc.title, &self.smtc.artist);
+        let cur_mk = smtc_meta_key(&st.title, &st.artist);
+        let track_meta_changed =
+            !st.title.is_empty() && !self.smtc.title.is_empty() && cur_mk != prev_mk;
+        let same_song = !track_meta_changed && !self.smtc.title.is_empty() && cur_mk == prev_mk;
+        if track_meta_changed {
+            self.optimistic_pause_until = None;
         }
 
         let live_agent = if active_be == PlaybackBackend::AppleMusicNative {
@@ -8325,6 +8620,31 @@ impl AppUi {
             }
         }
 
+        // Suppress stale in-flight pre-pause `Playing` polls while the user's optimistic pause window is active.
+        let suppress_stale_playing_on_pause =
+            same_song && self.optimistic_pause_until.is_some() && st.status == "Playing";
+        if suppress_stale_playing_on_pause {
+            st.status = "Paused".to_string();
+            st.position_sec = self.playhead_anchor_sec;
+        }
+
+        let eff_dur = if st.duration_sec > 0.5 {
+            st.duration_sec
+        } else {
+            self.smtc.duration_sec
+        };
+        let prev_pos = self.smtc.position_sec.max(self.playhead_anchor_sec);
+        // Never misclassify pausing near the start of a song (`<= 1.2s`) as natural EOF:
+        // when `eff_dur > 4.0`, require the previous playhead to have been near the end (`>= eff_dur - 3.0`)
+        // or the incoming position itself to be at the tail (`>= eff_dur - 2.4`).
+        let near_end_cur = if eff_dur > 4.0 {
+            st.position_sec >= eff_dur - 2.4 || prev_pos >= eff_dur - 3.0
+        } else {
+            eff_dur > 0.5
+                && (st.position_sec >= (eff_dur - 0.5).max(0.0)
+                    || prev_pos >= (eff_dur - 0.5).max(0.0))
+        };
+
         // Sleep Timer: End-Of-Track trigger (runs BEFORE play_next_queue, hybrid auto-advance, and repeat!)
         let mut sleep_end_of_track_fired = false;
         if let SleepTimerMode::EndOfTrack { ref mut armed_track_key } = self.sleep_timer {
@@ -8343,16 +8663,10 @@ impl AppUi {
                 }
             } else if !self.playback_loading {
                 let switched_track = !new_key.is_empty() && new_key != *armed_track_key;
-                let near_end_cur = (st.duration_sec > 0.5
-                    && st.position_sec >= (st.duration_sec - 0.5).max(0.0))
-                    || (st.duration_sec > 5.0 && st.position_sec >= st.duration_sec - 2.4)
-                    || (self.smtc.duration_sec > 5.0
-                        && (self.smtc.position_sec >= self.smtc.duration_sec - 2.4
-                            || st.position_sec <= 1.2))
-                    || (self.smtc.duration_sec > 0.5
-                        && st.position_sec >= (self.smtc.duration_sec - 0.5).max(0.0));
-                let ended_naturally =
-                    self.smtc.status == "Playing" && st.status != "Playing" && near_end_cur;
+                let ended_naturally = self.optimistic_pause_until.is_none()
+                    && self.smtc.status == "Playing"
+                    && st.status != "Playing"
+                    && near_end_cur;
                 if switched_track || ended_naturally {
                     sleep_end_of_track_fired = true;
                 }
@@ -8369,15 +8683,12 @@ impl AppUi {
         }
 
         let natural_eof = !sleep_end_of_track_fired
+            && self.optimistic_pause_until.is_none()
             && self.smtc.status == "Playing"
             && st.status != "Playing"
             && !self.playback_loading
             && !self.smtc.title.is_empty()
-            && ((self.smtc.duration_sec > 5.0
-                && (self.smtc.position_sec >= self.smtc.duration_sec - 2.4
-                    || st.position_sec <= 1.2))
-                || (self.smtc.duration_sec > 0.5
-                    && st.position_sec >= (self.smtc.duration_sec - 0.5).max(0.0)));
+            && near_end_cur;
 
         // Handle "下一首播放" priority queue when current track finishes (supports cross-source tracks too!)
         if !self.play_next_queue.is_empty() && natural_eof {
@@ -8400,6 +8711,7 @@ impl AppUi {
         // Repeat queue/track support when natural end of playback is reached
         // (`native_player` handles repeat internally on its audio thread; hybrid queue handles repeat above!)
         if !sleep_end_of_track_fired
+            && self.optimistic_pause_until.is_none()
             && !self.hybrid_queue_active
             && self.repeat_on
             && !active_be.uses_native_stream_player()
@@ -8410,10 +8722,7 @@ impl AppUi {
                 .last_repeat_trigger
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
         {
-            let near_end = self.smtc.duration_sec > 5.0
-                && (self.smtc.position_sec >= self.smtc.duration_sec - 2.4
-                    || st.position_sec <= 1.2);
-            if near_end {
+            if near_end_cur {
                 self.last_repeat_trigger = Some(Instant::now());
                 if active_be == PlaybackBackend::AppleMusicNative {
                     let q = am_agent::get_queue_tracks();
@@ -8435,10 +8744,6 @@ impl AppUi {
             "agent" | "netease" | "qqmusic" | "local" | "am-pending" | "bilibili" | "web-am"
         );
         let is_external_smtc = live_agent.is_none() && !is_managed_backend;
-        let prev_mk = smtc_meta_key(&self.smtc.title, &self.smtc.artist);
-        let cur_mk = smtc_meta_key(&st.title, &st.artist);
-        let track_meta_changed =
-            !st.title.is_empty() && !self.smtc.title.is_empty() && cur_mk != prev_mk;
 
         // Preprocess external SMTC sample age & clamp stale previous-track timeline BEFORE catalog/lyrics lookup!
         let mut is_stale_prev_timeline = false;
@@ -8608,6 +8913,12 @@ impl AppUi {
                 None
             };
             self.current_lyrics_key = new_key.clone();
+            if self.latched_lyrics_clarity_track_key.is_empty() || track_meta_changed {
+                self.latch_lyrics_cover_clarity_for_track(&new_key);
+            } else {
+                // Same song upgrading key (`meta:` -> `id:`): preserve mid-track latched clarity.
+                self.latched_lyrics_clarity_track_key = new_key.clone();
+            }
             self.dispatch_lyrics_fetch(
                 new_key.clone(),
                 st.adam_id.clone(),
@@ -8737,6 +9048,15 @@ impl AppUi {
             }
         }
 
+        let pause_back_tol = if matches!(
+            active_be,
+            PlaybackBackend::Spotify | PlaybackBackend::ExternalSmtc
+        ) {
+            2.50
+        } else {
+            1.50
+        };
+
         if matches!(
             self.active_drag,
             Some(ActiveDrag::LyricsSeek(_) | ActiveDrag::MiniPlayerSeek(_))
@@ -8752,13 +9072,46 @@ impl AppUi {
                 st.adam_id = agent_aid.clone();
             }
             if epoch_ready && (agent_aid == st.adam_id || st.adam_id.is_none()) {
-                st.position_sec = live_pos;
                 if live_dur > 0.5 && st.duration_sec <= 0.5 {
                     st.duration_sec = live_dur;
                 }
-                st.status = agent_status;
-                self.playhead_anchor_sec = live_pos;
-                self.playhead_anchor_inst = now;
+                if same_song && self.optimistic_pause_until.is_some() && agent_status == "Playing" {
+                    // Suppress stale live-agent `Playing` during the user's optimistic pause window.
+                    st.status = "Paused".to_string();
+                    st.position_sec = self.playhead_anchor_sec;
+                } else if same_song && agent_status != "Playing" {
+                    st.status = agent_status;
+                    if self.smtc.status == "Playing" {
+                        let pred = self.playhead_anchor_sec
+                            + self.playhead_anchor_inst.elapsed().as_secs_f64();
+                        let pred_clamped = if st.duration_sec > 0.0 {
+                            pred.min(st.duration_sec)
+                        } else {
+                            pred
+                        };
+                        let clamped_pos =
+                            if live_pos < pred_clamped && (pred_clamped - live_pos) <= 1.50 {
+                                pred_clamped
+                            } else {
+                                live_pos
+                            };
+                        st.position_sec = clamped_pos;
+                        self.playhead_anchor_sec = clamped_pos;
+                        self.playhead_anchor_inst = now;
+                    } else if (live_pos - self.playhead_anchor_sec).abs() <= 1.50 {
+                        st.position_sec = self.playhead_anchor_sec;
+                    } else {
+                        self.optimistic_pause_until = None;
+                        st.position_sec = live_pos;
+                        self.playhead_anchor_sec = live_pos;
+                        self.playhead_anchor_inst = now;
+                    }
+                } else {
+                    st.position_sec = live_pos;
+                    st.status = agent_status;
+                    self.playhead_anchor_sec = live_pos;
+                    self.playhead_anchor_inst = now;
+                }
             } else {
                 self.playhead_anchor_sec = st.position_sec;
                 self.playhead_anchor_inst = now;
@@ -8814,11 +9167,13 @@ impl AppUi {
             }
 
             if !handled_by_seek_guard {
-                let same_song = !track_meta_changed && !self.smtc.title.is_empty() && cur_mk == prev_mk;
                 if is_stale_prev_timeline {
                     st.position_sec = 0.0;
                     self.playhead_anchor_sec = 0.0;
                     self.playhead_anchor_inst = now;
+                } else if suppress_stale_playing_on_pause {
+                    st.status = "Paused".to_string();
+                    st.position_sec = self.playhead_anchor_sec;
                 } else if same_song && st.status == "Playing" && self.smtc.status == "Playing" {
                     let pred =
                         self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64();
@@ -8871,15 +9226,15 @@ impl AppUi {
                 } else if same_song && self.smtc.status == "Playing" && st.status != "Playing" {
                     let pred =
                         self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64();
-                    if !st.position_is_calibrated
-                        && st.position_sec < pred
-                        && (pred - st.position_sec) <= 1.10
+                    let pred_clamped = if st.duration_sec > 0.0 {
+                        pred.min(st.duration_sec)
+                    } else {
+                        pred
+                    };
+                    if st.position_sec < pred_clamped
+                        && (pred_clamped - st.position_sec) <= pause_back_tol
                     {
-                        st.position_sec = if st.duration_sec > 0.0 {
-                            pred.min(st.duration_sec)
-                        } else {
-                            pred
-                        };
+                        st.position_sec = pred_clamped;
                     }
                     self.playhead_anchor_sec = st.position_sec;
                     self.playhead_anchor_inst = now;
@@ -8900,13 +9255,28 @@ impl AppUi {
                     if st.timeline_updated_univ != 0 {
                         self.last_smtc_timeline_univ = st.timeline_updated_univ;
                     }
-                } else if same_song
-                    && st.status != "Playing"
-                    && self.smtc.status != "Playing"
-                    && self.last_smtc_timeline_univ != 0
-                    && st.timeline_updated_univ == self.last_smtc_timeline_univ
-                {
-                    st.position_sec = self.playhead_anchor_sec;
+                } else if same_song && st.status != "Playing" && self.smtc.status != "Playing" {
+                    let delta = st.position_sec - self.playhead_anchor_sec;
+                    let same_smtc_univ = self.last_smtc_timeline_univ != 0
+                        && st.timeline_updated_univ == self.last_smtc_timeline_univ;
+                    let small_backward_during_pause_confirm =
+                        self.optimistic_pause_until.is_some()
+                            && delta <= 0.0
+                            && (-delta) <= pause_back_tol;
+                    if same_smtc_univ
+                        || delta.abs() <= 1.50
+                        || small_backward_during_pause_confirm
+                    {
+                        st.position_sec = self.playhead_anchor_sec;
+                    } else {
+                        self.optimistic_pause_until = None;
+                        self.playhead_anchor_sec = st.position_sec;
+                        self.playhead_anchor_inst = now;
+                        self.smtc_anchor_calibrated = st.position_is_calibrated;
+                    }
+                    if st.timeline_updated_univ != 0 {
+                        self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                    }
                 } else {
                     self.playhead_anchor_sec = st.position_sec;
                     self.playhead_anchor_inst = now;
@@ -8925,6 +9295,19 @@ impl AppUi {
             st.volume = self.smtc.volume;
         } else if st.volume.is_none() {
             st.volume = Some(self.settings.playback_volume.clamp(0.0, 1.0));
+        }
+
+        // Only invalidate cached queue / lyrics queue on real track, status, or backend transitions
+        // (avoids deep-cloning 10k+ local queues every 360ms steady-state poll tick!).
+        let queue_same_song = (self.smtc.title.is_empty() && st.title.is_empty())
+            || (same_song
+                && (self.smtc.adam_id.is_none()
+                    || st.adam_id.is_none()
+                    || self.smtc.adam_id == st.adam_id));
+        let status_changed = self.smtc.status != st.status;
+        if !queue_same_song || status_changed || self.last_queue_backend != Some(active_be) {
+            self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+            self.last_queue_backend = Some(active_be);
         }
 
         self.smtc = st;
@@ -8959,8 +9342,10 @@ impl AppUi {
     pub fn request_close_window_from_wm_close(&mut self) -> CloseWindowAction {
         match self.settings.close_window_action {
             CloseWindowAction::Ask => {
+                if !self.close_prompt_open {
+                    self.close_prompt_remember = true;
+                }
                 self.close_prompt_open = true;
-                self.close_prompt_remember = true;
                 self.show_queue_popover = false;
                 self.show_more_popover = false;
                 self.show_output_device_popover = false;
@@ -9309,6 +9694,44 @@ impl AppUi {
         }
     }
 
+    pub fn should_disable_lyrics_cover_compression(
+        mode: LyricsCoverClarityMode,
+        phys_size: (u32, u32),
+    ) -> bool {
+        should_disable_lyrics_cover_compression(mode, phys_size)
+    }
+
+    pub fn latch_lyrics_cover_clarity_for_track(&mut self, track_key: &str) {
+        if track_key.is_empty() {
+            return;
+        }
+        if self.latched_lyrics_clarity_track_key.is_empty()
+            || self.latched_lyrics_clarity_track_key != track_key
+        {
+            self.latched_lyrics_clarity_track_key = track_key.to_string();
+            self.latched_lyrics_uncompressed = Self::should_disable_lyrics_cover_compression(
+                self.settings.lyrics_cover_clarity,
+                self.current_monitor_phys_size,
+            );
+        }
+    }
+
+    pub(crate) fn lyrics_uncompressed_fallback_needed(
+        &self,
+        art_url: &str,
+        fetch_url: &str,
+        has_base_artwork: bool,
+    ) -> bool {
+        fetch_url != art_url
+            && !has_base_artwork
+            && !self.failed_art.is_empty()
+            && self.failed_art.contains(&format!(
+                "true:{}:{}",
+                d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+                am_api::artwork_canonical_stem_ref(fetch_url)
+            ))
+    }
+
     pub fn request_artwork(&mut self, renderer: &D2DRenderer, url: &str, hero: bool) {
         let max_dim = if hero {
             if self.settings.aggressive_memory_release { 512u32 } else { 720u32 }
@@ -9331,22 +9754,36 @@ impl AppUi {
             return;
         }
         let max_dim = if hero {
-            let cap = if self.settings.aggressive_memory_release { 512u32 } else { 720u32 };
-            target_dim.clamp(256, cap)
+            if target_dim > 720 {
+                target_dim.clamp(256, d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM)
+            } else {
+                let cap = if self.settings.aggressive_memory_release { 512u32 } else { 720u32 };
+                target_dim.clamp(256, cap)
+            }
         } else {
             let cap = if self.settings.aggressive_memory_release { 256u32 } else { 384u32 };
             target_dim.clamp(128, cap)
         };
         let stem = am_api::artwork_canonical_stem_ref(url);
+        let min_check_dim = if hero && max_dim > 720 {
+            1200u32.min(max_dim)
+        } else {
+            max_dim
+        };
         if renderer.has_artwork(url, hero)
-            && (renderer.has_artwork_min_dim(url, hero, max_dim)
+            && (renderer.has_artwork_with_min_dim(url, hero, min_check_dim)
                 || self.art_attempted_dims.get(stem).copied().unwrap_or(0) >= max_dim)
         {
             return;
         }
         if !hero {
             let hero_dim = if self.settings.aggressive_memory_release { 512u32 } else { 720u32 };
-            if self.pending_art.contains(&format!("true:{hero_dim}:{stem}")) {
+            if self.pending_art.contains(&format!("true:{hero_dim}:{stem}"))
+                || self.pending_art.contains(&format!(
+                    "true:{}:{stem}",
+                    d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM
+                ))
+            {
                 return;
             }
         }
@@ -9502,15 +9939,13 @@ impl AppUi {
             }
             self.smtc_optimistic_seek = None;
             self.seek_antibounce_lock = None;
+            self.optimistic_pause_until = None;
             self.last_agent_seq = am_agent::state_seq();
             self.last_native_seq = native_player::state_seq();
         }
     }
 
-    /// Returns a zero-copy `Arc<[AgentTrackInput]>` snapshot of the active queue,
-    /// refreshing strictly when backend/engine `state_seq()`, `play_next_queue`, `hybrid_queue`,
-    /// or `lyrics_queue_version` changes (zero periodic 750ms expiry clones!).
-    pub fn active_queue_tracks_cached(&mut self) -> std::sync::Arc<[AgentTrackInput]> {
+    fn compute_queue_sig(&self) -> (u8, u64, u64, usize, u64, bool, u64, usize) {
         let playing_be = self.effective_playing_backend();
         let (be_tag, seq) = match playing_be {
             PlaybackBackend::AppleMusicNative => (0u8, am_agent::state_seq()),
@@ -9522,7 +9957,7 @@ impl AppUi {
             PlaybackBackend::Bilibili => (6u8, native_player::state_seq()),
             PlaybackBackend::Spotify => (7u8, spotify_player::state_seq()),
         };
-        let sig = (
+        (
             be_tag,
             seq,
             self.play_next_queue_ver,
@@ -9531,20 +9966,17 @@ impl AppUi {
             self.hybrid_queue_active,
             self.hybrid_queue_ver,
             self.hybrid_queue_index,
-        );
-        if self.cached_queue_sig == sig {
-            return std::sync::Arc::clone(&self.cached_queue_tracks);
-        }
-        let fresh: std::sync::Arc<[AgentTrackInput]> = std::sync::Arc::from(self.active_queue_tracks());
-        self.cached_queue_sig = sig;
-        self.cached_queue_tracks = std::sync::Arc::clone(&fresh);
-        fresh
+        )
     }
 
-    pub fn active_queue_tracks(&self) -> Vec<AgentTrackInput> {
-        let mut base = if self.hybrid_queue_active && !self.hybrid_queue.is_empty() {
+    fn base_queue_tracks(&self) -> Vec<AgentTrackInput> {
+        if self.hybrid_queue_active && !self.hybrid_queue.is_empty() {
             self.hybrid_queue.clone()
         } else {
+            #[cfg(test)]
+            if let Some(ref q) = self.test_base_queue {
+                return q.clone();
+            }
             let playing_be = self.effective_playing_backend();
             match playing_be {
                 PlaybackBackend::NetEase
@@ -9556,13 +9988,45 @@ impl AppUi {
                 PlaybackBackend::AppleMusicNative => am_agent::get_queue_tracks(),
                 PlaybackBackend::ExternalSmtc => Vec::new(),
             }
-        };
-        if !self.play_next_queue.is_empty() {
-            let mut combined: Vec<AgentTrackInput> = self.play_next_queue.iter().cloned().collect();
-            combined.append(&mut base);
-            return combined;
         }
-        base
+    }
+
+    fn active_queue_tracks_with_offset(&self) -> (Vec<AgentTrackInput>, usize, Vec<AgentTrackInput>) {
+        let base = self.base_queue_tracks();
+        let (combined, insert_at) = combine_queue_with_play_next(
+            base.clone(),
+            &self.play_next_queue,
+            self.smtc.adam_id.as_deref(),
+            &self.smtc.title,
+            &self.smtc.artist,
+        );
+        (combined, insert_at, base)
+    }
+
+    /// Returns a zero-copy `Arc<[AgentTrackInput]>` snapshot of the active queue,
+    /// refreshing strictly when backend/engine `state_seq()`, `play_next_queue`, `hybrid_queue`,
+    /// or `lyrics_queue_version` changes (zero periodic 750ms expiry clones!).
+    pub fn active_queue_tracks_cached(&mut self) -> std::sync::Arc<[AgentTrackInput]> {
+        let sig = self.compute_queue_sig();
+        if self.cached_queue_sig == sig {
+            return std::sync::Arc::clone(&self.cached_queue_tracks);
+        }
+        let fresh: std::sync::Arc<[AgentTrackInput]> = std::sync::Arc::from(self.active_queue_tracks());
+        self.cached_queue_sig = sig;
+        self.cached_queue_tracks = std::sync::Arc::clone(&fresh);
+        fresh
+    }
+
+    pub fn active_queue_tracks(&self) -> Vec<AgentTrackInput> {
+        let base = self.base_queue_tracks();
+        combine_queue_with_play_next(
+            base,
+            &self.play_next_queue,
+            self.smtc.adam_id.as_deref(),
+            &self.smtc.title,
+            &self.smtc.artist,
+        )
+        .0
     }
 
     pub fn switch_playback_backend(&mut self, next: PlaybackBackend) {
@@ -9616,6 +10080,7 @@ impl AppUi {
         self.bili_qr = None;
         self.nas_editor.focused_field = None;
         self.context_menu = None;
+        self.artist_picker_modal = None;
         self.show_more_popover = false;
         self.show_queue_popover = false;
         self.show_output_device_popover = false;
@@ -9638,8 +10103,10 @@ impl AppUi {
             self.playhead_anchor_inst = Instant::now();
             self.smtc_optimistic_seek = None;
             self.seek_antibounce_lock = None;
+            self.optimistic_pause_until = None;
             self.current_lyrics = None;
             self.current_lyrics_key.clear();
+            self.latched_lyrics_clarity_track_key.clear();
             self.lyrics_loading = false;
             self.lyrics_view.invalidate_layout_cache();
             self.last_agent_seq = am_agent::state_seq();
@@ -9718,8 +10185,29 @@ impl AppUi {
                 .set_global_enabled(self.settings.motion_artwork_enabled && !self.settings.reduce_motion);
         }
 
-        if matches!(self.route, PageRoute::ContainerDetail { .. }) {
+        // Clean up cross-backend invalid detail routes from navigation history and detail history cache
+        self.nav_history
+            .retain(|entry| Self::is_route_compatible_with_backend(&entry.route, next));
+        self.nav_history.dedup_by(|b, a| a.route == b.route);
+        let next_prefix = format!("{next:?}:");
+        self.detail_history_cache.retain(|(k, d)| {
+            k.starts_with(&next_prefix)
+                && Self::is_detail_kind_compatible_with_backend(&d.kind, next)
+        });
+        if matches!(self.route, PageRoute::ContainerDetail { .. })
+            || !Self::is_route_compatible_with_backend(&self.route, next)
+        {
             self.route = PageRoute::Home;
+            self.scroll_y = 0.0;
+            self.scroll_target_y = 0.0;
+            self.scroll_vel_y = 0.0;
+        }
+        while self
+            .nav_history
+            .last()
+            .is_some_and(|e| e.route == self.route)
+        {
+            self.nav_history.pop();
         }
 
         // Kick off fresh catalog + library fetches for the new backend
@@ -11628,7 +12116,7 @@ impl AppUi {
                     ),
                     PageRoute::LibArtists => (
                         "artists",
-                        "v1/me/library/artists?limit=100&l=zh-Hans-CN",
+                        AM_LIBRARY_ARTISTS_PATH,
                         "library-artists",
                         15usize,
                     ),
@@ -11902,6 +12390,7 @@ impl AppUi {
         }
         self.detail_data = Some(data);
         self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+        self.cache_current_detail_for_history();
     }
 
     pub fn dispatch_background_playlist_sync(&mut self) {
@@ -12043,6 +12532,7 @@ impl AppUi {
                 release_sections: Vec::new(),
             });
             self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            self.cache_current_detail_for_history();
             return;
         }
 
@@ -12146,10 +12636,6 @@ impl AppUi {
             .and_then(Value::as_str)
             .map(strip_html_tags)
             .unwrap_or_default();
-        let artwork_url = root
-            .pointer("/attributes/artwork/url")
-            .and_then(Value::as_str)
-            .map(|u| format_artwork_template(u, 600));
         let tracks = root
             .pointer("/views/top-songs/data")
             .and_then(Value::as_array)
@@ -12239,6 +12725,12 @@ impl AppUi {
                 items: cards,
             });
         }
+
+        let first_album_art = related_albums
+            .iter()
+            .find_map(|a| a.artwork_url.clone())
+            .or_else(|| tracks.iter().find_map(|t| t.artwork_url.clone()));
+        let artwork_url = am_api::extract_artist_avatar_url(root, first_album_art.as_deref(), 600);
 
         Ok(ContainerDetailData {
             id: route_id,
@@ -12408,7 +12900,7 @@ impl AppUi {
                         }
                     }
                     if let Some(cat_id) = catalog_artist_id {
-                        if let Ok(detail) = Self::fetch_catalog_artist_detail(
+                        if let Ok(mut detail) = Self::fetch_catalog_artist_detail(
                             &sf,
                             &cat_id,
                             id.clone(),
@@ -12419,6 +12911,22 @@ impl AppUi {
                         )
                         .await
                         {
+                            if detail.artwork_url.is_none() {
+                                let first_album_art = detail
+                                    .related_albums
+                                    .iter()
+                                    .find_map(|a| a.artwork_url.clone())
+                                    .or_else(|| detail.tracks.iter().find_map(|t| t.artwork_url.clone()));
+                                if let Some(meta_item) =
+                                    meta_json.as_ref().and_then(|j| j.pointer("/data/0"))
+                                {
+                                    detail.artwork_url = am_api::extract_artist_avatar_url(
+                                        meta_item,
+                                        first_album_art.as_deref(),
+                                        600,
+                                    );
+                                }
+                            }
                             return Ok(detail);
                         }
                     }
@@ -12431,10 +12939,6 @@ impl AppUi {
                     );
                     let json = am_api::fetch_am_api(sp, utok, None, Some(sf)).await?;
                     let art_node = json.pointer("/results/artists/data/0");
-                    let artwork_url = art_node
-                        .and_then(|n| n.pointer("/attributes/artwork/url"))
-                        .and_then(Value::as_str)
-                        .map(|u| format_artwork_template(u, 600));
                     let tracks = json
                         .pointer("/results/songs/data")
                         .and_then(Value::as_array)
@@ -12446,6 +12950,27 @@ impl AppUi {
                         .unwrap_or_default();
                     let related_albums =
                         parse_media_cards_array(json.pointer("/results/albums/data"), "albums");
+                    let first_album_art = related_albums
+                        .iter()
+                        .find_map(|a| a.artwork_url.clone())
+                        .or_else(|| tracks.iter().find_map(|t| t.artwork_url.clone()));
+                    let artwork_url = art_node
+                        .and_then(|n| {
+                            am_api::extract_artist_avatar_url(n, first_album_art.as_deref(), 600)
+                        })
+                        .or_else(|| {
+                            meta_json
+                                .as_ref()
+                                .and_then(|j| j.pointer("/data/0"))
+                                .and_then(|n| {
+                                    am_api::extract_artist_avatar_url(
+                                        n,
+                                        first_album_art.as_deref(),
+                                        600,
+                                    )
+                                })
+                        })
+                        .or(first_album_art);
                     Ok(ContainerDetailData {
                         id,
                         kind,
@@ -12784,10 +13309,14 @@ impl AppUi {
     }
 
     pub fn navigate_to(&mut self, next: PageRoute) {
+        self.navigate_to_internal(next, true);
+    }
+
+    fn navigate_to_internal(&mut self, next: PageRoute, record_history: bool) {
         self.narrow_sidebar_overlay_open = false;
         if self.route == next {
             // Easter egg: clicking sidebar `专辑` again while already on Albums toggles Cover Flow!
-            if next == PageRoute::LibAlbums {
+            if record_history && !self.minimal_mode && next == PageRoute::LibAlbums {
                 self.albums_cover_flow = !self.albums_cover_flow;
                 if self.albums_cover_flow {
                     let count = self.lib_cards.get("albums").map(|v| v.len()).unwrap_or(0);
@@ -12803,6 +13332,7 @@ impl AppUi {
             }
             return;
         }
+        self.cache_current_detail_for_history();
         if !matches!(&next, PageRoute::ContainerDetail { .. }) {
             self.abort_pending_detail_fetch();
             self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
@@ -12834,21 +13364,37 @@ impl AppUi {
             .retain(|(_, _, hero, _, _)| *hero);
         self.last_visible_playing_row_rect = None;
         self.last_detail_hero_rect = None;
+        let prev_scroll_y = self.scroll_y.max(0.0);
         let prev = std::mem::replace(&mut self.route, next.clone());
-        self.nav_history.push(prev);
-        if self.nav_history.len() > 24 {
-            self.nav_history.remove(0);
+        if record_history {
+            let prev_entry = NavHistoryEntry {
+                route: prev,
+                scroll_y: prev_scroll_y,
+            };
+            if let Some(last) = self.nav_history.last_mut() {
+                if last.route == prev_entry.route {
+                    last.scroll_y = prev_entry.scroll_y;
+                } else {
+                    self.nav_history.push(prev_entry);
+                }
+            } else {
+                self.nav_history.push(prev_entry);
+            }
+            while self.nav_history.len() > 24 {
+                self.nav_history.remove(0);
+            }
+            self.scroll_y = 0.0;
+            self.scroll_target_y = 0.0;
+            self.scroll_vel_y = 0.0;
         }
         self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
         self.route_trans_dir = 1.0;
-        self.scroll_y = 0.0;
-        self.scroll_target_y = 0.0;
-        self.scroll_vel_y = 0.0;
         self.show_lyrics_overlay = false;
         self.show_queue_popover = false;
         self.show_more_popover = false;
         self.show_output_device_popover = false;
         self.context_menu = None;
+        self.artist_picker_modal = None;
         if self.transfer_modal.as_ref().is_some_and(|m| !m.running) {
             self.transfer_modal = None;
         }
@@ -12966,6 +13512,69 @@ impl AppUi {
         }
     }
 
+    /// Triggers a fresh detail fetch for `route` without pushing to `nav_history`.
+    /// Used when Back navigation lands on a detail route whose snapshot missed both
+    /// `detail_history_cache` and `detail_mem_cache`.
+    fn reload_detail_for_route(&mut self, route: &PageRoute) {
+        if let PageRoute::ContainerDetail {
+            kind,
+            id,
+            title_hint,
+        } = route
+        {
+            self.pending_detail_id = id.clone();
+            self.pending_detail_title = title_hint.clone();
+            self.pending_detail_artwork = self
+                .sidebar_playlists
+                .iter()
+                .find(|p| p.id == *id)
+                .and_then(|p| p.artwork_url.clone());
+            self.pending_detail_motion_url = None;
+            self.detail_data = None;
+            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            self.fetch_container_detail(kind.clone(), id.clone(), title_hint.clone());
+        }
+    }
+
+    /// Unified back-navigation entry point for mouse `XBUTTON1` (`WM_XBUTTONUP`) and `Alt+Left`.
+    /// Priority order:
+    /// 1. Any blocking modal open -> `false` (never navigate underneath a modal)
+    /// 2. Lyrics overlay open -> close lyrics overlay and return `true`
+    /// 3. Minimal Mode active -> execute `MinimalNavigateBack` if `minimal_nav_stack.len() > 1`, else `false`
+    /// 4. Main window -> execute `UiAction::NavigateBack` if `!nav_history.is_empty()`, else `false`
+    pub fn trigger_back_navigation(&mut self) -> bool {
+        if self.close_prompt_open
+            || self.artist_picker_modal.is_some()
+            || self.update_modal.is_some()
+            || self.whats_new_modal.is_some()
+            || self.transfer_modal.is_some()
+            || self.listen_together.modal_open
+        {
+            return false;
+        }
+        if self.show_lyrics_overlay {
+            self.show_lyrics_overlay = false;
+            self.show_queue_popover = false;
+            self.show_more_popover = false;
+            self.show_output_device_popover = false;
+            self.context_menu = None;
+            self.update_viz_subscription();
+            return true;
+        }
+        if self.minimal_mode {
+            if self.minimal_nav_stack.len() > 1 {
+                self.execute_action(UiAction::MinimalNavigateBack);
+                return true;
+            }
+            return false;
+        }
+        if !self.nav_history.is_empty() {
+            self.execute_action(UiAction::NavigateBack);
+            return true;
+        }
+        false
+    }
+
     // ========================================================================
     // Input & Action Dispatch
     // ========================================================================
@@ -12989,6 +13598,16 @@ impl AppUi {
 
         if self.close_prompt_open {
             return;
+        }
+        if let Some(ref mut ap) = self.artist_picker_modal {
+            ap.scroll_y = (ap.scroll_y - px).clamp(0.0, ap.max_scroll_y);
+            return;
+        }
+        if let Some(ref mut cm) = self.context_menu {
+            if cm.max_scroll_y > 0.0 && cm.menu_rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
+                cm.scroll_y = (cm.scroll_y - px).clamp(0.0, cm.max_scroll_y);
+                return;
+            }
         }
         if self.listen_together.modal_open {
             if self
@@ -13480,6 +14099,7 @@ impl AppUi {
         }
         self.settings.user_token = norm.clone();
         self.settings.token_cleared_by_user = false;
+        web_am_player::set_seed_user_token(&self.settings.user_token);
         self.save_settings();
         self.token_box_focused = false;
 
@@ -13631,8 +14251,18 @@ impl AppUi {
             self.apply_drag_at(x, false);
             return true;
         }
-        if self.show_lyrics_overlay && self.settings.lyrics_immersive_mode {
-            return true;
+        if self.show_lyrics_overlay {
+            if self.settings.lyrics_immersive_mode {
+                return true;
+            }
+            let was_in_pill = prev.0 >= 0.0
+                && prev.1 >= 0.0
+                && self.lyrics_view.is_bottom_pill_hotzone(prev.0, prev.1);
+            let now_in_pill =
+                x >= 0.0 && y >= 0.0 && self.lyrics_view.is_bottom_pill_hotzone(x, y);
+            if was_in_pill != now_in_pill || now_in_pill {
+                return true;
+            }
         }
         let was_in_tb = prev.0 >= 0.0 && prev.1 >= 0.0 && prev.1 < TOP_BAR_GUARD_H;
         let now_in_tb = x >= 0.0 && y >= 0.0 && y < TOP_BAR_GUARD_H;
@@ -13650,6 +14280,7 @@ impl AppUi {
                 || self.show_more_popover
                 || self.show_output_device_popover
                 || self.close_prompt_open
+                || self.artist_picker_modal.is_some()
                 || self.transfer_modal.is_some()
                 || self.update_modal.is_some()
                 || self.whats_new_modal.is_some());
@@ -13671,9 +14302,12 @@ impl AppUi {
         self.mouse_down = true;
         self.active_drag = None;
 
+        if self.close_prompt_open || self.artist_picker_modal.is_some() {
+            return true;
+        }
+
         if self.show_lyrics_overlay {
-            if self.close_prompt_open
-                || self.context_menu.is_some()
+            if self.context_menu.is_some()
                 || self.listen_together.modal_open
                 || self.update_modal.is_some()
                 || self.whats_new_modal.is_some()
@@ -13829,9 +14463,49 @@ impl AppUi {
             return true;
         }
 
+        if self.close_prompt_open {
+            let hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone());
+            if let Some(act) = hit {
+                if matches!(
+                    act,
+                    UiAction::ClosePromptCancel
+                        | UiAction::ClosePromptToggleRemember
+                        | UiAction::ClosePromptChoose(_)
+                        | UiAction::SwallowClick
+                ) {
+                    self.execute_action(act);
+                }
+            }
+            return true;
+        }
+
+        if self.artist_picker_modal.is_some() {
+            let hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone());
+            if let Some(act) = hit {
+                if matches!(
+                    act,
+                    UiAction::GoToArtistExact(_)
+                        | UiAction::CloseArtistPicker
+                        | UiAction::SwallowClick
+                ) {
+                    self.execute_action(act);
+                }
+            }
+            return true;
+        }
+
         if self.show_lyrics_overlay {
-            if self.close_prompt_open
-                || self.context_menu.is_some()
+            if self.context_menu.is_some()
                 || self.listen_together.modal_open
                 || self.update_modal.is_some()
                 || self.whats_new_modal.is_some()
@@ -13844,10 +14518,7 @@ impl AppUi {
                     .map(|hr| hr.action.clone());
                 if let Some(act) = hit {
                     self.execute_action(act);
-                } else if !self.close_prompt_open
-                    && self.update_modal.is_none()
-                    && self.whats_new_modal.is_none()
-                {
+                } else if self.update_modal.is_none() && self.whats_new_modal.is_none() {
                     self.context_menu = None;
                     self.listen_together.modal_open = false;
                 }
@@ -13867,6 +14538,7 @@ impl AppUi {
             && !self.show_more_popover
             && !self.show_output_device_popover
             && !self.close_prompt_open
+            && self.artist_picker_modal.is_none()
             && self.context_menu.is_none()
             && self.transfer_modal.is_none()
             && !self.listen_together.modal_open
@@ -14132,7 +14804,11 @@ impl AppUi {
                         anchor,
                         target: ContextMenuTarget::NowPlaying,
                         show_playlist_submenu: false,
+                        show_artist_submenu: false,
                         from_lyrics: true,
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                        menu_rect: RectF::default(),
                     });
                     Self::trigger_open_spring(
                         &mut self.context_menu_open_spring,
@@ -14184,6 +14860,7 @@ impl AppUi {
                     let max_est = ((q.len() as f32) * row_h - vis_h).max(0.0);
                     self.lyrics_view.set_queue_tracks(q);
                     self.lyrics_queue_sync_epoch = self.lyrics_queue_version;
+                    self.last_lyrics_queue_sig = self.compute_queue_sig();
                     self.lyrics_view.queue_max_scroll_y = max_est;
                     let init_q = ((cur_idx as f32) * row_h - vis_h * 0.30).clamp(0.0, max_est);
                     self.lyrics_view.queue_scroll_y = init_q;
@@ -14416,23 +15093,75 @@ impl AppUi {
                 self.albums_cover_flow = !self.albums_cover_flow;
             }
             UiAction::NavigateBack => {
-                if let Some(prev) = self.nav_history.pop() {
+                if let Some(entry) = self.nav_history.pop() {
+                    let be = self.settings.playback_backend;
+                    let restored_detail = if let PageRoute::ContainerDetail {
+                        ref kind,
+                        ref id,
+                        ..
+                    } = entry.route
+                    {
+                        let hist_key = Self::detail_cache_key(be, kind, id);
+                        self.get_detail_history_cache(&hist_key).or_else(|| {
+                            if self.settings.page_cache_enabled {
+                                self.get_detail_mem_cache(kind, id).map(|(d, _)| d)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    self.cache_current_detail_for_history();
+                    self.abort_pending_detail_fetch();
                     self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
                     self.cover_launch_anim = None;
                     self.artist_release_tab = 0;
-                    if prev != PageRoute::LibAlbums {
+                    if entry.route != PageRoute::LibAlbums {
                         self.albums_cover_flow = false;
+                    }
+                    if entry.route != PageRoute::Settings {
+                        self.settings_scroll_to_compat_diag = false;
                     }
                     if self.is_aggressive_memory_trim_enabled() {
                         self.pending_route_mem_trim = true;
                     }
-                    self.route = prev;
+                    self.art_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.pending_art_uploads
+                        .retain(|(_, _, hero, _, _)| *hero);
+                    self.last_visible_playing_row_rect = None;
+                    self.last_detail_hero_rect = None;
+                    let restored_scroll = entry.scroll_y.max(0.0);
+                    self.route = entry.route.clone();
                     self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     self.route_trans_dir = -1.0;
-                    self.scroll_y = 0.0;
-                    self.scroll_target_y = 0.0;
+                    self.scroll_y = restored_scroll;
+                    self.scroll_target_y = restored_scroll;
                     self.scroll_vel_y = 0.0;
+                    self.narrow_sidebar_overlay_open = false;
+                    self.show_queue_popover = false;
+                    self.show_more_popover = false;
                     self.show_output_device_popover = false;
+                    self.context_menu = None;
+                    if let PageRoute::ContainerDetail {
+                        ref id,
+                        ref title_hint,
+                        ..
+                    } = entry.route
+                    {
+                        if let Some(det) = restored_detail {
+                            self.pending_detail_id = id.clone();
+                            self.pending_detail_title = title_hint.clone();
+                            self.pending_detail_artwork = det.artwork_url.clone();
+                            self.pending_detail_motion_url = det.motion_video_url.clone();
+                            self.detail_data = Some(det);
+                            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                            self.detail_loading = false;
+                        } else {
+                            self.reload_detail_for_route(&entry.route);
+                        }
+                    }
                     self.update_viz_subscription();
                 }
             }
@@ -14612,7 +15341,7 @@ impl AppUi {
                         self.clear_netease_personal_fm();
                         0
                     };
-                    native_player::begin_track_transition();
+                    let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
                         let tracks_res = if is_personal_fm {
@@ -14669,6 +15398,7 @@ impl AppUi {
                                     Some((tracks, 0)),
                                     None,
                                     &first,
+                                    Some(transition_gen),
                                 )
                                 .await
                                 {
@@ -14735,7 +15465,7 @@ impl AppUi {
                     let ck = non_empty_opt(&self.settings.qq_cookie);
                     self.shuffle_on = shuffle;
                     self.activate_playing_backend(PlaybackBackend::QQMusic);
-                    native_player::begin_track_transition();
+                    let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
                         let tracks_res = if kind == "qq-song" {
@@ -14768,6 +15498,7 @@ impl AppUi {
                                     Some((tracks, 0)),
                                     None,
                                     &first,
+                                    Some(transition_gen),
                                 )
                                 .await
                                 {
@@ -14810,7 +15541,7 @@ impl AppUi {
                     let sources = self.settings.local_sources.clone();
                     self.shuffle_on = shuffle;
                     self.activate_playing_backend(PlaybackBackend::Local);
-                    native_player::begin_track_transition();
+                    let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
                         let tracks_res = if kind == "local-song"
@@ -14847,6 +15578,7 @@ impl AppUi {
                                     Some((tracks, 0)),
                                     None,
                                     &first,
+                                    Some(transition_gen),
                                 )
                                 .await
                                 {
@@ -14885,7 +15617,7 @@ impl AppUi {
                     let ck = non_empty_opt(&self.settings.bili_cookie);
                     self.shuffle_on = shuffle;
                     self.activate_playing_backend(PlaybackBackend::Bilibili);
-                    native_player::begin_track_transition();
+                    let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
                         let tracks_res = if kind == "bili-song" || id.starts_with("bili:") {
@@ -14918,6 +15650,7 @@ impl AppUi {
                                     Some((tracks, 0)),
                                     None,
                                     &first,
+                                    Some(transition_gen),
                                 )
                                 .await
                                 {
@@ -15329,23 +16062,81 @@ impl AppUi {
                 }
             }
             UiAction::JumpQueueIndex(idx) => {
-                let q = self.active_queue_tracks();
-                if idx < q.len() {
+                let (q, insert_at, base) = self.active_queue_tracks_with_offset();
+                let pn_len = self.play_next_queue.len();
+                if let Some(target) = resolve_queue_jump_target(idx, insert_at, pn_len, base.len()) {
                     self.show_queue_popover = false;
                     if self.hybrid_queue_active {
-                        let pn_len = self.play_next_queue.len();
-                        if idx < pn_len {
-                            if let Some(tr) = self.play_next_queue.remove(idx) {
-                                self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
-                                let be = track_playback_backend(&tr, self.settings.playback_backend);
-                                self.play_tracks_async_for_backend_ex(vec![tr], 0, None, Some(be), true);
+                        match target {
+                            QueueJumpTarget::PlayNext(pn_idx) => {
+                                if let Some(tr) = self.play_next_queue.remove(pn_idx) {
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    let be =
+                                        track_playback_backend(&tr, self.settings.playback_backend);
+                                    self.play_tracks_async_for_backend_ex(
+                                        vec![tr],
+                                        0,
+                                        None,
+                                        Some(be),
+                                        true,
+                                    );
+                                }
                             }
-                        } else {
-                            self.play_single_hybrid_track_at(idx - pn_len, None);
+                            QueueJumpTarget::Base(base_idx) => {
+                                self.play_single_hybrid_track_at(base_idx, None);
+                            }
                         }
                     } else {
                         let playing_be = self.effective_playing_backend();
-                        self.play_tracks_async_for_backend(q, idx, None, Some(playing_be));
+                        match target {
+                            QueueJumpTarget::PlayNext(pn_idx) => {
+                                let homogeneous = q.iter().all(|t| {
+                                    track_playback_backend(t, playing_be) == playing_be
+                                });
+                                if homogeneous && idx < q.len() {
+                                    self.play_next_queue.clear();
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    self.play_tracks_async_for_backend(
+                                        q,
+                                        idx,
+                                        None,
+                                        Some(playing_be),
+                                    );
+                                } else if let Some(tr) = self.play_next_queue.remove(pn_idx) {
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    let be = track_playback_backend(&tr, playing_be);
+                                    self.play_tracks_async_for_backend(vec![tr], 0, None, Some(be));
+                                }
+                            }
+                            QueueJumpTarget::Base(base_idx) => {
+                                if pn_len > 0
+                                    && idx < insert_at
+                                    && q.iter().all(|t| {
+                                        track_playback_backend(t, playing_be) == playing_be
+                                    })
+                                {
+                                    self.play_next_queue.clear();
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    self.play_tracks_async_for_backend(
+                                        q,
+                                        idx,
+                                        None,
+                                        Some(playing_be),
+                                    );
+                                } else {
+                                    self.play_tracks_async_for_backend(
+                                        base,
+                                        base_idx,
+                                        None,
+                                        Some(playing_be),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -15430,16 +16221,26 @@ impl AppUi {
             }
             UiAction::StartWebAmLogin => {
                 let sf = self.settings.storefront.clone();
+                let auto_hide = self.settings.web_am_hide_window;
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
-                self.set_banner("正在拉起 Edge 网页版 Apple Music（请在弹出窗口登录 Apple ID）...".to_string(), false);
+                web_am_player::set_seed_user_token(&self.settings.user_token);
+                let opening_msg = if auto_hide {
+                    "正在打开 Apple Music 网页登录窗口（登录成功后将自动切回无窗后台模式）..."
+                } else {
+                    "正在打开 Apple Music 网页登录窗口（请在弹出窗口登录 Apple ID）..."
+                };
+                self.set_banner(opening_msg.to_string(), false);
                 self.rt.spawn(async move {
-                    match web_am_player::ensure_started(&sf, true).await {
+                    match web_am_player::start_interactive_login(&sf, auto_hide).await {
                         Ok(_) => {
                             let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                            let _ = tx.send(AsyncMsg::BannerNotice(
-                                "已打开网页版 Apple Music，登录后可点击「隐藏网页窗口」静默后台播放".to_string(),
-                            ));
+                            let notice = if auto_hide {
+                                "已打开 Apple Music 网页登录窗口，登录成功后将自动切换至后台零渲染引擎"
+                            } else {
+                                "已打开 Apple Music 网页登录窗口，登录后可点击「切回后台无窗」进入静默后台播放"
+                            };
+                            let _ = tx.send(AsyncMsg::BannerNotice(notice.to_string()));
                         }
                         Err(e) => {
                             let _ = tx.send(AsyncMsg::BannerError(e));
@@ -15452,8 +16253,38 @@ impl AppUi {
                 let next_vis = !self.web_am_status.window_visible;
                 self.settings.web_am_hide_window = !next_vis;
                 self.save_settings();
-                web_am_player::set_window_visible(next_vis);
-                self.web_am_status = web_am_player::get_status();
+                let running = self.web_am_status.running || web_am_player::is_active();
+                if !running {
+                    web_am_player::set_window_visible(next_vis);
+                    self.web_am_status = web_am_player::get_status();
+                } else {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    let switching_msg = if next_vis {
+                        "正在切换为可见网页窗口..."
+                    } else {
+                        "正在切换至后台零渲染引擎..."
+                    };
+                    self.set_banner(switching_msg.to_string(), false);
+                    self.rt.spawn(async move {
+                        match web_am_player::set_window_visible_async(next_vis).await {
+                            Ok(()) => {
+                                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                                let done_msg = if next_vis {
+                                    "已切换为可见网页交互窗口"
+                                } else {
+                                    "已切换至后台零渲染引擎（无窗后台模式）"
+                                };
+                                let _ = tx.send(AsyncMsg::BannerNotice(done_msg.to_string()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                                let _ = tx.send(AsyncMsg::BannerError(e));
+                            }
+                        }
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
             }
             UiAction::SyncWebAmToken => {
                 let tx = self.tx.clone();
@@ -15467,9 +16298,17 @@ impl AppUi {
                 });
             }
             UiAction::ShutdownWebAm => {
-                web_am_player::shutdown();
-                self.web_am_status = web_am_player::get_status();
-                self.set_banner("已关闭网页版 Apple Music 引擎进程".to_string(), false);
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner("正在关闭网页版 Apple Music 引擎...".to_string(), false);
+                self.rt.spawn(async move {
+                    web_am_player::shutdown_async().await;
+                    let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                    let _ = tx.send(AsyncMsg::BannerNotice(
+                        "已关闭网页版 Apple Music 引擎进程".to_string(),
+                    ));
+                    Self::post_ui_wake(hwnd);
+                });
             }
             UiAction::StartSpotifyLogin => {
                 let tx = self.tx.clone();
@@ -16120,6 +16959,7 @@ impl AppUi {
             UiAction::ClearUserToken => {
                 self.settings.user_token.clear();
                 self.settings.token_cleared_by_user = true;
+                web_am_player::set_seed_user_token("");
                 self.save_settings();
                 self.sidebar_playlists.clear();
                 self.playlist_cache = PlaylistDiskCache::default();
@@ -16301,6 +17141,7 @@ impl AppUi {
                 self.settings.close_window_action = act;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
+                    self.flush_pending_disk_writes_sync();
                 }
             }
             UiAction::ClosePromptToggleRemember => {
@@ -16312,6 +17153,7 @@ impl AppUi {
                     self.settings.close_window_action = choice;
                     if self.wake_hwnd != 0 {
                         self.save_settings();
+                        self.flush_pending_disk_writes_sync();
                     }
                 }
                 match choice {
@@ -16342,7 +17184,7 @@ impl AppUi {
                 self.clear_netease_personal_fm();
                 self.shuffle_on = false;
                 self.activate_playing_backend(PlaybackBackend::NetEase);
-                native_player::begin_track_transition();
+                let transition_gen = native_player::begin_track_transition_gen();
                 self.begin_optimistic_playback_loading(None, playlist_id.clone());
                 self.set_banner("正在开启网易云心动模式...".to_string(), false);
                 if self.wake_hwnd == 0 {
@@ -16430,6 +17272,7 @@ impl AppUi {
                                         Some((tracks, 0)),
                                         None,
                                         &first,
+                                        Some(transition_gen),
                                     )
                                     .await
                                     {
@@ -16649,6 +17492,13 @@ impl AppUi {
                 self.settings.lyrics_blur_downsample = !self.settings.lyrics_blur_downsample;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
+                }
+            }
+            UiAction::SetLyricsCoverClarity(mode) => {
+                if self.settings.lyrics_cover_clarity != mode {
+                    self.settings.lyrics_cover_clarity = mode;
+                    self.save_settings();
+                    self.flush_pending_disk_writes_sync();
                 }
             }
             UiAction::TogglePerfPolicyExpanded => {
@@ -16921,7 +17771,7 @@ impl AppUi {
                         {
                             Ok(()) => {
                                 self.flush_pending_disk_writes_sync();
-                                Self::post_window_close(self.wake_hwnd);
+                                Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_FORCE_EXIT);
                             }
                             Err(e) => {
                                 if let Some(ref mut m) = self.update_modal {
@@ -17028,7 +17878,11 @@ impl AppUi {
                     anchor,
                     target: ContextMenuTarget::Track(track),
                     show_playlist_submenu: false,
+                    show_artist_submenu: false,
                     from_lyrics: false,
+                    scroll_y: 0.0,
+                    max_scroll_y: 0.0,
+                    menu_rect: RectF::default(),
                 });
                 Self::trigger_open_spring(
                     &mut self.context_menu_open_spring,
@@ -17051,7 +17905,11 @@ impl AppUi {
                             tracks: std::sync::Arc::from(hybrid_tracks.as_slice()),
                         },
                         show_playlist_submenu: false,
+                        show_artist_submenu: false,
                         from_lyrics: false,
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                        menu_rect: RectF::default(),
                     });
                     Self::trigger_open_spring(
                         &mut self.context_menu_open_spring,
@@ -17065,6 +17923,19 @@ impl AppUi {
             UiAction::ToggleContextPlaylistSubmenu => {
                 if let Some(ref mut cm) = self.context_menu {
                     cm.show_playlist_submenu = !cm.show_playlist_submenu;
+                    if cm.show_playlist_submenu {
+                        cm.show_artist_submenu = false;
+                        cm.scroll_y = 0.0;
+                    }
+                }
+            }
+            UiAction::ToggleContextArtistSubmenu => {
+                if let Some(ref mut cm) = self.context_menu {
+                    cm.show_artist_submenu = !cm.show_artist_submenu;
+                    if cm.show_artist_submenu {
+                        cm.show_playlist_submenu = false;
+                        cm.scroll_y = 0.0;
+                    }
                 }
             }
             UiAction::PlayNextTrack(track) => {
@@ -17075,6 +17946,34 @@ impl AppUi {
                 let playing_be = self.effective_playing_backend();
                 if self.smtc.title.is_empty() {
                     self.play_tracks_async(vec![track], 0);
+                } else if !self.hybrid_queue_active
+                    && playing_be == PlaybackBackend::AppleMusicNative
+                    && track_be == PlaybackBackend::AppleMusicNative
+                    && self.settings.use_builtin_service
+                {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            am_agent::queue_next_track(track)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(st)) => {
+                                let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                                let _ = tx.send(AsyncMsg::BannerNotice(format!(
+                                    "已将「{tname}」加入下一首播放"
+                                )));
+                            }
+                            Ok(Err(e)) => {
+                                let _ = tx.send(AsyncMsg::BannerError(e));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                            }
+                        }
+                        Self::post_ui_wake(hwnd);
+                    });
                 } else if !self.hybrid_queue_active
                     && playing_be == track_be
                     && track_be.uses_native_stream_player()
@@ -17248,71 +18147,44 @@ impl AppUi {
             UiAction::GoToArtistByName(artist_name) => {
                 self.context_menu = None;
                 self.show_more_popover = false;
-                let clean = artist_name.trim().to_string();
-                if clean.is_empty() {
-                    return;
+                let parsed = backends::split_artist_names(&artist_name, None);
+                if parsed.len() >= 2 {
+                    self.artist_picker_modal = Some(ArtistPickerModal {
+                        artists: parsed,
+                        source_title: String::new(),
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                    });
+                } else if let Some(single) = parsed.into_iter().next() {
+                    self.navigate_to_artist_exact(single);
+                } else {
+                    self.navigate_to_artist_exact(artist_name);
                 }
-                let backend = self.settings.playback_backend;
-                let sf = self.settings.storefront.clone();
-                let utok = non_empty_opt(&self.settings.user_token);
-                let ne_ck = non_empty_opt(&self.settings.netease_cookie);
-                let qq_ck = non_empty_opt(&self.settings.qq_cookie);
-                let local_sources = self.settings.local_sources.clone();
-                let bili_ck = non_empty_opt(&self.settings.bili_cookie);
-                let sp_tok = self.settings.spotify_token.trim().to_string();
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                self.set_banner(format!("正在打开艺人页：{clean}..."), false);
-                self.rt.spawn(async move {
-                    let found: Option<(String, String, String)> = match backend {
-                        PlaybackBackend::NetEase => {
-                            netease_api::resolve_artist_by_name(&clean, ne_ck.as_deref())
-                                .await
-                                .map(|(id, nm)| ("ne-artist".to_string(), id, nm))
-                        }
-                        PlaybackBackend::QQMusic => {
-                            qq_api::resolve_artist_by_name(&clean, qq_ck.as_deref())
-                                .await
-                                .map(|(id, nm)| ("qq-artist".to_string(), id, nm))
-                        }
-                        PlaybackBackend::Local => local_media::search_library(&local_sources, &clean)
-                            .await
-                            .ok()
-                            .and_then(|sr| sr.artists.into_iter().next())
-                            .map(|a| (a.kind, a.id, a.title)),
-                        PlaybackBackend::Bilibili => bilibili_api::search(&clean, bili_ck.as_deref())
-                            .await
-                            .ok()
-                            .and_then(|sr| {
-                                sr.cards
-                                    .into_iter()
-                                    .find(|c| c.kind == "bili-up")
-                            })
-                            .map(|c| (c.kind, c.id, c.title)),
-                        PlaybackBackend::Spotify => {
-                            if sp_tok.is_empty() {
-                                None
-                            } else {
-                                spotify_api::search(&clean, &sp_tok)
-                                    .await
-                                    .ok()
-                                    .and_then(|sr| sr.artists.into_iter().next())
-                                    .map(|a| (a.kind, a.id, a.title))
-                            }
-                        }
-                        _ => am_api::resolve_artist_by_name(&clean, &sf, utok)
-                            .await
-                            .map(|(id, nm)| ("artists".to_string(), id, nm)),
-                    };
-                    if let Some((kind, id, name)) = found {
-                        let _ = tx.send(AsyncMsg::ResolvedArtistNav { kind, id, name });
-                    } else {
-                        let _ = tx.send(AsyncMsg::BannerError(format!(
-                            "未在当前平台找到艺人「{clean}」"
-                        )));
-                    }
-                    Self::post_ui_wake(hwnd);
-                });
+            }
+            UiAction::GoToArtistExact(artist_name) => {
+                self.navigate_to_artist_exact(artist_name);
+            }
+            UiAction::OpenArtistPicker {
+                artists,
+                source_title,
+            } => {
+                self.context_menu = None;
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                self.show_output_device_popover = false;
+                if artists.len() == 1 {
+                    self.navigate_to_artist_exact(artists[0].clone());
+                } else if artists.len() >= 2 {
+                    self.artist_picker_modal = Some(ArtistPickerModal {
+                        artists,
+                        source_title,
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                    });
+                }
+            }
+            UiAction::CloseArtistPicker => {
+                self.artist_picker_modal = None;
             }
             UiAction::GoToAlbumByName {
                 album_name,
@@ -18474,6 +19346,73 @@ impl AppUi {
         }
     }
 
+    fn navigate_to_artist_exact(&mut self, artist_name: String) {
+        self.context_menu = None;
+        self.show_more_popover = false;
+        self.artist_picker_modal = None;
+        let clean = artist_name.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let backend = self.settings.playback_backend;
+        let sf = self.settings.storefront.clone();
+        let utok = non_empty_opt(&self.settings.user_token);
+        let ne_ck = non_empty_opt(&self.settings.netease_cookie);
+        let qq_ck = non_empty_opt(&self.settings.qq_cookie);
+        let local_sources = self.settings.local_sources.clone();
+        let bili_ck = non_empty_opt(&self.settings.bili_cookie);
+        let sp_tok = self.settings.spotify_token.trim().to_string();
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.set_banner(format!("正在打开艺人页：{clean}..."), false);
+        self.rt.spawn(async move {
+            let found: Option<(String, String, String)> = match backend {
+                PlaybackBackend::NetEase => {
+                    netease_api::resolve_artist_by_name(&clean, ne_ck.as_deref())
+                        .await
+                        .map(|(id, nm)| ("ne-artist".to_string(), id, nm))
+                }
+                PlaybackBackend::QQMusic => {
+                    qq_api::resolve_artist_by_name(&clean, qq_ck.as_deref())
+                        .await
+                        .map(|(id, nm)| ("qq-artist".to_string(), id, nm))
+                }
+                PlaybackBackend::Local => local_media::search_library(&local_sources, &clean)
+                    .await
+                    .ok()
+                    .and_then(|sr| sr.artists.into_iter().next())
+                    .map(|a| (a.kind, a.id, a.title)),
+                PlaybackBackend::Bilibili => bilibili_api::search(&clean, bili_ck.as_deref())
+                    .await
+                    .ok()
+                    .and_then(|sr| sr.cards.into_iter().find(|c| c.kind == "bili-up"))
+                    .map(|c| (c.kind, c.id, c.title)),
+                PlaybackBackend::Spotify => {
+                    if sp_tok.is_empty() {
+                        None
+                    } else {
+                        spotify_api::search(&clean, &sp_tok)
+                            .await
+                            .ok()
+                            .and_then(|sr| sr.artists.into_iter().next())
+                            .map(|a| (a.kind, a.id, a.title))
+                    }
+                }
+                _ => am_api::resolve_artist_by_name(&clean, &sf, utok)
+                    .await
+                    .map(|(id, nm)| ("artists".to_string(), id, nm)),
+            };
+            if let Some((kind, id, name)) = found {
+                let _ = tx.send(AsyncMsg::ResolvedArtistNav { kind, id, name });
+            } else {
+                let _ = tx.send(AsyncMsg::BannerError(format!(
+                    "未在当前平台找到艺人「{clean}」"
+                )));
+            }
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
     pub fn play_single_hybrid_track_at(&mut self, idx: usize, container_id: Option<String>) {
         if idx >= self.hybrid_queue.len() {
             return;
@@ -18526,6 +19465,7 @@ impl AppUi {
         if tracks.is_empty() {
             return;
         }
+        self.optimistic_pause_until = None;
         self.clear_netease_personal_fm();
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
         let clamped_idx = start_index.min(tracks.len() - 1);
@@ -18554,13 +19494,21 @@ impl AppUi {
                 self.report_listen_together_local_play(&tracks, clamped_idx);
             }
             // Immediately stop outgoing WASAPI audio & lock playhead at 0:00 while resolving the new track!
-            native_player::begin_track_transition();
+            let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(Some(&target_track), container_id);
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let track_title_notice = target_track.name.clone();
             self.rt.spawn(async move {
-                match resolve_and_start_native_track(&tag, Some((tracks, clamped_idx)), None, &target_track).await {
+                match resolve_and_start_native_track(
+                    &tag,
+                    Some((tracks, clamped_idx)),
+                    None,
+                    &target_track,
+                    Some(transition_gen),
+                )
+                .await
+                {
                     Ok(st) => {
                         if get_active_playing_backend() != target_be {
                             native_player::stop_and_clear();
@@ -18647,6 +19595,10 @@ impl AppUi {
         }
 
         if target_be == PlaybackBackend::ExternalSmtc {
+            #[cfg(test)]
+            if self.test_base_queue.is_some() {
+                self.test_base_queue = Some(tracks);
+            }
             self.set_banner("当前为「外置 SMTC 接管」模式，请切换播放后端或在外部播放器中选曲".to_string(), false);
             return;
         }
@@ -18688,7 +19640,19 @@ impl AppUi {
 
     fn control_player(&mut self, action: &str, seek_sec: Option<f64>) {
         let backend = self.effective_playing_backend();
-        if action.eq_ignore_ascii_case("next") {
+        // Deterministically resolve `"toggle"` on the UI thread into explicit `"pause"` / `"play"`
+        // BEFORE mutating optimistic UI state or calling `am_agent::notify_optimistic_pause()`
+        // so backends never interpret an already-paused optimistic snapshot as resume!
+        let effective_act: &str = if action.eq_ignore_ascii_case("toggle") {
+            if self.smtc.status == "Playing" {
+                "pause"
+            } else {
+                "play"
+            }
+        } else {
+            action
+        };
+        if effective_act.eq_ignore_ascii_case("next") {
             if !self.play_next_queue.is_empty() {
                 if let Some(next_tr) = self.play_next_queue.pop_front() {
                     self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
@@ -18707,13 +19671,14 @@ impl AppUi {
             if self.hybrid_queue_active && self.advance_hybrid_queue(1) {
                 return;
             }
-        } else if action.eq_ignore_ascii_case("prev") && self.hybrid_queue_active {
+        } else if effective_act.eq_ignore_ascii_case("prev") && self.hybrid_queue_active {
             let should_restart_only = self.smtc.position_sec > 4.0 && !self.playback_loading;
             if !should_restart_only && self.advance_hybrid_queue(-1) {
                 return;
             }
         }
-        if action.eq_ignore_ascii_case("seek") {
+        if effective_act.eq_ignore_ascii_case("seek") {
+            self.optimistic_pause_until = None;
             if let Some(sec) = seek_sec {
                 let clamped = sec.max(0.0);
                 if backend == PlaybackBackend::AppleMusicNative {
@@ -18729,13 +19694,16 @@ impl AppUi {
                 self.lyrics_view.animator.reset_word_clamps();
                 self.sync_smtc_publisher(true);
             }
-        } else if action.eq_ignore_ascii_case("next") || action.eq_ignore_ascii_case("prev") {
+        } else if effective_act.eq_ignore_ascii_case("next")
+            || effective_act.eq_ignore_ascii_case("prev")
+        {
+            self.optimistic_pause_until = None;
             self.seek_antibounce_lock = None;
             self.smtc_optimistic_seek = None;
             // On native streaming backends, immediately freeze playhead at 0:00
             // and enter buffering state so Track 2's lyrics NEVER jump to Track 1's 40s timestamp!
             if backend.uses_native_stream_player() {
-                let should_restart_only = action.eq_ignore_ascii_case("prev")
+                let should_restart_only = effective_act.eq_ignore_ascii_case("prev")
                     && self.smtc.position_sec > 4.0
                     && !self.playback_loading;
                 self.smtc.position_sec = 0.0;
@@ -18749,6 +19717,72 @@ impl AppUi {
                     self.smtc.status = "Paused".to_string();
                 }
             }
+        } else if effective_act.eq_ignore_ascii_case("pause") {
+            let now = Instant::now();
+            let was_playing = self.smtc.status == "Playing";
+            let mut frozen_pos = if was_playing {
+                if let Some((lock_target, lock_inst)) = self.seek_antibounce_lock {
+                    let lock_elapsed = lock_inst.elapsed();
+                    if lock_elapsed < std::time::Duration::from_millis(UNIFIED_SEEK_ANTIBOUNCE_MS) {
+                        lock_target + lock_elapsed.as_secs_f64()
+                    } else {
+                        self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
+                    }
+                } else if backend == PlaybackBackend::AppleMusicNative {
+                    if let Some((_, ref agent_status, live_pos, _, _)) =
+                        am_agent::get_live_agent_playhead_ext()
+                    {
+                        if agent_status == "Playing" {
+                            live_pos
+                        } else {
+                            self.playhead_anchor_sec
+                                + self.playhead_anchor_inst.elapsed().as_secs_f64()
+                        }
+                    } else {
+                        self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
+                    }
+                } else {
+                    self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
+                }
+            } else {
+                self.smtc.position_sec.max(0.0)
+            };
+            if self.smtc.duration_sec > 0.0 {
+                frozen_pos = frozen_pos.min(self.smtc.duration_sec);
+            }
+            frozen_pos = frozen_pos.max(0.0);
+
+            self.smtc.status = "Paused".to_string();
+            self.smtc.position_sec = frozen_pos;
+            self.playhead_anchor_sec = frozen_pos;
+            self.playhead_anchor_inst = now;
+            if let Some((_, lock_inst)) = self.seek_antibounce_lock {
+                if lock_inst.elapsed() < std::time::Duration::from_millis(UNIFIED_SEEK_ANTIBOUNCE_MS)
+                {
+                    self.seek_antibounce_lock = Some((frozen_pos, now));
+                } else {
+                    self.seek_antibounce_lock = None;
+                }
+            }
+            if let Some((_, seek_inst)) = self.smtc_optimistic_seek {
+                if seek_inst.elapsed().as_secs_f64() < 2.5 {
+                    self.smtc_optimistic_seek = Some((frozen_pos, now));
+                } else {
+                    self.smtc_optimistic_seek = None;
+                }
+            }
+            self.optimistic_pause_until = Some(now + std::time::Duration::from_millis(600));
+            if backend == PlaybackBackend::AppleMusicNative {
+                am_agent::notify_optimistic_pause();
+            }
+            self.sync_smtc_publisher(true);
+        } else if effective_act.eq_ignore_ascii_case("play")
+            || effective_act.eq_ignore_ascii_case("stop")
+        {
+            self.optimistic_pause_until = None;
+            if backend == PlaybackBackend::AppleMusicNative {
+                am_agent::clear_optimistic_pause();
+            }
         }
         if backend == PlaybackBackend::NetEase
             && self.listen_together.in_room
@@ -18759,12 +19793,14 @@ impl AppUi {
                 .unwrap_or_default()
                 .starts_with(am_import::AM_PENDING_ID_PREFIX)
         {
-            if action.eq_ignore_ascii_case("next") || action.eq_ignore_ascii_case("prev") {
+            if effective_act.eq_ignore_ascii_case("next")
+                || effective_act.eq_ignore_ascii_case("prev")
+            {
                 // Defer broadcast until `native_player` transitions so we send the REAL new songId via `GOTO`!
                 self.listen_together.pending_local_track_broadcast = true;
                 self.listen_together.last_local_cmd_at = Instant::now();
             } else {
-                self.report_listen_together_local_control(action, seek_sec);
+                self.report_listen_together_local_control(effective_act, seek_sec);
             }
         }
         if self.wake_hwnd == 0
@@ -18775,7 +19811,9 @@ impl AppUi {
         {
             return;
         }
-        let act = action.to_string();
+        let act = effective_act.to_string();
+        let suppress_native_nav_snapshot = backend.uses_native_stream_player()
+            && (act.eq_ignore_ascii_case("next") || act.eq_ignore_ascii_case("prev"));
         let builtin = self.settings.use_builtin_service;
         let sp_tok = non_empty_opt(&self.settings.spotify_token);
         let tx = self.tx.clone();
@@ -18822,6 +19860,11 @@ impl AppUi {
                 .and_then(|r| r),
             };
             match res {
+                Ok(_) if suppress_native_nav_snapshot => {
+                    // `native_player::control("next"|"prev")` returns an intermediate `"Paused"`
+                    // snapshot while `auto_advance_gen_cb` resolves Track 2 and bumps `NATIVE_STATE_SEQ`.
+                    // Rely on `post_ui_wake` -> `drain_messages()` pulling the live authoritative state.
+                }
                 Ok(st) => {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
@@ -20312,6 +21355,7 @@ impl AppUi {
         } else {
             perf_d.glass_refraction_alpha
         });
+        self.last_glass_refraction_blend = r.glass_refraction_blend();
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
 
         r.step_glass_animations(if self.settings.reduce_motion { 1.0 } else { dt });
@@ -20621,19 +21665,55 @@ impl AppUi {
                         if live_dur > 0.5 && self.smtc.duration_sec <= 0.5 {
                             self.smtc.duration_sec = live_dur;
                         }
-                        self.smtc.status = agent_status.clone();
-                        self.smtc.position_sec = live_pos;
-                        self.playhead_anchor_sec = live_pos;
-                        self.playhead_anchor_inst = Instant::now();
-                        if self.playback_loading
-                            && agent_status == "Playing"
-                            && (live_pos > 0.005
-                                || am_agent::get_playback_state().position_is_calibrated)
-                        {
-                            self.playback_loading = false;
-                            self.playback_loading_started = None;
-                            self.playback_loading_track_id = None;
-                            self.playback_loading_container_id = None;
+                        let pause_guard_active = self
+                            .optimistic_pause_until
+                            .is_some_and(|u| Instant::now() < u);
+                        if !pause_guard_active {
+                            self.optimistic_pause_until = None;
+                        }
+                        if pause_guard_active && agent_status == "Playing" {
+                            // Keep optimistic pause frozen against stale pre-pause live agent frames.
+                            self.smtc.status = "Paused".to_string();
+                            self.smtc.position_sec = self.playhead_anchor_sec;
+                        } else if agent_status != "Playing" {
+                            let now_live = Instant::now();
+                            let clamped_pos = if self.smtc.status == "Playing" {
+                                let pred = self.playhead_anchor_sec
+                                    + self.playhead_anchor_inst.elapsed().as_secs_f64();
+                                let pred_clamped = if self.smtc.duration_sec > 0.0 {
+                                    pred.min(self.smtc.duration_sec)
+                                } else {
+                                    pred
+                                };
+                                if live_pos < pred_clamped && (pred_clamped - live_pos) <= 1.50 {
+                                    pred_clamped
+                                } else {
+                                    live_pos
+                                }
+                            } else if (live_pos - self.playhead_anchor_sec).abs() <= 1.50 {
+                                self.playhead_anchor_sec
+                            } else {
+                                self.optimistic_pause_until = None;
+                                live_pos
+                            };
+                            self.smtc.status = agent_status.clone();
+                            self.smtc.position_sec = clamped_pos;
+                            self.playhead_anchor_sec = clamped_pos;
+                            self.playhead_anchor_inst = now_live;
+                        } else {
+                            self.smtc.status = agent_status.clone();
+                            self.smtc.position_sec = live_pos;
+                            self.playhead_anchor_sec = live_pos;
+                            self.playhead_anchor_inst = Instant::now();
+                            if self.playback_loading
+                                && (live_pos > 0.005
+                                    || am_agent::get_playback_state().position_is_calibrated)
+                            {
+                                self.playback_loading = false;
+                                self.playback_loading_started = None;
+                                self.playback_loading_track_id = None;
+                                self.playback_loading_container_id = None;
+                            }
                         }
                     }
                 } else if self.smtc.status == "Playing" {
@@ -20678,9 +21758,44 @@ impl AppUi {
         }
         self.step_popover_and_modal_scrolls(dt);
 
-        // Request current track artwork once at hero resolution (MiniPlayer / list thumbs reuse hero_cache!)
+        // Latch lyrics cover clarity once if an active track is already loaded before a track-change event.
+        if self.latched_lyrics_clarity_track_key.is_empty() {
+            if !self.current_lyrics_key.is_empty() {
+                let key = self.current_lyrics_key.clone();
+                self.latch_lyrics_cover_clarity_for_track(&key);
+            } else if !self.smtc.title.trim().is_empty() {
+                let key = smtc_meta_key(&self.smtc.title, &self.smtc.artist);
+                self.latch_lyrics_cover_clarity_for_track(&key);
+            }
+        }
+
+        // Request current track artwork once at hero resolution (MiniPlayer / list thumbs reuse hero_cache!).
+        // On the Lyrics page when uncompressed clarity is latched, upgrade in-place to 1400px!
         if let Some(art_url) = self.smtc.artwork_url.clone() {
-            self.request_artwork(r, &art_url, true);
+            if lyr_open_t > 0.004 && self.latched_lyrics_uncompressed {
+                let fetch_url = am_api::upscale_apple_artwork_url_for_lyrics(
+                    &art_url,
+                    d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+                );
+                if !r.has_artwork_with_min_dim(&fetch_url, true, 1200) {
+                    if self.lyrics_uncompressed_fallback_needed(
+                        &art_url,
+                        &fetch_url,
+                        r.has_artwork(&art_url, true),
+                    ) {
+                        self.request_artwork(r, &art_url, true);
+                    } else {
+                        self.request_artwork_sized(
+                            r,
+                            &fetch_url,
+                            true,
+                            d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+                        );
+                    }
+                }
+            } else {
+                self.request_artwork(r, &art_url, true);
+            }
         }
 
         let home_motion_on = self.effective_home_motion_enabled();
@@ -20750,15 +21865,21 @@ impl AppUi {
             } else {
                 None
             };
+        let lyrics_motion_target_dim = if self.latched_lyrics_uncompressed {
+            motion_art::UNCOMPRESSED_HERO_TARGET_DIM
+        } else {
+            512
+        };
         if self.last_lyrics_motion_url != lyrics_motion_owned {
             r.invalidate_motion_texture("lyrics_cover");
             self.last_lyrics_motion_url = lyrics_motion_owned;
         }
         r.set_lyrics_blur_downsample(self.effective_lyrics_blur_downsample());
-        self.motion_art.set_slot(
+        self.motion_art.set_slot_with_target(
             "lyrics_cover",
             self.last_lyrics_motion_url.as_deref(),
             self.last_lyrics_motion_url.is_some(),
+            lyrics_motion_target_dim,
         );
         let lyrics_motion_frame = self
             .last_lyrics_motion_url
@@ -20856,6 +21977,7 @@ impl AppUi {
             || self.show_more_popover
             || self.show_output_device_popover
             || self.close_prompt_open
+            || self.artist_picker_modal.is_some()
             || self.context_menu.is_some()
             || self.transfer_modal.is_some()
             || self.listen_together.modal_open
@@ -21061,6 +22183,8 @@ impl AppUi {
                 .artwork_url
                 .as_deref()
                 .and_then(|u| r.get_artwork_palette(u));
+            self.lyrics_view
+                .sync_track_meta(&self.smtc.title, &self.smtc.artist);
             self.lyrics_view.step(
                 self.current_lyrics.as_ref(),
                 self.lyrics_loading,
@@ -21119,11 +22243,14 @@ impl AppUi {
             if self.whats_new_modal.is_some() {
                 self.draw_whats_new_modal(r, win_rect);
             }
-            if self.close_prompt_open {
-                self.draw_close_prompt_modal(r, win_rect);
-            }
             if let Some((ref msg, is_err, _)) = self.banner_text.clone() {
                 self.draw_banner_toast(r, win_rect, msg, is_err);
+            }
+            if self.artist_picker_modal.is_some() {
+                self.draw_artist_picker_modal(r, win_rect);
+            }
+            if self.close_prompt_open {
+                self.draw_close_prompt_modal(r, win_rect);
             }
             if !self.hover_alphas.is_empty() {
                 let decay = (-5.8 * dt).exp();
@@ -21237,11 +22364,14 @@ impl AppUi {
             if self.whats_new_modal.is_some() {
                 self.draw_whats_new_modal(r, win_rect);
             }
-            if self.close_prompt_open {
-                self.draw_close_prompt_modal(r, win_rect);
-            }
             if let Some((ref msg, is_err, _)) = self.banner_text.clone() {
                 self.draw_banner_toast(r, win_rect, msg, is_err);
+            }
+            if self.artist_picker_modal.is_some() {
+                self.draw_artist_picker_modal(r, win_rect);
+            }
+            if self.close_prompt_open {
+                self.draw_close_prompt_modal(r, win_rect);
             }
             self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
             let sync_int = if live_resize_no_vsync {
@@ -21358,7 +22488,6 @@ impl AppUi {
                                 tr,
                                 false,
                                 false,
-                                0.0,
                                 false,
                                 0.0,
                                 [0.0; 5],
@@ -21636,9 +22765,6 @@ impl AppUi {
         if self.whats_new_modal.is_some() {
             self.draw_whats_new_modal(r, win_rect);
         }
-        if self.close_prompt_open {
-            self.draw_close_prompt_modal(r, win_rect);
-        }
         if let Some((ref msg, is_err, _)) = self.banner_text.clone() {
             self.draw_banner_toast(r, content_area, msg, is_err);
         }
@@ -21763,6 +22889,13 @@ impl AppUi {
             }
         }
 
+        if self.artist_picker_modal.is_some() {
+            self.draw_artist_picker_modal(r, win_rect);
+        }
+        if self.close_prompt_open {
+            self.draw_close_prompt_modal(r, win_rect);
+        }
+
         // Never combine Present(1..=4, 0) VBlank block with explicit hr_timer wait!
         self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
         let sync_int = if live_resize_no_vsync {
@@ -21825,6 +22958,16 @@ impl AppUi {
         } else {
             self.settled_home_baseline_valid = false;
         }
+    }
+
+    #[inline]
+    fn sidebar_header_hover_allowed(&self) -> bool {
+        !self.show_lyrics_overlay && self.lyrics_open_spring.value <= 0.05
+    }
+
+    #[inline]
+    fn sidebar_header_pill_hovered(&self, rect: RectF) -> bool {
+        self.sidebar_header_hover_allowed() && rect.contains(self.mouse_pos.0, self.mouse_pos.1)
     }
 
     // ========================================================================
@@ -21902,7 +23045,7 @@ impl AppUi {
 
         // Top Header Row: Left `编辑` pill + Right Sidebar Collapse Circle (`sb.x`-relative for smooth slide!)
         let edit_pill = RectF::new(x0 + pad_x, top_y, 58.0, btn_h);
-        let edit_hov = edit_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let edit_hov = self.sidebar_header_pill_hovered(edit_pill);
         r.draw_liquid_glass_button(
             edit_pill,
             btn_r,
@@ -21932,7 +23075,7 @@ impl AppUi {
         });
 
         let collapse_btn = RectF::new(sb.right() - pad_x - btn_h, top_y, btn_h, btn_h);
-        let col_hov = collapse_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let col_hov = self.sidebar_header_pill_hovered(collapse_btn);
         r.draw_liquid_glass_button(
             collapse_btn,
             btn_r,
@@ -22690,6 +23833,10 @@ impl AppUi {
             if self.sidebar_playlists.is_empty() && self.wake_hwnd != 0 {
                 self.fetch_sidebar_playlists();
             }
+        } else {
+            while self.nav_history.last().is_some_and(|e| e.route == self.route) {
+                self.nav_history.pop();
+            }
         }
         if self.wake_hwnd != 0 {
             unsafe {
@@ -22715,8 +23862,9 @@ impl AppUi {
 
     pub fn minimal_open_route(&mut self, target_route: PageRoute) {
         let same_route = self.route == target_route;
-        self.navigate_to(target_route.clone());
-        // If `navigate_to` returned early because `self.route == target_route`, still ensure data is loaded!
+        // Strictly isolated from main-window `nav_history` (`record_history = false`)!
+        self.navigate_to_internal(target_route.clone(), false);
+        // If `navigate_to_internal` returned early because `self.route == target_route`, still ensure data is loaded!
         if same_route && self.wake_hwnd != 0 {
             match &target_route {
                 PageRoute::Home | PageRoute::Browse => {
@@ -22763,6 +23911,7 @@ impl AppUi {
     }
 
     pub fn minimal_navigate_back(&mut self) {
+        self.cache_current_detail_for_history();
         if self.minimal_nav_stack.len() > 1 {
             self.minimal_nav_stack.pop();
         }
@@ -22776,10 +23925,27 @@ impl AppUi {
                 ref title_hint,
             } = route
             {
-                if self.detail_data.as_ref().map(|d| d.id.as_str()) != Some(id.as_str())
-                    && self.wake_hwnd != 0
-                {
-                    self.fetch_container_detail(kind.clone(), id.clone(), title_hint.clone());
+                if self.detail_data.as_ref().map(|d| d.id.as_str()) != Some(id.as_str()) {
+                    let be = self.settings.playback_backend;
+                    let hist_key = Self::detail_cache_key(be, kind, id);
+                    let cached = self.get_detail_history_cache(&hist_key).or_else(|| {
+                        if self.settings.page_cache_enabled {
+                            self.get_detail_mem_cache(kind, id).map(|(d, _)| d)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(det) = cached {
+                        self.pending_detail_id = id.clone();
+                        self.pending_detail_title = title_hint.clone();
+                        self.pending_detail_artwork = det.artwork_url.clone();
+                        self.pending_detail_motion_url = det.motion_video_url.clone();
+                        self.detail_data = Some(det);
+                        self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                        self.detail_loading = false;
+                    } else if self.wake_hwnd != 0 {
+                        self.reload_detail_for_route(&route);
+                    }
                 }
             }
             self.route = route;
@@ -23917,16 +25083,6 @@ impl AppUi {
             r.fill_rounded_rect(art_rect, 7.0, Color::rgba(255, 255, 255, 0.08));
             r.draw_icon(SfIcon::MusicNote, art_rect.inset(9.0, 9.0), Theme::TEXT_MUTED);
         }
-        if self.playback_loading {
-            r.fill_rounded_rect(art_rect, 7.0, Color::rgba(8, 8, 12, 0.56));
-            r.draw_loading_spinner(
-                art_rect.center_x(),
-                art_rect.center_y(),
-                9.0,
-                self.spinner_phase,
-                Color::rgba(255, 255, 255, 0.96),
-            );
-        }
 
         // Right compact transport cluster (`Play/Pause` + `Next`)
         let next_r = RectF::new(bar.right() - 28.0, cy - 12.0, 24.0, 24.0);
@@ -24578,7 +25734,7 @@ impl AppUi {
             action: UiAction::ToggleRepeatMode,
         });
 
-        // Center-Left: Album Cover Thumbnail (42x42 rounded 8px) + Buffering Spinner + Title & Artist
+        // Center-Left: Album Cover Thumbnail (42x42 rounded 8px) + Title & Artist
         let art_x = cx + 22.0;
         let art_rect = RectF::new(art_x, cy - 21.0, 42.0, 42.0);
         if let Some(ref u) = self.smtc.artwork_url.clone() {
@@ -24593,16 +25749,6 @@ impl AppUi {
         if !drew_cov {
             r.fill_rounded_rect(art_rect, 8.0, Color::rgba(255, 255, 255, 0.08));
             r.draw_icon(SfIcon::MusicNote, art_rect.inset(11.0, 11.0), Theme::TEXT_MUTED);
-        }
-        if self.playback_loading {
-            r.fill_rounded_rect(art_rect, 8.0, Color::rgba(8, 8, 12, 0.56));
-            r.draw_loading_spinner(
-                art_rect.center_x(),
-                art_rect.center_y(),
-                10.5,
-                self.spinner_phase,
-                Color::rgba(255, 255, 255, 0.96),
-            );
         }
 
         let sleep_badge_opt = self.sleep_timer.short_badge();
@@ -25544,18 +26690,7 @@ impl AppUi {
             return y + art_sz + 80.0;
         };
 
-        let is_artist = matches!(
-            detail.kind.as_str(),
-            "artists"
-                | "artist"
-                | "library-artists"
-                | "ne-artist"
-                | "qq-artist"
-                | "local-artist"
-                | "subsonic-artist"
-                | "bili-up"
-                | "sp-artist"
-        );
+        let is_artist = is_artist_media_kind(&detail.kind);
         let hero_rad = if is_artist { art_sz * 0.5 } else { 14.0 };
         let is_launching = launch_anim_frame.is_some();
         let behind_alpha = launch_anim_frame.as_ref().map(|f| f.3).unwrap_or(1.0);
@@ -25616,21 +26751,6 @@ impl AppUi {
                     Theme::TEXT_MUTED,
                 );
             }
-            let hero_is_loading_slot = self.playback_loading
-                && (self.playback_loading_container_id.as_deref() == Some(detail.id.as_str())
-                    || self.playback_loading_track_id.as_deref().is_some_and(|tid| {
-                        detail.tracks.iter().any(|t| t.effective_adam_id_str() == tid)
-                    }));
-            if hero_is_loading_slot {
-                r.fill_rounded_rect(art_rect, hero_rad, Color::rgba(8, 8, 14, 0.48));
-                r.draw_loading_spinner(
-                    art_rect.center_x(),
-                    art_rect.center_y(),
-                    22.0,
-                    self.spinner_phase,
-                    Color::rgba(255, 255, 255, 0.96),
-                );
-            }
             r.stroke_rounded_rect(art_rect, hero_rad, Color::rgba(255, 255, 255, 0.14), 1.0);
         } else if let Some(ref u) = detail.artwork_url {
             self.request_artwork(r, u, true);
@@ -25655,11 +26775,17 @@ impl AppUi {
             false,
         );
         let sub_rect = RectF::new(rx, y + 60.0, rw.min(420.0), 26.0);
-        let can_click_artist = !is_artist
-            && detail.kind.contains("album")
-            && !detail.subtitle.trim().is_empty()
-            && detail.subtitle != "Apple Music"
-            && detail.subtitle != "资料库";
+        let artist_seg = if !is_artist && detail.kind.contains("album") {
+            album_subtitle_artist_segment(&detail.subtitle)
+        } else {
+            ""
+        };
+        let hero_artists = if !artist_seg.is_empty() {
+            backends::split_artist_names(artist_seg, None)
+        } else {
+            Vec::new()
+        };
+        let can_click_artist = !hero_artists.is_empty();
         let sub_hov = can_click_artist
             && self.mouse_pos.1 >= TOP_BAR_GUARD_H
             && sub_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -25680,9 +26806,17 @@ impl AppUi {
             false,
         );
         if can_click_artist {
+            let act = if hero_artists.len() == 1 {
+                UiAction::GoToArtistExact(hero_artists[0].clone())
+            } else {
+                UiAction::OpenArtistPicker {
+                    artists: hero_artists,
+                    source_title: detail.title.clone(),
+                }
+            };
             self.hit_regions.push(HitRegion {
                 rect: sub_rect,
-                action: UiAction::GoToArtistByName(detail.subtitle.clone()),
+                action: act,
             });
         }
 
@@ -26188,7 +27322,6 @@ impl AppUi {
         tr: &AgentTrackInput,
         is_cur: bool,
         is_row_loading: bool,
-        spinner_phase: f32,
         is_playing_now: bool,
         hov_t: f32,
         bars5: [f32; 5],
@@ -26246,14 +27379,7 @@ impl AppUi {
             );
         }
         if is_row_loading {
-            r.fill_rounded_rect(thumb, 6.0, Color::rgba(6, 6, 10, 0.62));
-            r.draw_loading_spinner(
-                thumb.center_x(),
-                thumb.center_y(),
-                10.0,
-                spinner_phase,
-                Color::rgba(255, 255, 255, 0.95),
-            );
+            // Keep track thumbnail clean while playback buffers (loading spinner lives on controls only).
         } else if is_cur && is_playing_now {
             r.fill_rounded_rect(thumb, 6.0, Color::rgba(0, 0, 0, 0.48));
             r.draw_live_equalizer_bars(thumb.inset(9.5, 10.0), Theme::ACCENT_RED, &bars5, true);
@@ -26571,7 +27697,6 @@ impl AppUi {
                             tr,
                             is_cur,
                             is_row_loading,
-                            self.spinner_phase,
                             is_playing_now,
                             hov_t,
                             bars5,
@@ -26692,7 +27817,6 @@ impl AppUi {
                 tr,
                 is_cur,
                 is_row_loading,
-                self.spinner_phase,
                 is_playing_now,
                 hov_t,
                 bars5,
@@ -27984,8 +29108,6 @@ impl AppUi {
                 fnv1a_hover_key("card", &item.id) ^ ((i as u64) << 32),
                 is_hov,
             );
-            let card_loading = self.playback_loading
-                && self.playback_loading_container_id.as_deref() == Some(item.id.as_str());
 
             if hov_t > 0.008 {
                 r.fill_rounded_rect(
@@ -27995,38 +29117,35 @@ impl AppUi {
                 );
             }
 
+            let is_artist = is_artist_media_kind(&item.kind);
+            let art_rad = if is_artist { card_w * 0.5 } else { 11.0 };
+
             let mut drew = false;
             if let Some(ref u) = item.artwork_url {
-                drew = r.draw_rounded_artwork(u, false, art_r, 11.0, 1.0);
+                drew = r.draw_rounded_artwork(u, false, art_r, art_rad, 1.0);
             }
             if !drew {
-                r.fill_rounded_rect(art_r, 11.0, Theme::BG_ELEVATED);
+                r.fill_rounded_rect(art_r, art_rad, Theme::BG_ELEVATED);
                 r.draw_icon(
-                    SfIcon::Albums,
+                    if is_artist {
+                        SfIcon::PersonSquare
+                    } else {
+                        SfIcon::Albums
+                    },
                     art_r.inset(card_w * 0.34, card_w * 0.34),
                     Theme::TEXT_MUTED,
                 );
             }
-            if card_loading {
-                r.fill_rounded_rect(art_r, 11.0, Color::rgba(8, 8, 14, 0.54));
-                r.draw_loading_spinner(
-                    art_r.center_x(),
-                    art_r.center_y(),
-                    18.0,
-                    self.spinner_phase,
-                    Color::rgba(255, 255, 255, 0.96),
-                );
-            }
             r.stroke_rounded_rect(
                 art_r,
-                11.0,
+                art_rad,
                 Color::rgba(255, 255, 255, 0.08 + 0.18 * hov_t),
                 1.0,
             );
 
             // Liquid Glass Play button overlay in bottom-right corner of artwork (zero per-card PushLayer!)
             let play_circle = RectF::new(art_r.right() - 40.0, art_r.bottom() - 40.0, 32.0, 32.0);
-            if hov_t > 0.08 && !card_loading {
+            if hov_t > 0.08 {
                 let pc_hov = play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
                     play_circle,
@@ -28050,7 +29169,11 @@ impl AppUi {
                 13.5,
                 600,
                 Theme::TEXT_PRIMARY,
-                TextAlign::Left,
+                if is_artist {
+                    TextAlign::Center
+                } else {
+                    TextAlign::Left
+                },
                 true,
                 false,
             );
@@ -28060,7 +29183,11 @@ impl AppUi {
                 12.2,
                 400,
                 Theme::TEXT_SECONDARY,
-                TextAlign::Left,
+                if is_artist {
+                    TextAlign::Center
+                } else {
+                    TextAlign::Left
+                },
                 true,
                 false,
             );
@@ -28074,7 +29201,7 @@ impl AppUi {
                     artwork_url: item.artwork_url.clone(),
                     motion_video_url: None,
                     card_rect: art_r,
-                    card_radius: 11.0,
+                    card_radius: art_rad,
                 },
             });
             self.hit_regions.push(HitRegion {
@@ -30213,7 +31340,11 @@ impl AppUi {
         // --------------------------------------------------------------------
         {
             let card_h = 144.0f32;
-            let foot_h = 34.0f32;
+            let foot_h = if matches!(active_be, PlaybackBackend::AppleMusicWeb | PlaybackBackend::Spotify) {
+                46.0f32
+            } else {
+                34.0f32
+            };
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "播放后端与音乐源");
@@ -30316,7 +31447,7 @@ impl AppUi {
         match active_be {
             PlaybackBackend::AppleMusicWeb => {
                 let card_h = 98.0f32;
-                let foot_h = 32.0f32;
+                let foot_h = 52.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
                     let cy = Self::draw_ipad_section_header(
@@ -30324,7 +31455,7 @@ impl AppUi {
                         cx,
                         y,
                         cw,
-                        "网页版 Apple Music 播放引擎 (Edge MusicKit JS)",
+                        "网页版 Apple Music 播放引擎 (不推荐 · 后台零渲染引擎)",
                     );
                     let card = RectF::new(cx, cy, cw, card_h);
                     Self::draw_ipad_card_box(r, card, false);
@@ -30349,16 +31480,16 @@ impl AppUi {
                     Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
 
                     let vis_lbl = if self.web_am_status.window_visible {
-                        "隐藏网页窗口"
+                        "切回后台无窗"
                     } else {
                         "显示网页窗口"
                     };
                     let mut wx = cx + 18.0;
                     for (lbl, bw, acc, dest, act) in [
-                        ("启动 / 网页登录", 124.0f32, Some(be_accent), false, UiAction::StartWebAmLogin),
-                        (vis_lbl, 102.0, None, false, UiAction::ToggleWebAmWindow),
-                        ("同步网页 Token", 112.0, None, false, UiAction::SyncWebAmToken),
-                        ("关闭引擎", 80.0, None, true, UiAction::ShutdownWebAm),
+                        ("启动 / 网页登录", 128.0f32, Some(be_accent), false, UiAction::StartWebAmLogin),
+                        (vis_lbl, 128.0, None, false, UiAction::ToggleWebAmWindow),
+                        ("同步网页 Token", 116.0, None, false, UiAction::SyncWebAmToken),
+                        ("关闭引擎", 92.0, None, true, UiAction::ShutdownWebAm),
                     ] {
                         let br = RectF::new(wx, cy + 59.0, bw, 28.0);
                         self.draw_ipad_pill_btn(r, br, lbl, acc, dest, Some(act));
@@ -30370,7 +31501,7 @@ impl AppUi {
                         cx,
                         cy + card_h,
                         cw,
-                        "使用本机 Edge 独立配置文件运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动同步个人资料库 Token）",
+                        "不推荐：音质上限为 AAC 256kbps 且依赖本机 Edge 进程，建议优先使用 Apple Music 原生无损后端。默认无窗后台运行 MusicKit JS（Widevine 完整曲库），登录后自动切回后台零渲染引擎并同步 Token。",
                         foot_h,
                     );
                 }
@@ -33358,7 +34489,7 @@ impl AppUi {
         // Section 7: 可视化与动态封面
         // --------------------------------------------------------------------
         {
-            let card_h = 82.0 + viz_extra + 48.0 * 2.0;
+            let card_h = 82.0 + viz_extra + 48.0 * 2.0 + 98.0;
             let foot_h = 32.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -33473,6 +34604,52 @@ impl AppUi {
                     self.settings.motion_artwork_enabled,
                     UiAction::ToggleMotionArtwork,
                 );
+                vy += 48.0;
+                Self::draw_ipad_divider(r, cx, cw, vy);
+                r.draw_text(
+                    "歌词页封面清晰度",
+                    RectF::new(cx + 18.0, vy + 10.0, cw - 36.0, 20.0),
+                    14.5,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    "仅作用于歌词页（自动：2K 及以上物理分辨率关闭压缩，切歌时生效）",
+                    RectF::new(cx + 18.0, vy + 31.0, cw - 36.0, 18.0),
+                    11.8,
+                    400,
+                    Color::rgba(255, 255, 255, 0.48),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + 18.0, vy + 54.0, cw - 36.0, 32.0),
+                    [
+                        (
+                            "自动",
+                            self.settings.lyrics_cover_clarity == LyricsCoverClarityMode::Auto,
+                            UiAction::SetLyricsCoverClarity(LyricsCoverClarityMode::Auto),
+                        ),
+                        (
+                            "开启压缩",
+                            self.settings.lyrics_cover_clarity == LyricsCoverClarityMode::Compressed,
+                            UiAction::SetLyricsCoverClarity(LyricsCoverClarityMode::Compressed),
+                        ),
+                        (
+                            "关闭压缩",
+                            self.settings.lyrics_cover_clarity
+                                == LyricsCoverClarityMode::Uncompressed,
+                            UiAction::SetLyricsCoverClarity(LyricsCoverClarityMode::Uncompressed),
+                        ),
+                    ],
+                    11.8,
+                    false,
+                );
 
                 Self::draw_ipad_section_footer(
                     r,
@@ -33490,7 +34667,7 @@ impl AppUi {
         // Section 8: Hidden-by-Default Spatial Audio & Flavor Disclosure
         // --------------------------------------------------------------------
         {
-            let expanded_h = 52.0 + 54.0 + 52.0 + 72.0;
+            let expanded_h = 56.0 + 54.0 + 52.0 + 72.0;
             let card_h = if self.show_advanced_spatial {
                 48.0 + expanded_h
             } else {
@@ -33519,9 +34696,11 @@ impl AppUi {
                     Self::draw_ipad_divider(r, cx, cw, sy);
 
                     // Row A: Atmos mode (strictly inside `if self.show_advanced_spatial`)
+                    let at_w = 248.0f32.min(cw - 176.0).max(180.0);
+                    let at_text_w = (cw - 18.0 - 18.0 - at_w - 12.0).max(150.0);
                     r.draw_text(
                         "杜比全景声",
-                        RectF::new(cx + 18.0, sy, 140.0, 52.0),
+                        RectF::new(cx + 18.0, sy + 8.0, at_text_w, 21.0),
                         14.5,
                         400,
                         Theme::TEXT_PRIMARY,
@@ -33529,10 +34708,19 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let at_w = 248.0f32.min(cw - 176.0).max(180.0);
+                    r.draw_text(
+                        "(搁置功能 大概率不能用)",
+                        RectF::new(cx + 18.0, sy + 29.0, at_text_w, 18.0),
+                        11.8,
+                        400,
+                        Color::rgba(255, 255, 255, 0.48),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
                     self.draw_ipad_segmented(
                         r,
-                        RectF::new(cx + cw - 18.0 - at_w, sy + 10.0, at_w, 32.0),
+                        RectF::new(cx + cw - 18.0 - at_w, sy + 12.0, at_w, 32.0),
                         [
                             ("自动", self.audio_prefs.dolby_atmos_setting == 10, UiAction::SetAtmosMode(10)),
                             ("始终开启", self.audio_prefs.dolby_atmos_setting == 20, UiAction::SetAtmosMode(20)),
@@ -33541,7 +34729,7 @@ impl AppUi {
                         12.0,
                         false,
                     );
-                    sy += 52.0;
+                    sy += 56.0;
                     Self::draw_ipad_divider(r, cx, cw, sy);
 
                     // Row B: Binaural HRTF toggle + Bypass pill
@@ -34023,7 +35211,9 @@ impl AppUi {
 
     fn draw_more_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
         let has_track = !self.smtc.title.trim().is_empty();
-        let has_artist = !self.smtc.artist.trim().is_empty();
+        let parsed_artists =
+            backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title));
+        let has_artist = !parsed_artists.is_empty();
         let has_album = !self.smtc.album.trim().is_empty();
         let mut extra_rows = 0usize;
         if has_artist {
@@ -34216,10 +35406,20 @@ impl AppUi {
         if extra_rows > 0 {
             r.draw_line(pop.x + 14.0, iy - 4.0, pop.right() - 14.0, iy - 4.0, Theme::SEPARATOR, 1.0);
             let mut items: Vec<(String, UiAction)> = Vec::new();
-            if has_artist {
+            if parsed_artists.len() == 1 {
+                let a = parsed_artists[0].clone();
                 items.push((
-                    format!("前往艺人 · {}", self.smtc.artist),
-                    UiAction::GoToArtistByName(self.smtc.artist.clone()),
+                    format!("前往艺人 · {a}"),
+                    UiAction::GoToArtistExact(a),
+                ));
+            } else if parsed_artists.len() >= 2 {
+                let count = parsed_artists.len();
+                items.push((
+                    format!("前往艺人 ({count} 位) ›"),
+                    UiAction::OpenArtistPicker {
+                        artists: parsed_artists,
+                        source_title: self.smtc.title.clone(),
+                    },
                 ));
             }
             if has_album {
@@ -34603,7 +35803,7 @@ impl AppUi {
     }
 
     fn draw_context_menu(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        let Some(cm) = self.context_menu.take() else {
+        let Some(mut cm) = self.context_menu.take() else {
             return;
         };
 
@@ -34634,6 +35834,7 @@ impl AppUi {
 
         let mut items: Vec<CtxMenuItem> = Vec::new();
         let mut playlist_track_opt: Option<AgentTrackInput> = None;
+        let mut artist_submenu_items: Vec<String> = Vec::new();
         let is_now_playing = matches!(cm.target, ContextMenuTarget::NowPlaying);
         let mut wide_menu = is_now_playing;
 
@@ -34832,10 +36033,26 @@ impl AppUi {
                         }
                     }
                 }
-                if !tr.artist_name.trim().is_empty() {
+                let parsed_artists =
+                    backends::split_artist_names(&tr.artist_name, Some(&tr.name));
+                if parsed_artists.len() == 1 {
+                    let a = parsed_artists[0].clone();
                     items.push(CtxMenuItem::Action {
-                        label: format!("前往艺人 · {}", tr.artist_name),
-                        action: UiAction::GoToArtistByName(tr.artist_name.clone()),
+                        label: format!("前往艺人 · {a}"),
+                        action: UiAction::GoToArtistExact(a),
+                        accent: false,
+                        toggle_state: None,
+                    });
+                } else if parsed_artists.len() >= 2 {
+                    let count = parsed_artists.len();
+                    artist_submenu_items = parsed_artists;
+                    items.push(CtxMenuItem::Action {
+                        label: if cm.show_artist_submenu {
+                            format!("前往艺人 ({count} 位) ▾")
+                        } else {
+                            format!("前往艺人 ({count} 位) ›")
+                        },
+                        action: UiAction::ToggleContextArtistSubmenu,
                         accent: false,
                         toggle_state: None,
                     });
@@ -34911,13 +36128,35 @@ impl AppUi {
                         toggle_state: None,
                     });
                 }
-                if kind.contains("album") && !subtitle.trim().is_empty() {
-                    items.push(CtxMenuItem::Action {
-                        label: format!("前往艺人 · {subtitle}"),
-                        action: UiAction::GoToArtistByName(subtitle.clone()),
-                        accent: false,
-                        toggle_state: None,
-                    });
+                if kind.contains("album") {
+                    let artist_seg = album_subtitle_artist_segment(subtitle);
+                    let parsed_artists = if artist_seg.is_empty() {
+                        Vec::new()
+                    } else {
+                        backends::split_artist_names(artist_seg, None)
+                    };
+                    if parsed_artists.len() == 1 {
+                        let a = parsed_artists[0].clone();
+                        items.push(CtxMenuItem::Action {
+                            label: format!("前往艺人 · {a}"),
+                            action: UiAction::GoToArtistExact(a),
+                            accent: false,
+                            toggle_state: None,
+                        });
+                    } else if parsed_artists.len() >= 2 {
+                        let count = parsed_artists.len();
+                        artist_submenu_items = parsed_artists;
+                        items.push(CtxMenuItem::Action {
+                            label: if cm.show_artist_submenu {
+                                format!("前往艺人 ({count} 位) ▾")
+                            } else {
+                                format!("前往艺人 ({count} 位) ›")
+                            },
+                            action: UiAction::ToggleContextArtistSubmenu,
+                            accent: false,
+                            toggle_state: None,
+                        });
+                    }
                 }
             }
             ContextMenuTarget::NowPlaying => {
@@ -34936,10 +36175,27 @@ impl AppUi {
                     playlist_track_opt = Some(np_tr);
                 }
                 let mut had_track_rows = false;
-                if !self.smtc.artist.trim().is_empty() {
+                let parsed_artists =
+                    backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title));
+                if parsed_artists.len() == 1 {
+                    let a = parsed_artists[0].clone();
                     items.push(CtxMenuItem::Action {
-                        label: format!("前往艺人 · {}", self.smtc.artist),
-                        action: UiAction::GoToArtistByName(self.smtc.artist.clone()),
+                        label: format!("前往艺人 · {a}"),
+                        action: UiAction::GoToArtistExact(a),
+                        accent: false,
+                        toggle_state: None,
+                    });
+                    had_track_rows = true;
+                } else if parsed_artists.len() >= 2 {
+                    let count = parsed_artists.len();
+                    artist_submenu_items = parsed_artists;
+                    items.push(CtxMenuItem::Action {
+                        label: if cm.show_artist_submenu {
+                            format!("前往艺人 ({count} 位) ▾")
+                        } else {
+                            format!("前往艺人 ({count} 位) ›")
+                        },
+                        action: UiAction::ToggleContextArtistSubmenu,
                         accent: false,
                         toggle_state: None,
                     });
@@ -35051,7 +36307,15 @@ impl AppUi {
             0.0
         };
 
-        let menu_w = if wide_menu { 286.0f32 } else { 246.0f32 };
+        let artist_sub_h = if cm.show_artist_submenu && artist_submenu_items.len() >= 2 {
+            (artist_submenu_items.len() as f32) * 30.0 + 10.0
+        } else {
+            0.0
+        };
+
+        let menu_w = (if wide_menu { 286.0f32 } else { 246.0f32 })
+            .min((win_rect.w - 24.0).max(180.0))
+            .min(win_rect.w.max(120.0));
         let row_h = if is_now_playing { 33.0f32 } else { 34.0f32 };
         let info_h = 26.0f32;
         let div_h = 9.0f32;
@@ -35065,9 +36329,11 @@ impl AppUi {
                 CtxMenuItem::LyricsOffsetStepper => step_h,
             })
             .sum();
-        let raw_menu_h = 16.0 + items_h + sub_h;
+        let raw_menu_h = 16.0 + items_h + sub_h + artist_sub_h;
         let max_menu_h = (win_rect.h - 24.0).max(120.0);
         let menu_h = raw_menu_h.min(max_menu_h);
+        cm.max_scroll_y = (raw_menu_h - menu_h).max(0.0);
+        cm.scroll_y = cm.scroll_y.clamp(0.0, cm.max_scroll_y);
 
         let mut mx = cm.anchor.right() - menu_w;
         if mx < win_rect.x + 12.0 {
@@ -35091,6 +36357,7 @@ impl AppUi {
             (win_rect.bottom() - menu_h - 12.0).max(win_rect.y + 12.0),
         );
         let menu_r = RectF::new(mx, my, menu_w, menu_h);
+        cm.menu_rect = menu_r;
 
         // Fullscreen click-outside catcher so clicking anywhere outside cleanly dismisses the menu
         self.hit_regions.push(HitRegion {
@@ -35139,12 +36406,27 @@ impl AppUi {
         } else {
             false
         };
-        let clipped = raw_menu_h > max_menu_h + 0.5;
+        let clip_r = menu_r.inset(0.0, 4.0);
+        let clipped = cm.max_scroll_y > 0.5;
+        let right_pad = if clipped { 14.0 } else { 8.0 };
         if clipped {
-            r.push_clip(menu_r.inset(0.0, 4.0));
+            r.push_clip(clip_r);
         }
+        let clip_hit = |rect: RectF| -> Option<RectF> {
+            if !clipped {
+                return Some(rect);
+            }
+            let y0 = rect.y.max(clip_r.y);
+            let y1 = rect.bottom().min(clip_r.bottom());
+            let h = y1 - y0;
+            if h > 2.0 {
+                Some(RectF::new(rect.x, y0, rect.w, h))
+            } else {
+                None
+            }
+        };
 
-        let mut cy = menu_r.y + 8.0;
+        let mut cy = menu_r.y + 8.0 - cm.scroll_y;
         for item in items {
             match item {
                 CtxMenuItem::StatusInfo { label, color } => {
@@ -35172,7 +36454,12 @@ impl AppUi {
                     cy += div_h;
                 }
                 CtxMenuItem::LyricsOffsetStepper => {
-                    let row_r = RectF::new(menu_r.x + 8.0, cy, menu_r.w - 16.0, step_h);
+                    let row_r = RectF::new(
+                        menu_r.x + 8.0,
+                        cy,
+                        (menu_r.w - 8.0 - right_pad).max(60.0),
+                        step_h,
+                    );
                     r.draw_text(
                         "歌词偏移",
                         RectF::new(row_r.x + 12.0, row_r.y, 114.0, row_r.h),
@@ -35190,7 +36477,9 @@ impl AppUi {
                     let val_r = RectF::new(plus_r.x - 4.0 - 58.0, btn_y, 58.0, btn_h);
                     let minus_r = RectF::new(val_r.x - 4.0 - 28.0, btn_y, 28.0, btn_h);
 
-                    let minus_hov = minus_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let minus_hit = clip_hit(minus_r);
+                    let minus_hov = minus_hit
+                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                     r.draw_liquid_glass_button(
                         minus_r,
                         7.5,
@@ -35210,10 +36499,12 @@ impl AppUi {
                         true,
                         false,
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: minus_r,
-                        action: UiAction::NudgeLyricsOffset(-0.1),
-                    });
+                    if let Some(hr) = minus_hit {
+                        self.hit_regions.push(HitRegion {
+                            rect: hr,
+                            action: UiAction::NudgeLyricsOffset(-0.1),
+                        });
+                    }
 
                     let off = self.lyrics_view.sync_offset_sec;
                     let off_nonzero = off.abs() >= 0.04;
@@ -35222,7 +36513,9 @@ impl AppUi {
                     } else {
                         format!("{off:+.1}s")
                     };
-                    let val_hov = val_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let val_hit = clip_hit(val_r);
+                    let val_hov = val_hit
+                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                     r.fill_rounded_rect(
                         val_r,
                         7.5,
@@ -35247,12 +36540,16 @@ impl AppUi {
                         TextAlign::Center,
                         true,
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: val_r,
-                        action: UiAction::ResetLyricsOffset,
-                    });
+                    if let Some(hr) = val_hit {
+                        self.hit_regions.push(HitRegion {
+                            rect: hr,
+                            action: UiAction::ResetLyricsOffset,
+                        });
+                    }
 
-                    let plus_hov = plus_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let plus_hit = clip_hit(plus_r);
+                    let plus_hov = plus_hit
+                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                     r.draw_liquid_glass_button(
                         plus_r,
                         7.5,
@@ -35272,10 +36569,12 @@ impl AppUi {
                         true,
                         false,
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: plus_r,
-                        action: UiAction::NudgeLyricsOffset(0.1),
-                    });
+                    if let Some(hr) = plus_hit {
+                        self.hit_regions.push(HitRegion {
+                            rect: hr,
+                            action: UiAction::NudgeLyricsOffset(0.1),
+                        });
+                    }
 
                     cy += step_h;
                 }
@@ -35286,8 +36585,15 @@ impl AppUi {
                     toggle_state,
                 } => {
                     let is_pl_toggle = matches!(act, UiAction::ToggleContextPlaylistSubmenu);
-                    let rr = RectF::new(menu_r.x + 8.0, cy, menu_r.w - 16.0, row_h - 2.0);
-                    let hov = rr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let is_artist_toggle = matches!(act, UiAction::ToggleContextArtistSubmenu);
+                    let rr = RectF::new(
+                        menu_r.x + 8.0,
+                        cy,
+                        (menu_r.w - 8.0 - right_pad).max(60.0),
+                        row_h - 2.0,
+                    );
+                    let rr_hit = clip_hit(rr);
+                    let hov = rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                     if hov {
                         r.fill_rounded_rect(rr, 9.0, Color::rgba(255, 255, 255, 0.14));
                     }
@@ -35333,10 +36639,12 @@ impl AppUi {
                             },
                         );
                     }
-                    self.hit_regions.push(HitRegion {
-                        rect: rr,
-                        action: act,
-                    });
+                    if let Some(hr) = rr_hit {
+                        self.hit_regions.push(HitRegion {
+                            rect: hr,
+                            action: act,
+                        });
+                    }
                     cy += row_h;
 
                     if is_pl_toggle && cm.show_playlist_submenu {
@@ -35344,7 +36652,12 @@ impl AppUi {
                             if pls_shown.is_empty() {
                                 r.draw_text(
                                     "暂无可写入歌单（请先登录）",
-                                    RectF::new(menu_r.x + 20.0, cy, menu_r.w - 32.0, 28.0),
+                                    RectF::new(
+                                        menu_r.x + 20.0,
+                                        cy,
+                                        (menu_r.w - 24.0 - right_pad).max(60.0),
+                                        28.0,
+                                    ),
                                     11.5,
                                     400,
                                     Theme::TEXT_MUTED,
@@ -35355,9 +36668,15 @@ impl AppUi {
                                 cy += 34.0;
                             } else {
                                 for pl in &pls_shown {
-                                    let pr =
-                                        RectF::new(menu_r.x + 18.0, cy, menu_r.w - 28.0, 28.0);
-                                    let phov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                                    let pr = RectF::new(
+                                        menu_r.x + 18.0,
+                                        cy,
+                                        (menu_r.w - 20.0 - right_pad).max(60.0),
+                                        28.0,
+                                    );
+                                    let pr_hit = clip_hit(pr);
+                                    let phov = pr_hit
+                                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                                     if phov {
                                         r.fill_rounded_rect(
                                             pr,
@@ -35378,25 +36697,84 @@ impl AppUi {
                                         true,
                                         false,
                                     );
-                                    self.hit_regions.push(HitRegion {
-                                        rect: pr,
-                                        action: UiAction::AddTrackToPlaylist {
-                                            playlist_id: pl.id.clone(),
-                                            playlist_name: pl.title.clone(),
-                                            track: tr.clone(),
-                                        },
-                                    });
+                                    if let Some(hr) = pr_hit {
+                                        self.hit_regions.push(HitRegion {
+                                            rect: hr,
+                                            action: UiAction::AddTrackToPlaylist {
+                                                playlist_id: pl.id.clone(),
+                                                playlist_name: pl.title.clone(),
+                                                track: tr.clone(),
+                                            },
+                                        });
+                                    }
                                     cy += 30.0;
                                 }
                                 cy += 10.0;
                             }
                         }
                     }
+
+                    if is_artist_toggle && cm.show_artist_submenu && !artist_submenu_items.is_empty() {
+                        for (idx, name) in artist_submenu_items.iter().enumerate() {
+                            let pr = RectF::new(
+                                menu_r.x + 18.0,
+                                cy,
+                                (menu_r.w - 20.0 - right_pad).max(60.0),
+                                28.0,
+                            );
+                            let pr_hit = clip_hit(pr);
+                            let phov = pr_hit
+                                .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                            if phov {
+                                r.fill_rounded_rect(
+                                    pr,
+                                    7.0,
+                                    Theme::ACCENT_RED.with_alpha(0.26),
+                                );
+                            }
+                            r.draw_text(
+                                &format!("{}. {}", idx + 1, name),
+                                pr.inset(8.0, 0.0),
+                                12.0,
+                                if phov { 600 } else { 400 },
+                                Theme::TEXT_SECONDARY.lerp(
+                                    Theme::TEXT_PRIMARY,
+                                    if phov { 1.0 } else { 0.45 },
+                                ),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            if let Some(hr) = pr_hit {
+                                self.hit_regions.push(HitRegion {
+                                    rect: hr,
+                                    action: UiAction::GoToArtistExact(name.clone()),
+                                });
+                            }
+                            cy += 30.0;
+                        }
+                        cy += 10.0;
+                    }
                 }
             }
         }
         if clipped {
             r.pop_clip();
+            let track_h = (clip_r.h - 8.0).max(20.0);
+            let thumb_h =
+                ((menu_h / raw_menu_h.max(1.0)) * track_h).clamp(20.0f32.min(track_h), track_h);
+            let frac = (cm.scroll_y / cm.max_scroll_y.max(1.0)).clamp(0.0, 1.0);
+            let thumb_y = clip_r.y + 4.0 + frac * (track_h - thumb_h);
+            r.fill_rounded_rect(
+                RectF::new(menu_r.right() - 7.5, clip_r.y + 4.0, 3.0, track_h),
+                1.5,
+                Color::rgba(255, 255, 255, 0.08),
+            );
+            r.fill_rounded_rect(
+                RectF::new(menu_r.right() - 7.5, thumb_y, 3.0, thumb_h),
+                1.5,
+                Color::rgba(255, 255, 255, 0.36),
+            );
         }
         if pushed_cm_alpha {
             r.pop_layer();
@@ -36238,6 +37616,244 @@ impl AppUi {
         self.whats_new_modal = Some(wn);
     }
 
+    fn draw_artist_picker_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let Some(mut ap) = self.artist_picker_modal.take() else {
+            return;
+        };
+        let has_subtitle = !ap.source_title.trim().is_empty();
+        let layout = compute_artist_picker_modal_layout(win_rect, ap.artists.len(), has_subtitle);
+        ap.max_scroll_y = layout.max_scroll_y;
+        ap.scroll_y = ap.scroll_y.clamp(0.0, ap.max_scroll_y);
+
+        // Backdrop dimming scrim (clicking outside dismisses cleanly)
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58));
+        self.hit_regions.push(HitRegion {
+            rect: win_rect,
+            action: UiAction::CloseArtistPicker,
+        });
+
+        let modal = layout.modal;
+        self.hit_regions.push(HitRegion {
+            rect: modal,
+            action: UiAction::SwallowClick,
+        });
+
+        r.fill_rounded_rect(
+            RectF::new(modal.x + 4.0, modal.y + 10.0, modal.w - 8.0, modal.h),
+            20.0,
+            Color::rgba(0, 0, 0, 0.54),
+        );
+        r.draw_liquid_glass(
+            modal,
+            20.0,
+            22.0,
+            Color::rgba(20, 22, 30, 0.86),
+            Theme::GLASS_RIM_LIGHT,
+            self.glass_off(),
+        );
+
+        r.draw_text(
+            "选择要前往的艺人",
+            layout.header_rect,
+            if layout.compact { 16.0 } else { 19.0 },
+            700,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if let Some(sub_rect) = layout.subtitle_rect {
+            r.draw_text(
+                ap.source_title.trim(),
+                sub_rect,
+                if layout.compact { 11.4 } else { 12.6 },
+                400,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+
+        let list_rect = layout.list_rect;
+        let div_y = list_rect.y - if layout.compact { 5.0 } else { 7.0 };
+        r.draw_line(
+            layout.header_rect.x,
+            div_y,
+            layout.header_rect.right(),
+            div_y,
+            Color::rgba(255, 255, 255, 0.09),
+            1.0,
+        );
+
+        let right_pad = if ap.max_scroll_y > 1.0 { 10.0 } else { 0.0 };
+        let badge_sz = if layout.compact { 19.0 } else { 22.0 };
+        let icon_sz = if layout.compact { 15.0 } else { 17.0 };
+        let chev_sz = if layout.compact { 11.0 } else { 12.5 };
+
+        r.push_clip(list_rect);
+        for (idx, artist) in ap.artists.iter().enumerate() {
+            let y = list_rect.y + (idx as f32) * layout.row_stride - ap.scroll_y;
+            if y + layout.row_h < list_rect.y || y > list_rect.bottom() {
+                continue;
+            }
+            let row = RectF::new(
+                list_rect.x,
+                y,
+                (list_rect.w - right_pad).max(80.0),
+                layout.row_h,
+            );
+            let clip_y0 = row.y.max(list_rect.y);
+            let clip_y1 = row.bottom().min(list_rect.bottom());
+            let hit_r = RectF::new(row.x, clip_y0, row.w, (clip_y1 - clip_y0).max(0.0));
+            let hov = hit_r.h > 1.0 && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+
+            r.fill_rounded_rect(
+                row,
+                10.0,
+                if hov {
+                    Color::rgba(255, 255, 255, 0.14)
+                } else {
+                    Color::rgba(255, 255, 255, 0.055)
+                },
+            );
+            if hov {
+                r.stroke_rounded_rect(row, 10.0, Color::rgba(255, 255, 255, 0.18), 1.0);
+            }
+
+            let badge_r = RectF::new(
+                row.x + if layout.compact { 8.0 } else { 10.0 },
+                row.center_y() - badge_sz * 0.5,
+                badge_sz,
+                badge_sz,
+            );
+            r.fill_rounded_rect(
+                badge_r,
+                badge_sz * 0.5,
+                if hov {
+                    Theme::ACCENT_RED.with_alpha(0.28)
+                } else {
+                    Color::rgba(255, 255, 255, 0.10)
+                },
+            );
+            r.draw_mono_text(
+                &format!("{}", idx + 1),
+                badge_r,
+                if layout.compact { 10.5 } else { 11.4 },
+                600,
+                if hov {
+                    Theme::ACCENT_RED.lerp(Theme::TEXT_PRIMARY, 0.35)
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+                TextAlign::Center,
+                true,
+            );
+
+            let icon_r = RectF::new(
+                badge_r.right() + if layout.compact { 7.0 } else { 9.0 },
+                row.center_y() - icon_sz * 0.5,
+                icon_sz,
+                icon_sz,
+            );
+            r.draw_icon(
+                SfIcon::PersonSquare,
+                icon_r,
+                if hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+            );
+
+            let chev_r = RectF::new(
+                row.right() - if layout.compact { 8.0 } else { 11.0 } - chev_sz,
+                row.center_y() - chev_sz * 0.5,
+                chev_sz,
+                chev_sz,
+            );
+            r.draw_icon(
+                SfIcon::ChevronRight,
+                chev_r,
+                if hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_MUTED
+                },
+            );
+
+            let name_x = icon_r.right() + if layout.compact { 7.0 } else { 9.0 };
+            let name_w = (chev_r.x - name_x - 6.0).max(40.0);
+            r.draw_text(
+                artist,
+                RectF::new(name_x, row.y, name_w, row.h),
+                if layout.compact { 12.6 } else { 13.6 },
+                if hov { 600 } else { 500 },
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+
+            if hit_r.h > 2.0 {
+                self.hit_regions.push(HitRegion {
+                    rect: hit_r,
+                    action: UiAction::GoToArtistExact(artist.clone()),
+                });
+            }
+        }
+        r.pop_clip();
+
+        if ap.max_scroll_y > 1.0 {
+            let track_h = (list_rect.h - 4.0).max(20.0);
+            let thumb_h = ((list_rect.h / layout.total_list_h.max(1.0)) * track_h)
+                .clamp(20.0f32.min(track_h), track_h);
+            let frac = (ap.scroll_y / ap.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = list_rect.y + 2.0 + frac * (track_h - thumb_h);
+            r.fill_rounded_rect(
+                RectF::new(list_rect.right() - 4.0, list_rect.y + 2.0, 3.5, track_h),
+                2.0,
+                Color::rgba(255, 255, 255, 0.08),
+            );
+            r.fill_rounded_rect(
+                RectF::new(list_rect.right() - 4.0, thumb_y, 3.5, thumb_h),
+                2.0,
+                Color::rgba(255, 255, 255, 0.36),
+            );
+        }
+
+        let cancel_hov = layout.cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.draw_liquid_glass_button(
+            layout.cancel_btn,
+            10.0,
+            GlassBtnVariant::Regular,
+            cancel_hov,
+            self.mouse_down,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        r.draw_text(
+            "取消",
+            layout.cancel_btn,
+            if layout.compact { 12.2 } else { 13.0 },
+            500,
+            if cancel_hov {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_SECONDARY
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: layout.cancel_btn,
+            action: UiAction::CloseArtistPicker,
+        });
+
+        self.artist_picker_modal = Some(ap);
+    }
+
     fn draw_close_prompt_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         if !self.close_prompt_open {
             return;
@@ -36251,8 +37867,16 @@ impl AppUi {
             action: UiAction::ClosePromptCancel,
         });
 
-        let mw = 442.0f32.min((win_rect.w - 32.0).max(280.0));
-        let mh = 232.0f32.min((win_rect.h - 40.0).max(204.0));
+        let mw = if win_rect.w >= 312.0 {
+            442.0f32.min(win_rect.w - 32.0)
+        } else {
+            (win_rect.w - 12.0).max(200.0)
+        };
+        let mh = if win_rect.h >= 244.0 {
+            232.0f32.min(win_rect.h - 40.0)
+        } else {
+            (win_rect.h - 16.0).max(196.0)
+        };
         let modal = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
@@ -36278,7 +37902,7 @@ impl AppUi {
             self.glass_off(),
         );
 
-        let pad_x = if mw < 340.0 { 16.0 } else { 24.0 };
+        let pad_x = if mw < 340.0 { 14.0 } else { 24.0 };
         let px = modal.x + pad_x;
         let pw = modal.w - pad_x * 2.0;
 
@@ -36335,11 +37959,11 @@ impl AppUi {
         // Bottom action buttons: [取消]    [直接退出] [最小化到托盘]
         let btn_y = modal.bottom() - 52.0;
         let btn_h = 34.0;
-        let gap = 10.0;
+        let gap = if mw < 300.0 { 6.0 } else { 10.0 };
         let (cancel_w, exit_w, tray_w) = if pw >= 340.0 {
             (80.0, 102.0, 134.0)
         } else {
-            let avail = (pw - gap * 2.0).max(210.0);
+            let avail = (pw - gap * 2.0).max(120.0);
             (avail * 0.24, avail * 0.32, avail * 0.44)
         };
         let cancel_btn = RectF::new(px, btn_y, cancel_w, btn_h);
@@ -36934,7 +38558,7 @@ impl AppUi {
         let hwnd = self.wake_hwnd;
 
         self.activate_playing_backend(PlaybackBackend::NetEase);
-        native_player::begin_track_transition();
+        let transition_gen = native_player::begin_track_transition_gen();
         if let Some(idx) = existing_idx {
             let tr = room_q[idx].clone();
             self.begin_optimistic_playback_loading(Some(&tr), None);
@@ -36957,7 +38581,15 @@ impl AppUi {
                 return;
             };
             let target = q[idx].clone();
-            match resolve_and_start_native_track("netease", Some((q, idx)), None, &target).await {
+            match resolve_and_start_native_track(
+                "netease",
+                Some((q, idx)),
+                None,
+                &target,
+                Some(transition_gen),
+            )
+            .await
+            {
                 Ok(mut st) => {
                     if progress_ms > 800 {
                         let s = progress_ms as f64 / 1000.0;
@@ -36979,7 +38611,9 @@ impl AppUi {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    if !native_player::is_download_cancelled_err(&e) {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -37952,7 +39586,7 @@ impl AppUi {
     }
 
     fn draw_banner_toast(&mut self, r: &mut D2DRenderer, area: RectF, msg: &str, is_err: bool) {
-        let bw = (msg.chars().count() as f32 * 14.0 + 48.0).clamp(220.0, area.w - 60.0);
+        let bw = banner_toast_width_for_area(area.w, msg);
         let toast = RectF::new(area.center_x() - bw * 0.5, 16.0, bw, 36.0);
         r.fill_rounded_rect(
             toast,
@@ -37984,6 +39618,15 @@ impl AppUi {
 // ============================================================================
 // Pure Helper Functions
 // ============================================================================
+
+/// Computes a safe banner toast width for any window/area width (including 264 DIP Minimal Mode)
+/// without ever violating `f32::clamp(min <= max)`.
+pub fn banner_toast_width_for_area(area_w: f32, msg: &str) -> f32 {
+    let margin = if area_w < 360.0 { 24.0 } else { 60.0 };
+    let max_w = (area_w - margin).max(120.0);
+    let min_w = 220.0f32.min(max_w);
+    (msg.chars().count() as f32 * 14.0 + 48.0).clamp(min_w, max_w)
+}
 
 #[inline]
 fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
@@ -38148,6 +39791,9 @@ pub fn upgrade_artwork_request_url_dim(url: &str, target_dim: u32) -> String {
     let trimmed = url.trim();
     if !trimmed.contains("mzstatic.com") || trimmed.contains('?') {
         return trimmed.to_string();
+    }
+    if target_dim > 720 {
+        return am_api::upscale_apple_artwork_url_for_lyrics(trimmed, target_dim);
     }
     if target_dim >= 512 {
         return upgrade_artwork_request_url(trimmed, true);
@@ -38355,6 +40001,256 @@ fn non_empty_opt(s: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueJumpTarget {
+    PlayNext(usize),
+    Base(usize),
+}
+
+pub(crate) fn combine_queue_with_play_next(
+    base: Vec<AgentTrackInput>,
+    play_next: &std::collections::VecDeque<AgentTrackInput>,
+    cur_adam_id: Option<&str>,
+    cur_title: &str,
+    cur_artist: &str,
+) -> (Vec<AgentTrackInput>, usize) {
+    if play_next.is_empty() {
+        return (base, 0);
+    }
+    if base.is_empty() {
+        return (play_next.iter().cloned().collect(), 0);
+    }
+    let clean_aid = cur_adam_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_title = cur_title.trim();
+    let clean_artist = cur_artist.trim();
+    let cur_idx = clean_aid
+        .and_then(|aid| {
+            base.iter().position(|t| {
+                t.effective_adam_id_str() == aid
+                    || t.id.trim() == aid
+                    || t.catalog_id.as_deref().map(str::trim) == Some(aid)
+            })
+        })
+        .or_else(|| {
+            if clean_title.is_empty() {
+                None
+            } else {
+                base.iter()
+                    .position(|t| {
+                        t.name.trim().eq_ignore_ascii_case(clean_title)
+                            && (clean_artist.is_empty()
+                                || t.artist_name.trim().eq_ignore_ascii_case(clean_artist))
+                    })
+                    .or_else(|| {
+                        if clean_artist.is_empty() {
+                            None
+                        } else {
+                            base.iter()
+                                .position(|t| t.name.trim().eq_ignore_ascii_case(clean_title))
+                        }
+                    })
+            }
+        });
+    let insert_at = cur_idx.map(|i| (i + 1).min(base.len())).unwrap_or(0);
+    let mut combined = Vec::with_capacity(base.len() + play_next.len());
+    let mut base_iter = base.into_iter();
+    combined.extend(base_iter.by_ref().take(insert_at));
+    combined.extend(play_next.iter().cloned());
+    combined.extend(base_iter);
+    (combined, insert_at)
+}
+
+pub(crate) fn resolve_queue_jump_target(
+    idx: usize,
+    insert_at: usize,
+    pn_len: usize,
+    base_len: usize,
+) -> Option<QueueJumpTarget> {
+    if idx < insert_at {
+        (idx < base_len).then_some(QueueJumpTarget::Base(idx))
+    } else if idx < insert_at + pn_len {
+        Some(QueueJumpTarget::PlayNext(idx - insert_at))
+    } else {
+        let base_idx = idx - pn_len;
+        (base_idx < base_len).then_some(QueueJumpTarget::Base(base_idx))
+    }
+}
+
+fn is_release_date_or_year(s: &str) -> bool {
+    let s = s.trim();
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    for sep in ['-', '/', '.'] {
+        if !s.contains(sep) {
+            continue;
+        }
+        let mut parts = s.split(sep);
+        let Some(year) = parts.next() else {
+            continue;
+        };
+        let Some(month) = parts.next() else {
+            continue;
+        };
+        let day = parts.next();
+        if parts.next().is_some() {
+            continue;
+        }
+        let year_ok = year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit());
+        let month_ok = (1..=2).contains(&month.len())
+            && month.bytes().all(|b| b.is_ascii_digit())
+            && month.parse::<u32>().is_ok_and(|m| (1..=12).contains(&m));
+        let day_ok = match day {
+            None => true,
+            Some(d) => {
+                (1..=2).contains(&d.len())
+                    && d.bytes().all(|b| b.is_ascii_digit())
+                    && d.parse::<u32>().is_ok_and(|v| (1..=31).contains(&v))
+            }
+        };
+        if year_ok && month_ok && day_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_track_count_subtitle_label(s: &str) -> bool {
+    let rest = s.trim();
+    let rest = rest.strip_prefix("共").map(str::trim_start).unwrap_or(rest);
+    let num_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if num_len == 0 {
+        return false;
+    }
+    let unit = rest[num_len..].trim();
+    matches!(unit, "首" | "首曲目" | "首歌曲" | "首单曲" | "首音频" | "个音频")
+        || unit.eq_ignore_ascii_case("track")
+        || unit.eq_ignore_ascii_case("tracks")
+        || unit.eq_ignore_ascii_case("song")
+        || unit.eq_ignore_ascii_case("songs")
+}
+
+/// Extracts the artist portion of an album subtitle before `" · "` metadata suffixes
+/// (such as release dates or track counts), returning `""` for empty, pure date/count,
+/// or generic non-artist labels.
+pub(crate) fn album_subtitle_artist_segment(subtitle: &str) -> &str {
+    let seg = subtitle.split(" · ").next().unwrap_or(subtitle).trim();
+    if seg.is_empty()
+        || seg.eq_ignore_ascii_case("Apple Music")
+        || seg == "资料库"
+        || seg == "Spotify 专辑"
+        || is_release_date_or_year(seg)
+        || is_track_count_subtitle_label(seg)
+    {
+        return "";
+    }
+    seg
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArtistPickerLayout {
+    pub modal: RectF,
+    pub header_rect: RectF,
+    pub subtitle_rect: Option<RectF>,
+    pub list_rect: RectF,
+    pub cancel_btn: RectF,
+    pub row_stride: f32,
+    pub row_h: f32,
+    pub total_list_h: f32,
+    pub max_scroll_y: f32,
+    pub compact: bool,
+}
+
+pub(crate) fn compute_artist_picker_modal_layout(
+    win_rect: RectF,
+    artist_count: usize,
+    has_subtitle: bool,
+) -> ArtistPickerLayout {
+    let max_w = (win_rect.w - 24.0).max(160.0).min(win_rect.w.max(120.0));
+    let mw = 400.0f32.min(max_w);
+    let compact = mw < 300.0 || win_rect.h < 320.0;
+    let pad_x = if compact { 14.0 } else { 22.0 };
+    let top_pad = if compact { 14.0 } else { 20.0 };
+    let title_h = if compact { 22.0 } else { 26.0 };
+    let sub_gap = if has_subtitle {
+        if compact { 2.0 } else { 4.0 }
+    } else {
+        0.0
+    };
+    let sub_h = if has_subtitle {
+        if compact { 16.0 } else { 19.0 }
+    } else {
+        0.0
+    };
+    let list_top_gap = if compact { 10.0 } else { 14.0 };
+    let header_block_h = top_pad + title_h + sub_gap + sub_h + list_top_gap;
+
+    let row_h = if compact { 36.0 } else { 42.0 };
+    let row_stride = if compact { 40.0 } else { 46.0 };
+    let btn_h = if compact { 30.0 } else { 34.0 };
+    let footer_top_gap = if compact { 10.0 } else { 14.0 };
+    let bottom_pad = if compact { 12.0 } else { 18.0 };
+    let footer_h = footer_top_gap + btn_h + bottom_pad;
+
+    let total_list_h = (artist_count.max(1) as f32) * row_stride;
+    let max_modal_h = (win_rect.h - 24.0)
+        .min(460.0)
+        .max(160.0)
+        .min(win_rect.h.max(120.0));
+    let min_h = (header_block_h + row_stride + footer_h).min(max_modal_h);
+    let mh = (header_block_h + total_list_h + footer_h).clamp(min_h, max_modal_h);
+
+    let modal = RectF::new(
+        win_rect.center_x() - mw * 0.5,
+        win_rect.center_y() - mh * 0.5,
+        mw,
+        mh,
+    );
+    let inner_x = modal.x + pad_x;
+    let inner_w = (modal.w - pad_x * 2.0).max(80.0);
+    let header_rect = RectF::new(inner_x, modal.y + top_pad, inner_w, title_h);
+    let subtitle_rect = if has_subtitle {
+        Some(RectF::new(
+            inner_x,
+            header_rect.bottom() + sub_gap,
+            inner_w,
+            sub_h,
+        ))
+    } else {
+        None
+    };
+
+    let list_y = modal.y + header_block_h;
+    let list_h = (modal.bottom() - footer_h - list_y).max(row_h);
+    let list_rect = RectF::new(inner_x, list_y, inner_w, list_h);
+    let max_scroll_y = (total_list_h - list_rect.h).max(0.0);
+
+    let btn_w = if compact {
+        inner_w.min(120.0)
+    } else {
+        132.0f32.min(inner_w)
+    };
+    let cancel_btn = RectF::new(
+        modal.center_x() - btn_w * 0.5,
+        modal.bottom() - bottom_pad - btn_h,
+        btn_w,
+        btn_h,
+    );
+
+    ArtistPickerLayout {
+        modal,
+        header_rect,
+        subtitle_rect,
+        list_rect,
+        cancel_btn,
+        row_stride,
+        row_h,
+        total_list_h,
+        max_scroll_y,
+        compact,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TransferModalBottomButtons {
     pub close_btn: RectF,
@@ -38485,7 +40381,13 @@ async fn resolve_and_start_native_track(
     queue_replace: Option<(Vec<AgentTrackInput>, usize)>,
     jump_index: Option<usize>,
     track: &AgentTrackInput,
+    expected_gen: Option<u64>,
 ) -> Result<SmtcState, String> {
+    if let Some(eg) = expected_gen {
+        if native_player::current_session_gen() != eg {
+            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+    }
     if let Some(entry_id) = track.id.strip_prefix(am_import::AM_PENDING_ID_PREFIX) {
         let mut staged_opt = ACTIVE_AM_PENDING_PATHS
             .read()
@@ -38532,12 +40434,13 @@ async fn resolve_and_start_native_track(
                 ..Default::default()
             };
             return tokio::task::spawn_blocking(move || {
-                native_player::start_playback_file(
+                native_player::start_playback_file_for_gen(
                     "am-pending",
                     queue_replace,
                     jump_index,
                     stream,
                     local_path,
+                    expected_gen,
                 )
             })
             .await
@@ -38560,6 +40463,7 @@ async fn resolve_and_start_native_track(
                     queue_replace,
                     jump_index,
                     &fb_track,
+                    expected_gen,
                 ))
                 .await;
             }
@@ -38577,17 +40481,35 @@ async fn resolve_and_start_native_track(
             .map(|g| g.clone())
             .unwrap_or_default();
         let stream = local_media::resolve_track_stream(&sources, &track.id).await?;
+        if let Some(eg) = expected_gen {
+            if native_player::current_session_gen() != eg {
+                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
         if let Some(ref p) = stream.local_path {
             let path = PathBuf::from(p);
             return tokio::task::spawn_blocking(move || {
-                native_player::start_playback_file("local", queue_replace, jump_index, stream, path)
+                native_player::start_playback_file_for_gen(
+                    "local",
+                    queue_replace,
+                    jump_index,
+                    stream,
+                    path,
+                    expected_gen,
+                )
             })
             .await
             .map_err(|e| e.to_string())?;
         }
         if stream.use_range_stream {
             return tokio::task::spawn_blocking(move || {
-                native_player::start_playback_range_stream("local", queue_replace, jump_index, stream)
+                native_player::start_playback_range_stream_for_gen(
+                    "local",
+                    queue_replace,
+                    jump_index,
+                    stream,
+                    expected_gen,
+                )
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -38600,7 +40522,14 @@ async fn resolve_and_start_native_track(
         )
         .await?;
         return tokio::task::spawn_blocking(move || {
-            native_player::start_playback_file("local", queue_replace, jump_index, stream, local_path)
+            native_player::start_playback_file_for_gen(
+                "local",
+                queue_replace,
+                jump_index,
+                stream,
+                local_path,
+                expected_gen,
+            )
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -38617,12 +40546,18 @@ async fn resolve_and_start_native_track(
             .map(|x| *x)
             .unwrap_or(BilibiliQuality::High192k);
         let stream = bilibili_api::resolve_audio_stream(&track.id, ck.as_deref(), q).await?;
+        if let Some(eg) = expected_gen {
+            if native_player::current_session_gen() != eg {
+                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
         return tokio::task::spawn_blocking(move || {
-            native_player::start_playback_range_stream(
+            native_player::start_playback_range_stream_for_gen(
                 "bilibili",
                 queue_replace,
                 jump_index,
                 stream,
+                expected_gen,
             )
         })
         .await
@@ -38663,13 +40598,26 @@ async fn resolve_and_start_native_track(
         )
     };
 
+    if let Some(eg) = expected_gen {
+        if native_player::current_session_gen() != eg {
+            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+    }
+
     let tag_str = if is_ne { "netease" } else { "qqmusic" };
     let local_path =
         native_player::download_stream_to_cache_keyed(&stream, tag_str, &track.id, &quality_tag)
             .await?;
     let tag_s = tag_str.to_string();
     tokio::task::spawn_blocking(move || {
-        native_player::start_playback_file(&tag_s, queue_replace, jump_index, stream, local_path)
+        native_player::start_playback_file_for_gen(
+            &tag_s,
+            queue_replace,
+            jump_index,
+            stream,
+            local_path,
+            expected_gen,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -38770,13 +40718,17 @@ fn parse_media_cards_slice(arr: &[Value], fallback_kind: &str) -> Vec<MediaCardI
                 "Apple Music"
             })
             .to_string();
-        let artwork_url = attrs
-            .pointer("/artwork/url")
-            .or_else(|| {
-                item.pointer("/relationships/catalog/data/0/attributes/artwork/url")
-            })
-            .and_then(Value::as_str)
-            .map(|u| format_artwork_template(u, 360));
+        let artwork_url = if is_artist_media_kind(item_type) {
+            am_api::extract_artist_avatar_url(item, None, 600)
+        } else {
+            attrs
+                .pointer("/artwork/url")
+                .or_else(|| {
+                    item.pointer("/relationships/catalog/data/0/attributes/artwork/url")
+                })
+                .and_then(Value::as_str)
+                .map(|u| format_artwork_template(u, 360))
+        };
         let badge = attrs
             .get("audioTraits")
             .and_then(Value::as_array)
@@ -38844,13 +40796,17 @@ fn parse_artist_release_cards_slice(arr: &[Value]) -> Vec<MediaCardItem> {
                 .unwrap_or("Apple Music")
                 .to_string()
         });
-        let artwork_url = attrs
-            .pointer("/artwork/url")
-            .or_else(|| {
-                item.pointer("/relationships/catalog/data/0/attributes/artwork/url")
-            })
-            .and_then(Value::as_str)
-            .map(|u| format_artwork_template(u, 360));
+        let artwork_url = if is_artist_media_kind(item_type) {
+            am_api::extract_artist_avatar_url(item, None, 600)
+        } else {
+            attrs
+                .pointer("/artwork/url")
+                .or_else(|| {
+                    item.pointer("/relationships/catalog/data/0/attributes/artwork/url")
+                })
+                .and_then(Value::as_str)
+                .map(|u| format_artwork_template(u, 360))
+        };
         let badge = attrs
             .get("audioTraits")
             .and_then(Value::as_array)
@@ -40001,6 +41957,140 @@ mod tests {
     }
 
     #[test]
+    fn close_window_action_modal_click_guard_and_settings_persistence_roundtrip() {
+        // 1. Settings persistence roundtrip for all CloseWindowAction variants in isolated temp dir
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "am_light_close_action_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let cfg_path = tmp_dir.join("settings_v2.json");
+        let paths = vec![cfg_path.clone()];
+
+        for action in [
+            CloseWindowAction::Ask,
+            CloseWindowAction::MinimizeToTray,
+            CloseWindowAction::Exit,
+        ] {
+            let mut settings = AppSettings::default();
+            settings.close_window_action = action;
+            settings.save_to_paths(&paths);
+            let loaded = AppSettings::load_from_paths(&paths).expect("load saved settings");
+            assert_eq!(loaded.close_window_action, action);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 2. Modal click guard: stale background sliders/buttons cannot be clicked or dragged while close_prompt_open
+        let mut ui = AppUi::new(0);
+        ui.settings.close_window_action = CloseWindowAction::Ask;
+        ui.settings.liquid_glass_enabled = true;
+        ui.smtc.status = "Playing".to_string();
+        ui.smtc.duration_sec = 180.0;
+        ui.smtc.position_sec = 20.0;
+
+        let stale_slider = RectF::new(100.0, 500.0, 300.0, 16.0);
+        let stale_toggle = RectF::new(100.0, 200.0, 200.0, 40.0);
+        ui.hit_regions.push(HitRegion {
+            rect: stale_slider,
+            action: UiAction::ScrubMiniPlayerSeek(stale_slider),
+        });
+        ui.hit_regions.push(HitRegion {
+            rect: stale_toggle,
+            action: UiAction::ToggleLiquidGlass,
+        });
+
+        assert_eq!(ui.request_close_window(), CloseWindowAction::Ask);
+        assert!(ui.close_prompt_open && ui.close_prompt_remember);
+
+        // Duplicate WM_CLOSE after unchecking remember must NOT re-check the box
+        ui.execute_action(UiAction::ClosePromptToggleRemember);
+        assert!(!ui.close_prompt_remember);
+        assert_eq!(ui.request_close_window_from_wm_close(), CloseWindowAction::Ask);
+        assert!(!ui.close_prompt_remember);
+
+        // Mouse down/up on stale slider & toggle BEFORE modal repaint must be swallowed (no drag, no toggle!)
+        assert!(ui.on_mouse_down(250.0, 508.0));
+        assert!(ui.active_drag.is_none());
+        assert!((ui.smtc.position_sec - 20.0).abs() < 0.01);
+        assert!(ui.on_mouse_up(150.0, 220.0));
+        assert!(ui.settings.liquid_glass_enabled);
+        assert!(ui.close_prompt_open);
+
+        // Valid modal hit regions execute cleanly
+        let cb_rect = RectF::new(300.0, 300.0, 200.0, 32.0);
+        let tray_rect = RectF::new(400.0, 360.0, 134.0, 34.0);
+        ui.hit_regions.push(HitRegion {
+            rect: cb_rect,
+            action: UiAction::ClosePromptToggleRemember,
+        });
+        ui.hit_regions.push(HitRegion {
+            rect: tray_rect,
+            action: UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray),
+        });
+        assert!(ui.on_mouse_up(350.0, 316.0));
+        assert!(ui.close_prompt_remember);
+        assert!(ui.on_mouse_up(450.0, 376.0));
+        assert!(!ui.close_prompt_open);
+        assert_eq!(
+            ui.settings.close_window_action,
+            CloseWindowAction::MinimizeToTray
+        );
+
+        // 3. Minimizing / hiding to tray pauses motion art only — never pauses active audio playback
+        ui.pause_motion_art_for_minimize();
+        assert!(ui.is_window_minimized);
+        assert_eq!(ui.smtc.status, "Playing");
+        ui.resume_from_minimize();
+        assert!(!ui.is_window_minimized);
+        assert_eq!(ui.smtc.status, "Playing");
+
+        // 4. Banner toast width never panics in Minimal Mode (264 DIP) or ultra-narrow layouts
+        let tray_err = "系统托盘图标注册失败，已改为最小化到任务栏";
+        let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err);
+        assert!(
+            (220.0..=240.0).contains(&min_bw),
+            "minimal mode banner width out of range: {min_bw}"
+        );
+        let tiny_bw = banner_toast_width_for_area(150.0, tray_err);
+        assert!((120.0..=126.0).contains(&tiny_bw));
+        let norm_bw = banner_toast_width_for_area(1240.0, "OK");
+        assert!((220.0..=1180.0).contains(&norm_bw));
+    }
+
+    #[test]
+    fn dolby_atmos_setting_has_shelved_subtitle_inside_spatial_disclosure() {
+        let src = std::fs::read_to_string("src/app_ui.rs").expect("read src/app_ui.rs");
+        let settings_pos = src
+            .find("fn draw_settings_page")
+            .expect("draw_settings_page");
+        let spatial_pos = src[settings_pos..]
+            .find("if self.show_advanced_spatial")
+            .expect("show_advanced_spatial gate")
+            + settings_pos;
+        let atmos_pos = src[spatial_pos..]
+            .find("\"杜比全景声\"")
+            .expect("Dolby Atmos title")
+            + spatial_pos;
+        let note_pos = src[atmos_pos..]
+            .find("\"(搁置功能 大概率不能用)\"")
+            .expect("Dolby Atmos shelved subtitle")
+            + atmos_pos;
+        assert!(
+            note_pos > atmos_pos && note_pos - atmos_pos < 600,
+            "Atmos shelved subtitle must appear immediately after Dolby Atmos title"
+        );
+        let section_slice = &src[spatial_pos.saturating_sub(600)..note_pos + 600];
+        assert!(
+            section_slice.contains("56.0 + 54.0 + 52.0 + 72.0"),
+            "Section 8 expanded_h must account for 56px Row A height"
+        );
+    }
+
+    #[test]
     fn output_device_popover_toggle_follow_default_and_specific_device_selection() {
         let mut ui = AppUi::new(0);
         ui.settings.follow_system_default_output = true;
@@ -40291,5 +42381,1158 @@ mod tests {
         set_active_playing_backend(PlaybackBackend::AppleMusicNative);
         ui.smtc = SmtcState::default();
         ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+    }
+
+    #[test]
+    fn lyrics_cover_clarity_policy_and_track_change_latching() {
+        // 1. Pure resolution / mode decision helper
+        assert!(!should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Auto,
+            (1920, 1080)
+        ));
+        assert!(should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Auto,
+            (2560, 1440)
+        ));
+        assert!(should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Auto,
+            (3840, 2160)
+        ));
+        assert!(should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Auto,
+            (2560, 1080)
+        ));
+        assert!(should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Auto,
+            (1920, 1440)
+        ));
+        assert!(!should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Compressed,
+            (3840, 2160)
+        ));
+        assert!(should_disable_lyrics_cover_compression(
+            LyricsCoverClarityMode::Uncompressed,
+            (1920, 1080)
+        ));
+
+        // 2. Legacy AppSettings JSON backward compatibility
+        let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"cn"}"#).unwrap();
+        assert_eq!(legacy.lyrics_cover_clarity, LyricsCoverClarityMode::Auto);
+
+        // 3. Track-change latching: mid-track monitor drag & setting toggle MUST NOT flip mid-track
+        let mut ui = AppUi::new(0);
+        ui.settings.lyrics_cover_clarity = LyricsCoverClarityMode::Auto;
+        ui.current_monitor_phys_size = (1920, 1080);
+        ui.latch_lyrics_cover_clarity_for_track("track-a");
+        assert!(!ui.latched_lyrics_uncompressed);
+
+        // Dragging window onto a 4K monitor mid-track does NOT flip latched clarity
+        ui.current_monitor_phys_size = (3840, 2160);
+        ui.latch_lyrics_cover_clarity_for_track("track-a");
+        assert!(!ui.latched_lyrics_uncompressed);
+
+        // Next track latches the new 4K monitor resolution
+        ui.latch_lyrics_cover_clarity_for_track("track-b");
+        assert!(ui.latched_lyrics_uncompressed);
+
+        // Changing setting to Compressed via UiAction takes effect on next track, not mid-track
+        ui.execute_action(UiAction::SetLyricsCoverClarity(
+            LyricsCoverClarityMode::Compressed,
+        ));
+        assert_eq!(
+            ui.settings.lyrics_cover_clarity,
+            LyricsCoverClarityMode::Compressed
+        );
+        ui.latch_lyrics_cover_clarity_for_track("track-b");
+        assert!(ui.latched_lyrics_uncompressed);
+        ui.latch_lyrics_cover_clarity_for_track("track-c");
+        assert!(!ui.latched_lyrics_uncompressed);
+
+        // 4. High-res (>720) URL tier upgrade for mzstatic vs non-Apple passthrough
+        let am_url = "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/600x600bb.jpg";
+        assert_eq!(
+            upgrade_artwork_request_url_dim(am_url, d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/1400x1400bb.jpg"
+        );
+        let ne_url = "https://p2.music.126.net/abc/123.jpg?param=500y500";
+        assert_eq!(
+            upgrade_artwork_request_url_dim(ne_url, d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+            ne_url
+        );
+
+        // 5. Uncompressed Lyrics cover fallback: if 1400px fetch fails and 600px base is missing, fall back to base URL
+        let fetch_url = am_api::upscale_apple_artwork_url_for_lyrics(
+            am_url,
+            d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+        );
+        assert!(!ui.lyrics_uncompressed_fallback_needed(am_url, &fetch_url, false));
+        ui.failed_art.insert(format!(
+            "true:{}:{}",
+            d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+            am_api::artwork_canonical_stem_ref(&fetch_url)
+        ));
+        assert!(ui.lyrics_uncompressed_fallback_needed(am_url, &fetch_url, false));
+        assert!(!ui.lyrics_uncompressed_fallback_needed(am_url, &fetch_url, true));
+        assert!(!ui.lyrics_uncompressed_fallback_needed(ne_url, ne_url, false));
+    }
+
+    #[test]
+    fn back_navigation_scroll_detail_cache_dedup_backend_cleanup_and_minimal_isolation() {
+        let make_detail = |kind: &str, id: &str, title: &str| ContainerDetailData {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            title: title.to_string(),
+            subtitle: "Sub".to_string(),
+            description: String::new(),
+            artwork_url: Some(format!("https://example.com/{id}.jpg")),
+            motion_video_url: None,
+            tracks: Vec::new(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        };
+
+        let mut ui = AppUi::new(0);
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+        ui.settings.page_cache_enabled = false; // Verify detail_history_cache works independently of page_cache!
+
+        // Home (scroll 240) -> LibAlbums (scroll 510) -> Album A (scroll 180) -> Artist X (scroll 320) -> Album B (scroll 95)
+        ui.route = PageRoute::Home;
+        ui.scroll_y = 240.0;
+        ui.navigate_to(PageRoute::LibAlbums);
+        assert_eq!(ui.nav_history.len(), 1);
+        assert_eq!(ui.nav_history[0].route, PageRoute::Home);
+        assert!((ui.nav_history[0].scroll_y - 240.0).abs() < 0.01);
+
+        // Clicking already-active route MUST NOT push duplicate
+        ui.scroll_y = 510.0;
+        ui.navigate_to(PageRoute::LibSongs);
+        assert_eq!(ui.nav_history.len(), 2);
+        ui.navigate_to(PageRoute::LibSongs);
+        assert_eq!(ui.nav_history.len(), 2);
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        assert!((ui.scroll_y - 510.0).abs() < 0.01);
+
+        let route_album_a = PageRoute::ContainerDetail {
+            kind: "albums".to_string(),
+            id: "album-a".to_string(),
+            title_hint: "Album A".to_string(),
+        };
+        let route_artist_x = PageRoute::ContainerDetail {
+            kind: "artists".to_string(),
+            id: "artist-x".to_string(),
+            title_hint: "Artist X".to_string(),
+        };
+        let route_album_b = PageRoute::ContainerDetail {
+            kind: "albums".to_string(),
+            id: "album-b".to_string(),
+            title_hint: "Album B".to_string(),
+        };
+
+        ui.navigate_to(route_album_a.clone());
+        ui.apply_loaded_container_detail(make_detail("albums", "album-a", "Album A"));
+        ui.scroll_y = 180.0;
+
+        ui.navigate_to(route_artist_x.clone());
+        ui.apply_loaded_container_detail(make_detail("artists", "artist-x", "Artist X"));
+        ui.scroll_y = 320.0;
+
+        ui.navigate_to(route_album_b.clone());
+        ui.apply_loaded_container_detail(make_detail("albums", "album-b", "Album B"));
+        ui.scroll_y = 95.0;
+
+        // Back 1: Album B -> Artist X (cached detail & scroll restored!)
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, route_artist_x);
+        assert!((ui.scroll_y - 320.0).abs() < 0.01);
+        assert!((ui.scroll_target_y - 320.0).abs() < 0.01);
+        assert_eq!(ui.scroll_vel_y, 0.0);
+        assert_eq!(ui.detail_data.as_ref().map(|d| d.id.as_str()), Some("artist-x"));
+        assert!(!ui.detail_loading);
+
+        // Back 2: Artist X -> Album A (cached detail & scroll restored!)
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, route_album_a);
+        assert!((ui.scroll_y - 180.0).abs() < 0.01);
+        assert_eq!(ui.detail_data.as_ref().map(|d| d.id.as_str()), Some("album-a"));
+        assert!(!ui.detail_loading);
+
+        // Back 3: Album A -> LibAlbums
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        assert!((ui.scroll_y - 510.0).abs() < 0.01);
+
+        // Back 4: LibAlbums -> Home
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, PageRoute::Home);
+        assert!((ui.scroll_y - 240.0).abs() < 0.01);
+        assert!(ui.nav_history.is_empty());
+
+        // Cache-miss fallback: clear caches before going Back -> clears stale detail_data & triggers fetch without pushing history
+        ui.navigate_to(route_album_a.clone());
+        ui.apply_loaded_container_detail(make_detail("albums", "album-a", "Album A"));
+        ui.navigate_to(route_artist_x.clone());
+        ui.apply_loaded_container_detail(make_detail("artists", "artist-x", "Artist X"));
+        let hist_len_before = ui.nav_history.len();
+        ui.detail_history_cache.clear();
+        ui.detail_mem_cache.clear();
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, route_album_a);
+        assert_eq!(ui.nav_history.len(), hist_len_before - 1);
+        assert!(ui.detail_data.is_none());
+        assert!(ui.detail_loading);
+        assert!(ui.detail_task_abort.is_some());
+        ui.abort_pending_detail_fetch();
+
+        // Cross-backend detail cleanup on backend switch
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        ui.navigate_to(PageRoute::LibAlbums);
+        ui.navigate_to(route_album_a.clone());
+        ui.apply_loaded_container_detail(make_detail("albums", "album-a", "Album A"));
+        ui.navigate_to(route_artist_x.clone());
+        ui.apply_loaded_container_detail(make_detail("artists", "artist-x", "Artist X"));
+        assert!(ui.nav_history.iter().any(|e| e.route == route_album_a));
+
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+        assert_eq!(ui.route, PageRoute::Home);
+        assert!(
+            ui.nav_history
+                .iter()
+                .all(|e| AppUi::is_route_compatible_with_backend(&e.route, PlaybackBackend::NetEase))
+        );
+        assert!(!ui.nav_history.iter().any(|e| e.route == route_album_a));
+        assert!(ui.detail_history_cache.is_empty());
+
+        // Strict isolation between minimal_nav_stack and nav_history
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        ui.navigate_to(PageRoute::LibAlbums);
+        ui.navigate_to(PageRoute::LibSongs);
+        let saved_nav_history = ui.nav_history.clone();
+
+        ui.set_minimal_mode(true);
+        assert_eq!(ui.nav_history, saved_nav_history);
+        ui.minimal_open_route(PageRoute::LibPlaylists);
+        ui.minimal_open_route(route_album_a.clone());
+        assert_eq!(ui.minimal_nav_stack.len(), 3);
+        assert_eq!(ui.nav_history, saved_nav_history);
+        ui.execute_action(UiAction::MinimalNavigateBack);
+        assert_eq!(ui.minimal_nav_stack.len(), 2);
+        assert_eq!(ui.nav_history, saved_nav_history);
+
+        ui.set_minimal_mode(false);
+        let saved_minimal_stack = ui.minimal_nav_stack.clone();
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.minimal_nav_stack, saved_minimal_stack);
+        assert_eq!(ui.nav_history.len(), saved_nav_history.len() - 1);
+
+        // Minimal Mode exit deduplicates redundant trailing nav_history entry matching self.route
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        ui.navigate_to(PageRoute::LibAlbums);
+        ui.navigate_to(PageRoute::LibSongs);
+        assert_eq!(ui.nav_history.len(), 2);
+        assert_eq!(ui.nav_history.last().map(|e| &e.route), Some(&PageRoute::LibAlbums));
+        ui.set_minimal_mode(true);
+        ui.minimal_open_route(PageRoute::LibAlbums);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        ui.set_minimal_mode(false);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        assert_eq!(ui.nav_history.len(), 1);
+        assert_eq!(ui.nav_history.last().map(|e| &e.route), Some(&PageRoute::Home));
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, PageRoute::Home);
+        assert!(ui.nav_history.is_empty());
+    }
+
+    #[test]
+    fn trigger_back_navigation_priority_modals_lyrics_minimal_and_main() {
+        let mut ui = AppUi::new(0);
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        ui.navigate_to(PageRoute::LibAlbums);
+        ui.show_lyrics_overlay = true;
+
+        // 1. Blocking modal blocks back navigation completely
+        ui.close_prompt_open = true;
+        assert!(!ui.trigger_back_navigation());
+        assert!(ui.show_lyrics_overlay);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        ui.close_prompt_open = false;
+
+        ui.listen_together.modal_open = true;
+        assert!(!ui.trigger_back_navigation());
+        assert!(ui.show_lyrics_overlay);
+        ui.listen_together.modal_open = false;
+
+        // 2. Lyrics overlay takes priority over minimal/main back
+        assert!(ui.trigger_back_navigation());
+        assert!(!ui.show_lyrics_overlay);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        assert_eq!(ui.nav_history.len(), 1);
+
+        // 3. Minimal Mode pops minimal_nav_stack and returns false at root without touching nav_history
+        ui.set_minimal_mode(true);
+        ui.minimal_open_route(PageRoute::LibPlaylists);
+        assert_eq!(ui.minimal_nav_stack.len(), 2);
+        assert!(ui.trigger_back_navigation());
+        assert_eq!(ui.minimal_nav_stack.len(), 1);
+        assert_eq!(ui.nav_history.len(), 1);
+        assert!(!ui.trigger_back_navigation());
+        assert_eq!(ui.nav_history.len(), 1);
+        ui.set_minimal_mode(false);
+
+        // 4. Main window pops nav_history, then returns false when empty
+        assert!(ui.trigger_back_navigation());
+        assert_eq!(ui.route, PageRoute::Home);
+        assert!(ui.nav_history.is_empty());
+        assert!(!ui.trigger_back_navigation());
+    }
+
+    #[test]
+    fn library_artists_path_includes_catalog_and_extracts_catalog_avatar() {
+        assert!(AM_LIBRARY_ARTISTS_PATH.contains("v1/me/library/artists"));
+        assert!(AM_LIBRARY_ARTISTS_PATH.contains("include=catalog"));
+
+        // Verify source file contains zero legacy library/artists requests missing include=catalog
+        let src = std::fs::read_to_string("src/app_ui.rs").expect("read src/app_ui.rs");
+        let legacy_pat = concat!("v1/me/library/artists?", "limit=100&l=");
+        assert!(
+            !src.contains(legacy_pat),
+            "All library/artists requests must include include=catalog"
+        );
+
+        let items = vec![
+            serde_json::json!({
+                "id": "r.12345",
+                "type": "library-artists",
+                "attributes": {
+                    "name": "Jay Chou"
+                },
+                "relationships": {
+                    "catalog": {
+                        "data": [{
+                            "id": "300117743",
+                            "type": "artists",
+                            "attributes": {
+                                "name": "周杰伦",
+                                "artwork": {
+                                    "url": "https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/aa/bb/cc/mza_1.jpg/{w}x{h}{c}.{f}"
+                                }
+                            }
+                        }]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "id": "r.67890",
+                "type": "library-artists",
+                "attributes": {
+                    "name": "Editorial Only Artist"
+                },
+                "relationships": {
+                    "catalog": {
+                        "data": [{
+                            "id": "99999",
+                            "type": "artists",
+                            "attributes": {
+                                "editorialArtwork": {
+                                    "storeFlowcase": {
+                                        "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/dd/ee/ff/banner.jpg/{w}x{h}.{f}"
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }),
+        ];
+        let cards = parse_media_cards_slice(&items, "library-artists");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            cards[0].artwork_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/aa/bb/cc/mza_1.jpg/600x600cc.jpg")
+        );
+        assert_eq!(
+            cards[1].artwork_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/Features/v4/dd/ee/ff/banner.jpg/600x600cc.jpg")
+        );
+    }
+
+    #[test]
+    fn lyrics_bottom_pill_mouse_wake_and_animation_hooks_work_without_immersive_mode() {
+        let mut ui = AppUi::new(0);
+        ui.show_lyrics_overlay = true;
+        ui.settings.lyrics_immersive_mode = false;
+        ui.lyrics_view.show_lyrics = true;
+        ui.lyrics_view.show_queue = false;
+        ui.lyrics_view.bottom_pill_hotzone = RectF::new(500.0, 714.0, 200.0, 46.0);
+
+        // Moving mouse into bottom pill hotzone wakes repaint even when immersive mode is OFF
+        assert!(ui.on_mouse_move(600.0, 740.0));
+        // Leaving bottom pill hotzone also wakes repaint so pill fades back out immediately
+        assert!(ui.on_mouse_move(100.0, 100.0));
+
+        // 3-dot lyrics loading animates continuously when reduce_motion is OFF
+        ui.lyrics_loading = true;
+        ui.settings.reduce_motion = false;
+        assert!(ui.needs_continuous_animation());
+
+        // Bottom pill idle timer keeps animation armed while visible and within 3s of mouse movement
+        ui.lyrics_loading = false;
+        ui.lyrics_view.lyrics_reveal_progress = 1.0;
+        ui.lyrics_view.loading_dots_exit = 0.0;
+        ui.lyrics_view.bottom_pill_alpha = 1.0;
+        ui.lyrics_view.bottom_pill_target = 1.0;
+        ui.last_mouse_move_at = Instant::now();
+        assert!(ui.needs_continuous_animation());
+    }
+
+    fn test_track(id: &str, name: &str, artist: &str) -> AgentTrackInput {
+        AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: Some(id.to_string()),
+            kind: None,
+            name: name.to_string(),
+            artist_name: artist.to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: 200.0,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn combine_queue_with_play_next_inserts_immediately_after_current_track() {
+        let base = vec![
+            test_track("100", "Track A", "Artist A"),
+            test_track("200", "Track B", "Artist B"),
+            test_track("300", "Track C", "Artist C"),
+        ];
+        let empty_pn = std::collections::VecDeque::new();
+        let (unchanged, ins_empty) =
+            combine_queue_with_play_next(base.clone(), &empty_pn, Some("200"), "Track B", "Artist B");
+        assert_eq!(ins_empty, 0);
+        assert_eq!(unchanged.len(), 3);
+
+        let mut pn = std::collections::VecDeque::new();
+        pn.push_back(test_track("901", "Next 1", "Artist N1"));
+        pn.push_back(test_track("902", "Next 2", "Artist N2"));
+
+        // Match by adam_id inserts at cur_idx + 1 (= 2)
+        let (combined, insert_at) =
+            combine_queue_with_play_next(base.clone(), &pn, Some("200"), "", "");
+        assert_eq!(insert_at, 2);
+        let ids: Vec<&str> = combined.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["100", "200", "901", "902", "300"]);
+
+        // Fallback match by title + artist (case-insensitive)
+        let (combined_meta, insert_meta) = combine_queue_with_play_next(
+            base.clone(),
+            &pn,
+            None,
+            "track a",
+            "artist a",
+        );
+        assert_eq!(insert_meta, 1);
+        let ids_meta: Vec<&str> = combined_meta.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids_meta, vec!["100", "901", "902", "200", "300"]);
+
+        // Current track at tail inserts at base.len()
+        let (combined_tail, insert_tail) =
+            combine_queue_with_play_next(base.clone(), &pn, Some("300"), "", "");
+        assert_eq!(insert_tail, 3);
+        let ids_tail: Vec<&str> = combined_tail.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids_tail, vec!["100", "200", "300", "901", "902"]);
+
+        // Empty base inserts at 0
+        let (combined_empty_base, insert_empty_base) =
+            combine_queue_with_play_next(Vec::new(), &pn, Some("200"), "", "");
+        assert_eq!(insert_empty_base, 0);
+        let ids_eb: Vec<&str> = combined_empty_base.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids_eb, vec!["901", "902"]);
+
+        // No matching current track in base falls back to 0
+        let (combined_unmatched, insert_unmatched) =
+            combine_queue_with_play_next(base, &pn, Some("999"), "Unknown", "Nobody");
+        assert_eq!(insert_unmatched, 0);
+        assert_eq!(combined_unmatched[0].id, "901");
+        assert_eq!(combined_unmatched[2].id, "100");
+    }
+
+    #[test]
+    fn jump_queue_index_respects_insert_offset_for_play_next_and_base_regions() {
+        // Pure offset mapping across all 3 regions:
+        // base = [0, 1, 2, 3], insert_at = 2, pn_len = 2 -> combined len = 6: [B0, B1, P0, P1, B2, B3]
+        assert_eq!(resolve_queue_jump_target(0, 2, 2, 4), Some(QueueJumpTarget::Base(0)));
+        assert_eq!(resolve_queue_jump_target(1, 2, 2, 4), Some(QueueJumpTarget::Base(1)));
+        assert_eq!(resolve_queue_jump_target(2, 2, 2, 4), Some(QueueJumpTarget::PlayNext(0)));
+        assert_eq!(resolve_queue_jump_target(3, 2, 2, 4), Some(QueueJumpTarget::PlayNext(1)));
+        assert_eq!(resolve_queue_jump_target(4, 2, 2, 4), Some(QueueJumpTarget::Base(2)));
+        assert_eq!(resolve_queue_jump_target(5, 2, 2, 4), Some(QueueJumpTarget::Base(3)));
+        assert_eq!(resolve_queue_jump_target(6, 2, 2, 4), None);
+
+        // End-to-end JumpQueueIndex on hybrid queue with ExternalSmtc backend (no external I/O)
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+        ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+        ui.hybrid_queue_active = true;
+        ui.hybrid_queue = vec![
+            test_track("h0", "H0", "Art"),
+            test_track("h1", "H1", "Art"),
+            test_track("h2", "H2", "Art"),
+            test_track("h3", "H3", "Art"),
+        ];
+        ui.hybrid_queue_index = 1;
+        ui.smtc.adam_id = Some("h1".to_string());
+        ui.smtc.title = "H1".to_string();
+        ui.smtc.artist = "Art".to_string();
+        ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+        ui.play_next_queue.push_back(test_track("pn1", "PN1", "Art"));
+        ui.play_next_queue_ver = 1;
+
+        let active = ui.active_queue_tracks();
+        let active_ids: Vec<&str> = active.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(active_ids, vec!["h0", "h1", "pn0", "pn1", "h2", "h3"]);
+
+        // Clicking idx=2 pops pn0 from play_next_queue while keeping hybrid_queue_index at 1
+        ui.execute_action(UiAction::JumpQueueIndex(2));
+        assert_eq!(ui.play_next_queue.len(), 1);
+        assert_eq!(ui.play_next_queue[0].id, "pn1");
+        assert_eq!(ui.hybrid_queue_index, 1);
+
+        // Queue is now [h0, h1, pn1, h2, h3]; clicking idx=3 jumps to hybrid base index 2 (h2)
+        ui.execute_action(UiAction::JumpQueueIndex(3));
+        assert_eq!(ui.hybrid_queue_index, 2);
+
+        // Clicking idx=0 (< insert_at) jumps directly to hybrid base index 0 (h0)
+        ui.smtc.adam_id = Some("h2".to_string());
+        ui.smtc.title = "H2".to_string();
+        ui.execute_action(UiAction::JumpQueueIndex(0));
+        assert_eq!(ui.hybrid_queue_index, 0);
+
+        // Live lyrics queue sync refreshes when queue signature changes even if epoch matched
+        ui.sync_lyrics_queue_if_needed(true);
+        let prev_epoch = ui.lyrics_queue_sync_epoch;
+        ui.play_next_queue.push_front(test_track("pn_live", "PN Live", "Art"));
+        ui.play_next_queue_ver = ui.play_next_queue_ver.wrapping_add(1);
+        assert_eq!(ui.lyrics_queue_sync_epoch, prev_epoch);
+        ui.sync_lyrics_queue_if_needed(false);
+        assert_eq!(ui.last_lyrics_queue_sig, ui.cached_queue_sig);
+    }
+
+    #[test]
+    fn multi_artist_navigation_opens_picker_and_single_artist_navigates_directly() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.settings.local_sources.clear();
+
+        // Multi-artist combined string opens ArtistPickerModal
+        ui.execute_action(UiAction::GoToArtistByName("周杰伦、费玉清".to_string()));
+        let modal = ui
+            .artist_picker_modal
+            .as_ref()
+            .expect("multi-artist GoToArtistByName should open artist_picker_modal");
+        assert_eq!(modal.artists, vec!["周杰伦", "费玉清"]);
+
+        // Another multi-artist format (`&`)
+        ui.artist_picker_modal = None;
+        ui.execute_action(UiAction::GoToArtistByName(
+            "Taylor Swift & Kendrick Lamar".to_string(),
+        ));
+        let modal2 = ui
+            .artist_picker_modal
+            .as_ref()
+            .expect("ampersand collaboration should open artist_picker_modal");
+        assert_eq!(modal2.artists, vec!["Taylor Swift", "Kendrick Lamar"]);
+
+        // Protected single-artist with comma does NOT open picker — navigates directly
+        ui.artist_picker_modal = None;
+        ui.banner_text = None;
+        ui.execute_action(UiAction::GoToArtistByName("Tyler, The Creator".to_string()));
+        assert!(ui.artist_picker_modal.is_none());
+        let banner = ui
+            .banner_text
+            .as_ref()
+            .map(|(m, _, _)| m.as_str())
+            .unwrap_or("");
+        assert_eq!(banner, "正在打开艺人页：Tyler, The Creator...");
+
+        // GoToArtistExact closes picker/menu/popover and navigates verbatim without re-splitting
+        ui.artist_picker_modal = Some(ArtistPickerModal {
+            artists: vec!["Simon & Garfunkel".to_string(), "Aimer".to_string()],
+            source_title: "Collab Song".to_string(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+        });
+        ui.show_more_popover = true;
+        ui.execute_action(UiAction::GoToArtistExact("Simon & Garfunkel".to_string()));
+        assert!(ui.artist_picker_modal.is_none());
+        assert!(!ui.show_more_popover);
+        let exact_banner = ui
+            .banner_text
+            .as_ref()
+            .map(|(m, _, _)| m.as_str())
+            .unwrap_or("");
+        assert_eq!(exact_banner, "正在打开艺人页：Simon & Garfunkel...");
+
+        // OpenArtistPicker with 2+ artists opens modal with source_title; with 1 navigates directly
+        ui.execute_action(UiAction::OpenArtistPicker {
+            artists: vec!["Artist 1".to_string(), "Artist 2".to_string()],
+            source_title: "Duet Track".to_string(),
+        });
+        let opened = ui.artist_picker_modal.as_ref().expect("picker opened");
+        assert_eq!(opened.source_title, "Duet Track");
+        assert_eq!(opened.artists.len(), 2);
+
+        ui.execute_action(UiAction::OpenArtistPicker {
+            artists: vec!["Solo Artist".to_string()],
+            source_title: "Solo Track".to_string(),
+        });
+        assert!(ui.artist_picker_modal.is_none());
+        assert_eq!(
+            ui.banner_text.as_ref().map(|(m, _, _)| m.as_str()),
+            Some("正在打开艺人页：Solo Artist...")
+        );
+    }
+
+    #[test]
+    fn context_menu_artist_and_playlist_submenus_are_mutually_exclusive() {
+        let mut ui = AppUi::new(0);
+        ui.execute_action(UiAction::OpenTrackContextMenu {
+            track: test_track("1", "Track (feat. SZA)", "Kendrick Lamar"),
+            anchor: RectF::new(100.0, 100.0, 28.0, 28.0),
+        });
+        {
+            let cm = ui.context_menu.as_ref().expect("context menu open");
+            assert!(!cm.show_artist_submenu);
+            assert!(!cm.show_playlist_submenu);
+        }
+
+        ui.execute_action(UiAction::ToggleContextArtistSubmenu);
+        {
+            let cm = ui.context_menu.as_ref().expect("context menu open");
+            assert!(cm.show_artist_submenu);
+            assert!(!cm.show_playlist_submenu);
+        }
+
+        ui.execute_action(UiAction::ToggleContextPlaylistSubmenu);
+        {
+            let cm = ui.context_menu.as_ref().expect("context menu open");
+            assert!(!cm.show_artist_submenu);
+            assert!(cm.show_playlist_submenu);
+        }
+
+        ui.execute_action(UiAction::ToggleContextArtistSubmenu);
+        {
+            let cm = ui.context_menu.as_ref().expect("context menu open");
+            assert!(cm.show_artist_submenu);
+            assert!(!cm.show_playlist_submenu);
+        }
+
+        ui.execute_action(UiAction::ToggleContextArtistSubmenu);
+        {
+            let cm = ui.context_menu.as_ref().expect("context menu open");
+            assert!(!cm.show_artist_submenu);
+        }
+    }
+
+    #[test]
+    fn artist_picker_modal_guards_clicks_wheel_and_back_navigation() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.settings.local_sources.clear();
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        ui.navigate_to(PageRoute::LibAlbums);
+        ui.show_lyrics_overlay = true;
+        ui.search_box_rect = RectF::new(10.0, 10.0, 200.0, 32.0);
+        ui.hit_regions.push(HitRegion {
+            rect: RectF::new(20.0, 20.0, 120.0, 40.0),
+            action: UiAction::Navigate(PageRoute::Settings),
+        });
+
+        ui.artist_picker_modal = Some(ArtistPickerModal {
+            artists: vec!["A".to_string(), "B".to_string(), "C".to_string()],
+            source_title: "Song".to_string(),
+            scroll_y: 0.0,
+            max_scroll_y: 120.0,
+        });
+
+        // Interactive & text cursor guards
+        assert!(ui.is_interactive_at(50.0, 25.0));
+        assert!(!ui.is_text_cursor_at(50.0, 25.0));
+
+        // Blocking modal prevents trigger_back_navigation from closing lyrics or popping route
+        assert!(!ui.trigger_back_navigation());
+        assert!(ui.show_lyrics_overlay);
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+
+        // Stale background hit_regions cannot be clicked through while artist_picker_modal is open
+        assert!(ui.on_mouse_down(50.0, 30.0));
+        assert!(!ui.search_focused);
+        assert!(ui.on_mouse_up(50.0, 30.0));
+        assert_eq!(ui.route, PageRoute::LibAlbums);
+        assert!(ui.artist_picker_modal.is_some());
+
+        // Wheel scrolls modal list instead of background page
+        ui.scroll_target_y = 0.0;
+        ui.max_scroll_y = 500.0;
+        ui.on_wheel(-1.0);
+        assert!(ui.artist_picker_modal.as_ref().unwrap().scroll_y > 0.0);
+        assert_eq!(ui.scroll_target_y, 0.0);
+
+        // Whitelisted GoToArtistExact action inside modal executes & dismisses modal
+        ui.hit_regions.push(HitRegion {
+            rect: RectF::new(300.0, 300.0, 200.0, 40.0),
+            action: UiAction::GoToArtistExact("SZA".to_string()),
+        });
+        assert!(ui.on_mouse_up(350.0, 320.0));
+        assert!(ui.artist_picker_modal.is_none());
+        assert_eq!(
+            ui.banner_text.as_ref().map(|(m, _, _)| m.as_str()),
+            Some("正在打开艺人页：SZA...")
+        );
+
+        // Whitelisted CloseArtistPicker dismisses modal cleanly
+        ui.artist_picker_modal = Some(ArtistPickerModal {
+            artists: vec!["A".to_string(), "B".to_string()],
+            source_title: String::new(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+        });
+        ui.hit_regions.push(HitRegion {
+            rect: RectF::new(0.0, 0.0, 800.0, 600.0),
+            action: UiAction::CloseArtistPicker,
+        });
+        assert!(ui.on_mouse_up(10.0, 10.0));
+        assert!(ui.artist_picker_modal.is_none());
+    }
+
+    #[test]
+    fn artist_picker_modal_geometry_fits_normal_and_minimal_mode_without_overlap() {
+        // Minimal Mode 264x264 with 2, 4, and 10 artists (with & without subtitle)
+        let minimal = RectF::new(0.0, 0.0, 264.0, 264.0);
+        for &count in &[2usize, 4, 10] {
+            for &has_sub in &[false, true] {
+                let l = compute_artist_picker_modal_layout(minimal, count, has_sub);
+                assert!(l.compact);
+                assert!(l.modal.w <= minimal.w - 24.0 + 0.01);
+                assert!(l.modal.x >= minimal.x && l.modal.right() <= minimal.right());
+                assert!(l.modal.y >= minimal.y && l.modal.bottom() <= minimal.bottom());
+                assert!(l.header_rect.x >= l.modal.x && l.header_rect.right() <= l.modal.right());
+                if let Some(sr) = l.subtitle_rect {
+                    assert!(sr.y >= l.header_rect.bottom());
+                    assert!(l.list_rect.y > sr.bottom());
+                } else {
+                    assert!(l.list_rect.y > l.header_rect.bottom());
+                }
+                assert!(l.list_rect.h >= l.row_h);
+                assert!(
+                    l.cancel_btn.y > l.list_rect.bottom(),
+                    "cancel_btn must sit strictly below list_rect (count={count}, has_sub={has_sub})"
+                );
+                assert!(l.cancel_btn.bottom() <= l.modal.bottom());
+                if count >= 10 {
+                    assert!(l.max_scroll_y > 0.0);
+                }
+            }
+        }
+
+        // Normal Mode 1280x800
+        let normal = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        let l3 = compute_artist_picker_modal_layout(normal, 3, true);
+        assert!(!l3.compact);
+        assert!((l3.modal.w - 400.0).abs() < 0.01);
+        assert_eq!(l3.max_scroll_y, 0.0);
+        assert!(l3.cancel_btn.y > l3.list_rect.bottom());
+
+        let l12 = compute_artist_picker_modal_layout(normal, 12, true);
+        assert!((l12.modal.w - 400.0).abs() < 0.01);
+        assert!(l12.max_scroll_y > 0.0);
+        assert!(l12.modal.bottom() <= normal.bottom());
+    }
+
+    #[test]
+    fn non_hybrid_homogeneous_jump_queue_index_clears_play_next_without_duplicating() {
+        // Case 1: QueueJumpTarget::PlayNext(pn_idx) in non-hybrid homogeneous mode
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+        ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+        ui.hybrid_queue_active = false;
+        ui.test_base_queue = Some(vec![
+            test_track("b0", "B0", "Art"),
+            test_track("b1", "B1", "Art"),
+            test_track("b2", "B2", "Art"),
+        ]);
+        ui.smtc.adam_id = Some("b1".to_string());
+        ui.smtc.title = "B1".to_string();
+        ui.smtc.artist = "Art".to_string();
+        ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+        ui.play_next_queue.push_back(test_track("pn1", "PN1", "Art"));
+        ui.play_next_queue_ver = 1;
+
+        let before: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+        assert_eq!(before, vec!["b0", "b1", "pn0", "pn1", "b2"]);
+
+        let ver_before = ui.play_next_queue_ver;
+        // idx=2 -> QueueJumpTarget::PlayNext(0)
+        ui.execute_action(UiAction::JumpQueueIndex(2));
+        assert!(
+            ui.play_next_queue.is_empty(),
+            "PlayNext homogeneous jump embeds play_next_queue into q and must clear play_next_queue"
+        );
+        assert_ne!(ui.play_next_queue_ver, ver_before);
+        ui.smtc.adam_id = Some("pn0".to_string());
+        ui.smtc.title = "PN0".to_string();
+        let after_pn: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+        assert_eq!(after_pn, vec!["b0", "b1", "pn0", "pn1", "b2"]);
+
+        // Case 2: QueueJumpTarget::Base(base_idx) with idx < insert_at && pn_len > 0
+        ui.test_base_queue = Some(vec![
+            test_track("b0", "B0", "Art"),
+            test_track("b1", "B1", "Art"),
+            test_track("b2", "B2", "Art"),
+        ]);
+        ui.smtc.adam_id = Some("b1".to_string());
+        ui.smtc.title = "B1".to_string();
+        ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+        ui.play_next_queue.push_back(test_track("pn1", "PN1", "Art"));
+        let ver_before_base = ui.play_next_queue_ver;
+
+        // insert_at = 2; idx = 0 -> QueueJumpTarget::Base(0) with idx < insert_at
+        ui.execute_action(UiAction::JumpQueueIndex(0));
+        assert!(
+            ui.play_next_queue.is_empty(),
+            "Base(idx < insert_at) homogeneous jump embeds play_next_queue into q and must clear play_next_queue"
+        );
+        assert_ne!(ui.play_next_queue_ver, ver_before_base);
+        ui.smtc.adam_id = Some("b0".to_string());
+        ui.smtc.title = "B0".to_string();
+        let after_base: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+        assert_eq!(after_base, vec!["b0", "b1", "pn0", "pn1", "b2"]);
+
+        // Sanity check: Base(idx >= insert_at) sends `base` (not `q`), so play_next_queue stays intact without duplication
+        ui.test_base_queue = Some(vec![
+            test_track("b0", "B0", "Art"),
+            test_track("b1", "B1", "Art"),
+            test_track("b2", "B2", "Art"),
+        ]);
+        ui.smtc.adam_id = Some("b1".to_string());
+        ui.smtc.title = "B1".to_string();
+        ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+        // Combined is [b0, b1, pn0, b2]; idx=3 -> Base(2), idx >= insert_at (2)
+        ui.execute_action(UiAction::JumpQueueIndex(3));
+        assert_eq!(ui.play_next_queue.len(), 1);
+        ui.smtc.adam_id = Some("b2".to_string());
+        ui.smtc.title = "B2".to_string();
+        let after_tail: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+        assert_eq!(after_tail, vec!["b0", "b1", "b2", "pn0"]);
+    }
+
+    #[test]
+    fn album_subtitle_artist_segment_strips_metadata_and_filters_non_artists() {
+        // Spotify: "<artists> · <release_date>"
+        let sp = album_subtitle_artist_segment("Lady Gaga, Bruno Mars · 2024-08-16");
+        assert_eq!(sp, "Lady Gaga, Bruno Mars");
+        assert_eq!(
+            backends::split_artist_names(sp, None),
+            vec!["Lady Gaga", "Bruno Mars"]
+        );
+
+        // Local: "<artists> · <N> 首"
+        let local = album_subtitle_artist_segment("周杰伦 & 费玉清 · 12 首");
+        assert_eq!(local, "周杰伦 & 费玉清");
+        assert_eq!(
+            backends::split_artist_names(local, None),
+            vec!["周杰伦", "费玉清"]
+        );
+
+        // Subsonic: "<artist> · <year> · <N> 首"
+        let subsonic = album_subtitle_artist_segment("Aimer · 2023 · 10 首");
+        assert_eq!(subsonic, "Aimer");
+        assert_eq!(backends::split_artist_names(subsonic, None), vec!["Aimer"]);
+
+        // Apple Music plain artist (no middot metadata suffix)
+        let am = album_subtitle_artist_segment("周杰伦 & 费玉清");
+        assert_eq!(am, "周杰伦 & 费玉清");
+        assert_eq!(
+            backends::split_artist_names(am, None),
+            vec!["周杰伦", "费玉清"]
+        );
+
+        // Artists with unspaced middle dot or leading digits remain intact
+        assert_eq!(
+            album_subtitle_artist_segment("泰勒·斯威夫特 · 2024"),
+            "泰勒·斯威夫特"
+        );
+        assert_eq!(album_subtitle_artist_segment("21 Savage · 2024"), "21 Savage");
+        assert_eq!(album_subtitle_artist_segment("100 gecs · 10 首"), "100 gecs");
+
+        // Pure release dates / years, track-count fallbacks, and generic non-artist labels -> ""
+        for non_artist in [
+            "",
+            "   ",
+            "2024",
+            "2024-08",
+            "2024-08-16",
+            "2024-08-16 · 12 首",
+            "12 首",
+            "12 首曲目",
+            "12 首歌曲",
+            "共 12 首",
+            "12 tracks",
+            "1 track",
+            "12 songs",
+            "Apple Music",
+            "资料库",
+            "Spotify 专辑",
+        ] {
+            assert_eq!(
+                album_subtitle_artist_segment(non_artist),
+                "",
+                "expected empty artist segment for `{non_artist}`"
+            );
+        }
+    }
+
+    #[test]
+    fn optimistic_pause_freeze_anti_backward_clamps_and_false_eof_guard() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.repeat_on = true;
+        ui.play_next_queue.push_back(test_track("local:next", "Next Track", "Artist"));
+
+        // 1. Playing near the start of a 200s song (`0.7s`) -> user clicks Pause (`toggle`)
+        let make_state = |status: &str, pos: f64, calibrated: bool, univ: i64| SmtcState {
+            active: true,
+            status: status.to_string(),
+            title: "Song A".to_string(),
+            artist: "Artist A".to_string(),
+            album: "Album A".to_string(),
+            adam_id: Some("local:song-a".to_string()),
+            position_sec: pos,
+            duration_sec: 200.0,
+            backend_mode: "local".to_string(),
+            position_is_calibrated: calibrated,
+            timeline_updated_univ: univ,
+            ..Default::default()
+        };
+
+        ui.on_playback_state_changed(make_state("Playing", 0.70, true, 0));
+        assert_eq!(ui.smtc.status, "Playing");
+        assert!((ui.smtc.position_sec - 0.70).abs() < 0.05);
+
+        // User triggers toggle while Playing -> immediately freezes to Paused & arms optimistic_pause_until
+        ui.control_player("toggle", None);
+        assert_eq!(ui.smtc.status, "Paused");
+        assert!(ui.optimistic_pause_until.is_some());
+        let frozen_early = ui.smtc.position_sec;
+        assert!(frozen_early >= 0.70 && frozen_early < 1.20);
+
+        // Stale in-flight pre-pause `Playing` poll during optimistic pause window is suppressed
+        ui.on_playback_state_changed(make_state("Playing", 0.85, true, 0));
+        assert_eq!(ui.smtc.status, "Paused");
+        assert!((ui.smtc.position_sec - frozen_early).abs() < 1e-6);
+
+        // Confirming `Paused` poll at `0.55s` (`<= 1.2s`!) must NOT trigger false natural_eof/repeat_on
+        // and must NOT snap backward even with `position_is_calibrated == true` and `timeline_updated_univ == 0`!
+        ui.on_playback_state_changed(make_state("Paused", 0.55, true, 0));
+        assert_eq!(ui.smtc.status, "Paused");
+        assert!((ui.smtc.position_sec - frozen_early).abs() < 1e-6);
+        assert_eq!(ui.play_next_queue.len(), 1, "must not pop play_next_queue on <1.2s pause");
+        assert!(ui.last_repeat_trigger.is_none(), "must not trigger repeat rewind on <1.2s pause");
+
+        // 2. External `Playing -> Paused` near start (`0.8s`, `optimistic_pause_until == None`, `repeat_on == true`,
+        //    ExternalSmtc backend) must ALSO NOT trigger false `< 1.2s` EOF or snap backward!
+        ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+        ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+        ui.optimistic_pause_until = None;
+        let mut ext_playing = make_state("Playing", 0.80, true, 0);
+        ext_playing.backend_mode = "smtc".to_string();
+        ui.on_playback_state_changed(ext_playing);
+        assert_eq!(ui.smtc.status, "Playing");
+
+        let mut ext_paused_early = make_state("Paused", 0.50, true, 0);
+        ext_paused_early.backend_mode = "smtc".to_string();
+        ui.on_playback_state_changed(ext_paused_early);
+        assert_eq!(ui.smtc.status, "Paused");
+        assert!(
+            ui.smtc.position_sec >= 0.80,
+            "Playing -> Paused must hold playhead even when position_is_calibrated == true (got {})",
+            ui.smtc.position_sec
+        );
+        assert_eq!(ui.play_next_queue.len(), 1, "external pause near 0:00 must not fire natural_eof");
+        assert!(ui.last_repeat_trigger.is_none(), "external pause near 0:00 must not fire repeat_on");
+
+        // 3. Mid-song `Playing -> Paused` & `Paused -> Paused` anti-backward clamps + genuine >1.5s seek acceptance
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.optimistic_pause_until = None;
+        ui.on_playback_state_changed(make_state("Playing", 42.0, true, 0));
+        assert_eq!(ui.smtc.status, "Playing");
+        assert!((ui.smtc.position_sec - 42.0).abs() < 0.05);
+
+        // Calibrated `Playing -> Paused` with 0.90s backward drop holds >= 42.0
+        ui.on_playback_state_changed(make_state("Paused", 41.10, true, 0));
+        assert_eq!(ui.smtc.status, "Paused");
+        let held_mid = ui.smtc.position_sec;
+        assert!(held_mid >= 42.0, "expected held playhead >= 42.0, got {held_mid}");
+
+        // `Paused -> Paused` jitter within <= 1.50s (both backward & forward, with `timeline_updated_univ == 0`) stays frozen
+        ui.on_playback_state_changed(make_state("Paused", held_mid - 1.10, true, 0));
+        assert!((ui.smtc.position_sec - held_mid).abs() < 1e-6);
+        ui.on_playback_state_changed(make_state("Paused", held_mid + 0.95, true, 12345));
+        assert!((ui.smtc.position_sec - held_mid).abs() < 1e-6);
+
+        // Genuine external seek > 1.50s while paused IS accepted
+        ui.on_playback_state_changed(make_state("Paused", 95.0, true, 12346));
+        assert!((ui.smtc.position_sec - 95.0).abs() < 1e-6);
+        assert!((ui.playhead_anchor_sec - 95.0).abs() < 1e-6);
+
+        // Pausing shortly after a seek freezes `seek_antibounce_lock` at elapsed playhead (no snapback)
+        ui.on_playback_state_changed(make_state("Playing", 60.0, true, 0));
+        ui.control_player("seek", Some(60.0));
+        let pre_pause_lock = Instant::now() - std::time::Duration::from_millis(180);
+        ui.seek_antibounce_lock = Some((60.0, pre_pause_lock));
+        ui.control_player("toggle", None);
+        assert_eq!(ui.smtc.status, "Paused");
+        assert!(ui.smtc.position_sec >= 60.15);
+        assert!((ui.seek_antibounce_lock.unwrap().0 - ui.smtc.position_sec).abs() < 1e-6);
+
+        // Toggle while paused clears optimistic_pause_until
+        ui.control_player("toggle", None);
+        assert!(ui.optimistic_pause_until.is_none());
+    }
+
+    #[test]
+    fn edit_pill_hover_gating_glass_motion_detection_and_steady_queue_version_stability() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.route = PageRoute::Settings;
+        ui.show_lyrics_overlay = false;
+        ui.lyrics_open_spring.value = 0.0;
+        ui.lyrics_open_spring.target = 0.0;
+        ui.lyrics_open_spring.velocity = 0.0;
+        ui.win_max_trans = 1.0;
+        ui.cover_launch_anim = None;
+        ui.last_glass_refraction_blend = 1.0;
+
+        // 1. `edit_pill` hover gating while Lyrics overlay is open or closing (`lyrics_open_spring.value > 0.05`)
+        let edit_pill = RectF::new(14.0, Theme::TOP_BAR_Y, 58.0, Theme::TOP_BAR_H);
+        ui.mouse_pos = (edit_pill.center_x(), edit_pill.center_y());
+
+        assert!(ui.sidebar_header_pill_hovered(edit_pill));
+
+        ui.show_lyrics_overlay = true;
+        ui.lyrics_open_spring.value = 1.0;
+        assert!(!ui.sidebar_header_pill_hovered(edit_pill));
+
+        // Closing lyrics overlay: `show_lyrics_overlay == false` but spring still > 0.05 -> hover MUST stay gated!
+        ui.show_lyrics_overlay = false;
+        ui.lyrics_open_spring.value = 0.25;
+        assert!(!ui.sidebar_header_pill_hovered(edit_pill));
+
+        ui.lyrics_open_spring.value = 0.05;
+        assert!(ui.sidebar_header_pill_hovered(edit_pill));
+
+        // 2. `has_active_ui_motion_excluding_motion_fade()` stays active during maximize, hero launch & glass fade
+        ui.lyrics_open_spring.value = 0.0;
+        ui.top_bar_guard_spring.value = ui.top_bar_guard_spring.target;
+        ui.top_bar_guard_spring.velocity = 0.0;
+        ui.sidebar_open_spring.value = ui.sidebar_open_spring.target;
+        ui.sidebar_open_spring.velocity = 0.0;
+        ui.sec_library_spring.value = ui.sec_library_spring.target;
+        ui.sec_library_spring.velocity = 0.0;
+        ui.sec_playlists_spring.value = ui.sec_playlists_spring.target;
+        ui.sec_playlists_spring.velocity = 0.0;
+        ui.sidebar_edit_spring.value = ui.sidebar_edit_spring.target;
+        ui.sidebar_edit_spring.velocity = 0.0;
+        ui.sidebar_sel_y_spring.value = ui.sidebar_sel_y_spring.target;
+        ui.sidebar_sel_y_spring.velocity = 0.0;
+        ui.sidebar_sel_alpha_spring.value = ui.sidebar_sel_alpha_spring.target;
+        ui.sidebar_sel_alpha_spring.velocity = 0.0;
+        ui.minimal_sec_discover_spring.value = ui.minimal_sec_discover_spring.target;
+        ui.minimal_sec_discover_spring.velocity = 0.0;
+        ui.minimal_sec_library_spring.value = ui.minimal_sec_library_spring.target;
+        ui.minimal_sec_library_spring.velocity = 0.0;
+        ui.minimal_sec_playlists_spring.value = ui.minimal_sec_playlists_spring.target;
+        ui.minimal_sec_playlists_spring.velocity = 0.0;
+        assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+
+        ui.win_max_trans = 0.5;
+        assert!(ui.has_active_ui_motion_excluding_motion_fade());
+        ui.win_max_trans = 1.0;
+
+        ui.cover_launch_anim = Some(CoverLaunchAnimState {
+            target_id: "alb-1".to_string(),
+            artwork_url: None,
+            from_rect: RectF::new(10.0, 10.0, 120.0, 120.0),
+            from_radius: 12.0,
+            started_at: Instant::now(),
+            duration_sec: 0.25,
+        });
+        assert!(ui.has_active_ui_motion_excluding_motion_fade());
+        ui.cover_launch_anim = None;
+
+        ui.last_glass_refraction_blend = 0.5;
+        assert!(ui.has_active_ui_motion_excluding_motion_fade());
+        ui.last_glass_refraction_blend = 0.0;
+        assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+        ui.last_glass_refraction_blend = 1.0;
+        assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+
+        // 3. `lyrics_queue_version` does NOT bump on steady 360ms same-song ticks & queue cache stays zero-clone
+        ui.test_base_queue = Some(vec![
+            test_track("local:1", "Track 1", "Artist"),
+            test_track("local:2", "Track 2", "Artist"),
+        ]);
+        let tick = |title: &str, id: &str, status: &str, pos: f64| SmtcState {
+            active: true,
+            status: status.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            adam_id: Some(id.to_string()),
+            position_sec: pos,
+            duration_sec: 180.0,
+            backend_mode: "local".to_string(),
+            ..Default::default()
+        };
+
+        ui.on_playback_state_changed(tick("Track 1", "local:1", "Playing", 1.0));
+        let ver_after_start = ui.lyrics_queue_version;
+        let q1 = ui.active_queue_tracks_cached();
+
+        // Simulate 10 steady 360ms poll ticks on the same song & status
+        for i in 1..=10 {
+            ui.on_playback_state_changed(tick(
+                "Track 1",
+                "local:1",
+                "Playing",
+                1.0 + (i as f64) * 0.36,
+            ));
+        }
+        assert_eq!(
+            ui.lyrics_queue_version, ver_after_start,
+            "steady same-song 360ms ticks must NOT bump lyrics_queue_version"
+        );
+        let q2 = ui.active_queue_tracks_cached();
+        assert!(
+            std::sync::Arc::ptr_eq(&q1, &q2),
+            "active_queue_tracks_cached must reuse the exact same Arc across steady ticks"
+        );
+
+        // Status change DOES bump `lyrics_queue_version`
+        ui.on_playback_state_changed(tick("Track 1", "local:1", "Paused", 5.0));
+        let ver_after_pause = ui.lyrics_queue_version;
+        assert_ne!(ver_after_pause, ver_after_start);
+
+        // Track change DOES bump `lyrics_queue_version`
+        ui.on_playback_state_changed(tick("Track 2", "local:2", "Playing", 0.2));
+        assert_ne!(ui.lyrics_queue_version, ver_after_pause);
     }
 }

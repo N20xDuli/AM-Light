@@ -250,6 +250,88 @@ pub fn artwork_canonical_stem(url: &str) -> String {
     artwork_canonical_stem_ref(url).to_string()
 }
 
+fn is_apple_mzstatic_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    let Some(after_scheme) = rest else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("mzstatic.com")
+        || host.to_ascii_lowercase().ends_with(".mzstatic.com")
+}
+
+/// Rewrites standard Apple Music `mzstatic.com` artwork URLs to `target_dim` (e.g. `1200` or
+/// `1400`) for uncompressed Lyrics page covers while preserving crop suffixes (`bb`, `cc`, `sr`,
+/// etc.) and file extensions (`.jpg`, `.webp`, `.png`).
+///
+/// Strictly leaves signed/generated query URLs (`?...`, `/gen/...`), `smtc://`, `file://`,
+/// local/NAS URLs, and non-Apple providers (NetEase, QQ, Bilibili, Spotify) completely untouched.
+pub fn upscale_apple_artwork_url_for_lyrics(url: &str, target_dim: u32) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || target_dim == 0 {
+        return trimmed.to_string();
+    }
+    if !is_apple_mzstatic_url(trimmed) || trimmed.contains('?') {
+        return trimmed.to_string();
+    }
+    if trimmed.to_ascii_lowercase().contains("/gen/") {
+        return trimmed.to_string();
+    }
+    let Some(slash) = trimmed.rfind('/') else {
+        return trimmed.to_string();
+    };
+    let (prefix, tail) = trimmed.split_at(slash + 1);
+    let dim = target_dim.clamp(64, 3000);
+
+    // Handle unresolved Apple artwork templates like `/{w}x{h}bb.jpg` or `/{w}x{h}{c}.{f}`
+    if let Some(rest) = tail.strip_prefix("{w}x{h}") {
+        let mut suffix = rest.replace("{c}", "bb").replace("{f}", "jpg");
+        if suffix.starts_with('.') {
+            suffix = format!("bb{suffix}");
+        }
+        return format!("{prefix}{dim}x{dim}{suffix}");
+    }
+
+    let Some((w_str, rest)) = tail.split_once('x') else {
+        return trimmed.to_string();
+    };
+    if w_str.is_empty() || w_str.len() > 4 || !w_str.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.to_string();
+    }
+    let h_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if h_len == 0 || h_len > 4 {
+        return trimmed.to_string();
+    }
+    let h_str = &rest[..h_len];
+    let suffix = &rest[h_len..];
+    if suffix.is_empty() || !suffix.contains('.') || suffix.starts_with("AM.") {
+        return trimmed.to_string();
+    }
+    let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) else {
+        return trimmed.to_string();
+    };
+    if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+        return trimmed.to_string();
+    }
+    // Never downgrade an already higher-resolution URL
+    if w.max(h) >= dim {
+        return trimmed.to_string();
+    }
+    let (new_w, new_h) = if w == h {
+        (dim, dim)
+    } else if w > h {
+        let nh = ((h as u64 * dim as u64 + (w as u64 / 2)) / w as u64).max(1) as u32;
+        (dim, nh)
+    } else {
+        let nw = ((w as u64 * dim as u64 + (h as u64 / 2)) / h as u64).max(1) as u32;
+        (nw, dim)
+    };
+    format!("{prefix}{new_w}x{new_h}{suffix}")
+}
+
 static ARTWORK_AUTH_HEADERS: Lazy<std::sync::RwLock<Vec<(String, String, String)>>> =
     Lazy::new(|| std::sync::RwLock::new(Vec::new()));
 
@@ -304,16 +386,34 @@ pub fn cache_local_artwork_bytes(cache_key: &str, bytes: &[u8]) -> Option<String
     Some(format!("local-art://{safe_key}"))
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    debug_assert!(prefix.is_ascii());
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    if starts_with_ignore_ascii_case(s, prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 fn normalize_artwork_fetch_url(url: &str) -> String {
     let t = url.trim();
     if t.starts_with("//") && t.to_ascii_lowercase().contains("hdslb.com") {
         return format!("https:{t}");
     }
-    if t.len() > 7 && t[..7].eq_ignore_ascii_case("http://") {
-        let rest = &t[7..];
-        let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
-        if host == "hdslb.com" || host.ends_with(".hdslb.com") {
-            return format!("https://{rest}");
+    if let Some(rest) = strip_prefix_ignore_ascii_case(t, b"http://") {
+        if !rest.is_empty() {
+            let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+            if host == "hdslb.com" || host.ends_with(".hdslb.com") {
+                return format!("https://{rest}");
+            }
         }
     }
     t.to_string()
@@ -321,18 +421,22 @@ fn normalize_artwork_fetch_url(url: &str) -> String {
 
 fn parse_file_artwork_path(url: &str) -> Option<std::path::PathBuf> {
     let trimmed = url.trim();
-    if let Ok(parsed) = url::Url::parse(trimmed) {
-        if parsed.scheme().eq_ignore_ascii_case("file") {
+    // Windows/SMB paths can legally contain `#` (e.g. `E:\E_全部媒体\OLD_G\G\MC#\osu!\Songs\bg.jpg`),
+    // which `url::Url::parse` would otherwise truncate as a URL fragment.
+    let parse_input: std::borrow::Cow<'_, str> =
+        if starts_with_ignore_ascii_case(trimmed, b"file:") && trimmed.contains('#') {
+            std::borrow::Cow::Owned(trimmed.replace('#', "%23"))
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+    if let Ok(parsed) = url::Url::parse(parse_input.as_ref()) {
+        if parsed.scheme().eq_ignore_ascii_case("file") && parsed.fragment().is_none() {
             if let Ok(pb) = parsed.to_file_path() {
                 return Some(pb);
             }
         }
     }
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        &trimmed[7..]
-    } else {
-        return None;
-    };
+    let rest = strip_prefix_ignore_ascii_case(trimmed, b"file://")?;
     let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
     let cleaned = if decoded.starts_with('/')
         && decoded.len() >= 3
@@ -398,7 +502,7 @@ pub async fn fetch_artwork_bytes_if_current(
     }
 
     // Fast-path 2: direct local/SMB image (`file://...`)
-    if trimmed_url.len() >= 7 && trimmed_url[..7].eq_ignore_ascii_case("file://") {
+    if starts_with_ignore_ascii_case(trimmed_url, b"file://") {
         let path = parse_file_artwork_path(trimmed_url)
             .ok_or_else(|| "无效的本地封面文件路径".to_string())?;
         let disk_permit = ART_DISK_READ_SEM
@@ -763,11 +867,9 @@ pub fn normalize_user_token(raw: &str) -> String {
                 continue;
             }
             // Strip optional "Cookie:" prefix on the first segment
-            let seg = if seg.len() >= 7 && seg[..7].eq_ignore_ascii_case("cookie:") {
-                seg[7..].trim()
-            } else {
-                seg
-            };
+            let seg = strip_prefix_ignore_ascii_case(seg, b"cookie:")
+                .map(str::trim)
+                .unwrap_or(seg);
 
             if let Some(pos) = seg.find(['=', ':']) {
                 let (k, v) = seg.split_at(pos);
@@ -2113,41 +2215,202 @@ pub async fn add_tracks_to_library_playlist(
         .await
 }
 
+fn artist_name_looks_like_tribute_or_cover(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if lower.contains("翻唱")
+        || lower.contains("伴奏")
+        || lower.contains("致敬")
+        || lower.contains("卡拉ok")
+        || lower.contains("钢琴版")
+        || lower.contains("純音樂")
+        || lower.contains("纯音乐")
+    {
+        return true;
+    }
+    let is_tribute_tok = |t: &str| {
+        matches!(
+            t,
+            "tribute"
+                | "cover"
+                | "covers"
+                | "karaoke"
+                | "instrumental"
+                | "lullaby"
+                | "ringtone"
+                | "soundalike"
+        )
+    };
+    let mut tok = String::new();
+    for ch in name.chars() {
+        let folded = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            _ => ch,
+        };
+        if folded.is_ascii_alphanumeric() {
+            tok.push(folded.to_ascii_lowercase());
+        } else if !tok.is_empty() {
+            if is_tribute_tok(&tok) {
+                return true;
+            }
+            tok.clear();
+        }
+    }
+    !tok.is_empty() && is_tribute_tok(&tok)
+}
+
+fn artist_exact_fold_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        let folded = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{2018}' | '\u{2019}' | '\u{2032}' | '\u{02BC}' | '`' => '\'',
+            _ => ch,
+        };
+        if folded.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        for lc in folded.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn artist_resolve_query_chain(artist_name: &str) -> Vec<String> {
+    let clean = artist_name.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let mut queries = vec![clean.to_string()];
+    let parsed = crate::backends::split_artist_names(clean, None);
+    if let Some(first) = parsed.first() {
+        if !first.eq_ignore_ascii_case(clean) {
+            queries.push(first.clone());
+        }
+    }
+    queries
+}
+
+fn select_best_resolved_artist_candidate<'a>(
+    arr: &'a [Value],
+    want_name: &str,
+) -> Option<&'a Value> {
+    let want_trimmed = want_name.trim();
+    if want_trimmed.is_empty() || arr.is_empty() {
+        return None;
+    }
+    let want_exact = artist_exact_fold_key(want_trimmed);
+    let want_ed = crate::backends::normalize_edition_preserving_text(want_trimmed);
+    let want_norm = crate::backends::normalize_match_text(want_trimmed);
+    let want_is_tribute = artist_name_looks_like_tribute_or_cover(want_trimmed);
+
+    let cand_name_of = |n: &'a Value| -> Option<&'a str> {
+        n.pointer("/attributes/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    // Tier 1: Strict case/width/apostrophe-folded exact match (preserves symbols and
+    // parentheticals so "SZA" beats "SZA (Tribute)" and "Aimer" beats "Aimer (Cover)").
+    if let Some(hit) = arr
+        .iter()
+        .find(|n| cand_name_of(n).is_some_and(|nm| artist_exact_fold_key(nm) == want_exact))
+    {
+        return Some(hit);
+    }
+
+    // Tier 2: Punctuation-folded exact match WITHOUT stripping parenthetical text
+    // (e.g. "Tyler, The Creator" == "Tyler The Creator", while rejecting "Aimer (Cover)").
+    if !want_ed.is_empty() {
+        if let Some(hit) = arr.iter().find(|n| {
+            cand_name_of(n).is_some_and(|nm| {
+                crate::backends::normalize_edition_preserving_text(nm) == want_ed
+            })
+        }) {
+            return Some(hit);
+        }
+    }
+
+    // Tier 3: Parenthetical-stripped alias match (e.g. "周杰伦 (Jay Chou)" for "周杰伦"),
+    // skipping tribute/cover/karaoke impersonators unless explicitly requested.
+    if !want_norm.is_empty() {
+        if let Some(hit) = arr.iter().find(|n| {
+            cand_name_of(n).is_some_and(|nm| {
+                crate::backends::normalize_match_text(nm) == want_norm
+                    && (want_is_tribute || !artist_name_looks_like_tribute_or_cover(nm))
+            })
+        }) {
+            return Some(hit);
+        }
+    }
+
+    // Tier 4: Fallback to first non-tribute/cover candidate (preserving cross-language hits
+    // like "Jay Chou" -> "周杰伦"), then the first search result overall.
+    if !want_is_tribute {
+        if let Some(hit) = arr.iter().find(|n| {
+            cand_name_of(n).is_some_and(|nm| !artist_name_looks_like_tribute_or_cover(nm))
+        }) {
+            return Some(hit);
+        }
+    }
+
+    arr.first()
+}
+
 /// Resolves an Apple Music artist ID & canonical name from an artist display string.
+/// Respects the exact artist name passed in without blindly truncating `&`, `,`, or `/`
+/// (preserving names like `"Tyler, The Creator"`, `"AC/DC"`, `"Simon & Garfunkel"`),
+/// ranks exact case-insensitive matches ahead of tribute/cover/substring results, and
+/// only falls back to the first parsed artist when an unsplit combined string returns no hits.
 pub async fn resolve_artist_by_name(
     artist_name: &str,
     storefront: &str,
     user_token: Option<String>,
 ) -> Option<(String, String)> {
-    let clean = artist_name
-        .split(&['/', ',', '&', '、', '，'][..])
-        .next()
-        .unwrap_or(artist_name)
-        .trim();
-    if clean.is_empty() {
+    let queries = artist_resolve_query_chain(artist_name);
+    if queries.is_empty() {
         return None;
     }
     let sf = if storefront.trim().is_empty() { "cn" } else { storefront.trim() };
-    let enc: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
-    let path = format!("v1/catalog/{sf}/search?term={enc}&types=artists&limit=5&l=zh-Hans-CN");
-    let json = fetch_am_api(path, user_token, None, Some(sf.to_string())).await.ok()?;
-    let arr = json.pointer("/results/artists/data").and_then(Value::as_array)?;
-    let want_norm = crate::backends::normalize_match_text(clean);
-    let best = arr
-        .iter()
-        .find(|n| {
-            n.pointer("/attributes/name")
-                .and_then(Value::as_str)
-                .is_some_and(|nm| crate::backends::normalize_match_text(nm) == want_norm)
-        })
-        .or_else(|| arr.first())?;
-    let id = best.get("id").and_then(Value::as_str)?.trim().to_string();
-    let name = best
-        .pointer("/attributes/name")
-        .and_then(Value::as_str)
-        .unwrap_or(clean)
-        .to_string();
-    Some((id, name))
+    for term in queries {
+        let enc: String = url::form_urlencoded::byte_serialize(term.as_bytes()).collect();
+        let path = format!("v1/catalog/{sf}/search?term={enc}&types=artists&limit=10&l=zh-Hans-CN");
+        let Ok(json) = fetch_am_api(path, user_token.clone(), None, Some(sf.to_string())).await
+        else {
+            continue;
+        };
+        let Some(arr) = json.pointer("/results/artists/data").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(best) = select_best_resolved_artist_candidate(arr, &term) else {
+            continue;
+        };
+        let Some(id) = best
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let name = best
+            .pointer("/attributes/name")
+            .and_then(Value::as_str)
+            .unwrap_or(&term)
+            .to_string();
+        return Some((id, name));
+    }
+    None
 }
 
 /// Canonical Apple Music catalog artist release views in display order: `(view_key, zh_cn_title)`.
@@ -2160,7 +2423,9 @@ pub const ARTIST_RELEASE_VIEWS: &[(&str, &str)] = &[
 ];
 
 /// Builds the single-request multi-view Apple Music catalog artist path (URL-encoding `[` / `]` as `%5B`/`%5D`).
-/// Fetches `top-songs` (limit 20) plus all 5 release views (limit 100 each) with `extend=audioTraits`.
+/// Fetches `top-songs` (limit 20) plus all 5 release views (limit 100 each) with
+/// `extend=editorialArtwork,audioTraits` so artist editorial hero/portrait artwork is returned
+/// even when `attributes.artwork` is absent.
 pub fn build_catalog_artist_views_path(storefront: &str, artist_id: &str, locale: &str) -> String {
     let sf = {
         let s = storefront.trim();
@@ -2188,7 +2453,9 @@ pub fn build_catalog_artist_views_path(storefront: &str, artist_id: &str, locale
         limits.push_str(view_key);
         limits.push_str("%5D=100");
     }
-    format!("v1/catalog/{sf}/artists/{id}?views={views}&{limits}&extend=audioTraits&l={loc}")
+    format!(
+        "v1/catalog/{sf}/artists/{id}?views={views}&{limits}&extend=editorialArtwork,audioTraits&l={loc}"
+    )
 }
 
 /// Builds the view-specific pagination path for `fetch_am_remaining_pages` when a view returns `next` (>100 items):
@@ -3831,14 +4098,135 @@ pub struct EditorialShelf {
     pub items: Vec<EditorialItem>,
 }
 
-fn fill_artwork_template(raw: &str, w: u32, h: u32) -> String {
-    if raw.is_empty() {
+fn format_artwork_template_with_crop(raw: &str, w: u32, h: u32, default_crop: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return String::new();
     }
-    raw.replace("{w}", &w.to_string())
-        .replace("{h}", &h.to_string())
-        .replace("{c}", "")
+    let w_s = w.max(1).to_string();
+    let h_s = h.max(1).to_string();
+    let mut out = trimmed.to_string();
+    if out.contains("{c}") {
+        out = out.replace("{c}", default_crop);
+    } else if is_apple_mzstatic_url(&out) && out.contains("/{w}x{h}.") {
+        // Apple mzstatic.com rejects URLs missing a crop token (e.g. `600x600.jpg` -> HTTP 400);
+        // inject `default_crop` only when no explicit Apple crop token (`cc`, `bb`, `sr`, `ac`,
+        // `bf`, `mv`) already sits next to `{w}x{h}`.
+        out = out.replace("/{w}x{h}.", &format!("/{{w}}x{{h}}{default_crop}."));
+    }
+    out.replace("{w}", &w_s)
+        .replace("{h}", &h_s)
         .replace("{f}", "jpg")
+}
+
+fn fill_artwork_template(raw: &str, w: u32, h: u32) -> String {
+    format_artwork_template_with_crop(raw, w, h, "bb")
+}
+
+/// Formats an Apple Music artist artwork template URL for portrait avatar display:
+/// - Replaces `{w}` and `{h}` with `size` (defaults to `600` when `0`), `{c}` with `"cc"`
+///   (Apple's face-centered portrait crop), and `{f}` with `"jpg"`.
+/// - Preserves any explicit Apple crop token (`cc`, `bb`, `sr`, `ac`, `bf`, `mv`) already
+///   present next to `{w}x{h}`.
+pub fn format_artist_artwork_template(raw: &str, size: u32) -> String {
+    let effective_size = if size == 0 { 600 } else { size };
+    format_artwork_template_with_crop(raw, effective_size, effective_size, "cc")
+}
+
+const ARTIST_EDITORIAL_ARTWORK_SLOTS: &[&str] = &[
+    "storeFlowcase",
+    "subscriptionHero",
+    "bannerUber",
+    "superHeroWide",
+    "centeredFullscreenBackground",
+    "vipHero",
+    "staticDetailSquare",
+    "staticDetailTall",
+];
+
+fn extract_editorial_artwork_url_from_obj(ed: &Value) -> Option<&str> {
+    for slot in ARTIST_EDITORIAL_ARTWORK_SLOTS {
+        if let Some(u) = ed
+            .get(*slot)
+            .and_then(|entry| entry.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(u);
+        }
+    }
+    if let Some(obj) = ed.as_object() {
+        for (_, entry) in obj {
+            if let Some(u) = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+/// Cascading Apple Music artist avatar extractor (handles both catalog and library artist items):
+/// 1. `/attributes/artwork/url` (or `/relationships/catalog/data/0/attributes/artwork/url`)
+/// 2. `/attributes/editorialArtwork` (or `/relationships/catalog/data/0/attributes/editorialArtwork`),
+///    preferring portrait/avatar-friendly slots (`storeFlowcase`, `subscriptionHero`, `bannerUber`,
+///    `superHeroWide`, `centeredFullscreenBackground`, `vipHero`, `staticDetailSquare`,
+///    `staticDetailTall`) and falling back to any remaining entry with a non-empty `url`
+/// 3. `fallback_album_artwork` (e.g. first album's artwork URL from artist views)
+pub fn extract_artist_avatar_url(
+    artist_item: &Value,
+    fallback_album_artwork: Option<&str>,
+    size: u32,
+) -> Option<String> {
+    let effective_size = if size == 0 { 600 } else { size };
+
+    // 1. Direct artist artwork (catalog root or library artist -> catalog relationship)
+    if let Some(raw) = artist_item
+        .pointer("/attributes/artwork/url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            artist_item
+                .pointer("/relationships/catalog/data/0/attributes/artwork/url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        return Some(format_artist_artwork_template(raw, effective_size));
+    }
+
+    // 2. Editorial artwork slots (catalog root or library artist -> catalog relationship)
+    if let Some(raw) = artist_item
+        .pointer("/attributes/editorialArtwork")
+        .and_then(extract_editorial_artwork_url_from_obj)
+        .or_else(|| {
+            artist_item
+                .pointer("/relationships/catalog/data/0/attributes/editorialArtwork")
+                .and_then(extract_editorial_artwork_url_from_obj)
+        })
+    {
+        return Some(format_artist_artwork_template(raw, effective_size));
+    }
+
+    // 3. Fallback album artwork (first album from artist views)
+    if let Some(fb) = fallback_album_artwork
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if fb.contains("{w}") || fb.contains("{h}") || fb.contains("{c}") || fb.contains("{f}") {
+            return Some(fill_artwork_template(fb, effective_size, effective_size));
+        }
+        return Some(fb.to_string());
+    }
+
+    None
 }
 
 fn normalize_editorial_kind(raw: &str) -> (String, String) {
@@ -3961,20 +4349,43 @@ fn extract_web_item_descriptor(item: &Value) -> (String, String, String) {
     (String::new(), String::new(), String::new())
 }
 
-fn extract_web_artwork_url(item: &Value, is_wide: bool) -> String {
+fn extract_web_artwork_url_for_kind(item: &Value, is_wide: bool, kind: &str) -> String {
+    let is_artist = matches!(kind, "artist" | "artists" | "library-artists");
+    if is_artist {
+        if let Some(u) = extract_artist_avatar_url(item, None, 600) {
+            return u;
+        }
+    }
     let raw = item
         .pointer("/artwork/dictionary/url")
         .or_else(|| item.pointer("/artwork/url"))
-        .or_else(|| item.pointer("/editorialArtwork/superHeroWide/url"))
-        .or_else(|| item.pointer("/editorialArtwork/subscriptionHero/url"))
+        .or_else(|| {
+            if is_artist {
+                item.pointer("/editorialArtwork/storeFlowcase/url")
+                    .or_else(|| item.pointer("/editorialArtwork/subscriptionHero/url"))
+                    .or_else(|| item.pointer("/editorialArtwork/bannerUber/url"))
+                    .or_else(|| item.pointer("/editorialArtwork/superHeroWide/url"))
+            } else {
+                item.pointer("/editorialArtwork/superHeroWide/url")
+                    .or_else(|| item.pointer("/editorialArtwork/subscriptionHero/url"))
+                    .or_else(|| item.pointer("/editorialArtwork/storeFlowcase/url"))
+            }
+        })
         .or_else(|| item.pointer("/attributes/artwork/url"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if is_wide {
+    if is_artist {
+        format_artist_artwork_template(raw, 600)
+    } else if is_wide {
         fill_artwork_template(raw, 960, 540)
     } else {
         fill_artwork_template(raw, 600, 600)
     }
+}
+
+#[allow(dead_code)]
+fn extract_web_artwork_url(item: &Value, is_wide: bool) -> String {
+    extract_web_artwork_url_for_kind(item, is_wide, "")
 }
 
 pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec<EditorialShelf> {
@@ -4118,7 +4529,7 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
                         play_kind = "albums".to_string();
                     }
                 }
-                let artwork_url = extract_web_artwork_url(it, is_wide);
+                let artwork_url = extract_web_artwork_url_for_kind(it, is_wide, &kind);
                 let motion_video_url = extract_editorial_motion_video_from_node(it);
 
                 if it_title.is_empty() && artwork_url.is_empty() {
@@ -4261,11 +4672,15 @@ fn parse_amp_resource_to_editorial_item(v: &Value, sf: &str, artwork_dim: u32) -
     } else {
         String::new()
     };
-    let raw_art = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let artwork_url = fill_artwork_template(raw_art, artwork_dim, artwork_dim);
+    let artwork_url = if matches!(kind.as_str(), "artist" | "artists" | "library-artists") {
+        extract_artist_avatar_url(v, None, artwork_dim).unwrap_or_default()
+    } else {
+        let raw_art = attrs
+            .pointer("/artwork/url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        fill_artwork_template(raw_art, artwork_dim, artwork_dim)
+    };
     let motion_video_url = extract_editorial_motion_video_from_attrs(attrs);
     let motion_tall_video_url = extract_editorial_tall_motion_video_from_attrs(attrs);
     Some(EditorialItem {
@@ -5238,7 +5653,7 @@ mod tests {
 
         assert_eq!(
             build_catalog_artist_views_path("cn", "412778295", "zh-Hans-CN"),
-            "v1/catalog/cn/artists/412778295?views=top-songs,full-albums,singles,live-albums,compilation-albums,appears-on-albums&limit%5Bartists:top-songs%5D=20&limit%5Bartists:full-albums%5D=100&limit%5Bartists:singles%5D=100&limit%5Bartists:live-albums%5D=100&limit%5Bartists:compilation-albums%5D=100&limit%5Bartists:appears-on-albums%5D=100&extend=audioTraits&l=zh-Hans-CN"
+            "v1/catalog/cn/artists/412778295?views=top-songs,full-albums,singles,live-albums,compilation-albums,appears-on-albums&limit%5Bartists:top-songs%5D=20&limit%5Bartists:full-albums%5D=100&limit%5Bartists:singles%5D=100&limit%5Bartists:live-albums%5D=100&limit%5Bartists:compilation-albums%5D=100&limit%5Bartists:appears-on-albums%5D=100&extend=editorialArtwork,audioTraits&l=zh-Hans-CN"
         );
         assert_eq!(
             build_catalog_artist_view_page_path("cn", "412778295", "live-albums", "zh-Hans-CN"),
@@ -5701,6 +6116,397 @@ mod tests {
         assert!(
             match_library_song_in_snapshot(&snapshot, "晴天", "周杰伦", 180.0, &empty).is_none(),
             "duration delta >12s must not match"
+        );
+    }
+
+    #[test]
+    fn upscale_apple_artwork_url_for_lyrics_rewrites_mzstatic_and_preserves_other_urls() {
+        let base_600 = "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/cc/aabbcc/600x600bb.jpg";
+        let up_1400 = upscale_apple_artwork_url_for_lyrics(base_600, 1400);
+        assert_eq!(
+            up_1400,
+            "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/cc/aabbcc/1400x1400bb.jpg"
+        );
+        assert_eq!(
+            artwork_canonical_stem(base_600),
+            artwork_canonical_stem(&up_1400),
+            "upscaled Apple CDN URL must share canonical stem for in-place hero_cache upgrade"
+        );
+
+        assert_eq!(
+            upscale_apple_artwork_url_for_lyrics(
+                "https://is2-ssl.mzstatic.com/image/thumb/Music115/v4/11/22/33/480x480bb.jpg",
+                1200
+            ),
+            "https://is2-ssl.mzstatic.com/image/thumb/Music115/v4/11/22/33/1200x1200bb.jpg"
+        );
+        assert_eq!(
+            upscale_apple_artwork_url_for_lyrics(
+                "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/300x300cc.jpg",
+                1400
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/1400x1400cc.jpg"
+        );
+        assert_eq!(
+            upscale_apple_artwork_url_for_lyrics(
+                "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/600x600sr.webp",
+                1400
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/1400x1400sr.webp"
+        );
+        assert_eq!(
+            upscale_apple_artwork_url_for_lyrics(
+                "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/{w}x{h}bb.jpg",
+                1400
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/1400x1400bb.jpg"
+        );
+        assert_eq!(
+            upscale_apple_artwork_url_for_lyrics(
+                "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/{w}x{h}{c}.{f}",
+                1200
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/1200x1200bb.jpg"
+        );
+        // Never downgrade an already higher-resolution URL
+        let already_hi = "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/2000x2000bb.jpg";
+        assert_eq!(upscale_apple_artwork_url_for_lyrics(already_hi, 1400), already_hi);
+
+        // Signed / generated / non-Apple URLs MUST stay strictly untouched
+        for untouched in [
+            "https://is1-ssl.mzstatic.com/image/thumb/Features126/v4/aa/bb/gen/1200x1200AM.SCM01.jpg?c1=abc&t=123",
+            "https://is1-ssl.mzstatic.com/image/thumb/Features126/v4/aa/bb/gen/600x600bb.jpg",
+            "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/600x600bb.jpg?sig=deadbeef",
+            "smtc://track-42",
+            "file:///C:/Music/cover.jpg",
+            "http://192.168.1.50:5000/music/600x600bb.jpg",
+            "https://p1.music.126.net/abc/600x600bb.jpg",
+            "https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg",
+            "https://i0.hdslb.com/bfs/archive/600x600bb.jpg",
+            "https://i.scdn.co/image/ab67616d0000b273abcdef",
+        ] {
+            assert_eq!(
+                upscale_apple_artwork_url_for_lyrics(untouched, 1400),
+                untouched,
+                "URL must remain untouched: {untouched}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_artist_artwork_template_and_fill_artwork_template_preserve_crop_tokens() {
+        assert_eq!(
+            format_artist_artwork_template(
+                "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/cc/file.png/{w}x{h}{c}.{f}",
+                600
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/cc/file.png/600x600cc.jpg"
+        );
+        // Missing crop token on mzstatic template gets `cc` injected so Apple CDN never returns HTTP 400
+        assert_eq!(
+            format_artist_artwork_template(
+                "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/cc/file.png/{w}x{h}.{f}",
+                600
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/cc/file.png/600x600cc.jpg"
+        );
+        // Explicit Apple crop tokens next to `{w}x{h}` must be preserved verbatim
+        for crop in ["cc", "bb", "sr", "ac", "bf", "mv"] {
+            let tpl = format!(
+                "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/file.png/{{w}}x{{h}}{crop}.{{f}}"
+            );
+            let expected = format!(
+                "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/aa/bb/file.png/600x600{crop}.jpg"
+            );
+            assert_eq!(
+                format_artist_artwork_template(&tpl, 600),
+                expected,
+                "explicit crop token `{crop}` must be preserved"
+            );
+        }
+        // General `fill_artwork_template` defaults `{c}` to `"bb"` instead of stripping it
+        assert_eq!(
+            fill_artwork_template(
+                "https://is1-ssl.mzstatic.com/image/thumb/Features126/v4/aa/bb/hero.jpg/{w}x{h}{c}.{f}",
+                960,
+                540
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/Features126/v4/aa/bb/hero.jpg/960x540bb.jpg"
+        );
+    }
+
+    #[test]
+    fn extract_artist_avatar_url_follows_three_step_cascade_and_library_catalog() {
+        // 1. Direct `/attributes/artwork/url` has top priority
+        let catalog_direct = json!({
+            "attributes": {
+                "artwork": {
+                    "url": "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/11/direct.png/{w}x{h}{c}.{f}"
+                },
+                "editorialArtwork": {
+                    "storeFlowcase": {
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/22/flow.png/{w}x{h}{c}.{f}"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_artist_avatar_url(&catalog_direct, Some("https://fallback/600x600bb.jpg"), 600).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages116/v4/11/direct.png/600x600cc.jpg")
+        );
+
+        // 1b. Library artist -> `/relationships/catalog/data/0/attributes/artwork/url`
+        let lib_direct = json!({
+            "id": "r.abc123",
+            "type": "library-artists",
+            "attributes": { "name": "Jay Chou" },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "300117743",
+                        "type": "artists",
+                        "attributes": {
+                            "artwork": {
+                                "url": "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages/v4/lib/art.png/{w}x{h}bb.jpg"
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        assert_eq!(
+            extract_artist_avatar_url(&lib_direct, Some("https://fallback/600x600bb.jpg"), 600).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages/v4/lib/art.png/600x600bb.jpg")
+        );
+
+        // 2. No direct artwork -> editorialArtwork prefers portrait/avatar slots in priority order
+        let ed_priority = json!({
+            "attributes": {
+                "editorialArtwork": {
+                    "staticDetailTall": {
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/ed/tall.png/{w}x{h}{c}.{f}"
+                    },
+                    "subscriptionHero": {
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/ed/subhero.png/{w}x{h}{c}.{f}"
+                    },
+                    "bannerUber": {
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/ed/uber.png/{w}x{h}{c}.{f}"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_artist_avatar_url(&ed_priority, Some("https://fallback/600x600bb.jpg"), 600).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/ed/subhero.png/600x600cc.jpg")
+        );
+
+        // 2b. Unlisted editorialArtwork slot fallback
+        let ed_other = json!({
+            "attributes": {
+                "editorialArtwork": {
+                    "storeFlowcase": { "url": "   " },
+                    "customArtistPortrait": {
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/ed/custom.png/{w}x{h}sr.{f}"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_artist_avatar_url(&ed_other, Some("https://fallback/600x600bb.jpg"), 500).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/ed/custom.png/500x500sr.jpg")
+        );
+
+        // 2c. Library artist -> `/relationships/catalog/data/0/attributes/editorialArtwork`
+        let lib_ed = json!({
+            "type": "library-artists",
+            "attributes": { "name": "Eason Chan" },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "attributes": {
+                            "editorialArtwork": {
+                                "storeFlowcase": {
+                                    "url": "https://is1-ssl.mzstatic.com/image/thumb/ed/libflow.png/{w}x{h}{c}.{f}"
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        assert_eq!(
+            extract_artist_avatar_url(&lib_ed, Some("https://fallback/600x600bb.jpg"), 600).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/ed/libflow.png/600x600cc.jpg")
+        );
+
+        // 3. Fallback album artwork when artist has neither artwork nor editorialArtwork
+        let empty_artist = json!({ "attributes": { "name": "Indie Artist" } });
+        assert_eq!(
+            extract_artist_avatar_url(
+                &empty_artist,
+                Some("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/alb/600x600bb.jpg"),
+                600
+            )
+            .as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/alb/600x600bb.jpg")
+        );
+        assert_eq!(
+            extract_artist_avatar_url(
+                &empty_artist,
+                Some("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/alb/{w}x{h}bb.jpg"),
+                600
+            )
+            .as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/alb/600x600bb.jpg")
+        );
+        assert_eq!(extract_artist_avatar_url(&empty_artist, Some("  "), 600), None);
+        assert_eq!(extract_artist_avatar_url(&empty_artist, None, 600), None);
+    }
+
+    #[test]
+    fn artist_resolve_query_chain_preserves_exact_names_without_blind_truncation() {
+        for exact_single in [
+            "Tyler, The Creator",
+            "AC/DC",
+            "Simon & Garfunkel",
+            "Earth, Wind & Fire",
+            "Above & Beyond",
+            "费玉清",
+            "Ty Dolla $ign",
+            "Bruno Mars",
+        ] {
+            assert_eq!(
+                artist_resolve_query_chain(exact_single),
+                vec![exact_single.to_string()],
+                "single artist must not be truncated on ',', '&', or '/': {exact_single}"
+            );
+        }
+        // Unsplit multi-artist input still tries exact first, then falls back to primary artist
+        assert_eq!(
+            artist_resolve_query_chain("周杰伦 & 费玉清"),
+            vec!["周杰伦 & 费玉清".to_string(), "周杰伦".to_string()]
+        );
+        assert!(artist_resolve_query_chain("   ").is_empty());
+    }
+
+    #[test]
+    fn select_best_resolved_artist_candidate_prefers_exact_match_over_tribute_or_cover() {
+        // SZA: exact match at index 2 must beat parenthetical tribute & tribute band at indices 0-1
+        let sza_results = vec![
+            json!({ "id": "10", "attributes": { "name": "SZA (Tribute)" } }),
+            json!({ "id": "11", "attributes": { "name": "SZA Tribute Band" } }),
+            json!({ "id": "605800394", "attributes": { "name": "SZA" } }),
+        ];
+        let picked = select_best_resolved_artist_candidate(&sza_results, "sza").expect("sza");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("605800394"));
+
+        // Aimer: exact match must beat "Aimer (Cover)" (parenthetical-stripping would have misfired!)
+        let aimer_results = vec![
+            json!({ "id": "20", "attributes": { "name": "Aimer (Cover)" } }),
+            json!({ "id": "457799732", "attributes": { "name": "Aimer" } }),
+        ];
+        let picked = select_best_resolved_artist_candidate(&aimer_results, "Aimer").expect("aimer");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("457799732"));
+
+        // 费玉清: exact match at index 2 beats cover/compilation artists
+        let fyq_results = vec![
+            json!({ "id": "30", "attributes": { "name": "费玉清精选" } }),
+            json!({ "id": "31", "attributes": { "name": "费玉清 (翻唱)" } }),
+            json!({ "id": "40407368", "attributes": { "name": "费玉清" } }),
+        ];
+        let picked = select_best_resolved_artist_candidate(&fyq_results, "费玉清").expect("fyq");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("40407368"));
+
+        // Ty Dolla $ign: exact match with symbol beats tribute
+        let ty_results = vec![
+            json!({ "id": "40", "attributes": { "name": "Ty Dolla Sign Tribute" } }),
+            json!({ "id": "41", "attributes": { "name": "Ty Dolla $ign" } }),
+        ];
+        let picked =
+            select_best_resolved_artist_candidate(&ty_results, "Ty Dolla $ign").expect("ty");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("41"));
+
+        // Tyler, The Creator: exact match beats bare "Tyler"
+        let tyler_results = vec![
+            json!({ "id": "50", "attributes": { "name": "Tyler" } }),
+            json!({ "id": "420368335", "attributes": { "name": "Tyler, The Creator" } }),
+        ];
+        let picked = select_best_resolved_artist_candidate(&tyler_results, "Tyler, The Creator")
+            .expect("tyler");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("420368335"));
+
+        // Unicode case-insensitive exact match (ROSÉ vs rosé)
+        let rose_results = vec![
+            json!({ "id": "60", "attributes": { "name": "ROSÉ Piano Cover" } }),
+            json!({ "id": "61", "attributes": { "name": "ROSÉ" } }),
+        ];
+        let picked = select_best_resolved_artist_candidate(&rose_results, "rosé").expect("rose");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("61"));
+
+        // Tier 3 alias match: "周杰伦 (Jay Chou)" beats "周杰伦 (翻唱)"
+        let alias_results = vec![
+            json!({ "id": "70", "attributes": { "name": "周杰伦 (翻唱)" } }),
+            json!({ "id": "300117743", "attributes": { "name": "周杰伦 (Jay Chou)" } }),
+        ];
+        let picked = select_best_resolved_artist_candidate(&alias_results, "周杰伦").expect("jay");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("300117743"));
+
+        // Tier 4 cross-language fallback skips cover artists when real localized artist is present
+        let xlang_results = vec![
+            json!({ "id": "80", "attributes": { "name": "Jay Chou Piano Cover" } }),
+            json!({ "id": "300117743", "attributes": { "name": "周杰伦" } }),
+        ];
+        let picked =
+            select_best_resolved_artist_candidate(&xlang_results, "Jay Chou").expect("xlang");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("300117743"));
+
+        // Explicit tribute query still resolves tribute artist cleanly
+        let tribute_only = vec![
+            json!({ "id": "90", "attributes": { "name": "Vitamin String Quartet Tribute" } }),
+        ];
+        let picked =
+            select_best_resolved_artist_candidate(&tribute_only, "Vitamin String Quartet Tribute")
+                .expect("explicit tribute");
+        assert_eq!(picked.get("id").and_then(Value::as_str), Some("90"));
+    }
+
+    #[test]
+    fn utf8_prefix_checks_and_file_artwork_path_preserve_hash_without_panicking() {
+        // Bug B-2: `#` inside `MC#` must NOT be truncated as a URL fragment
+        let raw_hash_url = "file:///E:/E_全部媒体/OLD_G/G/MC#/osu!/Songs/bg.jpg";
+        let parsed = parse_file_artwork_path(raw_hash_url).expect("file artwork path with #");
+        assert_eq!(
+            parsed,
+            std::path::PathBuf::from(r"E:\E_全部媒体\OLD_G\G\MC#\osu!\Songs\bg.jpg")
+        );
+
+        // Already percent-encoded `#` (`%23`) continues to decode cleanly
+        let encoded_hash_url = "file:///E:/E_%E5%85%A8%E9%83%A8%E5%AA%92%E4%BD%93/OLD_G/G/MC%23/osu!/Songs/bg.jpg";
+        assert_eq!(
+            parse_file_artwork_path(encoded_hash_url),
+            Some(std::path::PathBuf::from(
+                r"E:\E_全部媒体\OLD_G\G\MC#\osu!\Songs\bg.jpg"
+            ))
+        );
+
+        // Multi-byte UTF-8 strings straddling byte index 7 must NEVER panic
+        let boundary_cjk = r"E:\E_全部媒体\cover.jpg";
+        let short_cjk = "全部媒体测试";
+        assert_eq!(parse_file_artwork_path(boundary_cjk), None);
+        assert_eq!(parse_file_artwork_path(short_cjk), None);
+        assert_eq!(normalize_artwork_fetch_url(boundary_cjk), boundary_cjk);
+        assert_eq!(normalize_artwork_fetch_url(short_cjk), short_cjk);
+        assert_eq!(
+            normalize_artwork_fetch_url("HTTP://i0.hdslb.com/bfs/archive/abc.jpg"),
+            "https://i0.hdslb.com/bfs/archive/abc.jpg"
+        );
+        assert_eq!(
+            normalize_user_token("全部媒体测试; media-user-token=TokenVal123=="),
+            "TokenVal123=="
+        );
+        assert_eq!(
+            normalize_user_token("COOKIE: media-user-token=TokenVal456=="),
+            "TokenVal456=="
         );
     }
 }

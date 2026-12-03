@@ -392,7 +392,11 @@ pub fn parse_apple_music_package_version(package_full_name: &str) -> Option<Quad
     if trimmed.len() <= APPLE_MUSIC_PKG_PREFIX.len() {
         return None;
     }
-    if !trimmed[..APPLE_MUSIC_PKG_PREFIX.len()].eq_ignore_ascii_case(APPLE_MUSIC_PKG_PREFIX) {
+    if !trimmed
+        .as_bytes()
+        .get(..APPLE_MUSIC_PKG_PREFIX.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(APPLE_MUSIC_PKG_PREFIX.as_bytes()))
+    {
         return None;
     }
     let rest = &trimmed[APPLE_MUSIC_PKG_PREFIX.len()..];
@@ -1441,6 +1445,21 @@ mod tests {
         );
         assert_eq!(
             parse_apple_music_package_version("Microsoft.WindowsStore_22401.1401.1.0_x64"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_apple_music_package_version_never_panics_on_cjk_straddling_prefix_len() {
+        // 8 CJK chars = 24 bytes: byte 23 (`APPLE_MUSIC_PKG_PREFIX.len()`) falls inside char #8.
+        let cjk_dir = "全部媒体测试目录_1.1792.39942.0";
+        assert!(cjk_dir.len() > APPLE_MUSIC_PKG_PREFIX.len());
+        assert!(!cjk_dir.is_char_boundary(APPLE_MUSIC_PKG_PREFIX.len()));
+        assert_eq!(parse_apple_music_package_version(cjk_dir), None);
+        assert_eq!(
+            extract_package_version_from_path(Path::new(
+                r"C:\Program Files\全部媒体测试目录_1.1792.39942.0\AMPLibraryAgent.exe"
+            )),
             None
         );
     }

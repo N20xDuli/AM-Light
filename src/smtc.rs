@@ -245,6 +245,61 @@ pub fn compute_timeline_should_update(
     }
 }
 
+/// Computes and latches the frozen playhead position when transitioning `Playing -> Paused`.
+/// Uses the calibrated playhead anchor when available and within `2.2s` of `raw_sec`, otherwise
+/// falls back cleanly to `raw_sec`.
+#[inline]
+pub(crate) fn latch_smtc_pause_position(
+    has_cal: bool,
+    cal_base_sec: f64,
+    cal_anchor_inst: Option<Instant>,
+    raw_sec: f64,
+    paused_pos_sec: &mut Option<f64>,
+    cal_trusted: &mut bool,
+    synthetic_timeline_id: &mut i64,
+) -> f64 {
+    let frozen = if has_cal {
+        cal_anchor_inst
+            .map(|t0| cal_base_sec + t0.elapsed().as_secs_f64())
+            .filter(|&pred| (pred - raw_sec).abs() <= 2.2)
+            .unwrap_or(raw_sec)
+    } else {
+        raw_sec
+    };
+    *paused_pos_sec = Some(frozen);
+    *cal_trusted = false;
+    *synthetic_timeline_id = synthetic_timeline_id.wrapping_add(1);
+    frozen
+}
+
+/// Resolves the paused SMTC playhead position from a latched `paused_pos_sec` without gating on
+/// `cal_trusted` (which is intentionally cleared upon pause). Preserves `paused_pos_sec` across
+/// delayed paused timeline updates unless raw Windows SMTC ticks jump by `> 2.2s` (genuine
+/// external seek in the official app), in which case `paused_pos_sec` is updated to `raw_sec`.
+///
+/// Returns `Some((resolved_pos_sec, synthetic_timeline_id, jumped))` when a paused latch applies.
+#[inline]
+pub(crate) fn resolve_paused_smtc_position(
+    paused_pos_sec: &mut Option<f64>,
+    has_cal: &mut bool,
+    cal_trusted: &mut bool,
+    cal_anchor_inst: &mut Option<Instant>,
+    synthetic_timeline_id: &mut i64,
+    raw_sec: f64,
+) -> Option<(f64, i64, bool)> {
+    let pp = (*paused_pos_sec)?;
+    if (pp - raw_sec).abs() > 2.2 {
+        *paused_pos_sec = Some(raw_sec);
+        *has_cal = false;
+        *cal_trusted = false;
+        *cal_anchor_inst = None;
+        *synthetic_timeline_id = synthetic_timeline_id.wrapping_add(1);
+        Some((raw_sec, *synthetic_timeline_id, true))
+    } else {
+        Some((pp, *synthetic_timeline_id, false))
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
@@ -423,7 +478,8 @@ mod win {
         let raw_ticks = (pos - start).max(0);
         let is_whole_second = (raw_ticks % TICKS_PER_SEC) == 0;
 
-        if let Ok(mut tr) = tracker_mtx().lock() {
+        if let Ok(mut tr_guard) = tracker_mtx().lock() {
+            let tr = &mut *tr_guard;
             if is_whole_second {
                 if is_playing
                     && tr.was_playing
@@ -461,21 +517,43 @@ mod win {
                     tr.paused_pos_sec = None;
                     tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
                 } else if !is_playing && tr.was_playing {
-                    let frozen = if tr.has_cal && tr.cal_trusted {
-                        tr.cal_anchor_inst
-                            .map(|t0| tr.cal_base_sec + t0.elapsed().as_secs_f64())
-                            .unwrap_or((raw_ticks as f64) / (TICKS_PER_SEC as f64))
-                    } else {
-                        (raw_ticks as f64) / (TICKS_PER_SEC as f64)
-                    };
-                    tr.paused_pos_sec = Some(frozen);
-                    tr.cal_trusted = false;
-                    tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
+                    let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
+                    let _ = latch_smtc_pause_position(
+                        tr.has_cal,
+                        tr.cal_base_sec,
+                        tr.cal_anchor_inst,
+                        raw_sec,
+                        &mut tr.paused_pos_sec,
+                        &mut tr.cal_trusted,
+                        &mut tr.synthetic_timeline_id,
+                    );
+                } else if !is_playing {
+                    let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
+                    let _ = resolve_paused_smtc_position(
+                        &mut tr.paused_pos_sec,
+                        &mut tr.has_cal,
+                        &mut tr.cal_trusted,
+                        &mut tr.cal_anchor_inst,
+                        &mut tr.synthetic_timeline_id,
+                        raw_sec,
+                    );
                 }
             } else {
+                let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
                 tr.has_cal = false;
                 tr.cal_trusted = false;
-                tr.paused_pos_sec = None;
+                if is_playing {
+                    tr.paused_pos_sec = None;
+                } else {
+                    let _ = resolve_paused_smtc_position(
+                        &mut tr.paused_pos_sec,
+                        &mut tr.has_cal,
+                        &mut tr.cal_trusted,
+                        &mut tr.cal_anchor_inst,
+                        &mut tr.synthetic_timeline_id,
+                        raw_sec,
+                    );
+                }
             }
             tr.prev_raw_ticks = raw_ticks;
             tr.was_playing = is_playing;
@@ -876,7 +954,8 @@ mod win {
                     let mut out_univ = tl_univ;
                     let mut out_cal = !is_whole_second;
 
-                    if let Ok(mut tr) = tracker_mtx().lock() {
+                    if let Ok(mut tr_guard) = tracker_mtx().lock() {
+                        let tr = &mut *tr_guard;
                         let new_tkey = format!("{title}\x1f{artist}\x1f{album}");
                         if !title.is_empty() && tr.track_key != new_tkey {
                             if !tr.track_key.is_empty() {
@@ -902,57 +981,80 @@ mod win {
                                 tr.prev_song_timeline_univ = 0;
                             }
                             let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
-                            let mut cal_fresh = tr.has_cal
-                                && tr.cal_trusted
-                                && tr.cal_anchor_inst.is_some();
-                            if cal_fresh && !is_playing {
-                                cal_fresh = tr
-                                    .cal_anchor_inst
-                                    .is_some_and(|t0| t0.elapsed() < Duration::from_secs(5));
-                            }
-                            if cal_fresh {
-                                let cand_cal = if is_playing {
-                                    tr.cal_base_sec
+                            if !is_playing {
+                                if tr.paused_pos_sec.is_none() && tr.was_playing && tr.has_cal {
+                                    let _ = latch_smtc_pause_position(
+                                        tr.has_cal,
+                                        tr.cal_base_sec,
+                                        tr.cal_anchor_inst,
+                                        raw_sec,
+                                        &mut tr.paused_pos_sec,
+                                        &mut tr.cal_trusted,
+                                        &mut tr.synthetic_timeline_id,
+                                    );
+                                }
+                                if let Some((paused_pos, synth_id, jumped)) =
+                                    resolve_paused_smtc_position(
+                                        &mut tr.paused_pos_sec,
+                                        &mut tr.has_cal,
+                                        &mut tr.cal_trusted,
+                                        &mut tr.cal_anchor_inst,
+                                        &mut tr.synthetic_timeline_id,
+                                        raw_sec,
+                                    )
+                                {
+                                    out_pos = paused_pos;
+                                    out_univ = synth_id;
+                                    out_cal = !jumped || !is_whole_second;
+                                } else {
+                                    out_univ = tl_univ;
+                                    out_cal = !is_whole_second;
+                                }
+                            } else {
+                                tr.paused_pos_sec = None;
+                                let mut cal_fresh = tr.has_cal
+                                    && tr.cal_trusted
+                                    && tr.cal_anchor_inst.is_some();
+                                if cal_fresh {
+                                    let cand_cal = tr.cal_base_sec
                                         + tr.cal_anchor_inst
                                             .map(|t0| t0.elapsed().as_secs_f64())
-                                            .unwrap_or(0.0)
-                                } else {
-                                    tr.paused_pos_sec.unwrap_or(tr.cal_base_sec)
-                                };
-                                // Invalidate calibration only if a newly updated `tl_univ` diverges >2.2s
-                                if tl_univ != 0
-                                    && tr.prev_raw_ticks != raw_ticks
-                                    && (cand_cal - raw_sec).abs() > 2.2
-                                {
-                                    tr.has_cal = false;
-                                    tr.cal_trusted = false;
-                                    tr.cal_anchor_inst = None;
-                                    cal_fresh = false;
-                                } else {
-                                    out_pos = cand_cal;
-                                }
-                            }
-
-                            if cal_fresh {
-                                out_univ = tr.synthetic_timeline_id;
-                                out_cal = tr.cal_trusted;
-                            } else {
-                                if is_playing && tl_univ > 100_000_000_000_000_000 {
-                                    let unix_100ns = (std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_nanos()
-                                        / 100)
-                                        as i64;
-                                    let now_univ = unix_100ns + 116_444_736_000_000_000i64;
-                                    let elapsed_sec = ((now_univ - tl_univ).max(0) as f64)
-                                        / (TICKS_PER_SEC as f64);
-                                    if elapsed_sec < 1800.0 {
-                                        out_pos += elapsed_sec;
+                                            .unwrap_or(0.0);
+                                    // Invalidate calibration only if a newly updated `tl_univ` diverges >2.2s
+                                    if tl_univ != 0
+                                        && tr.prev_raw_ticks != raw_ticks
+                                        && (cand_cal - raw_sec).abs() > 2.2
+                                    {
+                                        tr.has_cal = false;
+                                        tr.cal_trusted = false;
+                                        tr.cal_anchor_inst = None;
+                                        cal_fresh = false;
+                                    } else {
+                                        out_pos = cand_cal;
                                     }
                                 }
-                                out_univ = tl_univ;
-                                out_cal = !is_whole_second;
+
+                                if cal_fresh {
+                                    out_univ = tr.synthetic_timeline_id;
+                                    out_cal = tr.cal_trusted;
+                                } else {
+                                    if tl_univ > 100_000_000_000_000_000 {
+                                        let unix_100ns = (std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_nanos()
+                                            / 100)
+                                            as i64;
+                                        let now_univ = unix_100ns + 116_444_736_000_000_000i64;
+                                        let elapsed_sec = ((now_univ - tl_univ).max(0) as f64)
+                                            / (TICKS_PER_SEC as f64);
+                                        if elapsed_sec < 1800.0 {
+                                            out_pos += elapsed_sec;
+                                        }
+                                    }
+                                    out_univ = tl_univ;
+                                    out_cal = !is_whole_second;
+                                }
                             }
                             tr.was_playing = is_playing;
                             tr.prev_raw_ticks = raw_ticks;
@@ -1524,3 +1626,79 @@ pub use win::{
     get_smtc_state, init_publisher, minimize_official_am, set_publisher_thumbnail_bytes,
     shutdown_publisher, sync_publisher_state,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smtc_pause_latch_preserves_paused_pos_without_cal_trusted_and_accepts_external_seek() {
+        let mut paused_pos_sec: Option<f64> = None;
+        let mut has_cal = true;
+        let mut cal_trusted = true;
+        let mut cal_anchor_inst = Some(Instant::now() - Duration::from_millis(620));
+        let cal_base_sec = 42.15;
+        let mut synth_id: i64 = 1_000_000;
+
+        // 1. Playing -> Paused latches calibrated position (~42.77s) and clears cal_trusted
+        let frozen = latch_smtc_pause_position(
+            has_cal,
+            cal_base_sec,
+            cal_anchor_inst,
+            42.0,
+            &mut paused_pos_sec,
+            &mut cal_trusted,
+            &mut synth_id,
+        );
+        assert!(!cal_trusted, "pause intentionally clears cal_trusted");
+        assert!(frozen >= 42.70 && frozen <= 43.20, "frozen={frozen}");
+        assert_eq!(paused_pos_sec, Some(frozen));
+        assert_eq!(synth_id, 1_000_001);
+
+        // 2. Subsequent paused read with cal_trusted == false and floor-truncated raw 42.0s
+        //    MUST preserve frozen paused_pos_sec instead of snapping backward to 42.0s!
+        let (pos1, id1, jumped1) = resolve_paused_smtc_position(
+            &mut paused_pos_sec,
+            &mut has_cal,
+            &mut cal_trusted,
+            &mut cal_anchor_inst,
+            &mut synth_id,
+            42.0,
+        )
+        .expect("paused latch must remain active");
+        assert!((pos1 - frozen).abs() < 1e-9);
+        assert_eq!(id1, 1_000_001);
+        assert!(!jumped1);
+
+        // 3. Delayed paused timeline tick within <= 2.2s (e.g. 41.0s) still holds frozen position
+        let (pos2, id2, jumped2) = resolve_paused_smtc_position(
+            &mut paused_pos_sec,
+            &mut has_cal,
+            &mut cal_trusted,
+            &mut cal_anchor_inst,
+            &mut synth_id,
+            41.0,
+        )
+        .expect("paused latch must survive <= 2.2s tick lag");
+        assert!((pos2 - frozen).abs() < 1e-9);
+        assert_eq!(id2, 1_000_001);
+        assert!(!jumped2);
+
+        // 4. Genuine external seek (> 2.2s jump to 90.0s) updates paused_pos_sec and bumps synth_id
+        let (pos3, id3, jumped3) = resolve_paused_smtc_position(
+            &mut paused_pos_sec,
+            &mut has_cal,
+            &mut cal_trusted,
+            &mut cal_anchor_inst,
+            &mut synth_id,
+            90.0,
+        )
+        .expect("external seek updates paused latch");
+        assert!((pos3 - 90.0).abs() < 1e-9);
+        assert_eq!(paused_pos_sec, Some(90.0));
+        assert_eq!(id3, 1_000_002);
+        assert!(jumped3);
+        assert!(!has_cal);
+        assert!(cal_anchor_inst.is_none());
+    }
+}

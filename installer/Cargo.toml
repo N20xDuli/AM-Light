@@ -1,6 +1,6 @@
 [package]
 name = "am-light-setup"
-version = "0.2.14"
+version = "0.2.16"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/N20xDuli/AM-Light"

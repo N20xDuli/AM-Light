@@ -2666,43 +2666,70 @@ pub async fn fetch_container_detail(
 }
 
 pub async fn resolve_artist_by_name(name: &str, cookie: Option<&str>) -> Option<(String, String)> {
-    let clean = name
-        .split(&['/', ',', '&', '、', '，'][..])
-        .next()
-        .unwrap_or(name)
-        .trim();
+    let clean = name.trim();
     if clean.is_empty() {
         return None;
     }
-    let json = ne_post_form_json(
-        "https://music.163.com/api/cloudsearch/pc",
-        &[
-            ("s", clean.to_string()),
-            ("type", "100".to_string()),
-            ("limit", "5".to_string()),
-            ("offset", "0".to_string()),
-        ],
-        cookie,
-    )
-    .await
-    .ok()?;
-    let arr = json.pointer("/result/artists").and_then(Value::as_array)?;
-    let want = crate::backends::normalize_match_text(clean);
-    let best = arr
-        .iter()
-        .find(|v| {
-            v.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|nm| crate::backends::normalize_match_text(nm) == want)
-        })
-        .or_else(|| arr.first())?;
-    let id = best.get("id").and_then(Value::as_i64)?.to_string();
-    let nm = best
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or(clean)
-        .to_string();
-    Some((id, nm))
+    let mut queries = vec![clean.to_string()];
+    let parsed = crate::backends::split_artist_names(clean, None);
+    if let Some(first) = parsed.first() {
+        if !first.eq_ignore_ascii_case(clean) {
+            queries.push(first.clone());
+        }
+    }
+    for term in queries {
+        let Ok(json) = ne_post_form_json(
+            "https://music.163.com/api/cloudsearch/pc",
+            &[
+                ("s", term.clone()),
+                ("type", "100".to_string()),
+                ("limit", "10".to_string()),
+                ("offset", "0".to_string()),
+            ],
+            cookie,
+        )
+        .await
+        else {
+            continue;
+        };
+        let Some(arr) = json.pointer("/result/artists").and_then(Value::as_array) else {
+            continue;
+        };
+        if arr.is_empty() {
+            continue;
+        }
+        let want_ed = crate::backends::normalize_edition_preserving_text(&term);
+        let want = crate::backends::normalize_match_text(&term);
+        let best = arr
+            .iter()
+            .find(|v| {
+                v.get("name").and_then(Value::as_str).is_some_and(|nm| {
+                    !want_ed.is_empty()
+                        && crate::backends::normalize_edition_preserving_text(nm) == want_ed
+                })
+            })
+            .or_else(|| {
+                arr.iter().find(|v| {
+                    v.get("name").and_then(Value::as_str).is_some_and(|nm| {
+                        !want.is_empty() && crate::backends::normalize_match_text(nm) == want
+                    })
+                })
+            })
+            .or_else(|| arr.first());
+        let Some(best) = best else {
+            continue;
+        };
+        let Some(id) = best.get("id").and_then(Value::as_i64).map(|i| i.to_string()) else {
+            continue;
+        };
+        let nm = best
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&term)
+            .to_string();
+        return Some((id, nm));
+    }
+    None
 }
 
 pub async fn resolve_album_by_name(

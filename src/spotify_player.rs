@@ -180,6 +180,99 @@ type StatusFingerprint = (
     Option<String>,
 );
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpotifyPauseLatch {
+    pub track_key: String,
+    pub last_playing_pos_sec: Option<f64>,
+    pub latched_paused_pos_sec: Option<f64>,
+}
+
+impl SpotifyPauseLatch {
+    pub(crate) fn reset(&mut self) {
+        self.track_key.clear();
+        self.last_playing_pos_sec = None;
+        self.latched_paused_pos_sec = None;
+    }
+
+    #[inline]
+    fn track_identity(state: &SmtcState) -> String {
+        if let Some(id) = state
+            .adam_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("id:{id}");
+        }
+        format!(
+            "meta:{}|{}",
+            state.title.trim().to_ascii_lowercase(),
+            state.artist.trim().to_ascii_lowercase()
+        )
+    }
+
+    /// Latches the last playing extrapolated position on `Playing -> Paused` when Spotify's raw
+    /// paused position lags behind by `<= 2.5s` (instead of dropping `age_ms` and snapping back).
+    /// Clears or updates immediately on track change, playback resume, or genuine seeks (`> 2.5s`
+    /// backward or `> 0.25s` forward while paused).
+    pub(crate) fn apply(&mut self, state: &mut SmtcState) {
+        let tkey = Self::track_identity(state);
+        if tkey != self.track_key {
+            self.track_key = tkey;
+            self.last_playing_pos_sec = None;
+            self.latched_paused_pos_sec = None;
+        }
+
+        let clamp_dur = |p: f64| -> f64 {
+            if state.duration_sec > 0.0 {
+                p.clamp(0.0, state.duration_sec)
+            } else {
+                p.max(0.0)
+            }
+        };
+
+        match state.status.as_str() {
+            "Playing" => {
+                let pos = clamp_dur(state.position_sec);
+                state.position_sec = pos;
+                self.last_playing_pos_sec = Some(pos);
+                self.latched_paused_pos_sec = None;
+            }
+            "Paused" => {
+                let raw_pos = clamp_dur(state.position_sec);
+                if let Some(latched) = self.latched_paused_pos_sec {
+                    let drop = latched - raw_pos;
+                    if (drop >= 0.0 && drop <= 2.5) || (raw_pos > latched && (raw_pos - latched) <= 0.25) {
+                        let held = clamp_dur(latched);
+                        self.latched_paused_pos_sec = Some(held);
+                        state.position_sec = held;
+                    } else {
+                        self.latched_paused_pos_sec = Some(raw_pos);
+                        state.position_sec = raw_pos;
+                    }
+                } else if let Some(prev_play) = self.last_playing_pos_sec.take() {
+                    let drop = prev_play - raw_pos;
+                    if drop > 0.0 && drop <= 2.5 {
+                        let held = clamp_dur(prev_play);
+                        self.latched_paused_pos_sec = Some(held);
+                        state.position_sec = held;
+                    } else {
+                        self.latched_paused_pos_sec = Some(raw_pos);
+                        state.position_sec = raw_pos;
+                    }
+                } else {
+                    self.latched_paused_pos_sec = Some(raw_pos);
+                    state.position_sec = raw_pos;
+                }
+            }
+            _ => {
+                self.last_playing_pos_sec = None;
+                self.latched_paused_pos_sec = None;
+            }
+        }
+    }
+}
+
 struct SpotifyRuntime {
     child: Option<Child>,
     child_pid: Option<u32>,
@@ -192,6 +285,7 @@ struct SpotifyRuntime {
     device_id: Option<String>,
     device_name: Option<String>,
     last_state: SmtcState,
+    pause_latch: SpotifyPauseLatch,
     last_emitted_status_fp: Option<StatusFingerprint>,
     queue: Vec<AgentTrackInput>,
     queue_index: usize,
@@ -212,6 +306,7 @@ impl Default for SpotifyRuntime {
             device_id: None,
             device_name: None,
             last_state: SmtcState::default(),
+            pause_latch: SpotifyPauseLatch::default(),
             last_emitted_status_fp: None,
             queue: Vec::new(),
             queue_index: 0,
@@ -620,6 +715,7 @@ pub fn shutdown() {
         g.device_id = None;
         g.device_name = None;
         g.last_state = SmtcState::default();
+        g.pause_latch.reset();
         g.last_emitted_status_fp = None;
         g.last_error = None;
         SPOTIFY_ACTIVE.store(false, Ordering::Release);
@@ -1024,9 +1120,10 @@ pub async fn poll_and_sync_state() -> Result<SmtcState, String> {
 
     let raw_str = val.as_str().unwrap_or("{}");
     let parsed_json: Value = serde_json::from_str(raw_str).unwrap_or(Value::Null);
-    let poll = parse_media_session_poll_json(&parsed_json, &queue_snapshot, dev_name.as_deref());
+    let mut poll = parse_media_session_poll_json(&parsed_json, &queue_snapshot, dev_name.as_deref());
 
     if let Ok(mut g) = RUNTIME.lock() {
+        g.pause_latch.apply(&mut poll.state);
         g.logged_in = poll.logged_in;
         if let Some(tok) = poll.captured_token {
             g.captured_bearer_token = Some(tok.clone());
@@ -1221,8 +1318,10 @@ pub async fn play_tracks(
 
     tokio::time::sleep(Duration::from_millis(280)).await;
     let polled = poll_and_sync_state().await.unwrap_or_else(|_| get_playback_state());
-    let enriched = enrich_optimistic_state(polled, &target_track);
+    let mut enriched = enrich_optimistic_state(polled, &target_track);
     if let Ok(mut g) = RUNTIME.lock() {
+        g.pause_latch.reset();
+        g.pause_latch.apply(&mut enriched);
         g.last_state = enriched.clone();
     }
     wake_ui();
@@ -1379,7 +1478,10 @@ pub async fn control(
     }
 
     let (port, cached_dev_id) = {
-        let g = RUNTIME.lock().map_err(|_| "Spotify 运行时锁异常".to_string())?;
+        let mut g = RUNTIME.lock().map_err(|_| "Spotify 运行时锁异常".to_string())?;
+        if matches!(act.as_str(), "seek" | "next" | "prev" | "previous" | "stop") {
+            g.pause_latch.reset();
+        }
         (g.cdp_port, g.device_id.clone())
     };
     if port == 0 {
@@ -2013,5 +2115,65 @@ mod tests {
             pick_preferred_connect_device(&devices),
             Some(("d2".to_string(), "Web Player (Edge)".to_string()))
         );
+    }
+
+    #[test]
+    fn pause_latch_holds_extrapolated_position_and_clears_on_seek_resume_or_track_change() {
+        let mut latch = SpotifyPauseLatch::default();
+        let make_state = |id: &str, status: &str, pos: f64| SmtcState {
+            active: true,
+            title: format!("Track {id}"),
+            artist: "Artist".to_string(),
+            status: status.to_string(),
+            position_sec: pos,
+            duration_sec: 210.0,
+            adam_id: Some(id.to_string()),
+            backend_mode: "spotify".to_string(),
+            ..SmtcState::default()
+        };
+
+        // 1. Playing poll extrapolated to 42.8s (e.g. raw_pos 41.0 + 1800ms age_ms)
+        let mut s_play = make_state("sp:aaa", "Playing", 42.8);
+        latch.apply(&mut s_play);
+        assert!((s_play.position_sec - 42.8).abs() < 1e-9);
+
+        // 2. Playing -> Paused where raw API position dropped age_ms back to 41.0s (lag 1.8s <= 2.5s)
+        let mut s_pause1 = make_state("sp:aaa", "Paused", 41.0);
+        latch.apply(&mut s_pause1);
+        assert!(
+            (s_pause1.position_sec - 42.8).abs() < 1e-9,
+            "Playing -> Paused with <= 2.5s raw lag must latch 42.8s, got {}",
+            s_pause1.position_sec
+        );
+
+        // 3. Subsequent paused polls with lagged 41.0s or tiny +0.15s jitter hold 42.8s
+        let mut s_pause2 = make_state("sp:aaa", "Paused", 41.0);
+        latch.apply(&mut s_pause2);
+        assert!((s_pause2.position_sec - 42.8).abs() < 1e-9);
+
+        let mut s_pause_jit = make_state("sp:aaa", "Paused", 42.95);
+        latch.apply(&mut s_pause_jit);
+        assert!((s_pause_jit.position_sec - 42.8).abs() < 1e-9);
+
+        // 4. Genuine external backward seek (> 2.5s) updates cleanly
+        let mut s_seek_back = make_state("sp:aaa", "Paused", 20.0);
+        latch.apply(&mut s_seek_back);
+        assert!((s_seek_back.position_sec - 20.0).abs() < 1e-9);
+
+        // 5. Genuine forward seek while paused (> 0.25s) updates cleanly
+        let mut s_seek_fwd = make_state("sp:aaa", "Paused", 60.0);
+        latch.apply(&mut s_seek_fwd);
+        assert!((s_seek_fwd.position_sec - 60.0).abs() < 1e-9);
+
+        // 6. Track change clears latch immediately even if new track starts at 0.5s
+        let mut s_new_track = make_state("sp:bbb", "Paused", 0.5);
+        latch.apply(&mut s_new_track);
+        assert!((s_new_track.position_sec - 0.5).abs() < 1e-9);
+
+        // 7. Resume clears latched_paused_pos_sec
+        let mut s_resume = make_state("sp:bbb", "Playing", 1.2);
+        latch.apply(&mut s_resume);
+        assert!((s_resume.position_sec - 1.2).abs() < 1e-9);
+        assert!(latch.latched_paused_pos_sec.is_none());
     }
 }

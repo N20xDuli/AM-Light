@@ -1429,55 +1429,83 @@ pub async fn fetch_container_detail(
 }
 
 pub async fn resolve_artist_by_name(name: &str, cookie: Option<&str>) -> Option<(String, String)> {
-    let clean = name
-        .split(&['/', ',', '&', '、', '，'][..])
-        .next()
-        .unwrap_or(name)
-        .trim();
+    let clean = name.trim();
     if clean.is_empty() {
         return None;
     }
-    let payload = json!({
-        "search": {
-            "module": "music.search.SearchCgiService",
-            "method": "DoSearchForQQMusicDesktop",
-            "param": {
-                "query": clean,
-                "page_num": 1,
-                "num_per_page": 6,
-                "search_type": 1
-            }
+    let mut queries = vec![clean.to_string()];
+    let parsed = crate::backends::split_artist_names(clean, None);
+    if let Some(first) = parsed.first() {
+        if !first.eq_ignore_ascii_case(clean) {
+            queries.push(first.clone());
         }
-    });
-    let json = qq_musicu(payload, cookie).await.ok()?;
-    let arr = json.pointer("/search/data/body/singer/list").and_then(Value::as_array)?;
-    let want = crate::backends::normalize_match_text(clean);
-    let best = arr
-        .iter()
-        .find(|v| {
+    }
+    for term in queries {
+        let payload = json!({
+            "search": {
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": {
+                    "query": term,
+                    "page_num": 1,
+                    "num_per_page": 10,
+                    "search_type": 1
+                }
+            }
+        });
+        let Ok(json) = qq_musicu(payload, cookie).await else {
+            continue;
+        };
+        let Some(arr) = json
+            .pointer("/search/data/body/singer/list")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        if arr.is_empty() {
+            continue;
+        }
+        let want_ed = crate::backends::normalize_edition_preserving_text(&term);
+        let want = crate::backends::normalize_match_text(&term);
+        fn singer_name_of(v: &Value) -> Option<&str> {
             v.get("singerName")
                 .or_else(|| v.get("singer_name"))
                 .and_then(Value::as_str)
-                .is_some_and(|nm| crate::backends::normalize_match_text(nm) == want)
-        })
-        .or_else(|| arr.first())?;
-    let mid = best
-        .get("singerMID")
-        .or_else(|| best.get("singerMid"))
-        .or_else(|| best.get("singer_mid"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    if mid.is_empty() {
-        return None;
+        }
+        let best = arr
+            .iter()
+            .find(|v| {
+                singer_name_of(v).is_some_and(|nm| {
+                    !want_ed.is_empty()
+                        && crate::backends::normalize_edition_preserving_text(nm) == want_ed
+                })
+            })
+            .or_else(|| {
+                arr.iter().find(|v| {
+                    singer_name_of(v).is_some_and(|nm| {
+                        !want.is_empty() && crate::backends::normalize_match_text(nm) == want
+                    })
+                })
+            })
+            .or_else(|| arr.first());
+        let Some(best) = best else {
+            continue;
+        };
+        let Some(mid) = best
+            .get("singerMID")
+            .or_else(|| best.get("singerMid"))
+            .or_else(|| best.get("singer_mid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let nm = singer_name_of(best).unwrap_or(&term).to_string();
+        return Some((mid, nm));
     }
-    let nm = best
-        .get("singerName")
-        .or_else(|| best.get("singer_name"))
-        .and_then(Value::as_str)
-        .unwrap_or(clean)
-        .to_string();
-    Some((mid, nm))
+    None
 }
 
 pub async fn resolve_album_by_name(

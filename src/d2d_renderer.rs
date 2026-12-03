@@ -461,14 +461,20 @@ struct FontKey {
     lyrics_cjk: bool,
 }
 
+/// Maximum WIC decode pixel ceiling for uncompressed Lyrics page hero artwork (`1400×1400`).
+/// Regular hero slots (`ArtworkSizeTier::Hero`) stay at `720×720` (`512` in aggressive mode).
+pub const MAX_UNCOMPRESSED_HERO_DECODE_DIM: u32 = 1400;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtworkSizeTier {
     /// Small list rows (42–48 DIP), sidebar (24 DIP), and queue rows (42 DIP) -> 128×128
     SmallThumb,
     /// Editorial shelves and album/playlist grid cards -> 384×384 (256 in aggressive mode)
     Card,
-    /// Detail header hero, Lyrics full cover, and Cover Flow center -> 720×720 (512 in aggressive mode)
+    /// Detail header hero, standard Lyrics cover, and Cover Flow center -> 720×720 (512 in aggressive mode)
     Hero,
+    /// Uncompressed Lyrics page hero cover -> up to 1400×1400
+    LyricsUncompressed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -691,6 +697,8 @@ pub struct CachedArtwork {
     pub brush: ID2D1BitmapBrush1,
     pub width: u32,
     pub height: u32,
+    /// Cached `width.max(height)` decoded dimension used for resolution-upgrade checks and no-downgrade guards.
+    pub decoded_max_dim: u32,
     pub palette: [Color; 4],
     /// `Some(Instant)` ONLY when this artwork stem was seen for the very first time (smooth 180ms fade-in);
     /// `None` when upgraded or already cached so re-renders NEVER flash black!
@@ -1147,19 +1155,19 @@ struct CachedShadowPair {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct GlassAnimState {
-    hover_t: f32,
-    hover_target: f32,
-    press_t: f32,
-    press_target: f32,
-    scale: f32,
-    scale_vel: f32,
-    scale_target: f32,
-    caustic_x: f32,
-    caustic_y: f32,
-    caustic_target_x: f32,
-    caustic_target_y: f32,
-    last_frame: u64,
+pub(crate) struct GlassAnimState {
+    pub(crate) hover_t: f32,
+    pub(crate) hover_target: f32,
+    pub(crate) press_t: f32,
+    pub(crate) press_target: f32,
+    pub(crate) scale: f32,
+    pub(crate) scale_vel: f32,
+    pub(crate) scale_target: f32,
+    pub(crate) caustic_x: f32,
+    pub(crate) caustic_y: f32,
+    pub(crate) caustic_target_x: f32,
+    pub(crate) caustic_target_y: f32,
+    pub(crate) last_frame: u64,
 }
 
 pub struct D2DRenderer {
@@ -1414,6 +1422,20 @@ fn mat3x2_bytes(m: Matrix3x2) -> [u8; 24] {
     b
 }
 
+/// Composes two Direct2D row-vector affine matrices (`local * parent`), applying `local` first
+/// and then `parent`.
+#[inline]
+fn mat3x2_mul(local: &Matrix3x2, parent: &Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: local.M11 * parent.M11 + local.M12 * parent.M21,
+        M12: local.M11 * parent.M12 + local.M12 * parent.M22,
+        M21: local.M21 * parent.M11 + local.M22 * parent.M21,
+        M22: local.M21 * parent.M12 + local.M22 * parent.M22,
+        M31: local.M31 * parent.M11 + local.M32 * parent.M21 + parent.M31,
+        M32: local.M31 * parent.M12 + local.M32 * parent.M22 + parent.M32,
+    }
+}
+
 #[inline]
 fn vec4_bytes(v: [f32; 4]) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -1463,6 +1485,66 @@ fn glass_anim_key(r: RectF) -> u64 {
     let bw = (r.w / 8.0).round() as i32 as u64 & 0xFFFF;
     let bh = (r.h / 8.0).round() as i32 as u64 & 0xFFFF;
     (bx << 48) | (by << 32) | (bw << 16) | bh
+}
+
+/// Steps one Liquid Glass hover/press/caustic spring state across `dt` seconds.
+///
+/// - When `!dt.is_finite() || dt >= 0.5` (e.g. `reduce_motion = true` passing `1.0`), snaps all
+///   fields directly to their targets with `scale_vel = 0.0`.
+/// - Otherwise clamps `dt_total` to `[0.001, 0.05]` and sub-steps the stiff underdamped elastic
+///   `scale` spring (`omega = 24 rad/s`, `k = 576.0`, `zeta = 0.72`, `c = 34.56`) at `<= 4ms`
+///   per substep so 24 Hz playback or frame-time spikes never cross Euler's stability boundary.
+pub(crate) fn step_glass_spring_state(st: &mut GlassAnimState, dt: f32) {
+    if !dt.is_finite() || dt >= 0.5 {
+        st.hover_t = st.hover_target;
+        st.press_t = st.press_target;
+        st.scale = st.scale_target;
+        st.scale_vel = 0.0;
+        st.caustic_x = st.caustic_target_x;
+        st.caustic_y = st.caustic_target_y;
+        return;
+    }
+
+    let dt_total = dt.clamp(0.001, 0.05);
+    let a_h = 1.0 - (-18.0 * dt_total).exp();
+    let a_p = 1.0 - (-26.0 * dt_total).exp();
+    let a_c = 1.0 - (-22.0 * dt_total).exp();
+
+    st.hover_t += (st.hover_target - st.hover_t) * a_h;
+    if (st.hover_target - st.hover_t).abs() < 0.001 {
+        st.hover_t = st.hover_target;
+    }
+    st.press_t += (st.press_target - st.press_t) * a_p;
+    if (st.press_target - st.press_t).abs() < 0.001 {
+        st.press_t = st.press_target;
+    }
+
+    // Crisp underdamped elastic spring (omega = 24 rad/s, zeta = 0.72) for tactile Apple bounce,
+    // sub-stepped at <= 4ms (matching Spring1D::step) to remain unconditionally stable at 20..240 Hz.
+    let steps = ((dt_total / 0.004).ceil() as usize).clamp(1, 16);
+    let h = dt_total / (steps as f32);
+    for _ in 0..steps {
+        let acc = (st.scale_target - st.scale) * 576.0 - st.scale_vel * 34.56;
+        st.scale_vel += acc * h;
+        st.scale += st.scale_vel * h;
+    }
+    if !st.scale.is_finite() || !st.scale_vel.is_finite() {
+        st.scale = st.scale_target;
+        st.scale_vel = 0.0;
+    } else {
+        st.scale = st.scale.clamp(0.85, 1.15);
+    }
+    if (st.scale - st.scale_target).abs() < 0.0005 && st.scale_vel.abs() < 0.005 {
+        st.scale = st.scale_target;
+        st.scale_vel = 0.0;
+    }
+
+    st.caustic_x += (st.caustic_target_x - st.caustic_x) * a_c;
+    st.caustic_y += (st.caustic_target_y - st.caustic_y) * a_c;
+    if (st.caustic_target_x - st.caustic_x).hypot(st.caustic_target_y - st.caustic_y) < 0.25 {
+        st.caustic_x = st.caustic_target_x;
+        st.caustic_y = st.caustic_target_y;
+    }
 }
 
 impl Drop for D2DRenderer {
@@ -4082,6 +4164,9 @@ impl D2DRenderer {
             bottom: 1.0,
         };
         unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+
             // 1. Open shaft Cherenkov radiation glow (reuses cached radial brush with brush transform!)
             if glow_alpha > 0.01 {
                 if let Some(ref cb) = self.cherenkov_brush {
@@ -4106,43 +4191,55 @@ impl D2DRenderer {
             }
 
             // 2. Left 3D extruded wall: (0,0)->left, (1,0)->bottom, (1,1)->bottom_low, (0,1)->left_low
-            self.dc.SetTransform(&Matrix3x2 {
-                M11: half_tw,
-                M12: half_th,
-                M21: 0.0,
-                M22: wall_h,
-                M31: iso_x - half_tw,
-                M32: iso_y,
-            });
+            let left_xf = mat3x2_mul(
+                &Matrix3x2 {
+                    M11: half_tw,
+                    M12: half_th,
+                    M21: 0.0,
+                    M22: wall_h,
+                    M31: iso_x - half_tw,
+                    M32: iso_y,
+                },
+                &saved_xf,
+            );
+            self.dc.SetTransform(&left_xf);
             self.dc.FillRectangle(&unit_rc, self.brush(left_col));
 
             // 3. Right 3D extruded wall: (0,0)->bottom, (1,0)->right, (1,1)->right_low, (0,1)->bottom_low
-            self.dc.SetTransform(&Matrix3x2 {
-                M11: half_tw,
-                M12: -half_th,
-                M21: 0.0,
-                M22: wall_h,
-                M31: iso_x,
-                M32: iso_y + half_th,
-            });
+            let right_xf = mat3x2_mul(
+                &Matrix3x2 {
+                    M11: half_tw,
+                    M12: -half_th,
+                    M21: 0.0,
+                    M22: wall_h,
+                    M31: iso_x,
+                    M32: iso_y + half_th,
+                },
+                &saved_xf,
+            );
+            self.dc.SetTransform(&right_xf);
             self.dc.FillRectangle(&unit_rc, self.brush(right_col));
 
             // 4. Top steel rhombus cap + specular rim: (0,0)->top, (1,0)->right, (0,1)->left, (1,1)->bottom
-            self.dc.SetTransform(&Matrix3x2 {
-                M11: half_tw,
-                M12: half_th,
-                M21: -half_tw,
-                M22: half_th,
-                M31: iso_x,
-                M32: iso_y - half_th,
-            });
+            let cap_xf = mat3x2_mul(
+                &Matrix3x2 {
+                    M11: half_tw,
+                    M12: half_th,
+                    M21: -half_tw,
+                    M22: half_th,
+                    M31: iso_x,
+                    M32: iso_y - half_th,
+                },
+                &saved_xf,
+            );
+            self.dc.SetTransform(&cap_xf);
             self.dc.FillRectangle(&unit_rc, self.brush(cap_col));
             let rim_unit_w = (0.85 / half_tw.hypot(half_th).max(1.0)).clamp(0.02, 0.12);
             self.dc
                 .DrawRectangle(&unit_rc, self.brush(rim_col), rim_unit_w, &self.round_stroke);
 
-            // 5. Restore identity & draw center stainless plug socket
-            self.dc.SetTransform(&Matrix3x2::identity());
+            // 5. Restore prior transform & draw center stainless plug socket
+            self.dc.SetTransform(&saved_xf);
             let plug = D2D1_ELLIPSE {
                 point: pt2(iso_x, iso_y),
                 radiusX: half_th * 0.24,
@@ -4178,37 +4275,52 @@ impl D2DRenderer {
             bottom: 1.0,
         };
         unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+
             // 1. Left extruded vertical wall
-            self.dc.SetTransform(&Matrix3x2 {
-                M11: half_tw,
-                M12: half_th,
-                M21: 0.0,
-                M22: wall_h,
-                M31: iso_x - half_tw,
-                M32: iso_y,
-            });
+            let left_xf = mat3x2_mul(
+                &Matrix3x2 {
+                    M11: half_tw,
+                    M12: half_th,
+                    M21: 0.0,
+                    M22: wall_h,
+                    M31: iso_x - half_tw,
+                    M32: iso_y,
+                },
+                &saved_xf,
+            );
+            self.dc.SetTransform(&left_xf);
             self.dc.FillRectangle(&unit_rc, self.brush(left_col));
 
             // 2. Right extruded vertical wall
-            self.dc.SetTransform(&Matrix3x2 {
-                M11: half_tw,
-                M12: -half_th,
-                M21: 0.0,
-                M22: wall_h,
-                M31: iso_x,
-                M32: iso_y + half_th,
-            });
+            let right_xf = mat3x2_mul(
+                &Matrix3x2 {
+                    M11: half_tw,
+                    M12: -half_th,
+                    M21: 0.0,
+                    M22: wall_h,
+                    M31: iso_x,
+                    M32: iso_y + half_th,
+                },
+                &saved_xf,
+            );
+            self.dc.SetTransform(&right_xf);
             self.dc.FillRectangle(&unit_rc, self.brush(right_col));
 
             // 3. Top rhombus cap + luminous inner bevel outline
-            self.dc.SetTransform(&Matrix3x2 {
-                M11: half_tw,
-                M12: half_th,
-                M21: -half_tw,
-                M22: half_th,
-                M31: iso_x,
-                M32: iso_y - half_th,
-            });
+            let top_xf = mat3x2_mul(
+                &Matrix3x2 {
+                    M11: half_tw,
+                    M12: half_th,
+                    M21: -half_tw,
+                    M22: half_th,
+                    M31: iso_x,
+                    M32: iso_y - half_th,
+                },
+                &saved_xf,
+            );
+            self.dc.SetTransform(&top_xf);
             self.dc.FillRectangle(&unit_rc, self.brush(top_col));
             if bevel_col.a > 0.08 {
                 let inset_rc = D2D_RECT_F {
@@ -4221,7 +4333,7 @@ impl D2DRenderer {
                 self.dc
                     .DrawRectangle(&inset_rc, self.brush(bevel_col), rim_w, None);
             }
-            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetTransform(&saved_xf);
         }
     }
 
@@ -4250,10 +4362,6 @@ impl D2DRenderer {
     /// Steps all active Liquid Glass hover/press elastic springs & cursor caustic tracking.
     /// Call once per frame before drawing; settles cleanly to exact targets for 0% idle CPU.
     pub fn step_glass_animations(&mut self, dt: f32) {
-        let dt = dt.clamp(0.001, 0.05);
-        let a_h = 1.0 - (-18.0 * dt).exp();
-        let a_p = 1.0 - (-26.0 * dt).exp();
-        let a_c = 1.0 - (-22.0 * dt).exp();
         let cur_frame = self.frame_counter;
         let mut map = self.glass_anim_states.borrow_mut();
         map.retain(|_, st| cur_frame.saturating_sub(st.last_frame) <= 180);
@@ -4264,28 +4372,7 @@ impl D2DRenderer {
                 st.press_target = 0.0;
                 st.scale_target = 1.0;
             }
-            st.hover_t += (st.hover_target - st.hover_t) * a_h;
-            if (st.hover_target - st.hover_t).abs() < 0.001 {
-                st.hover_t = st.hover_target;
-            }
-            st.press_t += (st.press_target - st.press_t) * a_p;
-            if (st.press_target - st.press_t).abs() < 0.001 {
-                st.press_t = st.press_target;
-            }
-            // Crisp underdamped elastic spring (omega = 24 rad/s, zeta = 0.72) for tactile Apple bounce
-            let acc = (st.scale_target - st.scale) * 576.0 - st.scale_vel * 34.56;
-            st.scale_vel += acc * dt;
-            st.scale += st.scale_vel * dt;
-            if (st.scale_target - st.scale).abs() < 0.0008 && st.scale_vel.abs() < 0.002 {
-                st.scale = st.scale_target;
-                st.scale_vel = 0.0;
-            }
-            st.caustic_x += (st.caustic_target_x - st.caustic_x) * a_c;
-            st.caustic_y += (st.caustic_target_y - st.caustic_y) * a_c;
-            if (st.caustic_target_x - st.caustic_x).hypot(st.caustic_target_y - st.caustic_y) < 0.25 {
-                st.caustic_x = st.caustic_target_x;
-                st.caustic_y = st.caustic_target_y;
-            }
+            step_glass_spring_state(st, dt);
         }
     }
 
@@ -4296,10 +4383,10 @@ impl D2DRenderer {
         let map = self.glass_anim_states.borrow();
         map.values().any(|st| {
             cur_frame.saturating_sub(st.last_frame) <= 4
-                && ((st.hover_t - st.hover_target).abs() > 0.001
-                    || (st.press_t - st.press_target).abs() > 0.001
-                    || (st.scale - st.scale_target).abs() > 0.0008
-                    || st.scale_vel.abs() > 0.002)
+                && ((st.hover_t - st.hover_target).abs() >= 0.001
+                    || (st.press_t - st.press_target).abs() >= 0.001
+                    || (st.scale - st.scale_target).abs() >= 0.0005
+                    || st.scale_vel.abs() >= 0.005)
         })
     }
 
@@ -10228,8 +10315,8 @@ impl D2DRenderer {
     // ========================================================================
 
     /// Right-sized decode ceiling for an artwork usage tier (`SmallThumb=128`, `Card=384/256`,
-    /// `Hero=720/512`). Using `720` for Hero matches Apple Music's native `720x720bb.jpg` 1:1 so
-    /// WIC skips the Fant scaler completely!
+    /// `Hero=720/512`, `LyricsUncompressed=1400`). Using `720` for Hero matches Apple Music's
+    /// native `720x720bb.jpg` 1:1 so WIC skips the Fant scaler completely!
     #[inline]
     pub fn decode_dim_for_tier(tier: ArtworkSizeTier, aggressive_mem: bool) -> u32 {
         match tier {
@@ -10248,6 +10335,18 @@ impl D2DRenderer {
                     720
                 }
             }
+            ArtworkSizeTier::LyricsUncompressed => MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+        }
+    }
+
+    /// Resolves the hero decode pixel ceiling, honoring an explicit `max_dim_override` (clamped up
+    /// to [`MAX_UNCOMPRESSED_HERO_DECODE_DIM`] = `1400`) for uncompressed Lyrics covers while
+    /// keeping the default `Hero` ceiling at `720` (`512` in aggressive mode) for all other callers.
+    #[inline]
+    pub fn resolve_hero_decode_dim(&self, max_dim_override: Option<u32>) -> u32 {
+        match max_dim_override {
+            Some(dim) if dim > 0 => dim.clamp(256, MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+            _ => Self::decode_dim_for_tier(ArtworkSizeTier::Hero, self.aggressive_memory_release),
         }
     }
 
@@ -10338,7 +10437,8 @@ impl D2DRenderer {
                 return None;
             }
 
-            let scale = ((max_dim as f32) / (src_w.max(src_h) as f32)).min(1.0);
+            let effective_max = max_dim.max(1);
+            let scale = ((effective_max as f32) / (src_w.max(src_h) as f32)).min(1.0);
             let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
             let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
 
@@ -10393,8 +10493,21 @@ impl D2DRenderer {
         }
     }
 
-    /// Returns `true` when `key` is already cached with resolution `>= min_dim` pixels.
+    /// Returns `true` when `key` is already cached with decoded dimension `>= min_dim` pixels.
     pub fn has_artwork_min_dim(&self, key: &str, hero_res: bool, min_dim: u32) -> bool {
+        self.cached_artwork_max_dim(key, hero_res)
+            .is_some_and(|dim| dim >= min_dim)
+    }
+
+    /// Alias of [`Self::has_artwork_min_dim`] for clarity when checking hero/uncompressed upgrades.
+    #[inline]
+    pub fn has_artwork_with_min_dim(&self, key: &str, hero: bool, min_dim: u32) -> bool {
+        self.has_artwork_min_dim(key, hero, min_dim)
+    }
+
+    /// Returns the cached decoded `max(width, height)` pixel dimension for `key` (by canonical stem),
+    /// or `None` if not present in the requested cache tier.
+    pub fn cached_artwork_max_dim(&self, key: &str, hero_res: bool) -> Option<u32> {
         let stem = crate::am_api::artwork_canonical_stem(key);
         let entry = if hero_res {
             self.hero_cache.get(&stem)
@@ -10403,7 +10516,7 @@ impl D2DRenderer {
                 .get(&stem)
                 .or_else(|| self.thumb_cache.get(&stem))
         };
-        entry.is_some_and(|c| c.width.max(c.height) >= min_dim)
+        entry.map(|c| c.decoded_max_dim)
     }
 
     pub fn has_fading_artwork(&self) -> bool {
@@ -10428,17 +10541,18 @@ impl D2DRenderer {
         let stem = crate::am_api::artwork_canonical_stem(&key);
         let incoming_dim = decoded_cpu.width.max(decoded_cpu.height);
 
-        // No-downgrade guard: never replace a sharper already-cached bitmap (e.g. 384px card) with
-        // a smaller tier decode (e.g. 128px list thumb) for the same canonical artwork stem!
+        // No-downgrade guard: never replace a sharper already-cached bitmap (e.g. 384px card or
+        // 1400px uncompressed hero) with a smaller tier decode (e.g. 128px list thumb or 720px
+        // standard hero) for the same canonical artwork stem!
         if !hero_res {
             if let Some(existing) = self.thumb_cache.get(&stem) {
-                if existing.width.max(existing.height) > incoming_dim {
+                if existing.decoded_max_dim > incoming_dim {
                     self.touch_art_entry(existing);
                     return true;
                 }
             }
         } else if let Some(existing) = self.hero_cache.get(&stem) {
-            if existing.width.max(existing.height) > incoming_dim {
+            if existing.decoded_max_dim > incoming_dim {
                 self.touch_art_entry(existing);
                 return true;
             }
@@ -10496,6 +10610,7 @@ impl D2DRenderer {
             brush,
             width: decoded_cpu.width,
             height: decoded_cpu.height,
+            decoded_max_dim: incoming_dim,
             palette: decoded_cpu.palette,
             fade_in_start: is_brand_new.then_some(now),
             last_used: Cell::new(stamp),
@@ -10547,12 +10662,27 @@ impl D2DRenderer {
     }
 
     pub fn insert_artwork_bytes(&mut self, key: String, bytes: &[u8], hero_res: bool) -> bool {
-        let tier = if hero_res {
-            ArtworkSizeTier::Hero
+        self.insert_artwork_bytes_with_override(key, bytes, hero_res, None)
+    }
+
+    /// Decodes and uploads artwork bytes, honoring an optional `max_dim_override` (up to
+    /// [`MAX_UNCOMPRESSED_HERO_DECODE_DIM`] = `1400` for uncompressed Lyrics covers) while keeping
+    /// default `Hero` (`720`/`512`) and `Card` (`384`/`256`) ceilings unchanged when `None`.
+    pub fn insert_artwork_bytes_with_override(
+        &mut self,
+        key: String,
+        bytes: &[u8],
+        hero_res: bool,
+        max_dim_override: Option<u32>,
+    ) -> bool {
+        let max_dim = if hero_res {
+            self.resolve_hero_decode_dim(max_dim_override)
         } else {
-            ArtworkSizeTier::Card
+            match max_dim_override {
+                Some(dim) if dim > 0 => dim.clamp(64, MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+                _ => Self::decode_dim_for_tier(ArtworkSizeTier::Card, self.aggressive_memory_release),
+            }
         };
-        let max_dim = Self::decode_dim_for_tier(tier, self.aggressive_memory_release);
         self.insert_artwork_bytes_for_dim(key, bytes, hero_res, max_dim)
     }
 
@@ -10563,7 +10693,9 @@ impl D2DRenderer {
         hero_res: bool,
         max_dim: u32,
     ) -> bool {
-        let Some(decoded) = Self::decode_artwork_pixels_cpu(bytes, max_dim.clamp(64, 1024)) else {
+        let Some(decoded) =
+            Self::decode_artwork_pixels_cpu(bytes, max_dim.clamp(64, MAX_UNCOMPRESSED_HERO_DECODE_DIM))
+        else {
             return false;
         };
         self.upload_decoded_artwork(key, decoded, hero_res)
@@ -10598,6 +10730,11 @@ impl D2DRenderer {
             M32: -cx * sk,
         };
         let radius = if is_center { 12.0 } else { 9.0 };
+        let mut saved_xf = Matrix3x2::identity();
+        unsafe {
+            self.dc.GetTransform(&mut saved_xf);
+        }
+        let composed_sleeve_xf = mat3x2_mul(&sleeve_xf, &saved_xf);
 
         // 1. Glossy inverted mirror reflection beneath the sleeve (exact parallel tilt with bottom edge)
         if reflection_alpha > 0.02 {
@@ -10613,7 +10750,10 @@ impl D2DRenderer {
                 M31: cx * (1.0 - sx),
                 M32: floor_y * 2.0 - cx * sk,
             };
-            self.set_transform(&refl_xf);
+            let composed_refl_xf = mat3x2_mul(&refl_xf, &saved_xf);
+            unsafe {
+                self.dc.SetTransform(&composed_refl_xf);
+            }
             let refl_clip = RectF::new(
                 rect.x - 2.0,
                 rect.bottom() - refl_h,
@@ -10632,7 +10772,9 @@ impl D2DRenderer {
                 );
             }
             self.pop_clip();
-            self.set_transform(&sleeve_xf);
+            unsafe {
+                self.dc.SetTransform(&composed_sleeve_xf);
+            }
             let fade_r = RectF::new(rect.x - 4.0, floor_y, rect.w + 8.0, refl_h + 10.0);
             self.fill_linear_gradient_rect(
                 fade_r,
@@ -10647,7 +10789,9 @@ impl D2DRenderer {
         }
 
         // 2. Main 2.5D Album Sleeve
-        self.set_transform(&sleeve_xf);
+        unsafe {
+            self.dc.SetTransform(&composed_sleeve_xf);
+        }
         let shadow_off = if is_center { 12.0 } else { 6.0 };
         self.fill_rounded_rect(
             RectF::new(rect.x + 2.0, rect.y + shadow_off, rect.w - 4.0, rect.h),
@@ -10679,7 +10823,9 @@ impl D2DRenderer {
             if is_center { 1.3 } else { 1.0 },
         );
         let _ = cy;
-        self.reset_transform();
+        unsafe {
+            self.dc.SetTransform(&saved_xf);
+        }
     }
 
     pub fn draw_rounded_artwork(
@@ -12174,4 +12320,425 @@ fn extract_quadrant_palette(bgra: &[u8], w: u32, h: u32) -> [Color; 4] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+        WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+
+    /// Builds a valid uncompressed 24bpp Windows BMP image in memory for WIC decode unit tests.
+    fn make_test_bmp(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+        let row_bytes = ((width * 3 + 3) & !3) as usize;
+        let pixel_bytes = row_bytes * (height as usize);
+        let file_size = 54 + pixel_bytes;
+        let mut buf = vec![0u8; file_size];
+        // BITMAPFILEHEADER (14 bytes)
+        buf[0] = b'B';
+        buf[1] = b'M';
+        buf[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+        buf[10..14].copy_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        buf[14..18].copy_from_slice(&40u32.to_le_bytes());
+        buf[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        buf[22..26].copy_from_slice(&(height as i32).to_le_bytes());
+        buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        buf[28..30].copy_from_slice(&24u16.to_le_bytes());
+        buf[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        for y in 0..height as usize {
+            let row_off = 54 + y * row_bytes;
+            for x in 0..width as usize {
+                let p = row_off + x * 3;
+                buf[p] = b;
+                buf[p + 1] = g;
+                buf[p + 2] = r;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn uncompressed_lyrics_hero_decode_tiers_and_wic_scaling() {
+        assert_eq!(D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::SmallThumb, false), 128);
+        assert_eq!(D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::Card, false), 384);
+        assert_eq!(D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::Card, true), 256);
+        assert_eq!(D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::Hero, false), 720);
+        assert_eq!(D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::Hero, true), 512);
+        assert_eq!(
+            D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::LyricsUncompressed, false),
+            MAX_UNCOMPRESSED_HERO_DECODE_DIM
+        );
+        assert_eq!(
+            D2DRenderer::decode_dim_for_tier(ArtworkSizeTier::LyricsUncompressed, true),
+            MAX_UNCOMPRESSED_HERO_DECODE_DIM
+        );
+
+        let bmp_1600 = make_test_bmp(1600, 1600, 210, 64, 96);
+        let hero_std = D2DRenderer::decode_artwork_pixels_for_tier(
+            &bmp_1600,
+            ArtworkSizeTier::Hero,
+            false,
+        )
+        .expect("decode standard hero");
+        assert_eq!((hero_std.width, hero_std.height), (720, 720));
+
+        let hero_hq = D2DRenderer::decode_artwork_pixels_for_tier(
+            &bmp_1600,
+            ArtworkSizeTier::LyricsUncompressed,
+            false,
+        )
+        .expect("decode uncompressed lyrics hero");
+        assert_eq!((hero_hq.width, hero_hq.height), (1400, 1400));
+
+        let bmp_1200 = make_test_bmp(1200, 1200, 48, 128, 220);
+        let no_upscale = D2DRenderer::decode_artwork_pixels_cpu(&bmp_1200, 1400)
+            .expect("decode 1200x1200 without upscaling");
+        assert_eq!((no_upscale.width, no_upscale.height), (1200, 1200));
+    }
+
+    #[test]
+    fn hero_cache_upgrades_in_place_and_prevents_downgrade() {
+        unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightHeroUpgradeUnitTestHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Hero Upgrade Test").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW for hero upgrade test")
+        };
+
+        let mut renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+        assert_eq!(renderer.resolve_hero_decode_dim(None), 720);
+        assert_eq!(renderer.resolve_hero_decode_dim(Some(1200)), 1200);
+        assert_eq!(renderer.resolve_hero_decode_dim(Some(1400)), 1400);
+        assert_eq!(renderer.resolve_hero_decode_dim(Some(2400)), 1400);
+
+        let url_600 = "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/cc/hero_up/600x600bb.jpg";
+        let url_1400 = "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/cc/hero_up/1400x1400bb.jpg";
+        let bmp_600 = make_test_bmp(600, 600, 180, 60, 80);
+        let bmp_1600 = make_test_bmp(1600, 1600, 180, 60, 80);
+
+        // 1. Seed hero_cache at 600x600 (e.g. compressed mode)
+        assert!(renderer.insert_artwork_bytes(url_600.to_string(), &bmp_600, true));
+        assert!(renderer.has_artwork_with_min_dim(url_600, true, 600));
+        assert!(!renderer.has_artwork_with_min_dim(url_1400, true, 1200));
+        assert_eq!(renderer.cached_artwork_max_dim(url_1400, true), Some(600));
+
+        // 2. Uncompressed Lyrics request upgrades the SAME canonical stem in-place to 1400x1400
+        assert!(renderer.insert_artwork_bytes_with_override(
+            url_1400.to_string(),
+            &bmp_1600,
+            true,
+            Some(1400),
+        ));
+        assert!(renderer.has_artwork_with_min_dim(url_600, true, 1400));
+        assert!(renderer.has_artwork_with_min_dim(url_1400, true, 1400));
+        assert_eq!(renderer.cached_artwork_max_dim(url_600, true), Some(1400));
+        let stem = crate::am_api::artwork_canonical_stem(url_600);
+        assert!(
+            renderer.hero_cache.get(&stem).and_then(|c| c.fade_in_start).is_none(),
+            "in-place resolution upgrade must NOT trigger a fade-in black flash"
+        );
+
+        // 3. Subsequent compressed/standard 720px upload for same stem must NEVER downgrade 1400px
+        assert!(renderer.insert_artwork_bytes(url_600.to_string(), &bmp_1600, true));
+        assert_eq!(
+            renderer.cached_artwork_max_dim(url_1400, true),
+            Some(1400),
+            "lower-res 720px hero upload must never downgrade cached 1400px hero"
+        );
+
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn glass_spring_state_stable_across_24hz_20hz_and_60hz() {
+        let scenarios = [
+            ("hover_in", 1.0_f32, 1.045_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32),
+            ("press_in", 1.045_f32, 0.945_f32, 1.0_f32, 1.0_f32, 0.0_f32, 1.0_f32),
+            ("hover_out", 1.045_f32, 1.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32),
+        ];
+        for dt in [0.042_f32, 0.050_f32, 0.016_f32] {
+            for (label, start_scale, target_scale, start_hov, target_hov, start_prs, target_prs) in
+                scenarios
+            {
+                let mut st = GlassAnimState {
+                    hover_t: start_hov,
+                    hover_target: target_hov,
+                    press_t: start_prs,
+                    press_target: target_prs,
+                    scale: start_scale,
+                    scale_vel: 0.0,
+                    scale_target: target_scale,
+                    caustic_x: 10.0,
+                    caustic_y: 12.0,
+                    caustic_target_x: 42.0,
+                    caustic_target_y: 31.0,
+                    last_frame: 1,
+                };
+                let delta_sign = (target_scale - start_scale).signum();
+                let mut prev_err_sign = (st.scale - target_scale).signum();
+                let mut sign_flips = 0usize;
+                let mut max_overshoot = 0.0_f32;
+                let mut prev_abs_err_tail: Option<f32> = None;
+
+                for frame in 1..=200 {
+                    step_glass_spring_state(&mut st, dt);
+                    assert!(
+                        st.scale.is_finite()
+                            && st.scale_vel.is_finite()
+                            && st.hover_t.is_finite()
+                            && st.press_t.is_finite()
+                            && st.caustic_x.is_finite()
+                            && st.caustic_y.is_finite(),
+                        "non-finite glass spring state at dt={dt}, scenario={label}, frame={frame}: {st:?}"
+                    );
+                    assert!(
+                        (0.90..=1.10).contains(&st.scale),
+                        "scale escaped [0.90, 1.10] at dt={dt}, scenario={label}, frame={frame}: {}",
+                        st.scale
+                    );
+
+                    let err = st.scale - target_scale;
+                    let overshoot = err * delta_sign;
+                    if overshoot > max_overshoot {
+                        max_overshoot = overshoot;
+                    }
+                    if err.abs() > 1e-6 {
+                        let cur_sign = err.signum();
+                        if cur_sign != prev_err_sign {
+                            sign_flips += 1;
+                            prev_err_sign = cur_sign;
+                        }
+                    }
+
+                    // Once past the single initial underdamped bounce peak (~0.25s), error must
+                    // decay monotonically to zero without alternating-sign spasms.
+                    let elapsed = (frame as f32) * dt;
+                    if elapsed >= 0.25 {
+                        let abs_err = err.abs();
+                        if let Some(prev) = prev_abs_err_tail {
+                            assert!(
+                                abs_err <= prev + 1e-6,
+                                "non-monotonic tail convergence at dt={dt}, scenario={label}, frame={frame}: prev={prev}, cur={abs_err}"
+                            );
+                        }
+                        prev_abs_err_tail = Some(abs_err);
+                    }
+                }
+
+                assert!(
+                    sign_flips <= 2,
+                    "sign-flipping instability at dt={dt}, scenario={label}: sign_flips={sign_flips}"
+                );
+                assert!(
+                    max_overshoot <= 0.006,
+                    "excessive overshoot at dt={dt}, scenario={label}: max_overshoot={max_overshoot}"
+                );
+                assert_eq!(
+                    st.scale, target_scale,
+                    "scale failed to settle at dt={dt}, scenario={label}: {st:?}"
+                );
+                assert_eq!(
+                    st.scale_vel, 0.0,
+                    "scale_vel failed to zero at dt={dt}, scenario={label}: {st:?}"
+                );
+                assert_eq!(st.hover_t, target_hov);
+                assert_eq!(st.press_t, target_prs);
+                assert_eq!(st.caustic_x, st.caustic_target_x);
+                assert_eq!(st.caustic_y, st.caustic_target_y);
+            }
+        }
+    }
+
+    #[test]
+    fn glass_spring_state_snaps_immediately_for_reduce_motion_and_non_finite_dt() {
+        for dt in [1.0_f32, 0.5_f32, f32::NAN, f32::INFINITY] {
+            let mut st = GlassAnimState {
+                hover_t: 0.25,
+                hover_target: 1.0,
+                press_t: 0.10,
+                press_target: 1.0,
+                scale: 1.02,
+                scale_vel: 1.75,
+                scale_target: 0.945,
+                caustic_x: 14.0,
+                caustic_y: 18.0,
+                caustic_target_x: 52.0,
+                caustic_target_y: 34.0,
+                last_frame: 7,
+            };
+            step_glass_spring_state(&mut st, dt);
+            assert_eq!(st.hover_t, 1.0, "dt={dt}");
+            assert_eq!(st.press_t, 1.0, "dt={dt}");
+            assert_eq!(st.scale, 0.945, "dt={dt}");
+            assert_eq!(st.scale_vel, 0.0, "dt={dt}");
+            assert_eq!(st.caustic_x, 52.0, "dt={dt}");
+            assert_eq!(st.caustic_y, 34.0, "dt={dt}");
+        }
+    }
+
+    #[test]
+    fn mid_frame_3d_and_cover_flow_helpers_preserve_parent_transform() {
+        // 1. Verify row-vector affine matrix composition algebra (`local * parent`).
+        let local = Matrix3x2 {
+            M11: 2.0,
+            M12: 0.5,
+            M21: -0.25,
+            M22: 3.0,
+            M31: 10.0,
+            M32: 20.0,
+        };
+        let parent = Matrix3x2 {
+            M11: 0.94,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 0.94,
+            M31: 36.0,
+            M32: 24.0,
+        };
+        let composed = mat3x2_mul(&local, &parent);
+        let (x, y) = (3.0_f32, 5.0_f32);
+        let lx = x * local.M11 + y * local.M21 + local.M31;
+        let ly = x * local.M12 + y * local.M22 + local.M32;
+        let expect_x = lx * parent.M11 + ly * parent.M21 + parent.M31;
+        let expect_y = lx * parent.M12 + ly * parent.M22 + parent.M32;
+        let got_x = x * composed.M11 + y * composed.M21 + composed.M31;
+        let got_y = x * composed.M12 + y * composed.M22 + composed.M32;
+        assert!((got_x - expect_x).abs() < 1e-4);
+        assert!((got_y - expect_y).abs() < 1e-4);
+
+        // 2. Verify D2DRenderer draw helpers restore an active non-identity parent transform.
+        unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightTransformPreserveUnitTestHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Transform Preserve Test").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW for transform preserve test")
+        };
+
+        let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+        renderer.begin_draw(Color::rgb(14, 14, 18));
+        renderer.set_transform(&parent);
+
+        let assert_xf_eq = |dc: &ID2D1DeviceContext, stage: &str| {
+            let mut cur = Matrix3x2::identity();
+            unsafe {
+                dc.GetTransform(&mut cur);
+            }
+            assert!(
+                (cur.M11 - parent.M11).abs() < 1e-5
+                    && (cur.M12 - parent.M12).abs() < 1e-5
+                    && (cur.M21 - parent.M21).abs() < 1e-5
+                    && (cur.M22 - parent.M22).abs() < 1e-5
+                    && (cur.M31 - parent.M31).abs() < 1e-5
+                    && (cur.M32 - parent.M32).abs() < 1e-5,
+                "{stage} clobbered active parent transform: got {cur:?}, expected {parent:?}"
+            );
+        };
+
+        renderer.draw_iso_reactor_rod(
+            120.0,
+            120.0,
+            12.0,
+            16.0,
+            8.0,
+            24.0,
+            0.5,
+            Color::rgb(80, 90, 100),
+            Color::rgb(50, 60, 70),
+            Color::rgb(140, 150, 160),
+            Color::rgb(200, 210, 220),
+        );
+        assert_xf_eq(&renderer.dc, "draw_iso_reactor_rod");
+
+        renderer.draw_iso_matrix_cuboid(
+            160.0,
+            140.0,
+            18.0,
+            14.0,
+            7.0,
+            Color::rgb(90, 50, 110),
+            Color::rgb(55, 30, 80),
+            Color::rgb(180, 100, 210),
+            Color::rgba(255, 210, 240, 0.6),
+        );
+        assert_xf_eq(&renderer.dc, "draw_iso_matrix_cuboid");
+
+        renderer.draw_cover_flow_sleeve(
+            None,
+            RectF::new(80.0, 40.0, 110.0, 110.0),
+            0.18,
+            0.82,
+            0.25,
+            0.45,
+            false,
+        );
+        assert_xf_eq(&renderer.dc, "draw_cover_flow_sleeve");
+
+        unsafe {
+            let _ = renderer.dc.EndDraw(None, None);
+        }
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }

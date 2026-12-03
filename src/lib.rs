@@ -187,15 +187,19 @@ pub fn format_tray_tooltip(track_title: &str) -> String {
     }
 }
 
-/// Encodes a tray tooltip into `NOTIFYICONDATAW.szTip` (`[u16; 128]`), safely truncated to at most
-/// 127 UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
-pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
-    let mut buf = [0u16; 128];
+/// Encodes UTF-8 text into a fixed-size UTF-16 buffer `[u16; N]`, safely truncated to at most
+/// `N - 1` UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    if N == 0 {
+        return buf;
+    }
+    let max_units = N - 1;
     let mut len = 0usize;
     let mut tmp = [0u16; 2];
     for ch in text.chars() {
         let units = ch.encode_utf16(&mut tmp);
-        if len + units.len() > 127 {
+        if len + units.len() > max_units {
             break;
         }
         for &u in units.iter() {
@@ -207,12 +211,66 @@ pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
     buf
 }
 
+/// Encodes a tray tooltip into `NOTIFYICONDATAW.szTip` (`[u16; 128]`), safely truncated to at most
+/// 127 UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
+    encode_utf16_fixed::<128>(text)
+}
+
+/// Encodes a tray balloon title into `NOTIFYICONDATAW.szInfoTitle` (`[u16; 64]`), safely truncated
+/// to at most 63 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
+pub fn encode_tray_info_title_utf16(text: &str) -> [u16; 64] {
+    encode_utf16_fixed::<64>(text)
+}
+
+/// Encodes a tray balloon body into `NOTIFYICONDATAW.szInfo` (`[u16; 256]`), safely truncated
+/// to at most 255 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
+pub fn encode_tray_info_body_utf16(text: &str) -> [u16; 256] {
+    encode_utf16_fixed::<256>(text)
+}
+
+/// Extracts physical monitor pixel dimensions `(width, height)` from a Win32 `MONITORINFO.rcMonitor`
+/// rectangle (which is unaffected by DPI scaling under Per-Monitor-V2 DPI awareness).
+/// Falls back to `(1920, 1080)` if either dimension is non-positive.
+#[inline]
+pub fn physical_size_from_monitor_rect(left: i32, top: i32, right: i32, bottom: i32) -> (u32, u32) {
+    let w = (right as i64) - (left as i64);
+    let h = (bottom as i64) - (top as i64);
+    if w > 0 && h > 0 && w <= u32::MAX as i64 && h <= u32::MAX as i64 {
+        (w as u32, h as u32)
+    } else {
+        (1920, 1080)
+    }
+}
+
+/// Returns `true` when a `WM_XBUTTONUP` `wParam` identifies mouse side-back button `XBUTTON1` (`1`).
+#[inline]
+pub fn is_xbutton1_wparam(wparam_val: usize) -> bool {
+    ((wparam_val >> 16) & 0xFFFF) as u16 == 1
+}
+
+/// Returns `true` for the bare `Alt+Left` back-navigation shortcut (excluding `Ctrl`/`Shift` chords).
+#[inline]
+pub fn is_alt_left_back_shortcut(
+    vk: u16,
+    alt_down: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    let vk_left = windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT.0;
+    #[cfg(not(target_os = "windows"))]
+    let vk_left: u16 = 0x25;
+    vk == vk_left && alt_down && !ctrl_down && !shift_down
+}
+
 #[cfg(target_os = "windows")]
 mod win_app {
     use crate::am_agent;
     use crate::app_ui::{
         AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_MINIMAL_WINDOW,
-        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
+        WM_APP_TRAY_UPDATE_TOOLTIP,
     };
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
     use crate::binaural_dsp;
@@ -245,33 +303,35 @@ mod win_app {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
-        TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_OEM_COMMA, VK_SHIFT,
+        TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_OEM_COMMA, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
-        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
-        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HTBOTTOM, HTBOTTOMLEFT,
-        HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-        IDC_ARROW, IDC_HAND, IDC_IBEAM, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
-        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-        WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW,
+        MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+        LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
+        PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE,
+        WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
         WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
         WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING,
-        WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
+        WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_TRAYICON: u32 = WM_APP + 42;
@@ -295,6 +355,7 @@ mod win_app {
         cached_hmon: isize,
         last_mon_poll: Instant,
         monitor_hz: u32,
+        monitor_phys_size: (u32, u32),
         force_mon_refresh: bool,
         /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
@@ -304,6 +365,7 @@ mod win_app {
         tray_icon: HICON,
         taskbar_created_msg: u32,
         last_tray_tooltip: String,
+        tray_hint_shown: bool,
     }
 
     thread_local! {
@@ -327,10 +389,44 @@ mod win_app {
             szTip: crate::encode_tray_tip_utf16(tooltip),
             ..Default::default()
         };
-        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if ok {
+            crate::logger::info(
+                "tray",
+                &format!(
+                    "NIM_ADD succeeded (hicon_valid={}, uid={})",
+                    !hicon.is_invalid(),
+                    TRAY_ICON_UID
+                ),
+            );
+        } else {
+            crate::logger::warn(
+                "tray",
+                &format!(
+                    "NIM_ADD failed (hicon_valid={}, uid={})",
+                    !hicon.is_invalid(),
+                    TRAY_ICON_UID
+                ),
+            );
+        }
+        ok
     }
 
-    unsafe fn update_tray_tooltip(hwnd: HWND, tooltip: &str) {
+    unsafe fn refresh_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: hicon,
+            szTip: crate::encode_tray_tip_utf16(tooltip),
+            ..Default::default()
+        };
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    }
+
+    unsafe fn update_tray_tooltip(hwnd: HWND, tooltip: &str) -> bool {
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -339,7 +435,25 @@ mod win_app {
             szTip: crate::encode_tray_tip_utf16(tooltip),
             ..Default::default()
         };
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    }
+
+    unsafe fn show_tray_minimized_balloon(hwnd: HWND) -> bool {
+        let title = crate::i18n::translate_ui_text("AM Light 已最小化到系统托盘");
+        let body = crate::i18n::translate_ui_text(
+            "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口",
+        );
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_INFO,
+            szInfo: crate::encode_tray_info_body_utf16(&body),
+            szInfoTitle: crate::encode_tray_info_title_utf16(&title),
+            dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+            ..Default::default()
+        };
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
     }
 
     unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -350,6 +464,76 @@ mod win_app {
             ..Default::default()
         };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe fn hide_window_to_tray(hwnd: HWND) {
+        let mut snapshot: Option<(bool, HICON, String, bool)> = None;
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    let tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
+                    ctx.last_tray_tooltip = tip.clone();
+                    snapshot = Some((ctx.tray_added, ctx.tray_icon, tip, ctx.tray_hint_shown));
+                }
+            }
+        });
+        let Some((was_added, hicon, tooltip, hint_shown)) = snapshot else {
+            crate::logger::warn("tray", "WIN_CTX unavailable during hide_window_to_tray; minimizing instead");
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        };
+
+        let mut tray_ok = refresh_tray_icon(hwnd, hicon, &tooltip);
+        if !tray_ok {
+            crate::logger::info(
+                "tray",
+                &format!("Tray icon absent or stale (was_added={was_added}); re-adding before hide"),
+            );
+            tray_ok = add_tray_icon(hwnd, hicon, &tooltip);
+        }
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    ctx.tray_added = tray_ok;
+                }
+            }
+        });
+
+        if tray_ok {
+            crate::logger::info("tray", "Hiding main window to system tray (SW_HIDE)");
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            if !hint_shown {
+                let balloon_ok = show_tray_minimized_balloon(hwnd);
+                crate::logger::info(
+                    "tray",
+                    &format!("One-time minimize-to-tray balloon posted (ok={balloon_ok})"),
+                );
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.tray_hint_shown = true;
+                        }
+                    }
+                });
+            }
+        } else {
+            crate::logger::warn(
+                "tray",
+                "Tray icon registration failed; falling back to SW_MINIMIZE instead of SW_HIDE",
+            );
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            WIN_CTX.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(ctx) = borrow.as_mut() {
+                        ctx.ui.set_banner(
+                            "系统托盘图标注册失败，已改为最小化到任务栏".to_string(),
+                            true,
+                        );
+                        ctx.dirty = true;
+                    }
+                }
+            });
+        }
     }
 
     unsafe fn restore_and_focus_window(hwnd: HWND) {
@@ -466,6 +650,7 @@ mod win_app {
         cached_mon: &mut isize,
         last_query: &mut Instant,
         cur_hz: &mut u32,
+        cur_phys_size: &mut (u32, u32),
         force: bool,
     ) {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -478,6 +663,9 @@ mod win_app {
         let mut mi_ex = MONITORINFOEXW::default();
         mi_ex.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(hmon, &mut mi_ex as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let rc = mi_ex.monitorInfo.rcMonitor;
+            *cur_phys_size =
+                crate::physical_size_from_monitor_rect(rc.left, rc.top, rc.right, rc.bottom);
             let mut dm = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
@@ -493,6 +681,19 @@ mod win_app {
                 *cur_hz = dm.dmDisplayFrequency;
             }
         }
+    }
+
+    unsafe fn refresh_window_monitor_metrics(hwnd: HWND, ctx: &mut WindowContext, force: bool) {
+        query_window_monitor_hz(
+            hwnd,
+            &mut ctx.cached_hmon,
+            &mut ctx.last_mon_poll,
+            &mut ctx.monitor_hz,
+            &mut ctx.monitor_phys_size,
+            force,
+        );
+        ctx.ui.current_monitor_hz = ctx.monitor_hz;
+        ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
     }
 
     unsafe fn sync_window_geometry_if_needed(hwnd: HWND, ctx: &mut WindowContext) -> bool {
@@ -773,6 +974,7 @@ mod win_app {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.in_sizemove = false;
                             ctx.force_mon_refresh = true;
+                            refresh_window_monitor_metrics(hwnd, ctx, true);
                             let _ = sync_window_geometry_if_needed(hwnd, ctx);
                             ctx.dirty = true;
                         }
@@ -908,6 +1110,7 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.force_mon_refresh = true;
+                            refresh_window_monitor_metrics(hwnd, ctx, true);
                             let _ = sync_window_geometry_if_needed(hwnd, ctx);
                             ctx.ui.lyrics_view.on_viewport_changed();
                             ctx.dirty = true;
@@ -980,6 +1183,7 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.force_mon_refresh = true;
+                            refresh_window_monitor_metrics(hwnd, ctx, true);
                             let _ = sync_window_geometry_if_needed(hwnd, ctx);
                             ctx.ui.lyrics_view.on_viewport_changed();
                             ctx.dirty = true;
@@ -1077,6 +1281,23 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_XBUTTONUP => {
+                if crate::is_xbutton1_wparam(wparam.0) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.trigger_back_navigation() {
+                                    ctx.ui.note_user_interaction();
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 WIN_CTX.with(|cell| {
@@ -1124,11 +1345,35 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u16;
+                let alt_down = (lparam.0 & (1 << 29)) != 0;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if crate::is_alt_left_back_shortcut(vk, alt_down, ctrl, shift) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.trigger_back_navigation() {
+                                    ctx.ui.note_user_interaction();
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                    || (lparam.0 & (1 << 29)) != 0;
                 let mut handled = false;
+                let mut suppress_default = false;
                 let mut clip_to_write: Option<String> = None;
 
                 WIN_CTX.with(|cell| {
@@ -1137,6 +1382,12 @@ mod win_app {
                             if vk == VK_ESCAPE.0 {
                                 if ctx.ui.close_prompt_open {
                                     ctx.ui.execute_action(UiAction::ClosePromptCancel);
+                                    handled = true;
+                                } else if ctx.ui.artist_picker_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::CloseArtistPicker);
+                                    handled = true;
+                                } else if ctx.ui.context_menu.is_some() {
+                                    ctx.ui.execute_action(UiAction::CloseContextMenu);
                                     handled = true;
                                 } else if ctx.ui.show_output_device_popover {
                                     ctx.ui.execute_action(UiAction::CloseOutputDevicePopover);
@@ -1177,6 +1428,11 @@ mod win_app {
                                     && ctx.ui.albums_cover_flow
                                 {
                                     ctx.ui.albums_cover_flow = false;
+                                    handled = true;
+                                }
+                            } else if crate::is_alt_left_back_shortcut(vk, alt, ctrl, shift) {
+                                suppress_default = true;
+                                if ctx.ui.trigger_back_navigation() {
                                     handled = true;
                                 }
                             } else if ctrl && vk == b'M' as u16 {
@@ -1224,7 +1480,7 @@ mod win_app {
                     write_clip_quick(&txt);
                 }
 
-                if handled {
+                if handled || suppress_default {
                     LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1429,7 +1685,7 @@ mod win_app {
             WM_TRAYICON => {
                 let event = (lparam.0 as u32) & 0xFFFF;
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
                         restore_and_focus_window(hwnd);
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -1441,7 +1697,13 @@ mod win_app {
             }
 
             WM_APP_TRAY_HIDE_WINDOW => {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                hide_window_to_tray(hwnd);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_RESTORE_WINDOW => {
+                crate::logger::info("tray", "Restoring main window via WM_APP_TRAY_RESTORE_WINDOW");
+                restore_and_focus_window(hwnd);
                 LRESULT(0)
             }
 
@@ -1473,7 +1735,16 @@ mod win_app {
                     }
                 });
                 if let Some(tip) = tip_update {
-                    update_tray_tooltip(hwnd, &tip);
+                    if !update_tray_tooltip(hwnd, &tip) {
+                        crate::logger::warn("tray", "NIM_MODIFY tooltip failed; marking tray_added=false");
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    ctx.tray_added = false;
+                                }
+                            }
+                        });
+                    }
                 }
                 LRESULT(0)
             }
@@ -1511,7 +1782,7 @@ mod win_app {
                         }
                     }
                     Some(CloseWindowAction::MinimizeToTray) => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        hide_window_to_tray(hwnd);
                     }
                     Some(CloseWindowAction::Exit) | None => {
                         let _ = DestroyWindow(hwnd);
@@ -1552,7 +1823,9 @@ mod win_app {
                     }
                 });
                 if let Some((hicon, tip)) = readd_info {
-                    let ok = add_tray_icon(hwnd, hicon, &tip);
+                    crate::logger::info("tray", "TaskbarCreated received; verifying/re-adding tray icon");
+                    let ok = refresh_tray_icon(hwnd, hicon, &tip)
+                        || add_tray_icon(hwnd, hicon, &tip);
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -1675,14 +1948,33 @@ mod win_app {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("AMLightNativeWindowClass");
 
-            let icon = LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16)).unwrap_or_default();
+            let large_icon = LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16))
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok().filter(|h| !h.is_invalid()))
+                .unwrap_or_default();
+            let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let tray_icon = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                sm_cx,
+                sm_cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .filter(|h| !h.is_invalid())
+            .unwrap_or(large_icon);
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinstance.into(),
-                hIcon: icon,
+                hIcon: large_icon,
+                hIconSm: tray_icon,
                 hCursor: cursor,
                 lpszClassName: class_name,
                 ..Default::default()
@@ -1815,6 +2107,7 @@ mod win_app {
                 ),
             );
             let mut init_mon_hz = 60u32;
+            let mut init_mon_phys = (1920u32, 1080u32);
             let mut init_hmon = 0isize;
             let mut init_mon_poll = Instant::now();
             query_window_monitor_hz(
@@ -1822,16 +2115,18 @@ mod win_app {
                 &mut init_hmon,
                 &mut init_mon_poll,
                 &mut init_mon_hz,
+                &mut init_mon_phys,
                 true,
             );
             ui.current_monitor_hz = init_mon_hz;
+            ui.current_monitor_phys_size = init_mon_phys;
             ui.is_window_focused = GetForegroundWindow() == hwnd;
             ui.is_window_minimized = IsIconic(hwnd).as_bool();
             ui.start_startup_tasks();
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let init_tray_tip = crate::format_tray_tooltip("");
-            let tray_added = add_tray_icon(hwnd, icon, &init_tray_tip);
+            let tray_added = add_tray_icon(hwnd, tray_icon, &init_tray_tip);
 
             WIN_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(WindowContext {
@@ -1844,13 +2139,15 @@ mod win_app {
                     cached_hmon: init_hmon,
                     last_mon_poll: init_mon_poll,
                     monitor_hz: init_mon_hz,
+                    monitor_phys_size: init_mon_phys,
                     force_mon_refresh: false,
                     saved_normal_window: None,
                     force_exit: false,
                     tray_added,
-                    tray_icon: icon,
+                    tray_icon,
                     taskbar_created_msg,
                     last_tray_tooltip: init_tray_tip,
+                    tray_hint_shown: false,
                 });
             });
 
@@ -1884,14 +2181,7 @@ mod win_app {
                             }
                             let force_mon = ctx.force_mon_refresh;
                             ctx.force_mon_refresh = false;
-                            query_window_monitor_hz(
-                                hwnd,
-                                &mut ctx.cached_hmon,
-                                &mut ctx.last_mon_poll,
-                                &mut ctx.monitor_hz,
-                                force_mon,
-                            );
-                            ctx.ui.current_monitor_hz = ctx.monitor_hz;
+                            refresh_window_monitor_metrics(hwnd, ctx, force_mon);
                             ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
                             if is_minimized {
                                 let was_min = ctx.ui.is_window_minimized;
@@ -1943,6 +2233,7 @@ mod win_app {
                                     let _ = sync_window_geometry_if_needed(hwnd, ctx);
                                 }
                                 ctx.ui.current_monitor_hz = ctx.monitor_hz;
+                                ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
                                 ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
                                 let _ = ctx.ui.drain_messages(&mut ctx.renderer);
                                 ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
@@ -2053,6 +2344,7 @@ mod win_app {
                                 if let Some(ctx) = borrow.as_mut() {
                                     let _ = sync_window_geometry_if_needed(hwnd, ctx);
                                     ctx.ui.current_monitor_hz = ctx.monitor_hz;
+                                    ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
                                     ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
                                     let _ = ctx.ui.drain_messages(&mut ctx.renderer);
                                     ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
@@ -2145,7 +2437,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tray_tests {
-    use super::{encode_tray_tip_utf16, format_tray_tooltip};
+    use super::{
+        encode_tray_info_body_utf16, encode_tray_info_title_utf16, encode_tray_tip_utf16,
+        format_tray_tooltip,
+    };
 
     #[test]
     fn tray_tooltip_formatting_and_utf16_truncation_safety() {
@@ -2169,5 +2464,163 @@ mod tray_tests {
         let nul_cjk = encoded_cjk.iter().position(|&u| u == 0).expect("NUL terminator");
         assert_eq!(nul_cjk, 127);
         assert!(String::from_utf16(&encoded_cjk[..nul_cjk]).is_ok());
+    }
+
+    #[test]
+    fn tray_balloon_utf16_encoding_and_surrogate_truncation_safety() {
+        let title = "AM Light 已最小化到系统托盘";
+        let body = "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口";
+
+        let enc_title = encode_tray_info_title_utf16(title);
+        let title_nul = enc_title
+            .iter()
+            .position(|&u| u == 0)
+            .expect("title NUL terminator");
+        assert_eq!(
+            String::from_utf16(&enc_title[..title_nul]).expect("valid UTF-16 title"),
+            title
+        );
+
+        let enc_body = encode_tray_info_body_utf16(body);
+        let body_nul = enc_body
+            .iter()
+            .position(|&u| u == 0)
+            .expect("body NUL terminator");
+        assert_eq!(
+            String::from_utf16(&enc_body[..body_nul]).expect("valid UTF-16 body"),
+            body
+        );
+
+        // Surrogate-pair boundary for szInfoTitle ([u16; 64] -> max 63 units): 62 ASCII + 2-unit emoji stops at 62
+        let title_boundary = format!("{}🎵", "x".repeat(62));
+        let enc_tb = encode_tray_info_title_utf16(&title_boundary);
+        let tb_nul = enc_tb.iter().position(|&u| u == 0).expect("NUL");
+        assert_eq!(tb_nul, 62);
+        assert_eq!(
+            String::from_utf16(&enc_tb[..tb_nul]).expect("valid UTF-16"),
+            "x".repeat(62)
+        );
+
+        // Surrogate-pair boundary for szInfo ([u16; 256] -> max 255 units): 254 ASCII + 2-unit emoji stops at 254
+        let body_boundary = format!("{}🎵", "y".repeat(254));
+        let enc_bb = encode_tray_info_body_utf16(&body_boundary);
+        let bb_nul = enc_bb.iter().position(|&u| u == 0).expect("NUL");
+        assert_eq!(bb_nul, 254);
+        assert_eq!(
+            String::from_utf16(&enc_bb[..bb_nul]).expect("valid UTF-16"),
+            "y".repeat(254)
+        );
+
+        // Oversized CJK strings truncate cleanly at 63 and 255 with NUL termination
+        let long_title = encode_tray_info_title_utf16(&"托".repeat(100));
+        assert_eq!(long_title.iter().position(|&u| u == 0), Some(63));
+        assert!(String::from_utf16(&long_title[..63]).is_ok());
+
+        let long_body = encode_tray_info_body_utf16(&"盘".repeat(400));
+        assert_eq!(long_body.iter().position(|&u| u == 0), Some(255));
+        assert!(String::from_utf16(&long_body[..255]).is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wm_app_tray_restore_window_is_unique_among_all_wm_app_messages() {
+        use crate::app_ui::{
+            WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW,
+            WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+        };
+        use crate::audio_viz::WM_APP_AUDIO_WAKE;
+        use std::collections::HashSet;
+
+        const WM_TRAYICON_VAL: u32 = 0x8000 + 42;
+        let ids = [
+            WM_APP_SYNC_MINIMAL_WINDOW,
+            WM_APP_TRAY_HIDE_WINDOW,
+            WM_APP_TRAY_FORCE_EXIT,
+            WM_APP_TRAY_UPDATE_TOOLTIP,
+            WM_APP_TRAY_RESTORE_WINDOW,
+            WM_APP_AUDIO_WAKE,
+            WM_TRAYICON_VAL,
+        ];
+        let unique: HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate WM_APP_* message IDs detected");
+        for id in ids {
+            assert!(
+                (0x8000..0xC000).contains(&id),
+                "message ID 0x{id:04X} outside WM_APP range"
+            );
+        }
+        assert_eq!(WM_APP_TRAY_RESTORE_WINDOW, 0x801F);
+    }
+
+    #[test]
+    fn physical_size_from_monitor_rect_handles_standard_multi_monitor_and_fallbacks() {
+        use crate::physical_size_from_monitor_rect;
+
+        // Standard primary monitors (1080p, 2K/1440p, 4K, Ultrawide)
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 1920, 1080), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 2560, 1440), (2560, 1440));
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 3840, 2160), (3840, 2160));
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 3440, 1440), (3440, 1440));
+
+        // Secondary monitors at negative or positive virtual-desktop offsets
+        assert_eq!(physical_size_from_monitor_rect(-3840, 0, 0, 2160), (3840, 2160));
+        assert_eq!(physical_size_from_monitor_rect(1920, -360, 5760, 1800), (3840, 2160));
+        assert_eq!(physical_size_from_monitor_rect(-1440, -2560, 0, 0), (1440, 2560));
+
+        // Degenerate / empty / inverted rectangles fall back safely to (1920, 1080)
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 0, 0), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(100, 100, 100, 1080), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(100, 100, 1920, 100), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(500, 100, 100, 500), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(0, 500, 1920, 100), (1920, 1080));
+    }
+
+    #[test]
+    fn xbutton1_wparam_matches_only_side_back_button() {
+        use crate::is_xbutton1_wparam;
+
+        // XBUTTON1 (HIWORD == 1), with or without low-word modifier flags (MK_SHIFT, MK_CONTROL, etc.)
+        assert!(is_xbutton1_wparam(1usize << 16));
+        assert!(is_xbutton1_wparam((1usize << 16) | 0x002C));
+        assert!(is_xbutton1_wparam((1usize << 16) | 0xFFFF));
+
+        // XBUTTON2 (HIWORD == 2) and other values must NOT match XBUTTON1
+        assert!(!is_xbutton1_wparam(2usize << 16));
+        assert!(!is_xbutton1_wparam((2usize << 16) | 0x0040));
+        assert!(!is_xbutton1_wparam(0));
+        assert!(!is_xbutton1_wparam(1));
+        assert!(!is_xbutton1_wparam(3usize << 16));
+    }
+
+    #[test]
+    fn alt_left_back_shortcut_matches_only_bare_alt_left() {
+        use crate::is_alt_left_back_shortcut;
+
+        const VK_LEFT_CODE: u16 = 0x25;
+        const VK_RIGHT_CODE: u16 = 0x27;
+        const VK_F4_CODE: u16 = 0x73;
+        const VK_SPACE_CODE: u16 = 0x20;
+        const VK_TAB_CODE: u16 = 0x09;
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT.0,
+            VK_LEFT_CODE
+        );
+
+        // Exact match: Alt + Left without Ctrl or Shift
+        assert!(is_alt_left_back_shortcut(VK_LEFT_CODE, true, false, false));
+
+        // Reject missing Alt or extra modifiers
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, false, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, true, true, false));
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, true, false, true));
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, true, true, true));
+
+        // Reject other system shortcuts so Alt+F4 / Alt+Space / Alt+Tab / Alt+Right pass to OS
+        assert!(!is_alt_left_back_shortcut(VK_RIGHT_CODE, true, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_F4_CODE, true, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_SPACE_CODE, true, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_TAB_CODE, true, false, false));
     }
 }

@@ -1179,7 +1179,7 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 跨平台歌单迁移升级 6 路并发加速匹配（支持即时中止），QQ 音乐歌单分页同步上限提升至 5,000 首\n\
              • 新增启动自动检查更新、后台静默更新安装及更新概要提示"
         ),
-        "0.2.14" | _ => format!(
+        "0.2.14" => format!(
             "AM Light v{ver} 更新概要 / What's New:\n\
              【已修复 Bug】\n\
              • 修复 Live 曲目动态封面串为正式专辑动态封面的问题（Issue #2）\n\
@@ -1195,6 +1195,35 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 网易云音乐新增「心动模式」一键开启，顶部「一起听」双人图标优化并在歌词页自动隐藏\n\
              【实验性 / 测试功能说明】\n\
              • 「多源上传资料库 / 虚拟歌单」与「Spotify 播放引擎（内置 Edge Widevine）」目前均为测试/实验性功能，可能存在较多 Bug，欢迎提交 Issue 反馈！"
+        ),
+        "0.2.15" => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【已修复 Bug】\n\
+             • 修复本地音乐含中文及 # 路径（如 MC#）播放时切片崩溃卡死、点击「下一首」偶发无声与 .ogg 缺解码器错误提示\n\
+             • 修复播放中点击暂停导致进度条倒退与歌词抽搐（覆盖全播放后端与歌词时钟）\n\
+             • 修复全屏/歌词页切换后左上角「编辑」按钮弹簧震荡抽搐，以及歌词页顶部右侧点击不可见歌词误跳转\n\
+             • 修复多声部（x-bg）歌词模糊异常、点击关闭按钮未最小化到系统托盘、Apple Music 艺人头像无法显示与详情页连续返回数据错位\n\
+             【新增与优化】\n\
+             • 歌词页新增封面/动态封面清晰度三档设置（自动 / 开启压缩 / 关闭压缩），2K/4K 屏自动开启高清动态与静态封面\n\
+             • 歌词页加载态升级为呼吸三点动效与匹配成功模糊渐入过渡；底部新增永久自动隐藏的 iPadOS 风格小白条\n\
+             • 精简播放准备期加载态（移除封面转圈遮罩，仅保留播放控件加载动画）；重构返回导航并支持滚动位置恢复、鼠标侧键与 Alt+←\n\
+             • Apple Music 原生「下一首播放」支持即时插入待播清单；多艺人曲目支持自由选择前往任意一位艺人主页；杜比全景声标注搁置说明"
+        ),
+        "0.2.16" | _ => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【已修复 Bug】\n\
+             • 修复本地音乐含中文及 # 路径（如 MC#）播放时切片崩溃卡死、点击「下一首」偶发无声与 .ogg 缺解码器错误提示\n\
+             • 修复播放中点击暂停导致进度条倒退与歌词抽搐（覆盖全播放后端与歌词时钟）\n\
+             • 修复全屏/歌词页切换后左上角「编辑」按钮弹簧震荡抽搐，以及歌词页顶部右侧点击不可见歌词误跳转\n\
+             • 修复多声部（x-bg）歌词模糊异常、点击关闭按钮未最小化到系统托盘、Apple Music 艺人头像无法显示与详情页连续返回数据错位\n\
+             【新增与优化】\n\
+             • 歌词页新增封面/动态封面清晰度三档设置（自动 / 开启压缩 / 关闭压缩），2K/4K 屏自动开启高清动态与静态封面\n\
+             • 歌词页加载态升级为呼吸三点动效与匹配成功模糊渐入过渡；底部新增永久自动隐藏的 iPadOS 风格小白条\n\
+             • 精简播放准备期加载态（移除封面转圈遮罩，仅保留播放控件加载动画）；重构返回导航并支持滚动位置恢复、鼠标侧键与 Alt+←\n\
+             • Apple Music 原生「下一首播放」支持即时插入待播清单；多艺人曲目支持自由选择前往任意一位艺人主页；杜比全景声标注搁置说明\n\
+             • Apple Music 网页版升级为静默后台零渲染引擎，支持登录后自动隐藏窗口与 Edge 配置文件锁残留自愈（不推荐，优先建议原生无损后端）\n\
+             【实验性 / 说明】\n\
+             • 「多源上传资料库 / 虚拟歌单」与「Spotify 网页引擎」仍为实验性功能；「Apple Music 网页版」因音质上限为 AAC 256kbps 且依赖本机 Edge 进程，已标注为不推荐，建议优先使用 Apple Music 原生无损后端"
         ),
     }
 }
@@ -1295,5 +1324,55 @@ mod tests {
         let s13 = embedded_changelog_summary("0.2.13");
         assert!(s13.contains("v0.2.13"));
         assert!(s13.contains("极简模式"));
+    }
+
+    #[test]
+    fn embedded_changelog_summary_v0215_covers_key_features() {
+        let s15 = embedded_changelog_summary("v0.2.15");
+        assert!(s15.contains("v0.2.15"));
+        assert!(s15.contains("已修复 Bug"));
+        assert!(s15.contains("新增与优化"));
+        assert!(s15.contains("MC#"));
+        assert!(s15.contains(".ogg"));
+        assert!(s15.contains("进度条倒退"));
+        assert!(s15.contains("弹簧震荡"));
+        assert!(s15.contains("x-bg"));
+        assert!(s15.contains("系统托盘"));
+        assert!(s15.contains("艺人头像"));
+        assert!(s15.contains("清晰度三档设置"));
+        assert!(s15.contains("呼吸三点"));
+        assert!(s15.contains("小白条"));
+        assert!(s15.contains("Alt+←"));
+        assert!(s15.contains("下一首播放"));
+        assert!(s15.contains("多艺人"));
+        assert!(s15.contains("杜比全景声"));
+    }
+
+    #[test]
+    fn embedded_changelog_summary_v0216_covers_key_features() {
+        let s16 = embedded_changelog_summary("v0.2.16");
+        assert!(s16.contains("v0.2.16"));
+        assert!(s16.contains("已修复 Bug"));
+        assert!(s16.contains("新增与优化"));
+        assert!(s16.contains("实验性 / 说明"));
+        assert!(s16.contains("MC#"));
+        assert!(s16.contains(".ogg"));
+        assert!(s16.contains("进度条倒退"));
+        assert!(s16.contains("弹簧震荡"));
+        assert!(s16.contains("x-bg"));
+        assert!(s16.contains("系统托盘"));
+        assert!(s16.contains("艺人头像"));
+        assert!(s16.contains("清晰度三档设置"));
+        assert!(s16.contains("呼吸三点"));
+        assert!(s16.contains("小白条"));
+        assert!(s16.contains("Alt+←"));
+        assert!(s16.contains("下一首播放"));
+        assert!(s16.contains("多艺人"));
+        assert!(s16.contains("杜比全景声"));
+        assert!(s16.contains("后台零渲染引擎"));
+        assert!(s16.contains("锁残留自愈"));
+        assert!(s16.contains("不推荐"));
+        assert!(s16.contains("AAC 256kbps"));
+        assert!(s16.contains("Spotify"));
     }
 }

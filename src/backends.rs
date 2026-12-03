@@ -6,7 +6,7 @@ pub enum PlaybackBackend {
     /// Apple Music 原生内置播放服务 (`AMPLibraryAgent`) / 官方桌面端
     #[default]
     AppleMusicNative,
-    /// 网页版 Apple Music (Edge MusicKit JS v3 引擎，免装商店版客户端)
+    /// 网页版 Apple Music (不推荐：内置 Edge 后台零渲染引擎 MusicKit JS / Widevine，音质上限 AAC 256kbps)
     AppleMusicWeb,
     /// 网易云音乐 (原生 MediaFoundation + WASAPI 直出播放，支持扫码登录与 YRC 逐字歌词)
     NetEase,
@@ -37,7 +37,7 @@ impl PlaybackBackend {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::AppleMusicNative => "Apple Music 原生",
-            Self::AppleMusicWeb => "Apple Music 网页",
+            Self::AppleMusicWeb => "AM 网页 (不推荐)",
             Self::NetEase => "网易云音乐",
             Self::QQMusic => "QQ 音乐",
             Self::Local => "本地与 NAS",
@@ -50,7 +50,7 @@ impl PlaybackBackend {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::AppleMusicNative => "Apple Music",
-            Self::AppleMusicWeb => "Apple Music 网页版",
+            Self::AppleMusicWeb => "Apple Music 网页版 (不推荐)",
             Self::NetEase => "网易云音乐",
             Self::QQMusic => "QQ 音乐",
             Self::Local => "本地与 NAS",
@@ -76,7 +76,7 @@ impl PlaybackBackend {
     pub fn description(self) -> &'static str {
         match self {
             Self::AppleMusicNative => "通过本机 Apple Music 后台服务播放 Hi-Res / 无损 ALAC，主页与资料库同步官方目录",
-            Self::AppleMusicWeb => "通过内置 Edge MusicKit JS 网页引擎播放 Apple Music 完整曲库与电台，无需微软商店原版客户端",
+            Self::AppleMusicWeb => "不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端",
             Self::NetEase => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为网易云曲库，支持内置扫码登录与 YRC 逐字歌词",
             Self::QQMusic => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为 QQ 音乐巅峰榜与歌单，支持 Cookie 解锁高音质",
             Self::Local => "播放本机硬盘、SMB 共享 (\\\\nas\\share)、WebDAV 与 Subsonic/Navidrome 曲库，原生 MediaFoundation + WASAPI 直出",
@@ -393,6 +393,7 @@ pub struct WebAmStatus {
     pub ready: bool,
     pub authorized: bool,
     pub window_visible: bool,
+    pub zero_render_background: bool,
     pub storefront: String,
     pub status_text: String,
 }
@@ -689,6 +690,687 @@ pub fn match_track_score(
     score.clamp(0.0, 1.15)
 }
 
+/// Well-known single-entity bands/duos/artists whose canonical names contain `,`, `&`, `/`,
+/// `+`, or `with`, sorted strictly longest-first so compound names (e.g. `"Crosby, Stills,
+/// Nash & Young"` before `"Crosby, Stills & Nash"`, `"Daryl Hall & John Oates"` before
+/// `"Hall & Oates"`) are masked before shorter substrings.
+const PROTECTED_ARTIST_ENTITIES: &[&str] = &[
+    "Bruce Springsteen & The E Street Band",
+    "Edward Sharpe & The Magnetic Zeros",
+    "Smokey Robinson & The Miracles",
+    "Martha Reeves & The Vandellas",
+    "Tom Petty & The Heartbreakers",
+    "Crosby, Stills, Nash & Young",
+    "Me First & the Gimme Gimmes",
+    "Nick Cave & The Bad Seeds",
+    "Bob Marley & The Wailers",
+    "Gladys Knight & The Pips",
+    "Daryl Hall & John Oates",
+    "Siouxsie & the Banshees",
+    "Emerson, Lake & Palmer",
+    "Florence + The Machine",
+    "Florence & The Machine",
+    "KC & the Sunshine Band",
+    "Martha & The Vandellas",
+    "Sly & The Family Stone",
+    "Crosby, Stills & Nash",
+    "Hootie & the Blowfish",
+    "Huey Lewis & The News",
+    "Marina & the Diamonds",
+    "Peter, Bjorn and John",
+    "The Mamas & The Papas",
+    "Blood, Sweat & Tears",
+    "Earth, Wind and Fire",
+    "Peter, Paul and Mary",
+    "Sleeping With Sirens",
+    "Angus & Julia Stone",
+    "Dance With The Dead",
+    "Derek & the Dominos",
+    "Echo & The Bunnymen",
+    "Fitz & The Tantrums",
+    "Peter, Bjorn & John",
+    "Captain & Tennille",
+    "Earth, Wind & Fire",
+    "Peter, Paul & Mary",
+    "Tyler, The Creator",
+    "Ashford & Simpson",
+    "Belle & Sebastian",
+    "Ike & Tina Turner",
+    "Loggins & Messina",
+    "Simon & Garfunkel",
+    "Coheed & Cambria",
+    "Kool & The Gang",
+    "Above & Beyond",
+    "Chase & Status",
+    "Mumford & Sons",
+    "Peaches & Herb",
+    "Seals & Crofts",
+    "Brooks & Dunn",
+    "Of Mice & Men",
+    "Years & Years",
+    "Hall & Oates",
+    "Sly & Robbie",
+    "Sonny & Cher",
+    "Tegan & Sara",
+    "Iron & Wine",
+    "Dan & Shay",
+    "Sam & Dave",
+    "Love/Hate",
+    "Aly & AJ",
+    "AC / DC",
+    "AC/DC",
+];
+
+#[inline]
+fn is_cjk_like(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+#[inline]
+fn is_artist_separator_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '，' | '、' | ';' | '；' | '&' | '＆' | '/' | '／' | '×'
+    )
+}
+
+fn mask_protected_entities(input: &str, masked: &mut Vec<String>) -> String {
+    let has_candidate_char = input.bytes().any(|b| matches!(b, b'&' | b',' | b'/' | b'+'))
+        || input.to_ascii_lowercase().contains("with");
+    if !has_candidate_char {
+        return input.to_string();
+    }
+
+    let mut work = input.to_string();
+    for &entity in PROTECTED_ARTIST_ENTITIES {
+        let ent_bytes = entity.as_bytes();
+        let ent_len = ent_bytes.len();
+        if work.len() < ent_len {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while search_from + ent_len <= work.len() {
+            let found = {
+                let hay = work.as_bytes();
+                let mut hit = None;
+                let mut i = search_from;
+                while i + ent_len <= hay.len() {
+                    if hay[i].eq_ignore_ascii_case(&ent_bytes[0])
+                        && hay[i..i + ent_len].eq_ignore_ascii_case(ent_bytes)
+                    {
+                        let left_ok = i == 0
+                            || work[..i]
+                                .chars()
+                                .next_back()
+                                .is_none_or(|c| !c.is_alphanumeric());
+                        let right_ok = i + ent_len == hay.len()
+                            || work[i + ent_len..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !c.is_alphanumeric());
+                        if left_ok && right_ok {
+                            hit = Some(i);
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                hit
+            };
+
+            let Some(pos) = found else {
+                break;
+            };
+            let orig = work[pos..pos + ent_len].to_string();
+            let idx = masked.len();
+            masked.push(orig);
+            let placeholder = format!("\u{E000}{idx}\u{E001}");
+            work.replace_range(pos..pos + ent_len, &placeholder);
+            search_from = pos + placeholder.len();
+        }
+    }
+    work
+}
+
+fn unmask_protected_entities(input: &str, masked: &[String]) -> String {
+    if masked.is_empty() || !input.contains('\u{E000}') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('\u{E000}') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + '\u{E000}'.len_utf8()..];
+        if let Some(end) = after_start.find('\u{E001}') {
+            let idx_str = &after_start[..end];
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(orig) = masked.get(idx) {
+                    out.push_str(orig);
+                    rest = &after_start[end + '\u{E001}'.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        out.push('\u{E000}');
+        rest = after_start;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_non_artist_with_phrase(rest: &str) -> bool {
+    let lower = rest.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "lyrics"
+            | "lyric"
+            | "commentary"
+            | "intro"
+            | "outro"
+            | "spoken intro"
+            | "spoken outro"
+            | "bonus track"
+            | "bonus tracks"
+            | "official video"
+            | "official audio"
+            | "music video"
+            | "audio"
+            | "video"
+            | "instrumental"
+            | "karaoke"
+    )
+}
+
+fn strip_collab_keyword_prefix(inner: &str, from_title: bool) -> Option<&str> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    const DOTTED: &[&str] = &["feat.", "ft."];
+    for kw in DOTTED {
+        if trimmed.len() > kw.len()
+            && trimmed.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+        {
+            let after = &trimmed[kw.len()..];
+            if after.starts_with('.') {
+                continue;
+            }
+            let rest = after.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：');
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+
+    const UNDOTTED: &[(&str, bool)] = &[
+        ("featuring", false),
+        ("feat", false),
+        ("ft", false),
+        ("with", true),
+    ];
+    for &(kw, is_with) in UNDOTTED {
+        if trimmed.len() > kw.len()
+            && trimmed.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+        {
+            let after = &trimmed[kw.len()..];
+            let Some(first) = after.chars().next() else {
+                continue;
+            };
+            if !(first.is_whitespace() || first == ':' || first == '：') {
+                continue;
+            }
+            let rest = after.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：');
+            if rest.is_empty() {
+                continue;
+            }
+            if from_title && is_with && is_non_artist_with_phrase(rest) {
+                return None;
+            }
+            return Some(rest);
+        }
+    }
+
+    None
+}
+
+/// Scans `input` for parenthesized/bracketed collaboration credits such as `(feat. ...)`,
+/// `[feat. ...]`, `(ft. ...)`, `(featuring ...)`, `(with ...)`, `（feat. ...）`, `【feat. ...】`.
+/// Non-collaboration brackets (e.g. `(Live)`, `(Remastered)`, `[live from Vevo]`, `[nZk]`) are
+/// preserved untouched, while nested collaboration parens inside non-collab parens are still found.
+fn extract_bracketed_collabs(
+    input: &str,
+    keep_remainder: bool,
+    from_title: bool,
+) -> (String, Vec<String>) {
+    let mut remainder = if keep_remainder {
+        String::with_capacity(input.len())
+    } else {
+        String::new()
+    };
+    let mut collabs: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        let is_paren = matches!(ch, '(' | '（');
+        let is_square = matches!(ch, '[' | '【');
+        if is_paren || is_square {
+            let after_open = i + ch_len;
+            let mut depth = 1usize;
+            let mut close_pos: Option<(usize, usize)> = None;
+            for (rel_idx, c) in input[after_open..].char_indices() {
+                if is_paren {
+                    if matches!(c, '(' | '（') {
+                        depth += 1;
+                    } else if matches!(c, ')' | '）') {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_pos = Some((after_open + rel_idx, c.len_utf8()));
+                            break;
+                        }
+                    }
+                } else if matches!(c, '[' | '【') {
+                    depth += 1;
+                } else if matches!(c, ']' | '】') {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = Some((after_open + rel_idx, c.len_utf8()));
+                        break;
+                    }
+                }
+            }
+
+            let (inner_end, next_i) = match close_pos {
+                Some((pos, clen)) => (pos, pos + clen),
+                None => (input.len(), input.len()),
+            };
+            let inner = &input[after_open..inner_end];
+            if let Some(extracted) = strip_collab_keyword_prefix(inner, from_title) {
+                collabs.push(extracted.to_string());
+                if keep_remainder {
+                    remainder.push(' ');
+                }
+                i = next_i;
+                continue;
+            }
+        }
+
+        if keep_remainder {
+            remainder.push(ch);
+        }
+        i += ch_len;
+    }
+
+    (remainder, collabs)
+}
+
+fn is_generational_suffix_start(after_comma: &str) -> bool {
+    let trimmed = after_comma.trim_start();
+    const SUFFIXES: &[&str] = &["jr.", "jr", "sr.", "sr"];
+    for sfx in SUFFIXES {
+        if trimmed.len() >= sfx.len()
+            && trimmed.as_bytes()[..sfx.len()].eq_ignore_ascii_case(sfx.as_bytes())
+        {
+            let rest = &trimmed[sfx.len()..];
+            let boundary_ok = rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || is_artist_separator_punct(c));
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_bare_collab_keyword(s: &str, i: usize, seg_start: usize) -> Option<usize> {
+    let tail = &s[i..];
+    let prev_char = s[..i].chars().next_back();
+
+    // Dotted keywords: `feat.` / `ft.` (allowed after whitespace, CJK, punctuation, or segment start)
+    for kw in ["feat.", "ft."] {
+        if tail.len() > kw.len()
+            && tail.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+        {
+            let left_ok = prev_char.is_none_or(|c| !c.is_ascii_alphanumeric());
+            if !left_ok {
+                continue;
+            }
+            let after = &tail[kw.len()..];
+            if after.starts_with('.') {
+                continue;
+            }
+            let mut consumed = kw.len();
+            let after_colon = if let Some(rest) = after.strip_prefix(':') {
+                consumed += 1;
+                rest
+            } else if let Some(rest) = after.strip_prefix('：') {
+                consumed += '：'.len_utf8();
+                rest
+            } else {
+                after
+            };
+            let rest = after_colon.trim_start();
+            if !rest.is_empty()
+                && !rest.chars().next().is_some_and(is_artist_separator_punct)
+            {
+                return Some(consumed);
+            }
+        }
+    }
+
+    // Undotted keywords: `featuring`, `feat`, `ft`
+    for kw in ["featuring", "feat", "ft"] {
+        if tail.len() > kw.len()
+            && tail.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+        {
+            let left_ok = prev_char.is_none_or(|c| c.is_whitespace() || is_artist_separator_punct(c));
+            if !left_ok {
+                continue;
+            }
+            let after = &tail[kw.len()..];
+            let Some(first) = after.chars().next() else {
+                continue;
+            };
+            if !(first.is_whitespace() || first == ':' || first == '：') {
+                continue;
+            }
+            let mut consumed = kw.len();
+            let after_colon = if let Some(rest) = after.strip_prefix(':') {
+                consumed += 1;
+                rest
+            } else if let Some(rest) = after.strip_prefix('：') {
+                consumed += '：'.len_utf8();
+                rest
+            } else {
+                after
+            };
+            let rest = after_colon.trim_start();
+            if !rest.is_empty()
+                && !rest.chars().next().is_some_and(is_artist_separator_punct)
+            {
+                return Some(consumed);
+            }
+        }
+    }
+
+    // Bare `with`: requires non-empty artist on the left AND whitespace on both sides,
+    // so bands starting with "With ..." (e.g. "With Confidence") stay intact.
+    if tail.len() > 4 && tail.as_bytes()[..4].eq_ignore_ascii_case(b"with") {
+        let left_ok =
+            prev_char.is_some_and(char::is_whitespace) && !s[seg_start..i].trim().is_empty();
+        if left_ok {
+            let after = &tail[4..];
+            if after.chars().next().is_some_and(char::is_whitespace) {
+                let rest = after.trim_start();
+                if !rest.is_empty()
+                    && !rest.chars().next().is_some_and(is_artist_separator_punct)
+                {
+                    return Some(4);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn clean_artist_token(raw: &str) -> String {
+    let mut s = raw
+        .trim_matches(|c: char| c.is_whitespace() || is_artist_separator_punct(c))
+        .to_string();
+
+    loop {
+        let before_len = s.len();
+        s = s
+            .trim_matches(|c: char| c.is_whitespace() || is_artist_separator_punct(c))
+            .to_string();
+
+        // Trim obviously stray unmatched closing/opening brackets without harming balanced
+        // artist names like `SawanoHiroyuki[nZk]` or `宇多田光 (Utada Hikaru)`.
+        while s.starts_with(|c: char| matches!(c, ')' | '）' | ']' | '】')) {
+            s.remove(0);
+        }
+        while s.ends_with(|c: char| matches!(c, '(' | '（' | '[' | '【')) {
+            s.pop();
+        }
+        for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
+            while s.ends_with(close)
+                && s.chars().filter(|&c| c == close).count()
+                    > s.chars().filter(|&c| c == open).count()
+            {
+                s.pop();
+            }
+            while s.starts_with(open)
+                && s.chars().filter(|&c| c == open).count()
+                    > s.chars().filter(|&c| c == close).count()
+            {
+                s.remove(0);
+            }
+        }
+
+        s = s
+            .trim_matches(|c: char| c.is_whitespace() || is_artist_separator_punct(c))
+            .to_string();
+        if s.len() == before_len {
+            break;
+        }
+    }
+
+    if s.is_empty() {
+        return String::new();
+    }
+
+    // Collapse consecutive whitespace runs into a single ASCII space.
+    let mut normalized = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        pending_space = false;
+        normalized.push(ch);
+    }
+    normalized
+}
+
+fn split_and_push_artist_segment(segment: &str, out: &mut Vec<String>) {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut masked: Vec<String> = Vec::new();
+    let s = mask_protected_entities(trimmed, &mut masked);
+
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        // 1. Unconditional single-char delimiters (`/`, `／`, `、`, `，`, `;`, `；`, `＆`, `×`)
+        if matches!(ch, '/' | '／' | '、' | '，' | ';' | '；' | '＆' | '×') {
+            pieces.push(&s[seg_start..i]);
+            i += ch_len;
+            seg_start = i;
+            continue;
+        }
+
+        // 2. ASCII `&` when spaced or adjacent to CJK/Kana/Hangul (leaves unspaced `R&B` intact)
+        if ch == '&' {
+            let prev = s[..i].chars().next_back();
+            let next = s[i + 1..].chars().next();
+            if prev.is_some_and(|c| c.is_whitespace() || is_cjk_like(c))
+                || next.is_some_and(|c| c.is_whitespace() || is_cjk_like(c))
+            {
+                pieces.push(&s[seg_start..i]);
+                i += 1;
+                seg_start = i;
+                continue;
+            }
+        }
+
+        // 3. ASCII `,` when spaced or adjacent to CJK (skipping digit groups like `3,000`
+        //    and generational suffixes like `Grover Washington, Jr.`)
+        if ch == ',' {
+            let prev = s[..i].chars().next_back();
+            let next = s[i + 1..].chars().next();
+            let between_digits =
+                prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit());
+            if !between_digits
+                && (next.is_some_and(|c| c.is_whitespace() || is_cjk_like(c))
+                    || prev.is_some_and(|c| c.is_whitespace() || is_cjk_like(c)))
+                && !is_generational_suffix_start(&s[i + 1..])
+            {
+                pieces.push(&s[seg_start..i]);
+                i += 1;
+                seg_start = i;
+                continue;
+            }
+        }
+
+        // 4. Spaced lowercase ` x ` collaboration mark (never splits `Max`, `Lil Nas X`, `X Japan`,
+        //    `The xx`, `Charli XCX`)
+        if ch == 'x' {
+            let prev = s[..i].chars().next_back();
+            let next = s[i + 1..].chars().next();
+            if prev.is_some_and(char::is_whitespace)
+                && next.is_some_and(char::is_whitespace)
+                && !s[seg_start..i].trim().is_empty()
+            {
+                let rest = s[i + 1..].trim_start();
+                if !rest.is_empty()
+                    && !rest.chars().next().is_some_and(is_artist_separator_punct)
+                {
+                    pieces.push(&s[seg_start..i]);
+                    i += 1;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // 5. Bare collaboration keywords (`feat.`, `feat`, `ft.`, `ft`, `featuring`, `with`)
+        if matches!(ch, 'f' | 'F' | 'w' | 'W') {
+            if let Some(kw_len) = match_bare_collab_keyword(&s, i, seg_start) {
+                pieces.push(&s[seg_start..i]);
+                i += kw_len;
+                seg_start = i;
+                continue;
+            }
+        }
+
+        i += ch_len;
+    }
+
+    pieces.push(&s[seg_start..]);
+
+    for piece in pieces {
+        let unmasked = unmask_protected_entities(piece, &masked);
+        let cleaned = clean_artist_token(&unmasked);
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+}
+
+fn artist_dedup_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut pending_space = false;
+    for ch in name.chars() {
+        let folded = match fold_fullwidth_char(ch) {
+            '\u{2018}' | '\u{2019}' | '\u{2032}' | '\u{02BC}' | '`' => '\'',
+            other => other,
+        };
+        if folded.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        for lc in folded.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn is_generic_placeholder_artist(name: &str) -> bool {
+    let key = artist_dedup_key(name);
+    matches!(
+        key.as_str(),
+        "various artists" | "unknown artist" | "群星" | "未知艺人" | "未知艺术家" | "未知歌手"
+    )
+}
+
+/// Extracts an ordered, case-insensitively deduplicated list of individual artist names from
+/// combined artist metadata (`artist_str`) plus any explicit parenthesized/bracketed featured
+/// artist credits in `track_title` (such as `(feat. ...)`, `[ft. ...]`, `(with ...)`, `（feat. ...）`).
+///
+/// Protects well-known single-entity bands/duos/artists whose names contain `,`, `&`, `/`, `+`,
+/// or `with` (e.g. `"Tyler, The Creator"`, `"AC/DC"`, `"Simon & Garfunkel"`, `"Earth, Wind & Fire"`)
+/// both solo and in collaborations, and drops generic placeholders (`"Various Artists"`, `"群星"`,
+/// `"未知艺人"`, `"Unknown Artist"`) whenever real artists are present.
+pub fn split_artist_names(artist_str: &str, track_title: Option<&str>) -> Vec<String> {
+    let mut raw_artists: Vec<String> = Vec::new();
+
+    let artist_trimmed = artist_str.trim();
+    if !artist_trimmed.is_empty() {
+        let (primary_part, artist_collabs) =
+            extract_bracketed_collabs(artist_trimmed, true, false);
+        split_and_push_artist_segment(&primary_part, &mut raw_artists);
+        for collab in artist_collabs {
+            split_and_push_artist_segment(&collab, &mut raw_artists);
+        }
+    }
+
+    if let Some(title) = track_title {
+        let title_trimmed = title.trim();
+        if !title_trimmed.is_empty() {
+            let (_, title_collabs) = extract_bracketed_collabs(title_trimmed, false, true);
+            for collab in title_collabs {
+                split_and_push_artist_segment(&collab, &mut raw_artists);
+            }
+        }
+    }
+
+    let mut seen: Vec<String> = Vec::with_capacity(raw_artists.len());
+    let mut out: Vec<String> = Vec::with_capacity(raw_artists.len());
+    for name in raw_artists {
+        let key = artist_dedup_key(&name);
+        if key.is_empty() || seen.iter().any(|k| k == &key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(name);
+    }
+
+    if out.iter().any(|a| !is_generic_placeholder_artist(a)) {
+        out.retain(|a| !is_generic_placeholder_artist(a));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,6 +1545,13 @@ mod tests {
         assert_eq!(PlaybackBackend::Spotify.mode_tag(), "spotify");
         assert_eq!(PlaybackBackend::Spotify.short_label(), "Spotify (实验性)");
         assert_eq!(PlaybackBackend::Spotify.display_name(), "Spotify (实验性)");
+        assert_eq!(PlaybackBackend::AppleMusicWeb.short_label(), "AM 网页 (不推荐)");
+        assert_eq!(
+            PlaybackBackend::AppleMusicWeb.display_name(),
+            "Apple Music 网页版 (不推荐)"
+        );
+        assert!(PlaybackBackend::AppleMusicWeb.description().contains("不推荐"));
+        assert!(PlaybackBackend::AppleMusicWeb.description().contains("AAC 256kbps"));
         assert_eq!(
             PlaybackBackend::Spotify.home_heading(),
             "Spotify (实验性) · 主页"
@@ -904,5 +1593,344 @@ mod tests {
         assert!(legacy_stream.fallback_urls.is_empty());
         assert!(legacy_stream.local_path.is_none());
         assert!(!legacy_stream.use_range_stream);
+    }
+
+    #[test]
+    fn protected_artist_entities_are_sorted_longest_first() {
+        for pair in PROTECTED_ARTIST_ENTITIES.windows(2) {
+            assert!(
+                pair[0].len() >= pair[1].len(),
+                "PROTECTED_ARTIST_ENTITIES out of order: {:?} ({}) before {:?} ({})",
+                pair[0],
+                pair[0].len(),
+                pair[1],
+                pair[1].len()
+            );
+        }
+    }
+
+    #[test]
+    fn split_artist_names_keeps_single_artists_and_word_x_intact() {
+        for single in [
+            "周杰伦",
+            "Taylor Swift",
+            "Lil Nas X",
+            "Charli XCX",
+            "X Japan",
+            "The xx",
+            "Max",
+            "With Confidence",
+            "Little Feat",
+            "R.E.M.",
+            "H.E.R.",
+            "SawanoHiroyuki[nZk]",
+            "Gnarls Barkley",
+            "Disclosure",
+            "Honne",
+            "Oh Wonder",
+            "The Chainsmokers",
+            "YOASOBI",
+            "R&B",
+        ] {
+            assert_eq!(
+                split_artist_names(single, None),
+                vec![single.to_string()],
+                "single artist must not split: {single}"
+            );
+        }
+        assert!(split_artist_names("", None).is_empty());
+        assert!(split_artist_names("   \u{3000} ", Some("Song (Live)")).is_empty());
+    }
+
+    #[test]
+    fn split_artist_names_protects_known_entities_solo_and_in_collaborations() {
+        for protected in [
+            "Tyler, The Creator",
+            "AC/DC",
+            "Simon & Garfunkel",
+            "Earth, Wind & Fire",
+            "Above & Beyond",
+            "Hall & Oates",
+            "Daryl Hall & John Oates",
+            "Mumford & Sons",
+            "Iron & Wine",
+            "Angus & Julia Stone",
+            "Tom Petty & The Heartbreakers",
+            "Bob Marley & The Wailers",
+            "Bruce Springsteen & The E Street Band",
+            "Kool & The Gang",
+            "Brooks & Dunn",
+            "Nick Cave & The Bad Seeds",
+            "Echo & The Bunnymen",
+            "Hootie & the Blowfish",
+            "Florence + The Machine",
+            "Crosby, Stills & Nash",
+            "Crosby, Stills, Nash & Young",
+            "Peter, Paul and Mary",
+            "Peter, Bjorn and John",
+            "Belle and Sebastian",
+            "Tegan and Sara",
+            "The Mamas & The Papas",
+            "The Mamas & the Papas",
+            "Sly & The Family Stone",
+            "Huey Lewis & The News",
+            "Siouxsie and the Banshees",
+            "KC and the Sunshine Band",
+            "Gladys Knight & The Pips",
+            "Martha & The Vandellas",
+            "Smokey Robinson & The Miracles",
+            "Derek and the Dominos",
+            "Me First and the Gimme Gimmes",
+            "Coheed and Cambria",
+            "Of Mice & Men",
+            "Chase & Status",
+            "Years & Years",
+            "Sleeping With Sirens",
+        ] {
+            assert_eq!(
+                split_artist_names(protected, None),
+                vec![protected.to_string()],
+                "protected single entity must remain 1 item: {protected}"
+            );
+        }
+
+        // Protected entities collaborating with other artists must stay intact while splitting peers
+        assert_eq!(
+            split_artist_names("Tyler, The Creator & Kali Uchis", None),
+            vec!["Tyler, The Creator", "Kali Uchis"]
+        );
+        assert_eq!(
+            split_artist_names("Kali Uchis, Tyler, The Creator & Bootsy Collins", None),
+            vec!["Kali Uchis", "Tyler, The Creator", "Bootsy Collins"]
+        );
+        assert_eq!(
+            split_artist_names("AC/DC / Metallica", None),
+            vec!["AC/DC", "Metallica"]
+        );
+        assert_eq!(
+            split_artist_names("Earth, Wind & Fire & The Emotions", None),
+            vec!["Earth, Wind & Fire", "The Emotions"]
+        );
+        assert_eq!(
+            split_artist_names("Above & Beyond feat. Zoë Johnston", None),
+            vec!["Above & Beyond", "Zoë Johnston"]
+        );
+        assert_eq!(
+            split_artist_names("Grover Washington, Jr. & Bill Withers", None),
+            vec!["Grover Washington, Jr.", "Bill Withers"]
+        );
+        assert_eq!(
+            split_artist_names("Lil Nas X & Jack Harlow", None),
+            vec!["Lil Nas X", "Jack Harlow"]
+        );
+        assert_eq!(
+            split_artist_names("Little Feat & Bonnie Raitt", None),
+            vec!["Little Feat", "Bonnie Raitt"]
+        );
+    }
+
+    #[test]
+    fn split_artist_names_splits_all_multi_artist_delimiters_and_collab_keywords() {
+        assert_eq!(
+            split_artist_names("周杰伦 & 费玉清", None),
+            vec!["周杰伦", "费玉清"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦&费玉清", None),
+            vec!["周杰伦", "费玉清"]
+        );
+        assert_eq!(
+            split_artist_names("Lady Gaga & Bruno Mars", None),
+            vec!["Lady Gaga", "Bruno Mars"]
+        );
+        assert_eq!(
+            split_artist_names("ROSÉ & Bruno Mars", None),
+            vec!["ROSÉ", "Bruno Mars"]
+        );
+        assert_eq!(
+            split_artist_names("Kendrick Lamar & SZA", None),
+            vec!["Kendrick Lamar", "SZA"]
+        );
+        assert_eq!(
+            split_artist_names("Drake, 21 Savage", None),
+            vec!["Drake", "21 Savage"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦、温岚", None),
+            vec!["周杰伦", "温岚"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦，温岚", None),
+            vec!["周杰伦", "温岚"]
+        );
+        assert_eq!(
+            split_artist_names("林俊杰 / 蔡卓妍", None),
+            vec!["林俊杰", "蔡卓妍"]
+        );
+        assert_eq!(
+            split_artist_names("林俊杰/蔡卓妍", None),
+            vec!["林俊杰", "蔡卓妍"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦; 费玉清", None),
+            vec!["周杰伦", "费玉清"]
+        );
+        assert_eq!(
+            split_artist_names("Aimer × SawanoHiroyuki[nZk]", None),
+            vec!["Aimer", "SawanoHiroyuki[nZk]"]
+        );
+        assert_eq!(
+            split_artist_names("Marshmello x Bastille", None),
+            vec!["Marshmello", "Bastille"]
+        );
+        assert_eq!(
+            split_artist_names("A, B & C", None),
+            vec!["A", "B", "C"]
+        );
+        assert_eq!(
+            split_artist_names("Drake feat. Rihanna", None),
+            vec!["Drake", "Rihanna"]
+        );
+        assert_eq!(
+            split_artist_names("Drake feat Rihanna", None),
+            vec!["Drake", "Rihanna"]
+        );
+        assert_eq!(
+            split_artist_names("Drake ft. Rihanna", None),
+            vec!["Drake", "Rihanna"]
+        );
+        assert_eq!(
+            split_artist_names("Drake ft Rihanna", None),
+            vec!["Drake", "Rihanna"]
+        );
+        assert_eq!(
+            split_artist_names("Drake featuring Rihanna", None),
+            vec!["Drake", "Rihanna"]
+        );
+        assert_eq!(
+            split_artist_names("Lady Gaga with Bruno Mars", None),
+            vec!["Lady Gaga", "Bruno Mars"]
+        );
+        assert_eq!(
+            split_artist_names("Ariana Grande (feat. Ty Dolla $ign)", None),
+            vec!["Ariana Grande", "Ty Dolla $ign"]
+        );
+        assert_eq!(
+            split_artist_names("Artist A [feat. B & C]", None),
+            vec!["Artist A", "B", "C"]
+        );
+        assert_eq!(
+            split_artist_names("Artist A (ft. C)", None),
+            vec!["Artist A", "C"]
+        );
+        assert_eq!(
+            split_artist_names("Artist A (with D)", None),
+            vec!["Artist A", "D"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦（feat. 费玉清）", None),
+            vec!["周杰伦", "费玉清"]
+        );
+    }
+
+    #[test]
+    fn split_artist_names_extracts_title_credits_dedups_and_handles_placeholders() {
+        assert_eq!(
+            split_artist_names(
+                "Ariana Grande",
+                Some("safety net (feat. Ty Dolla $ign) [live from Vevo]")
+            ),
+            vec!["Ariana Grande", "Ty Dolla $ign"]
+        );
+        // Deduplicate case-insensitively when featured artist is already in artist_str
+        assert_eq!(
+            split_artist_names(
+                "Ariana Grande & Ty Dolla $ign",
+                Some("safety net (feat. Ty Dolla $ign)")
+            ),
+            vec!["Ariana Grande", "Ty Dolla $ign"]
+        );
+        assert_eq!(
+            split_artist_names("Kendrick Lamar & SZA", Some("luther (with sza)")),
+            vec!["Kendrick Lamar", "SZA"]
+        );
+        assert_eq!(
+            split_artist_names("ROSÉ & Bruno Mars", Some("APT. (feat. rosé)")),
+            vec!["ROSÉ", "Bruno Mars"]
+        );
+
+        // Regular song titles containing `with`, `&`, `,` or non-collab parens must NOT trigger false splits
+        assert_eq!(
+            split_artist_names("U2", Some("With or Without You")),
+            vec!["U2"]
+        );
+        assert_eq!(
+            split_artist_names(
+                "Queen",
+                Some("Bohemian Rhapsody (Remastered 2011) (Official Audio) [Live]")
+            ),
+            vec!["Queen"]
+        );
+        assert_eq!(
+            split_artist_names("Adele", Some("Hello (Acoustic) (from Live Session)")),
+            vec!["Adele"]
+        );
+        assert_eq!(
+            split_artist_names("Artist", Some("Track (with lyrics)")),
+            vec!["Artist"]
+        );
+
+        // Explicit parenthesized/bracketed credits in track_title
+        assert_eq!(
+            split_artist_names("Lady Gaga", Some("Die With A Smile (with Bruno Mars)")),
+            vec!["Lady Gaga", "Bruno Mars"]
+        );
+        assert_eq!(
+            split_artist_names("Travis Scott", Some("SICKO MODE [feat. Drake & Swae Lee]")),
+            vec!["Travis Scott", "Drake", "Swae Lee"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦", Some("珊瑚海（ft. 梁心颐）")),
+            vec!["周杰伦", "梁心颐"]
+        );
+        assert_eq!(
+            split_artist_names(
+                "Taylor Swift",
+                Some("Florida!!! (feat. Florence + The Machine)")
+            ),
+            vec!["Taylor Swift", "Florence + The Machine"]
+        );
+        assert_eq!(
+            split_artist_names("Artist", Some("Song (feat. SawanoHiroyuki[nZk])")),
+            vec!["Artist", "SawanoHiroyuki[nZk]"]
+        );
+
+        // Generic placeholders ignored ONLY when real artists exist
+        assert_eq!(
+            split_artist_names("Various Artists", Some("Track (feat. Billie Eilish)")),
+            vec!["Billie Eilish"]
+        );
+        assert_eq!(
+            split_artist_names("周杰伦 / 群星", None),
+            vec!["周杰伦"]
+        );
+        assert_eq!(
+            split_artist_names("未知艺人, 费玉清", None),
+            vec!["费玉清"]
+        );
+        assert_eq!(
+            split_artist_names("Various Artists", None),
+            vec!["Various Artists"]
+        );
+        assert_eq!(
+            split_artist_names("Unknown Artist", None),
+            vec!["Unknown Artist"]
+        );
+
+        // Stray punctuation trimmed cleanly without breaking valid names
+        assert_eq!(
+            split_artist_names("  Artist A ,  Artist B )  ", None),
+            vec!["Artist A", "Artist B"]
+        );
     }
 }

@@ -214,6 +214,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("Apple Music 原生", ["Apple Music 原生", "Apple Music Native", "Apple Music ネイティブ", "Apple Music 네이티브"]),
         ("Apple Music 网页", ["Apple Music 網頁", "Apple Music Web", "Apple Music Web", "Apple Music 웹"]),
         ("Apple Music 网页版", ["Apple Music 網頁版", "Apple Music Web", "Apple Music Web", "Apple Music 웹"]),
+        ("AM 网页 (不推荐)", ["AM 網頁 (不推薦)", "AM Web (Not Rec.)", "AM Web (非推奨)", "AM 웹 (비권장)"]),
+        ("Apple Music 网页版 (不推荐)", ["Apple Music 網頁版 (不推薦)", "Apple Music Web (Not Recommended)", "Apple Music Web (非推奨)", "Apple Music 웹 (비권장)"]),
         ("网易云音乐", ["網易雲音樂", "NetEase Cloud", "NetEase Music", "넷이즈 클라우드"]),
         ("QQ 音乐", ["QQ 音樂", "QQ Music", "QQ Music", "QQ 뮤직"]),
         ("外置 SMTC", ["外置 SMTC", "External SMTC", "外部 SMTC", "외부 SMTC"]),
@@ -246,6 +248,12 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Plays full Apple Music catalog & radio via embedded Edge MusicKit JS — no Microsoft Store client required",
             "内蔵Edge MusicKit JSでApple Music全曲とラジオを再生（ストア版クライアント不要）",
             "내장 Edge MusicKit JS로 Apple Music 전체 음원 및 라디오 재생 (스토어 앱 불필요)"
+        ]),
+        ("不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端", [
+            "不推薦：透過內建 Edge 背景零渲染引擎（MusicKit JS / Widevine）播放，音質上限為 AAC 256kbps 且依賴瀏覽器處理程序；建議優先使用 Apple Music 原生無損後端",
+            "Not recommended: plays via embedded Edge Silent Background Audio Engine (MusicKit JS / Widevine), capped at AAC 256kbps and dependent on browser processes; prefer Apple Music Native Lossless",
+            "非推奨：内蔵 Edge バックグラウンド音声エンジン（MusicKit JS / Widevine）で再生。音質上限は AAC 256kbps でブラウザプロセスに依存するため、Apple Music ネイティブ（ロスレス）を推奨",
+            "비권장: 내장 Edge 백그라운드 제로 렌더 오디오 엔진(MusicKit JS / Widevine)으로 재생하며 음질이 AAC 256kbps로 제한되고 브라우저 프로세스에 의존합니다. Apple Music 네이티브 무손실 백엔드 사용을 권장합니다"
         ]),
         ("原生流媒体解码直出，主页/发现/电台/搜索全面切换为网易云曲库，支持内置扫码登录与 YRC 逐字歌词", [
             "原生串流解碼直出，首頁/發現/電台/搜尋全面切換為網易雲曲庫，支援內建掃碼登入與 YRC 逐字歌詞",
@@ -282,6 +290,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("随机播放", ["隨機播放", "Shuffle", "シャッフル", "셔플"]),
         ("立即播放全部", ["立即播放全部", "Play All", "すべて再生", "전체 재생"]),
         ("下一首播放", ["下一首播放", "Play Next", "次に再生", "다음에 재생"]),
+        ("选择要前往的艺人", ["選擇要前往的藝人", "Choose Artist", "アーティストを選択", "아티스트 선택"]),
         ("添加到歌单 ›", ["加入播放清單 ›", "Add to Playlist ›", "プレイリストに追加 ›", "플레이리스트에 추가 ›"]),
         ("添加到歌单 ▾", ["加入播放清單 ▾", "Add to Playlist ▾", "プレイリストに追加 ▾", "플레이리스트에 추가 ▾"]),
         ("添加到资料库", ["加入資料庫", "Add to Library", "ライブラリに追加", "보관함에 추가"]),
@@ -499,9 +508,12 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         // --- Settings Sections & Controls ---
         ("Apple Music 账号与地区", ["Apple Music 帳號與地區", "Apple Music Account & Region", "Apple Music アカウントと地域", "Apple Music 계정 및 지역"]),
         ("网页版 Apple Music 播放引擎 (Edge MusicKit JS)", ["網頁版 Apple Music 播放引擎 (Edge MusicKit JS)", "Apple Music Web Engine (Edge MusicKit JS)", "Apple Music Web エンジン (Edge MusicKit JS)", "Apple Music 웹 엔진 (Edge MusicKit JS)"]),
+        ("网页版 Apple Music 播放引擎 (后台零渲染引擎)", ["網頁版 Apple Music 播放引擎 (背景零渲染引擎)", "Apple Music Web Engine (Silent Background Audio Engine)", "Apple Music Web エンジン (バックグラウンド音声エンジン)", "Apple Music 웹 엔진 (백그라운드 제로 렌더 오디오 엔진)"]),
+        ("网页版 Apple Music 播放引擎 (不推荐 · 后台零渲染引擎)", ["網頁版 Apple Music 播放引擎 (不推薦 · 背景零渲染引擎)", "Apple Music Web Engine (Not Recommended · Silent Background Audio Engine)", "Apple Music Web エンジン (非推奨 · バックグラウンド音声エンジン)", "Apple Music 웹 엔진 (비권장 · 백그라운드 제로 렌더 오디오 엔진)"]),
         ("启动 / 网页登录", ["啟動 / 網頁登入", "Launch / Sign In", "起動 / ログイン", "실행 / 로그인"]),
         ("显示网页窗口", ["顯示網頁視窗", "Show Web Window", "ウィンドウ表示", "웹 창 표시"]),
         ("隐藏网页窗口", ["隱藏網頁視窗", "Hide Web Window", "ウィンドウ非表示", "웹 창 숨기기"]),
+        ("切回后台无窗", ["切回背景無窗", "Background Mode", "バックグラウンドへ", "백그라운드 전환"]),
         ("同步网页 Token", ["同步網頁 Token", "Sync Web Token", "Token同期", "웹 토큰 동기화"]),
         ("关闭引擎", ["關閉引擎", "Stop Engine", "エンジン停止", "엔진 종료"]),
         ("使用本机 Edge 独立配置文件运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动同步个人资料库 Token）", [
@@ -509,6 +521,126 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Runs MusicKit JS in an isolated Edge profile with Widevine full catalog & radio; auto-syncs your library token after sign-in",
             "独立EdgeプロファイルでMusicKit JSを実行（Widevine全曲・ラジオ対応、ログイン後にTokenを自動同期）",
             "독립 Edge 프로필에서 MusicKit JS를 실행하며 로그인 후 보관함 토큰을 자동 동기화합니다"
+        ]),
+        ("默认使用无窗后台模式运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动切换至后台零渲染引擎并同步 Token）", [
+            "預設使用無窗背景模式執行 MusicKit JS（支援 Widevine 完整曲庫與電台，登入後自動切換至背景零渲染引擎並同步 Token）",
+            "Runs MusicKit JS in Silent Background Audio Engine mode by default (Widevine full catalog & radio; auto-hides after sign-in and syncs token)",
+            "既定でバックグラウンド無窓モードの MusicKit JS を使用（Widevine 全曲・ラジオ対応、ログイン後に自動でバックグラウンド切替＆Token同期）",
+            "기본적으로 무창 백그라운드 모드로 MusicKit JS 실행 (Widevine 전체 음원·라디오 지원, 로그인 후 백그라운드 제로 렌더 엔진 자동 전환 및 토큰 동기화)"
+        ]),
+        ("不推荐：音质上限为 AAC 256kbps 且依赖本机 Edge 进程，建议优先使用 Apple Music 原生无损后端。默认无窗后台运行 MusicKit JS（Widevine 完整曲库），登录后自动切回后台零渲染引擎并同步 Token。", [
+            "不推薦：音質上限為 AAC 256kbps 且依賴本機 Edge 處理程序，建議優先使用 Apple Music 原生無損後端。預設無窗背景執行 MusicKit JS（Widevine 完整曲庫），登入後自動切回背景零渲染引擎並同步 Token。",
+            "Not recommended: capped at AAC 256kbps and depends on local Edge processes; prefer Apple Music Native Lossless when available. Runs MusicKit JS silently in the background (Widevine full catalog), auto-hiding after sign-in and syncing Token.",
+            "非推奨：音質上限は AAC 256kbps でローカル Edge プロセスに依存するため、可能な限り Apple Music ネイティブ（ロスレス）を推奨します。既定で無窓バックグラウンドの MusicKit JS（Widevine 全曲対応）で動作し、ログイン後に自動でバックグラウンドへ戻り Token を同期します。",
+            "비권장: 음질이 AAC 256kbps로 제한되며 로컬 Edge 프로세스에 의존하므로 가능하면 Apple Music 네이티브 무손실 백엔드를 권장합니다. 기본적으로 무창 백그라운드 MusicKit JS(Widevine 전체 음원)로 실행되며 로그인 후 자동으로 백그라운드 전환 및 토큰 동기화를 수행합니다."
+        ]),
+        ("未启动（点击「启动 / 网页登录」或在曲库点击播放自动拉起后台零渲染引擎）", [
+            "未啟動（點擊「啟動 / 網頁登入」或在曲庫點擊播放自動拉起背景零渲染引擎）",
+            "Not started (click \"Launch / Sign In\" or play any track to start the Silent Background Audio Engine)",
+            "未起動（「起動 / ログイン」または曲の再生でバックグラウンド音声エンジンを自動起動）",
+            "시작되지 않음 ('실행 / 로그인'을 누르거나 곡을 재생하면 백그라운드 오디오 엔진이 자동 시작됩니다)"
+        ]),
+        ("正在启动后台无窗零渲染音频引擎...", [
+            "正在啟動背景無窗零渲染音訊引擎...",
+            "Starting Silent Background Audio Engine...",
+            "バックグラウンド音声エンジンを起動しています...",
+            "백그라운드 무창 오디오 엔진을 시작하는 중..."
+        ]),
+        ("正在加载 music.apple.com MusicKit JS 引擎...", [
+            "正在載入 music.apple.com MusicKit JS 引擎...",
+            "Loading music.apple.com MusicKit JS engine...",
+            "music.apple.com MusicKit JS エンジンを読み込み中...",
+            "music.apple.com MusicKit JS 엔진을 불러오는 중..."
+        ]),
+        ("后台无窗零渲染引擎已就绪（未登录 Apple ID：可播官方试听，点击「启动 / 网页登录」解锁完整版）", [
+            "背景無窗零渲染引擎已就緒（未登入 Apple ID：可播官方試聽，點擊「啟動 / 網頁登入」解鎖完整版）",
+            "Silent Background Audio Engine ready (not signed in: official previews available; click \"Launch / Sign In\" for full tracks)",
+            "バックグラウンド音声エンジン準備完了（未ログイン：公式試聴可、「起動 / ログイン」でフル再生）",
+            "백그라운드 오디오 엔진 준비됨 (미로그인: 미리듣기 가능, '실행 / 로그인'으로 전체 재생)"
+        ]),
+        ("引擎已就绪（未登录 Apple ID：可播放官方试听，点击「启动 / 网页登录」解锁完整版）", [
+            "引擎已就緒（未登入 Apple ID：可播放官方試聽，點擊「啟動 / 網頁登入」解鎖完整版）",
+            "Engine ready (not signed in: official previews available; click \"Launch / Sign In\" for full tracks)",
+            "エンジン準備完了（未ログイン：公式試聴可、「起動 / ログイン」でフル再生）",
+            "엔진 준비됨 (미로그인: 미리듣기 가능, '실행 / 로그인'으로 전체 재생)"
+        ]),
+        ("正在打开 Apple Music 网页登录窗口（登录成功后将自动切回无窗后台模式）...", [
+            "正在開啟 Apple Music 網頁登入視窗（登入成功後將自動切回無窗背景模式）...",
+            "Opening Apple Music web sign-in window (will auto-switch to Silent Background Audio Engine after sign-in)...",
+            "Apple Music Web ログインウィンドウを開いています（ログイン完了後に自動でバックグラウンドへ切替）...",
+            "Apple Music 웹 로그인 창을 여는 중 (로그인 완료 후 백그라운드 모드로 자동 전환)..."
+        ]),
+        ("正在打开 Apple Music 网页登录窗口（请在弹出窗口登录 Apple ID）...", [
+            "正在開啟 Apple Music 網頁登入視窗（請在彈出視窗登入 Apple ID）...",
+            "Opening Apple Music web sign-in window (please sign in with your Apple ID in the popup window)...",
+            "Apple Music Web ログインウィンドウを開いています（ポップアップウィンドウで Apple ID にログインしてください）...",
+            "Apple Music 웹 로그인 창을 여는 중 (팝업 창에서 Apple ID로 로그인해 주세요)..."
+        ]),
+        ("已打开 Apple Music 网页登录窗口，登录成功后将自动切换至后台零渲染引擎", [
+            "已開啟 Apple Music 網頁登入視窗，登入成功後將自動切換至背景零渲染引擎",
+            "Apple Music sign-in window opened - will automatically switch to Silent Background Audio Engine once signed in",
+            "Apple Music ログインウィンドウを開きました。ログイン後に自動でバックグラウンド音声エンジンへ切り替わります",
+            "Apple Music 웹 로그인 창이 열렸습니다. 로그인 후 자동으로 백그라운드 오디오 엔진으로 전환됩니다"
+        ]),
+        ("已打开 Apple Music 网页登录窗口，登录后可点击「切回后台无窗」进入静默后台播放", [
+            "已開啟 Apple Music 網頁登入視窗，登入後可點擊「切回背景無窗」進入靜默背景播放",
+            "Apple Music sign-in window opened - click \"Background Mode\" after sign-in for silent playback",
+            "Apple Music ログインウィンドウを開きました。ログイン後に「バックグラウンドへ」で静かに再生できます",
+            "Apple Music 웹 로그인 창이 열렸습니다. 로그인 후 '백그라운드 전환'으로 조용히 재생할 수 있습니다"
+        ]),
+        ("已检测到 Apple ID 登录成功，已自动切换至后台无窗零渲染音频引擎", [
+            "已偵測到 Apple ID 登入成功，已自動切換至背景無窗零渲染音訊引擎",
+            "Apple ID sign-in detected - switched automatically to Silent Background Audio Engine",
+            "Apple ID のログインを確認し、バックグラウンド音声エンジンへ自動切替しました",
+            "Apple ID 로그인이 확인되어 백그라운드 무창 오디오 엔진으로 자동 전환되었습니다"
+        ]),
+        ("正在切换为可见网页窗口...", [
+            "正在切換為可見網頁視窗...",
+            "Switching to interactive web window...",
+            "Web ウィンドウ表示に切り替え中...",
+            "웹 창 모드로 전환 중..."
+        ]),
+        ("正在切换至后台零渲染引擎...", [
+            "正在切換至背景零渲染引擎...",
+            "Switching to Silent Background Audio Engine...",
+            "バックグラウンド音声エンジンに切り替え中...",
+            "백그라운드 오디오 엔진으로 전환 중..."
+        ]),
+        ("已切换为可见网页交互窗口", [
+            "已切換為可見網頁互動視窗",
+            "Switched to interactive web window",
+            "Web ウィンドウ表示に切り替えました",
+            "웹 대화형 창 모드로 전환되었습니다"
+        ]),
+        ("已切换至后台零渲染引擎（无窗后台模式）", [
+            "已切換至背景零渲染引擎（無窗背景模式）",
+            "Switched to Silent Background Audio Engine",
+            "バックグラウンド音声エンジン（無窓モード）に切り替えました",
+            "백그라운드 제로 렌더 오디오 엔진으로 전환되었습니다"
+        ]),
+        ("已尝试从网页版 Apple Music 同步登录状态与 Token", [
+            "已嘗試從網頁版 Apple Music 同步登入狀態與 Token",
+            "Synced sign-in status & token from Apple Music Web",
+            "Apple Music Web からログイン状態と Token を同期しました",
+            "Apple Music 웹에서 로그인 상태 및 토큰을 동기화했습니다"
+        ]),
+        ("正在关闭网页版 Apple Music 引擎...", [
+            "正在關閉網頁版 Apple Music 引擎...",
+            "Stopping Apple Music Web engine...",
+            "Apple Music Web エンジンを終了しています...",
+            "Apple Music 웹 엔진을 종료하는 중..."
+        ]),
+        ("已关闭网页版 Apple Music 引擎进程", [
+            "已關閉網頁版 Apple Music 引擎處理程序",
+            "Stopped Apple Music Web engine process",
+            "Apple Music Web エンジンを終了しました",
+            "Apple Music 웹 엔진을 종료했습니다"
+        ]),
+        ("网页 Apple Music 引擎已关闭", [
+            "網頁 Apple Music 引擎已關閉",
+            "Apple Music Web engine has been stopped",
+            "Apple Music Web エンジンは終了しました",
+            "Apple Music 웹 엔진이 종료되었습니다"
         ]),
         ("网易云音乐账号与音质", ["網易雲音樂帳號與音質", "NetEase Account & Quality", "NetEase アカウントと音質", "넷이즈 계정 및 음질"]),
         ("网易云账号", ["網易雲帳號", "NetEase Account", "NetEase アカウント", "넷이즈 계정"]),
@@ -701,6 +833,15 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "ビジュアライザ非表示時も再生バーとアイコンを実音声に連動（オフでバックグラウンド計測停止）",
             "시각화 페이지가 닫혀 있어도 커버 이퀄라이저와 아이콘이 실시간 오디오에 반응합니다"
         ]),
+        ("歌词页封面清晰度", ["歌詞頁封面清晰度", "Lyrics Cover Clarity", "歌詞画面のカバー画質", "가사 화면 커버 선명도"]),
+        ("仅作用于歌词页（自动：2K 及以上物理分辨率关闭压缩，切歌时生效）", [
+            "僅作用於歌詞頁（自動：2K 及以上實體解析度關閉壓縮，切歌時生效）",
+            "Lyrics page only (Auto: disables compression at 2K+ physical resolution; applies on next track)",
+            "歌詞画面のみ適用（自動：物理解像度2K以上で圧縮オフ、次の曲から反映）",
+            "가사 화면에만 적용 (자동: 2K 이상 물리 해상도에서 압축 끄기, 다음 곡부터 적용)"
+        ]),
+        ("开启压缩", ["開啟壓縮", "Compressed", "圧縮オン", "압축 켜기"]),
+        ("关闭压缩", ["關閉壓縮", "Uncompressed", "圧縮オフ", "압축 끄기"]),
 
         ("外观、性能与内存", ["外觀、效能與記憶體", "Appearance, Performance & Memory", "外観・パフォーマンス・メモリ", "외관, 성능 및 메모리"]),
         ("沉浸式窗口边框圆角", ["沉浸式視窗邊框圓角", "Window Corner Radius", "ウィンドウ角丸半径", "창 모서리 둥글기"]),
@@ -739,6 +880,12 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         // --- Spatial Audio Disclosure ---
         ("空间音频与声场选项", ["空間音訊與聲場選項", "Spatial Audio & Soundstage", "空間オーディオと音場設定", "공간 음향 및 사운드스테이지"]),
         ("杜比全景声", ["杜比全景聲", "Dolby Atmos", "Dolby Atmos", "Dolby Atmos"]),
+        ("(搁置功能 大概率不能用)", [
+            "(擱置功能 大機率不能用)",
+            "(Shelved feature, likely non-functional)",
+            "(保留機能・動作しない可能性が高いです)",
+            "(보류된 기능, 작동하지 않을 가능성이 높음)"
+        ]),
         ("自动", ["自動", "Auto", "自動", "자동"]),
         ("始终开启", ["始終開啟", "Always On", "常にオン", "항상 켜기"]),
         ("关闭", ["關閉", "Off", "オフ", "끄기"]),
@@ -1885,6 +2032,24 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("直接退出", ["直接結束", "Quit App", "今すぐ終了", "바로 종료"]),
         ("关闭窗口时", ["關閉視窗時", "When Closing Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
         ("每次询问", ["每次詢問", "Always Ask", "毎回確認", "매번 묻기"]),
+        ("AM Light 已最小化到系统托盘", [
+            "AM Light 已最小化到系統匣",
+            "AM Light minimized to system tray",
+            "AM Light はシステムトレイに最小化されました",
+            "AM Light가 시스템 트레이로 최소화되었습니다"
+        ]),
+        ("点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口", [
+            "點擊右下角系統匣圖示（如未直接顯示可在 ^ 摺疊區查看）可隨時還原主視窗",
+            "Click the tray icon at the bottom-right (or expand ^ overflow) anytime to restore the main window",
+            "右下のトレイアイコン（隠れている場合は ^ 領域内）をクリックしていつでも復元できます",
+            "오른쪽 아래 트레이 아이콘(숨겨진 경우 ^ 영역 확인)을 클릭해 언제든 복원할 수 있습니다"
+        ]),
+        ("系统托盘图标注册失败，已改为最小化到任务栏", [
+            "系統匣圖示註冊失敗，已改為最小化到工作列",
+            "Failed to register system tray icon; minimized to taskbar instead",
+            "トレイアイコンの登録に失敗したため、タスクバーに最小化しました",
+            "시스템 트레이 아이콘 등록에 실패하여 작업 표시줄로 최소화했습니다"
+        ]),
 
         // --- Output Device Popover & Follow System Default ---
         ("跟随系统默认", ["跟隨系統預設", "Follow System Default", "システム既定に従う", "시스템 기본값 따르기"]),
@@ -1902,6 +2067,18 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Audio output set to Follow System Default",
             "オーディオ出力をシステム既定に設定しました",
             "오디오 출력을 시스템 기본값으로 설정했습니다"
+        ]),
+        ("音频输出设备切换失败，请检查输出设备设置", [
+            "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
+            "Failed to switch audio output device. Please check your output device settings.",
+            "オーディオ出力デバイスの切替に失敗しました。出力デバイス設定を確認してください",
+            "오디오 출력 장치 전환에 실패했습니다. 출력 장치 설정을 확인해 주세요"
+        ]),
+        ("当前系统未安装 OGG/Vorbis 解码器（可在 Microsoft Store 安装「Web 媒体扩展」），无法播放此 .ogg 文件", [
+            "目前系統未安裝 OGG/Vorbis 解碼器（可在 Microsoft Store 安裝「Web 媒體延伸模組」），無法播放此 .ogg 檔案",
+            "OGG/Vorbis decoder is not installed on this system (install \"Web Media Extensions\" from Microsoft Store) - unable to play this .ogg file",
+            "このシステムには OGG/Vorbis デコーダーがインストールされていません（Microsoft Store で「Web メディア拡張機能」をインストールしてください）。この .ogg ファイルを再生できません",
+            "이 시스템에 OGG/Vorbis 디코더가 설치되어 있지 않아 이 .ogg 파일을 재생할 수 없습니다 (Microsoft Store에서 '웹 미디어 확장'을 설치하세요)"
         ]),
 
         // --- NetEase Heartbeat Mode & Infinite Personal FM ---
@@ -2183,7 +2360,7 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检' | '发' | '版'
                 | '出' | '预' | '会' | '命' | '切' | 'P' | '查' | '专' | '单' | '现' | '合' | '参'
                 | '剩' | '定' | '本' | 'B' | '扫' | '获' | '验' | '推' | '同' | '被' | '虚' | '跟'
-                | '多' | 'S' | '设'
+                | '多' | 'S' | '设' | '未' | '后' | '网' | '连'
         )
     );
     if !may_match_prefix && !has_mid_dot {
@@ -2351,6 +2528,37 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     if let Some(rest) = input.strip_prefix("前往艺人 · ") {
         let p = pick(lang, ["前往藝人 · ", "Go to Artist · ", "アーティストへ · ", "아티스트로 이동 · "]);
         return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("前往艺人 (") {
+        if let Some(count) = rest.strip_suffix(" 位) ›") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("前往藝人 ({count} 位) ›"),
+                ResolvedLang::En => format!("Go to Artist ({count}) ›"),
+                ResolvedLang::Ja => format!("アーティストへ ({count} 組) ›"),
+                ResolvedLang::Ko => format!("아티스트로 이동 ({count}명) ›"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+        if let Some(count) = rest.strip_suffix(" 位) ▾") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("前往藝人 ({count} 位) ▾"),
+                ResolvedLang::En => format!("Go to Artist ({count}) ▾"),
+                ResolvedLang::Ja => format!("アーティストへ ({count} 組) ▾"),
+                ResolvedLang::Ko => format!("아티스트로 이동 ({count}명) ▾"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("未在当前平台找到艺人「") {
+        if let Some(name) = rest.strip_suffix("」") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("未在目前平台找到藝人「{name}」"),
+                ResolvedLang::En => format!("Artist \"{name}\" not found on current platform"),
+                ResolvedLang::Ja => format!("現在のプラットフォームでアーティスト「{name}」が見つかりません"),
+                ResolvedLang::Ko => format!("현재 플랫폼에서 아티스트 \"{name}\"을(를) 찾을 수 없습니다"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
     }
     if let Some(rest) = input.strip_prefix("前往专辑 · ") {
         let p = pick(lang, ["前往專輯 · ", "Go to Album · ", "アルバムへ · ", "앨범으로 이동 · "]);
@@ -2834,6 +3042,67 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
             });
         }
     }
+    if let Some(rest) = input.strip_prefix("后台无窗零渲染引擎已就绪 · 已登录 Apple ID (") {
+        if let Some(sf) = rest.strip_suffix(" 区 · 完整曲库)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("背景無窗零渲染引擎已就緒 · 已登入 Apple ID ({sf} 區 · 完整曲庫)")
+                }
+                ResolvedLang::En => {
+                    format!("Silent Background Audio Engine ready · Apple ID signed in ({sf} · Full Catalog)")
+                }
+                ResolvedLang::Ja => {
+                    format!("バックグラウンド音声エンジン準備完了 · Apple ID ログイン済 ({sf} · フルカタログ)")
+                }
+                ResolvedLang::Ko => {
+                    format!("백그라운드 오디오 엔진 준비됨 · Apple ID 로그인됨 ({sf} · 전체 카탈로그)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("后台隐藏窗口引擎已就绪 · 已登录 Apple ID (") {
+        if let Some(sf) = rest.strip_suffix(" 区 · 完整曲库)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("背景隱藏視窗引擎已就緒 · 已登入 Apple ID ({sf} 區 · 完整曲庫)")
+                }
+                ResolvedLang::En => {
+                    format!("Hidden Background Engine ready · Apple ID signed in ({sf} · Full Catalog)")
+                }
+                ResolvedLang::Ja => {
+                    format!("非表示ウィンドウエンジン準備完了 · Apple ID ログイン済 ({sf} · フルカタログ)")
+                }
+                ResolvedLang::Ko => {
+                    format!("숨김 백그라운드 엔진 준비됨 · Apple ID 로그인됨 ({sf} · 전체 카탈로그)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("网页窗口已就绪 · 已登录 Apple ID (") {
+        if let Some(sf) = rest.strip_suffix(" 区 · 完整曲库)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("網頁視窗已就緒 · 已登入 Apple ID ({sf} 區 · 完整曲庫)")
+                }
+                ResolvedLang::En => {
+                    format!("Web window ready · Apple ID signed in ({sf} · Full Catalog)")
+                }
+                ResolvedLang::Ja => {
+                    format!("Web ウィンドウ準備完了 · Apple ID ログイン済 ({sf} · フルカタログ)")
+                }
+                ResolvedLang::Ko => {
+                    format!("웹 창 준비됨 · Apple ID 로그인됨 ({sf} · 전체 카탈로그)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("连接异常：") {
+        let p = pick(lang, ["連線異常：", "Connection error: ", "接続エラー：", "연결 오류: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
     if let Some(rest) = input.strip_prefix("多源上传资料库 (实验性) · 待同步 ") {
         if let Some(cnt) = rest.strip_suffix(" 首") {
             return Cow::Owned(match lang {
@@ -3189,6 +3458,10 @@ mod tests {
             "直接退出",
             "关闭窗口时",
             "每次询问",
+            "AM Light 已最小化到系统托盘",
+            "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口",
+            "系统托盘图标注册失败，已改为最小化到任务栏",
+            "(搁置功能 大概率不能用)",
             "跟随系统默认",
             "自动跟随 Windows 默认输出",
             "系统默认",
@@ -3276,6 +3549,202 @@ mod tests {
             "多源上传资料库 (实验性) · 待同步 3 首",
             "已登录：Alice · 设备：Web Player (Edge) · 令牌已同步",
             "设备：Web Player (Edge)",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn lyrics_cover_clarity_strings_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "歌词页封面清晰度",
+                "歌詞頁封面清晰度",
+                "Lyrics Cover Clarity",
+                "歌詞画面のカバー画質",
+                "가사 화면 커버 선명도",
+            ),
+            (
+                "仅作用于歌词页（自动：2K 及以上物理分辨率关闭压缩，切歌时生效）",
+                "僅作用於歌詞頁（自動：2K 及以上實體解析度關閉壓縮，切歌時生效）",
+                "Lyrics page only (Auto: disables compression at 2K+ physical resolution; applies on next track)",
+                "歌詞画面のみ適用（自動：物理解像度2K以上で圧縮オフ、次の曲から反映）",
+                "가사 화면에만 적용 (자동: 2K 이상 물리 해상도에서 압축 끄기, 다음 곡부터 적용)",
+            ),
+            ("自动", "自動", "Auto", "自動", "자동"),
+            ("开启压缩", "開啟壓縮", "Compressed", "圧縮オン", "압축 켜기"),
+            ("关闭压缩", "關閉壓縮", "Uncompressed", "圧縮オフ", "압축 끄기"),
+        ];
+
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(
+                !contains_cjk(en),
+                "English lyrics cover clarity string still contains CJK: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_artist_picker_and_submenu_strings_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[(
+            "选择要前往的艺人",
+            "選擇要前往的藝人",
+            "Choose Artist",
+            "アーティストを選択",
+            "아티스트 선택",
+        )];
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(!contains_cjk(en), "English string contains CJK: {en}");
+        }
+
+        let templates: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "前往艺人 (3 位) ›",
+                "前往藝人 (3 位) ›",
+                "Go to Artist (3) ›",
+                "アーティストへ (3 組) ›",
+                "아티스트로 이동 (3명) ›",
+            ),
+            (
+                "前往艺人 (2 位) ▾",
+                "前往藝人 (2 位) ▾",
+                "Go to Artist (2) ▾",
+                "アーティストへ (2 組) ▾",
+                "아티스트로 이동 (2명) ▾",
+            ),
+            (
+                "前往艺人 · Tyler, The Creator",
+                "前往藝人 · Tyler, The Creator",
+                "Go to Artist · Tyler, The Creator",
+                "アーティストへ · Tyler, The Creator",
+                "아티스트로 이동 · Tyler, The Creator",
+            ),
+            (
+                "未在当前平台找到艺人「SZA」",
+                "未在目前平台找到藝人「SZA」",
+                "Artist \"SZA\" not found on current platform",
+                "現在のプラットフォームでアーティスト「SZA」が見つかりません",
+                "현재 플랫폼에서 아티스트 \"SZA\"을(를) 찾을 수 없습니다",
+            ),
+            (
+                "已将「Song」加入下一首播放",
+                "已將「Song」加入下一首播放",
+                "Queued \"Song\" to Play Next",
+                "「Song」を次に再生へ追加しました",
+                "\"Song\"을(를) 다음 재생에 추가했습니다",
+            ),
+        ];
+        for &(zh_cn, zh_tw, en, ja, ko) in templates {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(!contains_cjk(en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn native_player_device_and_ogg_errors_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "音频输出设备切换失败，请检查输出设备设置",
+                "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
+                "Failed to switch audio output device. Please check your output device settings.",
+                "オーディオ出力デバイスの切替に失敗しました。出力デバイス設定を確認してください",
+                "오디오 출력 장치 전환에 실패했습니다. 출력 장치 설정을 확인해 주세요",
+            ),
+            (
+                "当前系统未安装 OGG/Vorbis 解码器（可在 Microsoft Store 安装「Web 媒体扩展」），无法播放此 .ogg 文件",
+                "目前系統未安裝 OGG/Vorbis 解碼器（可在 Microsoft Store 安裝「Web 媒體延伸模組」），無法播放此 .ogg 檔案",
+                "OGG/Vorbis decoder is not installed on this system (install \"Web Media Extensions\" from Microsoft Store) - unable to play this .ogg file",
+                "このシステムには OGG/Vorbis デコーダーがインストールされていません（Microsoft Store で「Web メディア拡張機能」をインストールしてください）。この .ogg ファイルを再生できません",
+                "이 시스템에 OGG/Vorbis 디코더가 설치되어 있지 않아 이 .ogg 파일을 재생할 수 없습니다 (Microsoft Store에서 '웹 미디어 확장'을 설치하세요)",
+            ),
+        ];
+
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(
+                !contains_cjk(en),
+                "English native playback error still contains CJK: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_am_zero_render_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "AM 网页 (不推荐)",
+            "Apple Music 网页版 (不推荐)",
+            "不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端",
+            "网页版 Apple Music 播放引擎 (后台零渲染引擎)",
+            "网页版 Apple Music 播放引擎 (不推荐 · 后台零渲染引擎)",
+            "启动 / 网页登录",
+            "显示网页窗口",
+            "切回后台无窗",
+            "同步网页 Token",
+            "关闭引擎",
+            "默认使用无窗后台模式运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动切换至后台零渲染引擎并同步 Token）",
+            "不推荐：音质上限为 AAC 256kbps 且依赖本机 Edge 进程，建议优先使用 Apple Music 原生无损后端。默认无窗后台运行 MusicKit JS（Widevine 完整曲库），登录后自动切回后台零渲染引擎并同步 Token。",
+            "未启动（点击「启动 / 网页登录」或在曲库点击播放自动拉起后台零渲染引擎）",
+            "正在启动后台无窗零渲染音频引擎...",
+            "后台无窗零渲染引擎已就绪（未登录 Apple ID：可播官方试听，点击「启动 / 网页登录」解锁完整版）",
+            "正在打开 Apple Music 网页登录窗口（登录成功后将自动切回无窗后台模式）...",
+            "正在打开 Apple Music 网页登录窗口（请在弹出窗口登录 Apple ID）...",
+            "已检测到 Apple ID 登录成功，已自动切换至后台无窗零渲染音频引擎",
+            "已切换至后台零渲染引擎（无窗后台模式）",
+            "正在关闭网页版 Apple Music 引擎...",
+            "已关闭网页版 Apple Music 引擎进程",
+            "网页 Apple Music 引擎已关闭",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "已切换播放后端：Apple Music 网页版 (不推荐)",
+            "后台无窗零渲染引擎已就绪 · 已登录 Apple ID (CN 区 · 完整曲库)",
+            "后台隐藏窗口引擎已就绪 · 已登录 Apple ID (US 区 · 完整曲库)",
+            "网页窗口已就绪 · 已登录 Apple ID (JP 区 · 完整曲库)",
+            "连接异常：timeout",
         ];
         for sample in templates {
             assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);

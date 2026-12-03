@@ -53,13 +53,21 @@ pub const MOTION_CACHE_TARGET_BYTES: u64 = 200 * 1024 * 1024;
 
 const DEFAULT_TARGET_DIM: u32 = 384;
 const HERO_TARGET_DIM: u32 = 512;
+/// High-resolution target bucket (`1080px`) used exclusively when the Lyrics page cover
+/// (`lyrics_cover`) requests uncompressed motion art on a hardware-accelerated DXVA path.
+pub const UNCOMPRESSED_HERO_TARGET_DIM: u32 = 1080;
+/// Minimum bucket threshold treated as the high-res (`_hq1080`) clarity tier.
+pub const HIGH_RES_MOTION_THRESHOLD_DIM: u32 = 960;
+/// Conservative upper bound (`512px`) applied when decoding falls back to CPU software Media
+/// Foundation so non-DXVA decoding never stutters on 1080p frames.
+pub const CPU_SOFTWARE_DECODE_MAX_DIM: u32 = HERO_TARGET_DIM;
 const MAX_PREFETCH_BATCH: usize = 48;
 const MOTION_CACHE_MIN_VALID_BYTES: u64 = 8192;
 const NEGATIVE_DISK_CACHE_TTL: Duration = Duration::from_secs(8);
 
-/// Maps a requested physical pixel dimension to one of the four standardized motion cover
-/// decode/upload buckets (`256 / 320 / 384 / 512` px) so `180-220 DIP` cards never upload
-/// oversized `486x486` frames (`4x-7x` oversampling).
+/// Maps a requested physical pixel dimension to a standardized motion cover decode/upload bucket:
+/// - Standard card/hero buckets (`<= 512px`): `256 / 320 / 384 / 512` px (`0` -> `384`).
+/// - Uncompressed Lyrics hero requests (`> 512px`, e.g. `960..=1080`): `1080` px.
 pub fn bucket_target_dim(raw_px: u32) -> u32 {
     if raw_px == 0 {
         DEFAULT_TARGET_DIM
@@ -69,8 +77,73 @@ pub fn bucket_target_dim(raw_px: u32) -> u32 {
         320
     } else if raw_px <= 384 {
         384
-    } else {
+    } else if raw_px <= 512 {
         512
+    } else {
+        UNCOMPRESSED_HERO_TARGET_DIM
+    }
+}
+
+/// Home/grid multi-card bucket policy: strictly caps multi-card viewport & prefetch targets at
+/// `<= 512px` (`256 / 320 / 384 / 512`) so HiDPI Home shelves never jump to the `1080p` tier.
+#[inline]
+fn bucket_card_target_dim(raw_px: u32) -> u32 {
+    if raw_px == 0 {
+        DEFAULT_TARGET_DIM
+    } else {
+        bucket_target_dim(raw_px.min(HERO_TARGET_DIM))
+    }
+}
+
+/// Returns `true` when `target_px` maps to the high-resolution (`1080p` / `_hq1080`) clarity tier.
+#[inline]
+pub fn is_high_res_motion_target(target_px: u32) -> bool {
+    bucket_target_dim(target_px) >= HIGH_RES_MOTION_THRESHOLD_DIM
+}
+
+/// Resolves the effective decode/output dimension bucket for `target_dim`:
+/// - Hardware DXVA / D3D11 active (`hw_d3d11_active == true`): honors the full bucket (up to `1080px`).
+/// - CPU software decode fallback (`hw_d3d11_active == false`): conservatively caps to `<= 512px`
+///   ([`CPU_SOFTWARE_DECODE_MAX_DIM`]) so software H.264 decode & BGRA resample never stutter.
+#[inline]
+pub fn effective_decode_dim(target_dim: u32, hw_d3d11_active: bool) -> u32 {
+    let bucket = bucket_target_dim(target_dim);
+    if hw_d3d11_active {
+        bucket
+    } else {
+        bucket.min(CPU_SOFTWARE_DECODE_MAX_DIM)
+    }
+}
+
+/// Computes the clarity-aware disk cache key (stem without `.mp4`) for `(m3u8_url, target_px)`.
+/// - Standard tier (`<= 512px` or `0`): legacy `<16-hex>` key so existing disk caches stay warm.
+/// - High-res uncompressed tier (`>= 960px`, e.g. `1080`): `<16-hex>_hq1080` so uncompressed
+///   Lyrics covers never serve an older `486p` disk-cached file.
+pub fn disk_cache_key_for_url(m3u8_url: &str, target_px: u32) -> String {
+    let base = hash_url_key(m3u8_url.trim());
+    if is_high_res_motion_target(target_px) {
+        format!("{base}_hq1080")
+    } else {
+        base
+    }
+}
+
+/// Computes the clarity-aware `.mp4` cache filename for `(m3u8_url, target_px)`.
+pub fn cache_filename_for_url(m3u8_url: &str, target_px: u32) -> String {
+    format!("{}.mp4", disk_cache_key_for_url(m3u8_url, target_px))
+}
+
+/// Computes the clarity-aware local disk cache path for `(m3u8_url, target_px)`.
+pub fn cache_path_for_url(m3u8_url: &str, target_px: u32) -> Option<PathBuf> {
+    Some(motion_cache_dir()?.join(cache_filename_for_url(m3u8_url, target_px)))
+}
+
+#[inline]
+fn tier_url_state_key(clean_url: &str, target_px: u32) -> String {
+    if is_high_res_motion_target(target_px) {
+        format!("{clean_url}#hq1080")
+    } else {
+        clean_url.to_string()
     }
 }
 
@@ -417,12 +490,16 @@ impl MotionArtManager {
             return Vec::new();
         }
         let mut stale_urls: Vec<String> = Vec::new();
-        for url in map.keys() {
+        let hw_avail = guard.dxva.is_some();
+        for dl_key in map.keys() {
             let in_active = guard.global_enabled
-                && guard.slots.values().any(|r| r.active && r.url == *url);
-            let in_prefetch = guard.global_enabled && guard.current_prefetch_window.contains(url);
+                && guard.slots.values().any(|r| {
+                    let eff = effective_decode_dim(r.target_dim, hw_avail);
+                    r.active && tier_url_state_key(&r.url, eff) == *dl_key
+                });
+            let in_prefetch = guard.global_enabled && guard.current_prefetch_window.contains(dl_key);
             if !in_active && !in_prefetch {
-                stale_urls.push(url.clone());
+                stale_urls.push(dl_key.clone());
             }
         }
         let mut handles = Vec::with_capacity(stale_urls.len());
@@ -582,7 +659,7 @@ impl MotionArtManager {
                     if clean.is_empty() {
                         None
                     } else {
-                        Some((clean, bucket_target_dim(*target_px)))
+                        Some((clean, bucket_card_target_dim(*target_px)))
                     }
                 });
                 let mut prev_it = guard.last_visible_input.iter();
@@ -623,7 +700,7 @@ impl MotionArtManager {
                     }
                     let key = Self::slot_key_for_url(clean);
                     if desired_keys.insert(key.clone()) {
-                        let bucket = bucket_target_dim(*target_px);
+                        let bucket = bucket_card_target_dim(*target_px);
                         desired.push((key, clean.to_string(), bucket));
                         next_visible_input.push((clean.to_string(), bucket));
                         if desired.len() >= slot_cap {
@@ -742,7 +819,7 @@ impl MotionArtManager {
                         if clean.is_empty() {
                             None
                         } else {
-                            Some((clean, bucket_target_dim(*target_px)))
+                            Some((clean, bucket_card_target_dim(*target_px)))
                         }
                     });
                     let mut prev_it = guard.last_prefetch_input.iter();
@@ -776,7 +853,7 @@ impl MotionArtManager {
                             continue;
                         }
                         if next_window.insert(clean.to_string()) {
-                            deduped.push((clean.to_string(), bucket_target_dim(*target_px)));
+                            deduped.push((clean.to_string(), bucket_card_target_dim(*target_px)));
                             if deduped.len() >= MAX_PREFETCH_BATCH {
                                 break;
                             }
@@ -817,13 +894,14 @@ impl MotionArtManager {
                     let ready_guard = self.ready_paths.lock().ok();
                     let mut newly_to_queue: Vec<(String, u32)> = Vec::new();
                     for (url, target_dim) in deduped {
+                        let state_key = tier_url_state_key(&url, target_dim);
                         let is_ready = ready_guard
                             .as_ref()
-                            .map(|m| m.contains_key(url.as_str()))
+                            .map(|m| m.contains_key(state_key.as_str()))
                             .unwrap_or(false)
-                            || disk_index_contains_url(&url);
+                            || disk_index_contains_url(&url, target_dim);
                         let is_active = guard.slots.values().any(|r| r.active && r.url == url);
-                        if guard.failed_urls.contains_key(&url) || is_ready || is_active {
+                        if guard.failed_urls.contains_key(&state_key) || is_ready || is_active {
                             continue;
                         }
                         if guard.prefetch_seen.insert(url.clone()) {
@@ -869,65 +947,80 @@ impl MotionArtManager {
         }
     }
 
-    /// Non-blocking cache readiness check for hot UI/fast-scroll frames:
+    /// Non-blocking cache readiness check for hot UI/fast-scroll frames (standard `<= 512px` tier):
     /// NEVER performs synchronous `fs::metadata` syscalls on the calling thread!
     /// Consults only the in-memory `ready_paths` table and startup-warmed `MOTION_DISK_INDEX`.
     pub fn is_url_cached_ready_nonblocking(&self, url: &str) -> bool {
+        self.is_url_cached_ready_nonblocking_for_target(url, HERO_TARGET_DIM)
+    }
+
+    /// Clarity-aware non-blocking cache readiness check for `(url, target_px)`.
+    /// Standard (`<= 512px`) and high-res (`>= 960px`, `_hq1080`) tiers maintain distinct cache keys
+    /// so requesting `1080p` never mistakenly hits an older `486p` cached file.
+    pub fn is_url_cached_ready_nonblocking_for_target(&self, url: &str, target_px: u32) -> bool {
         let clean = url.trim();
         if clean.is_empty() {
             return false;
         }
-        match disk_index_lookup_state_for_url(clean) {
+        let state_key = tier_url_state_key(clean, target_px);
+        match disk_index_lookup_state_for_url(clean, target_px) {
             DiskIndexLookup::Hit(path) => {
                 if let Ok(mut ready) = self.ready_paths.lock() {
-                    ready.entry(clean.to_string()).or_insert(path);
+                    ready.entry(state_key.clone()).or_insert(path);
                 }
                 if let Ok(mut neg) = self.negative_disk_cache.lock() {
-                    neg.remove(clean);
+                    neg.remove(&state_key);
                 }
                 true
             }
             DiskIndexLookup::MissInitialized => {
                 if let Ok(mut ready) = self.ready_paths.lock() {
-                    ready.remove(clean);
+                    ready.remove(&state_key);
                 }
                 false
             }
             DiskIndexLookup::NotYetInitialized => self
                 .ready_paths
                 .lock()
-                .map(|ready| ready.contains_key(clean))
+                .map(|ready| ready.contains_key(&state_key))
                 .unwrap_or(false),
         }
     }
 
-    /// Returns `true` when the backing MP4 for `url` is already cached locally on disk (or in the
-    /// in-memory ready/disk index), enabling callers to bypass scroll-settle debounce immediately.
-    /// Consults the zero-syscall in-memory index first; negative misses are cached for 8 seconds
-    /// and invalidated immediately whenever a download completes.
+    /// Returns `true` when the backing standard-tier MP4 for `url` is already cached locally on disk
+    /// (or in the in-memory ready/disk index), enabling callers to bypass scroll-settle debounce
+    /// immediately. Consults the zero-syscall in-memory index first; negative misses are cached
+    /// for 8 seconds and invalidated immediately whenever a download completes.
     pub fn is_url_cached_ready(&self, url: &str) -> bool {
+        self.is_url_cached_ready_for_target(url, HERO_TARGET_DIM)
+    }
+
+    /// Clarity-aware cache readiness check for `(url, target_px)`, keeping standard (`<= 512px`)
+    /// and high-res (`>= 960px`, `_hq1080`) disk files and negative-cache entries strictly isolated.
+    pub fn is_url_cached_ready_for_target(&self, url: &str, target_px: u32) -> bool {
         let clean = url.trim();
         if clean.is_empty() {
             return false;
         }
-        if self.is_url_cached_ready_nonblocking(clean) {
+        if self.is_url_cached_ready_nonblocking_for_target(clean, target_px) {
             return true;
         }
+        let state_key = tier_url_state_key(clean, target_px);
         let now = Instant::now();
         if let Ok(neg) = self.negative_disk_cache.lock() {
-            if let Some(checked_at) = neg.get(clean) {
+            if let Some(checked_at) = neg.get(&state_key) {
                 if now.duration_since(*checked_at) < NEGATIVE_DISK_CACHE_TTL {
                     return false;
                 }
             }
         }
-        if let Some((path, len)) = cached_mp4_path_and_len_if_ready(clean) {
-            disk_index_record_existing_file(clean, len);
+        if let Some((path, len)) = cached_mp4_path_and_len_if_ready(clean, target_px) {
+            disk_index_record_existing_file(clean, target_px, len);
             if let Ok(mut ready) = self.ready_paths.lock() {
-                ready.insert(clean.to_string(), path);
+                ready.insert(state_key.clone(), path);
             }
             if let Ok(mut neg) = self.negative_disk_cache.lock() {
-                neg.remove(clean);
+                neg.remove(&state_key);
             }
             true
         } else {
@@ -935,7 +1028,7 @@ impl MotionArtManager {
                 if neg.len() >= 512 {
                     neg.retain(|_, t| now.duration_since(*t) < NEGATIVE_DISK_CACHE_TTL);
                 }
-                neg.insert(clean.to_string(), now);
+                neg.insert(state_key, now);
             }
             false
         }
@@ -996,10 +1089,15 @@ impl MotionArtManager {
                 }
             } else {
                 let effective_active = active && guard.global_enabled;
+                let bucket = if slot_key.starts_with("u_") {
+                    bucket_card_target_dim(target_px)
+                } else {
+                    bucket_target_dim(target_px)
+                };
                 let next_req = SlotRequest {
                     url: clean_url,
                     active: effective_active,
-                    target_dim: bucket_target_dim(target_px),
+                    target_dim: bucket,
                     priority_rank: 0,
                 };
                 let prev = guard.slots.get(slot_key).cloned();
@@ -1341,9 +1439,20 @@ pub fn parse_avc_variant_for_target_dim(
         }
     }
 
-    // Avoid jumping to 960p/1080p (>1.5x target_px) when a near-target variant
-    // (>= 92% of target_px, e.g. 486p or 480p for bucket 512) is available, while preserving
-    // exact >= target_px selection whenever an intermediate variant (e.g. 720p for 512) exists.
+    // 1. High-res Lyrics cover tier (`960..=1080`): pick `960p`/`1080p` up to `1080px` and avoid
+    //    jumping to 1440p/2160p (4K) streams whenever a >=720p variant (e.g. 960p) is available.
+    if (HIGH_RES_MOTION_THRESHOLD_DIM..=UNCOMPRESSED_HERO_TARGET_DIM).contains(&target_px) {
+        if let (Some(((ge_dim, _), _)), Some(((lt_dim, _), lt_url))) = (&best_ge, &best_lt) {
+            if *ge_dim > UNCOMPRESSED_HERO_TARGET_DIM && *lt_dim >= 720 {
+                return Some(lt_url.clone());
+            }
+        }
+    }
+
+    // 2. Standard card/hero tier (e.g. bucket 512): avoid jumping to 960p/1080p (>1.5x target_px)
+    //    when a near-target variant (>= 92% of target_px, e.g. 486p or 480p for bucket 512) is
+    //    available, while preserving exact >= target_px selection whenever an intermediate
+    //    variant (e.g. 720p for 512) exists.
     if let (Some(((ge_dim, _), _)), Some(((lt_dim, _), lt_url))) = (&best_ge, &best_lt) {
         let min_tolerant_dim = (target_px as u64 * 92 + 99) / 100;
         let max_reasonable_ge = (target_px as u64 * 3) / 2;
@@ -1736,8 +1845,8 @@ fn trigger_disk_cache_index_warmup_async() {
         });
 }
 
-fn disk_index_lookup_state_for_url(clean_url: &str) -> DiskIndexLookup {
-    let key = hash_url_key(clean_url);
+fn disk_index_lookup_state_for_url(clean_url: &str, target_px: u32) -> DiskIndexLookup {
+    let key = disk_cache_key_for_url(clean_url, target_px);
     let Some(idx_lock) = global_disk_index() else {
         return DiskIndexLookup::NotYetInitialized;
     };
@@ -1769,15 +1878,15 @@ fn disk_index_lookup_and_touch_key(key: &str) -> DiskIndexLookup {
     }
 }
 
-fn disk_index_contains_url(clean_url: &str) -> bool {
+fn disk_index_contains_url(clean_url: &str, target_px: u32) -> bool {
     matches!(
-        disk_index_lookup_state_for_url(clean_url),
+        disk_index_lookup_state_for_url(clean_url, target_px),
         DiskIndexLookup::Hit(_)
     )
 }
 
-fn disk_index_touch_url(clean_url: &str) {
-    let key = hash_url_key(clean_url);
+fn disk_index_touch_url(clean_url: &str, target_px: u32) {
+    let key = disk_cache_key_for_url(clean_url, target_px);
     if let Some(idx_lock) = global_disk_index() {
         if let Ok(mut idx) = idx_lock.lock() {
             let _ = idx.touch(&key);
@@ -1785,8 +1894,8 @@ fn disk_index_touch_url(clean_url: &str) {
     }
 }
 
-fn disk_index_remove_url(clean_url: &str) {
-    let key = hash_url_key(clean_url);
+fn disk_index_remove_url(clean_url: &str, target_px: u32) {
+    let key = disk_cache_key_for_url(clean_url, target_px);
     if let Some(idx_lock) = global_disk_index() {
         if let Ok(mut idx) = idx_lock.lock() {
             idx.remove(&key);
@@ -1794,8 +1903,8 @@ fn disk_index_remove_url(clean_url: &str) {
     }
 }
 
-fn disk_index_record_existing_file(clean_url: &str, size: u64) {
-    let key = hash_url_key(clean_url);
+fn disk_index_record_existing_file(clean_url: &str, target_px: u32, size: u64) {
+    let key = disk_cache_key_for_url(clean_url, target_px);
     if let Some(idx_lock) = global_disk_index() {
         if let Ok(mut idx) = idx_lock.lock() {
             idx.record_existing(&key, size);
@@ -1817,9 +1926,9 @@ fn disk_index_record_write_and_evict(key: &str, size: u64) {
     }
 }
 
-fn cached_mp4_path_and_len_if_ready(m3u8_url: &str) -> Option<(PathBuf, u64)> {
+fn cached_mp4_path_and_len_if_ready(m3u8_url: &str, target_px: u32) -> Option<(PathBuf, u64)> {
     let dir = motion_cache_dir()?;
-    let key = hash_url_key(m3u8_url);
+    let key = disk_cache_key_for_url(m3u8_url, target_px);
     let out_path = dir.join(format!("{key}.mp4"));
     let meta = std::fs::metadata(&out_path).ok()?;
     let len = meta.len();
@@ -1858,7 +1967,7 @@ async fn ensure_cached_mp4_for_m3u8_async(
     part_token: u64,
 ) -> Result<PathBuf, String> {
     let dir = motion_cache_dir().ok_or_else(|| "无法定位本地缓存目录".to_string())?;
-    let key = hash_url_key(m3u8_url);
+    let key = disk_cache_key_for_url(m3u8_url, target_px);
     let out_path = dir.join(format!("{key}.mp4"));
 
     match disk_index_lookup_and_touch_key(&key) {
@@ -1951,6 +2060,11 @@ async fn ensure_cached_mp4_for_m3u8_async(
         return Err("播放列表中未包含可下载的 MP4 媒体流".to_string());
     }
 
+    let max_download_bytes = if is_high_res_motion_target(target_px) {
+        32 * 1024 * 1024
+    } else {
+        24 * 1024 * 1024
+    };
     let mut combined: Vec<u8> = Vec::with_capacity(512 * 1024);
     for seg_url in download_urls {
         let resp = http
@@ -1966,8 +2080,11 @@ async fn ensure_cached_mp4_for_m3u8_async(
             .await
             .map_err(|e| format!("读取动态封面字节失败: {e}"))?;
         combined.extend_from_slice(&chunk);
-        if combined.len() > 24 * 1024 * 1024 {
-            return Err("动态封面体积超出安全上限 (24 MB)".to_string());
+        if combined.len() > max_download_bytes {
+            return Err(format!(
+                "动态封面体积超出安全上限 ({} MB)",
+                max_download_bytes / (1024 * 1024)
+            ));
         }
     }
 
@@ -3099,6 +3216,7 @@ struct Mp4VideoDecoder {
     first_sample_ts_100ns: Option<i64>,
     playback_epoch: Instant,
     frame_seq: u64,
+    first_frame_pending: bool,
     frame_pool: Vec<Arc<Vec<u8>>>,
     empty_bgra: Arc<Vec<u8>>,
     resample_lut: ResampleLutCache,
@@ -3118,7 +3236,8 @@ impl Mp4VideoDecoder {
             }
         }
         let gen = dxva_bundle.map(|b| b.generation).unwrap_or(0);
-        Self::open_cpu(mf, mp4_path, bucket, gen)
+        let cpu_dim = effective_decode_dim(bucket, false);
+        Self::open_cpu(mf, mp4_path, cpu_dim, gen)
     }
 
     fn open_dxva(
@@ -3153,6 +3272,7 @@ impl Mp4VideoDecoder {
             first_sample_ts_100ns: None,
             playback_epoch: Instant::now(),
             frame_seq: 0,
+            first_frame_pending: true,
             frame_pool: Vec::new(),
             empty_bgra: Arc::new(Vec::new()),
             resample_lut: ResampleLutCache::default(),
@@ -3305,11 +3425,12 @@ impl Mp4VideoDecoder {
                 ));
             }
 
+            let cpu_target_dim = effective_decode_dim(target_dim, false);
             let mut dec = Self {
                 reader,
                 dxva: None,
                 dxva_generation,
-                target_dim,
+                target_dim: cpu_target_dim,
                 coded_width: 0,
                 coded_height: 0,
                 initial_display_w: 0,
@@ -3325,6 +3446,7 @@ impl Mp4VideoDecoder {
                 first_sample_ts_100ns: None,
                 playback_epoch: Instant::now(),
                 frame_seq: 0,
+                first_frame_pending: true,
                 frame_pool: Vec::with_capacity(3),
                 empty_bgra: Arc::new(Vec::new()),
                 resample_lut: ResampleLutCache::default(),
@@ -3338,16 +3460,19 @@ impl Mp4VideoDecoder {
 
     fn fallback_to_cpu(&mut self, mf: &MfRuntime) -> Result<(), String> {
         let prev_seq = self.frame_seq;
-        let reopened = Self::open_cpu(mf, &self.mp4_path, self.target_dim, self.dxva_generation)?;
+        let prev_pending = self.first_frame_pending;
+        let cpu_dim = effective_decode_dim(self.target_dim, false);
+        let reopened = Self::open_cpu(mf, &self.mp4_path, cpu_dim, self.dxva_generation)?;
         *self = reopened;
         self.frame_seq = prev_seq;
+        self.first_frame_pending = prev_pending;
         Ok(())
     }
 
     fn set_target_dim(&mut self, target_dim: u32) {
-        let bucket = bucket_target_dim(target_dim);
-        if self.target_dim != bucket {
-            self.target_dim = bucket;
+        let effective = effective_decode_dim(target_dim, self.dxva.is_some());
+        if self.target_dim != effective {
+            self.target_dim = effective;
             self.frame_pool.clear();
         }
     }
@@ -3591,6 +3716,7 @@ impl Mp4VideoDecoder {
 
             let wait_dur = self.compute_wait_duration(ts_100ns);
             self.frame_seq = self.frame_seq.wrapping_add(1);
+            self.first_frame_pending = false;
             counters.dxva_decoded_frames.fetch_add(1, Ordering::Relaxed);
             if downscaled {
                 counters.downscaled_frames.fetch_add(1, Ordering::Relaxed);
@@ -3669,8 +3795,11 @@ impl Mp4VideoDecoder {
             let cy = self.crop_y as usize;
             let cw = self.crop_w as usize;
             let ch = self.crop_h as usize;
+            // Conservatively cap CPU software decode output to <= 512px so non-DXVA paths never
+            // stutter resampling 1080p frames.
+            let cpu_target_dim = effective_decode_dim(self.target_dim, false);
             let (out_w, out_h) =
-                compute_scaled_dimensions(self.crop_w, self.crop_h, self.target_dim);
+                compute_scaled_dimensions(self.crop_w, self.crop_h, cpu_target_dim);
             let downscaled = out_w < self.crop_w || out_h < self.crop_h;
             let dw = out_w as usize;
             let dh = out_h as usize;
@@ -3810,6 +3939,7 @@ impl Mp4VideoDecoder {
 
             let wait_dur = self.compute_wait_duration(ts_100ns);
             self.frame_seq = self.frame_seq.wrapping_add(1);
+            self.first_frame_pending = false;
             if self.frame_pool.len() < 3 {
                 self.frame_pool.push(Arc::clone(&out_arc));
             }
@@ -3825,7 +3955,7 @@ impl Mp4VideoDecoder {
                 frame_seq: self.frame_seq,
                 bgra: out_arc,
                 dxgi_texture: None,
-                target_dim: self.target_dim,
+                target_dim: cpu_target_dim,
             };
             Ok((Some(snap), wait_dur))
         }
@@ -3855,6 +3985,7 @@ impl Mp4VideoDecoder {
 
 struct ActiveDecoderSlot {
     url: String,
+    cache_key: String,
     decoder: Mp4VideoDecoder,
     next_due: Instant,
 }
@@ -3868,15 +3999,15 @@ fn mark_worker_exited(shared: &Arc<(Mutex<WorkerSharedState>, Condvar)>) {
 
 struct InflightDownloadGuard {
     map: InflightDownloadMap,
-    url: String,
+    state_key: String,
     token: u64,
 }
 
 impl Drop for InflightDownloadGuard {
     fn drop(&mut self) {
         if let Ok(mut m) = self.map.lock() {
-            if m.get(&self.url).map(|(t, _)| *t) == Some(self.token) {
-                m.remove(&self.url);
+            if m.get(&self.state_key).map(|(t, _)| *t) == Some(self.token) {
+                m.remove(&self.state_key);
             }
         }
     }
@@ -3897,10 +4028,11 @@ fn spawn_hls_download(
     dl_sem: &Arc<tokio::sync::Semaphore>,
     prefetch_sem: &Arc<tokio::sync::Semaphore>,
 ) {
+    let state_key = tier_url_state_key(&url, target_dim);
     let Ok(mut dl_map) = inflight_downloads.lock() else {
         return;
     };
-    if dl_map.contains_key(&url) {
+    if dl_map.contains_key(&state_key) {
         return;
     }
 
@@ -3915,12 +4047,12 @@ fn spawn_hls_download(
     let neg_c = Arc::clone(negative_disk_cache);
     let sem_c = Arc::clone(dl_sem);
     let psem_c = Arc::clone(prefetch_sem);
-    let url_key = url.clone();
+    let dl_map_key = state_key.clone();
 
     let join_handle = rt.spawn(async move {
         let dl_guard = InflightDownloadGuard {
             map: dl_map_c,
-            url: url.clone(),
+            state_key: state_key.clone(),
             token,
         };
         // Reserve active download lanes so offscreen prefetches never starve visible cards
@@ -3935,10 +4067,10 @@ fn spawn_hls_download(
         match res {
             Ok(path) => {
                 if let Ok(mut m) = ready_c.lock() {
-                    m.insert(url.clone(), path);
+                    m.insert(state_key.clone(), path);
                 }
                 if let Ok(mut neg) = neg_c.lock() {
-                    neg.remove(&url);
+                    neg.remove(&state_key);
                 }
                 if let Ok(mut guard) = shared_c.0.lock() {
                     guard.download_events_seq = guard.download_events_seq.wrapping_add(1);
@@ -3946,14 +4078,14 @@ fn spawn_hls_download(
             }
             Err(_) => {
                 if let Ok(mut guard) = shared_c.0.lock() {
-                    guard.failed_urls.insert(url, Instant::now());
+                    guard.failed_urls.insert(state_key, Instant::now());
                     guard.download_events_seq = guard.download_events_seq.wrapping_add(1);
                 }
             }
         }
         shared_c.1.notify_all();
     });
-    dl_map.insert(url_key, (token, join_handle.abort_handle()));
+    dl_map.insert(dl_map_key, (token, join_handle.abort_handle()));
 }
 
 fn motion_worker_loop(
@@ -4002,6 +4134,7 @@ fn motion_worker_loop(
 
     let mut mf: Option<MfRuntime> = None;
     let mut decoders: HashMap<String, ActiveDecoderSlot> = HashMap::new();
+    let mut slot_frame_seqs: HashMap<String, u64> = HashMap::new();
     let dl_sem = Arc::new(tokio::sync::Semaphore::new(6));
     let prefetch_sem = Arc::new(tokio::sync::Semaphore::new(3));
     let mut global_tick_due = Instant::now();
@@ -4052,14 +4185,18 @@ fn motion_worker_loop(
                     guard.prefetch_seen.remove(&u);
                 }
 
+                let hw_avail = guard.dxva.is_some();
                 if guard.global_enabled {
                     let mut wanted: Vec<(String, String, u32, usize)> = guard
                         .slots
                         .iter()
                         .filter(|(_, req)| {
-                            req.active
-                                && !req.url.is_empty()
-                                && !guard.failed_urls.contains_key(&req.url)
+                            if !req.active || req.url.is_empty() {
+                                return false;
+                            }
+                            let eff = effective_decode_dim(req.target_dim, hw_avail);
+                            let skey = tier_url_state_key(&req.url, eff);
+                            !guard.failed_urls.contains_key(&skey)
                         })
                         .map(|(k, req)| {
                             (k.clone(), req.url.clone(), req.target_dim, req.priority_rank)
@@ -4091,7 +4228,11 @@ fn motion_worker_loop(
                         .slots
                         .values()
                         .filter(|r| r.active && !r.url.is_empty())
-                        .filter_map(|r| guard.failed_urls.get(&r.url))
+                        .filter_map(|r| {
+                            let eff = effective_decode_dim(r.target_dim, hw_avail);
+                            let skey = tier_url_state_key(&r.url, eff);
+                            guard.failed_urls.get(&skey)
+                        })
                         .map(|failed_at| {
                             Duration::from_secs(120)
                                 .saturating_sub(now.duration_since(*failed_at))
@@ -4122,25 +4263,39 @@ fn motion_worker_loop(
             }
         };
 
-        // Drop stale decoders immediately when a card scrolls out of viewport (or DXVA device changed)
+        let hw_avail = dxva_bundle.is_some();
+
+        // Drop stale decoders immediately when a card scrolls out of viewport, DXVA device changed,
+        // or the slot's clarity tier changed (e.g. lyrics_cover 512px <-> 1080px on the same URL).
         decoders.retain(|k, slot| {
-            let still_active = active_reqs
-                .iter()
-                .any(|(rk, ru, _, _)| rk == k && ru == &slot.url);
+            let still_active = active_reqs.iter().any(|(rk, ru, rt, _)| {
+                if rk != k || ru != &slot.url {
+                    return false;
+                }
+                let eff = effective_decode_dim(*rt, hw_avail);
+                slot.cache_key == disk_cache_key_for_url(ru, eff)
+            });
             let same_dxva = slot.decoder.dxva_generation == dxva_gen;
-            still_active && same_dxva
+            if !(still_active && same_dxva) {
+                slot_frame_seqs.insert(k.clone(), slot.decoder.frame_seq);
+                false
+            } else {
+                true
+            }
         });
 
         // Queue any scroll-active offscreen prefetches immediately (non-blocking, zero stat once indexed)
         let mut any_prefetch_pending = false;
         for (url, target_dim) in prefetch_reqs {
-            let cached_hit = match disk_index_lookup_state_for_url(&url) {
+            let eff_prefetch_dim = bucket_card_target_dim(target_dim);
+            let state_key = tier_url_state_key(&url, eff_prefetch_dim);
+            let cached_hit = match disk_index_lookup_state_for_url(&url, eff_prefetch_dim) {
                 DiskIndexLookup::Hit(path) => {
                     if let Ok(mut m) = ready_paths.lock() {
-                        m.entry(url.clone()).or_insert(path);
+                        m.entry(state_key.clone()).or_insert(path);
                     }
                     if let Ok(mut neg) = negative_disk_cache.lock() {
-                        neg.remove(&url);
+                        neg.remove(&state_key);
                     }
                     true
                 }
@@ -4149,17 +4304,19 @@ fn motion_worker_loop(
                     let in_ready = ready_paths
                         .lock()
                         .ok()
-                        .map(|m| m.contains_key(&url))
+                        .map(|m| m.contains_key(&state_key))
                         .unwrap_or(false);
                     if in_ready {
                         true
-                    } else if let Some((path, len)) = cached_mp4_path_and_len_if_ready(&url) {
-                        disk_index_record_existing_file(&url, len);
+                    } else if let Some((path, len)) =
+                        cached_mp4_path_and_len_if_ready(&url, eff_prefetch_dim)
+                    {
+                        disk_index_record_existing_file(&url, eff_prefetch_dim, len);
                         if let Ok(mut m) = ready_paths.lock() {
-                            m.insert(url.clone(), path);
+                            m.insert(state_key.clone(), path);
                         }
                         if let Ok(mut neg) = negative_disk_cache.lock() {
-                            neg.remove(&url);
+                            neg.remove(&state_key);
                         }
                         true
                     } else {
@@ -4172,7 +4329,7 @@ fn motion_worker_loop(
             }
             let is_dl = inflight_downloads
                 .lock()
-                .map(|map| map.contains_key(&url))
+                .map(|map| map.contains_key(&state_key))
                 .unwrap_or(false);
             if is_dl {
                 any_prefetch_pending = true;
@@ -4182,7 +4339,7 @@ fn motion_worker_loop(
                 &rt,
                 &http,
                 url,
-                target_dim,
+                eff_prefetch_dim,
                 true,
                 &shared,
                 &inflight_downloads,
@@ -4239,47 +4396,50 @@ fn motion_worker_loop(
         let mut any_open_deferred = false;
 
         for (slot_key, url, target_dim, priority_rank) in active_reqs {
+            let eff_target_dim = effective_decode_dim(target_dim, hw_avail);
+            let expected_cache_key = disk_cache_key_for_url(&url, eff_target_dim);
+            let state_key = tier_url_state_key(&url, eff_target_dim);
             let need_open = decoders
                 .get(&slot_key)
-                .map(|s| s.url != url)
+                .map(|s| s.url != url || s.cache_key != expected_cache_key)
                 .unwrap_or(true);
             if need_open {
-                let cached_path_opt = match disk_index_lookup_state_for_url(&url) {
+                let cached_path_opt = match disk_index_lookup_state_for_url(&url, eff_target_dim) {
                     DiskIndexLookup::Hit(path) => {
                         if let Ok(mut m) = ready_paths.lock() {
-                            m.entry(url.clone()).or_insert_with(|| path.clone());
+                            m.entry(state_key.clone()).or_insert_with(|| path.clone());
                         }
                         if let Ok(mut neg) = negative_disk_cache.lock() {
-                            neg.remove(&url);
+                            neg.remove(&state_key);
                         }
                         Some(path)
                     }
                     DiskIndexLookup::MissInitialized => {
                         if let Ok(mut m) = ready_paths.lock() {
-                            m.remove(&url);
+                            m.remove(&state_key);
                         }
                         None
                     }
                     DiskIndexLookup::NotYetInitialized => ready_paths
                         .lock()
                         .ok()
-                        .and_then(|m| m.get(&url).cloned())
+                        .and_then(|m| m.get(&state_key).cloned())
                         .or_else(|| {
                             let is_dl = inflight_downloads
                                 .lock()
-                                .map(|map| map.contains_key(&url))
+                                .map(|map| map.contains_key(&state_key))
                                 .unwrap_or(false);
                             if is_dl {
                                 return None;
                             }
-                            let found = cached_mp4_path_and_len_if_ready(&url);
+                            let found = cached_mp4_path_and_len_if_ready(&url, eff_target_dim);
                             if let Some((ref p, len)) = found {
-                                disk_index_record_existing_file(&url, len);
+                                disk_index_record_existing_file(&url, eff_target_dim, len);
                                 if let Ok(mut m) = ready_paths.lock() {
-                                    m.insert(url.clone(), p.clone());
+                                    m.insert(state_key.clone(), p.clone());
                                 }
                                 if let Ok(mut neg) = negative_disk_cache.lock() {
-                                    neg.remove(&url);
+                                    neg.remove(&state_key);
                                 }
                             }
                             found.map(|(p, _)| p)
@@ -4295,14 +4455,22 @@ fn motion_worker_loop(
                         continue;
                     }
                     opens_this_tick += 1;
-                    disk_index_touch_url(&url);
-                    match Mp4VideoDecoder::open(mf_ref, &cached_path, target_dim, dxva_bundle.as_ref())
-                    {
-                        Ok(dec) => {
+                    disk_index_touch_url(&url, eff_target_dim);
+                    match Mp4VideoDecoder::open(
+                        mf_ref,
+                        &cached_path,
+                        eff_target_dim,
+                        dxva_bundle.as_ref(),
+                    ) {
+                        Ok(mut dec) => {
+                            if let Some(prev_seq) = slot_frame_seqs.get(&slot_key).copied() {
+                                dec.frame_seq = prev_seq;
+                            }
                             decoders.insert(
                                 slot_key.clone(),
                                 ActiveDecoderSlot {
                                     url: url.clone(),
+                                    cache_key: expected_cache_key,
                                     decoder: dec,
                                     next_due: tick_now,
                                 },
@@ -4310,12 +4478,12 @@ fn motion_worker_loop(
                         }
                         Err(_) => {
                             let _ = std::fs::remove_file(&cached_path);
-                            disk_index_remove_url(&url);
+                            disk_index_remove_url(&url, eff_target_dim);
                             if let Ok(mut m) = ready_paths.lock() {
-                                m.remove(&url);
+                                m.remove(&state_key);
                             }
                             if let Ok(mut guard) = shared.0.lock() {
-                                guard.failed_urls.insert(url, Instant::now());
+                                guard.failed_urls.insert(state_key, Instant::now());
                             }
                             continue;
                         }
@@ -4325,7 +4493,7 @@ fn motion_worker_loop(
                         &rt,
                         &http,
                         url,
-                        target_dim,
+                        eff_target_dim,
                         false,
                         &shared,
                         &inflight_downloads,
@@ -4342,8 +4510,8 @@ fn motion_worker_loop(
 
             if let Some(slot_dec) = decoders.get_mut(&slot_key) {
                 any_decoder_active = true;
-                slot_dec.decoder.set_target_dim(target_dim);
-                let is_first_frame = slot_dec.decoder.frame_seq == 0;
+                slot_dec.decoder.set_target_dim(eff_target_dim);
+                let is_first_frame = slot_dec.decoder.first_frame_pending;
                 if !is_first_frame {
                     if !tick_ready && tick_now < slot_dec.next_due {
                         continue;
@@ -4366,11 +4534,18 @@ fn motion_worker_loop(
                 ) {
                     Ok((Some(snap), _wait)) => {
                         slot_dec.next_due = next_shared_due;
+                        slot_frame_seqs.insert(slot_key.clone(), snap.frame_seq);
                         if let Ok(mut guard) = shared.0.lock() {
+                            let cur_hw = guard.dxva.is_some();
                             if guard
                                 .slots
                                 .get(&slot_key)
-                                .map(|r| r.active && r.url == url)
+                                .map(|r| {
+                                    r.active
+                                        && r.url == url
+                                        && effective_decode_dim(r.target_dim, cur_hw)
+                                            == eff_target_dim
+                                })
                                 .unwrap_or(false)
                             {
                                 guard.frames.insert(slot_key.clone(), snap);
@@ -4385,7 +4560,7 @@ fn motion_worker_loop(
                     Err(_) => {
                         decoders.remove(&slot_key);
                         if let Ok(mut guard) = shared.0.lock() {
-                            guard.failed_urls.insert(url, Instant::now());
+                            guard.failed_urls.insert(state_key, Instant::now());
                         }
                     }
                 }
@@ -4458,5 +4633,170 @@ fn motion_worker_loop(
     mark_worker_exited(&shared);
     unsafe {
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_target_dim_preserves_standard_and_adds_uncompressed_1080_tier() {
+        assert_eq!(bucket_target_dim(0), 384);
+        assert_eq!(bucket_target_dim(180), 256);
+        assert_eq!(bucket_target_dim(256), 256);
+        assert_eq!(bucket_target_dim(280), 320);
+        assert_eq!(bucket_target_dim(320), 320);
+        assert_eq!(bucket_target_dim(360), 384);
+        assert_eq!(bucket_target_dim(384), 384);
+        assert_eq!(bucket_target_dim(480), 512);
+        assert_eq!(bucket_target_dim(512), 512);
+
+        // Uncompressed Lyrics motion tier (> 512 -> 1080)
+        assert_eq!(bucket_target_dim(513), 1080);
+        assert_eq!(bucket_target_dim(960), 1080);
+        assert_eq!(bucket_target_dim(1080), 1080);
+        assert_eq!(bucket_target_dim(1440), 1080);
+        assert!(!is_high_res_motion_target(512));
+        assert!(is_high_res_motion_target(960));
+        assert!(is_high_res_motion_target(1080));
+
+        // Home multi-card helper stays strictly capped <= 512 even on HiDPI inputs
+        assert_eq!(bucket_card_target_dim(0), 384);
+        assert_eq!(bucket_card_target_dim(256), 256);
+        assert_eq!(bucket_card_target_dim(320), 320);
+        assert_eq!(bucket_card_target_dim(384), 384);
+        assert_eq!(bucket_card_target_dim(960), 512);
+        assert_eq!(bucket_card_target_dim(1080), 512);
+    }
+
+    #[test]
+    fn parse_avc_variant_for_target_dim_selects_high_res_for_1080_without_jumping_to_4k() {
+        let master_url = "https://mvod.itunes.apple.com/motion/master.m3u8";
+
+        // 1. Standard Apple 486p + 960p manifest: 512 stays on 486p, 1080 selects 960p
+        let m3u8_486_960 = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS=\"avc1.64001f\",RESOLUTION=486x486\n\
+            486.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=4200000,CODECS=\"avc1.640028\",RESOLUTION=960x960\n\
+            960.m3u8\n";
+        assert_eq!(
+            parse_avc_variant_for_target_dim(master_url, m3u8_486_960, 512).as_deref(),
+            Some("https://mvod.itunes.apple.com/motion/486.m3u8")
+        );
+        assert_eq!(
+            parse_avc_variant_for_target_dim(master_url, m3u8_486_960, 960).as_deref(),
+            Some("https://mvod.itunes.apple.com/motion/960.m3u8")
+        );
+        assert_eq!(
+            parse_avc_variant_for_target_dim(master_url, m3u8_486_960, 1080).as_deref(),
+            Some("https://mvod.itunes.apple.com/motion/960.m3u8")
+        );
+
+        // 2. 486p + 960p + 1080p + 2160p manifest: 512 stays on 486p, 1080 picks exact 1080p
+        let m3u8_with_1080_4k = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS=\"avc1.64001f\",RESOLUTION=486x486\n\
+            486.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=3800000,CODECS=\"avc1.640028\",RESOLUTION=960x960\n\
+            960.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5200000,CODECS=\"avc1.640028\",RESOLUTION=1080x1080\n\
+            1080.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"avc1.640033\",RESOLUTION=2160x2160\n\
+            2160.m3u8\n";
+        assert_eq!(
+            parse_avc_variant_for_target_dim(master_url, m3u8_with_1080_4k, 512).as_deref(),
+            Some("https://mvod.itunes.apple.com/motion/486.m3u8")
+        );
+        assert_eq!(
+            parse_avc_variant_for_target_dim(master_url, m3u8_with_1080_4k, 1080).as_deref(),
+            Some("https://mvod.itunes.apple.com/motion/1080.m3u8")
+        );
+
+        // 3. 486p + 960p + 2160p (no exact 1080p): 1080 picks 960p instead of jumping to 4K 2160p
+        let m3u8_960_and_4k = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS=\"avc1.64001f\",RESOLUTION=486x486\n\
+            486.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=3800000,CODECS=\"avc1.640028\",RESOLUTION=960x960\n\
+            960.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"avc1.640033\",RESOLUTION=2160x2160\n\
+            2160.m3u8\n";
+        assert_eq!(
+            parse_avc_variant_for_target_dim(master_url, m3u8_960_and_4k, 1080).as_deref(),
+            Some("https://mvod.itunes.apple.com/motion/960.m3u8")
+        );
+    }
+
+    #[test]
+    fn disk_cache_keys_and_slots_isolate_standard_and_hq1080_tiers() {
+        let url = "https://mvod.itunes.apple.com/motion/unit_test_clarity_tier.m3u8";
+        let key_std_0 = disk_cache_key_for_url(url, 0);
+        let key_std_256 = disk_cache_key_for_url(url, 256);
+        let key_std_512 = disk_cache_key_for_url(url, 512);
+        let key_hq_960 = disk_cache_key_for_url(url, 960);
+        let key_hq_1080 = disk_cache_key_for_url(url, 1080);
+
+        assert_eq!(key_std_0, key_std_256);
+        assert_eq!(key_std_256, key_std_512);
+        assert_eq!(key_hq_960, key_hq_1080);
+        assert_ne!(key_std_512, key_hq_1080);
+        assert!(key_hq_1080.ends_with("_hq1080"));
+        assert_eq!(cache_filename_for_url(url, 512), format!("{key_std_512}.mp4"));
+        assert_eq!(cache_filename_for_url(url, 1080), format!("{key_hq_1080}.mp4"));
+
+        // LRU stores standard and HQ files independently with distinct paths
+        let tmp_dir = std::env::temp_dir().join("am_light_motion_clarity_tier_lru_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mut lru = MotionDiskCacheLru::new(tmp_dir.clone(), 16, 12, 64 * 1024 * 1024, 48 * 1024 * 1024);
+        assert!(lru.record_write(&key_std_512, 16_384).is_empty());
+        assert!(lru.contains_key(&key_std_512));
+        assert!(
+            !lru.contains_key(&key_hq_1080),
+            "standard 486p/512p cache entry must NEVER satisfy 1080p HQ lookup"
+        );
+        assert!(lru.record_write(&key_hq_1080, 65_536).is_empty());
+        assert_ne!(lru.path_for_key(&key_std_512), lru.path_for_key(&key_hq_1080));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Slot target isolation: lyrics_cover accepts 1080 while Home sync stays capped <= 512
+        let mgr = MotionArtManager::new();
+        mgr.set_slot_with_target("lyrics_cover", Some(url), false, 1080);
+        mgr.sync_visible_urls_with_targets(&[(url.to_string(), 1080)]);
+        {
+            let guard = mgr.state.0.lock().expect("lock motion state");
+            assert_eq!(
+                guard.slots.get("lyrics_cover").map(|s| s.target_dim),
+                Some(1080),
+                "lyrics_cover must retain 1080px target bucket"
+            );
+            let card_key = MotionArtManager::slot_key_for_url(url);
+            assert_eq!(
+                guard.slots.get(&card_key).map(|s| s.target_dim),
+                Some(512),
+                "Home multi-card viewport slot must remain strictly capped <= 512px"
+            );
+        }
+        // Negative cache for HQ tier stays isolated from standard tier
+        assert!(!mgr.is_url_cached_ready_for_target(url, 1080));
+        assert!(!mgr.is_url_cached_ready_for_target(url, 512));
+        mgr.set_global_enabled(false);
+    }
+
+    #[test]
+    fn cpu_software_decode_conservatively_caps_effective_dim_to_512() {
+        // Hardware DXVA active: full 1080p permitted
+        assert_eq!(effective_decode_dim(1080, true), 1080);
+        assert_eq!(effective_decode_dim(960, true), 1080);
+        assert_eq!(effective_decode_dim(512, true), 512);
+        assert_eq!(effective_decode_dim(384, true), 384);
+        assert_eq!(effective_decode_dim(256, true), 256);
+
+        // CPU software fallback: conservatively capped <= 512px
+        assert_eq!(effective_decode_dim(1080, false), CPU_SOFTWARE_DECODE_MAX_DIM);
+        assert_eq!(effective_decode_dim(960, false), CPU_SOFTWARE_DECODE_MAX_DIM);
+        assert_eq!(effective_decode_dim(1440, false), CPU_SOFTWARE_DECODE_MAX_DIM);
+        assert_eq!(effective_decode_dim(512, false), 512);
+        assert_eq!(effective_decode_dim(384, false), 384);
+        assert_eq!(effective_decode_dim(256, false), 256);
     }
 }

@@ -58,6 +58,54 @@ static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PLAY_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
 type AutoAdvanceCb = Arc<dyn Fn(String, usize, AgentTrackInput) + Send + Sync>;
+pub type AutoAdvanceGenCb = Arc<dyn Fn(String, usize, AgentTrackInput, u64) + Send + Sync>;
+
+enum AutoAdvanceDispatch {
+    WithGen(AutoAdvanceGenCb, String, usize, AgentTrackInput, u64),
+    Legacy(AutoAdvanceCb, String, usize, AgentTrackInput),
+}
+
+impl AutoAdvanceDispatch {
+    fn invoke(self) {
+        match self {
+            Self::WithGen(cb, tag, idx, tr, gen) => cb(tag, idx, tr, gen),
+            Self::Legacy(cb, tag, idx, tr) => cb(tag, idx, tr),
+        }
+    }
+}
+
+fn build_auto_advance_dispatch_locked(
+    g: &PlayerShared,
+    tag: String,
+    idx: usize,
+    tr: AgentTrackInput,
+    next_gen: u64,
+) -> Option<AutoAdvanceDispatch> {
+    if let Some(cb) = g.auto_advance_gen_cb.clone() {
+        Some(AutoAdvanceDispatch::WithGen(cb, tag, idx, tr, next_gen))
+    } else {
+        g.auto_advance_cb
+            .clone()
+            .map(|cb| AutoAdvanceDispatch::Legacy(cb, tag, idx, tr))
+    }
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    debug_assert!(prefix.is_ascii());
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    if starts_with_ignore_ascii_case(s, prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
 
 struct PlayerShared {
     active: bool,
@@ -76,6 +124,7 @@ struct PlayerShared {
     pending_seek_sec: Option<f64>,
     last_updated: Instant,
     auto_advance_cb: Option<AutoAdvanceCb>,
+    auto_advance_gen_cb: Option<AutoAdvanceGenCb>,
     worker_stop: Option<Arc<AtomicBool>>,
     worker_join: Option<JoinHandle<()>>,
     proxy_stop: Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>,
@@ -101,6 +150,7 @@ impl Default for PlayerShared {
             pending_seek_sec: None,
             last_updated: Instant::now(),
             auto_advance_cb: None,
+            auto_advance_gen_cb: None,
             worker_stop: None,
             worker_join: None,
             proxy_stop: None,
@@ -172,6 +222,11 @@ pub fn state_seq() -> u64 {
 }
 
 #[inline]
+pub fn current_session_gen() -> u64 {
+    PLAY_SESSION_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
 pub fn is_active() -> bool {
     NATIVE_ACTIVE.load(Ordering::Acquire)
 }
@@ -229,6 +284,12 @@ pub fn set_stop_after_current(enable: bool) {
 pub fn set_auto_advance_callback(cb: AutoAdvanceCb) {
     if let Ok(mut g) = PLAYER.lock() {
         g.auto_advance_cb = Some(cb);
+    }
+}
+
+pub fn set_auto_advance_gen_callback(cb: AutoAdvanceGenCb) {
+    if let Ok(mut g) = PLAYER.lock() {
+        g.auto_advance_gen_cb = Some(cb);
     }
 }
 
@@ -335,28 +396,38 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
     true
 }
 
-/// Immediately silences any outgoing track and freezes playhead at `0.0s` while the incoming
-/// NetEase / QQ / Local / Bilibili track resolves & downloads, preventing old `40s` playhead bleed into the next song's lyrics!
-pub fn begin_track_transition() {
-    PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+/// Immediately silences any outgoing track, bumps `PLAY_SESSION_GEN`, and freezes playhead at `0.0s`
+/// while the incoming NetEase / QQ / Local / Bilibili track resolves & downloads, returning the new
+/// transition generation token for `start_playback_*_for_gen(..., Some(gen))`.
+pub fn begin_track_transition_gen() -> u64 {
     cancel_active_stream_download();
-    let proxy_join = if let Ok(mut g) = PLAYER.lock() {
-        if let Some(ref flag) = g.worker_stop {
+    let (next_gen, prev_join, proxy_join) = if let Ok(mut g) = PLAYER.lock() {
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
+        let wj = g.worker_join.take();
         let pj = stop_range_proxy_locked(&mut g);
         g.switching_track = true;
         g.paused = true;
         g.position_sec = 0.0;
         g.pending_seek_sec = None;
         g.last_updated = Instant::now();
-        pj
+        (gen, wj, pj)
     } else {
-        None
+        (PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1, None, None)
     };
+    retire_worker_join_async(prev_join);
     retire_worker_join_async(proxy_join);
     notify_player_worker();
     wake_ui();
+    next_gen
+}
+
+/// Immediately silences any outgoing track and freezes playhead at `0.0s` while the incoming
+/// NetEase / QQ / Local / Bilibili track resolves & downloads, preventing old `40s` playhead bleed into the next song's lyrics!
+pub fn begin_track_transition() {
+    let _ = begin_track_transition_gen();
 }
 
 pub fn get_queue_index() -> usize {
@@ -365,6 +436,88 @@ pub fn get_queue_index() -> usize {
 
 pub fn last_error() -> Option<String> {
     LAST_ERROR.read().ok().and_then(|g| g.clone())
+}
+
+pub fn take_last_error() -> Option<String> {
+    LAST_ERROR.write().ok().and_then(|mut g| g.take())
+}
+
+fn record_playback_worker_error(gen: u64, err: String) {
+    let mut matched_current = false;
+    if let Ok(mut g) = PLAYER.lock() {
+        if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+            g.paused = true;
+            g.switching_track = false;
+            g.pending_seek_sec = None;
+            g.last_updated = Instant::now();
+            if let Ok(mut e) = LAST_ERROR.write() {
+                *e = Some(err);
+            }
+            matched_current = true;
+        }
+    }
+    if matched_current {
+        wake_ui();
+    }
+}
+
+fn freeze_playhead_on_pause_locked(g: &mut PlayerShared) {
+    if !g.paused {
+        if !g.switching_track {
+            let dt = g.last_updated.elapsed().as_secs_f64().clamp(0.0, 0.12);
+            let advanced = g.position_sec + dt;
+            g.position_sec = if g.duration_sec > 0.0 {
+                advanced.min(g.duration_sec)
+            } else {
+                advanced.max(0.0)
+            };
+        }
+        g.paused = true;
+        g.last_updated = Instant::now();
+    }
+}
+
+#[inline]
+fn compute_audible_position_sec(
+    seek_base_sec: f64,
+    played_src_frames: f64,
+    padding_out_frames: u32,
+    step_src_per_out: f64,
+    src_sr: u32,
+) -> f64 {
+    let played_audible_frames =
+        (played_src_frames - (padding_out_frames as f64) * step_src_per_out).max(0.0);
+    seek_base_sec + (played_audible_frames / (src_sr.max(1) as f64))
+}
+
+const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: u32 = 0xC00D_36C4;
+
+fn is_ogg_source(source_url_or_path: &str, stream: &ResolvedAudioStream) -> bool {
+    let ext = stream
+        .file_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if ext == "ogg" {
+        return true;
+    }
+    Path::new(source_url_or_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
+}
+
+fn format_mf_decode_error(
+    source_url_or_path: &str,
+    stream: &ResolvedAudioStream,
+    hr_u32: u32,
+    prefix: &str,
+    err_display: &str,
+) -> String {
+    if hr_u32 == MF_E_UNSUPPORTED_BYTESTREAM_TYPE && is_ogg_source(source_url_or_path, stream) {
+        return "当前系统未安装 OGG/Vorbis 解码器（可在 Microsoft Store 安装「Web 媒体扩展」），无法播放此 .ogg 文件".to_string();
+    }
+    format!("{prefix}: {err_display}")
 }
 
 pub fn get_playback_state() -> SmtcState {
@@ -428,6 +581,7 @@ fn stream_cache_dir() -> PathBuf {
 pub const STREAM_CACHE_EXTENSIONS: &[&str] = &["flac", "m4a", "mp3", "wav", "ogg", "opus", "aac", "wma"];
 pub const STREAM_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const STREAM_DOWNLOAD_CANCELLED_PREFIX: &str = "cancelled: ";
+pub const DOWNLOAD_CANCELLED_ERR: &str = "cancelled: superseded";
 
 fn build_candidate_urls(stream: &ResolvedAudioStream) -> Vec<String> {
     let mut urls = Vec::with_capacity(1 + stream.fallback_urls.len());
@@ -982,8 +1136,7 @@ fn detect_mp4_audio_atom(bytes: &[u8]) -> Option<&'static str> {
 fn is_http_media_url(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let t = s.trim_start();
-    (t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://"))
-        || (t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://"))
+    starts_with_ignore_ascii_case(t, b"http://") || starts_with_ignore_ascii_case(t, b"https://")
 }
 
 fn read_audio_file_header(path: &Path) -> (u64, Vec<u8>, usize) {
@@ -1374,9 +1527,7 @@ fn range_proxy_ext_and_mime(stream: &ResolvedAudioStream) -> (&'static str, &'st
 fn parse_content_range_bounds(header_val: &str) -> (Option<(u64, u64)>, Option<u64>) {
     // Format: "bytes 100-199/4096" or "bytes 100-199/*"
     let trimmed = header_val.trim();
-    let rest = trimmed
-        .strip_prefix("bytes ")
-        .or_else(|| trimmed.strip_prefix("BYTES "))
+    let rest = strip_prefix_ignore_ascii_case(trimmed, b"bytes ")
         .unwrap_or(trimmed)
         .trim();
     let Some((range_part, total_part)) = rest.split_once('/') else {
@@ -1397,11 +1548,7 @@ fn parse_content_range_bounds(header_val: &str) -> (Option<(u64, u64)>, Option<u
 
 fn parse_byte_range_header(range: &str) -> Option<(Option<u64>, Option<u64>)> {
     let trimmed = range.trim();
-    let rest = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
-        &trimmed[6..]
-    } else {
-        return None;
-    };
+    let rest = strip_prefix_ignore_ascii_case(trimmed, b"bytes=")?;
     let first = rest.split(',').next()?.trim();
     let (s, e) = first.split_once('-')?;
     let start = if s.trim().is_empty() {
@@ -1431,7 +1578,7 @@ fn pick_proxy_content_type(
 ) -> String {
     if let Some(raw) = upstream_ct {
         let clean = raw.split(';').next().unwrap_or("").trim();
-        if clean.len() >= 6 && clean[..6].eq_ignore_ascii_case("audio/") {
+        if starts_with_ignore_ascii_case(clean, b"audio/") {
             return clean.to_string();
         }
     }
@@ -1898,10 +2045,13 @@ async fn handle_range_proxy_conn(
 }
 
 pub fn stop_and_clear() {
-    PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     cancel_active_stream_download();
     let (join_handle, proxy_join) = {
-        let Ok(mut g) = PLAYER.lock() else { return };
+        let Ok(mut g) = PLAYER.lock() else {
+            PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+            return;
+        };
+        PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
@@ -1931,26 +2081,32 @@ pub fn start_playback_file(
     stream: ResolvedAudioStream,
     local_file_path: PathBuf,
 ) -> Result<SmtcState, String> {
-    let (prev_join, prev_proxy) = {
-        let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
-        if let Some(flag) = g.worker_stop.take() {
-            flag.store(true, Ordering::Release);
+    start_playback_file_for_gen(
+        backend_tag,
+        tracks,
+        jump_index,
+        stream,
+        local_file_path,
+        None,
+    )
+}
+
+pub fn start_playback_file_for_gen(
+    backend_tag: &str,
+    tracks: Option<(Vec<AgentTrackInput>, usize)>,
+    jump_index: Option<usize>,
+    stream: ResolvedAudioStream,
+    local_file_path: PathBuf,
+    expected_gen: Option<u64>,
+) -> Result<SmtcState, String> {
+    if let Some(eg) = expected_gen {
+        if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
+            return Err(DOWNLOAD_CANCELLED_ERR.to_string());
         }
-        let pj = stop_range_proxy_locked(&mut g);
-        (g.worker_join.take(), pj)
-    };
-    let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    notify_player_worker();
-    retire_worker_join_async(prev_join);
-    retire_worker_join_async(prev_proxy);
+    }
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop_flag);
-    let source_str = local_file_path.to_string_lossy().into_owned();
-    let stream_clone = stream.clone();
-    let tag_owned = backend_tag.to_string();
-
-    // Inspect audio header ONCE outside `PLAYER` lock and pass cached bytes to render worker!
+    // Perform blocking disk I/O BEFORE mutating `PLAYER` or bumping `PLAY_SESSION_GEN`
+    // so a superseded stale track never kills a newer session or spawns a dead worker.
     let preview_dur_sec = if let Some((ref q, idx)) = tracks {
         q.get(idx.min(q.len().saturating_sub(1)))
             .map(|t| t.duration_sec)
@@ -1973,8 +2129,26 @@ pub fn start_playback_file(
         preview_dur_sec,
     );
 
-    {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+    let source_str = local_file_path.to_string_lossy().into_owned();
+    let stream_clone = stream.clone();
+    let tag_owned = backend_tag.to_string();
+
+    let (gen, prev_join, prev_proxy) = {
         let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
+        if let Some(eg) = expected_gen {
+            if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
+                return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
+        if let Some(flag) = g.worker_stop.take() {
+            flag.store(true, Ordering::Release);
+        }
+        let prev_j = g.worker_join.take();
+        let prev_p = stop_range_proxy_locked(&mut g);
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+
         if let Some((q, idx)) = tracks {
             if !q.is_empty() {
                 g.queue_index = idx.min(q.len() - 1);
@@ -1985,7 +2159,7 @@ pub fn start_playback_file(
                 g.queue_index = idx.min(g.queue.len() - 1);
             }
         }
-        g.backend_tag = tag_owned.clone();
+        g.backend_tag = tag_owned;
         g.active = true;
         g.paused = false;
         g.switching_track = false;
@@ -2001,13 +2175,17 @@ pub fn start_playback_file(
         g.last_updated = Instant::now();
         g.worker_stop = Some(stop_flag);
         NATIVE_ACTIVE.store(true, Ordering::Release);
-    }
+        if let Ok(mut e) = LAST_ERROR.write() {
+            *e = None;
+        }
+        (gen, prev_j, prev_p)
+    };
 
-    if let Ok(mut e) = LAST_ERROR.write() {
-        *e = None;
-    }
+    notify_player_worker();
+    retire_worker_join_async(prev_join);
+    retire_worker_join_async(prev_proxy);
 
-    let join = thread::Builder::new()
+    let join = match thread::Builder::new()
         .name(format!("am-native-audio-{gen}"))
         .spawn(move || {
             if let Err(err) = render_audio_source_loop(
@@ -2019,16 +2197,28 @@ pub fn start_playback_file(
                 gen,
                 &stop_clone,
             ) {
-                if let Ok(mut e) = LAST_ERROR.write() {
-                    *e = Some(err);
-                }
+                record_playback_worker_error(gen, err);
             }
-        })
-        .map_err(|e| format!("启动音频播放线程失败: {e}"))?;
+        }) {
+        Ok(j) => j,
+        Err(e) => {
+            let err = format!("启动音频播放线程失败: {e}");
+            record_playback_worker_error(gen, err.clone());
+            return Err(err);
+        }
+    };
 
+    let mut stale_join = None;
     if let Ok(mut g) = PLAYER.lock() {
-        g.worker_join = Some(join);
+        if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+            g.worker_join = Some(join);
+        } else {
+            stale_join = Some(join);
+        }
+    } else {
+        stale_join = Some(join);
     }
+    retire_worker_join_async(stale_join);
     wake_ui();
     Ok(get_playback_state())
 }
@@ -2043,29 +2233,26 @@ pub fn start_playback_range_stream(
     jump_index: Option<usize>,
     stream: ResolvedAudioStream,
 ) -> Result<SmtcState, String> {
-    let (prev_join, prev_proxy) = {
-        let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
-        if let Some(flag) = g.worker_stop.take() {
-            flag.store(true, Ordering::Release);
+    start_playback_range_stream_for_gen(backend_tag, tracks, jump_index, stream, None)
+}
+
+pub fn start_playback_range_stream_for_gen(
+    backend_tag: &str,
+    tracks: Option<(Vec<AgentTrackInput>, usize)>,
+    jump_index: Option<usize>,
+    stream: ResolvedAudioStream,
+    expected_gen: Option<u64>,
+) -> Result<SmtcState, String> {
+    if let Some(eg) = expected_gen {
+        if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
+            return Err(DOWNLOAD_CANCELLED_ERR.to_string());
         }
-        let pj = stop_range_proxy_locked(&mut g);
-        (g.worker_join.take(), pj)
-    };
-    let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    notify_player_worker();
-    retire_worker_join_async(prev_join);
-    retire_worker_join_async(prev_proxy);
+    }
 
+    // Start RangeProxyServer BEFORE mutating `PLAYER` or bumping `PLAY_SESSION_GEN`.
+    // `RangeProxyServer` stays armed so if `expected_gen` is superseded before lock commit,
+    // dropping `proxy` shuts it down cleanly without disturbing the active track.
     let mut proxy = RangeProxyServer::start(stream.clone())?;
-    let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
-        proxy.disarm_and_take_parts();
-    let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
-    let proxy_worker_drop = (proxy_stop_flag, proxy_shutdown_tx);
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop_flag);
-    let stream_clone = stream.clone();
-    let tag_owned = backend_tag.to_string();
 
     let preview_dur_sec = if let Some((ref q, idx)) = tracks {
         q.get(idx.min(q.len().saturating_sub(1)))
@@ -2088,8 +2275,30 @@ pub fn start_playback_range_stream(
         preview_dur_sec,
     );
 
-    {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+    let stream_clone = stream.clone();
+    let tag_owned = backend_tag.to_string();
+
+    let (gen, prev_join, prev_proxy, local_url, observed, proxy_worker_drop) = {
         let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
+        if let Some(eg) = expected_gen {
+            if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
+                return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
+        let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
+            proxy.disarm_and_take_parts();
+        let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
+        let proxy_worker_drop = (proxy_stop_flag, proxy_shutdown_tx);
+
+        if let Some(flag) = g.worker_stop.take() {
+            flag.store(true, Ordering::Release);
+        }
+        let prev_j = g.worker_join.take();
+        let prev_p = stop_range_proxy_locked(&mut g);
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+
         if let Some((q, idx)) = tracks {
             if !q.is_empty() {
                 g.queue_index = idx.min(q.len() - 1);
@@ -2118,13 +2327,17 @@ pub fn start_playback_range_stream(
         g.proxy_stop = Some(proxy_stop_pair);
         g.proxy_join = proxy_join;
         NATIVE_ACTIVE.store(true, Ordering::Release);
-    }
+        if let Ok(mut e) = LAST_ERROR.write() {
+            *e = None;
+        }
+        (gen, prev_j, prev_p, local_url, observed, proxy_worker_drop)
+    };
 
-    if let Ok(mut e) = LAST_ERROR.write() {
-        *e = None;
-    }
+    notify_player_worker();
+    retire_worker_join_async(prev_join);
+    retire_worker_join_async(prev_proxy);
 
-    let join = thread::Builder::new()
+    let join = match thread::Builder::new()
         .name(format!("am-native-stream-{gen}"))
         .spawn(move || {
             if let Err(err) = render_audio_source_loop(
@@ -2136,16 +2349,28 @@ pub fn start_playback_range_stream(
                 gen,
                 &stop_clone,
             ) {
-                if let Ok(mut e) = LAST_ERROR.write() {
-                    *e = Some(err);
-                }
+                record_playback_worker_error(gen, err);
             }
-        })
-        .map_err(|e| format!("启动流媒体播放线程失败: {e}"))?;
+        }) {
+        Ok(j) => j,
+        Err(e) => {
+            let err = format!("启动流媒体播放线程失败: {e}");
+            record_playback_worker_error(gen, err.clone());
+            return Err(err);
+        }
+    };
 
+    let mut stale_join = None;
     if let Ok(mut g) = PLAYER.lock() {
-        g.worker_join = Some(join);
+        if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+            g.worker_join = Some(join);
+        } else {
+            stale_join = Some(join);
+        }
+    } else {
+        stale_join = Some(join);
     }
+    retire_worker_join_async(stale_join);
     wake_ui();
     Ok(get_playback_state())
 }
@@ -2164,8 +2389,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
         }
         "pause" => {
             if let Ok(mut g) = PLAYER.lock() {
-                g.paused = true;
-                g.last_updated = Instant::now();
+                freeze_playhead_on_pause_locked(&mut g);
             }
             notify_player_worker();
             wake_ui();
@@ -2173,8 +2397,12 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
         }
         "toggle" => {
             if let Ok(mut g) = PLAYER.lock() {
-                g.paused = !g.paused;
-                g.last_updated = Instant::now();
+                if g.paused {
+                    g.paused = false;
+                    g.last_updated = Instant::now();
+                } else {
+                    freeze_playhead_on_pause_locked(&mut g);
+                }
             }
             notify_player_worker();
             wake_ui();
@@ -2208,8 +2436,9 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
             Ok(SmtcState::default())
         }
         "next" | "prev" => {
-            let (next_req, prev_proxy): (
-                Option<(AutoAdvanceCb, String, usize, AgentTrackInput)>,
+            let (next_req, prev_join, prev_proxy): (
+                Option<AutoAdvanceDispatch>,
+                Option<JoinHandle<()>>,
                 Option<JoinHandle<()>>,
             ) = {
                 let mut g = PLAYER.lock().map_err(|_| "mutex".to_string())?;
@@ -2226,6 +2455,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                     g.last_updated = Instant::now();
                     drop(g);
                     notify_player_worker();
+                    wake_ui();
                     return Ok(get_playback_state());
                 } else if g.queue_index == 0 {
                     len - 1
@@ -2234,10 +2464,11 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 };
                 // Immediately invalidate the outgoing track's WASAPI render thread so it stops
                 // outputting audio AND cannot overwrite `position_sec` with the old song's playhead!
-                PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
-                if let Some(ref flag) = g.worker_stop {
+                let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some(flag) = g.worker_stop.take() {
                     flag.store(true, Ordering::Release);
                 }
+                let wj = g.worker_join.take();
                 let pj = stop_range_proxy_locked(&mut g);
                 let tr = g.queue[next_idx].clone();
                 g.queue_index = next_idx;
@@ -2248,14 +2479,16 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.pending_seek_sec = None;
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
-                (g.auto_advance_cb.clone().map(|cb| (cb, tag, next_idx, tr)), pj)
+                let req = build_auto_advance_dispatch_locked(&g, tag, next_idx, tr, next_gen);
+                (req, wj, pj)
             };
+            retire_worker_join_async(prev_join);
             retire_worker_join_async(prev_proxy);
             cancel_active_stream_download();
             notify_player_worker();
             wake_ui();
-            if let Some((cb, tag, idx, tr)) = next_req {
-                cb(tag, idx, tr);
+            if let Some(req) = next_req {
+                req.invoke();
             }
             Ok(get_playback_state())
         }
@@ -2273,9 +2506,7 @@ fn make_i64_propvariant(val: i64) -> PROPVARIANT {
     pv
 }
 
-fn resolve_natural_eof_locked(
-    g: &mut PlayerShared,
-) -> Option<(AutoAdvanceCb, String, usize, AgentTrackInput)> {
+fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatch> {
     if g.stop_after_current {
         g.stop_after_current = false;
         g.paused = true;
@@ -2286,35 +2517,50 @@ fn resolve_natural_eof_locked(
     }
     if g.queue.is_empty() {
         g.paused = true;
+        g.switching_track = false;
+        g.last_updated = Instant::now();
         None
     } else if g.repeat && g.queue.len() == 1 {
+        let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         g.position_sec = 0.0;
         g.switching_track = true;
         g.paused = true;
+        g.pending_seek_sec = None;
+        g.last_updated = Instant::now();
         let tr = g.queue[g.queue_index].clone();
         let tag = g.backend_tag.clone();
         let idx = g.queue_index;
-        g.auto_advance_cb.clone().map(|cb| (cb, tag, idx, tr))
+        build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
     } else if g.queue_index + 1 < g.queue.len() {
+        let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         g.queue_index += 1;
+        let tr = g.queue[g.queue_index].clone();
         g.position_sec = 0.0;
+        g.duration_sec = tr.duration_sec;
         g.switching_track = true;
         g.paused = true;
-        let tr = g.queue[g.queue_index].clone();
+        g.pending_seek_sec = None;
+        g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
         let idx = g.queue_index;
-        g.auto_advance_cb.clone().map(|cb| (cb, tag, idx, tr))
+        build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
     } else if g.repeat {
+        let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         g.queue_index = 0;
+        let tr = g.queue[0].clone();
         g.position_sec = 0.0;
+        g.duration_sec = tr.duration_sec;
         g.switching_track = true;
         g.paused = true;
-        let tr = g.queue[0].clone();
+        g.pending_seek_sec = None;
+        g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
-        g.auto_advance_cb.clone().map(|cb| (cb, tag, 0, tr))
+        build_auto_advance_dispatch_locked(g, tag, 0, tr, next_gen)
     } else {
         g.paused = true;
+        g.switching_track = false;
         g.position_sec = g.duration_sec;
+        g.last_updated = Instant::now();
         None
     }
 }
@@ -2490,6 +2736,10 @@ fn render_audio_source_loop(
     }
     let _proxy_guard = ProxyExitGuard(proxy_exit_signal);
 
+    if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
+        return Ok(());
+    }
+
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         struct ComGuard(bool);
@@ -2515,8 +2765,15 @@ fn render_audio_source_loop(
         let _mf = MfGuard;
 
         let hpath = HSTRING::from(source_url_or_path);
-        let reader = MFCreateSourceReaderFromURL(&hpath, None)
-            .map_err(|e| format!("无法解码音频流: {e}"))?;
+        let reader = MFCreateSourceReaderFromURL(&hpath, None).map_err(|e| {
+            format_mf_decode_error(
+                source_url_or_path,
+                stream,
+                e.code().0 as u32,
+                "无法解码音频流",
+                &e.to_string(),
+            )
+        })?;
 
         // Query native compressed/lossless audio stream attributes BEFORE requesting f32 PCM decode
         let mut native_sr = 0u32;
@@ -2547,7 +2804,15 @@ fn render_audio_source_loop(
         let _ = req_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
         reader
             .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &req_type)
-            .map_err(|e| format!("设置浮点解码格式失败: {e}"))?;
+            .map_err(|e| {
+                format_mf_decode_error(
+                    source_url_or_path,
+                    stream,
+                    e.code().0 as u32,
+                    "设置浮点解码格式失败",
+                    &e.to_string(),
+                )
+            })?;
 
         let out_type = reader
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
@@ -2602,6 +2867,7 @@ fn render_audio_source_loop(
                 native_bps,
                 fallback_dur,
             );
+            let mut updated_specs = false;
             if let Ok(mut g) = PLAYER.lock() {
                 if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
                     if file_dur_sec > 0.5 {
@@ -2612,9 +2878,12 @@ fn render_audio_source_loop(
                         specs.tier_label, specs.bitrate_kbps
                     ));
                     g.stream_specs = Some(specs);
+                    updated_specs = true;
                 }
             }
-            wake_ui();
+            if updated_specs {
+                wake_ui();
+            }
         }
 
         // Open WASAPI shared audio render endpoint (respecting preferred output device or Follow System Default)
@@ -2760,7 +3029,7 @@ fn render_audio_source_loop(
                     Err(_) => {
                         consecutive_rebind_errs += 1;
                         if consecutive_rebind_errs >= 3 {
-                            break;
+                            return Err("音频输出设备切换失败，请检查输出设备设置".to_string());
                         }
                         thread::sleep(Duration::from_millis(60));
                         continue;
@@ -2892,12 +3161,25 @@ fn render_audio_source_loop(
             }
             consecutive_rebind_errs = 0;
 
-            // 4. Sync exact playhead back to shared snapshot every ~45ms
+            // 4. Sync exact audible playhead (subtracting WASAPI hardware buffer padding) every ~45ms
             if last_state_sync.elapsed() >= Duration::from_millis(45) {
                 last_state_sync = Instant::now();
-                let pos_sec = seek_base_sec + (played_src_frames / src_sr as f64);
+                let cur_padding = s
+                    .client
+                    .GetCurrentPadding()
+                    .unwrap_or(padding.saturating_add(avail));
+                let pos_sec = compute_audible_position_sec(
+                    seek_base_sec,
+                    played_src_frames,
+                    cur_padding,
+                    step_src_per_out,
+                    src_sr,
+                );
                 if let Ok(mut g) = PLAYER.lock() {
-                    if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+                    if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen
+                        && !g.paused
+                        && g.pending_seek_sec.is_none()
+                    {
                         g.position_sec = pos_sec;
                         g.last_updated = Instant::now();
                     }
@@ -2917,20 +3199,33 @@ fn render_audio_source_loop(
         }
 
         // Trigger seamless auto-advance or repeat on natural track completion
-        if natural_finished
-            && !stop.load(Ordering::Acquire)
-            && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen
-        {
-            let next_req: Option<(AutoAdvanceCb, String, usize, AgentTrackInput)> = {
+        // (check `PLAY_SESSION_GEN == gen` INSIDE `PLAYER.lock()` to eliminate EOF TOCTOU race!)
+        if natural_finished && !stop.load(Ordering::Acquire) {
+            let (did_resolve, next_req, prev_proxy): (
+                bool,
+                Option<AutoAdvanceDispatch>,
+                Option<JoinHandle<()>>,
+            ) = {
                 if let Ok(mut g) = PLAYER.lock() {
-                    resolve_natural_eof_locked(&mut g)
+                    if PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                        || stop.load(Ordering::Acquire)
+                    {
+                        (false, None, None)
+                    } else {
+                        let pj = stop_range_proxy_locked(&mut g);
+                        let req = resolve_natural_eof_locked(&mut g);
+                        (true, req, pj)
+                    }
                 } else {
-                    None
+                    (false, None, None)
                 }
             };
-            wake_ui();
-            if let Some((cb, tag, idx, tr)) = next_req {
-                cb(tag, idx, tr);
+            retire_worker_join_async(prev_proxy);
+            if did_resolve {
+                wake_ui();
+                if let Some(req) = next_req {
+                    req.invoke();
+                }
             }
         }
     }
@@ -3323,11 +3618,42 @@ mod tests {
         shared.paused = false;
         let next2 = resolve_natural_eof_locked(&mut shared);
         assert!(next2.is_some());
-        let (_, tag, idx, tr) = next2.unwrap();
-        assert_eq!(tag, "bilibili");
-        assert_eq!(idx, 1);
-        assert_eq!(tr.id, "bili:BV1:2");
+        match next2.unwrap() {
+            AutoAdvanceDispatch::Legacy(_, tag, idx, tr) => {
+                assert_eq!(tag, "bilibili");
+                assert_eq!(idx, 1);
+                assert_eq!(tr.id, "bili:BV1:2");
+            }
+            AutoAdvanceDispatch::WithGen(_, _, _, _, _) => {
+                panic!("expected Legacy dispatch when only auto_advance_cb is set");
+            }
+        }
         assert_eq!(shared.queue_index, 1);
+
+        // When auto_advance_gen_cb is set, resolve_natural_eof_locked bumps PLAY_SESSION_GEN and
+        // dispatches WithGen carrying the newly allocated generation token.
+        let captured_gen = Arc::new(AtomicU64::new(0));
+        let cap_clone = Arc::clone(&captured_gen);
+        shared.auto_advance_gen_cb = Some(Arc::new(move |_, _, _, g| {
+            cap_clone.store(g, Ordering::Release);
+        }));
+        shared.paused = false;
+        let gen_before_eof = current_session_gen();
+        let next3 = resolve_natural_eof_locked(&mut shared).expect("repeat wrap dispatch");
+        match next3 {
+            AutoAdvanceDispatch::WithGen(_, ref tag, idx, ref tr, gen_tok) => {
+                assert_eq!(tag, "bilibili");
+                assert_eq!(idx, 0);
+                assert_eq!(tr.id, "bili:BV1:1");
+                assert!(gen_tok > gen_before_eof);
+                assert_eq!(gen_tok, current_session_gen());
+            }
+            AutoAdvanceDispatch::Legacy(_, _, _, _) => {
+                panic!("expected WithGen dispatch when auto_advance_gen_cb is set");
+            }
+        }
+        next3.invoke();
+        assert_eq!(captured_gen.load(Ordering::Acquire), current_session_gen());
     }
 
     #[test]
@@ -3435,5 +3761,287 @@ mod tests {
             0
         );
         assert_eq!(state_seq(), seq_after);
+    }
+
+    #[test]
+    fn utf8_paths_http_check_and_range_headers_never_panic_on_multibyte_boundaries() {
+        // Bug B regression: byte index 7 falls inside `'全'` in `E:\E_全部媒体\...`
+        // and byte index 7 falls inside `'乐'` in `D:\音乐\test.mp3`.
+        let osu_path = Path::new(r"E:\E_全部媒体\OLD_G\G\MC#\osu!\Songs\1000007\audio.mp3");
+        let music_path = Path::new(r"D:\音乐\test.mp3");
+        let short_cjk = Path::new("全媒体音乐");
+
+        assert!(!is_http_media_url(osu_path));
+        assert!(!is_http_media_url(music_path));
+        assert!(!is_http_media_url(short_cjk));
+
+        let (len1, buf1, n1) = read_audio_file_header(osu_path);
+        assert_eq!(len1, 0);
+        assert_eq!(n1, 0);
+        assert!(buf1.is_empty());
+
+        let (len2, buf2, n2) = read_audio_file_header(music_path);
+        assert_eq!(len2, 0);
+        assert_eq!(n2, 0);
+        assert!(buf2.is_empty());
+
+        // Case-insensitive HTTP/HTTPS detection (including leading whitespace)
+        assert!(is_http_media_url(Path::new("http://127.0.0.1:8080/a.mp3")));
+        assert!(is_http_media_url(Path::new("HTTP://EXAMPLE.COM/track.flac")));
+        assert!(is_http_media_url(Path::new("  HtTpS://cdn.example.com/a.m4a")));
+        assert!(!is_http_media_url(Path::new("file:///E:/E_全部媒体/a.mp3")));
+
+        // Range & content-type parsers on multi-byte UTF-8 inputs straddling byte index 6
+        assert_eq!(parse_byte_range_header("全部媒体测试"), None);
+        assert_eq!(parse_byte_range_header("音乐=0-10"), None);
+        assert_eq!(parse_byte_range_header("BYTES=128-511"), Some((Some(128), Some(511))));
+        assert_eq!(parse_byte_range_header("  ByTeS=64-"), Some((Some(64), None)));
+
+        assert_eq!(parse_content_range_bounds("全部媒体 0-9/10"), (None, Some(10)));
+        assert_eq!(parse_content_range_bounds("全部媒体测试"), (None, None));
+        assert_eq!(
+            parse_content_range_bounds("Bytes 100-199/4096"),
+            (Some((100, 199)), Some(4096))
+        );
+
+        assert_eq!(
+            pick_proxy_content_type(Some("全部媒体/音频"), "audio/mpeg"),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            pick_proxy_content_type(Some("AUDIO/FLAC; charset=utf-8"), "audio/mpeg"),
+            "AUDIO/FLAC"
+        );
+    }
+
+    #[test]
+    fn start_playback_for_gen_rejects_superseded_and_surfaces_last_error_and_pause_monotonicity() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                stop_and_clear();
+                let _ = take_last_error();
+                if let Ok(mut g) = PLAYER.lock() {
+                    g.queue.clear();
+                    g.queue_index = 0;
+                    g.auto_advance_cb = None;
+                    g.auto_advance_gen_cb = None;
+                }
+            }
+        }
+        let _guard = CleanGuard;
+
+        let mk_track = |id: &str, dur: f64| AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: None,
+            kind: None,
+            name: id.to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: dur,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+
+        // 1. begin_track_transition_gen returns monotonically increasing tokens, and
+        //    start_playback_file_for_gen / start_playback_range_stream_for_gen reject stale tokens
+        let g1 = begin_track_transition_gen();
+        let g2 = begin_track_transition_gen();
+        assert!(g2 > g1);
+        assert_eq!(current_session_gen(), g2);
+
+        let stream = ResolvedAudioStream {
+            url: "http://127.0.0.1:9/test.mp3".to_string(),
+            file_ext: "mp3".to_string(),
+            quality_label: "MP3".to_string(),
+            ..Default::default()
+        };
+        let err_file = start_playback_file_for_gen(
+            "local",
+            Some((vec![mk_track("local:stale", 180.0)], 0)),
+            None,
+            stream.clone(),
+            PathBuf::from(r"E:\E_全部媒体\OLD_G\G\MC#\osu!\Songs\1000007\audio.mp3"),
+            Some(g1),
+        )
+        .expect_err("stale expected_gen must be rejected for file playback");
+        assert!(
+            is_download_cancelled_err(&err_file),
+            "expected cancelled error, got: {err_file}"
+        );
+        assert_eq!(
+            current_session_gen(),
+            g2,
+            "rejected stale start must NOT mutate PLAY_SESSION_GEN"
+        );
+
+        let err_range = start_playback_range_stream_for_gen(
+            "bilibili",
+            Some((vec![mk_track("bili:stale", 180.0)], 0)),
+            None,
+            stream.clone(),
+            Some(g1),
+        )
+        .expect_err("stale expected_gen must be rejected for range stream");
+        assert!(is_download_cancelled_err(&err_range));
+        assert_eq!(current_session_gen(), g2);
+
+        // 2. OGG MF_E_UNSUPPORTED_BYTESTREAM_TYPE formatting + take_last_error() draining
+        let ogg_stream = ResolvedAudioStream {
+            file_ext: "ogg".to_string(),
+            ..Default::default()
+        };
+        let ogg_msg = format_mf_decode_error(
+            r"E:\E_全部媒体\OLD_G\G\MC#\osu!\Songs\100\audio.ogg",
+            &ogg_stream,
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+            "无法解码音频流",
+            "0xC00D36C4",
+        );
+        assert_eq!(
+            ogg_msg,
+            "当前系统未安装 OGG/Vorbis 解码器（可在 Microsoft Store 安装「Web 媒体扩展」），无法播放此 .ogg 文件"
+        );
+
+        {
+            let mut g = PLAYER.lock().unwrap();
+            g.active = true;
+            g.paused = false;
+            g.switching_track = false;
+            g.queue = vec![mk_track("local:1", 200.0), mk_track("local:2", 210.0)];
+            g.queue_index = 0;
+            g.duration_sec = 200.0;
+            g.position_sec = 42.0;
+            g.last_updated = Instant::now() - Duration::from_millis(55);
+            NATIVE_ACTIVE.store(true, Ordering::Release);
+        }
+        let active_gen = current_session_gen();
+
+        // Stale worker error must NOT pause the active track or populate LAST_ERROR
+        record_playback_worker_error(active_gen.saturating_sub(1), "stale err".to_string());
+        assert!(take_last_error().is_none());
+        assert_eq!(get_playback_state().status, "Playing");
+
+        // Current worker error pauses playback, bumps STATE_SEQ, and surfaces via take_last_error()
+        let seq_before_err = state_seq();
+        record_playback_worker_error(active_gen, ogg_msg.clone());
+        assert!(state_seq() > seq_before_err);
+        assert_eq!(get_playback_state().status, "Paused");
+        assert_eq!(take_last_error(), Some(ogg_msg));
+        assert!(take_last_error().is_none(), "take_last_error must drain once");
+
+        // 3. Monotonic playhead freeze on Playing -> Paused (zero 45-70ms drop, clamped to <=0.12s & duration)
+        {
+            let mut g = PLAYER.lock().unwrap();
+            g.paused = false;
+            g.switching_track = false;
+            g.duration_sec = 200.0;
+            g.position_sec = 50.0;
+            g.last_updated = Instant::now() - Duration::from_millis(60);
+        }
+        let paused_st = control("pause", None).expect("pause ok");
+        assert_eq!(paused_st.status, "Paused");
+        assert!(
+            paused_st.position_sec >= 50.05 && paused_st.position_sec <= 50.125,
+            "pause should advance monotonically by elapsed (clamped <= 0.12s), got {}",
+            paused_st.position_sec
+        );
+        // Repeated pause while already paused must keep playhead frozen (no second bump)
+        thread::sleep(Duration::from_millis(20));
+        let paused_st2 = control("pause", None).expect("second pause ok");
+        assert!(
+            (paused_st2.position_sec - paused_st.position_sec).abs() < 1e-9,
+            "already-paused control('pause') must not drift playhead"
+        );
+
+        // Large elapsed (>0.12s) is clamped to +0.12s and to duration_sec
+        {
+            let mut g = PLAYER.lock().unwrap();
+            g.paused = false;
+            g.duration_sec = 50.08;
+            g.position_sec = 50.0;
+            g.last_updated = Instant::now() - Duration::from_secs(2);
+        }
+        let clamped_st = control("toggle", None).expect("toggle to pause ok");
+        assert_eq!(clamped_st.status, "Paused");
+        assert!((clamped_st.position_sec - 50.08).abs() < 1e-6);
+
+        // 4. WASAPI padding subtraction helper
+        let pos_audible = compute_audible_position_sec(10.0, 48_000.0, 2880, 1.0, 48_000);
+        assert!((pos_audible - 10.94).abs() < 1e-6);
+        // 384kHz output -> 48kHz source: step_src_per_out = 0.125, 23040 out frames = 2880 src frames = 0.06s
+        let pos_384k = compute_audible_position_sec(0.0, 48_000.0, 23_040, 0.125, 48_000);
+        assert!((pos_384k - 0.94).abs() < 1e-6);
+
+        // 5. control("next") invokes auto_advance_gen_cb with the new session gen token
+        let cb_seen = Arc::new(Mutex::new(None::<(String, usize, String, u64)>));
+        let cb_seen_c = Arc::clone(&cb_seen);
+        set_auto_advance_gen_callback(Arc::new(move |tag, idx, tr, g| {
+            *cb_seen_c.lock().unwrap() = Some((tag, idx, tr.id, g));
+        }));
+        let gen_before_next = current_session_gen();
+        let _ = control("next", None).expect("next ok");
+        let seen = cb_seen.lock().unwrap().clone().expect("gen cb fired");
+        assert_eq!(seen.1, 1);
+        assert_eq!(seen.2, "local:2");
+        assert!(seen.3 > gen_before_next);
+        assert_eq!(seen.3, current_session_gen());
+    }
+
+    #[test]
+    fn control_prev_restart_branch_bumps_state_seq_and_resets_position_to_zero() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                stop_and_clear();
+                if let Ok(mut g) = PLAYER.lock() {
+                    g.queue.clear();
+                    g.queue_index = 0;
+                    g.auto_advance_cb = None;
+                    g.auto_advance_gen_cb = None;
+                }
+            }
+        }
+        let _guard = CleanGuard;
+
+        let mk_track = |id: &str, dur: f64| AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: None,
+            kind: None,
+            name: id.to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: dur,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+
+        {
+            let mut g = PLAYER.lock().unwrap();
+            g.active = true;
+            g.paused = false;
+            g.switching_track = false;
+            g.queue = vec![mk_track("local:1", 200.0), mk_track("local:2", 210.0)];
+            g.queue_index = 1;
+            g.duration_sec = 210.0;
+            g.position_sec = 12.5;
+            g.pending_seek_sec = None;
+            g.last_updated = Instant::now();
+            NATIVE_ACTIVE.store(true, Ordering::Release);
+        }
+
+        let seq_before = state_seq();
+        let st = control("prev", None).expect("prev restart ok");
+        assert!(
+            state_seq() > seq_before,
+            "control(\"prev\") restart branch must increment NATIVE_STATE_SEQ via wake_ui()"
+        );
+        assert_eq!(st.position_sec, 0.0);
+        {
+            let g = PLAYER.lock().unwrap();
+            assert_eq!(g.queue_index, 1, "restart branch must stay on current track");
+            assert_eq!(g.position_sec, 0.0);
+            assert_eq!(g.pending_seek_sec, Some(0.0));
+        }
     }
 }

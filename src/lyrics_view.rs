@@ -265,6 +265,48 @@ pub fn lyrics_click_seek_margin_sec(acoustic_lat_sec: f64) -> f64 {
     (lat - 0.06).max(0.025)
 }
 
+/// Evaluates `(use_vector_layer, effective_blur_sigma)` for a visible lyric line so Pass 1
+/// offscreen blur pre-baking and Pass 2 rendering share 100% identical logic:
+/// - Any line that is currently selected (`active_blend.target > 0.5`) OR whose attached
+///   background vocal (`x-bg`) is actively singing ALWAYS renders on the crisp vector layer
+///   with `effective_blur_sigma == 0.0`, never blurring out through the cached inactive bitmap.
+/// - Once both main and background vocals finish and `active_blend` decays below `0.72`,
+///   the line smoothly hands off to the offscreen blurred bitmap cache.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_lyric_line_render_blur(
+    has_word_sync: bool,
+    has_bg_word_sync: bool,
+    is_line_selected: bool,
+    is_bg_active: bool,
+    active_w: f32,
+    blur_spring_val: f32,
+    reduce_motion: bool,
+    is_hovered: bool,
+    user_scrolling: bool,
+) -> (bool, f32) {
+    let keep_sharp = is_line_selected || is_bg_active;
+    let aw = active_w.clamp(0.0, 1.0);
+    let use_vector_layer = if has_word_sync || has_bg_word_sync {
+        keep_sharp || aw > 0.72
+    } else {
+        keep_sharp
+            || (aw > 0.72
+                && (reduce_motion || is_hovered || user_scrolling || blur_spring_val <= 0.12))
+    };
+    if use_vector_layer {
+        return (true, 0.0);
+    }
+    let handoff_raw = ((0.72 - aw) / 0.72).clamp(0.0, 1.0);
+    let handoff_blur = handoff_raw * handoff_raw * (3.0 - 2.0 * handoff_raw);
+    let sigma = if reduce_motion || is_hovered || user_scrolling {
+        0.0
+    } else {
+        (blur_spring_val * handoff_blur).clamp(0.0, 6.2)
+    };
+    (false, sigma)
+}
+
 /// Computes integer-second conserved progress timestamps `(elapsed_sec, rem_sec, total_sec)` so
 /// elapsed (`m:ss`) and remaining (`-m:ss`) ALWAYS flip on the exact same frame (`elapsed + rem == total`).
 #[inline]
@@ -358,6 +400,257 @@ pub enum LyricsHitAction {
     ToggleLyricsVisible,
     ToggleLyricsQueue,
     JumpLyricsQueueIndex(usize),
+}
+
+/// Minimum edge fade required before a lyric line becomes hoverable or clickable.
+/// Prevents nearly-invisible edge-faded lines from hijacking pointer clicks or hover pills.
+pub const LYRIC_HIT_MIN_EDGE_FADE: f32 = 0.25;
+/// Minimum width/height (DIP) of a clipped lyric hit pill required to register interaction.
+pub const LYRIC_HIT_MIN_EXTENT_DIP: f32 = 8.0;
+
+/// Duration (seconds) of the match-success Gaussian blur reveal transition (`0.0 -> 1.0`).
+pub const LYRICS_REVEAL_DURATION_SEC: f32 = 0.46;
+/// Duration (seconds) of the loading 3-dots shrink + fade exit animation (`1.0 -> 0.0`).
+pub const LOADING_DOTS_EXIT_DURATION_SEC: f32 = 0.18;
+/// Peak extra Gaussian blur delta (DIP) applied at the start of match-success reveal.
+pub const LYRICS_REVEAL_MAX_EXTRA_BLUR_DIP: f32 = 8.0;
+/// Peak vertical upward glide offset (DIP) at the start of match-success reveal (`16.0 -> 0.0`).
+pub const LYRICS_REVEAL_MAX_SLIDE_DY_DIP: f32 = 16.0;
+
+/// Height (DIP) of the bottom-center hover hotzone for the auto-hiding home-indicator pill.
+pub const BOTTOM_PILL_HOTZONE_H: f32 = 46.0;
+/// Horizontal guard clearance (DIP) separating the bottom pill hotzone from the left-column
+/// volume slider area and the bottom-right floating glass controls capsule.
+pub const BOTTOM_PILL_GUARD_GAP: f32 = 12.0;
+/// Idle auto-hide timeout (seconds) for the bottom-center home-indicator pill.
+pub const BOTTOM_PILL_IDLE_HIDE_SEC: f32 = 2.4;
+/// Minimum `bottom_pill_alpha` required before the bottom pill accepts clicks (strict safety
+/// threshold preventing blind mis-clicks from closing the Lyrics page).
+pub const BOTTOM_PILL_CLICK_ALPHA_THRESHOLD: f32 = 0.15;
+
+/// Computes the effective visible interactive clip rect of the lyrics column, strictly below
+/// the unified top-bar / window-controls strip (`TOP_BAR_Y + TOP_BAR_H + 6.0`) and clamped
+/// inside `win_rect`.
+#[inline]
+pub fn lyrics_column_clip_rect(win_rect: RectF, right_col: RectF) -> RectF {
+    let top_guard = win_rect.y + Theme::TOP_BAR_Y + Theme::TOP_BAR_H + 6.0;
+    let x0 = right_col.x.max(win_rect.x);
+    let y0 = right_col.y.max(top_guard);
+    let x1 = right_col.right().min(win_rect.right());
+    let y1 = right_col.bottom().min(win_rect.bottom());
+    RectF::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// Intersects a lyric line's raw `hit_pill` with the lyrics column's visible clip rect.
+/// Returns `None` when the intersection is empty or too thin (`w < 8.0 || h < 8.0`).
+#[inline]
+pub fn clip_lyric_hit_pill(hit_pill: RectF, col_clip: RectF) -> Option<RectF> {
+    if col_clip.w <= 0.0 || col_clip.h <= 0.0 || hit_pill.w <= 0.0 || hit_pill.h <= 0.0 {
+        return None;
+    }
+    let x0 = hit_pill.x.max(col_clip.x);
+    let y0 = hit_pill.y.max(col_clip.y);
+    let x1 = hit_pill.right().min(col_clip.right());
+    let y1 = hit_pill.bottom().min(col_clip.bottom());
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w >= LYRIC_HIT_MIN_EXTENT_DIP && h >= LYRIC_HIT_MIN_EXTENT_DIP {
+        Some(RectF::new(x0, y0, w, h))
+    } else {
+        None
+    }
+}
+
+/// Single-source-of-truth interactive hit rect for a lyric row shared by Pass 1 (hover blur
+/// suppression) and Pass 2 (hover pill rendering + `SeekToSec` hit-zone registration):
+/// - Rejects heavily edge-faded lines (`edge_fade < 0.25`).
+/// - Strictly clips the raw `hit_pill` to `col_clip` via `clip_lyric_hit_pill`.
+#[inline]
+pub fn effective_lyric_hit_rect(
+    hit_pill: RectF,
+    col_clip: RectF,
+    edge_fade: f32,
+) -> Option<RectF> {
+    if !edge_fade.is_finite() || edge_fade < LYRIC_HIT_MIN_EDGE_FADE {
+        return None;
+    }
+    clip_lyric_hit_pill(hit_pill, col_clip)
+}
+
+/// Evaluates per-dot `(dy_dip, radius_dip, alpha)` for the 3-dot lyrics loading indicator.
+/// - Normal mode: smooth continuous left-to-right breathing wave with shrink + fade out on `exit_env`.
+/// - `reduce_motion == true`: 3 gentle steady static dots (zero vertical wave oscillation).
+#[inline]
+pub fn eval_loading_dots_state(
+    phase: f32,
+    exit_env: f32,
+    reduce_motion: bool,
+) -> [(f32, f32, f32); 3] {
+    if !exit_env.is_finite() || exit_env <= 0.005 {
+        return [(0.0, 0.0, 0.0); 3];
+    }
+    let env = exit_env.clamp(0.0, 1.0);
+    let env_smooth = env * env * (3.0 - 2.0 * env);
+    let scale_env = 0.35 + 0.65 * env_smooth;
+    if reduce_motion {
+        let dot = (0.0, 6.2 * scale_env, 0.52 * env_smooth);
+        return [dot, dot, dot];
+    }
+    let mut out = [(0.0f32, 0.0f32, 0.0f32); 3];
+    for (d, slot) in out.iter_mut().enumerate() {
+        let w_sin = (phase - (d as f32) * 0.85).sin();
+        let breath = 0.5 + 0.5 * w_sin;
+        let breath_smooth = breath * breath * (3.0 - 2.0 * breath);
+        let dy = -w_sin * 3.2 * env_smooth;
+        let rad = (5.4 + 2.4 * breath_smooth) * scale_env;
+        let alpha = (0.28 + 0.62 * breath_smooth) * env_smooth;
+        *slot = (dy, rad, alpha);
+    }
+    out
+}
+
+/// Evaluates `(eased, extra_blur_dip, opacity_mul, slide_dy_dip)` for the match-success
+/// blur reveal transition (`progress: 0.0..=1.0`, ease-out cubic).
+/// Snaps immediately to `(1.0, 0.0, 1.0, 0.0)` when `reduce_motion == true`.
+#[inline]
+pub fn eval_lyrics_reveal_params(progress: f32, reduce_motion: bool) -> (f32, f32, f32, f32) {
+    if reduce_motion || !progress.is_finite() || progress >= 0.995 {
+        return (1.0, 0.0, 1.0, 0.0);
+    }
+    let t = progress.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let eased = 1.0 - inv * inv * inv; // ease-out cubic
+    let rem = (1.0 - eased).clamp(0.0, 1.0);
+    let extra_blur = rem * LYRICS_REVEAL_MAX_EXTRA_BLUR_DIP;
+    let opacity_mul = eased.clamp(0.0, 1.0);
+    let slide_dy = rem * LYRICS_REVEAL_MAX_SLIDE_DY_DIP;
+    (eased, extra_blur, opacity_mul, slide_dy)
+}
+
+/// Combines a lyric line's steady-state `(use_vector_layer, base_sigma)` with the match-success
+/// reveal's `extra_blur_dip`:
+/// - While `extra_blur_dip > 0.25` (and `!reduce_motion`), routes every visible line (including
+///   the active focal line) through the offscreen Gaussian blur path with `base_sigma + extra_blur`
+///   so lines smoothly sharpen down to their target blur (`0.0` active, depth blur surrounding).
+/// - Once `extra_blur_dip <= 0.25` or under `reduce_motion`, preserves exact steady-state rendering.
+#[inline]
+pub fn apply_reveal_extra_blur(
+    use_vector_layer: bool,
+    base_sigma: f32,
+    extra_blur_dip: f32,
+    reduce_motion: bool,
+) -> (bool, f32) {
+    if reduce_motion || !extra_blur_dip.is_finite() || extra_blur_dip <= 0.25 {
+        return (use_vector_layer, base_sigma);
+    }
+    let total_sigma = (base_sigma.max(0.0) + extra_blur_dip).min(13.5);
+    (false, total_sigma)
+}
+
+/// Computes the visual capsule rect for the iPadOS-style bottom-center white home-indicator pill
+/// (`width ~138 DIP` clamped on narrow windows, `height 5.0 DIP`, full radius `2.5 DIP`,
+/// horizontally centered at `win_rect.center_x()`, positioned `11.0 DIP` above `win_rect.bottom()`).
+#[inline]
+pub fn bottom_pill_visual_rect(win_rect: RectF) -> RectF {
+    if win_rect.w <= 0.0 || win_rect.h <= 0.0 {
+        return RectF::default();
+    }
+    let pill_w = (win_rect.w * 0.26)
+        .clamp(88.0, 138.0)
+        .min((win_rect.w - 48.0).max(40.0));
+    let pill_h = 5.0f32;
+    let margin_bottom = 11.0f32;
+    RectF::new(
+        win_rect.center_x() - pill_w * 0.5,
+        (win_rect.bottom() - margin_bottom - pill_h).max(win_rect.y),
+        pill_w,
+        pill_h,
+    )
+}
+
+/// Computes the bottom-center hover hotzone (`height ~46 DIP`, anchored at `win_rect.bottom()`)
+/// for the permanently auto-hiding home-indicator pill, strictly avoiding both the left-column
+/// volume slider area (`hotzone.x >= left_col_right + 12.0`) and the bottom-right floating
+/// controls capsule (`hotzone.right() <= right_capsule_left - 12.0`).
+#[inline]
+pub fn bottom_pill_hotzone_rect(
+    win_rect: RectF,
+    left_col_right: f32,
+    right_capsule_left: f32,
+) -> RectF {
+    if win_rect.w <= 0.0 || win_rect.h <= 0.0 {
+        return RectF::default();
+    }
+    let pill = bottom_pill_visual_rect(win_rect);
+    let desired_pad = 48.0f32;
+    let desired_x0 = (pill.x - desired_pad).max(win_rect.x);
+    let desired_x1 = (pill.right() + desired_pad).min(win_rect.right());
+
+    let left_guard = (left_col_right + BOTTOM_PILL_GUARD_GAP).max(win_rect.x);
+    let right_guard = (right_capsule_left - BOTTOM_PILL_GUARD_GAP).min(win_rect.right());
+
+    let x0 = desired_x0.max(left_guard);
+    let x1 = desired_x1.min(right_guard);
+    let hz_h = BOTTOM_PILL_HOTZONE_H.min(win_rect.h);
+    let hz_y = (win_rect.bottom() - hz_h).max(win_rect.y);
+
+    if x1 > x0 {
+        RectF::new(x0, hz_y, x1 - x0, hz_h)
+    } else {
+        RectF::new(left_guard, hz_y, 0.0, hz_h)
+    }
+}
+
+/// Evaluates target opacity (`0.0` or `1.0`) for the permanently auto-hiding bottom-center
+/// home-indicator pill (strictly independent of `immersive_mode`).
+#[inline]
+pub fn eval_bottom_pill_target(hotzone: RectF, mouse: (f32, f32), idle_sec: f32) -> f32 {
+    if hotzone.w <= 0.5
+        || hotzone.h <= 0.5
+        || !idle_sec.is_finite()
+        || idle_sec > BOTTOM_PILL_IDLE_HIDE_SEC
+    {
+        return 0.0;
+    }
+    if hotzone.contains(mouse.0, mouse.1) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Computes the generous clickable hit rect around the bottom-center home-indicator pill
+/// (`height ~28 DIP`, clamped inside `hotzone`). Returns `None` whenever `bottom_pill_alpha <= 0.15`
+/// so invisible/barely-visible pills never trigger accidental close clicks.
+#[inline]
+pub fn bottom_pill_click_rect(
+    win_rect: RectF,
+    hotzone: RectF,
+    bottom_pill_alpha: f32,
+) -> Option<RectF> {
+    if !bottom_pill_alpha.is_finite()
+        || bottom_pill_alpha <= BOTTOM_PILL_CLICK_ALPHA_THRESHOLD
+        || hotzone.w <= 0.5
+        || hotzone.h <= 0.5
+    {
+        return None;
+    }
+    let pill = bottom_pill_visual_rect(win_rect);
+    let desired = RectF::new(
+        pill.x - 14.0,
+        pill.center_y() - 14.0,
+        pill.w + 28.0,
+        28.0,
+    );
+    let x0 = desired.x.max(hotzone.x);
+    let y0 = desired.y.max(hotzone.y);
+    let x1 = desired.right().min(hotzone.right());
+    let y1 = desired.bottom().min(hotzone.bottom());
+    if x1 - x0 >= 16.0 && y1 - y0 >= 12.0 {
+        Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
 }
 
 /// Evaluates target visibility (`[top_left, top_right, bottom_left, bottom_right]`) for peripheral
@@ -589,6 +882,9 @@ struct VisibleLineSlot {
     active_w: f32,
     edge_fade: f32,
     use_vector_layer: bool,
+    render_sigma: f32,
+    clipped_hit_pill: Option<RectF>,
+    is_hov: bool,
     line_t_sweep: f64,
     bmp_key: LyricsLineBmpKey,
     glow_slot: Option<usize>,
@@ -627,13 +923,20 @@ pub struct LyricsViewState {
     pub synced_playhead_sec: f64,
     pub end_latched_playhead: Option<f64>,
     last_track_key: String,
+    current_track_title_raw: String,
+    current_track_artist_raw: String,
+    current_track_meta: (String, String),
+    last_track_meta: (String, String),
     last_nonzero_playhead_sec: f64,
     was_playing: bool,
+    paused_frozen_acoustic_lat: Option<f64>,
+    last_playing_acoustic_lat: Option<f64>,
     seen_clamp_reset_seq: u64,
     was_showing_queue: bool,
     last_raw_playhead_sec: f64,
     last_calibrated_offset_sec: f64,
     last_offset_track_key: String,
+    last_offset_track_meta: (String, String),
     last_offset_meta_key: String,
     last_offset_title: String,
     last_offset_artist: String,
@@ -654,6 +957,27 @@ pub struct LyricsViewState {
     pub immersive_mode: bool,
     pub immersive_corner_alphas: [f32; 4],
     pub immersive_corner_targets: [f32; 4],
+    /// Permanently auto-hiding iPadOS-style bottom-center home-indicator pill opacity (`0.0..=1.0`),
+    /// independent of `immersive_mode`.
+    pub bottom_pill_alpha: f32,
+    /// Target opacity (`0.0` or `1.0`) for the bottom-center home-indicator pill.
+    pub bottom_pill_target: f32,
+    /// Most recently computed non-overlapping bottom-center hover hotzone for the home-indicator pill.
+    pub bottom_pill_hotzone: RectF,
+    /// Continuous breathing wave phase (radians) for the 3-dot lyrics loading animation.
+    pub loading_dots_phase: f32,
+    /// Shrink + fade exit envelope (`1.0 -> 0.0` over ~0.18s) when loading 3-dots leave the screen.
+    pub loading_dots_exit: f32,
+    /// Match-success blur reveal progress (`0.0 -> 1.0` over ~0.46s ease-out cubic; `1.0` settled).
+    pub lyrics_reveal_progress: f32,
+    lyrics_reveal_track_key: String,
+    lyrics_reveal_track_meta: (String, String),
+    was_waiting_for_lyrics: bool,
+    was_loading_dots_shown: bool,
+    last_step_lyrics_loading: bool,
+    last_step_reduce_motion: bool,
+    last_step_has_synced_lyrics: bool,
+    last_draw_bottom_pill_alpha: f32,
     /// Permanent top-right NetEase Listen Together pill `(in_room, label)` when NetEase backend is active
     pub listen_together_pill: Option<(bool, String)>,
     cached_layout_key: CachedLyricsLayoutKey,
@@ -706,13 +1030,20 @@ impl Default for LyricsViewState {
             synced_playhead_sec: 0.0,
             end_latched_playhead: None,
             last_track_key: String::new(),
+            current_track_title_raw: String::new(),
+            current_track_artist_raw: String::new(),
+            current_track_meta: (String::new(), String::new()),
+            last_track_meta: (String::new(), String::new()),
             last_nonzero_playhead_sec: 0.0,
             was_playing: false,
+            paused_frozen_acoustic_lat: None,
+            last_playing_acoustic_lat: None,
             seen_clamp_reset_seq: 0,
             was_showing_queue: false,
             last_raw_playhead_sec: -1.0,
             last_calibrated_offset_sec: 0.0,
             last_offset_track_key: String::new(),
+            last_offset_track_meta: (String::new(), String::new()),
             last_offset_meta_key: String::new(),
             last_offset_title: String::new(),
             last_offset_artist: String::new(),
@@ -737,6 +1068,20 @@ impl Default for LyricsViewState {
             immersive_mode: false,
             immersive_corner_alphas: [1.0, 1.0, 1.0, 1.0],
             immersive_corner_targets: [1.0, 1.0, 1.0, 1.0],
+            bottom_pill_alpha: 0.0,
+            bottom_pill_target: 0.0,
+            bottom_pill_hotzone: RectF::default(),
+            loading_dots_phase: 0.0,
+            loading_dots_exit: 0.0,
+            lyrics_reveal_progress: 1.0,
+            lyrics_reveal_track_key: String::new(),
+            lyrics_reveal_track_meta: (String::new(), String::new()),
+            was_waiting_for_lyrics: false,
+            was_loading_dots_shown: false,
+            last_step_lyrics_loading: false,
+            last_step_reduce_motion: false,
+            last_step_has_synced_lyrics: false,
+            last_draw_bottom_pill_alpha: 0.0,
             listen_together_pill: None,
             cached_layout_key: CachedLyricsLayoutKey::default(),
             cached_line_layouts: Vec::new(),
@@ -765,8 +1110,88 @@ impl Default for LyricsViewState {
     }
 }
 
+fn parse_meta_track_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("meta:")?;
+    let base = rest.split('#').next().unwrap_or("");
+    if base.is_empty() {
+        return None;
+    }
+    match base.split_once('|') {
+        Some((title, artist)) if !title.is_empty() => Some((title, artist)),
+        _ => Some((base, "")),
+    }
+}
+
+fn track_meta_matches(
+    prev_title: &str,
+    prev_artist: &str,
+    cur_title: &str,
+    cur_artist: &str,
+) -> bool {
+    if prev_title.is_empty() || cur_title.is_empty() || prev_title != cur_title {
+        return false;
+    }
+    prev_artist.is_empty() || cur_artist.is_empty() || prev_artist == cur_artist
+}
+
+fn is_in_place_track_key_upgrade(
+    prev: &str,
+    track_key: &str,
+    prev_meta: &(String, String),
+    cur_meta: &(String, String),
+) -> bool {
+    if prev.is_empty() || track_key.is_empty() {
+        return false;
+    }
+    if let (Some(prev_rest), Some(next_rest)) = (
+        prev.strip_prefix("meta:"),
+        track_key.strip_prefix("meta:"),
+    ) {
+        if prev_rest.split('#').next() == next_rest.split('#').next() {
+            return true;
+        }
+    }
+    if prev.starts_with("meta:") && track_key.starts_with("id:") {
+        if !cur_meta.0.is_empty() {
+            if !prev_meta.0.is_empty() {
+                return track_meta_matches(&prev_meta.0, &prev_meta.1, &cur_meta.0, &cur_meta.1);
+            }
+            if let Some((pt, pa)) = parse_meta_track_key(prev) {
+                return track_meta_matches(pt, pa, &cur_meta.0, &cur_meta.1);
+            }
+            return false;
+        }
+        return true;
+    }
+    if prev.starts_with("id:i.")
+        && track_key.starts_with("id:")
+        && !track_key.starts_with("id:i.")
+    {
+        return track_meta_matches(&prev_meta.0, &prev_meta.1, &cur_meta.0, &cur_meta.1);
+    }
+    false
+}
+
 impl LyricsViewState {
     const QUEUE_ROW_STRIDE: f32 = 60.0;
+
+    /// Synchronizes the active track's normalized `(title, artist)` metadata prior to `step(...)`
+    /// so in-place key upgrades (`meta:* -> id:*` or `id:i.* -> id:*`) only suppress per-track
+    /// state resets when track metadata actually matches.
+    pub fn sync_track_meta(&mut self, title: &str, artist: &str) {
+        let title_trim = title.trim();
+        let artist_trim = artist.trim();
+        if self.current_track_title_raw == title_trim
+            && self.current_track_artist_raw == artist_trim
+        {
+            return;
+        }
+        self.current_track_title_raw.clear();
+        self.current_track_title_raw.push_str(title_trim);
+        self.current_track_artist_raw.clear();
+        self.current_track_artist_raw.push_str(artist_trim);
+        self.current_track_meta = (title_trim.to_lowercase(), artist_trim.to_lowercase());
+    }
 
     /// O(1) arithmetic visible-row slice `[start..end)` for Up Next queue virtualization.
     #[inline]
@@ -1082,6 +1507,14 @@ impl LyricsViewState {
                 rects.push(c);
             }
         }
+        if self.bottom_pill_alpha > 0.01
+            && self.bottom_pill_hotzone.w > 1.0
+            && self.bottom_pill_hotzone.h > 1.0
+        {
+            if let Some(c) = clamp_win(self.bottom_pill_hotzone.inset(-4.0, -4.0)) {
+                rects.push(c);
+            }
+        }
         if rects.is_empty() {
             None
         } else {
@@ -1092,13 +1525,145 @@ impl LyricsViewState {
     pub fn clear_end_latch(&mut self) {
         self.end_latched_playhead = None;
         self.last_nonzero_playhead_sec = 0.0;
+        self.paused_frozen_acoustic_lat = None;
+        self.last_playing_acoustic_lat = None;
     }
 
-    pub fn has_active_layout_motion(&self) -> bool {
+    #[inline]
+    fn has_active_core_layout_or_pill_motion(&self) -> bool {
         let corner_settling = (0..4).any(|i| {
             (self.immersive_corner_alphas[i] - self.immersive_corner_targets[i]).abs() > 0.008
         });
-        !self.center_layout_spring.is_settled_norm() || self.cover_vel.abs() > 0.01 || corner_settling
+        let pill_settling = (self.bottom_pill_alpha - self.bottom_pill_target).abs() > 0.008;
+        !self.center_layout_spring.is_settled_norm()
+            || self.cover_vel.abs() > 0.01
+            || corner_settling
+            || pill_settling
+    }
+
+    pub fn has_active_layout_motion(&self) -> bool {
+        let lyrics_col_visible = self.show_lyrics && !self.show_queue;
+        let loading_or_reveal = lyrics_col_visible
+            && ((self.last_step_lyrics_loading
+                && !self.last_step_reduce_motion
+                && !self.last_step_has_synced_lyrics)
+                || self.loading_dots_exit > 0.01
+                || self.lyrics_reveal_progress < 0.995);
+        self.has_active_core_layout_or_pill_motion() || loading_or_reveal
+    }
+
+    /// Returns `true` while any Lyrics view animation requires continuous frame pacing:
+    /// - Layout / cover / immersive corner springs
+    /// - Bottom-center home-indicator pill fade (`|bottom_pill_alpha - bottom_pill_target| > 0.008`)
+    /// - 3-dot lyrics loading breathing wave (`lyrics_loading && !reduce_motion` while lyrics column visible)
+    /// - Match-success loading-dots exit (`loading_dots_exit > 0.01`) or blur reveal (`lyrics_reveal_progress < 0.995`)
+    /// - Up Next queue smooth scroll or active title marquee
+    pub fn has_active_animation(&self, lyrics_loading: bool, reduce_motion: bool) -> bool {
+        let lyrics_col_visible = self.show_lyrics && !self.show_queue;
+        let loading_wave_active =
+            lyrics_col_visible && lyrics_loading && !reduce_motion && !self.last_step_has_synced_lyrics;
+        let reveal_active = lyrics_col_visible
+            && (self.loading_dots_exit > 0.01 || self.lyrics_reveal_progress < 0.995);
+        self.has_active_core_layout_or_pill_motion()
+            || loading_wave_active
+            || reveal_active
+            || self.has_active_queue_scroll()
+            || self.has_active_marquee()
+    }
+
+    /// Computes `(left_col_right, right_capsule_left)` guard coordinates for the bottom-center
+    /// home-indicator pill hotzone so it never overlaps the left-column volume slider or the
+    /// bottom-right floating glass controls capsule.
+    fn compute_bottom_pill_guards(&self, win_rect: RectF) -> (f32, f32) {
+        const BR_PILL_W: f32 = 5.0 * 2.0 + 32.0 * 3.0 + 6.0 * 2.0; // 118.0 DIP
+        let right_capsule_left = win_rect.right() - BR_PILL_W - 24.0;
+        let center_t = self.center_layout_spring.value.clamp(0.0, 1.0);
+        let left_col_right = if center_t >= 0.5 {
+            // Centered stage (no-lyrics / lyrics-hidden): volume slider sits centered above the bottom strip.
+            win_rect.x
+        } else if self.volume_bar_rect.w > 1.0
+            && self.volume_bar_rect.right() < win_rect.center_x() + 24.0
+        {
+            self.volume_bar_rect.right()
+        } else {
+            // Deterministic split-view fallback matching `draw()` geometry before first draw or on resize.
+            let ui_scale = ((win_rect.w / 1180.0).min(win_rect.h / 760.0)).clamp(0.88, 1.80);
+            let pad_x = (36.0 * ui_scale).clamp(28.0, 76.0);
+            if self.center_axis {
+                (win_rect.center_x() - 24.0).max(win_rect.x)
+            } else {
+                let left_w = if self.left_enlarged {
+                    (win_rect.w * 0.46).clamp(340.0, 920.0)
+                } else {
+                    (win_rect.w * 0.43).clamp(300.0, 860.0)
+                };
+                let lc_w = (left_w - pad_x * 1.35).max(220.0);
+                let lc_cx = win_rect.x + pad_x + lc_w * 0.5;
+                (lc_cx + lc_w * 0.45).min(win_rect.x + left_w - 8.0)
+            }
+        };
+        (left_col_right, right_capsule_left)
+    }
+
+    /// Returns `true` when logical cursor `(x, y)` lies inside the bottom-center home-indicator
+    /// pill's hover hotzone. Intended for `AppUi::on_mouse_move` to wake idle repaints when
+    /// entering/leaving the bottom pill hotzone EVEN when `lyrics_immersive_mode == false`.
+    pub fn is_bottom_pill_hotzone(&self, x: f32, y: f32) -> bool {
+        let hz = if self.bottom_pill_hotzone.w > 0.5 && self.bottom_pill_hotzone.h > 0.5 {
+            self.bottom_pill_hotzone
+        } else if self.last_draw_win_size.0 > 1 && self.last_draw_win_size.1 > 1 {
+            let win_rect = RectF::new(
+                0.0,
+                0.0,
+                self.last_draw_win_size.0 as f32,
+                self.last_draw_win_size.1 as f32,
+            );
+            let (left_r, right_l) = self.compute_bottom_pill_guards(win_rect);
+            bottom_pill_hotzone_rect(win_rect, left_r, right_l)
+        } else {
+            return false;
+        };
+        hz.w > 0.5 && hz.h > 0.5 && hz.contains(x, y)
+    }
+
+    /// Returns `true` while the bottom-center home-indicator pill is visible (or targeting visible)
+    /// so paused idle timers stay armed to auto-hide it once `BOTTOM_PILL_IDLE_HIDE_SEC` elapses.
+    #[inline]
+    pub fn needs_bottom_pill_idle_timer(&self) -> bool {
+        self.bottom_pill_alpha > 0.01 || self.bottom_pill_target > 0.01
+    }
+
+    /// Permanently auto-hiding step for the bottom-center white home-indicator pill
+    /// (independent of `self.immersive_mode`). Called automatically by `step_immersive_corners`.
+    pub fn step_bottom_pill(
+        &mut self,
+        win_rect: RectF,
+        hovered_pt: (f32, f32),
+        mouse_idle_sec: f32,
+        dt_sec: f32,
+        reduce_motion: bool,
+    ) {
+        let (left_r, right_l) = self.compute_bottom_pill_guards(win_rect);
+        let hotzone = bottom_pill_hotzone_rect(win_rect, left_r, right_l);
+        self.bottom_pill_hotzone = hotzone;
+        let target = eval_bottom_pill_target(hotzone, hovered_pt, mouse_idle_sec);
+        self.bottom_pill_target = target;
+        if reduce_motion {
+            self.bottom_pill_alpha = target;
+        } else {
+            let dt = dt_sec.clamp(0.001, 0.05);
+            let k_in = (1.0 - (-16.0 * dt).exp()).clamp(0.05, 1.0);
+            let k_out = (1.0 - (-7.5 * dt).exp()).clamp(0.03, 1.0);
+            let k = if target > self.bottom_pill_alpha {
+                k_in
+            } else {
+                k_out
+            };
+            self.bottom_pill_alpha += (target - self.bottom_pill_alpha) * k;
+            if (self.bottom_pill_alpha - target).abs() < 0.004 {
+                self.bottom_pill_alpha = target;
+            }
+        }
     }
 
     /// Returns `true` ONLY while the Lyrics track title overflows its layout box AND is actively
@@ -1179,17 +1744,28 @@ impl LyricsViewState {
                 }
             }
         }
+        self.step_bottom_pill(win_rect, hovered_pt, mouse_idle_sec, dt_sec, reduce_motion);
     }
 
     #[inline]
-    fn calibrated_playhead(&self, raw_playhead_sec: f64) -> f64 {
-        let acoustic_lat = if raw_playhead_sec > 0.0 {
+    fn live_acoustic_latency_sec(raw_playhead_sec: f64) -> f64 {
+        if raw_playhead_sec > 0.0 {
             let bin_lat = crate::binaural_dsp::fast_binaural_latency_sec();
             if bin_lat > 0.0 {
                 bin_lat
             } else {
                 0.010
             }
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn calibrated_playhead(&self, raw_playhead_sec: f64) -> f64 {
+        let acoustic_lat = if raw_playhead_sec > 0.0 {
+            self.paused_frozen_acoustic_lat
+                .unwrap_or_else(|| Self::live_acoustic_latency_sec(raw_playhead_sec))
         } else {
             0.0
         };
@@ -1213,28 +1789,38 @@ impl LyricsViewState {
     ) {
         if !track_key.is_empty() && self.last_track_key != track_key {
             let prev = self.last_track_key.as_str();
-            let same_meta_base = prev.starts_with("meta:")
-                && track_key.starts_with("meta:")
-                && prev[5..].split('#').next() == track_key[5..].split('#').next();
-            let id_upgrade = (prev.starts_with("meta:") && track_key.starts_with("id:"))
-                || (prev.starts_with("id:i.") && track_key.starts_with("id:"));
-            if !prev.is_empty() && !same_meta_base && !id_upgrade {
+            let in_place_upgrade = is_in_place_track_key_upgrade(
+                prev,
+                track_key,
+                &self.last_track_meta,
+                &self.current_track_meta,
+            );
+            if !prev.is_empty() && !in_place_upgrade {
                 self.end_latched_playhead = None;
                 self.last_nonzero_playhead_sec = 0.0;
                 self.was_playing = false;
+                self.paused_frozen_acoustic_lat = None;
+                self.last_playing_acoustic_lat = None;
                 self.marquee_start_time = std::time::Instant::now();
             }
             self.last_track_key = track_key.to_string();
+            self.last_track_meta = self.current_track_meta.clone();
+        } else if !track_key.is_empty()
+            && self.last_track_meta.0.is_empty()
+            && !self.current_track_meta.0.is_empty()
+        {
+            self.last_track_meta = self.current_track_meta.clone();
         }
         if !track_key.is_empty() && self.last_offset_track_key != track_key {
             if self.last_offset_meta_key.is_empty() {
                 let prev = self.last_offset_track_key.as_str();
-                let same_meta_base = prev.starts_with("meta:")
-                    && track_key.starts_with("meta:")
-                    && prev[5..].split('#').next() == track_key[5..].split('#').next();
-                let id_upgrade = (prev.starts_with("meta:") && track_key.starts_with("id:"))
-                    || (prev.starts_with("id:i.") && track_key.starts_with("id:"));
-                if !prev.is_empty() && !same_meta_base && !id_upgrade {
+                let in_place_upgrade = is_in_place_track_key_upgrade(
+                    prev,
+                    track_key,
+                    &self.last_offset_track_meta,
+                    &self.current_track_meta,
+                );
+                if !prev.is_empty() && !in_place_upgrade {
                     self.sync_offset_sec = 0.0;
                 }
             } else if let Some(rest) = track_key.strip_prefix("meta:") {
@@ -1243,8 +1829,25 @@ impl LyricsViewState {
                     self.sync_offset_sec = 0.0;
                     self.last_offset_meta_key = tk_meta.to_string();
                 }
+            } else if !self.current_track_meta.0.is_empty() && !self.last_offset_title.is_empty() {
+                let prev_title = self.last_offset_title.to_lowercase();
+                let prev_artist = self.last_offset_artist.to_lowercase();
+                if !track_meta_matches(
+                    &prev_title,
+                    &prev_artist,
+                    &self.current_track_meta.0,
+                    &self.current_track_meta.1,
+                ) {
+                    self.sync_offset_sec = 0.0;
+                }
             }
             self.last_offset_track_key = track_key.to_string();
+            self.last_offset_track_meta = self.current_track_meta.clone();
+        } else if !track_key.is_empty()
+            && self.last_offset_track_meta.0.is_empty()
+            && !self.current_track_meta.0.is_empty()
+        {
+            self.last_offset_track_meta = self.current_track_meta.clone();
         }
         self.animator.latin_by_word = latin_by_word;
         let dt = dt_sec.clamp(0.001, 0.05);
@@ -1273,6 +1876,8 @@ impl LyricsViewState {
         // - Queue open -> NEVER center cover (split layout for right-column Up Next queue!)
         // - Lyrics explicitly hidden (and queue closed) -> smoothly center album cover + controls!
         // - Otherwise -> hold split up to 6.0s while fetching, then center if instrumental/no lyrics
+        let (_, is_no_lyrics) = self.lyrics_meta_cached(lyrics);
+        let has_synced_lyrics = lyrics.is_some_and(|l| !l.lines.is_empty()) && !is_no_lyrics;
         if self.show_queue {
             self.loading_hold_sec = 0.0;
             self.center_layout_spring.target = 0.0;
@@ -1286,7 +1891,6 @@ impl LyricsViewState {
             if !lyrics_loading {
                 self.loading_hold_sec = 0.0;
             }
-            let (_, is_no_lyrics) = self.lyrics_meta_cached(lyrics);
             self.center_layout_spring.target = if is_no_lyrics { 1.0 } else { 0.0 };
         }
         if reduce_motion {
@@ -1294,6 +1898,102 @@ impl LyricsViewState {
         } else {
             self.center_layout_spring.step(dt);
         }
+
+        // Loading 3-dots breathing wave + match-success blur reveal transition (per-track reset)
+        if !track_key.is_empty() && self.lyrics_reveal_track_key != track_key {
+            let prev = self.lyrics_reveal_track_key.as_str();
+            let in_place_upgrade = is_in_place_track_key_upgrade(
+                prev,
+                track_key,
+                &self.lyrics_reveal_track_meta,
+                &self.current_track_meta,
+            );
+            if !prev.is_empty() && !in_place_upgrade {
+                self.lyrics_reveal_progress = 1.0;
+                self.loading_dots_exit = 0.0;
+                self.loading_dots_phase = 0.0;
+                self.was_waiting_for_lyrics = false;
+                self.was_loading_dots_shown = false;
+            }
+            self.lyrics_reveal_track_key.clear();
+            self.lyrics_reveal_track_key.push_str(track_key);
+            self.lyrics_reveal_track_meta = self.current_track_meta.clone();
+        } else if !track_key.is_empty()
+            && self.lyrics_reveal_track_meta.0.is_empty()
+            && !self.current_track_meta.0.is_empty()
+        {
+            self.lyrics_reveal_track_meta = self.current_track_meta.clone();
+        }
+
+        if !has_synced_lyrics {
+            self.was_waiting_for_lyrics = true;
+            self.lyrics_reveal_progress = 1.0;
+            if lyrics_loading {
+                self.was_loading_dots_shown = true;
+                self.loading_dots_exit = 0.0;
+                if !reduce_motion {
+                    self.loading_dots_phase =
+                        (self.loading_dots_phase + dt * 3.6) % (std::f32::consts::TAU * 100.0);
+                }
+            } else {
+                if self.was_loading_dots_shown {
+                    self.was_loading_dots_shown = false;
+                    self.loading_dots_exit = if reduce_motion { 0.0 } else { 1.0 };
+                }
+                if reduce_motion {
+                    self.loading_dots_exit = 0.0;
+                } else if self.loading_dots_exit > 0.0 {
+                    self.loading_dots_exit =
+                        (self.loading_dots_exit - dt / LOADING_DOTS_EXIT_DURATION_SEC).max(0.0);
+                    self.loading_dots_phase =
+                        (self.loading_dots_phase + dt * 3.6) % (std::f32::consts::TAU * 100.0);
+                }
+            }
+        } else if lyrics_loading {
+            self.was_waiting_for_lyrics = true;
+            if reduce_motion {
+                self.loading_dots_exit = 0.0;
+                self.lyrics_reveal_progress = 1.0;
+            } else if self.loading_dots_exit > 0.0 {
+                self.loading_dots_exit =
+                    (self.loading_dots_exit - dt / LOADING_DOTS_EXIT_DURATION_SEC).max(0.0);
+            }
+        } else {
+            if self.was_waiting_for_lyrics {
+                self.was_waiting_for_lyrics = false;
+                if reduce_motion {
+                    self.lyrics_reveal_progress = 1.0;
+                    self.loading_dots_exit = 0.0;
+                    self.was_loading_dots_shown = false;
+                } else {
+                    self.lyrics_reveal_progress = 0.0;
+                    if self.was_loading_dots_shown {
+                        self.loading_dots_exit = 1.0;
+                        self.was_loading_dots_shown = false;
+                    }
+                }
+            }
+            if reduce_motion {
+                self.lyrics_reveal_progress = 1.0;
+                self.loading_dots_exit = 0.0;
+                self.was_loading_dots_shown = false;
+            } else {
+                if self.lyrics_reveal_progress < 1.0 {
+                    self.lyrics_reveal_progress =
+                        (self.lyrics_reveal_progress + dt / LYRICS_REVEAL_DURATION_SEC).min(1.0);
+                }
+                if self.loading_dots_exit > 0.0 {
+                    self.loading_dots_exit =
+                        (self.loading_dots_exit - dt / LOADING_DOTS_EXIT_DURATION_SEC).max(0.0);
+                    self.loading_dots_phase =
+                        (self.loading_dots_phase + dt * 3.6) % (std::f32::consts::TAU * 100.0);
+                }
+            }
+        }
+        self.last_step_lyrics_loading = lyrics_loading;
+        self.last_step_reduce_motion = reduce_motion;
+        self.last_step_has_synced_lyrics = has_synced_lyrics;
+
         self.animator.lift_distance_scale = self.lift_distance.scale();
         self.step_queue_scroll(dt, reduce_motion);
 
@@ -1318,6 +2018,15 @@ impl LyricsViewState {
             }
             self.end_latched_playhead = None;
             playhead_sec
+        } else if !external_seek
+            && self.end_latched_playhead.is_none()
+            && playhead_sec < self.last_nonzero_playhead_sec
+            && (self.last_nonzero_playhead_sec - playhead_sec) < 1.5
+        {
+            // Pause anti-backward jitter hold: ignore < 1.5s non-seek backward snaps while
+            // pausing or paused so lyrics stay rock-solid, while explicit seeks (which bump
+            // `clamp_reset_seq` / `external_seek`) or >= 1.5s external seeks jump immediately.
+            self.last_nonzero_playhead_sec
         } else if playhead_sec > 1.5 {
             self.last_nonzero_playhead_sec = playhead_sec;
             self.end_latched_playhead = None;
@@ -1351,8 +2060,22 @@ impl LyricsViewState {
                 }
             }
         } else {
+            self.last_nonzero_playhead_sec = playhead_sec;
             playhead_sec
         };
+        if is_playing {
+            self.paused_frozen_acoustic_lat = None;
+            if effective_playhead > 0.0 {
+                self.last_playing_acoustic_lat =
+                    Some(Self::live_acoustic_latency_sec(effective_playhead));
+            }
+        } else if self.paused_frozen_acoustic_lat.is_none() && effective_playhead > 0.0 {
+            let frozen_lat = self
+                .last_playing_acoustic_lat
+                .filter(|&lat| lat > 0.0)
+                .unwrap_or_else(|| Self::live_acoustic_latency_sec(effective_playhead));
+            self.paused_frozen_acoustic_lat = Some(frozen_lat);
+        }
         self.was_playing = is_playing;
 
         if (self.sync_offset_sec - self.last_calibrated_offset_sec).abs() > 1e-5 {
@@ -1407,6 +2130,7 @@ impl LyricsViewState {
         let title_trim = smtc.title.trim();
         let artist_trim = smtc.artist.trim();
         if !title_trim.is_empty() {
+            self.sync_track_meta(title_trim, artist_trim);
             let meta_changed = !self.last_offset_title.is_empty()
                 && (!self.last_offset_title.eq_ignore_ascii_case(title_trim)
                     || !self.last_offset_artist.eq_ignore_ascii_case(artist_trim));
@@ -1415,6 +2139,8 @@ impl LyricsViewState {
                 self.end_latched_playhead = None;
                 self.last_nonzero_playhead_sec = 0.0;
                 self.was_playing = false;
+                self.paused_frozen_acoustic_lat = None;
+                self.last_playing_acoustic_lat = None;
                 self.last_raw_playhead_sec = smtc.position_sec;
                 self.last_calibrated_offset_sec = 0.0;
                 self.synced_playhead_sec = self.calibrated_playhead(smtc.position_sec);
@@ -1464,9 +2190,12 @@ impl LyricsViewState {
         self.last_seen_aurora_bake_seq = new_aurora_seq;
         self.last_draw_drew_mesh = drew_mesh;
         self.last_draw_win_size = (win_rect.w.round() as i32, win_rect.h.round() as i32);
+        let pill_moving = (self.bottom_pill_alpha - self.bottom_pill_target).abs() > 0.008
+            || (self.bottom_pill_alpha - self.last_draw_bottom_pill_alpha).abs() > 0.001;
         self.last_draw_corners_moving = (0..4).any(|i| {
             (self.immersive_corner_alphas[i] - self.immersive_corner_targets[i]).abs() > 0.008
-        });
+        }) || pill_moving;
+        self.last_draw_bottom_pill_alpha = self.bottom_pill_alpha;
 
         if !drew_mesh {
             let base_bg = self.smooth_palette[0].lerp(Color::rgb(8, 8, 12), 0.72);
@@ -1623,6 +2352,10 @@ impl LyricsViewState {
             self.last_glass_bg_sig.valid = false;
         }
 
+        // Collect top-bar control hit zones and append them at the very END of `draw()` so
+        // top-bar controls ALWAYS take priority over lyric rows in `hit_test_click` (`.iter().rev()`).
+        let mut top_bar_hit_zones: Vec<LyricsHitZone> = Vec::with_capacity(5);
+
         // Top-Left Close Chevron Circle (hidden cleanly in Immersive Mode until mouse nears top-left)
         if a_tl > 0.02 {
             let pushed_tl = if a_tl < 0.995 {
@@ -1645,7 +2378,7 @@ impl LyricsViewState {
                 r.pop_layer();
             }
             if a_tl > 0.20 {
-                self.hit_zones.push(LyricsHitZone {
+                top_bar_hit_zones.push(LyricsHitZone {
                     rect: close_btn,
                     action: LyricsHitAction::CloseLyrics,
                     line_idx: None,
@@ -1707,7 +2440,7 @@ impl LyricsViewState {
                     );
                 }
                 if a_tr > 0.20 {
-                    self.hit_zones.push(LyricsHitZone {
+                    top_bar_hit_zones.push(LyricsHitZone {
                         rect: lt_r,
                         action: LyricsHitAction::OpenListenTogether,
                         line_idx: None,
@@ -1745,7 +2478,7 @@ impl LyricsViewState {
                 );
                 r.draw_icon(wic, wb.inset(9.5, 9.5), Theme::TEXT_PRIMARY);
                 if a_tr > 0.20 {
-                    self.hit_zones.push(LyricsHitZone {
+                    top_bar_hit_zones.push(LyricsHitZone {
                         rect: wb,
                         action: wact,
                         line_idx: None,
@@ -1902,16 +2635,6 @@ impl LyricsViewState {
                 SfIcon::MusicNote,
                 cov_rect.inset(scaled_cov * 0.30, scaled_cov * 0.30),
                 Color::rgba(255, 255, 255, 0.45),
-            );
-        }
-        if playback_loading {
-            r.fill_rounded_rect(cov_rect, cov_radius, Color::rgba(8, 8, 14, 0.46));
-            r.draw_loading_spinner(
-                cov_rect.center_x(),
-                cov_rect.center_y(),
-                (scaled_cov * 0.10).clamp(16.0, 32.0),
-                spinner_phase,
-                Color::rgba(255, 255, 255, 0.95),
             );
         }
         r.stroke_rounded_rect(cov_rect, cov_radius, Color::rgba(255, 255, 255, 0.16), 1.0);
@@ -2216,6 +2939,11 @@ impl LyricsViewState {
             });
         }
 
+        // Refresh non-overlapping bottom-center home-indicator hotzone against live volume & right capsule bounds
+        let (bp_left_guard, bp_right_guard) = self.compute_bottom_pill_guards(win_rect);
+        self.bottom_pill_hotzone =
+            bottom_pill_hotzone_rect(win_rect, bp_left_guard, bp_right_guard);
+
         // --- Draw Right Column: Up Next Queue OR SyncedLyricsViewController ---
         let right_col_alpha = ((1.0 - center_t * 1.38).clamp(0.0, 1.0) * sa).clamp(0.0, 1.0);
         if self.show_queue {
@@ -2265,6 +2993,7 @@ impl LyricsViewState {
                     };
                     self.draw_synced_lyrics_column(
                         r,
+                        win_rect,
                         shifted_right,
                         lyr,
                         lyrics_key,
@@ -2277,23 +3006,32 @@ impl LyricsViewState {
                         end_hold_glow,
                         right_col_alpha,
                     );
-                } else if lyrics_loading {
-                    let load_inset = if self.center_axis { 0.0 } else { 20.0 };
-                    r.draw_text(
-                        "正在匹配逐字同步歌词...",
-                        RectF::new(
-                            shifted_right.x + load_inset,
-                            shifted_right.center_y() - 30.0,
-                            (shifted_right.w - load_inset * 2.0).max(160.0),
-                            60.0,
-                        ),
-                        18.0 * ctrl_scale.min(1.3),
-                        600,
-                        Color::rgba(255, 255, 255, 0.55 * right_col_alpha),
-                        TextAlign::Left,
-                        true,
-                        true,
-                    );
+                    if self.loading_dots_exit > 0.01 {
+                        self.draw_loading_dots(
+                            r,
+                            shifted_right,
+                            ctrl_scale,
+                            self.loading_dots_exit,
+                            right_col_alpha,
+                            reduce_motion,
+                        );
+                    }
+                } else {
+                    let dots_env = if lyrics_loading {
+                        1.0
+                    } else {
+                        self.loading_dots_exit
+                    };
+                    if dots_env > 0.01 {
+                        self.draw_loading_dots(
+                            r,
+                            shifted_right,
+                            ctrl_scale,
+                            dots_env,
+                            right_col_alpha,
+                            reduce_motion,
+                        );
+                    }
                 }
             }
         }
@@ -2312,6 +3050,19 @@ impl LyricsViewState {
         if use_lyrics_glass_batch {
             r.end_glass_backdrop_snapshot();
         }
+
+        // Bottom-Center Auto-Hiding iPadOS White Home-Indicator Pill (permanent auto-hide, independent of immersive_mode)
+        self.draw_bottom_home_indicator_pill(
+            r,
+            win_rect,
+            hovered_pt,
+            mouse_down,
+            reduce_motion,
+            sa,
+        );
+
+        // Push top-bar control hit zones LAST so they ALWAYS beat lyric rows in reverse hit-test order!
+        self.hit_zones.extend(top_bar_hit_zones);
     }
 
     pub fn invalidate_layout_cache(&mut self) {
@@ -2648,6 +3399,7 @@ impl LyricsViewState {
     fn draw_synced_lyrics_column(
         &mut self,
         r: &mut D2DRenderer,
+        win_rect: RectF,
         right_col: RectF,
         lyr: &ParsedLyrics,
         lyrics_key: &str,
@@ -2661,6 +3413,11 @@ impl LyricsViewState {
         col_alpha: f32,
     ) {
         r.set_lyrics_subpixel_text_mode(true);
+        let col_clip_rect = lyrics_column_clip_rect(win_rect, right_col);
+        let (_reveal_eased, reveal_extra_blur, reveal_opacity_mul, reveal_slide_dy) =
+            eval_lyrics_reveal_params(self.lyrics_reveal_progress, reduce_motion);
+        let max_blur_bakes = if reveal_extra_blur > 0.25 { 12 } else { 2 };
+
         let vocal_max_w = (right_col.w * 0.85).max(180.0); // Specs.vocalGroupWidthCoefficient = 0.85 (+496)
         let max_w_q = vocal_max_w.round().clamp(120.0, 2400.0) as u16;
         // Match official Apple Music generous bold proportions (`right_col.w * 0.056`) with a
@@ -2692,7 +3449,7 @@ impl LyricsViewState {
         let cjk_wave_on = !reduce_motion && frontier_wave && self.cjk_wave_shear;
         let latin_float_on = !reduce_motion && self.latin_long_word_float;
         let user_scrolling = self.animator.is_user_scrolling();
-        let anchor_idx = self.animator.primary_active_idx.unwrap_or(0);
+        let anchor_idx = self.animator.anchor_idx();
         let lyr_content_hash = self.cached_layout_key.content_hash;
 
         // Reuse persistent scratch Vec across frames (0 per-frame heap allocation!)
@@ -2704,7 +3461,7 @@ impl LyricsViewState {
         // PASS 1 (Clip/Layer Depth == 0!):
         // - O(1) float frustum culling using pre-cached `total_h` (zero DirectWrite calls!)
         // - Pre-warm blurred depth-of-field bitmaps ONLY for actually blurred non-vector lines
-        //   (budgeted to max 2 GPU blur bakes per frame to eliminate first-frame/scroll spikes!)
+        //   (budgeted to max 2 GPU blur bakes/frame steady-state, up to 12 during 0.46s reveal!)
         // - Bake per-character/word glyph emission into `active_glow_slots[0..2]` only when units glow
         for i in 0..lyr.lines.len() {
             let line = &lyr.lines[i];
@@ -2716,8 +3473,11 @@ impl LyricsViewState {
                 continue;
             };
 
-            let screen_y = right_col.y + st.y_spring.value - self.animator.user_scroll_offset;
-            if screen_y + cl_total_h < right_col.y - 84.0 || screen_y > right_col.bottom() + 84.0 {
+            let screen_y = right_col.y + st.y_spring.value - self.animator.user_scroll_offset
+                + reveal_slide_dy;
+            if screen_y + cl_total_h < col_clip_rect.y - 84.0
+                || screen_y > col_clip_rect.bottom() + 84.0
+            {
                 continue;
             }
             // Lazily measure DirectWrite unit cells ONLY for visible word-synced lines in the active mode!
@@ -2727,8 +3487,8 @@ impl LyricsViewState {
             let cl = &self.cached_line_layouts[i];
 
             let line_mid_y = screen_y + cl.total_h * 0.5;
-            let top_t = ((line_mid_y - right_col.y) / 68.0).clamp(0.0, 1.0);
-            let bot_t = ((right_col.bottom() - line_mid_y) / 76.0).clamp(0.0, 1.0);
+            let top_t = ((line_mid_y - col_clip_rect.y) / 68.0).clamp(0.0, 1.0);
+            let bot_t = ((col_clip_rect.bottom() - line_mid_y) / 76.0).clamp(0.0, 1.0);
             let st_top = top_t * top_t * (3.0 - 2.0 * top_t);
             let st_bot = bot_t * bot_t * (3.0 - 2.0 * bot_t);
             let edge_fade = (st_top * st_bot).clamp(0.0, 1.0);
@@ -2755,30 +3515,34 @@ impl LyricsViewState {
                 vocal_max_w + 32.0,
                 cl.total_h + 20.0,
             );
-            let is_hov_pass1 = hit_pill.contains(hovered_pt.0, hovered_pt.1)
-                && right_col.contains(hovered_pt.0, hovered_pt.1);
+            // Single source of truth for Pass 1 & Pass 2: clip `hit_pill` strictly inside `col_clip_rect`
+            // and suppress heavily edge-faded lines (`edge_fade < 0.25`) so blur suppression & click
+            // hit-testing can never diverge or leak into the top-bar controls!
+            let clipped_hit_pill = effective_lyric_hit_rect(hit_pill, col_clip_rect, edge_fade);
+            let is_hov_pass1 =
+                clipped_hit_pill.is_some_and(|rc| rc.contains(hovered_pt.0, hovered_pt.1));
             let is_line_selected = st.active_blend.target > 0.5;
-            let use_vector_layer = if line.has_word_sync {
-                is_line_selected || active_w > 0.72
-            } else {
-                is_line_selected
-                    || (active_w > 0.72
-                        && (reduce_motion || is_hov_pass1 || user_scrolling || st.blur_spring.value <= 0.12))
-            };
+            let is_bg_live = !self.animator.interlude.visible && line.is_bg_active_at(line_t_sweep);
+            let (base_vector_layer, base_sigma) = eval_lyric_line_render_blur(
+                line.has_word_sync,
+                !line.bg_syllables.is_empty(),
+                is_line_selected,
+                is_bg_live,
+                active_w,
+                st.blur_spring.value,
+                reduce_motion,
+                is_hov_pass1,
+                user_scrolling,
+            );
+            let (use_vector_layer, render_sigma) = apply_reveal_extra_blur(
+                base_vector_layer,
+                base_sigma,
+                reveal_extra_blur,
+                reduce_motion,
+            );
 
             if !use_vector_layer && edge_fade > 0.01 {
-                let handoff_raw = if is_line_selected {
-                    0.0
-                } else {
-                    ((0.72 - active_w) / 0.72).clamp(0.0, 1.0)
-                };
-                let handoff_blur = handoff_raw * handoff_raw * (3.0 - 2.0 * handoff_raw);
-                let pre_sigma = if reduce_motion || is_hov_pass1 || user_scrolling {
-                    0.0
-                } else {
-                    (st.blur_spring.value * handoff_blur).clamp(0.0, 6.2)
-                };
-                if pre_sigma > 0.04 && blur_bakes_this_frame < 2 {
+                if render_sigma > 0.04 && blur_bakes_this_frame < max_blur_bakes {
                     r.ensure_lyrics_line_bitmap(
                         bmp_key,
                         vocal_max_w,
@@ -2788,7 +3552,7 @@ impl LyricsViewState {
                         cl.bg_layout.as_ref().map(|l| (l, cl.bg_dy)),
                         cl.trans_layout.as_ref().map(|l| (l, cl.tr_dy)),
                     );
-                    if r.prepare_lyrics_line_blurred(bmp_key, pre_sigma) {
+                    if r.prepare_lyrics_line_blurred(bmp_key, render_sigma) {
                         blur_bakes_this_frame += 1;
                     }
                 }
@@ -2796,8 +3560,15 @@ impl LyricsViewState {
 
             let mut glow_slot = None;
             let mut glow_peak = 0.0f32;
+            let main_end_sec = line.main_end_sec();
 
-            if !reduce_motion && active_w > 0.012 && next_glow_slot < 2 && col_alpha * edge_fade > 0.02 {
+            if use_vector_layer
+                && !reduce_motion
+                && active_w > 0.012
+                && next_glow_slot < 2
+                && col_alpha * edge_fade * reveal_opacity_mul > 0.02
+                && line_t_sweep <= main_end_sec + 0.95
+            {
                 let units: &[LyricCharUnit] = if line.has_word_sync {
                     line.units_for_mode(by_word)
                 } else {
@@ -2870,7 +3641,7 @@ impl LyricsViewState {
                                 pad_dip,
                                 pad_dip,
                                 line_t_sweep,
-                                line.end_sec,
+                                main_end_sec,
                                 line.is_rtl,
                                 vis_mul,
                                 non_emph_fx,
@@ -2927,6 +3698,9 @@ impl LyricsViewState {
                 active_w,
                 edge_fade,
                 use_vector_layer,
+                render_sigma,
+                clipped_hit_pill,
+                is_hov: is_hov_pass1,
                 line_t_sweep,
                 bmp_key,
                 glow_slot,
@@ -2936,12 +3710,12 @@ impl LyricsViewState {
 
         // PASS 2: Fast hardware axis-aligned clip with +/- 64 DIP horizontal glow bleed
         // (replaces expensive 4K full-column PushLayer; smooth vertical edge fade is applied per-line!)
-        let fade_left = (right_col.x - 64.0).max(0.0);
+        let fade_left = (col_clip_rect.x - 64.0).max(0.0);
         let fade_rect = RectF::new(
             fade_left,
-            right_col.y,
-            right_col.w + (right_col.x - fade_left) + 64.0,
-            right_col.h,
+            col_clip_rect.y,
+            col_clip_rect.w + (col_clip_rect.x - fade_left) + 64.0,
+            col_clip_rect.h,
         );
         r.push_clip(fade_rect);
 
@@ -2960,7 +3734,8 @@ impl LyricsViewState {
                     .get(prev_i)
                     .map(|s| right_col.y + s.y_spring.value + s.measured_height + 16.0)
                     .unwrap_or(right_col.y + 120.0),
-            } - self.animator.user_scroll_offset;
+            } - self.animator.user_scroll_offset
+                + reveal_slide_dy;
 
             let env = self.animator.interlude.scale_alpha;
             let prog = self.animator.interlude.progress;
@@ -2973,7 +3748,7 @@ impl LyricsViewState {
                     (self.mesh_phase * 4.2 - (d as f32) * 0.75).sin() * 2.5 * env
                 };
                 let rad = (5.0 + seg_p * 2.2) * env;
-                let alpha = (0.26 + seg_p * 0.72) * env * col_alpha;
+                let alpha = (0.26 + seg_p * 0.72) * env * col_alpha * reveal_opacity_mul;
                 r.fill_circle(
                     base_x + (d as f32) * 20.0,
                     dots_y + 16.0 + wave,
@@ -2997,18 +3772,22 @@ impl LyricsViewState {
                 vocal_max_w + 32.0,
                 cl.total_h + 20.0,
             );
-            let is_hov = hit_pill.contains(hovered_pt.0, hovered_pt.1)
-                && right_col.contains(hovered_pt.0, hovered_pt.1);
-            if is_hov {
-                hovered_line_now = Some(i);
-                // `Specs.highlightViewBackgroundColor = UIColor(white: 1.0, alpha: 0.08)`, `cornerRadius = 16.0`
-                r.fill_rounded_rect(hit_pill, 16.0, Color::rgba(255, 255, 255, 0.08));
-            }
-            // Only register click-to-seek for lines within the visible unmasked body
-            if pl.screen_y + cl.total_h > right_col.y + 18.0 && pl.screen_y < right_col.bottom() - 22.0 {
+            // Reuse the EXACT clipped `hit_pill` & `edge_fade >= 0.25` predicate computed in Pass 1:
+            // heavily edge-faded or out-of-clip rows never draw hover pills or register `SeekToSec`!
+            let is_hov = pl.is_hov;
+            if let Some(clipped_hit) = pl.clipped_hit_pill {
+                if is_hov {
+                    hovered_line_now = Some(i);
+                    // `Specs.highlightViewBackgroundColor = UIColor(white: 1.0, alpha: 0.08)`, `cornerRadius = 16.0`
+                    r.fill_rounded_rect(
+                        hit_pill,
+                        16.0,
+                        Color::rgba(255, 255, 255, 0.08 * col_alpha * reveal_opacity_mul),
+                    );
+                }
                 let seek_target = (line.start_sec - self.sync_offset_sec).max(0.0);
                 self.hit_zones.push(LyricsHitZone {
-                    rect: hit_pill,
+                    rect: clipped_hit,
                     action: LyricsHitAction::SeekToSec(seek_target),
                     line_idx: Some(i),
                 });
@@ -3048,24 +3827,13 @@ impl LyricsViewState {
 
             // Exclusive single-layer rendering: NEVER draw blurred Layer A and lifted/scaled Layer B
             // simultaneously so there is zero double-layer ghosting ("露馅")!
-            let line_vis_alpha = col_alpha * pl.edge_fade;
+            let line_vis_alpha = col_alpha * pl.edge_fade * reveal_opacity_mul;
             if line_vis_alpha <= 0.005 {
                 r.reset_transform();
                 continue;
             }
             if !pl.use_vector_layer {
-                let is_line_selected = st.active_blend.target > 0.5;
-                let handoff_raw = if is_line_selected {
-                    0.0
-                } else {
-                    ((0.72 - pl.active_w) / 0.72).clamp(0.0, 1.0)
-                };
-                let handoff_blur = handoff_raw * handoff_raw * (3.0 - 2.0 * handoff_raw);
-                let sigma = if reduce_motion || is_hov || user_scrolling {
-                    0.0
-                } else {
-                    (st.blur_spring.value * handoff_blur).clamp(0.0, 6.2)
-                };
+                let sigma = pl.render_sigma;
                 let draw_a =
                     (inactive_base_alpha + (0.99 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
                 let drew_cached = sigma > 0.04
@@ -3247,8 +4015,9 @@ impl LyricsViewState {
                     + last_st.y_spring.value
                     + last_st.measured_height
                     + 42.0
-                    - self.animator.user_scroll_offset;
-                if credit_y < right_col.bottom() + 40.0 && credit_y + 60.0 > right_col.y {
+                    - self.animator.user_scroll_offset
+                    + reveal_slide_dy;
+                if credit_y < col_clip_rect.bottom() + 40.0 && credit_y + 60.0 > col_clip_rect.y {
                     let credit_txt = format!("词曲作者：{}", lyr.songwriters.join("、"));
                     let credit_x = right_col.x + if self.center_axis { 0.0 } else { 16.0 };
                     r.draw_text(
@@ -3256,7 +4025,7 @@ impl LyricsViewState {
                         RectF::new(credit_x, credit_y, vocal_max_w, 48.0),
                         (trans_font_sz * 0.92).clamp(13.5, 22.0),
                         500,
-                        Color::rgba(255, 255, 255, 0.38 * col_alpha),
+                        Color::rgba(255, 255, 255, 0.38 * col_alpha * reveal_opacity_mul),
                         TextAlign::Left,
                         false,
                         true,
@@ -4558,9 +5327,651 @@ impl LyricsViewState {
             r.pop_layer();
         }
     }
+
+    /// Renders the 3-dot breathing wave loading indicator aligned with the focal lyric area.
+    /// Respects `reduce_motion` (renders 3 gentle steady static dots with zero wave bounce).
+    fn draw_loading_dots(
+        &self,
+        r: &D2DRenderer,
+        col_rect: RectF,
+        ctrl_scale: f32,
+        exit_env: f32,
+        col_alpha: f32,
+        reduce_motion: bool,
+    ) {
+        if exit_env <= 0.005 || col_alpha <= 0.01 {
+            return;
+        }
+        let scale = ctrl_scale.clamp(0.90, 1.25);
+        let dots = eval_loading_dots_state(self.loading_dots_phase, exit_env, reduce_motion);
+        let base_x = col_rect.x + if self.center_axis { 10.0 } else { 26.0 };
+        let focal_y = col_rect.y + (col_rect.h * 0.24).clamp(68.0, 380.0) + 22.0;
+        let spacing = 22.0 * scale;
+        for (d, &(dy, rad, alpha)) in dots.iter().enumerate() {
+            let eff_a = (alpha * col_alpha).clamp(0.0, 1.0);
+            if eff_a <= 0.004 || rad <= 0.2 {
+                continue;
+            }
+            r.fill_circle(
+                base_x + (d as f32) * spacing,
+                focal_y + dy * scale,
+                rad * scale,
+                Color::rgba(255, 255, 255, eff_a),
+            );
+        }
+    }
+
+    /// Renders the permanently auto-hiding iPadOS-style bottom-center white home-indicator pill
+    /// and registers its `CloseLyrics` hit zone ONLY when `bottom_pill_alpha > 0.15`.
+    fn draw_bottom_home_indicator_pill(
+        &mut self,
+        r: &D2DRenderer,
+        win_rect: RectF,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_motion: bool,
+        sheet_alpha: f32,
+    ) {
+        let vis_alpha = (self.bottom_pill_alpha * sheet_alpha).clamp(0.0, 1.0);
+        if vis_alpha > 0.01 {
+            let base = bottom_pill_visual_rect(win_rect);
+            let hover_box = base.inset(-16.0, -14.0);
+            let is_hov = self.bottom_pill_hotzone.contains(hovered_pt.0, hovered_pt.1)
+                && hover_box.contains(hovered_pt.0, hovered_pt.1);
+            let (w_delta, fill_base_a) = if is_hov && mouse_down {
+                (if reduce_motion { 0.0 } else { -2.0 }, 0.96)
+            } else if is_hov {
+                (if reduce_motion { 0.0 } else { 6.0 }, 0.88)
+            } else {
+                (0.0, 0.62)
+            };
+            let pw = (base.w + w_delta).max(40.0);
+            let ph = base.h;
+            let pill = RectF::new(
+                base.center_x() - pw * 0.5,
+                base.center_y() - ph * 0.5,
+                pw,
+                ph,
+            );
+            let rad = ph * 0.5;
+            // Subtle dark ambient shadow + rim for crisp legibility over bright album artwork
+            r.fill_rounded_rect(
+                RectF::new(pill.x - 1.0, pill.y + 0.5, pill.w + 2.0, pill.h + 1.5),
+                rad + 0.75,
+                Color::rgba(0, 0, 0, 0.28 * vis_alpha),
+            );
+            r.stroke_rounded_rect(
+                pill.inset(-0.5, -0.5),
+                rad + 0.5,
+                Color::rgba(0, 0, 0, 0.20 * vis_alpha),
+                0.75,
+            );
+            r.fill_rounded_rect(
+                pill,
+                rad,
+                Color::rgba(255, 255, 255, fill_base_a * vis_alpha),
+            );
+        }
+
+        if let Some(click_r) =
+            bottom_pill_click_rect(win_rect, self.bottom_pill_hotzone, self.bottom_pill_alpha)
+        {
+            self.hit_zones.push(LyricsHitZone {
+                rect: click_r,
+                action: LyricsHitAction::CloseLyrics,
+                line_idx: None,
+            });
+        }
+    }
 }
 
 fn format_mmss(sec: f64) -> String {
     let s = sec.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod bg_lyrics_render_blur_tests {
+    use super::*;
+    use crate::lyrics::parse_ttml_lyrics;
+
+    #[test]
+    fn eval_lyric_line_render_blur_keeps_active_bg_crisp_and_blurs_after_bg_ends() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Main phrase</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:12.500" end="00:16.000">(still singing bg)</span>
+                </span>
+              </p>
+              <p begin="00:13.500" end="00:17.000">
+                <span begin="00:13.500" end="00:17.000">Next main line</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "Apple Music TTML").expect("parse ttml");
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:render_bg_blur", &parsed);
+
+        let mut t = 10.5;
+        while t <= 14.501 {
+            anim.step(&parsed, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        let l0 = &parsed.lines[0];
+        let st0 = &anim.line_states[0];
+        let t_sweep_145 = 14.5 + LyricsAnimator::SWEEP_HEADSTART_SEC;
+        let (use_vec_145, sigma_145) = eval_lyric_line_render_blur(
+            l0.has_word_sync,
+            !l0.bg_syllables.is_empty(),
+            st0.active_blend.target > 0.5,
+            l0.is_bg_active_at(t_sweep_145),
+            st0.active_blend.value,
+            st0.blur_spring.value,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            use_vec_145 && sigma_145 == 0.0,
+            "at t=14.5s (main ended, bg active), line 0 must stay on crisp vector layer with blur=0.0 (got use_vec={use_vec_145}, sigma={sigma_145})"
+        );
+
+        // Even if `is_line_selected` were momentarily false while `is_bg_active` is true, render blur must stay 0.0
+        let (use_vec_guard, sigma_guard) =
+            eval_lyric_line_render_blur(true, true, false, true, 0.2, 2.5, false, false, false);
+        assert!(use_vec_guard && sigma_guard == 0.0);
+
+        // Advance to t=16.5s (0.5s after bg vocal finishes at 16.0s): must hand off to normal past-line blur!
+        while t <= 16.501 {
+            anim.step(&parsed, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        let st0_after = &anim.line_states[0];
+        let t_sweep_165 = 16.5 + LyricsAnimator::SWEEP_HEADSTART_SEC;
+        let (use_vec_165, sigma_165) = eval_lyric_line_render_blur(
+            l0.has_word_sync,
+            !l0.bg_syllables.is_empty(),
+            st0_after.active_blend.target > 0.5,
+            l0.is_bg_active_at(t_sweep_165),
+            st0_after.active_blend.value,
+            st0_after.blur_spring.value,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            !use_vec_165 && sigma_165 > 1.0,
+            "at t=16.5s (after bg ended at 16.0s), line 0 must cleanly transition to cached past-line blur (got use_vec={use_vec_165}, sigma={sigma_165})"
+        );
+
+        // Click-to-seek margin helper stays 100% preserved
+        assert!((lyrics_click_seek_margin_sec(0.010) - 0.025).abs() < 1e-9);
+        assert!((lyrics_click_seek_margin_sec(0.120) - 0.060).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod lyrics_ux_polish_tests {
+    use super::*;
+    use crate::lyrics::parse_lrc_lyrics;
+
+    fn sample_synced_lyrics() -> ParsedLyrics {
+        parse_lrc_lyrics(
+            "[00:02.00]First synced line\n[00:06.00]Second synced line\n[00:10.00]Third synced line\n",
+            None,
+            "Test LRC",
+        )
+        .expect("parse sample synced lyrics")
+    }
+
+    #[test]
+    fn clip_lyric_hit_pill_blocks_top_bar_overlap_thin_slivers_and_low_edge_fade() {
+        let win = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        // Even if raw right_col starts too high, `lyrics_column_clip_rect` enforces top-bar guard (`y >= 54.0`).
+        let col_clip = lyrics_column_clip_rect(win, RectF::new(600.0, 20.0, 640.0, 720.0));
+        assert!(
+            col_clip.y >= Theme::TOP_BAR_Y + Theme::TOP_BAR_H + 6.0 - 1e-4,
+            "lyrics column clip must stay strictly below top-bar controls (got y={})",
+            col_clip.y
+        );
+
+        // A lyric line scrolled partway above `col_clip.y` into the top-right window controls strip
+        let top_bleed_pill = RectF::new(616.0, 12.0, 560.0, 72.0); // bottom = 84.0, extends 42px above col_clip.y (54.0)
+        let clipped = clip_lyric_hit_pill(top_bleed_pill, col_clip)
+            .expect("partially visible line with 30px inside col_clip should clip cleanly");
+        assert!((clipped.y - col_clip.y).abs() < 1e-4);
+        assert!((clipped.bottom() - 84.0).abs() < 1e-4);
+        assert!(
+            !clipped.contains(1200.0, 31.0),
+            "clipped lyric hit rect must never contain top-right window control center (y=31.0)"
+        );
+
+        // Entirely above top bar -> None
+        let offscreen_top = RectF::new(616.0, 8.0, 560.0, 42.0);
+        assert!(clip_lyric_hit_pill(offscreen_top, col_clip).is_none());
+
+        // Too-thin vertical sliver (< 8.0 DIP) inside col_clip -> None
+        let thin_sliver = RectF::new(616.0, col_clip.y - 40.0, 560.0, 46.5); // only 6.5px inside col_clip
+        assert!(clip_lyric_hit_pill(thin_sliver, col_clip).is_none());
+
+        // Heavily edge-faded lines (`edge_fade < 0.25`) must be suppressed even when inside `col_clip`
+        let inner_pill = RectF::new(620.0, 200.0, 520.0, 64.0);
+        assert!(effective_lyric_hit_rect(inner_pill, col_clip, 0.0).is_none());
+        assert!(effective_lyric_hit_rect(inner_pill, col_clip, 0.249).is_none());
+        let ok_pill = effective_lyric_hit_rect(inner_pill, col_clip, 0.25)
+            .expect("edge_fade >= 0.25 must register");
+        assert_eq!(ok_pill, inner_pill);
+
+        // Top-bar controls pushed after lyric rows ALWAYS win reverse hit-testing in `hit_test_click`
+        let mut view = LyricsViewState::default();
+        let top_close_btn = RectF::new(1228.0, Theme::TOP_BAR_Y, Theme::TOP_BAR_H, Theme::TOP_BAR_H);
+        let top_min_btn = RectF::new(1144.0, Theme::TOP_BAR_Y, Theme::TOP_BAR_H, Theme::TOP_BAR_H);
+        view.hit_zones.push(LyricsHitZone {
+            rect: RectF::new(600.0, 0.0, 680.0, 100.0), // hypothetical overlapping lyric zone
+            action: LyricsHitAction::SeekToSec(42.0),
+            line_idx: Some(0),
+        });
+        view.hit_zones.push(LyricsHitZone {
+            rect: top_min_btn,
+            action: LyricsHitAction::WinMinimize,
+            line_idx: None,
+        });
+        view.hit_zones.push(LyricsHitZone {
+            rect: top_close_btn,
+            action: LyricsHitAction::WinClose,
+            line_idx: None,
+        });
+        assert!(matches!(
+            view.hit_test_click(top_close_btn.center_x(), top_close_btn.center_y()),
+            Some(LyricsHitAction::WinClose)
+        ));
+        assert!(matches!(
+            view.hit_test_click(top_min_btn.center_x(), top_min_btn.center_y()),
+            Some(LyricsHitAction::WinMinimize)
+        ));
+    }
+
+    #[test]
+    fn loading_three_dots_and_match_success_blur_reveal_respect_reduce_motion_and_track_reset() {
+        // 1. 3-dot breathing wave vs reduce_motion static dots
+        let wave_a = eval_loading_dots_state(0.4, 1.0, false);
+        let wave_b = eval_loading_dots_state(1.9, 1.0, false);
+        assert!(
+            (wave_a[0].0 - wave_b[0].0).abs() > 0.5,
+            "normal loading dots should smoothly breathe/oscillate with phase"
+        );
+        assert!(
+            (wave_a[0].1 - wave_a[1].1).abs() > 0.05 || (wave_a[0].2 - wave_a[1].2).abs() > 0.05,
+            "3 dots should have phase-offset wave motion"
+        );
+        let static_a = eval_loading_dots_state(0.4, 1.0, true);
+        let static_b = eval_loading_dots_state(2.5, 1.0, true);
+        assert_eq!(static_a, static_b, "reduce_motion loading dots must stay steady and static");
+        assert!(static_a.iter().all(|&(dy, rad, a)| dy == 0.0 && rad > 4.0 && a > 0.4));
+        let exited = eval_loading_dots_state(0.5, 0.0, false);
+        assert!(exited.iter().all(|&(_, rad, a)| rad == 0.0 && a == 0.0));
+
+        // 2. Blur reveal curve + extra Gaussian blur convergence for active and surrounding lines
+        let (e0, blur0, op0, dy0) = eval_lyrics_reveal_params(0.0, false);
+        let (e_mid, blur_mid, op_mid, dy_mid) = eval_lyrics_reveal_params(0.5, false);
+        let (e1, blur1, op1, dy1) = eval_lyrics_reveal_params(1.0, false);
+        assert!((e0 - 0.0).abs() < 1e-5 && blur0 >= 7.0 && blur0 <= 9.0 && op0 == 0.0 && (dy0 - 16.0).abs() < 1e-4);
+        assert!(e_mid > 0.8 && blur_mid > 0.5 && blur_mid < blur0 && op_mid > 0.8 && dy_mid > 0.0 && dy_mid < dy0);
+        assert!((e1 - 1.0).abs() < 1e-5 && blur1 == 0.0 && op1 == 1.0 && dy1 == 0.0);
+        // Active line (base_sigma=0.0) blurs during early reveal then converges back to crisp vector (sigma=0.0)
+        let (vec_early, sig_early) = apply_reveal_extra_blur(true, 0.0, blur0, false);
+        assert!(!vec_early && (sig_early - blur0).abs() < 1e-4);
+        let (vec_done, sig_done) = apply_reveal_extra_blur(true, 0.0, blur1, false);
+        assert!(vec_done && sig_done == 0.0);
+        // Surrounding line (base_sigma=3.2) adds extra blur then converges back to its own depth blur (3.2)
+        let (sur_early_v, sur_early_s) = apply_reveal_extra_blur(false, 3.2, blur0, false);
+        assert!(!sur_early_v && sur_early_s > 10.0);
+        let (sur_done_v, sur_done_s) = apply_reveal_extra_blur(false, 3.2, blur1, false);
+        assert!(!sur_done_v && (sur_done_s - 3.2).abs() < 1e-4);
+        // reduce_motion snaps reveal params immediately
+        assert_eq!(eval_lyrics_reveal_params(0.15, true), (1.0, 0.0, 1.0, 0.0));
+
+        // 3. End-to-end LyricsViewState::step lifecycle: loading -> synced lyrics arrive -> settle -> track change reset
+        let lyr = sample_synced_lyrics();
+        let mut view = LyricsViewState::default();
+        view.cover_scale = 0.83;
+        view.cover_vel = 0.0;
+        view.center_layout_spring.snap(0.0);
+
+        // Loading phase (normal motion): active animation true, phase advances
+        for _ in 0..10 {
+            view.step(None, true, "id:track_1", 1.0, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        }
+        assert!(view.loading_dots_phase > 0.3);
+        assert!(view.has_active_animation(true, false));
+        assert!(!view.has_active_animation(true, true), "reduce_motion loading dots must not spin animation loop");
+
+        // Synced lyrics arrive for track_1: starts blur reveal (0->1) and loading dots exit (1->0)
+        view.step(Some(&lyr), false, "id:track_1", 2.5, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        assert!(
+            view.lyrics_reveal_progress > 0.0 && view.lyrics_reveal_progress < 0.25,
+            "reveal should start near 0.0 (got {})",
+            view.lyrics_reveal_progress
+        );
+        assert!(
+            view.loading_dots_exit > 0.5 && view.loading_dots_exit < 1.0,
+            "loading dots exit should start shrinking from 1.0 (got {})",
+            view.loading_dots_exit
+        );
+        assert!(view.has_active_animation(false, false));
+
+        // After ~0.22s (13 frames), dots exit is finished while reveal is still sharpening
+        for _ in 0..13 {
+            view.step(Some(&lyr), false, "id:track_1", 2.7, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        }
+        assert_eq!(view.loading_dots_exit, 0.0);
+        assert!(view.lyrics_reveal_progress > 0.4 && view.lyrics_reveal_progress < 0.995);
+        assert!(view.has_active_animation(false, false));
+
+        // Track change mid-reveal resets cleanly to settled for new track when lyrics are already ready
+        view.step(Some(&lyr), false, "id:track_2", 2.0, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        assert_eq!(view.lyrics_reveal_progress, 1.0);
+        assert_eq!(view.loading_dots_exit, 0.0);
+
+        // Track 3 under reduce_motion: loading -> loaded snaps immediately with zero blur/slide transition
+        view.step(None, true, "id:track_3", 0.5, false, 0.0, None, 720.0, 1.0 / 60.0, true, true);
+        view.step(Some(&lyr), false, "id:track_3", 2.5, false, 0.0, None, 720.0, 1.0 / 60.0, true, true);
+        assert_eq!(view.lyrics_reveal_progress, 1.0);
+        assert_eq!(view.loading_dots_exit, 0.0);
+
+        // 4. Cloud Library `id:i.* -> id:*` must NOT treat unrelated tracks as in-place upgrades
+        view.sync_track_meta("Song A", "Artist A");
+        for _ in 0..5 {
+            view.step(None, true, "id:i.AAA", 0.5, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        }
+        assert!(view.loading_dots_phase > 0.1);
+        view.sync_track_meta("Song B", "Artist B");
+        view.step(Some(&lyr), false, "id:999", 2.0, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        assert_eq!(view.lyrics_reveal_progress, 1.0);
+        assert_eq!(view.loading_dots_exit, 0.0);
+        assert_eq!(view.loading_dots_phase, 0.0);
+
+        // Same-track `id:i.AAA -> id:1440818842` with matching metadata preserves reveal transition
+        view.sync_track_meta("Song A", "Artist A");
+        for _ in 0..5 {
+            view.step(None, true, "id:i.AAA", 0.5, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        }
+        view.sync_track_meta("song a", "artist a");
+        view.step(Some(&lyr), false, "id:1440818842", 2.5, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        assert!(view.lyrics_reveal_progress > 0.0 && view.lyrics_reveal_progress < 0.25);
+        assert!(view.loading_dots_exit > 0.5 && view.loading_dots_exit < 1.0);
+
+        // `meta:* -> id:*` with mismatched metadata also resets cleanly instead of upgrading in-place
+        view.sync_track_meta("Song C", "Artist C");
+        for _ in 0..5 {
+            view.step(None, true, "meta:song c|artist c", 0.5, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        }
+        view.sync_track_meta("Song D", "Artist D");
+        view.step(Some(&lyr), false, "id:888", 2.0, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        assert_eq!(view.lyrics_reveal_progress, 1.0);
+        assert_eq!(view.loading_dots_exit, 0.0);
+        assert_eq!(view.loading_dots_phase, 0.0);
+
+        // Without metadata synced, `id:i.CCC -> id:777` must also reset cleanly (never assume upgrade)
+        let mut bare = LyricsViewState::default();
+        for _ in 0..5 {
+            bare.step(None, true, "id:i.CCC", 0.5, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        }
+        bare.step(Some(&lyr), false, "id:777", 2.0, false, 0.0, None, 720.0, 1.0 / 60.0, false, true);
+        assert_eq!(bare.lyrics_reveal_progress, 1.0);
+        assert_eq!(bare.loading_dots_exit, 0.0);
+        assert_eq!(bare.loading_dots_phase, 0.0);
+    }
+
+    #[test]
+    fn bottom_pill_permanently_auto_hides_blocks_low_alpha_clicks_and_avoids_left_right_controls() {
+        let win = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        let pill = bottom_pill_visual_rect(win);
+        assert!((pill.center_x() - win.center_x()).abs() < 1e-3);
+        assert!((pill.h - 5.0).abs() < 1e-3);
+        assert!(pill.w >= 128.0 && pill.w <= 148.0);
+        let gap_bottom = win.bottom() - pill.bottom();
+        assert!(
+            (10.0..=12.0).contains(&gap_bottom),
+            "bottom pill should sit 10..12px above bottom edge (got {gap_bottom})"
+        );
+
+        // Hotzone strictly avoids left-column volume slider area AND bottom-right glass capsule
+        for (w, left_vol_right) in [(1280.0f32, 520.0f32), (1024.0, 440.0), (900.0, 390.0)] {
+            let wr = RectF::new(0.0, 0.0, w, 760.0);
+            let right_cap_left = w - 118.0 - 24.0;
+            let hz = bottom_pill_hotzone_rect(wr, left_vol_right, right_cap_left);
+            assert!(
+                hz.x >= left_vol_right + BOTTOM_PILL_GUARD_GAP - 1e-4,
+                "hotzone x={} must stay right of left volume guard {} for w={w}",
+                hz.x,
+                left_vol_right + BOTTOM_PILL_GUARD_GAP
+            );
+            assert!(
+                hz.right() <= right_cap_left - BOTTOM_PILL_GUARD_GAP + 1e-4,
+                "hotzone right={} must stay left of right capsule guard {} for w={w}",
+                hz.right(),
+                right_cap_left - BOTTOM_PILL_GUARD_GAP
+            );
+            assert!((hz.bottom() - wr.bottom()).abs() < 1e-3);
+            assert!(hz.h >= 44.0 && hz.h <= 52.0);
+        }
+
+        // Strict click safety: alpha <= 0.15 suppresses click rect completely
+        let hz = bottom_pill_hotzone_rect(win, 490.0, 1138.0);
+        assert!(bottom_pill_click_rect(win, hz, 0.0).is_none());
+        assert!(bottom_pill_click_rect(win, hz, 0.15).is_none());
+        let click_r = bottom_pill_click_rect(win, hz, 0.16)
+            .expect("alpha > 0.15 must expose clickable CloseLyrics rect");
+        assert!(click_r.x >= hz.x - 1e-4 && click_r.right() <= hz.right() + 1e-4);
+        assert!(click_r.y >= hz.y - 1e-4 && click_r.bottom() <= hz.bottom() + 1e-4);
+        assert!(click_r.h >= 24.0 && click_r.h <= 28.5);
+
+        // Permanent auto-hide works IDENTICALLY when `immersive_mode == false`!
+        let mut view = LyricsViewState::default();
+        view.cover_scale = 0.83;
+        view.cover_vel = 0.0;
+        view.center_layout_spring.snap(0.0);
+        view.volume_bar_rect = RectF::new(120.0, 690.0, 360.0, 5.0);
+
+        // Cursor away from bottom center while immersive_mode = false -> corners stay 1.0, pill stays 0.0
+        view.step_immersive_corners(win, (640.0, 360.0), 0.1, false, false, 1.0 / 60.0, false);
+        assert_eq!(view.immersive_corner_alphas, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(view.bottom_pill_target, 0.0);
+        assert_eq!(view.bottom_pill_alpha, 0.0);
+        assert!(!view.is_bottom_pill_hotzone(640.0, 360.0));
+        assert!(view.is_bottom_pill_hotzone(640.0, 782.0));
+
+        // Cursor enters bottom-center hotzone -> pill smoothly fades toward 1.0 and wakes `has_active_animation`
+        view.step_immersive_corners(win, (640.0, 782.0), 0.05, false, false, 1.0 / 60.0, false);
+        assert_eq!(view.bottom_pill_target, 1.0);
+        assert!(view.bottom_pill_alpha > 0.05 && view.bottom_pill_alpha < 0.99);
+        assert!(view.has_active_animation(false, false));
+
+        // Settle fully visible
+        for _ in 0..40 {
+            view.step_immersive_corners(win, (640.0, 782.0), 0.1, false, false, 1.0 / 60.0, false);
+        }
+        assert!((view.bottom_pill_alpha - 1.0).abs() < 1e-3);
+
+        // Cursor sits idle inside hotzone past timeout -> auto-hides back toward 0.0 even with immersive_mode=false
+        view.step_immersive_corners(win, (640.0, 782.0), 2.6, false, false, 1.0 / 60.0, false);
+        assert_eq!(view.bottom_pill_target, 0.0);
+        assert!(view.bottom_pill_alpha < 1.0);
+        assert!(view.has_active_animation(false, false));
+
+        // reduce_motion snaps pill immediately to target
+        view.step_immersive_corners(win, (640.0, 782.0), 0.0, false, false, 1.0 / 60.0, true);
+        assert_eq!(view.bottom_pill_alpha, 1.0);
+        view.step_immersive_corners(win, (640.0, 400.0), 0.0, false, false, 1.0 / 60.0, true);
+        assert_eq!(view.bottom_pill_alpha, 0.0);
+    }
+
+    #[test]
+    fn lyrics_view_step_holds_pause_jitter_and_freezes_acoustic_lat_while_seek_jumps_cleanly() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml">
+          <body>
+            <div>
+              <p begin="00:05.000" end="00:10.000">
+                <span begin="00:05.000" end="00:07.500">First</span>
+                <span begin="00:07.500" end="00:10.000">line</span>
+              </p>
+              <p begin="00:10.000" end="00:15.000">
+                <span begin="00:10.000" end="00:12.500">Second</span>
+                <span begin="00:12.500" end="00:15.000">line</span>
+              </p>
+              <p begin="00:15.000" end="00:20.000">
+                <span begin="00:15.000" end="00:17.500">Third</span>
+                <span begin="00:17.500" end="00:20.000">line</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+        let lyr = crate::lyrics::parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        let mut view = LyricsViewState::default();
+
+        // 1. Play into line 1 right after boundary (10.10s), simulating active 48ms acoustic latency
+        view.step(
+            Some(&lyr),
+            false,
+            "id:pause_test_1",
+            9.0,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        view.step(
+            Some(&lyr),
+            false,
+            "id:pause_test_1",
+            10.10,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        // Simulate Binaural DSP active 48ms latency right before pause
+        view.last_playing_acoustic_lat = Some(0.048);
+        assert_eq!(view.animator.anchor_idx(), 1);
+        let word_t_before_pause = view.animator.line_states[1].max_word_t;
+        assert!(word_t_before_pause > 10.10);
+
+        // 2. Pause with backward backend jitter across 0.15s..0.80s (e.g. -0.15s, -0.50s, -0.80s):
+        //    MUST hold playhead at 10.10s, freeze acoustic_lat at 0.048s, keep anchor_idx == 1,
+        //    and NEVER reset max_word_t!
+        for jitter in [0.15f64, 0.50, 0.80] {
+            view.step(
+                Some(&lyr),
+                false,
+                "id:pause_test_1",
+                10.10 - jitter,
+                false,
+                0.0,
+                None,
+                760.0,
+                1.0 / 60.0,
+                false,
+                true,
+            );
+            assert_eq!(
+                view.paused_frozen_acoustic_lat,
+                Some(0.048),
+                "Acoustic latency must stay frozen while paused (jitter={jitter})"
+            );
+            assert!(
+                (view.synced_playhead_sec - (10.10 - 0.048)).abs() < 1e-6,
+                "Synced playhead must stay frozen at 10.10 - 0.048 across {jitter}s pause jitter, got {}",
+                view.synced_playhead_sec
+            );
+            assert_eq!(
+                view.animator.anchor_idx(),
+                1,
+                "anchor_idx must NOT flip backward on {jitter}s pause jitter"
+            );
+            assert!(
+                (view.animator.line_states[1].max_word_t - word_t_before_pause).abs() < 1e-6,
+                "max_word_t must NOT reset on {jitter}s pause jitter"
+            );
+        }
+
+        // 3. Explicit user seek while paused (reset_word_clamps -> external_seek == true)
+        //    jumps cleanly even for a small -0.35s seek back into line 0!
+        view.animator.reset_word_clamps();
+        view.step(
+            Some(&lyr),
+            false,
+            "id:pause_test_1",
+            9.75,
+            false,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(
+            (view.synced_playhead_sec - (9.75 - 0.048)).abs() < 1e-6,
+            "Explicit seek while paused must move playhead immediately"
+        );
+        assert_eq!(view.animator.anchor_idx(), 0);
+
+        // 4. Resuming playback clears paused_frozen_acoustic_lat; track change also clears it
+        view.step(
+            Some(&lyr),
+            false,
+            "id:pause_test_1",
+            10.20,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(view.paused_frozen_acoustic_lat.is_none());
+
+        view.step(
+            Some(&lyr),
+            false,
+            "id:pause_test_1",
+            10.20,
+            false,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(view.paused_frozen_acoustic_lat.is_some());
+        view.step(
+            Some(&lyr),
+            false,
+            "id:pause_test_2",
+            0.0,
+            false,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(view.paused_frozen_acoustic_lat.is_none());
+    }
 }

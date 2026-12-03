@@ -471,6 +471,91 @@ impl LyricLine {
             &self.bg_char_units
         }
     }
+
+    /// Returns the `[start_sec, end_sec]` time span of attached timed background vocals (`x-bg`), if any.
+    #[inline]
+    pub fn bg_time_range(&self) -> Option<(f64, f64)> {
+        let mut min_s = f64::INFINITY;
+        let mut max_e = f64::NEG_INFINITY;
+        if !self.bg_syllables.is_empty() {
+            for s in &self.bg_syllables {
+                if s.start_sec.is_finite() && s.end_sec.is_finite() {
+                    min_s = min_s.min(s.start_sec);
+                    max_e = max_e.max(s.end_sec);
+                }
+            }
+        } else {
+            for u in &self.bg_word_cjk_units {
+                if u.start_sec.is_finite() && u.end_sec.is_finite() {
+                    min_s = min_s.min(u.start_sec);
+                    max_e = max_e.max(u.end_sec);
+                }
+            }
+            for u in &self.bg_char_units {
+                if u.start_sec.is_finite() && u.end_sec.is_finite() {
+                    min_s = min_s.min(u.start_sec);
+                    max_e = max_e.max(u.end_sec);
+                }
+            }
+        }
+        if min_s.is_finite() && max_e.is_finite() && max_e > min_s {
+            Some((min_s, max_e))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the earliest active vocal start timestamp (seconds), including any lead-in `x-bg`.
+    #[inline]
+    pub fn vocal_start_sec(&self) -> f64 {
+        match self.bg_time_range() {
+            Some((bg_start, _)) => self.start_sec.min(bg_start),
+            None => self.start_sec,
+        }
+    }
+
+    /// Returns the full active vocal end timestamp (seconds) covering BOTH main vocal and attached `x-bg`.
+    #[inline]
+    pub fn vocal_end_sec(&self) -> f64 {
+        match self.bg_time_range() {
+            Some((_, bg_end)) => self.end_sec.max(bg_end),
+            None => self.end_sec,
+        }
+    }
+
+    /// Returns the end timestamp (seconds) of the line's main vocal, excluding any trailing `x-bg` tail.
+    #[inline]
+    pub fn main_end_sec(&self) -> f64 {
+        if self.bg_text.is_some() || !self.bg_syllables.is_empty() {
+            if let Some(main_last_end) = self
+                .syllables
+                .iter()
+                .filter(|s| s.end_sec.is_finite())
+                .map(|s| s.end_sec)
+                .reduce(f64::max)
+            {
+                let vocal_end = self.vocal_end_sec();
+                if vocal_end > main_last_end + 0.05 {
+                    return main_last_end.max(self.start_sec);
+                }
+            }
+        }
+        self.end_sec
+    }
+
+    /// Returns `true` while attached background vocals (`x-bg`) are actively singing at `t_sec`.
+    #[inline]
+    pub fn is_bg_active_at(&self, t_sec: f64) -> bool {
+        if let Some((bg_start, bg_end)) = self.bg_time_range() {
+            t_sec >= bg_start && t_sec < bg_end
+        } else if self.bg_text.is_some() {
+            let main_end = self.main_end_sec();
+            let vocal_end = self.vocal_end_sec();
+            vocal_end > main_end + 0.05 && t_sec >= main_end && t_sec < vocal_end
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -524,6 +609,13 @@ impl ParsedLyrics {
             }
             if let Some(last_s) = line.syllables.last() {
                 mix_u64(&mut h, (last_s.end_sec * 1000.0).round() as i64 as u64);
+            }
+            mix_u64(&mut h, line.bg_syllables.len() as u64);
+            if let Some(first_bg) = line.bg_syllables.first() {
+                mix_u64(&mut h, (first_bg.start_sec * 1000.0).round() as i64 as u64);
+            }
+            if let Some(last_bg) = line.bg_syllables.last() {
+                mix_u64(&mut h, (last_bg.end_sec * 1000.0).round() as i64 as u64);
             }
         }
         h
@@ -637,7 +729,7 @@ pub struct LineAnimState {
     pub bg_char_lifts: Vec<Spring1D>,
     pub has_active_lifts: bool,
     pub measured_height: f32,
-    /// Per-line monotonic playhead high-water mark (`ProcessedLine` `< 0.50s` anti-jitter clamp)
+    /// Per-line monotonic playhead high-water mark (`< 0.80s` non-seek anti-jitter clamp)
     pub max_word_t: f64,
 }
 
@@ -672,7 +764,7 @@ impl LineAnimState {
     pub fn clamped_word_time(&self, candidate_t: f64) -> f64 {
         if self.max_word_t >= 0.0
             && candidate_t < self.max_word_t
-            && (self.max_word_t - candidate_t) < 0.18
+            && (self.max_word_t - candidate_t) < 0.80
         {
             self.max_word_t
         } else {
@@ -725,6 +817,7 @@ pub struct LyricsAnimator {
     last_anchor_idx: usize,
     last_viewport_h: f32,
     last_playhead_sec: f64,
+    last_line_playhead_sec: f64,
     clamp_reset_seq: u64,
     /// Reusable per-frame layout scratch buffer (eliminates per-frame `Vec<f32>` heap allocation in `step()`).
     rel_y_scratch: Vec<f32>,
@@ -754,6 +847,7 @@ impl Default for LyricsAnimator {
             last_anchor_idx: 0,
             last_viewport_h: 720.0,
             last_playhead_sec: -1.0,
+            last_line_playhead_sec: -1.0,
             clamp_reset_seq: 0,
             rel_y_scratch: Vec::new(),
         }
@@ -802,6 +896,7 @@ impl LyricsAnimator {
         self.heights_backfilled = false;
         self.last_anchor_idx = 0;
         self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
         self.interlude = InterludeDotsState::default();
         self.interlude_height_spring.snap(0.0);
 
@@ -829,6 +924,7 @@ impl LyricsAnimator {
             st.max_word_t = -1.0;
         }
         self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
         self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
     }
 
@@ -865,6 +961,7 @@ impl LyricsAnimator {
         self.user_scroll_until = None;
         self.interlude_latched = None;
         self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
         self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
         if target_line_idx < self.line_states.len() {
             self.primary_active_idx = Some(target_line_idx);
@@ -901,12 +998,25 @@ impl LyricsAnimator {
         self.user_scroll_until = None;
         self.interlude_latched = None;
         self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
         self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
     }
 
     #[inline]
     pub fn needs_initial_height_snap(&self) -> bool {
         !self.heights_backfilled
+    }
+
+    #[inline]
+    pub fn anchor_idx(&self) -> usize {
+        self.last_anchor_idx
+    }
+
+    #[inline]
+    pub fn is_line_selected(&self, idx: usize) -> bool {
+        self.line_states
+            .get(idx)
+            .is_some_and(|st| st.active_blend.target > 0.5)
     }
 
     /// Silently snaps every line's `y_spring` (`value`, `target`, `pending_target_y`, zero velocity,
@@ -925,10 +1035,7 @@ impl LyricsAnimator {
         } else {
             self.last_viewport_h.max(400.0)
         };
-        let anchor_idx = self
-            .primary_active_idx
-            .unwrap_or(self.last_anchor_idx)
-            .min(n - 1);
+        let anchor_idx = self.last_anchor_idx.min(n - 1);
         let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
         let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
 
@@ -998,13 +1105,16 @@ impl LyricsAnimator {
             return;
         }
 
-        // Reset per-line monotonic sweep clamps on backward seek >= 0.18s (or track loop)
-        if self.last_playhead_sec >= 0.0 && playhead_sec + 0.18 < self.last_playhead_sec {
+        // Reset per-line monotonic sweep clamps ONLY on explicit `reset_word_clamps()` / seek
+        // OR genuine large backward jump (>= 0.80s, e.g. external seek / track loop).
+        if self.last_playhead_sec >= 0.0 && playhead_sec + 0.80 < self.last_playhead_sec {
             for st in &mut self.line_states {
                 st.max_word_t = -1.0;
             }
+            self.last_playhead_sec = playhead_sec;
+        } else if self.last_playhead_sec < 0.0 || playhead_sec > self.last_playhead_sec {
+            self.last_playhead_sec = playhead_sec;
         }
-        self.last_playhead_sec = playhead_sec;
 
         // Smooth 2nd-order critically-damped manual scroll + auto-return to synced anchor
         if let Some(until) = self.user_scroll_until {
@@ -1035,7 +1145,21 @@ impl LyricsAnimator {
             }
         }
 
-        let t_line = playhead_sec + Self::ANIMATION_HEADSTART_SEC;
+        // Monotonic hysteresis for line/interlude selection playhead:
+        // ignore tiny < 0.25s non-seek backward jitter so pausing near a line/interlude/duet
+        // boundary cannot flip `anchor_idx` backward or trigger cascade scroll twitch,
+        // while preserving instant backward seek responsiveness for >= 0.25s seeks and explicit
+        // `reset_word_clamps()` / `commit_line_seek()` / `release_user_scroll_for_seek()`.
+        let line_playhead_sec = if self.last_line_playhead_sec >= 0.0
+            && playhead_sec < self.last_line_playhead_sec
+            && (self.last_line_playhead_sec - playhead_sec) < 0.25
+        {
+            self.last_line_playhead_sec
+        } else {
+            self.last_line_playhead_sec = playhead_sec;
+            playhead_sec
+        };
+        let t_line = line_playhead_sec + Self::ANIMATION_HEADSTART_SEC;
 
         // 1. Detect >= 7.0s instrumental break (`Specs.instrumentalBreakVisualizationMinSeconds`)
         // Exits 0.45s before `next_start` so dot height & line unblur settle cleanly ON vocal onset!
@@ -1044,29 +1168,32 @@ impl LyricsAnimator {
         let mut interlude_prog = 0.0f32;
         let mut interlude_env = 0.0f32;
 
-        let first_start = lyrics.lines[0].start_sec;
+        let first_start = lyrics.lines[0].vocal_start_sec();
         let intro_latched = self.interlude_latched == Some(None);
         let intro_exit = if intro_latched {
             first_start - 0.45
         } else {
             first_start - 0.55
         };
-        if first_start >= Self::INTERLUDE_MIN_SEC && playhead_sec < intro_exit {
+        if first_start >= Self::INTERLUDE_MIN_SEC && line_playhead_sec < intro_exit {
             interlude_vis = true;
             interlude_after = None;
             let span = intro_exit.max(0.1);
-            interlude_prog = (playhead_sec / span).clamp(0.0, 1.0) as f32;
-            let rem = (intro_exit - playhead_sec).max(0.0) as f32;
+            interlude_prog = (line_playhead_sec / span).clamp(0.0, 1.0) as f32;
+            let rem = (intro_exit - line_playhead_sec).max(0.0) as f32;
             interlude_env = if rem < 0.35 {
                 (rem / 0.35).clamp(0.0, 1.0)
             } else {
                 1.0
             };
         } else {
-            // Locate gap purely from monotonic line intervals `(line[k].end_sec .. line[k+1].start_sec)`
+            // Locate gap from monotonic vocal intervals covering BOTH main and attached `x-bg` vocals
+            // so a >= 7.0s interlude countdown never interrupts a trailing OR lead-in background vocal!
+            let mut max_prev_end = 0.0f64;
             for k in 0..lyrics.lines.len().saturating_sub(1) {
-                let prev_end = lyrics.lines[k].end_sec;
-                let next_start = lyrics.lines[k + 1].start_sec;
+                max_prev_end = max_prev_end.max(lyrics.lines[k].vocal_end_sec());
+                let prev_end = max_prev_end;
+                let next_start = lyrics.lines[k + 1].vocal_start_sec();
                 let gap = next_start - prev_end;
                 if gap < Self::INTERLUDE_MIN_SEC {
                     continue;
@@ -1082,13 +1209,14 @@ impl LyricsAnimator {
                 } else {
                     next_start - 0.55
                 };
-                if playhead_sec >= enter_t && playhead_sec < exit_t {
+                if line_playhead_sec >= enter_t && line_playhead_sec < exit_t {
                     interlude_vis = true;
                     interlude_after = Some(k);
                     let eff_span = (exit_t - prev_end).max(0.1);
-                    interlude_prog = ((playhead_sec - prev_end) / eff_span).clamp(0.0, 1.0) as f32;
-                    let into = (playhead_sec - prev_end) as f32;
-                    let rem = (exit_t - playhead_sec).max(0.0) as f32;
+                    interlude_prog =
+                        ((line_playhead_sec - prev_end) / eff_span).clamp(0.0, 1.0) as f32;
+                    let into = (line_playhead_sec - prev_end) as f32;
+                    let rem = (exit_t - line_playhead_sec).max(0.0) as f32;
                     interlude_env = (into / 0.42).min(rem / 0.35).clamp(0.0, 1.0);
                     break;
                 }
@@ -1113,42 +1241,55 @@ impl LyricsAnimator {
         };
         self.interlude_height_spring.step(dt_sec);
 
-        // 2. Find up to `Specs.maxSelectedLines = 2` active lines:
+        // 2. Find up to `Specs.maxSelectedLines = 2` active lines (extending across attached `x-bg`
+        //    background vocals so a trailing secondary vocal never blurs out when main finishes!):
         //    CRITICAL (`0x32271f: subsd 0.5`): `Specs.maxEndTimeOffset = 0.50` is SUBTRACTED from
         //    an overlapping line's `end_sec` for early handoff — NEVER added past `next_line.start_sec`!
         let mut active_1: Option<usize> = None;
         let mut active_2: Option<usize> = None;
         for (i, line) in lyrics.lines.iter().enumerate() {
-            if t_line < line.start_sec {
-                break;
+            let line_start = line.vocal_start_sec();
+            if t_line < line_start {
+                if line.start_sec > t_line + 10.0 {
+                    break;
+                }
+                continue;
             }
-            let next_start_opt = lyrics.lines.get(i + 1).map(|n| n.start_sec);
+            let line_end = line.vocal_end_sec();
+            let next_start_opt = lyrics.lines.get(i + 1).map(|n| n.vocal_start_sec());
             let effective_end = match next_start_opt {
-                Some(ns) if line.end_sec <= ns + 0.05 => {
-                    let gap = ns - line.end_sec;
-                    if gap < Self::INTERLUDE_MIN_SEC {
-                        // Brief afterglow up to `line.end_sec + 0.32` (never past `ns`), then smoothly
-                        // hand off to `line[i+1]` for `[handoff_t .. ns)` so `<7s` gaps never flash blurry!
-                        (line.end_sec + 0.32).min(ns)
-                    } else {
-                        (line.end_sec + 0.32).min(ns)
-                    }
+                Some(ns) if line_end <= ns + 0.05 => {
+                    // Brief afterglow up to `line_end + 0.32` (never past `ns`), then smoothly
+                    // hand off to `line[i+1]` for `[handoff_t .. ns)` so `<7s` gaps never flash blurry!
+                    (line_end + 0.32).min(ns)
                 }
                 Some(ns) => {
-                    // Genuine overlapping duet (`line.end_sec > ns + 0.05`): allow early release up to
-                    // `MAX_END_TIME_OFFSET_SEC` before `line.end_sec` once a 3rd line also enters,
-                    // and never hold past `line.end_sec`.
+                    // Genuine overlapping duet / trailing `x-bg` (`line_end > ns + 0.05`): allow early
+                    // release up to `MAX_END_TIME_OFFSET_SEC` before `line_end` once a 3rd line also enters,
+                    // while NEVER cutting off an actively singing attached background vocal early!
                     let third_entered = lyrics
                         .lines
                         .get(i + 2)
-                        .is_some_and(|l3| t_line >= l3.start_sec);
+                        .is_some_and(|l3| t_line >= l3.vocal_start_sec());
                     if third_entered {
-                        (line.end_sec - Self::MAX_END_TIME_OFFSET_SEC).max(ns)
+                        let bg_hold_end = line
+                            .bg_time_range()
+                            .map(|(_, be)| be)
+                            .unwrap_or_else(|| {
+                                if line.bg_text.is_some() && line_end > line.main_end_sec() + 0.05 {
+                                    line_end
+                                } else {
+                                    f64::NEG_INFINITY
+                                }
+                            });
+                        (line_end - Self::MAX_END_TIME_OFFSET_SEC)
+                            .max(ns)
+                            .max(bg_hold_end)
                     } else {
-                        line.end_sec
+                        line_end
                     }
                 }
-                None => line.end_sec + 0.85,
+                None => line_end + 0.85,
             };
 
             if t_line < effective_end {
@@ -1169,12 +1310,14 @@ impl LyricsAnimator {
             if t_line < first_start {
                 active_1 = Some(0);
             } else {
+                let mut max_prev_end = 0.0f64;
                 for k in 0..lyrics.lines.len().saturating_sub(1) {
-                    let prev_end = lyrics.lines[k].end_sec;
-                    let next_start = lyrics.lines[k + 1].start_sec;
+                    max_prev_end = max_prev_end.max(lyrics.lines[k].vocal_end_sec());
+                    let prev_end = max_prev_end;
+                    let next_start = lyrics.lines[k + 1].vocal_start_sec();
                     if t_line >= prev_end && t_line < next_start {
                         let gap = next_start - prev_end;
-                        if gap < Self::INTERLUDE_MIN_SEC || playhead_sec >= next_start - 0.45 {
+                        if gap < Self::INTERLUDE_MIN_SEC || line_playhead_sec >= next_start - 0.45 {
                             active_1 = Some(k + 1);
                         }
                         break;
@@ -1190,8 +1333,9 @@ impl LyricsAnimator {
                 Some(i) => (i + 1).min(lyrics.lines.len() - 1),
             }
         } else if let (Some(i1), Some(i2)) = (active_1, active_2) {
-            // In overlapping duets, advance scroll anchor to `i2` once `i1` enters its final `0.50s` (`subsd 0.5`)
-            if t_line >= (lyrics.lines[i1].end_sec - Self::MAX_END_TIME_OFFSET_SEC) {
+            // In overlapping duets or trailing `x-bg`, advance scroll anchor to `i2` once `i1`'s MAIN
+            // vocal enters its final `0.50s` (`subsd 0.5`), keeping `i1` visible & unblurred above `i2`!
+            if t_line >= (lyrics.lines[i1].main_end_sec() - Self::MAX_END_TIME_OFFSET_SEC) {
                 i2
             } else {
                 i1
@@ -1211,8 +1355,8 @@ impl LyricsAnimator {
             last_past.unwrap_or(0)
         };
 
-        let scroll_ref_idx = active_1.unwrap_or(anchor_idx);
-        let line_changed = self.primary_active_idx != active_1;
+        let scroll_ref_idx = anchor_idx;
+        let line_changed = self.layout_initialized && self.last_anchor_idx != anchor_idx;
         self.primary_active_idx = active_1;
         self.secondary_active_idx = active_2;
         self.last_anchor_idx = anchor_idx;
@@ -1272,11 +1416,14 @@ impl LyricsAnimator {
                 st.y_spring.target = st.pending_target_y;
             }
 
-            let is_sel = !interlude_vis && (active_1 == Some(i) || active_2 == Some(i));
+            let line = &lyrics.lines[i];
+            let bg_active = !interlude_vis && line.is_bg_active_at(t_line);
+            let is_sel =
+                !interlude_vis && (active_1 == Some(i) || active_2 == Some(i) || bg_active);
             st.active_blend.target = if is_sel { 1.0 } else { 0.0 };
             st.scale_spring.target = if is_sel { 1.0 } else { Self::DESELECTED_SCALE };
 
-            // Optical depth-of-field blur target (0.0 when selected, hovered, or manually scrolling)
+            // Optical depth-of-field blur target (0.0 when selected, bg-active, hovered, or manually scrolling)
             let dist = (i as isize - anchor_idx as isize).unsigned_abs();
             let is_hov = self.hovered_line == Some(i);
             let target_sigma = if is_sel || is_hov || self.user_scroll_until.is_some() {
@@ -1302,7 +1449,6 @@ impl LyricsAnimator {
             st.active_blend.step(dt_sec);
             st.blur_spring.step(dt_sec);
 
-            let line = &lyrics.lines[i];
             // Unified +0.10s word time (`synced_playhead + 0.10`, identical to sweep!) with per-line `<0.50s` monotonic clamp
             let t_word = if is_sel {
                 let raw_tw = playhead_sec + Self::SWEEP_HEADSTART_SEC;
@@ -1310,7 +1456,7 @@ impl LyricsAnimator {
                 st.max_word_t = clamped;
                 clamped
             } else {
-                if playhead_sec + 0.50 < line.start_sec {
+                if playhead_sec + 0.80 < line.vocal_start_sec() {
                     st.max_word_t = -1.0;
                 }
                 playhead_sec + Self::SWEEP_HEADSTART_SEC
@@ -1320,7 +1466,8 @@ impl LyricsAnimator {
             // settling back to 0.0 (skips 98%+ of idle offscreen lines in O(1)!).
             if is_sel || st.has_active_lifts {
                 let lift_dt = if is_sel { dt_sec } else { (dt_sec * 2.5).min(0.05) };
-                let mut any_lift_active = is_sel && line.has_word_sync;
+                let mut any_lift_active =
+                    is_sel && (line.has_word_sync || !line.bg_syllables.is_empty());
 
                 let lift_scale = self.lift_distance_scale.clamp(0.0, 1.0);
                 let syl_lift_px = Self::SYLLABLE_LIFT_PX * lift_scale;
@@ -1352,7 +1499,7 @@ impl LyricsAnimator {
                         vec![Spring1D::syllable_lift(0.0); line.bg_syllables.len()];
                 }
                 for (b_idx, bsyl) in line.bg_syllables.iter().enumerate() {
-                    let lift_target = if is_sel && line.has_word_sync && t_word >= bsyl.start_sec {
+                    let lift_target = if is_sel && t_word >= bsyl.start_sec {
                         -(syl_lift_px * 0.8)
                     } else {
                         0.0
@@ -1402,7 +1549,7 @@ impl LyricsAnimator {
                     st.bg_char_lifts = vec![Spring1D::char_lift(0.0); active_bg_units.len()];
                 }
                 for (bc_idx, bcu) in active_bg_units.iter().enumerate() {
-                    let lift_target = if is_sel && line.has_word_sync && t_word > bcu.start_sec {
+                    let lift_target = if is_sel && t_word > bcu.start_sec {
                         let ramp = (bcu.end_sec - bcu.start_sec).clamp(0.035, 0.065);
                         let u = ((t_word - bcu.start_sec) / ramp).clamp(0.0, 1.0) as f32;
                         -(char_lift_dist * 0.80) * (u * u * (3.0 - 2.0 * u))
@@ -2234,7 +2381,9 @@ fn strip_ttml_aux_role_spans(fragment: &str) -> String {
             break;
         };
         let head = &fragment[open_idx..open_idx + rel_gt + 1];
-        let role = extract_xml_attr(head, "ttm:role").unwrap_or("");
+        let role = extract_xml_attr(head, "ttm:role")
+            .or_else(|| extract_xml_attr(head, "role"))
+            .unwrap_or("");
         if role == "x-translation" || role == "x-roman" {
             if head.ends_with("/>") {
                 cursor = open_idx + rel_gt + 1;
@@ -2414,7 +2563,9 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
 
         let mut inline_translation: Option<String> = None;
         let mut bg_syllables: Vec<LyricSyllable> = Vec::new();
-        let mut bg_text_opt: Option<String> = None;
+        let mut bg_open_end_indices: Vec<usize> = Vec::new();
+        let mut bg_untimed_parts: Vec<String> = Vec::new();
+        let mut bg_explicit_end: Option<f64> = None;
 
         // Extract nested `<span ttm:role="x-translation">`, `<span ttm:role="x-bg">`, and strip `<span ttm:role="x-roman">`,
         // while tracking outer emphasis stack so `<span tts:fontWeight="bold"><span ttm:role="x-bg">...</span></span>` inherits too!
@@ -2441,7 +2592,9 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                 continue;
             }
             if is_ttml_span_open_tag(head) {
-                let role = extract_xml_attr(head, "ttm:role").unwrap_or("");
+                let role = extract_xml_attr(head, "ttm:role")
+                    .or_else(|| extract_xml_attr(head, "role"))
+                    .unwrap_or("");
                 let self_close = is_self_closing_xml_tag(head);
                 if role == "x-translation" || role == "x-bg" || role == "x-roman" {
                     if self_close {
@@ -2489,26 +2642,60 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                         let inherited_bg_emph = p_outer_emph
                             || outer_emph_stack.last().copied().unwrap_or(false)
                             || attrs_have_explicit_emphasis(head, &emph_style_ids);
+                        let bg_tag_begin =
+                            extract_xml_attr(head, "begin").and_then(parse_timestamp_str);
+                        let bg_tag_dur =
+                            extract_xml_attr(head, "dur").and_then(parse_timestamp_str);
+                        let bg_tag_end = extract_xml_attr(head, "end")
+                            .and_then(parse_timestamp_str)
+                            .or_else(|| bg_tag_begin.zip(bg_tag_dur).map(|(b, d)| b + d));
+                        if let Some(te) = bg_tag_end {
+                            bg_explicit_end =
+                                Some(bg_explicit_end.map_or(te, |prev| prev.max(te)));
+                        }
                         let bg_vocal_only = strip_ttml_aux_role_spans(inner);
                         let mut bg_syls = parse_ttml_inline_spans_ex(
                             &bg_vocal_only,
                             inherited_bg_emph,
                             &emph_style_ids,
                         );
-                        let mut bg_str = String::new();
-                        if !bg_syls.is_empty() {
-                            mark_ttml_melisma_explicit_emphasis(&mut bg_syls);
-                            recompute_utf16_offsets(&mut bg_str, &mut bg_syls);
-                            let trimmed = bg_str.trim();
-                            if !trimmed.is_empty() {
-                                bg_text_opt = Some(trimmed.to_string());
-                                bg_syllables = bg_syls;
-                            }
-                        } else {
+                        if bg_syls.is_empty() {
                             let raw_bg = strip_all_xml_tags(&bg_vocal_only).trim().to_string();
                             if !raw_bg.is_empty() {
-                                bg_text_opt = Some(raw_bg);
+                                if let Some(b) = bg_tag_begin {
+                                    let e = match bg_tag_end {
+                                        Some(te) => te.max(b + 0.05),
+                                        None => {
+                                            // Defer `p_end` fallback until after `<p>`-relative
+                                            // normalization so relative `begin` never mixes with
+                                            // absolute `p_end`.
+                                            bg_open_end_indices.push(bg_syllables.len());
+                                            b + 0.05
+                                        }
+                                    };
+                                    bg_syls.push(LyricSyllable {
+                                        text: raw_bg,
+                                        start_sec: b,
+                                        end_sec: e,
+                                        utf16_start: 0,
+                                        utf16_len: 0,
+                                        is_sustained: inherited_bg_emph,
+                                        is_explicit_emphasis: inherited_bg_emph,
+                                    });
+                                } else {
+                                    bg_untimed_parts.push(raw_bg);
+                                }
                             }
+                        }
+                        if !bg_syls.is_empty() {
+                            if let Some(prev_last) = bg_syllables.last_mut() {
+                                let needs_sp = !prev_last.text.ends_with(char::is_whitespace)
+                                    && !bg_syls[0].text.starts_with(char::is_whitespace);
+                                if needs_sp {
+                                    prev_last.text.push(' ');
+                                }
+                            }
+                            bg_syllables.extend(bg_syls);
                         }
                     }
                     cursor = scan;
@@ -2535,14 +2722,53 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                 let last_e = syllables.last().map(|s| s.end_sec).unwrap_or(first_s);
                 let p_span = p_end.map(|pe| (pe - pb).max(0.5)).unwrap_or(15.0);
                 if first_s + 0.5 < pb && last_e <= p_span + 0.5 {
+                    let main_span = p_end
+                        .map(|pe| (pe - pb).max(0.5))
+                        .unwrap_or_else(|| last_e.max(0.5));
+                    let bg_rel_cap = (main_span + 10.0).max(15.5);
                     for s in &mut syllables {
                         s.start_sec += pb;
                         s.end_sec += pb;
                     }
-                    for bs in &mut bg_syllables {
-                        if bs.start_sec + 0.5 < pb && bs.end_sec <= p_span + 0.5 {
+                    // Decide `<p>`-relative shifting for `bg_syllables` atomically as a group so
+                    // small `p_begin` never splits a multi-syllable `x-bg` phrase or misses
+                    // relative `x-bg` starting past `p_begin`, while already-absolute `x-bg` is
+                    // never double-shifted.
+                    let bg_should_shift = if bg_syllables.is_empty() {
+                        false
+                    } else {
+                        let bg_min_s = bg_syllables
+                            .iter()
+                            .map(|bs| bs.start_sec)
+                            .fold(f64::INFINITY, f64::min);
+                        let bg_max_e = bg_syllables
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, bs)| {
+                                if bg_open_end_indices.contains(&idx) {
+                                    bs.start_sec
+                                } else {
+                                    bs.end_sec
+                                }
+                            })
+                            .fold(0.0f64, f64::max);
+                        bg_max_e <= bg_rel_cap
+                            && (bg_min_s + 0.5 < pb || bg_min_s <= main_span + 0.5)
+                    };
+                    if bg_should_shift {
+                        for bs in &mut bg_syllables {
                             bs.start_sec += pb;
                             bs.end_sec += pb;
+                        }
+                    }
+                    if let Some(be) = bg_explicit_end.as_mut() {
+                        let shift_be = if bg_syllables.is_empty() {
+                            *be <= bg_rel_cap && (*be < pb || pb <= main_span + 2.0)
+                        } else {
+                            bg_should_shift && *be <= bg_rel_cap
+                        };
+                        if shift_be {
+                            *be += pb;
                         }
                     }
                 }
@@ -2550,12 +2776,62 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             any_word_sync = true;
         }
 
+        for idx in bg_open_end_indices {
+            if let Some(bs) = bg_syllables.get_mut(idx) {
+                bs.end_sec = p_end
+                    .unwrap_or(bs.start_sec + 2.0)
+                    .max(bs.start_sec + 0.05);
+            }
+        }
+
+        // Finalize attached background vocals (`x-bg`) after timestamp normalization so UTF-16
+        // offsets and `bg_text` remain 100% aligned even across multiple `x-bg` blocks!
+        let mut bg_text_opt: Option<String> = None;
+        if !bg_syllables.is_empty() {
+            while bg_syllables.first().is_some_and(|s| s.text.trim().is_empty()) {
+                bg_syllables.remove(0);
+            }
+            while bg_syllables.last().is_some_and(|s| s.text.trim().is_empty()) {
+                bg_syllables.pop();
+            }
+            if let Some(first_bg) = bg_syllables.first_mut() {
+                first_bg.text = first_bg.text.trim_start().to_string();
+            }
+            if let Some(last_bg) = bg_syllables.last_mut() {
+                last_bg.text = last_bg.text.trim_end().to_string();
+            }
+            if !bg_syllables.is_empty() {
+                mark_ttml_melisma_explicit_emphasis(&mut bg_syllables);
+                let mut bg_str = String::new();
+                recompute_utf16_offsets(&mut bg_str, &mut bg_syllables);
+                if !bg_str.trim().is_empty() {
+                    bg_text_opt = Some(bg_str);
+                } else {
+                    bg_syllables.clear();
+                }
+            }
+        } else if !bg_untimed_parts.is_empty() {
+            let joined = bg_untimed_parts.join(" ");
+            if !joined.trim().is_empty() {
+                bg_text_opt = Some(joined);
+            }
+        }
+
+        let bg_max_end = bg_syllables
+            .iter()
+            .filter(|s| s.end_sec.is_finite())
+            .map(|s| s.end_sec)
+            .chain(bg_explicit_end.into_iter().filter(|v| v.is_finite()))
+            .reduce(f64::max);
+
         let mut main_text = String::new();
         let (start_sec, end_sec) = if has_word {
             mark_ttml_melisma_explicit_emphasis(&mut syllables);
             recompute_utf16_offsets(&mut main_text, &mut syllables);
             let s0 = p_begin.unwrap_or_else(|| syllables.first().map(|s| s.start_sec).unwrap_or(0.0));
-            let s1 = p_end.unwrap_or_else(|| syllables.last().map(|s| s.end_sec).unwrap_or(s0 + 3.0));
+            let main_last_end = syllables.last().map(|s| s.end_sec).unwrap_or(s0 + 3.0);
+            let s1_base = p_end.map(|pe| pe.max(main_last_end)).unwrap_or(main_last_end);
+            let s1 = bg_max_end.map_or(s1_base, |be| s1_base.max(be));
             (s0, s1.max(s0 + 0.1))
         } else {
             main_text = strip_all_xml_tags(&p_body).trim().to_string();
@@ -2563,7 +2839,8 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                 Some(v) => v,
                 None => continue,
             };
-            let s1 = p_end.unwrap_or(s0 + 4.0).max(s0 + 0.25);
+            let s1_base = p_end.unwrap_or(s0 + 4.0).max(s0 + 0.25);
+            let s1 = bg_max_end.map_or(s1_base, |be| s1_base.max(be));
             (s0, s1)
         };
 
@@ -2616,12 +2893,16 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Cap line-only TTML `end_sec` cleanly when no explicit `end` was authored
+    // Cap line-only TTML `end_sec` cleanly when no explicit `end` was authored (never truncating timed `x-bg`!)
     for i in 0..lines.len().saturating_sub(1) {
         if !lines[i].has_word_sync {
             let ns = lines[i + 1].start_sec;
+            let bg_floor = lines[i]
+                .bg_time_range()
+                .map(|(_, e)| e)
+                .unwrap_or(lines[i].start_sec + 0.25);
             if lines[i].end_sec > ns {
-                lines[i].end_sec = ns.max(lines[i].start_sec + 0.25);
+                lines[i].end_sec = ns.max(lines[i].start_sec + 0.25).max(bg_floor);
             }
         }
     }
@@ -2823,7 +3104,9 @@ fn parse_ttml_inline_spans_ex(
             let attrs_end = tag.len().saturating_sub(1);
             let attrs = &tag[5..attrs_end];
             let parent_skip = stack.last().is_some_and(|f| f.skip_subtree);
-            let role = extract_xml_attr(attrs, "ttm:role").unwrap_or("");
+            let role = extract_xml_attr(attrs, "ttm:role")
+                .or_else(|| extract_xml_attr(attrs, "role"))
+                .unwrap_or("");
             let skip_subtree =
                 parent_skip || role == "x-translation" || role == "x-bg" || role == "x-roman";
             let parent_emph = stack.last().map(|f| f.emph).unwrap_or(inherited_emph);
@@ -4812,5 +5095,609 @@ mod local_and_bili_lyrics_tests {
         assert!(is_non_music_bili_audio("科技播客 Vol.42", ""));
         assert!(!is_non_music_bili_audio("晴天", "周杰伦音乐合集"));
         assert!(!is_non_music_bili_audio("稻香 (4K Hi-Res)", "音乐区热门"));
+    }
+}
+
+#[cfg(test)]
+mod bg_vocal_blur_regression_tests {
+    use super::*;
+
+    #[test]
+    fn ttml_bg_vocal_extends_end_sec_and_stays_unblurred_after_main_finishes() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:11.500">Main</span> <span begin="00:11.500" end="00:13.000">vocal</span>
+                <span ttm:role="x-bg"><span begin="00:12.500" end="00:14.200">(echo</span> <span begin="00:14.200" end="00:16.000">part)</span></span>
+              </p>
+              <p begin="00:13.500" end="00:17.000">
+                <span begin="00:13.500" end="00:15.200">Next</span> <span begin="00:15.200" end="00:17.000">main line</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "Apple Music TTML").expect("parse ttml");
+        assert_eq!(parsed.lines.len(), 2);
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.text, "Main vocal");
+        assert_eq!(l0.bg_text.as_deref(), Some("(echo part)"));
+        assert!((l0.start_sec - 10.0).abs() < 1e-6);
+        assert!(
+            (l0.main_end_sec() - 13.0).abs() < 1e-6,
+            "main_end_sec must stay at 13.0s, got {}",
+            l0.main_end_sec()
+        );
+        assert!(
+            (l0.vocal_end_sec() - 16.0).abs() < 1e-6 && (l0.end_sec - 16.0).abs() < 1e-6,
+            "attached x-bg ending at 16.0s must extend line vocal_end_sec/end_sec to 16.0s (end={}, vocal_end={})",
+            l0.end_sec,
+            l0.vocal_end_sec()
+        );
+        assert_eq!(l0.bg_time_range(), Some((12.5, 16.0)));
+        assert!(l0.is_bg_active_at(14.5));
+        assert!(!l0.is_bg_active_at(16.5));
+
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:bg_blur", &parsed);
+
+        // Simulate smooth playback from 10.5s -> 14.5s (main ends at 13.0s, next main starts at 13.5s, bg sings until 16.0s)
+        let mut t = 10.5;
+        while t <= 14.501 {
+            anim.step(&parsed, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        assert!(
+            anim.is_line_selected(0),
+            "Line 0 must remain active at t=14.5s while its attached bg vocal is still singing (12.5..16.0s)"
+        );
+        assert_eq!(
+            anim.line_states[0].blur_spring.target, 0.0,
+            "Line 0 blur target must remain 0.0 at t=14.5s"
+        );
+        assert!(
+            anim.line_states[0].blur_spring.value <= 1e-3,
+            "Line 0 must remain completely unblurred at t=14.5s, got {}",
+            anim.line_states[0].blur_spring.value
+        );
+        assert!(
+            anim.line_states[0].active_blend.value > 0.95,
+            "Line 0 active_blend must remain bright at t=14.5s, got {}",
+            anim.line_states[0].active_blend.value
+        );
+        assert!(
+            anim.line_states[0]
+                .bg_char_lifts
+                .iter()
+                .any(|sp| sp.value < -0.5),
+            "Line 0 bg vocal units must actively lift while singing at t=14.5s"
+        );
+        // Progressive word-by-word highlight on bg units at t_sweep = 14.6s
+        let bg_units = l0.bg_units_for_mode(true);
+        assert_eq!(bg_units.len(), 2);
+        assert!(bg_units[0].sweep_progress(14.6) >= 0.99);
+        let second_bg_prog = bg_units[1].sweep_progress(14.6);
+        assert!(
+            second_bg_prog > 0.15 && second_bg_prog < 0.85,
+            "second bg word '(part)' must be mid-sweep at 14.6s, got {second_bg_prog}"
+        );
+
+        // Next main line (Line 1) is simultaneously active & owns the focal scroll anchor
+        assert!(anim.is_line_selected(1));
+        assert_eq!(anim.primary_active_idx, Some(0));
+        assert_eq!(anim.anchor_idx(), 1);
+        assert_eq!(anim.line_states[1].blur_spring.target, 0.0);
+
+        // Frame-1 / resize height backfill during trailing x-bg handoff must snap to `anchor_idx` (Line 1),
+        // NOT bounce back to `primary_active_idx` (Line 0)!
+        anim.line_states[0].measured_height = 110.0;
+        anim.line_states[1].measured_height = 68.0;
+        anim.snap_y_layout_to_measured_heights(760.0);
+        let expected_focal_y = (760.0_f32 * 0.24).clamp(68.0, 380.0);
+        assert!(
+            (anim.line_states[1].y_spring.value - expected_focal_y).abs() < 0.5,
+            "snap_y_layout_to_measured_heights must anchor Line 1 at focal_y={expected_focal_y}, got {}",
+            anim.line_states[1].y_spring.value
+        );
+        assert!(
+            anim.line_states[0].y_spring.value < anim.line_states[1].y_spring.value,
+            "Line 0 must remain stacked cleanly above anchored Line 1 after height snap"
+        );
+
+        // Advance past bg_end (16.0s) to t=16.5s -> Line 0 must cleanly transition to normal past-line blur/dim!
+        while t <= 16.501 {
+            anim.step(&parsed, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        assert!(
+            !anim.is_line_selected(0),
+            "Line 0 must deselect once its bg vocal finishes at 16.0s"
+        );
+        assert_eq!(anim.line_states[0].active_blend.target, 0.0);
+        assert!(
+            anim.line_states[0].blur_spring.target >= 1.5,
+            "Line 0 must transition to normal past-line depth-of-field blur after 16.0s (got target={})",
+            anim.line_states[0].blur_spring.target
+        );
+        assert!(
+            anim.line_states[0].blur_spring.value > 1.0,
+            "Line 0 blur_spring should smoothly ramp up by t=16.5s (got value={})",
+            anim.line_states[0].blur_spring.value
+        );
+        assert!(anim.is_line_selected(1));
+    }
+
+    #[test]
+    fn bg_vocal_stays_unblurred_under_three_way_overlap_and_legacy_unextended_end_sec() {
+        // Construct a 3-line track where Line 0 has RAW `end_sec = 13.0` (simulating legacy cache or
+        // external construction without parser extension), bg vocal `12.5..16.0`, Line 1 `13.5..15.6`,
+        // and Line 2 `15.0..18.0` so all three overlap at t=15.2s!
+        let main0_syls = vec![LyricSyllable {
+            text: "Main zero".to_string(),
+            start_sec: 10.0,
+            end_sec: 13.0,
+            utf16_start: 0,
+            utf16_len: 9,
+            is_sustained: false,
+            is_explicit_emphasis: false,
+        }];
+        let bg0_syls = vec![
+            LyricSyllable {
+                text: "(hold ".to_string(),
+                start_sec: 12.5,
+                end_sec: 14.3,
+                utf16_start: 0,
+                utf16_len: 6,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            },
+            LyricSyllable {
+                text: "on)".to_string(),
+                start_sec: 14.3,
+                end_sec: 16.0,
+                utf16_start: 6,
+                utf16_len: 3,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            },
+        ];
+        let mk_simple = |txt: &str, s: f64, e: f64| {
+            let syls = vec![LyricSyllable {
+                text: txt.to_string(),
+                start_sec: s,
+                end_sec: e,
+                utf16_start: 0,
+                utf16_len: txt.encode_utf16().count() as u32,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            }];
+            let wc = build_word_cjk_units_from_syllables(&syls);
+            let ch = build_char_units_from_syllables(&syls);
+            LyricLine {
+                start_sec: s,
+                end_sec: e,
+                text: txt.to_string(),
+                syllables: syls,
+                word_cjk_units: wc,
+                char_units: ch,
+                has_word_sync: true,
+                bg_text: None,
+                bg_syllables: Vec::new(),
+                bg_word_cjk_units: Vec::new(),
+                bg_char_units: Vec::new(),
+                translation: None,
+                is_duet_secondary: false,
+                is_rtl: false,
+            }
+        };
+        let l0 = LyricLine {
+            start_sec: 10.0,
+            end_sec: 13.0, // intentionally NOT extended!
+            text: "Main zero".to_string(),
+            word_cjk_units: build_word_cjk_units_from_syllables(&main0_syls),
+            char_units: build_char_units_from_syllables(&main0_syls),
+            syllables: main0_syls,
+            has_word_sync: true,
+            bg_text: Some("(hold on)".to_string()),
+            bg_word_cjk_units: build_word_cjk_units_from_syllables(&bg0_syls),
+            bg_char_units: build_char_units_from_syllables(&bg0_syls),
+            bg_syllables: bg0_syls,
+            translation: None,
+            is_duet_secondary: false,
+            is_rtl: false,
+        };
+        let lyrics = ParsedLyrics {
+            source_name: "Legacy Cache TTML".to_string(),
+            is_syllable_synced: true,
+            lines: vec![
+                l0,
+                mk_simple("Overlap one", 13.5, 15.6),
+                mk_simple("Overlap two", 15.0, 18.0),
+            ],
+            songwriters: Vec::new(),
+        };
+
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:bg_3way", &lyrics);
+        let mut t = 11.0;
+        while t <= 15.201 {
+            anim.step(&lyrics, t, 760.0, 1.0 / 60.0);
+            if t >= 13.0 {
+                assert!(
+                    anim.is_line_selected(0) && anim.line_states[0].blur_spring.target == 0.0,
+                    "Line 0 must never blur while bg vocal sings at t={t:.2}s"
+                );
+            }
+            t += 1.0 / 60.0;
+        }
+        // At t=15.2s, all 3 lines overlap: Line 0 STILL stays active & sharp (blur == 0.0)!
+        assert!(anim.line_states[0].blur_spring.value <= 1e-3);
+        assert!(anim.is_line_selected(1));
+        assert!(anim.is_line_selected(2));
+
+        // Once bg vocal ends (t=16.5s), Line 0 blurs cleanly!
+        while t <= 16.501 {
+            anim.step(&lyrics, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        assert!(!anim.is_line_selected(0));
+        assert!(anim.line_states[0].blur_spring.target > 1.5);
+        assert!(anim.line_states[0].blur_spring.value > 1.0);
+    }
+
+    #[test]
+    fn ttml_direct_timed_xbg_multiple_xbg_and_relative_bg_timestamps() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Direct bg</span>
+                <span ttm:role="x-bg" begin="00:12.500" end="00:16.000">(direct echo)</span>
+              </p>
+              <p begin="00:20.000" end="00:23.000">
+                <span begin="00:00.000" end="00:03.000">Relative main</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:02.500" end="00:04.000">(first</span>
+                </span>
+                <span ttm:role="x-bg">
+                  <span begin="00:04.200" end="00:06.000">second)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml variants");
+        assert_eq!(parsed.lines.len(), 2);
+
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.bg_text.as_deref(), Some("(direct echo)"));
+        assert_eq!(l0.bg_time_range(), Some((12.5, 16.0)));
+        assert!((l0.end_sec - 16.0).abs() < 1e-6);
+        assert!((l0.main_end_sec() - 13.0).abs() < 1e-6);
+
+        let l1 = &parsed.lines[1];
+        assert_eq!(l1.bg_text.as_deref(), Some("(first second)"));
+        assert_eq!(l1.bg_time_range(), Some((22.5, 26.0)));
+        assert!((l1.end_sec - 26.0).abs() < 1e-6);
+        assert!((l1.main_end_sec() - 23.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bg_vocal_prevents_premature_interlude_and_preserves_click_to_seek_and_single_part_blur() {
+        // 1. Gap from main_end (13.0) to Line 1 (21.0) is 8.0s >= 7.0s, but bg sings until 16.0s
+        //    so real vocal gap is 5.0s < 7.0s -> interlude dots must NOT interrupt active bg vocal!
+        let gap_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Main before gap</span>
+                <span ttm:role="x-bg"><span begin="00:12.500" end="00:16.000">(long tail)</span></span>
+            </p>
+            <p begin="00:21.000" end="00:24.000">
+                <span begin="00:21.000" end="00:24.000">After short vocal gap</span>
+            </p>
+        </div></body></tt>"#;
+        let p_gap = parse_ttml_lyrics(gap_ttml, "TTML").expect("gap ttml");
+        let mut anim_gap = LyricsAnimator::default();
+        anim_gap.bind_lyrics("test:bg_gap", &p_gap);
+        anim_gap.step(&p_gap, 14.5, 760.0, 1.0 / 60.0);
+        assert!(
+            !anim_gap.interlude.visible,
+            "interlude dots must not interrupt active trailing bg vocal at t=14.5s"
+        );
+        assert!(anim_gap.is_line_selected(0));
+        assert_eq!(anim_gap.line_states[0].blur_spring.value, 0.0);
+
+        // 1b. Lead-in x-bg starting before Line 1's main `start_sec` must exit interlude dots early
+        //     and stay unblurred (not masked by interlude dots using raw `start_sec`)!
+        let leadin_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:04.000">Verse one</span></p>
+            <p begin="00:15.000" end="00:18.000">
+                <span ttm:role="x-bg"><span begin="00:13.200" end="00:14.800">(lead-in bg)</span></span>
+                <span begin="00:15.000" end="00:18.000">Verse two</span>
+            </p>
+        </div></body></tt>"#;
+        let p_lead = parse_ttml_lyrics(leadin_ttml, "TTML").expect("leadin ttml");
+        let mut anim_lead = LyricsAnimator::default();
+        anim_lead.bind_lyrics("test:bg_leadin", &p_lead);
+        anim_lead.step(&p_lead, 8.0, 760.0, 1.0 / 60.0);
+        assert!(anim_lead.interlude.visible, "real 9.2s gap before lead-in bg should show interlude");
+        anim_lead.step(&p_lead, 13.5, 760.0, 1.0 / 60.0);
+        assert!(
+            !anim_lead.interlude.visible,
+            "interlude must exit before lead-in x-bg at t=13.5s (main starts 15.0s, bg starts 13.2s)"
+        );
+        assert!(anim_lead.is_line_selected(1));
+        assert_eq!(anim_lead.line_states[1].blur_spring.target, 0.0);
+
+        // 2. Click-to-seek onto Line 1 (13.5s) while Line 0's bg sings 12.5..16.0s keeps Line 1
+        //    smoothly anchored with ZERO spurious stagger while Line 0's bg stays unblurred!
+        let seek_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Main zero</span>
+                <span ttm:role="x-bg"><span begin="00:12.500" end="00:16.000">(bg zero)</span></span>
+            </p>
+            <p begin="00:13.500" end="00:17.000">
+                <span begin="00:13.500" end="00:17.000">Main one</span>
+            </p>
+            <p begin="00:17.000" end="00:20.000">
+                <span begin="00:17.000" end="00:20.000">Main two</span>
+            </p>
+        </div></body></tt>"#;
+        let p_seek = parse_ttml_lyrics(seek_ttml, "TTML").expect("seek ttml");
+        let mut anim_seek = LyricsAnimator::default();
+        anim_seek.bind_lyrics("test:bg_seek", &p_seek);
+        anim_seek.step(&p_seek, 10.5, 760.0, 1.0 / 60.0);
+        anim_seek.on_user_wheel(-180.0);
+        for _ in 0..10 {
+            anim_seek.step(&p_seek, 10.7, 760.0, 1.0 / 60.0);
+        }
+        anim_seek.commit_line_seek(1);
+        // Simulate seeking to `line[1].start_sec + click_margin - acoustic_lat` (~13.515s)
+        anim_seek.step(&p_seek, 13.515, 760.0, 1.0 / 60.0);
+        assert_eq!(anim_seek.anchor_idx(), 1);
+        assert_eq!(anim_seek.line_states[1].stagger_delay_rem, 0.0);
+        assert!(anim_seek.is_line_selected(1));
+        assert!(anim_seek.is_line_selected(0));
+        assert_eq!(anim_seek.line_states[0].blur_spring.target, 0.0);
+
+        // 3. Normal single-part lines (no bg vocal) still immediately transition to past-line blur!
+        let solo_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+            <p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:04.000">Solo zero</span></p>
+            <p begin="00:04.000" end="00:07.000"><span begin="00:04.000" end="00:07.000">Solo one</span></p>
+        </div></body></tt>"#;
+        let p_solo = parse_ttml_lyrics(solo_ttml, "TTML").expect("solo ttml");
+        let mut anim_solo = LyricsAnimator::default();
+        anim_solo.bind_lyrics("test:solo_blur", &p_solo);
+        anim_solo.step(&p_solo, 2.0, 760.0, 1.0 / 60.0);
+        assert!(anim_solo.is_line_selected(0));
+        for step_i in 0..30 {
+            anim_solo.step(&p_solo, 4.02 + (step_i as f64) * (1.0 / 60.0), 760.0, 1.0 / 60.0);
+        }
+        assert!(!anim_solo.is_line_selected(0));
+        assert!(anim_solo.line_states[0].blur_spring.target >= 1.5);
+        assert!(anim_solo.line_states[0].blur_spring.value > 1.0);
+        assert!(anim_solo.is_line_selected(1));
+    }
+
+    #[test]
+    fn ttml_p_relative_xbg_small_p_begin_shifts_atomically_without_double_shifting_absolute() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:02.000" end="00:05.000">
+                <span begin="00:00.000" end="00:03.000">Early main</span>
+                <span ttm:role="x-bg" end="00:05.000">
+                  <span begin="00:02.500" end="00:05.000">(past pb)</span>
+                </span>
+              </p>
+              <p begin="00:04.000" end="00:07.000">
+                <span begin="00:00.000" end="00:03.000">Main</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:02.500" end="00:04.000">(part</span>
+                  <span begin="00:04.000" end="00:05.500">two)</span>
+                </span>
+              </p>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:00.000" end="00:03.000">Mixed mid</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:12.500" end="00:15.000">(abs within cap)</span>
+                </span>
+              </p>
+              <p begin="00:20.000" end="00:23.000">
+                <span begin="00:00.000" end="00:03.000">Mixed late</span>
+                <span ttm:role="x-bg" begin="00:22.500" end="00:26.000">
+                  <span begin="00:22.500" end="00:26.000">(already abs)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        assert_eq!(parsed.lines.len(), 4);
+
+        // 1. Small p_begin (2.0..5.0) with <p>-relative x-bg starting past p_begin (2.5..5.0)
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.bg_syllables.len(), 1);
+        assert!((l0.bg_syllables[0].start_sec - 4.5).abs() < 1e-6);
+        assert!((l0.bg_syllables[0].end_sec - 7.0).abs() < 1e-6);
+        assert_eq!(l0.bg_time_range(), Some((4.5, 7.0)));
+        assert!((l0.end_sec - 7.0).abs() < 1e-6);
+        assert!((l0.main_end_sec() - 5.0).abs() < 1e-6);
+
+        // 2. Small p_begin (4.0..7.0) with multi-syllable <p>-relative x-bg crossing p_begin
+        let l1 = &parsed.lines[1];
+        assert_eq!(l1.bg_syllables.len(), 2);
+        assert!((l1.bg_syllables[0].start_sec - 6.5).abs() < 1e-6);
+        assert!((l1.bg_syllables[0].end_sec - 8.0).abs() < 1e-6);
+        assert!((l1.bg_syllables[1].start_sec - 8.0).abs() < 1e-6);
+        assert!((l1.bg_syllables[1].end_sec - 9.5).abs() < 1e-6);
+        assert_eq!(l1.bg_time_range(), Some((6.5, 9.5)));
+        assert!((l1.end_sec - 9.5).abs() < 1e-6);
+        assert!((l1.main_end_sec() - 7.0).abs() < 1e-6);
+
+        // 3. Already-absolute x-bg (12.5..15.0) inside <p begin="10.0" end="13.0"> (even though <= bg_rel_cap)
+        let l2 = &parsed.lines[2];
+        assert_eq!(l2.bg_syllables.len(), 1);
+        assert!((l2.bg_syllables[0].start_sec - 12.5).abs() < 1e-6);
+        assert!((l2.bg_syllables[0].end_sec - 15.0).abs() < 1e-6);
+        assert_eq!(l2.bg_time_range(), Some((12.5, 15.0)));
+        assert!((l2.end_sec - 15.0).abs() < 1e-6);
+
+        // 4. Already-absolute x-bg (22.5..26.0) inside <p begin="20.0" end="23.0"> -> NOT double-shifted
+        let l3 = &parsed.lines[3];
+        assert_eq!(l3.bg_syllables.len(), 1);
+        assert!((l3.bg_syllables[0].start_sec - 22.5).abs() < 1e-6);
+        assert!((l3.bg_syllables[0].end_sec - 26.0).abs() < 1e-6);
+        assert_eq!(l3.bg_time_range(), Some((22.5, 26.0)));
+        assert!((l3.end_sec - 26.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ttml_direct_xbg_without_end_or_dur_respects_p_relative_and_absolute_frames() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:02.000" end="00:05.000">
+                <span begin="00:00.000" end="00:03.000">Small rel</span>
+                <span ttm:role="x-bg" begin="00:02.500">(early echo)</span>
+              </p>
+              <p begin="00:20.000" end="00:23.000">
+                <span begin="00:00.000" end="00:03.000">Rel open end</span>
+                <span ttm:role="x-bg" begin="00:02.500">(echo)</span>
+              </p>
+              <p begin="00:30.000" end="00:33.000">
+                <span begin="00:30.000" end="00:33.000">Abs open end</span>
+                <span ttm:role="x-bg" begin="00:32.500">(abs echo)</span>
+              </p>
+              <p begin="00:40.000">
+                <span begin="00:00.000" end="00:03.000">Rel no p end</span>
+                <span ttm:role="x-bg" begin="00:02.500">(tail echo)</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        assert_eq!(parsed.lines.len(), 4);
+
+        // 1. Small p_begin (2.0..5.0) + relative direct x-bg begin=2.5 (no end/dur) -> 4.5..5.0
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.bg_text.as_deref(), Some("(early echo)"));
+        assert_eq!(l0.bg_time_range(), Some((4.5, 5.0)));
+        assert!((l0.end_sec - 5.0).abs() < 1e-6);
+
+        // 2. Large p_begin (20.0..23.0) + relative direct x-bg begin=2.5 (no end/dur) -> 22.5..23.0 (NOT 2.5..23.0)
+        let l1 = &parsed.lines[1];
+        assert_eq!(l1.bg_text.as_deref(), Some("(echo)"));
+        assert_eq!(l1.bg_time_range(), Some((22.5, 23.0)));
+        assert!((l1.end_sec - 23.0).abs() < 1e-6);
+
+        // 3. Absolute p_begin (30.0..33.0) + absolute direct x-bg begin=32.5 (no end/dur) -> 32.5..33.0
+        let l2 = &parsed.lines[2];
+        assert_eq!(l2.bg_text.as_deref(), Some("(abs echo)"));
+        assert_eq!(l2.bg_time_range(), Some((32.5, 33.0)));
+        assert!((l2.end_sec - 33.0).abs() < 1e-6);
+
+        // 4. Relative p_begin (40.0, no p_end) + relative direct x-bg begin=2.5 (no end/dur) -> 42.5..44.5
+        let l3 = &parsed.lines[3];
+        assert_eq!(l3.bg_text.as_deref(), Some("(tail echo)"));
+        assert_eq!(l3.bg_time_range(), Some((42.5, 44.5)));
+        assert!((l3.end_sec - 44.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn animator_step_pause_jitter_preserves_word_clamps_and_anchor_while_explicit_seek_jumps() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml">
+          <body>
+            <div>
+              <p begin="00:05.000" end="00:10.000">
+                <span begin="00:05.000" end="00:07.500">Line</span>
+                <span begin="00:07.500" end="00:10.000">zero</span>
+              </p>
+              <p begin="00:10.000" end="00:15.000">
+                <span begin="00:10.000" end="00:12.500">Line</span>
+                <span begin="00:12.500" end="00:15.000">one</span>
+              </p>
+              <p begin="00:15.000" end="00:20.000">
+                <span begin="00:15.000" end="00:17.500">Line</span>
+                <span begin="00:17.500" end="00:20.000">two</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:pause_jitter", &parsed);
+
+        // Advance cleanly just past line 1 boundary (10.0s; with +0.10s headstart, 9.95 -> t_line=10.05)
+        anim.step(&parsed, 9.0, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 0);
+        anim.step(&parsed, 9.98, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 1);
+        // Settle stagger delays after entering line 1
+        for _ in 0..20 {
+            anim.step(&parsed, 10.02, 760.0, 1.0 / 60.0);
+        }
+        assert_eq!(anim.anchor_idx(), 1);
+        let peak_word_t = anim.line_states[1].max_word_t;
+        assert!(peak_word_t >= 10.10);
+        assert_eq!(anim.line_states[1].stagger_delay_rem, 0.0);
+
+        // 1. Small backward jitter (< 0.25s, e.g. -0.20s crossing line boundary 10.02 -> 9.82):
+        //    MUST produce ZERO word-clamp reset, ZERO anchor_idx backward flip, and ZERO cascade stagger!
+        anim.step(&parsed, 9.82, 760.0, 1.0 / 60.0);
+        assert_eq!(
+            anim.anchor_idx(),
+            1,
+            "Small < 0.25s backward jitter near line boundary must NOT flip anchor_idx backward"
+        );
+        assert!(
+            (anim.line_states[1].max_word_t - peak_word_t).abs() < 1e-6,
+            "Small backward jitter must NOT reset max_word_t"
+        );
+        assert_eq!(
+            anim.line_states[2].stagger_delay_rem, 0.0,
+            "No cascade scroll stagger may trigger on < 0.25s pause jitter"
+        );
+
+        // 2. Mid-line backward jitter up to 0.75s (e.g. 12.50 -> 11.80, drop = 0.70s < 0.80s):
+        //    MUST preserve max_word_t without word-clamp reset!
+        anim.step(&parsed, 12.50, 760.0, 1.0 / 60.0);
+        let mid_word_t = anim.line_states[1].max_word_t;
+        assert!((mid_word_t - 12.60).abs() < 1e-6);
+        anim.step(&parsed, 11.80, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 1);
+        assert!(
+            (anim.line_states[1].max_word_t - mid_word_t).abs() < 1e-6,
+            "Backward jitter < 0.80s must NOT reset max_word_t (got {}, expected {})",
+            anim.line_states[1].max_word_t,
+            mid_word_t
+        );
+
+        // 3. Large backward jump (>= 0.80s, e.g. 12.50 -> 8.50) resets max_word_t and jumps anchor cleanly!
+        anim.step(&parsed, 8.50, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 0);
+        assert!(
+            anim.line_states[1].max_word_t < 0.0,
+            "Large >= 0.80s backward jump must reset stale max_word_t"
+        );
+
+        // 4. Explicit seek via reset_word_clamps() jumps even for a tiny -0.15s backward seek!
+        anim.step(&parsed, 10.02, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 1);
+        anim.reset_word_clamps();
+        anim.step(&parsed, 9.85, 760.0, 1.0 / 60.0);
+        assert_eq!(
+            anim.anchor_idx(),
+            0,
+            "Explicit seek after reset_word_clamps() must jump immediately even for -0.17s"
+        );
     }
 }

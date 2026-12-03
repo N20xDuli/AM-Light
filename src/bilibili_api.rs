@@ -524,13 +524,15 @@ pub fn normalize_bili_cookie(raw: &str) -> String {
         if l.is_empty() {
             continue;
         }
-        let low = l.to_ascii_lowercase();
-        let is_set_cookie = low.starts_with("set-cookie:");
-        if is_set_cookie {
-            l = l[11..].trim();
-        } else if low.starts_with("cookie:") {
-            l = l[7..].trim();
-        }
+        let is_set_cookie = if let Some(rest) = strip_prefix_ignore_ascii_case(l, b"set-cookie:") {
+            l = rest.trim();
+            true
+        } else {
+            if let Some(rest) = strip_prefix_ignore_ascii_case(l, b"cookie:") {
+                l = rest.trim();
+            }
+            false
+        };
 
         // DevTools Application -> Cookies tab-separated row copy
         if l.contains('\t') {
@@ -552,11 +554,10 @@ pub fn normalize_bili_cookie(raw: &str) -> String {
 
         for seg in iter_str.split(';') {
             let mut s = seg.trim();
-            let slow = s.to_ascii_lowercase();
-            if slow.starts_with("set-cookie:") {
-                s = s[11..].trim();
-            } else if slow.starts_with("cookie:") {
-                s = s[7..].trim();
+            if let Some(rest) = strip_prefix_ignore_ascii_case(s, b"set-cookie:") {
+                s = rest.trim();
+            } else if let Some(rest) = strip_prefix_ignore_ascii_case(s, b"cookie:") {
+                s = rest.trim();
             }
             if let Some((k, v)) = s.split_once('=') {
                 let kt = k.trim();
@@ -1886,15 +1887,32 @@ pub async fn search(query: &str, cookie: Option<&str>) -> Result<BiliSearchResul
 // Detail Views: bili-video (分P + 合集 + UP主), bili-fav, bili-up, bili-season, bili-channel
 // ============================================================================
 
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix))
+    {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 fn extract_video_lookup_query(raw_id: &str) -> Result<(String, String), String> {
     let clean = raw_id
         .trim()
         .strip_prefix("bili:")
         .unwrap_or(raw_id.trim());
     let first_part = clean.split(':').next().unwrap_or(clean).trim();
-    if first_part.len() == 12 && first_part[..2].eq_ignore_ascii_case("bv") {
-        let bvid = format!("BV{}", &first_part[2..]);
-        return Ok(("bvid".to_string(), bvid));
+    if first_part.len() == 12 {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(first_part, b"bv") {
+            if rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let bvid = format!("BV{rest}");
+                return Ok(("bvid".to_string(), bvid));
+            }
+        }
     }
     if let Some(rest) = first_part
         .strip_prefix("av")
@@ -2877,8 +2895,16 @@ fn parse_track_id_bvid_cid(track_id: &str) -> Result<(String, Option<u64>), Stri
         .next()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&c| c > 0);
-    let normalized_vid = if first.len() == 12 && first[..2].eq_ignore_ascii_case("bv") {
-        format!("BV{}", &first[2..])
+    let normalized_vid = if first.len() == 12 {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(first, b"bv") {
+            if rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                format!("BV{rest}")
+            } else {
+                first.to_string()
+            }
+        } else {
+            first.to_string()
+        }
     } else {
         first.to_string()
     };
@@ -3312,5 +3338,37 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         assert!(merged.contains("buvid3=TEST-BUVID3-infoc"));
         assert!(merged.contains("buvid4=TEST-BUVID4"));
         assert!(merged.contains("b_nut=1700000000"));
+    }
+
+    #[test]
+    fn video_id_and_track_id_parsers_do_not_panic_on_four_cjk_char_12_byte_strings() {
+        // 4 CJK characters = 12 UTF-8 bytes; byte index 2 falls inside `'中'` (0..3)!
+        let four_cjk = "中文测试";
+        assert_eq!(four_cjk.len(), 12);
+
+        assert!(extract_video_lookup_query(four_cjk).is_err());
+        assert!(extract_video_lookup_query(&format!("bili:{four_cjk}:12345")).is_err());
+
+        let (vid, cid) = parse_track_id_bvid_cid(four_cjk).expect("no slice panic");
+        assert_eq!(vid, four_cjk);
+        assert_eq!(cid, None);
+
+        let (vid2, cid2) = parse_track_id_bvid_cid(&format!("bili:{four_cjk}:98765"))
+            .expect("no slice panic with cid");
+        assert_eq!(vid2, four_cjk);
+        assert_eq!(cid2, Some(98765));
+
+        // Valid lowercase bv IDs still normalize to uppercase BV prefix
+        assert_eq!(
+            extract_video_lookup_query("bili:bv1GJ411x7h7:12345").expect("valid bvid"),
+            ("bvid".to_string(), "BV1GJ411x7h7".to_string())
+        );
+        assert_eq!(
+            parse_track_id_bvid_cid("bili:bv1GJ411x7h7:12345").expect("valid track id"),
+            ("BV1GJ411x7h7".to_string(), Some(12345))
+        );
+
+        // Multi-byte cookie string straddling byte index 7 / 11 must not panic
+        assert_eq!(normalize_bili_cookie("中文测试全部媒体测试=123"), "");
     }
 }
