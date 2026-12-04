@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as StdRead, Write as StdWrite};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -30,7 +31,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::{
+    OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
@@ -241,6 +245,7 @@ struct ResolvedSpotifyMedia {
     track_id: String,
     file_id: String,
     bitrate_bps: u32,
+    has_lower_fallback: bool,
     duration_sec: f64,
     hls: ParsedHlsStream,
     resolved_at: Instant,
@@ -302,6 +307,13 @@ pub fn parse_hls_media_playlist(
     let mut pending_br: Option<String> = None;
     let mut cursor_sec = 0.0f64;
     let mut last_end_by_url: HashMap<String, u64> = HashMap::new();
+    let mut last_end_by_path: HashMap<String, u64> = HashMap::new();
+
+    let url_path_only = |u: &str| -> String {
+        url::Url::parse(u)
+            .map(|p| p.path().to_string())
+            .unwrap_or_else(|_| u.split('?').next().unwrap_or(u).to_string())
+    };
 
     for raw_line in m3u8.lines() {
         let line = raw_line.trim();
@@ -314,6 +326,7 @@ pub fn parse_hls_media_playlist(
                 let br = extract_quoted_attr(rest, "BYTERANGE")
                     .and_then(|s| parse_byte_range_spec(&s, None));
                 if let Some((_, end)) = br {
+                    last_end_by_path.insert(url_path_only(&resolved), end);
                     last_end_by_url.insert(resolved.clone(), end);
                 }
                 init_url = Some(resolved);
@@ -345,11 +358,16 @@ pub fn parse_hls_media_playlist(
             pending_br = Some(rest.trim().to_string());
         } else if !line.starts_with('#') {
             let seg_url = resolve_maybe_relative_url(line, parsed_base.as_ref());
-            let prev_end = last_end_by_url.get(&seg_url).copied();
+            let seg_path = url_path_only(&seg_url);
+            let prev_end = last_end_by_url
+                .get(&seg_url)
+                .copied()
+                .or_else(|| last_end_by_path.get(&seg_path).copied());
             let br = pending_br
                 .take()
                 .and_then(|s| parse_byte_range_spec(&s, prev_end));
             if let Some((_, end)) = br {
+                last_end_by_path.insert(seg_path, end);
                 last_end_by_url.insert(seg_url.clone(), end);
             }
             let dur = pending_dur.take().unwrap_or(5.0);
@@ -383,6 +401,104 @@ fn parse_loose_u32(v: Option<&Value>) -> u32 {
         Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
         Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(0),
         _ => 0,
+    }
+}
+
+fn normalize_candidate_bitrate_bps(entry: &Value) -> u32 {
+    let raw = parse_loose_u32(entry.get("bitrate"));
+    if raw > 1_000 {
+        return raw;
+    }
+    if raw > 0 {
+        return raw.saturating_mul(1_000);
+    }
+    let hint = entry
+        .get("file_type")
+        .or_else(|| entry.get("format"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if hint.contains("256") {
+        256_000
+    } else if hint.contains("128") {
+        128_000
+    } else if hint.contains("96") {
+        96_000
+    } else {
+        0
+    }
+}
+
+/// Selects the optimal Widevine MP4 audio candidate (`(bitrate_bps, file_id, has_lower_fallback)`)
+/// from a Spotify `track-playback/v1/media` manifest object.
+/// - When `allow_high` is true: picks the highest bitrate candidate and reports `has_lower_fallback`
+///   whenever a distinct lower-bitrate stream exists (so Free-tier 403 can seamlessly downgrade).
+/// - When `allow_high` is false: prefers the highest candidate `<= 128_000` bps (e.g. 128k over 96k),
+///   falling back to the lowest available candidate if none are `<= 128_000`.
+pub fn select_mp4_audio_candidate(
+    manifest_obj: &serde_json::Map<String, Value>,
+    allow_high: bool,
+) -> Option<(u32, String, bool)> {
+    let collect_from = |key: &str| -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(arr) = manifest_obj.get(key).and_then(Value::as_array) {
+            for f in arr {
+                let tt = f
+                    .get("track_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !tt.is_empty() && tt != "AUDIO" {
+                    continue;
+                }
+                let Some(fid) = f
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                else {
+                    continue;
+                };
+                let fid_low = fid.to_ascii_lowercase();
+                if !seen.insert(fid_low.clone()) {
+                    continue;
+                }
+                let br = normalize_candidate_bitrate_bps(f);
+                out.push((br, fid_low));
+            }
+        }
+        out.sort_by_key(|(br, _)| *br);
+        out
+    };
+
+    let mut candidates = collect_from("file_ids_mp4");
+    let dual_candidates = collect_from("file_ids_mp4_dual");
+    if candidates.is_empty() {
+        candidates = dual_candidates;
+    } else if !allow_high
+        && !candidates.iter().any(|(br, _)| *br > 0 && *br <= 128_000)
+        && dual_candidates.iter().any(|(br, _)| *br > 0 && *br <= 128_000)
+    {
+        candidates = dual_candidates;
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if allow_high {
+        let (br, fid) = candidates.last()?.clone();
+        let has_lower_fallback = candidates
+            .iter()
+            .any(|(obr, ofid)| ofid != &fid && (*obr < br || (*obr == 0 && br == 0)));
+        Some((br, fid, has_lower_fallback))
+    } else {
+        let chosen = candidates
+            .iter()
+            .rev()
+            .find(|(br, _)| *br > 0 && *br <= 128_000)
+            .or_else(|| candidates.first())
+            .cloned()?;
+        Some((chosen.0, chosen.1, false))
     }
 }
 
@@ -460,42 +576,10 @@ async fn resolve_track_media(
         .and_then(Value::as_object)
         .ok_or_else(|| "Spotify 曲目缺少加密 MP4 清单".to_string())?;
 
-    let mut candidates: Vec<(u32, String)> = Vec::new();
-    for fmt_key in ["file_ids_mp4", "file_ids_mp4_dual"] {
-        if let Some(arr) = manifest_obj.get(fmt_key).and_then(Value::as_array) {
-            for f in arr {
-                let tt = f
-                    .get("track_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !tt.is_empty() && tt != "AUDIO" {
-                    continue;
-                }
-                let Some(fid) = f
-                    .get("file_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                else {
-                    continue;
-                };
-                let br = parse_loose_u32(f.get("bitrate"));
-                candidates.push((br, fid.to_ascii_lowercase()));
-            }
-        }
-        if !candidates.is_empty() {
-            break;
-        }
-    }
-    if candidates.is_empty() {
+    let Some((bitrate_bps, file_id, has_lower_fallback)) =
+        select_mp4_audio_candidate(manifest_obj, allow_high)
+    else {
         return Err("未找到该曲目可用的 Widevine AAC 音频流".to_string());
-    }
-
-    candidates.sort_by_key(|(br, _)| *br);
-    let (bitrate_bps, file_id) = if allow_high {
-        candidates.last().cloned().unwrap()
-    } else {
-        candidates.first().cloned().unwrap()
     };
 
     let hls_path = format!("/sneaktables/v2/hls/1/{file_id}/audio.m3u8");
@@ -507,20 +591,36 @@ async fn resolve_track_media(
     )
     .await?;
     if h_status != 200 {
+        crate::logger::warn(
+            "spotify",
+            &format!("HLS playlist fetch failed: track={clean_track_id} http={h_status}"),
+        );
         return Err(format!("获取 Spotify HLS 音频清单失败 (HTTP {h_status})"));
     }
     let m3u8_text = String::from_utf8_lossy(&h_bytes);
-    let hls = parse_hls_media_playlist(&m3u8_text, None)?;
+    let hls_base = format!("{}{}", spotify_api::SPCLIENT_BASE, hls_path);
+    let hls = parse_hls_media_playlist(&m3u8_text, Some(&hls_base))?;
     let duration_sec = if duration_ms > 0.0 {
         duration_ms / 1000.0
     } else {
         hls.total_duration_sec
     };
+    crate::logger::info(
+        "spotify",
+        &format!(
+            "Resolved media: track={clean_track_id} bitrate={}k allow_high={allow_high} fallback={has_lower_fallback} segs={} dur={duration_sec:.1}s init={} pssh={}",
+            bitrate_bps / 1000,
+            hls.segments.len(),
+            hls.init_url.is_some(),
+            hls.pssh_base64.is_some()
+        ),
+    );
 
     let resolved = ResolvedSpotifyMedia {
         track_id: clean_track_id.to_string(),
         file_id,
         bitrate_bps,
+        has_lower_fallback,
         duration_sec,
         hls,
         resolved_at: Instant::now(),
@@ -747,12 +847,20 @@ async fn fetch_segment_bytes(
             tokio::task::spawn_blocking(move || write_cached_segment(&key, &bytes_c));
             return Ok(bytes);
         }
-        Err(first_err) => {
+            Err(first_err) => {
             // Fail over to `storage-resolve` mirror CDNs for the same file_id.
-            let mirrors = resolve_cdn_mirrors(file_id, explicit_cred).await;
             let primary_host = url::Url::parse(primary_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string));
+            crate::logger::warn(
+                "spotify",
+                &format!(
+                    "Primary CDN segment fetch failed (host={}, range={:?}): {first_err}; trying mirrors",
+                    primary_host.as_deref().unwrap_or("unknown"),
+                    byte_range
+                ),
+            );
+            let mirrors = resolve_cdn_mirrors(file_id, explicit_cred).await;
             for mirror in mirrors {
                 let mhost = url::Url::parse(&mirror)
                     .ok()
@@ -766,6 +874,13 @@ async fn fetch_segment_bytes(
                     return Ok(bytes);
                 }
             }
+            crate::logger::error(
+                "spotify",
+                &format!(
+                    "All CDN mirrors failed for segment (range={:?}): {first_err}",
+                    byte_range
+                ),
+            );
             Err(format!("拉取 Spotify 音频分段失败: {first_err}"))
         }
     }
@@ -815,6 +930,32 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     return out;
   }
 
+  function bytesToHex(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, '0');
+    return s;
+  }
+
+  function normalizeWidevinePsshBox(rawBytes) {
+    if (!rawBytes || rawBytes.byteLength === 0) return null;
+    const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    // Already a full MP4 `pssh` box (`[size:4]['pssh':4]...`)
+    if (u8.byteLength >= 32 && u8[4] === 0x70 && u8[5] === 0x73 && u8[6] === 0x73 && u8[7] === 0x68) {
+      return u8;
+    }
+    // Wrap raw Widevine PSSH protobuf data in a standard ISO BMFF v0 `pssh` box.
+    const total = 32 + u8.byteLength;
+    const box = new Uint8Array(total);
+    const dv = new DataView(box.buffer);
+    dv.setUint32(0, total, false);
+    box.set([0x70, 0x73, 0x73, 0x68], 4); // "pssh"
+    dv.setUint32(8, 0, false); // version=0, flags=0
+    box.set([0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed], 12);
+    dv.setUint32(28, u8.byteLength, false);
+    box.set(u8, 32);
+    return box;
+  }
+
   function waitUpdateEnd(sb) {
     if (!sb.updating) return Promise.resolve();
     return new Promise((res) => sb.addEventListener('updateend', res, { once: true }));
@@ -826,8 +967,15 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     try { session.abort.abort(); } catch (_) {}
     clearInterval(session.pumpTimer);
     clearInterval(session.timeTimer);
+    if (session.keySessions) {
+      for (const ks of session.keySessions) {
+        try { ks.close().catch(() => {}); } catch (_) {}
+      }
+      session.keySessions.length = 0;
+    }
     if (session.audio) {
       try { session.audio.pause(); } catch (_) {}
+      try { session.audio.setMediaKeys(null).catch(() => {}); } catch (_) {}
       try { session.audio.removeAttribute('src'); session.audio.load(); } catch (_) {}
       try { session.audio.remove(); } catch (_) {}
     }
@@ -850,10 +998,24 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     }
     await session.audio.setMediaKeys(keys);
 
-    const requestLicense = async (initDataType, initData) => {
-      if (!session.alive || session.licenseRequested) return;
-      session.licenseRequested = true;
+    const requestLicense = async (initDataType, initData, isPreload) => {
+      if (!session.alive || !initData || initData.byteLength === 0) return;
+      const u8 = initData instanceof Uint8Array ? initData : new Uint8Array(initData);
+      const dedupKey = (initDataType || 'cenc') + ':' + bytesToHex(u8);
+      if (session.requestedInitKeys.has(dedupKey)) return;
+      session.requestedInitKeys.add(dedupKey);
       const ks = keys.createSession('temporary');
+      session.keySessions.push(ks);
+      ks.addEventListener('keystatuseschange', () => {
+        if (!session.alive) return;
+        for (const [, st] of ks.keyStatuses) {
+          if (st === 'usable') {
+            postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: 0, msg: 'key_usable' });
+          } else if (st === 'output-restricted' || st === 'internal-error' || st === 'expired') {
+            postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: 0, msg: 'key_status=' + st });
+          }
+        }
+      });
       ks.addEventListener('message', async (me) => {
         if (!session.alive) return;
         try {
@@ -872,17 +1034,33 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: 0, msg: 'license err: ' + err });
         }
       });
-      await ks.generateRequest(initDataType || 'cenc', initData);
+      try {
+        await ks.generateRequest(initDataType || 'cenc', u8);
+      } catch (err) {
+        session.requestedInitKeys.delete(dedupKey);
+        if (isPreload) {
+          postEvent({ gen: session.gen, type: 'diag', t: 0, code: 0, msg: 'preload_pssh_skip: ' + err });
+        } else {
+          throw err;
+        }
+      }
     };
 
     session.audio.addEventListener('encrypted', (ev) => {
-      requestLicense(ev.initDataType, ev.initData).catch((err) => {
+      requestLicense(ev.initDataType, ev.initData, false).catch((err) => {
         postEvent({ gen: session.gen, type: 'error', t: 0, code: 0, msg: 'eme req err: ' + err });
       });
     });
 
     if (psshBase64) {
-      requestLicense('cenc', b64ToBytes(psshBase64)).catch(() => {});
+      try {
+        const raw = b64ToBytes(psshBase64);
+        const isFullBox = raw.byteLength >= 32 && raw[4] === 0x70 && raw[5] === 0x73 && raw[6] === 0x73 && raw[7] === 0x68;
+        const box = isFullBox ? raw : (!session.meta.hasInit ? normalizeWidevinePsshBox(raw) : null);
+        if (box) requestLicense('cenc', box, true).catch(() => {});
+      } catch (err) {
+        postEvent({ gen: session.gen, type: 'diag', t: 0, code: 0, msg: 'pssh_b64_err: ' + err });
+      }
     }
   }
 
@@ -923,7 +1101,8 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       fetching: false,
       endedStream: false,
       endedSent: false,
-      licenseRequested: false,
+      requestedInitKeys: new Set(),
+      keySessions: [],
       lastPos: 0,
       stallTicks: 0,
       pumpTimer: null,
@@ -961,6 +1140,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     const pump = async () => {
       if (!session.alive || !session.sb || session.fetching || session.endedStream) return;
       if (ms.readyState === 'closed') return;
+      const myAbort = session.abort;
       const tNow = audio.currentTime || 0;
       let bufEnd = tNow;
       for (let i = 0; i < audio.buffered.length; i++) {
@@ -972,7 +1152,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       if (session.nextIdx >= meta.segments.length) {
         try {
           await waitUpdateEnd(session.sb);
-          if (session.alive && ms.readyState === 'open' && !session.endedStream) {
+          if (session.alive && session.abort === myAbort && ms.readyState === 'open' && !session.endedStream) {
             session.endedStream = true;
             ms.endOfStream();
           }
@@ -982,12 +1162,27 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       session.fetching = true;
       const idx = session.nextIdx;
       try {
-        const resp = await fetch('/m/' + gen + '/' + idx, { headers: HDRS, signal: session.abort.signal });
-        if (!resp.ok) throw new Error('seg http=' + resp.status);
-        const buf = await resp.arrayBuffer();
-        if (!session.alive) return;
+        let buf = null;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (!session.alive || session.abort !== myAbort) return;
+          try {
+            const resp = await fetch('/m/' + gen + '/' + idx, { headers: HDRS, signal: myAbort.signal });
+            if (!resp.ok) throw new Error('seg http=' + resp.status);
+            buf = await resp.arrayBuffer();
+            break;
+          } catch (e) {
+            if (e && e.name === 'AbortError') return;
+            lastErr = e;
+            if (attempt < 2) {
+              await new Promise((res) => setTimeout(res, 300 * (attempt + 1)));
+            }
+          }
+        }
+        if (!buf) throw (lastErr || new Error('seg fetch failed'));
+        if (!session.alive || session.abort !== myAbort) return;
         await waitUpdateEnd(session.sb);
-        if (!session.alive || ms.readyState === 'closed') return;
+        if (!session.alive || session.abort !== myAbort || ms.readyState === 'closed') return;
         // Evict far back-buffer (>35s behind playhead) to keep RAM tiny.
         if (ms.readyState === 'open' && tNow > 40 && audio.buffered.length > 0 && audio.buffered.start(0) < tNow - 35) {
           try {
@@ -995,18 +1190,44 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
             await waitUpdateEnd(session.sb);
           } catch (_) {}
         }
-        session.sb.appendBuffer(buf);
-        await waitUpdateEnd(session.sb);
+        if (!session.alive || session.abort !== myAbort || ms.readyState === 'closed') return;
+        try {
+          session.sb.appendBuffer(buf);
+          await waitUpdateEnd(session.sb);
+        } catch (qErr) {
+          if (qErr && qErr.name === 'QuotaExceededError' && ms.readyState === 'open' && tNow > 8) {
+            try {
+              session.sb.remove(0, Math.max(0, tNow - 5));
+              await waitUpdateEnd(session.sb);
+              session.sb.appendBuffer(buf);
+              await waitUpdateEnd(session.sb);
+            } catch (retryErr) {
+              throw retryErr;
+            }
+          } else {
+            throw qErr;
+          }
+        }
+        if (!session.alive || session.abort !== myAbort) return;
         session.nextIdx = idx + 1;
+        // Snap over tiny priming/seek start gap (<0.6s) so Chromium MSE doesn't stall in `waiting`.
+        if (audio.readyState < 3 && audio.buffered.length > 0) {
+          const b0 = audio.buffered.start(0);
+          if (audio.currentTime < b0 && b0 - audio.currentTime < 0.6) {
+            try { audio.currentTime = b0; } catch (_) {}
+          }
+        }
         if (session.wantPlay && audio.paused && !audio.ended) {
           audio.play().catch(() => {});
         }
       } catch (err) {
-        if (err && err.name !== 'AbortError' && session.alive) {
-          postEvent({ gen, type: 'error', t: audio.currentTime || 0, code: 0, msg: 'seg_err: ' + err });
+        if (err && err.name !== 'AbortError' && session.alive && session.abort === myAbort) {
+          postEvent({ gen, type: 'error', t: audio.currentTime || 0, code: 0, msg: 'seg_err(#' + idx + '): ' + err });
         }
       } finally {
-        session.fetching = false;
+        if (session.abort === myAbort) {
+          session.fetching = false;
+        }
       }
     };
 
@@ -1108,6 +1329,10 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     } else if (cmd.op === 'unload') {
       teardown(cur);
       cur = null;
+    } else if (cmd.op === 'shutdown') {
+      teardown(cur);
+      cur = null;
+      try { window.close(); } catch (_) {}
     }
   }
 
@@ -1128,10 +1353,17 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
 
   // Command long-poll loop.
   (async () => {
+    let consecutiveNetFails = 0;
     for (;;) {
       try {
         const r = await fetch('/commands', { headers: HDRS });
-        if (r.status === 410 || r.status === 403) return;
+        consecutiveNetFails = 0;
+        if (r.status === 410 || r.status === 403) {
+          teardown(cur);
+          cur = null;
+          try { window.close(); } catch (_) {}
+          return;
+        }
         if (r.ok) {
           const list = await r.json();
           if (Array.isArray(list)) {
@@ -1139,6 +1371,13 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           }
         }
       } catch (_) {
+        consecutiveNetFails++;
+        if (consecutiveNetFails >= 12) {
+          teardown(cur);
+          cur = null;
+          try { window.close(); } catch (_) {}
+          return;
+        }
         await new Promise((res) => setTimeout(res, 250));
       }
     }
@@ -1146,6 +1385,383 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
 })();
 </script>
 "#;
+
+// ============================================================================
+// Windows Job Object & Stale Profile Process Reaper (Zero-Orphan Guarantee)
+// ============================================================================
+
+const CHROME_EXIT_CODE_PROFILE_IN_USE: i32 = 21;
+const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
+const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+
+#[repr(C)]
+#[derive(Default)]
+struct WinIoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinJobBasicLimitInfo {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinJobExtendedLimitInfo {
+    basic_limit_information: WinJobBasicLimitInfo,
+    io_info: WinIoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinJobBasicAccountingInfo {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    this_period_total_user_time: i64,
+    this_period_total_kernel_time: i64,
+    total_page_fault_count: u32,
+    total_processes: u32,
+    active_processes: u32,
+    total_terminated_processes: u32,
+}
+
+#[repr(C)]
+struct WinJobProcessIdList {
+    number_of_assigned_processes: u32,
+    number_of_process_ids_in_list: u32,
+    process_id_list: [usize; 64],
+}
+
+#[repr(C)]
+struct WinProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[repr(C)]
+struct WinUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(
+        lp_job_attributes: *mut std::ffi::c_void,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        h_job: *mut std::ffi::c_void,
+        job_object_information_class: u32,
+        lp_job_object_information: *mut std::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn QueryInformationJobObject(
+        h_job: *mut std::ffi::c_void,
+        job_object_information_class: u32,
+        lp_job_object_information: *mut std::ffi::c_void,
+        cb_job_object_information_length: u32,
+        lp_return_length: *mut u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(
+        h_job: *mut std::ffi::c_void,
+        h_process: *mut std::ffi::c_void,
+    ) -> i32;
+    fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut std::ffi::c_void;
+    fn Process32FirstW(h_snapshot: *mut std::ffi::c_void, lppe: *mut WinProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: *mut std::ffi::c_void, lppe: *mut WinProcessEntry32W) -> i32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: *mut std::ffi::c_void,
+        process_information_class: u32,
+        process_information: *mut std::ffi::c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+/// RAII Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Every child/grandchild spawned by Edge (including compat-layer relaunches, GPU, Network,
+/// Renderer, and Widevine CdmServiceBroker) inherits this Job Object automatically, so
+/// teardown or unexpected AM-Light exit leaves ZERO orphan processes locking the profile.
+struct MicroHostJob {
+    handle: usize,
+}
+
+impl MicroHostJob {
+    fn create_kill_on_close() -> Option<Self> {
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let mut ext = WinJobExtendedLimitInfo::default();
+            ext.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut ext as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<WinJobExtendedLimitInfo>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(HANDLE(h));
+                return None;
+            }
+            Some(Self { handle: h as usize })
+        }
+    }
+
+    fn assign_raw_process_handle(&self, proc_handle: *mut std::ffi::c_void) -> bool {
+        if self.handle == 0 || proc_handle.is_null() {
+            return false;
+        }
+        unsafe { AssignProcessToJobObject(self.handle as *mut std::ffi::c_void, proc_handle) != 0 }
+    }
+
+    fn active_processes(&self) -> Option<u32> {
+        if self.handle == 0 {
+            return None;
+        }
+        unsafe {
+            let mut info = WinJobBasicAccountingInfo::default();
+            let mut ret = 0u32;
+            let ok = QueryInformationJobObject(
+                self.handle as *mut std::ffi::c_void,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<WinJobBasicAccountingInfo>() as u32,
+                &mut ret,
+            );
+            if ok != 0 {
+                Some(info.active_processes)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn process_ids(&self) -> Vec<u32> {
+        if self.handle == 0 {
+            return Vec::new();
+        }
+        unsafe {
+            let mut list = WinJobProcessIdList {
+                number_of_assigned_processes: 0,
+                number_of_process_ids_in_list: 0,
+                process_id_list: [0; 64],
+            };
+            let mut ret = 0u32;
+            let ok = QueryInformationJobObject(
+                self.handle as *mut std::ffi::c_void,
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                &mut list as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<WinJobProcessIdList>() as u32,
+                &mut ret,
+            );
+            if ok == 0 {
+                return Vec::new();
+            }
+            let cnt = (list.number_of_process_ids_in_list as usize).min(list.process_id_list.len());
+            list.process_id_list[..cnt]
+                .iter()
+                .filter_map(|&pid| u32::try_from(pid).ok().filter(|&p| p > 0))
+                .collect()
+        }
+    }
+
+    fn terminate(&self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = TerminateJobObject(self.handle as *mut std::ffi::c_void, 1);
+            }
+        }
+    }
+}
+
+impl Drop for MicroHostJob {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let h = self.handle as *mut std::ffi::c_void;
+                let _ = TerminateJobObject(h, 1);
+                let _ = CloseHandle(HANDLE(h));
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+fn normalize_win_path_key(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Strictly checks whether a Chromium/Edge command line targets the exact given
+/// `--user-data-dir=<profile_dir>` path (case-insensitive, slash-normalized, exact
+/// boundary match so sibling profiles like `spotify_edge_profile` never match).
+pub fn matches_profile_cmdline(cmdline: &str, profile_dir: &Path) -> bool {
+    let target = normalize_win_path_key(&profile_dir.to_string_lossy());
+    if target.is_empty() {
+        return false;
+    }
+    let lower = cmdline.to_ascii_lowercase();
+    let needle = "--user-data-dir=";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let val_start = search_from + rel + needle.len();
+        let rest = &cmdline[val_start..];
+        let extracted = if let Some(after_q) = rest.strip_prefix('"') {
+            match after_q.find('"') {
+                Some(end_q) => &after_q[..end_q],
+                None => after_q,
+            }
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        if normalize_win_path_key(extracted) == target {
+            return true;
+        }
+        search_from = val_start;
+    }
+    false
+}
+
+fn query_process_cmdline_by_pid(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut ret_len = 0u32;
+        let _ = NtQueryInformationProcess(
+            h.0,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut ret_len,
+        );
+        if ret_len < std::mem::size_of::<WinUnicodeString>() as u32 || ret_len > 65_536 {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        let mut buf = vec![0u8; ret_len as usize];
+        let st = NtQueryInformationProcess(
+            h.0,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(h);
+        if st != 0 {
+            return None;
+        }
+        let us = &*(buf.as_ptr() as *const WinUnicodeString);
+        if us.buffer.is_null() || us.length == 0 || (us.length % 2) != 0 {
+            return None;
+        }
+        let base = buf.as_ptr() as usize;
+        let ptr_addr = us.buffer as usize;
+        let byte_len = us.length as usize;
+        if ptr_addr < base || ptr_addr.saturating_add(byte_len) > base.saturating_add(buf.len()) {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
+        Some(String::from_utf16_lossy(slice))
+    }
+}
+
+/// Terminates any orphaned `msedge.exe` / `chrome.exe` processes specifically locking our
+/// dedicated `profile_dir` (e.g. left over from an earlier crash or pre-fix relaunch).
+/// Never touches the user's normal browser or unrelated profiles.
+fn reap_stale_profile_processes(profile_dir: &Path) -> usize {
+    let my_pid = std::process::id();
+    let mut matched_pids: Vec<u32> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || (snap as isize) == -1 {
+            return 0;
+        }
+        let mut pe: WinProcessEntry32W = std::mem::zeroed();
+        pe.dw_size = std::mem::size_of::<WinProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let nul_pos = pe
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.sz_exe_file.len());
+                let exe = String::from_utf16_lossy(&pe.sz_exe_file[..nul_pos]).to_ascii_lowercase();
+                if (exe == "msedge.exe" || exe == "chrome.exe") && pe.th32_process_id != my_pid {
+                    if let Some(cmdline) = query_process_cmdline_by_pid(pe.th32_process_id) {
+                        if matches_profile_cmdline(&cmdline, profile_dir) {
+                            matched_pids.push(pe.th32_process_id);
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(HANDLE(snap));
+    }
+
+    let mut terminated = 0usize;
+    for pid in matched_pids {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                if TerminateProcess(h, 1).is_ok() {
+                    terminated += 1;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    terminated
+}
+
+static MONO_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
+
+#[inline]
+fn monotonic_now_ms() -> u64 {
+    MONO_EPOCH.elapsed().as_millis() as u64
+}
 
 // ============================================================================
 // Runtime State & Micro-Host Local Server
@@ -1158,11 +1774,32 @@ struct ActiveGenMedia {
     explicit_cred: Option<String>,
 }
 
+struct ActivePollGuard {
+    host: Arc<MicroHostState>,
+}
+
+impl ActivePollGuard {
+    fn new(host: &Arc<MicroHostState>) -> Self {
+        host.active_command_polls.fetch_add(1, Ordering::AcqRel);
+        host.touch_activity();
+        Self { host: host.clone() }
+    }
+}
+
+impl Drop for ActivePollGuard {
+    fn drop(&mut self) {
+        self.host.active_command_polls.fetch_sub(1, Ordering::AcqRel);
+        self.host.touch_activity();
+    }
+}
+
 struct MicroHostState {
     server_port: u16,
     auth_key: String,
+    profile_dir: Option<PathBuf>,
     child: Mutex<Option<Child>>,
     child_pid: Option<u32>,
+    job: Mutex<Option<MicroHostJob>>,
     launch_mode: SpotifyLaunchMode,
     server_stop: Option<watch::Sender<bool>>,
     cmd_queue: Mutex<VecDeque<Value>>,
@@ -1170,18 +1807,61 @@ struct MicroHostState {
     ready_notify: Arc<Notify>,
     page_ready: AtomicBool,
     eme_status: AtomicU8, // 0=pending, 1=ok, 2=fail
+    eme_error: Mutex<Option<String>>,
+    active_command_polls: AtomicUsize,
+    last_activity_ms: AtomicU64,
     gens: Mutex<HashMap<u64, Arc<ActiveGenMedia>>>,
 }
 
+/// Pure liveness evaluation helper (also unit-tested directly) combining page readiness,
+/// Job Object active process count, live `/commands` long-poll presence, and recent HTTP activity.
+/// Survives Edge compat-layer trampoline relaunches where the initial launcher PID exits with 0.
+pub fn evaluate_micro_host_liveness(
+    page_ready: bool,
+    job_active_procs: Option<u32>,
+    active_command_polls: usize,
+    ms_since_last_activity: u64,
+) -> bool {
+    if !page_ready {
+        return false;
+    }
+    if job_active_procs == Some(0) {
+        return false;
+    }
+    if active_command_polls > 0 {
+        return true;
+    }
+    ms_since_last_activity <= 8_000
+}
+
 impl MicroHostState {
+    #[inline]
+    fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(monotonic_now_ms(), Ordering::Release);
+    }
+
+    fn job_active_processes(&self) -> Option<u32> {
+        self.job
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(MicroHostJob::active_processes))
+    }
+
+    fn job_process_ids(&self) -> Vec<u32> {
+        self.job
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(MicroHostJob::process_ids))
+            .unwrap_or_default()
+    }
+
     fn is_process_alive(&self) -> bool {
-        let Ok(mut g) = self.child.lock() else {
-            return false;
-        };
-        match g.as_mut() {
-            Some(ch) => ch.try_wait().ok().flatten().is_none(),
-            None => false,
-        }
+        let ready = self.page_ready.load(Ordering::Acquire);
+        let job_active = self.job_active_processes();
+        let active_polls = self.active_command_polls.load(Ordering::Acquire);
+        let since_ms = monotonic_now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Acquire));
+        evaluate_micro_host_liveness(ready, job_active, active_polls, since_ms)
     }
 
     fn push_command(&self, cmd: Value) {
@@ -1821,6 +2501,7 @@ async fn handle_micro_http_connection(
 
         // Root HTML page is served without header key (hash fragment carries key to JS).
         if method == "GET" && path == "/" {
+            host.touch_activity();
             if write_http_response(
                 &mut stream,
                 "200 OK",
@@ -1838,14 +2519,28 @@ async fn handle_micro_http_connection(
             continue;
         }
 
+        // Ignore browser favicon probes cleanly without closing the keep-alive socket.
+        if method == "GET" && path == "/favicon.ico" {
+            if write_http_response(&mut stream, "204 No Content", "text/plain", b"")
+                .await
+                .is_err()
+                || wants_close
+            {
+                break;
+            }
+            continue;
+        }
+
         // All API endpoints require the per-run secret key.
         if req_key != host.auth_key {
             let _ = write_http_error_close(&mut stream, "403 Forbidden", b"forbidden").await;
             break;
         }
+        host.touch_activity();
 
         let write_res = match (method.as_str(), path) {
             ("GET", "/commands") => {
+                let _poll_guard = ActivePollGuard::new(&host);
                 let mut cmds = host.drain_commands();
                 if cmds.is_empty() {
                     let notified = host.cmd_notify.notified();
@@ -1912,6 +2607,16 @@ async fn handle_micro_http_connection(
                         .await
                         {
                             Ok((200, bytes, _)) => {
+                                crate::logger::info(
+                                    "spotify",
+                                    &format!(
+                                        "Widevine license granted: gen={} track={} bitrate={}k resp={}B",
+                                        gmedia.gen,
+                                        gmedia.media.track_id,
+                                        gmedia.media.bitrate_bps / 1000,
+                                        bytes.len()
+                                    ),
+                                );
                                 write_http_response(
                                     &mut stream,
                                     "200 OK",
@@ -1937,6 +2642,13 @@ async fn handle_micro_http_connection(
                                 .await
                             }
                             Err(e) => {
+                                crate::logger::error(
+                                    "spotify",
+                                    &format!(
+                                        "Widevine license network error: gen={} track={} err={e}",
+                                        gmedia.gen, gmedia.media.track_id
+                                    ),
+                                );
                                 write_http_response(
                                     &mut stream,
                                     "502 Bad Gateway",
@@ -2126,8 +2838,19 @@ async fn fetch_widevine_certificate() -> Result<Vec<u8>, String> {
 }
 
 fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_after: Option<&str>) {
-    if status == 403 && gmedia.media.bitrate_bps > 128_000 {
-        // Free account cannot license 256k: latch downgrade to 128k and reload seamlessly!
+    let can_downgrade =
+        status == 403 && (gmedia.media.has_lower_fallback || gmedia.media.bitrate_bps > 128_000);
+    if can_downgrade {
+        // Free account cannot license 256k: latch downgrade to 128k and reload seamlessly on the live host!
+        crate::logger::info(
+            "spotify",
+            &format!(
+                "Widevine license 403 on {}k stream (gen={} track={}); latching 128k fallback and reloading",
+                gmedia.media.bitrate_bps / 1000,
+                gmedia.gen,
+                gmedia.media.track_id
+            ),
+        );
         let uri = format!("spotify:track:{}", gmedia.media.track_id);
         FREE_DOWNGRADE_LATCHED.store(true, Ordering::Release);
         if let Ok(mut s) = DENIED_HIGH_QUALITY_URIS.lock() {
@@ -2142,12 +2865,38 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
                 .map(|g| g.active_gen == gen_expected)
                 .unwrap_or(false);
             if still_current {
-                let _ = load_and_play_single_track(track, 0.0, true, cred.as_deref()).await;
+                if let Err(err) =
+                    load_and_play_single_track(track, 0.0, true, cred.as_deref()).await
+                {
+                    crate::logger::error(
+                        "spotify",
+                        &format!("128k downgrade reload failed (prev_gen={gen_expected}): {err}"),
+                    );
+                    if let Ok(mut g) = RUNTIME.lock() {
+                        if g.active_gen == gen_expected {
+                            g.last_error = Some(err);
+                            g.is_playing_live = false;
+                            g.idle_since = Some(Instant::now());
+                            g.last_state.status = "Paused".to_string();
+                        }
+                    }
+                    wake_ui();
+                }
             }
         });
         return;
     }
 
+    crate::logger::warn(
+        "spotify",
+        &format!(
+            "Widevine license rejected: status={status} gen={} track={} bitrate={}k retry_after={:?}",
+            gmedia.gen,
+            gmedia.media.track_id,
+            gmedia.media.bitrate_bps / 1000,
+            retry_after
+        ),
+    );
     let err_msg = match status {
         401 => "Spotify Widevine 授权认证失败 (401)，请重新登录".to_string(),
         403 => "当前 Spotify 账号或地区无权播放此曲目 (403)".to_string(),
@@ -2161,6 +2910,7 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
         if g.active_gen == gmedia.gen {
             g.last_error = Some(err_msg);
             g.is_playing_live = false;
+            g.idle_since = Some(Instant::now());
             g.last_state.status = "Paused".to_string();
         }
     }
@@ -2181,13 +2931,32 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
             return;
         }
         "eme_ok" => {
+            crate::logger::info("spotify", "Micro-host Widevine EME probe succeeded");
             host.eme_status.store(1, Ordering::Release);
             host.ready_notify.notify_waiters();
             return;
         }
         "eme_fail" => {
+            crate::logger::warn(
+                "spotify",
+                &format!("Micro-host Widevine EME probe failed: {msg}"),
+            );
+            if let Ok(mut e) = host.eme_error.lock() {
+                if !msg.is_empty() {
+                    *e = Some(msg.to_string());
+                }
+            }
             host.eme_status.store(2, Ordering::Release);
             host.ready_notify.notify_waiters();
+            return;
+        }
+        "diag" => {
+            if !msg.is_empty() {
+                crate::logger::info(
+                    "spotify",
+                    &format!("Micro-host diag: gen={gen} t={pos_sec:.2}s msg={msg}"),
+                );
+            }
             return;
         }
         _ => {}
@@ -2239,6 +3008,10 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                 g.apply_pause_latch();
             }
             "ended" => {
+                crate::logger::info(
+                    "spotify",
+                    &format!("Track ended: gen={gen} t={pos_sec:.2}s reason={msg}"),
+                );
                 g.is_playing_live = false;
                 g.idle_since = Some(Instant::now());
                 g.last_state.status = "Paused".to_string();
@@ -2257,12 +3030,23 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
             "error" => {
                 // Ignore transient 403 when Free downgrade reload is already running.
                 if !(code == 403 && FREE_DOWNGRADE_LATCHED.load(Ordering::Acquire)) {
+                    crate::logger::error(
+                        "spotify",
+                        &format!(
+                            "Micro-host playback error: gen={gen} t={pos_sec:.2}s code={code} msg={msg}"
+                        ),
+                    );
                     g.is_playing_live = false;
                     g.idle_since = Some(Instant::now());
                     g.last_state.status = "Paused".to_string();
                     if g.last_error.is_none() && !msg.is_empty() {
                         g.last_error = Some(format!("Spotify 播放错误: {msg}"));
                     }
+                } else {
+                    crate::logger::info(
+                        "spotify",
+                        &format!("Ignoring transient 403 event during 128k downgrade (gen={gen})"),
+                    );
                 }
             }
             _ => {}
@@ -2273,7 +3057,14 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
 
     if let Some((next_track, cred)) = auto_advance_next {
         tokio::spawn(async move {
-            let _ = load_and_play_single_track(next_track, 0.0, true, cred.as_deref()).await;
+            if let Err(err) =
+                load_and_play_single_track(next_track, 0.0, true, cred.as_deref()).await
+            {
+                crate::logger::error(
+                    "spotify",
+                    &format!("Auto-advance next track failed: {err}"),
+                );
+            }
         });
     }
 }
@@ -2281,6 +3072,20 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
 // ============================================================================
 // Micro-Host Lifecycle (Zero-Render -> FallbackHiddenWindow + 5-min Idle Reap)
 // ============================================================================
+
+fn hide_host_windows(host: &MicroHostState, fallback_pid: u32) -> bool {
+    let mut matched = false;
+    let pids = host.job_process_ids();
+    if pids.is_empty() {
+        return hide_or_show_pid_windows(fallback_pid, false);
+    }
+    for p in pids {
+        if hide_or_show_pid_windows(p, false) {
+            matched = true;
+        }
+    }
+    matched
+}
 
 async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
     ensure_auth_hook_registered();
@@ -2290,9 +3095,18 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             return Err("Spotify 运行时锁异常".to_string());
         };
         if let Some(ref host) = g.micro_host {
-            if host.page_ready.load(Ordering::Acquire) && host.is_process_alive() {
+            if host.is_process_alive() {
                 return Ok(host.clone());
             }
+            crate::logger::warn(
+                "spotify",
+                &format!(
+                    "Existing micro-host no longer alive (port={} polls={} job_procs={:?}); tearing down before restart",
+                    host.server_port,
+                    host.active_command_polls.load(Ordering::Acquire),
+                    host.job_active_processes()
+                ),
+            );
             if let Some(dead) = g.micro_host.take() {
                 teardown_micro_host_instance(dead);
             }
@@ -2303,25 +3117,44 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
     let _guard = LIFECYCLE_LOCK.lock().await;
     let expected_gen = LIFECYCLE_GEN.load(Ordering::Acquire);
 
-    if let Ok(g) = RUNTIME.lock() {
+    if let Ok(mut g) = RUNTIME.lock() {
         if let Some(ref host) = g.micro_host {
-            if host.page_ready.load(Ordering::Acquire) && host.is_process_alive() {
+            if host.is_process_alive() {
                 return Ok(host.clone());
+            }
+            if let Some(dead) = g.micro_host.take() {
+                teardown_micro_host_instance(dead);
             }
         }
     }
 
     let browser = find_chromium_browser().ok_or_else(|| {
+        crate::logger::error("spotify", "No Chromium/Edge executable found on system");
         "未在本机找到 Microsoft Edge 或 Chrome，无法启动 Spotify Widevine 音频引擎".to_string()
     })?;
+    let profile = spotify_audio_profile_dir();
+
+    // Proactively reap any orphaned Edge/Chrome holding `spotify_audio_profile` (e.g. from
+    // a prior crash or pre-fix compat-layer relaunch) so startup never hits exit code 21.
+    let pre_reaped = reap_stale_profile_processes(&profile);
+    if pre_reaped > 0 {
+        crate::logger::warn(
+            "spotify",
+            &format!("Reaped {pre_reaped} orphaned browser process(es) locking spotify_audio_profile"),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     let mut attempt_mode = if ZERO_RENDER_WIDEVINE_FAILED.load(Ordering::Acquire) {
         SpotifyLaunchMode::FallbackHiddenWindow
     } else {
         SpotifyLaunchMode::ZeroRenderMicroAudio
     };
+    let mut retried_profile_lock = false;
+    let mut tried_fallback = attempt_mode == SpotifyLaunchMode::FallbackHiddenWindow;
+    let mut last_eme_err: Option<String> = None;
 
-    for attempt in 0..2u8 {
+    for attempt in 0..3u8 {
         if LIFECYCLE_GEN.load(Ordering::Acquire) != expected_gen {
             return Err("Spotify 引擎已关闭".to_string());
         }
@@ -2337,10 +3170,10 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let url = format!("http://127.0.0.1:{port}/#k={auth_key}");
-        let profile = spotify_audio_profile_dir();
         let args = build_edge_launch_args_for_mode(&profile, None, &url, attempt_mode);
 
         let mut cmd = Command::new(&browser);
+        cmd.env_remove("__COMPAT_LAYER");
         for a in args {
             cmd.arg(a);
         }
@@ -2350,11 +3183,25 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             .map_err(|e| format!("启动 Spotify Widevine 轻量音频引擎失败: {e}"))?;
         let pid = child.id();
 
+        let job = MicroHostJob::create_kill_on_close();
+        let job_assigned = job
+            .as_ref()
+            .is_some_and(|j| j.assign_raw_process_handle(child.as_raw_handle()));
+        crate::logger::info(
+            "spotify",
+            &format!(
+                "Launching micro-host attempt={attempt} mode={attempt_mode:?} browser={} port={port} pid={pid} job_assigned={job_assigned}",
+                browser.file_name().and_then(|s| s.to_str()).unwrap_or("browser")
+            ),
+        );
+
         let host = Arc::new(MicroHostState {
             server_port: port,
             auth_key,
+            profile_dir: Some(profile.clone()),
             child: Mutex::new(Some(child)),
             child_pid: Some(pid),
+            job: Mutex::new(if job_assigned { job } else { None }),
             launch_mode: attempt_mode,
             server_stop: Some(stop_tx),
             cmd_queue: Mutex::new(VecDeque::new()),
@@ -2362,6 +3209,9 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             ready_notify: Arc::new(Notify::new()),
             page_ready: AtomicBool::new(false),
             eme_status: AtomicU8::new(0),
+            eme_error: Mutex::new(None),
+            active_command_polls: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(monotonic_now_ms()),
             gens: Mutex::new(HashMap::new()),
         });
 
@@ -2386,24 +3236,68 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             }
         });
 
-        // Wait up to 8 seconds for `ready` + Widevine EME probe.
-        let deadline = Instant::now() + Duration::from_secs(8);
+        // Wait up to 12 seconds for `ready` + Widevine EME probe, with instant early-break
+        // on profile lock (exit code 21) or full Job tree termination.
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(12);
         let mut hid_once = false;
+        let mut profile_in_use = false;
+        let mut logged_trampoline_exit = false;
         while Instant::now() < deadline {
             if LIFECYCLE_GEN.load(Ordering::Acquire) != expected_gen {
                 teardown_micro_host_instance(host);
                 return Err("Spotify 引擎已关闭".to_string());
             }
             if attempt_mode == SpotifyLaunchMode::FallbackHiddenWindow && !hid_once {
-                hid_once = hide_or_show_pid_windows(pid, false);
+                hid_once = hide_host_windows(&host, pid);
             }
             let ready = host.page_ready.load(Ordering::Acquire);
             let eme = host.eme_status.load(Ordering::Acquire);
             if ready && eme != 0 {
                 break;
             }
+            // Check whether the initial launcher process exited early.
+            let early_exit_code: Option<Option<i32>> = host
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+                .map(|st| st.code());
+            if let Some(code_opt) = early_exit_code {
+                if code_opt == Some(CHROME_EXIT_CODE_PROFILE_IN_USE) {
+                    profile_in_use = true;
+                    crate::logger::warn(
+                        "spotify",
+                        &format!(
+                            "Micro-host launcher exited with code 21 (PROFILE_IN_USE) after {}ms",
+                            started_at.elapsed().as_millis()
+                        ),
+                    );
+                    break;
+                }
+                let job_procs = host.job_active_processes();
+                if job_procs == Some(0) {
+                    crate::logger::warn(
+                        "spotify",
+                        &format!(
+                            "Micro-host exited early with code={code_opt:?} and 0 active job processes after {}ms",
+                            started_at.elapsed().as_millis()
+                        ),
+                    );
+                    break;
+                }
+                if !logged_trampoline_exit {
+                    logged_trampoline_exit = true;
+                    crate::logger::info(
+                        "spotify",
+                        &format!(
+                            "Micro-host launcher PID {pid} exited with code={code_opt:?} (relaunch trampoline; job_procs={job_procs:?}); continuing wait"
+                        ),
+                    );
+                }
+            }
             let _ = tokio::time::timeout(
-                Duration::from_millis(150),
+                Duration::from_millis(120),
                 host.ready_notify.notified(),
             )
             .await;
@@ -2413,9 +3307,18 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
         let eme = host.eme_status.load(Ordering::Acquire);
         if ready && eme == 1 {
             if attempt_mode == SpotifyLaunchMode::FallbackHiddenWindow {
-                let _ = hide_or_show_pid_windows(pid, false);
+                let _ = hide_host_windows(&host, pid);
             }
+            host.touch_activity();
             host.push_command(json!({ "op": "volume", "val": get_saved_volume() }));
+            crate::logger::info(
+                "spotify",
+                &format!(
+                    "Micro-host ready in {}ms (mode={attempt_mode:?} port={port} job_procs={:?})",
+                    started_at.elapsed().as_millis(),
+                    host.job_active_processes()
+                ),
+            );
             if let Ok(mut g) = RUNTIME.lock() {
                 g.micro_host = Some(host.clone());
                 g.last_error = None;
@@ -2426,14 +3329,47 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             return Ok(host);
         }
 
-        // Teardown failed attempt and retry once with FallbackHiddenWindow if zero-render Widevine failed.
+        if let Ok(e) = host.eme_error.lock() {
+            if e.is_some() {
+                last_eme_err = e.clone();
+            }
+        }
+        crate::logger::warn(
+            "spotify",
+            &format!(
+                "Micro-host attempt={attempt} failed after {}ms (mode={attempt_mode:?} ready={ready} eme={eme} profile_in_use={profile_in_use})",
+                started_at.elapsed().as_millis()
+            ),
+        );
+
         teardown_micro_host_instance(host);
-        if attempt == 0 && attempt_mode == SpotifyLaunchMode::ZeroRenderMicroAudio {
+
+        if profile_in_use && !retried_profile_lock {
+            retried_profile_lock = true;
+            let reaped = reap_stale_profile_processes(&profile);
+            crate::logger::warn(
+                "spotify",
+                &format!("Retrying same mode after profile lock (reaped={reaped})"),
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        }
+
+        if attempt_mode == SpotifyLaunchMode::ZeroRenderMicroAudio && !tried_fallback {
             if ready && eme == 2 {
                 ZERO_RENDER_WIDEVINE_FAILED.store(true, Ordering::Release);
             }
+            tried_fallback = true;
             attempt_mode = SpotifyLaunchMode::FallbackHiddenWindow;
             continue;
+        }
+
+        if ready && eme == 2 {
+            let detail = last_eme_err.as_deref().unwrap_or("Widevine EME unavailable");
+            return Err(format!("浏览器不支持 Widevine DRM 或组件未就绪 ({detail})"));
+        }
+        if profile_in_use {
+            return Err("Spotify 音频引擎配置目录被占用，请稍后重试".to_string());
         }
         return Err("Spotify Widevine 音频引擎启动超时或浏览器不支持 Widevine DRM".to_string());
     }
@@ -2442,21 +3378,51 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
 }
 
 fn teardown_micro_host_instance(host: Arc<MicroHostState>) {
+    host.push_command(json!({ "op": "shutdown" }));
     if let Some(ref tx) = host.server_stop {
         let _ = tx.send(true);
     }
     host.cmd_notify.notify_waiters();
-    if let Some(pid) = host.child_pid {
-        // Kill the specific Edge micro-audio process tree cleanly without flashing a console window.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+
+    let mut terminated_via_job = false;
+    if let Ok(mut jg) = host.job.lock() {
+        if let Some(job) = jg.take() {
+            job.terminate();
+            // Briefly wait for OS kernel to finish reaping all job descendants so `lockfile`
+            // is immediately released before any retry launches on the same profile.
+            for _ in 0..16 {
+                if job.active_processes() == Some(0) {
+                    terminated_via_job = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            drop(job);
+        }
     }
+
+    if !terminated_via_job {
+        if let Some(pid) = host.child_pid {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(ref pdir) = host.profile_dir {
+            let reaped = reap_stale_profile_processes(pdir);
+            if reaped > 0 {
+                crate::logger::info(
+                    "spotify",
+                    &format!("Fallback profile reaper terminated {reaped} leftover browser process(es)"),
+                );
+            }
+        }
+    }
+
     if let Ok(mut ch_g) = host.child.lock() {
         if let Some(mut ch) = ch_g.take() {
             let _ = ch.kill();
@@ -2492,6 +3458,7 @@ fn spawn_idle_reaper(expected_gen: u64) {
                     }
                 });
                 if let Some(h) = host_opt {
+                    crate::logger::info("spotify", "Idle micro-host exceeded 5-minute timeout; shutting down");
                     teardown_micro_host_instance(h);
                     wake_ui();
                 }
@@ -2600,14 +3567,15 @@ async fn load_and_play_single_track(
         "play": want_play
     }));
 
-    // Kick off non-blocking prefetch of the next track's manifest + init + first segment.
-    schedule_next_track_prefetch(explicit_cred.map(str::to_string));
+    // Kick off non-blocking prefetch of the next track's manifest + init + first segment
+    // after a short settle delay so a Free-tier 256k -> 128k downgrade latches first.
+    schedule_next_track_prefetch(next_gen, explicit_cred.map(str::to_string));
 
     wake_ui();
     Ok(get_playback_state())
 }
 
-fn schedule_next_track_prefetch(explicit_cred: Option<String>) {
+fn schedule_next_track_prefetch(expected_gen: u64, explicit_cred: Option<String>) {
     let next_track_id = RUNTIME.lock().ok().and_then(|g| {
         g.queue.get(g.queue_index + 1).map(|tr| {
             tr.catalog_id
@@ -2622,6 +3590,14 @@ fn schedule_next_track_prefetch(explicit_cred: Option<String>) {
         return;
     };
     tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let still_valid = RUNTIME
+            .lock()
+            .map(|g| g.active_gen == expected_gen && g.last_error.is_none())
+            .unwrap_or(false);
+        if !still_valid {
+            return;
+        }
         let quality = get_quality();
         if let Ok(media) = resolve_track_media(&tid, quality, explicit_cred.as_deref()).await {
             if let Some(ref init_u) = media.hls.init_url {
@@ -3220,6 +4196,7 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
         SpotifyLaunchMode::ZeroRenderMicroAudio,
     );
     let mut cmd = Command::new(&browser);
+    cmd.env_remove("__COMPAT_LAYER");
     for a in args {
         cmd.arg(a);
     }
@@ -3227,6 +4204,10 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动静默令牌刷新进程失败: {e}"))?;
+    let refresh_job = MicroHostJob::create_kill_on_close();
+    if let Some(ref j) = refresh_job {
+        let _ = j.assign_raw_process_handle(child.as_raw_handle());
+    }
 
     let mut result = Err("静默刷新未捕获到已登录 Spotify 令牌".to_string());
     let deadline = Instant::now() + Duration::from_secs(9);
@@ -3267,6 +4248,10 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
     }
 
     try_send_cdp_browser_close_sync(port, None);
+    if let Some(j) = refresh_job {
+        j.terminate();
+        drop(j);
+    }
     let _ = child.kill();
     let _ = child.wait();
     result
@@ -3341,6 +4326,7 @@ pub fn shutdown() {
     };
 
     if let Some(host) = host_opt {
+        crate::logger::info("spotify", "Shutting down Spotify micro-host");
         teardown_micro_host_instance(host);
     }
     wake_ui();
@@ -3872,8 +4858,10 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
             let host = Arc::new(MicroHostState {
                 server_port: port,
                 auth_key: auth_key.clone(),
+                profile_dir: None,
                 child: Mutex::new(None),
                 child_pid: None,
+                job: Mutex::new(None),
                 launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx.clone()),
                 cmd_queue: Mutex::new(VecDeque::new()),
@@ -3881,6 +4869,9 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
                 ready_notify: Arc::new(Notify::new()),
                 page_ready: AtomicBool::new(false),
                 eme_status: AtomicU8::new(0),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(0),
+                last_activity_ms: AtomicU64::new(monotonic_now_ms()),
                 gens: Mutex::new(HashMap::new()),
             });
 
@@ -3908,5 +4899,219 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
             let _ = stop_tx.send(true);
             let _ = srv.await;
         });
+    }
+
+    #[test]
+    fn micro_host_liveness_survives_relaunch_trampoline_and_detects_dead_job() {
+        // Relaunched Edge: initial launcher PID exited, but Job Object has 9 processes & `/commands` is open.
+        assert!(evaluate_micro_host_liveness(true, Some(9), 1, 15_000));
+        // Brief turnaround gap between 20s `/commands` polls while Job is alive.
+        assert!(evaluate_micro_host_liveness(true, Some(9), 0, 250));
+        // External termination: Job Object has 0 active processes -> dead immediately even if recently active!
+        assert!(!evaluate_micro_host_liveness(true, Some(0), 0, 50));
+        assert!(!evaluate_micro_host_liveness(true, Some(0), 1, 50));
+        // Hung/closed page: no active `/commands` poll and silent beyond grace window.
+        assert!(!evaluate_micro_host_liveness(true, Some(2), 0, 12_000));
+        // Not yet ready.
+        assert!(!evaluate_micro_host_liveness(false, Some(5), 1, 0));
+    }
+
+    #[test]
+    fn matches_profile_cmdline_exact_match_and_rejects_sibling_profiles() {
+        let audio_dir = PathBuf::from(r"C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile");
+        let quoted = r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --headless=new --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile" --disable-gpu"#;
+        let unquoted = r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=crashpad-handler --user-data-dir=C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile /prefetch:4"#;
+        let trailing_slash = r#"msedge.exe --user-data-dir="c:/users/test/appdata/local/amlight/spotify_audio_profile/""#;
+        let sibling_login = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_edge_profile""#;
+        let prefix_collision = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile_v2""#;
+        let user_browser = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\Microsoft\Edge\User Data""#;
+
+        assert!(matches_profile_cmdline(quoted, &audio_dir));
+        assert!(matches_profile_cmdline(unquoted, &audio_dir));
+        assert!(matches_profile_cmdline(trailing_slash, &audio_dir));
+        assert!(!matches_profile_cmdline(sibling_login, &audio_dir));
+        assert!(!matches_profile_cmdline(prefix_collision, &audio_dir));
+        assert!(!matches_profile_cmdline(user_browser, &audio_dir));
+    }
+
+    #[test]
+    fn select_mp4_audio_candidate_handles_downgrade_kbps_normalization_and_128k_pref() {
+        let manifest_val = json!({
+            "file_ids_mp4": [
+                { "bitrate": 96000,  "file_id": "00000000000000000000000000000096", "track_type": "AUDIO" },
+                { "bitrate": 128000, "file_id": "00000000000000000000000000000128", "track_type": "AUDIO" },
+                { "bitrate": 256000, "file_id": "00000000000000000000000000000256", "track_type": "AUDIO" }
+            ]
+        });
+        let map = manifest_val.as_object().unwrap();
+        let hi = select_mp4_audio_candidate(map, true).expect("high candidate");
+        assert_eq!(hi.0, 256_000);
+        assert_eq!(hi.1, "00000000000000000000000000000256");
+        assert!(hi.2, "256k must advertise lower fallback when 128k exists");
+
+        let std = select_mp4_audio_candidate(map, false).expect("std candidate");
+        assert_eq!(std.0, 128_000, "Standard128 must prefer 128k over 96k");
+        assert_eq!(std.1, "00000000000000000000000000000128");
+        assert!(!std.2, "downgraded tier must not trigger infinite downgrade");
+
+        // Handle kbps-unit bitrate and file_type inference.
+        let kbps_manifest = json!({
+            "file_ids_mp4": [
+                { "bitrate": 128, "file_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                { "file_type": "MP4_256", "file_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+            ]
+        });
+        let hi2 = select_mp4_audio_candidate(kbps_manifest.as_object().unwrap(), true).unwrap();
+        assert_eq!(hi2.0, 256_000);
+        assert!(hi2.2);
+        let std2 = select_mp4_audio_candidate(kbps_manifest.as_object().unwrap(), false).unwrap();
+        assert_eq!(std2.0, 128_000);
+
+        // Single candidate has no lower fallback.
+        let single_manifest = json!({
+            "file_ids_mp4": [
+                { "bitrate": 128000, "file_id": "cccccccccccccccccccccccccccccccc" }
+            ]
+        });
+        let only = select_mp4_audio_candidate(single_manifest.as_object().unwrap(), true).unwrap();
+        assert!(!only.2);
+
+        // Fallback to `file_ids_mp4_dual` when `!allow_high` and `file_ids_mp4` only offers 256k.
+        let dual_fallback = json!({
+            "file_ids_mp4": [
+                { "bitrate": 256000, "file_id": "dddddddddddddddddddddddddddddddd" }
+            ],
+            "file_ids_mp4_dual": [
+                { "bitrate": 128000, "file_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
+            ]
+        });
+        let chosen_dual =
+            select_mp4_audio_candidate(dual_fallback.as_object().unwrap(), false).unwrap();
+        assert_eq!(chosen_dual.0, 128_000);
+        assert_eq!(chosen_dual.1, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    }
+
+    #[test]
+    fn hls_parser_handles_implicit_byterange_across_rotated_cdn_query_tokens() {
+        let m3u8 = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig0",BYTERANGE="1352@0"
+#EXTINF:10.018,
+#EXT-X-BYTERANGE:323734
+https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig1
+#EXTINF:9.985,
+#EXT-X-BYTERANGE:324967
+https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
+#EXT-X-ENDLIST
+"#;
+        let parsed = parse_hls_media_playlist(m3u8, None).expect("parse rotated query m3u8");
+        assert_eq!(parsed.init_byte_range, Some((0, 1351)));
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].byte_range, Some((1352, 325085)));
+        assert_eq!(parsed.segments[1].byte_range, Some((325086, 650052)));
+    }
+
+    #[test]
+    fn micro_player_html_hardens_eme_dedup_pump_abort_and_shutdown() {
+        assert!(MICRO_PLAYER_HTML.contains("requestedInitKeys"));
+        assert!(MICRO_PLAYER_HTML.contains("normalizeWidevinePsshBox"));
+        assert!(MICRO_PLAYER_HTML.contains("keystatuseschange"));
+        assert!(MICRO_PLAYER_HTML.contains("const myAbort = session.abort;"));
+        assert!(MICRO_PLAYER_HTML.contains("QuotaExceededError"));
+        assert!(MICRO_PLAYER_HTML.contains("cmd.op === 'shutdown'"));
+        assert!(!MICRO_PLAYER_HTML.contains("session.licenseRequested = true"));
+    }
+
+    #[test]
+    fn micro_http_server_tracks_active_command_poll_and_handles_favicon_cleanly() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let auth_key = generate_auth_key_64().expect("key");
+            let host = Arc::new(MicroHostState {
+                server_port: port,
+                auth_key: auth_key.clone(),
+                profile_dir: None,
+                child: Mutex::new(None),
+                child_pid: None,
+                job: Mutex::new(None),
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+                server_stop: Some(stop_tx.clone()),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(true),
+                eme_status: AtomicU8::new(1),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(0),
+                last_activity_ms: AtomicU64::new(0),
+                gens: Mutex::new(HashMap::new()),
+            });
+
+            let host_srv = host.clone();
+            let srv = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    handle_micro_http_connection(stream, host_srv, stop_rx).await;
+                }
+            });
+
+            let mut client = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+
+            // 1. `/favicon.ico` returns 204 without closing keep-alive connection.
+            let fav_req = format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            client.write_all(fav_req.as_bytes()).await.expect("write fav");
+            let mut buf = [0u8; 256];
+            let n = client.read(&mut buf).await.expect("read fav");
+            let fav_resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(fav_resp.starts_with("HTTP/1.1 204 No Content"), "got: {fav_resp}");
+
+            // 2. `/commands` long-poll keeps `active_command_polls == 1` and `is_process_alive() == true`
+            //    even when `child` is None (simulating compat-layer launcher exit!).
+            let cmd_req = format!(
+                "GET /commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-AMLight-Key: {auth_key}\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(cmd_req.as_bytes()).await.expect("write cmd");
+            for _ in 0..30 {
+                if host.active_command_polls.load(Ordering::Acquire) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(host.active_command_polls.load(Ordering::Acquire), 1);
+            assert!(
+                host.is_process_alive(),
+                "active /commands long-poll must keep micro-host alive after launcher exit"
+            );
+
+            // Push a command to release the long-poll cleanly.
+            host.push_command(json!({ "op": "volume", "val": 0.5 }));
+            let mut cmd_resp_bytes = Vec::new();
+            client
+                .read_to_end(&mut cmd_resp_bytes)
+                .await
+                .expect("read cmd");
+            let cmd_resp = String::from_utf8_lossy(&cmd_resp_bytes);
+            assert!(cmd_resp.starts_with("HTTP/1.1 200 OK"), "got: {cmd_resp}");
+            assert!(cmd_resp.contains("\"op\":\"volume\""));
+
+            let _ = stop_tx.send(true);
+            let _ = srv.await;
+            assert_eq!(host.active_command_polls.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn micro_host_job_object_creates_and_queries_cleanly() {
+        let job = MicroHostJob::create_kill_on_close().expect("create Windows Job Object");
+        assert_eq!(job.active_processes(), Some(0));
+        assert!(job.process_ids().is_empty());
+        job.terminate();
     }
 }
