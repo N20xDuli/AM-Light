@@ -23,6 +23,8 @@ const SPOTIFY_CLIENT_VERSION: &str = "1.3.8.509.g26b6eac7300d";
 
 const RENEW_AHEAD_SECS: u64 = 120;
 const HELD_UNTIL_SECS: u64 = 5;
+const CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS: u64 = 6 * 3600;
+const MAX_CLIENT_TOKEN_TTL_SECS: u64 = 24 * 3600;
 const DPAPI_FILE_MAGIC: &[u8; 6] = b"AMLSP1";
 
 static AUTH_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
@@ -63,6 +65,8 @@ pub struct SpotifyIdentity {
     pub expires_at_unix: u64,
     pub is_anonymous: bool,
     pub client_id: String,
+    #[serde(default)]
+    pub client_token_ttl_secs: Option<u64>,
 }
 
 impl SpotifyIdentity {
@@ -296,6 +300,10 @@ fn cookie_vault_path_readonly() -> PathBuf {
 
 fn cookie_vault_path() -> PathBuf {
     spotify_data_dir().join("spotify_cookies.bin")
+}
+
+fn client_token_cache_path_readonly() -> PathBuf {
+    spotify_data_dir_readonly().join("spotify_client_token.json")
 }
 
 fn client_token_cache_path() -> PathBuf {
@@ -710,52 +718,91 @@ fn stable_device_id() -> String {
     fresh
 }
 
-pub fn cached_client_token() -> Option<String> {
+fn normalize_client_token_ttl_secs(ttl_secs: u64) -> u64 {
+    if ttl_secs == 0 {
+        CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS
+    } else {
+        ttl_secs.min(MAX_CLIENT_TOKEN_TTL_SECS)
+    }
+}
+
+fn cached_client_token_with_ttl() -> Option<(String, u64)> {
     let now = now_unix_secs();
     if let Ok(g) = CLIENT_TOKEN_MEM.read() {
         if let Some(ct) = g.as_ref() {
             if !ct.token.is_empty() && ct.expires_at_unix > now + 60 {
-                return Some(ct.token.clone());
+                return Some((ct.token.clone(), ct.expires_at_unix.saturating_sub(now)));
             }
         }
     }
-    let raw = std::fs::read_to_string(client_token_cache_path()).ok()?;
+    let mut g = CLIENT_TOKEN_MEM.write().ok()?;
+    if let Some(ct) = g.as_ref() {
+        if !ct.token.is_empty() && ct.expires_at_unix > now + 60 {
+            return Some((ct.token.clone(), ct.expires_at_unix.saturating_sub(now)));
+        }
+    }
+    let raw = std::fs::read_to_string(client_token_cache_path_readonly()).ok()?;
     let parsed: CachedClientToken = serde_json::from_str(&raw).ok()?;
     if parsed.token.is_empty() || parsed.expires_at_unix <= now + 60 {
         return None;
     }
-    if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
-        *g = Some(parsed.clone());
-    }
-    Some(parsed.token)
+    let rem = parsed.expires_at_unix.saturating_sub(now);
+    let tok = parsed.token.clone();
+    *g = Some(parsed);
+    Some((tok, rem))
 }
 
-pub fn store_client_token(token: &str, ttl_secs: u64, client_id: &str) {
+pub fn cached_client_token() -> Option<String> {
+    cached_client_token_with_ttl().map(|(tok, _)| tok)
+}
+
+/// Clears cached `client-token` from both memory and disk (used on 401 retry,
+/// `force_refresh`, and `sign_out()`).
+pub fn invalidate_client_token() {
+    if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+        *g = None;
+        let _ = std::fs::remove_file(client_token_cache_path_readonly());
+    } else {
+        let _ = std::fs::remove_file(client_token_cache_path_readonly());
+    }
+}
+
+fn store_client_token_for_epoch(
+    token: &str,
+    ttl_secs: u64,
+    client_id: &str,
+    expected_epoch: Option<u64>,
+) {
     let clean = token.trim();
     if clean.is_empty() {
         return;
     }
-    let ttl = if ttl_secs > 300 {
-        ttl_secs
-    } else {
-        14 * 24 * 3600
-    };
+    let ttl = normalize_client_token_ttl_secs(ttl_secs);
     let entry = CachedClientToken {
         token: clean.to_string(),
         expires_at_unix: now_unix_secs().saturating_add(ttl),
         client_id: client_id.to_string(),
     };
     if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+        if let Some(ep) = expected_epoch {
+            if COOKIE_EPOCH.load(Ordering::Acquire) != ep {
+                return;
+            }
+        }
         *g = Some(entry.clone());
-    }
-    if let Ok(serialized) = serde_json::to_vec(&entry) {
-        let _ = write_file_atomic(&client_token_cache_path(), &serialized);
+        if let Ok(serialized) = serde_json::to_vec(&entry) {
+            let _ = write_file_atomic(&client_token_cache_path(), &serialized);
+        }
     }
 }
 
-async fn request_client_token(client_id: &str) -> Result<String, String> {
+pub fn store_client_token(token: &str, ttl_secs: u64, client_id: &str) {
+    store_client_token_for_epoch(token, ttl_secs, client_id, None);
+}
+
+async fn request_client_token(client_id: &str) -> Result<(String, u64), String> {
     if client_id.trim().is_empty() {
-        return cached_client_token()
+        return cached_client_token_with_ttl()
             .ok_or_else(|| "缺少 Spotify client_id，无法申请 client-token".to_string());
     }
     let payload = json!({
@@ -801,12 +848,13 @@ async fn request_client_token(client_id: &str) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Spotify client-token 响应缺少 token".to_string())?;
-    let ttl = val
+    let raw_ttl = val
         .pointer("/granted_token/expires_after_seconds")
         .and_then(Value::as_u64)
-        .unwrap_or(14 * 24 * 3600);
+        .unwrap_or(CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS);
+    let ttl = normalize_client_token_ttl_secs(raw_ttl);
     store_client_token(tok, ttl, client_id);
-    Ok(tok.to_string())
+    Ok((tok.to_string(), ttl))
 }
 
 // ============================================================================
@@ -848,6 +896,124 @@ fn load_totp_candidates() -> Vec<TotpSecretEntry> {
     list
 }
 
+fn unescape_js_string_literal(raw: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            out.push(b'\\');
+            break;
+        };
+        match esc {
+            '\\' => out.push(b'\\'),
+            '"' => out.push(b'"'),
+            '\'' => out.push(b'\''),
+            '/' => out.push(b'/'),
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            'b' => out.push(0x08),
+            'f' => out.push(0x0C),
+            '0' => out.push(0),
+            'x' => {
+                let mut hex = String::with_capacity(2);
+                for _ in 0..2 {
+                    if let Some(&c) = chars.peek() {
+                        if c.is_ascii_hexdigit() {
+                            hex.push(c);
+                            chars.next();
+                        }
+                    }
+                }
+                if hex.len() == 2 {
+                    if let Ok(b) = u8::from_str_radix(&hex, 16) {
+                        out.push(b);
+                        continue;
+                    }
+                }
+                out.push(b'x');
+                out.extend_from_slice(hex.as_bytes());
+            }
+            'u' => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(&c) = chars.peek() {
+                        if c.is_ascii_hexdigit() {
+                            hex.push(c);
+                            chars.next();
+                        }
+                    }
+                }
+                if hex.len() == 4 {
+                    if let Some(uc) = u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(uc.encode_utf8(&mut buf).as_bytes());
+                        continue;
+                    }
+                }
+                out.push(b'u');
+                out.extend_from_slice(hex.as_bytes());
+            }
+            other => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn parse_totp_secrets_from_js(js: &str) -> Vec<TotpSecretEntry> {
+    // Match `{secret:"...",version:NN}` or `{version:NN,secret:"..."}` pairs in bundle,
+    // supporting JS-escaped quotes (`\"`, `\'`) and backslashes (`\\`).
+    let Ok(re_sv) = regex::Regex::new(
+        r#"secret\s*:\s*(?:"((?:\\.|[^"\\]){12,128})"|'((?:\\.|[^'\\]){12,128})')\s*,\s*version\s*:\s*(\d{2,4})"#,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(re_vs) = regex::Regex::new(
+        r#"version\s*:\s*(\d{2,4})\s*,\s*secret\s*:\s*(?:"((?:\\.|[^"\\]){12,128})"|'((?:\\.|[^'\\]){12,128})')"#,
+    ) else {
+        return Vec::new();
+    };
+
+    let mut found: Vec<TotpSecretEntry> = Vec::new();
+    let mut push_entry = |ver_str: &str, raw_sec: &str| {
+        if let Ok(v) = ver_str.parse::<u32>() {
+            if v > 0 && !found.iter().any(|e| e.version == v) {
+                let unescaped = unescape_js_string_literal(raw_sec);
+                if (12..=64).contains(&unescaped.len()) {
+                    found.push(TotpSecretEntry {
+                        version: v,
+                        secret_bytes: unescaped,
+                    });
+                }
+            }
+        }
+    };
+
+    for cap in re_sv.captures_iter(js) {
+        if let (Some(sec), Some(ver)) = (cap.get(1).or_else(|| cap.get(2)), cap.get(3)) {
+            push_entry(ver.as_str(), sec.as_str());
+        }
+    }
+    for cap in re_vs.captures_iter(js) {
+        if let (Some(ver), Some(sec)) = (cap.get(1), cap.get(2).or_else(|| cap.get(3))) {
+            push_entry(ver.as_str(), sec.as_str());
+        }
+    }
+    found.sort_by(|a, b| b.version.cmp(&a.version));
+    found
+}
+
 /// Attempts to parse newer TOTP `(secret, version)` entries from Spotify's live
 /// web-player JS bundle when built-in TOTP versions are rejected.
 async fn try_scrape_fresh_totp_secrets() -> Option<Vec<TotpSecretEntry>> {
@@ -877,39 +1043,10 @@ async fn try_scrape_fresh_totp_secrets() -> Option<Vec<TotpSecretEntry>> {
         .await
         .ok()?;
 
-    // Match `{secret:"...",version:NN}` or `{version:NN,secret:"..."}` pairs in bundle.
-    let re_sv = regex::Regex::new(r#"secret\s*:\s*["']([^"']{12,64})["']\s*,\s*version\s*:\s*(\d{2,4})"#).ok()?;
-    let re_vs = regex::Regex::new(r#"version\s*:\s*(\d{2,4})\s*,\s*secret\s*:\s*["']([^"']{12,64})["']"#).ok()?;
-
-    let mut found: Vec<TotpSecretEntry> = Vec::new();
-    for cap in re_sv.captures_iter(&js) {
-        if let (Some(sec), Some(ver)) = (cap.get(1), cap.get(2)) {
-            if let Ok(v) = ver.as_str().parse::<u32>() {
-                if !found.iter().any(|e| e.version == v) {
-                    found.push(TotpSecretEntry {
-                        version: v,
-                        secret_bytes: sec.as_str().as_bytes().to_vec(),
-                    });
-                }
-            }
-        }
-    }
-    for cap in re_vs.captures_iter(&js) {
-        if let (Some(ver), Some(sec)) = (cap.get(1), cap.get(2)) {
-            if let Ok(v) = ver.as_str().parse::<u32>() {
-                if !found.iter().any(|e| e.version == v) {
-                    found.push(TotpSecretEntry {
-                        version: v,
-                        secret_bytes: sec.as_str().as_bytes().to_vec(),
-                    });
-                }
-            }
-        }
-    }
+    let found = parse_totp_secrets_from_js(&js);
     if found.is_empty() {
         return None;
     }
-    found.sort_by(|a, b| b.version.cmp(&a.version));
     if let Ok(serialized) = serde_json::to_vec(&found) {
         let _ = write_file_atomic(&totp_cache_path(), &serialized);
     }
@@ -984,6 +1121,7 @@ async fn request_api_token_once(
             expires_at_unix,
             is_anonymous,
             client_id,
+            client_token_ttl_secs: None,
         },
         status,
     ))
@@ -992,7 +1130,11 @@ async fn request_api_token_once(
 async fn fetch_web_player_identity(
     cookie_header: Option<&str>,
     require_client_token: bool,
+    force_refresh: bool,
 ) -> Result<SpotifyIdentity, String> {
+    if force_refresh {
+        invalidate_client_token();
+    }
     let local_ms = now_unix_ms();
     let server_ms = fetch_spotify_server_time_ms().await.unwrap_or(local_ms);
 
@@ -1046,12 +1188,19 @@ async fn fetch_web_player_identity(
         return Err("Spotify 登录 Cookie 已失效（返回访客令牌），请重新登录".to_string());
     }
 
-    // Attach or acquire client-token (cached 14 days on disk).
-    if let Some(ct) = cached_client_token() {
+    // Attach or acquire client-token (never reuse stale cache on `force_refresh`).
+    if let Some((ct, rem_ttl)) = (!force_refresh)
+        .then(cached_client_token_with_ttl)
+        .flatten()
+    {
         id.client_token = ct;
+        id.client_token_ttl_secs = Some(rem_ttl);
     } else {
         match request_client_token(&id.client_id).await {
-            Ok(ct) => id.client_token = ct,
+            Ok((ct, ttl)) => {
+                id.client_token = ct;
+                id.client_token_ttl_secs = Some(ttl);
+            }
             Err(e) => {
                 if require_client_token {
                     return Err(e);
@@ -1121,9 +1270,16 @@ pub fn install_captured_identity(
         return;
     }
     if !id.client_token.is_empty() {
-        store_client_token(&id.client_token, 14 * 24 * 3600, &id.client_id);
-    } else if let Some(ct) = cached_client_token() {
+        let ttl = id
+            .client_token_ttl_secs
+            .filter(|&s| s > 0)
+            .unwrap_or(CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS)
+            .min(MAX_CLIENT_TOKEN_TTL_SECS);
+        id.client_token_ttl_secs = Some(ttl);
+        store_client_token_for_epoch(&id.client_token, ttl, &id.client_id, Some(epoch));
+    } else if let Some((ct, rem_ttl)) = cached_client_token_with_ttl() {
         id.client_token = ct;
+        id.client_token_ttl_secs = Some(rem_ttl);
     }
     if let Some(c) = cookies.as_deref().filter(|s| !s.trim().is_empty()) {
         let _ = save_sealed_cookies_for_epoch(epoch, c);
@@ -1133,6 +1289,9 @@ pub fn install_captured_identity(
     }
     let now = now_unix_secs();
     if let Ok(mut g) = IDENTITY_STORE.write() {
+        if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+            return;
+        }
         if id.secs_remaining(now) <= RENEW_AHEAD_SECS {
             g.held_user_token = Some(id.access_token.clone());
         } else {
@@ -1151,21 +1310,46 @@ pub fn seed_legacy_bearer_token(raw: &str) {
     }
 }
 
-/// Imports a pasted `sp_dc` cookie string, immediately validates it against `/api/token`
-/// + `clienttoken`, seals it via Windows DPAPI, and installs the live user identity.
-pub async fn import_sp_dc_cookie(raw: &str) -> Result<SpotifyIdentity, String> {
+async fn import_sp_dc_cookie_internal(
+    raw: &str,
+    expected_epoch: u64,
+    force_refresh: bool,
+) -> Result<SpotifyIdentity, String> {
     let ParsedSpotifyCredential::Cookie(cookie_hdr) = parse_spotify_credential(raw) else {
         return Err("未检测到有效的 Spotify sp_dc Cookie".to_string());
     };
-    let epoch = current_cookie_epoch();
-    let id = fetch_web_player_identity(Some(&cookie_hdr), true).await?;
-    install_captured_identity(id.clone(), Some(cookie_hdr), epoch);
+    if COOKIE_EPOCH.load(Ordering::Acquire) != expected_epoch {
+        return Err("Spotify 登录状态已变更，取消导入旧凭证".to_string());
+    }
+    let id = fetch_web_player_identity(Some(&cookie_hdr), true, force_refresh).await?;
+    if COOKIE_EPOCH.load(Ordering::Acquire) != expected_epoch {
+        return Err("Spotify 已退出登录，放弃写入旧凭证".to_string());
+    }
+    install_captured_identity(id.clone(), Some(cookie_hdr), expected_epoch);
     Ok(id)
 }
 
-/// Clears all in-memory user/guest identities and deletes the DPAPI-sealed cookie vault.
+/// Imports a pasted or captured `sp_dc` cookie string bound to a pre-captured `COOKIE_EPOCH`
+/// so an in-flight login/import can never undo a concurrent `sign_out()`.
+pub async fn import_sp_dc_cookie_for_epoch(
+    raw: &str,
+    expected_epoch: u64,
+) -> Result<SpotifyIdentity, String> {
+    import_sp_dc_cookie_internal(raw, expected_epoch, false).await
+}
+
+/// Imports a pasted `sp_dc` cookie string, immediately validates it against `/api/token`
+/// + `clienttoken`, seals it via Windows DPAPI, and installs the live user identity.
+pub async fn import_sp_dc_cookie(raw: &str) -> Result<SpotifyIdentity, String> {
+    let epoch = current_cookie_epoch();
+    import_sp_dc_cookie_for_epoch(raw, epoch).await
+}
+
+/// Clears all in-memory user/guest identities, invalidates cached `client-token`, and
+/// deletes the DPAPI-sealed cookie vault.
 pub fn sign_out() {
     clear_sealed_cookies();
+    invalidate_client_token();
     if let Ok(mut g) = IDENTITY_STORE.write() {
         g.user = None;
         g.held_user_token = None;
@@ -1209,7 +1393,8 @@ pub async fn get_user_identity(
             if let Some(id) = read_fresh_user_identity(force_refresh) {
                 return Ok(id);
             }
-            return import_sp_dc_cookie(cred).await;
+            let epoch = current_cookie_epoch();
+            return import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
         }
     }
 
@@ -1228,8 +1413,11 @@ pub async fn get_user_identity(
     let sealed_cookies = load_sealed_cookies();
 
     if let Some(ref cookies) = sealed_cookies {
-        match fetch_web_player_identity(Some(cookies), true).await {
+        match fetch_web_player_identity(Some(cookies), true, force_refresh).await {
             Ok(id) => {
+                if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                    return Err("Spotify 已退出登录".to_string());
+                }
                 install_captured_identity(id.clone(), None, epoch);
                 return Ok(id);
             }
@@ -1242,13 +1430,19 @@ pub async fn get_user_identity(
                 return Err(e);
             }
             Err(primary_err) => {
-                // Self-healing fallback: try zero-render Edge profile renewal if registered.
-                let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
-                if let Some(hook) = hook_opt {
-                    if let Ok((fresh_id, fresh_cookies)) = hook().await {
-                        if fresh_id.is_valid_user() {
-                            install_captured_identity(fresh_id.clone(), fresh_cookies, epoch);
-                            return Ok(fresh_id);
+                // Self-healing fallback: try zero-render Edge profile renewal ONLY while still
+                // signed in with an unchanged DPAPI vault epoch.
+                if COOKIE_EPOCH.load(Ordering::Acquire) == epoch && has_saved_cookies() {
+                    let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
+                    if let Some(hook) = hook_opt {
+                        if let Ok((fresh_id, fresh_cookies)) = hook().await {
+                            if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                                return Err("Spotify 已退出登录".to_string());
+                            }
+                            if fresh_id.is_valid_user() {
+                                install_captured_identity(fresh_id.clone(), fresh_cookies, epoch);
+                                return Ok(fresh_id);
+                            }
                         }
                     }
                 }
@@ -1268,17 +1462,8 @@ pub async fn get_user_identity(
         }
     }
 
-    // Last resort: check if zero-render Edge profile already has an authenticated Spotify session.
-    let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
-    if let Some(hook) = hook_opt {
-        if let Ok((fresh_id, fresh_cookies)) = hook().await {
-            if fresh_id.is_valid_user() {
-                install_captured_identity(fresh_id.clone(), fresh_cookies, epoch);
-                return Ok(fresh_id);
-            }
-        }
-    }
-
+    // Never invoke EDGE_REFRESH_HOOK when signed out / no DPAPI cookie vault exists,
+    // so logging out cannot silently resurrect a prior browser profile session.
     Err("未登录 Spotify 账号，请点击「登录 Spotify」或粘贴 sp_dc Cookie".to_string())
 }
 
@@ -1294,12 +1479,16 @@ fn build_legacy_bearer_identity(explicit_cred: Option<&str>) -> Option<SpotifyId
                 .ok()
                 .and_then(|g| g.legacy_bearer.clone())
         })?;
+    let (client_token, client_token_ttl_secs) = cached_client_token_with_ttl()
+        .map(|(ct, ttl)| (ct, Some(ttl)))
+        .unwrap_or_else(|| (String::new(), None));
     Some(SpotifyIdentity {
         access_token: tok,
-        client_token: cached_client_token().unwrap_or_default(),
+        client_token,
         expires_at_unix: now_unix_secs().saturating_add(1800),
         is_anonymous: false,
         client_id: String::new(),
+        client_token_ttl_secs,
     })
 }
 
@@ -1315,7 +1504,7 @@ pub async fn get_guest_identity(force_refresh: bool) -> Result<SpotifyIdentity, 
             return Ok(id);
         }
     }
-    let id = fetch_web_player_identity(None, false).await?;
+    let id = fetch_web_player_identity(None, false, force_refresh).await?;
     if let Ok(mut g) = IDENTITY_STORE.write() {
         g.guest = Some(id.clone());
     }
@@ -1544,5 +1733,95 @@ mod tests {
         assert!(q.starts_with("reason=init&productType=web_player&totp="));
         assert!(q.contains("&totpServer="));
         assert!(q.ends_with("&totpVer=61"));
+    }
+
+    #[test]
+    fn invalidate_client_token_clears_memory_cache_and_ttl_is_bounded() {
+        let disk_path = client_token_cache_path_readonly();
+        let prev_disk = std::fs::read(&disk_path).ok();
+        let prev_mem = CLIENT_TOKEN_MEM.read().ok().and_then(|g| g.clone());
+
+        assert_eq!(
+            normalize_client_token_ttl_secs(0),
+            CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS
+        );
+        assert!(normalize_client_token_ttl_secs(0) <= MAX_CLIENT_TOKEN_TTL_SECS);
+        assert_eq!(normalize_client_token_ttl_secs(1800), 1800);
+        assert_eq!(
+            normalize_client_token_ttl_secs(14 * 24 * 3600),
+            MAX_CLIENT_TOKEN_TTL_SECS
+        );
+
+        let now = now_unix_secs();
+        if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+            *g = Some(CachedClientToken {
+                token: "test_client_token_value_123456".to_string(),
+                expires_at_unix: now + 3600,
+                client_id: "cid_test".to_string(),
+            });
+        }
+        assert_eq!(
+            cached_client_token().as_deref(),
+            Some("test_client_token_value_123456")
+        );
+
+        invalidate_client_token();
+        assert!(
+            CLIENT_TOKEN_MEM.read().unwrap().is_none(),
+            "invalidate_client_token must clear CLIENT_TOKEN_MEM"
+        );
+        assert!(
+            !disk_path.exists(),
+            "invalidate_client_token must remove spotify_client_token.json"
+        );
+        assert!(cached_client_token().is_none());
+
+        // Stale epoch must be rejected by install_captured_identity without touching store/cache.
+        let cur_epoch = current_cookie_epoch();
+        let stale_epoch = cur_epoch.wrapping_sub(1);
+        let stale_id = SpotifyIdentity {
+            access_token: "stale_access_token_should_not_install_1234567890".to_string(),
+            client_token: "stale_ct_should_not_install_123456".to_string(),
+            expires_at_unix: now + 3600,
+            is_anonymous: false,
+            client_id: "cid_stale".to_string(),
+            client_token_ttl_secs: Some(900),
+        };
+        install_captured_identity(stale_id, None, stale_epoch);
+        assert!(
+            CLIENT_TOKEN_MEM.read().unwrap().is_none(),
+            "stale epoch must not store client_token"
+        );
+        assert_ne!(
+            current_user_access_token_snapshot().as_deref(),
+            Some("stale_access_token_should_not_install_1234567890")
+        );
+
+        // Restore pre-test disk/memory state so developer machine caches remain untouched.
+        if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+            *g = prev_mem;
+        }
+        if let Some(bytes) = prev_disk {
+            let _ = write_file_atomic(&disk_path, &bytes);
+        } else {
+            let _ = std::fs::remove_file(&disk_path);
+        }
+    }
+
+    #[test]
+    fn parse_totp_secrets_from_js_unescapes_quotes_and_backslashes() {
+        let js = r#"
+            const a = {secret:",7/*F(\"rLJ2oxaKL^f+E1xvP@N",version:61};
+            const b = {version:60,secret:"OmE{ZA.J^\":0FG\\Uz?[@WW"};
+            const c = {secret:'abc\'def\\ghi"jkl',version:62};
+        "#;
+        let parsed = parse_totp_secrets_from_js(js);
+        assert_eq!(parsed.len(), 3);
+        let v62 = parsed.iter().find(|e| e.version == 62).expect("v62");
+        assert_eq!(v62.secret_bytes.as_slice(), br#"abc'def\ghi"jkl"#);
+        let v61 = parsed.iter().find(|e| e.version == 61).expect("v61");
+        assert_eq!(v61.secret_bytes.as_slice(), b",7/*F(\"rLJ2oxaKL^f+E1xvP@N");
+        let v60 = parsed.iter().find(|e| e.version == 60).expect("v60");
+        assert_eq!(v60.secret_bytes.as_slice(), b"OmE{ZA.J^\":0FG\\Uz?[@WW");
     }
 }

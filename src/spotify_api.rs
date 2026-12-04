@@ -232,10 +232,8 @@ fn baseline_pathfinder_hashes() -> HashMap<String, String> {
             "home",
             "5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1",
         ),
-        (
-            "homeSection",
-            "5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1",
-        ),
+        // Scraped dynamically from Spotify web-player chunks on first use (never alias `home`).
+        ("homeSection", ""),
         (
             "browseAll",
             "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001",
@@ -272,14 +270,9 @@ fn baseline_pathfinder_hashes() -> HashMap<String, String> {
             "queryArtistDiscographyAlbums",
             "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
         ),
-        (
-            "queryArtistDiscographySingles",
-            "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
-        ),
-        (
-            "queryArtistDiscographyCompilations",
-            "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
-        ),
+        // Scraped dynamically from Spotify web-player chunks on first use (never alias Albums).
+        ("queryArtistDiscographySingles", ""),
+        ("queryArtistDiscographyCompilations", ""),
         (
             "searchTracks",
             "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751",
@@ -316,18 +309,14 @@ fn baseline_pathfinder_hashes() -> HashMap<String, String> {
             "addToLibrary",
             "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
         ),
-        (
-            "removeFromLibrary",
-            "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
-        ),
+        // Scraped dynamically from Spotify web-player chunks on first use (never alias `addToLibrary`).
+        ("removeFromLibrary", ""),
         (
             "addToPlaylist",
             "b907ad6b088d5bf7680fa81198996d58398c2d55dfcdf59fcc959e0be98a418a",
         ),
-        (
-            "removeFromPlaylist",
-            "b907ad6b088d5bf7680fa81198996d58398c2d55dfcdf59fcc959e0be98a418a",
-        ),
+        // Scraped dynamically from Spotify web-player chunks on first use (never alias `addToPlaylist`).
+        ("removeFromPlaylist", ""),
     ];
     entries
         .iter()
@@ -359,9 +348,26 @@ fn ensure_ops_loaded() {
     if let Ok(mut g) = OPS_REGISTRY.write() {
         if !g.loaded_disk {
             if let Some(map) = disk_map {
-                for (op, h) in map {
-                    if g.hashes.contains_key(&op) && HEX64_RE.is_match(&h) {
-                        g.hashes.insert(op, h);
+                // Reject cross-operation duplicate hashes (e.g. from pre-fix disk caches).
+                let mut hash_counts: HashMap<&str, usize> = HashMap::new();
+                for (op, h) in &map {
+                    if g.hashes.contains_key(op) && HEX64_RE.is_match(h) {
+                        *hash_counts.entry(h.as_str()).or_insert(0) += 1;
+                    }
+                }
+                for (op, h) in &map {
+                    if !g.hashes.contains_key(op) || !HEX64_RE.is_match(h) {
+                        continue;
+                    }
+                    if hash_counts.get(h.as_str()).copied().unwrap_or(0) > 1 {
+                        continue;
+                    }
+                    let collides_other = g
+                        .hashes
+                        .iter()
+                        .any(|(other_op, other_h)| other_op != op && other_h == h);
+                    if !collides_other {
+                        g.hashes.insert(op.clone(), h.clone());
                     }
                 }
             }
@@ -370,12 +376,25 @@ fn ensure_ops_loaded() {
     }
 }
 
+fn is_known_pathfinder_op(op_name: &str) -> bool {
+    ensure_ops_loaded();
+    OPS_REGISTRY
+        .read()
+        .ok()
+        .is_some_and(|g| g.hashes.contains_key(op_name))
+}
+
 pub fn get_persisted_query_hash(op_name: &str) -> Option<String> {
     ensure_ops_loaded();
     OPS_REGISTRY
         .read()
         .ok()
-        .and_then(|g| g.hashes.get(op_name).cloned())
+        .and_then(|g| {
+            g.hashes
+                .get(op_name)
+                .filter(|h| HEX64_RE.is_match(h))
+                .cloned()
+        })
 }
 
 /// Extracts persisted GraphQL operation hashes (`"opName","query|mutation","<64-hex>"`)
@@ -507,7 +526,7 @@ async fn scrape_pathfinder_ops(needed: &HashSet<String>) -> Option<HashMap<Strin
 
 async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
     let _lock = OPS_REFRESH_LOCK.lock().await;
-    if get_persisted_query_hash(stale_op).as_deref() != Some(stale_hash) {
+    if get_persisted_query_hash(stale_op).as_deref().unwrap_or("") != stale_hash {
         return true;
     }
     if let Ok(g) = OPS_REGISTRY.read() {
@@ -529,7 +548,13 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
             Some(found_map) => {
                 for (op, h) in found_map.iter() {
                     if reg.hashes.contains_key(op) && HEX64_RE.is_match(h) {
-                        if reg.hashes.get(op).map(String::as_str) != Some(h.as_str()) {
+                        let collides_other = reg
+                            .hashes
+                            .iter()
+                            .any(|(other_op, other_h)| other_op != op && other_h == h);
+                        if !collides_other
+                            && reg.hashes.get(op).map(String::as_str) != Some(h.as_str())
+                        {
                             reg.hashes.insert(op.clone(), h.clone());
                             if op == stale_op {
                                 updated = true;
@@ -538,7 +563,12 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
                     }
                 }
                 reg.record_refresh_outcome(Instant::now(), true);
-                if let Ok(bytes) = serde_json::to_vec_pretty(&reg.hashes) {
+                let persistable: HashMap<&String, &String> = reg
+                    .hashes
+                    .iter()
+                    .filter(|(_, v)| HEX64_RE.is_match(v))
+                    .collect();
+                if let Ok(bytes) = serde_json::to_vec_pretty(&persistable) {
                     let _ = auth::write_file_atomic(&ops_cache_path(), &bytes);
                 }
             }
@@ -876,6 +906,7 @@ async fn send_webplayer_request(
         }
 
         if status == 401 && attempt == 0 {
+            auth::invalidate_client_token();
             if is_guest {
                 auth::invalidate_guest_identity();
             }
@@ -904,6 +935,40 @@ async fn send_webplayer_request(
     Err(TransportError::AuthRequired(
         "Spotify 认证重试失败，请重新登录".to_string(),
     ))
+}
+
+fn is_stale_pathfinder_graphql_error(errs: &[Value]) -> bool {
+    errs.iter().any(|err| {
+        if let Some(code) = err.pointer("/extensions/code").and_then(Value::as_str) {
+            let cu = code.trim().to_ascii_uppercase();
+            if matches!(
+                cu.as_str(),
+                "PERSISTED_QUERY_NOT_FOUND"
+                    | "PERSISTED_QUERY_NOT_SUPPORTED"
+                    | "UNKNOWN_OPERATION"
+                    | "OPERATION_NOT_FOUND"
+            ) {
+                return true;
+            }
+        }
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        msg.contains("persistedquerynotfound")
+            || msg.contains("persistedquerynotsupported")
+            || msg.contains("invalid query hash")
+            || msg.contains("unknown operation")
+            || msg.contains("operation not found")
+            || msg.contains("query not found")
+            || msg.contains("cannot query field")
+            || (msg.contains("operation")
+                && (msg.contains("mismatch")
+                    || msg.contains("does not match")
+                    || msg.contains("not found")
+                    || msg.contains("unknown")))
+    })
 }
 
 async fn pathfinder_query_once(
@@ -951,9 +1016,7 @@ async fn pathfinder_query_once(
                 .and_then(Value::as_object)
                 .is_some_and(|obj| obj.values().any(|v| !v.is_null()));
             if !data_usable {
-                if first_msg.contains("PersistedQueryNotFound")
-                    || first_msg.contains("Invalid query hash")
-                {
+                if is_stale_pathfinder_graphql_error(errs) {
                     return Err(TransportError::StaleQuery(first_msg.to_string()));
                 }
                 return Err(TransportError::Other(format!(
@@ -972,8 +1035,20 @@ async fn pathfinder_query(
     require_user: bool,
     explicit_cred: Option<&str>,
 ) -> Result<Value, String> {
-    let hash = get_persisted_query_hash(op_name)
-        .ok_or_else(|| format!("未知的 Spotify Pathfinder 操作: {op_name}"))?;
+    let hash = match get_persisted_query_hash(op_name) {
+        Some(h) => h,
+        None => {
+            if !is_known_pathfinder_op(op_name) {
+                return Err(format!("未知的 Spotify Pathfinder 操作: {op_name}"));
+            }
+            if refresh_persisted_hashes(op_name, "").await {
+                get_persisted_query_hash(op_name)
+                    .ok_or_else(|| format!("Spotify 查询哈希缺失且刷新失败 ({op_name})"))?
+            } else {
+                return Err(format!("Spotify 查询哈希缺失且刷新失败 ({op_name})"));
+            }
+        }
+    };
 
     match pathfinder_query_once(op_name, &hash, &variables, require_user, explicit_cred).await {
         Ok(data) => Ok(data),
@@ -1049,6 +1124,7 @@ pub async fn spclient_get_raw(
             .to_vec();
 
         if status == 401 && attempt == 0 {
+            auth::invalidate_client_token();
             if is_guest {
                 auth::invalidate_guest_identity();
             }
@@ -1105,6 +1181,7 @@ pub async fn spclient_post_bytes(
             .to_vec();
 
         if status == 401 && attempt == 0 {
+            auth::invalidate_client_token();
             continue;
         }
         return Ok((status, bytes, retry_after));
@@ -1752,6 +1829,43 @@ pub async fn fetch_user_library_artists(cred: &str) -> Result<Vec<SpotifyCard>, 
     Ok(snap.artists)
 }
 
+fn parse_library_track_entry(entry: &Value) -> Option<AgentTrackInput> {
+    let track_obj = entry.pointer("/track/data")?;
+    let mut merged = track_obj.clone();
+    if merged
+        .get("uri")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .is_empty()
+    {
+        if let Some(u) = entry.pointer("/track/_uri").and_then(Value::as_str) {
+            if let Some(obj) = merged.as_object_mut() {
+                obj.insert("uri".to_string(), Value::String(u.to_string()));
+            }
+        }
+    }
+    parse_gql_track(&merged, None, None)
+}
+
+fn extract_home_saved_tracks(saved_data: &Value) -> (Vec<AgentTrackInput>, Option<String>) {
+    let mut songs = Vec::new();
+    let mut liked_art: Option<String> = None;
+    if let Some(items) = saved_data
+        .pointer("/me/library/tracks/items")
+        .and_then(Value::as_array)
+    {
+        for entry in items {
+            if let Some(tr) = parse_library_track_entry(entry) {
+                if liked_art.is_none() {
+                    liked_art = tr.artwork_url.clone();
+                }
+                songs.push(tr);
+            }
+        }
+    }
+    (songs, liked_art)
+}
+
 pub async fn fetch_user_saved_tracks(cred: &str) -> Result<Vec<AgentTrackInput>, String> {
     let explicit_opt = (!cred.trim().is_empty()).then_some(cred.trim());
     let mut tracks = Vec::new();
@@ -1791,18 +1905,7 @@ pub async fn fetch_user_saved_tracks(cred: &str) -> Result<Vec<AgentTrackInput>,
         }
         let batch_len = items.len();
         for entry in &items {
-            let Some(track_obj) = entry.pointer("/track/data") else {
-                continue;
-            };
-            let mut merged = track_obj.clone();
-            if merged.get("uri").and_then(Value::as_str).unwrap_or("").is_empty() {
-                if let Some(u) = entry.pointer("/track/_uri").and_then(Value::as_str) {
-                    if let Some(obj) = merged.as_object_mut() {
-                        obj.insert("uri".to_string(), Value::String(u.to_string()));
-                    }
-                }
-            }
-            if let Some(tr) = parse_gql_track(&merged, None, None) {
+            if let Some(tr) = parse_library_track_entry(entry) {
                 tracks.push(tr);
             }
         }
@@ -2127,21 +2230,9 @@ pub async fn fetch_home_bundle(cred: &str) -> Result<SpotifyHomeBundle, String> 
     // 1. Saved songs & user library playlists/albums (when signed in).
     let mut liked_art: Option<String> = None;
     if let Some(Ok(saved_data)) = saved_res {
-        if let Some(items) = saved_data
-            .pointer("/me/library/tracks/items")
-            .and_then(Value::as_array)
-        {
-            for entry in items {
-                if let Some(tr_obj) = entry.pointer("/track/data") {
-                    if let Some(tr) = parse_gql_track(tr_obj, None, None) {
-                        if liked_art.is_none() {
-                            liked_art = tr.artwork_url.clone();
-                        }
-                        songs.push(tr);
-                    }
-                }
-            }
-        }
+        let (extracted_songs, extracted_art) = extract_home_saved_tracks(&saved_data);
+        liked_art = extracted_art;
+        songs.extend(extracted_songs);
     }
 
     if let Some(Ok(lib)) = lib_res {
@@ -3879,7 +3970,6 @@ mod tests {
         for op in [
             "profileAttributes",
             "home",
-            "homeSection",
             "browseAll",
             "browsePage",
             "libraryV3",
@@ -3888,18 +3978,30 @@ mod tests {
             "getAlbum",
             "getTrack",
             "queryArtistOverview",
+            "queryArtistDiscographyAlbums",
             "searchTracks",
             "searchAlbums",
             "searchArtists",
             "searchPlaylists",
             "fetchEntitiesForRecentlyPlayed",
             "addToLibrary",
-            "removeFromLibrary",
             "addToPlaylist",
-            "removeFromPlaylist",
         ] {
             let h = get_persisted_query_hash(op).expect("baseline hash present");
             assert!(HEX64_RE.is_match(&h), "invalid hash for {op}: {h}");
+        }
+        // Operations without statically pinned hashes remain registered for live chunk scraping.
+        for dynamic_op in [
+            "homeSection",
+            "removeFromLibrary",
+            "removeFromPlaylist",
+            "queryArtistDiscographySingles",
+            "queryArtistDiscographyCompilations",
+        ] {
+            assert!(
+                is_known_pathfinder_op(dynamic_op),
+                "dynamic op {dynamic_op} must be registered"
+            );
         }
 
         let fake_js = r#"foo("home","query","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),bar("addToLibrary","mutation","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")"#;
@@ -4103,5 +4205,86 @@ mod tests {
             &mut seen_http
         )
         .is_none());
+    }
+
+    #[test]
+    fn baseline_pathfinder_hashes_have_zero_cross_op_collisions_and_stale_errors_detected() {
+        let base = baseline_pathfinder_hashes();
+        assert_ne!(base.get("removeFromLibrary"), base.get("addToLibrary"));
+        assert_ne!(base.get("removeFromPlaylist"), base.get("addToPlaylist"));
+        assert_ne!(base.get("homeSection"), base.get("home"));
+        assert_ne!(
+            base.get("queryArtistDiscographySingles"),
+            base.get("queryArtistDiscographyAlbums")
+        );
+        assert_ne!(
+            base.get("queryArtistDiscographyCompilations"),
+            base.get("queryArtistDiscographyAlbums")
+        );
+
+        let mut seen_hashes: HashMap<&str, &str> = HashMap::new();
+        for (op, hash) in &base {
+            if hash.is_empty() {
+                continue;
+            }
+            assert!(HEX64_RE.is_match(hash), "invalid baseline hash for {op}");
+            if let Some(prev_op) = seen_hashes.insert(hash.as_str(), op.as_str()) {
+                panic!("cross-op hash collision between {prev_op} and {op}: {hash}");
+            }
+        }
+
+        assert!(is_stale_pathfinder_graphql_error(&[
+            json!({ "message": "PersistedQueryNotFound" })
+        ]));
+        assert!(is_stale_pathfinder_graphql_error(&[
+            json!({ "message": "failed", "extensions": { "code": "PERSISTED_QUERY_NOT_FOUND" } })
+        ]));
+        assert!(is_stale_pathfinder_graphql_error(&[
+            json!({ "message": "Unknown operation name: removeFromLibrary" })
+        ]));
+        assert!(!is_stale_pathfinder_graphql_error(&[
+            json!({ "message": "Unauthorized", "extensions": { "code": "UNAUTHENTICATED" } })
+        ]));
+    }
+
+    #[test]
+    fn extract_home_saved_tracks_merges_track_underscore_uri_and_populates_liked_art() {
+        let saved_data = json!({
+            "me": {
+                "library": {
+                    "tracks": {
+                        "items": [
+                            {
+                                "track": {
+                                    "_uri": "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+                                    "data": {
+                                        "__typename": "Track",
+                                        "name": "Never Gonna Give You Up",
+                                        "duration": { "totalMilliseconds": 213573 },
+                                        "artists": {
+                                            "items": [{ "profile": { "name": "Rick Astley" } }]
+                                        },
+                                        "albumOfTrack": {
+                                            "name": "Whenever You Need Somebody",
+                                            "coverArt": {
+                                                "sources": [
+                                                    { "url": "https://i.scdn.co/image/liked640", "width": 640 }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (songs, liked_art) = extract_home_saved_tracks(&saved_data);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, "sp:4cOdK2wGLETKBW3PvgPWqT");
+        assert_eq!(songs[0].catalog_id.as_deref(), Some("4cOdK2wGLETKBW3PvgPWqT"));
+        assert_eq!(songs[0].name, "Never Gonna Give You Up");
+        assert_eq!(liked_art.as_deref(), Some("https://i.scdn.co/image/liked640"));
     }
 }

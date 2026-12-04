@@ -1586,36 +1586,60 @@ pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    if let Some(ms_str) = s.strip_suffix("ms") {
-        return ms_str.trim().parse::<f64>().ok().map(|v| v / 1000.0);
-    }
-    if let Some(sec_str) = s.strip_suffix('s') {
-        return sec_str.trim().parse::<f64>().ok();
-    }
-    let parts: Vec<&str> = s.split(':').collect();
-    match parts.len() {
-        1 => parts[0].parse::<f64>().ok(),
-        2 => {
-            let m = parts[0].parse::<f64>().ok()?;
-            let sec = parts[1].parse::<f64>().ok()?;
-            Some(m * 60.0 + sec)
+    let val = if let Some(ms_str) = s.strip_suffix("ms") {
+        ms_str.trim().parse::<f64>().ok().map(|v| v / 1000.0)
+    } else if let Some(sec_str) = s.strip_suffix('s') {
+        sec_str.trim().parse::<f64>().ok()
+    } else {
+        let parts: Vec<&str> = s.split(':').collect();
+        match parts.len() {
+            1 => parts[0].parse::<f64>().ok(),
+            2 => {
+                let m = parts[0].parse::<f64>().ok()?;
+                let sec = parts[1].parse::<f64>().ok()?;
+                if !m.is_finite() || !sec.is_finite() || m < 0.0 || sec < 0.0 {
+                    return None;
+                }
+                Some(m * 60.0 + sec)
+            }
+            3 => {
+                let h = parts[0].parse::<f64>().ok()?;
+                let m = parts[1].parse::<f64>().ok()?;
+                let sec = parts[2].parse::<f64>().ok()?;
+                if !h.is_finite()
+                    || !m.is_finite()
+                    || !sec.is_finite()
+                    || h < 0.0
+                    || m < 0.0
+                    || sec < 0.0
+                {
+                    return None;
+                }
+                Some(h * 3600.0 + m * 60.0 + sec)
+            }
+            4 => {
+                // W3C TTML `HH:MM:SS:FF` frame-qualified clock time (30fps nominal)
+                let h = parts[0].parse::<f64>().ok()?;
+                let m = parts[1].parse::<f64>().ok()?;
+                let sec = parts[2].parse::<f64>().ok()?;
+                let frames = parts[3].parse::<f64>().ok()?;
+                if !h.is_finite()
+                    || !m.is_finite()
+                    || !sec.is_finite()
+                    || !frames.is_finite()
+                    || h < 0.0
+                    || m < 0.0
+                    || sec < 0.0
+                    || frames < 0.0
+                {
+                    return None;
+                }
+                Some(h * 3600.0 + m * 60.0 + sec + frames / 30.0)
+            }
+            _ => None,
         }
-        3 => {
-            let h = parts[0].parse::<f64>().ok()?;
-            let m = parts[1].parse::<f64>().ok()?;
-            let sec = parts[2].parse::<f64>().ok()?;
-            Some(h * 3600.0 + m * 60.0 + sec)
-        }
-        4 => {
-            // W3C TTML `HH:MM:SS:FF` frame-qualified clock time (30fps nominal)
-            let h = parts[0].parse::<f64>().ok()?;
-            let m = parts[1].parse::<f64>().ok()?;
-            let sec = parts[2].parse::<f64>().ok()?;
-            let frames = parts[3].parse::<f64>().ok()?;
-            Some(h * 3600.0 + m * 60.0 + sec + frames / 30.0)
-        }
-        _ => None,
-    }
+    };
+    val.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn unescape_xml_entities(input: &str) -> String {
@@ -2542,7 +2566,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         let p_dur = extract_xml_attr(p_attrs, "dur").and_then(parse_timestamp_str);
         let p_end = extract_xml_attr(p_attrs, "end")
             .and_then(parse_timestamp_str)
-            .or_else(|| p_begin.zip(p_dur).map(|(b, d)| b + d));
+            .or_else(|| p_begin.zip(p_dur).map(|(b, d)| b + d).filter(|v| v.is_finite()));
         let itunes_key = extract_xml_attr(p_attrs, "itunes:key").map(|s| s.to_string());
         let agent = extract_xml_attr(p_attrs, "ttm:agent").map(|s| s.to_string());
 
@@ -2648,7 +2672,12 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                             extract_xml_attr(head, "dur").and_then(parse_timestamp_str);
                         let bg_tag_end = extract_xml_attr(head, "end")
                             .and_then(parse_timestamp_str)
-                            .or_else(|| bg_tag_begin.zip(bg_tag_dur).map(|(b, d)| b + d));
+                            .or_else(|| {
+                                bg_tag_begin
+                                    .zip(bg_tag_dur)
+                                    .map(|(b, d)| b + d)
+                                    .filter(|v| v.is_finite())
+                            });
                         if let Some(te) = bg_tag_end {
                             bg_explicit_end =
                                 Some(bg_explicit_end.map_or(te, |prev| prev.max(te)));
@@ -2887,11 +2916,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         return None;
     }
 
-    lines.sort_by(|a, b| {
-        a.start_sec
-            .partial_cmp(&b.start_sec)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    lines.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
     // Cap line-only TTML `end_sec` cleanly when no explicit `end` was authored (never truncating timed `x-bg`!)
     for i in 0..lines.len().saturating_sub(1) {
@@ -2992,13 +3017,13 @@ fn normalize_inter_span_xml_text(raw: &str) -> String {
     let mut norm = String::with_capacity(unescaped.len());
     let mut prev_ws = false;
     for ch in unescaped.chars() {
-        if ch == '\r' || ch == '\n' || ch == '\t' {
+        if ch.is_whitespace() {
             if !prev_ws {
                 norm.push(' ');
                 prev_ws = true;
             }
         } else {
-            prev_ws = ch.is_whitespace();
+            prev_ws = false;
             norm.push(ch);
         }
     }
@@ -3124,6 +3149,7 @@ fn parse_ttml_inline_spans_ex(
                                 extract_xml_attr(attrs, "dur")
                                     .and_then(parse_timestamp_str)
                                     .map(|d| b + d)
+                                    .filter(|v| v.is_finite())
                             })
                             .unwrap_or(b + 0.22);
                         (b, e.max(b + 0.03))
@@ -3205,16 +3231,35 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
         let Some(cap) = LINE_HDR_RE.captures(trimmed) else {
             continue;
         };
-        let line_start_ms: f64 = cap[1].parse().unwrap_or(0.0);
-        let line_dur_ms: f64 = cap[2].parse().unwrap_or(2500.0);
+        let Ok(line_start_ms) = cap[1].parse::<f64>() else {
+            continue;
+        };
+        if !line_start_ms.is_finite() || line_start_ms < 0.0 {
+            continue;
+        }
+        let line_dur_ms: f64 = cap[2]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(2500.0);
         let rest = &cap[3];
 
         let tag_caps: Vec<_> = WORD_TAG_RE.captures_iter(rest).collect();
         let mut syllables = Vec::with_capacity(tag_caps.len());
         for idx in 0..tag_caps.len() {
             let full_m = tag_caps[idx].get(0).unwrap();
-            let ws_ms: f64 = tag_caps[idx][1].parse().unwrap_or(line_start_ms);
-            let wd_ms: f64 = tag_caps[idx][2].parse().unwrap_or(200.0);
+            let Some(ws_ms) = tag_caps[idx][1]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            else {
+                continue;
+            };
+            let wd_ms: f64 = tag_caps[idx][2]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(200.0);
             let txt_start = full_m.end();
             let txt_end = tag_caps
                 .get(idx + 1)
@@ -3226,6 +3271,9 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
             }
             let s0 = (ws_ms / 1000.0).max(0.0);
             let s1 = ((ws_ms + wd_ms.max(30.0)) / 1000.0).max(s0 + 0.03);
+            if !s0.is_finite() || !s1.is_finite() {
+                continue;
+            }
             syllables.push(LyricSyllable {
                 text: w_txt,
                 start_sec: s0,
@@ -3246,7 +3294,16 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
             continue;
         }
         let start_sec = (line_start_ms / 1000.0).max(0.0);
-        let end_sec = ((line_start_ms + line_dur_ms.max(150.0)) / 1000.0).max(start_sec + 0.15);
+        let raw_end_sec = ((line_start_ms + line_dur_ms.max(150.0)) / 1000.0).max(start_sec + 0.15);
+        if !start_sec.is_finite() || !raw_end_sec.is_finite() {
+            continue;
+        }
+        let max_syl_end = syllables
+            .iter()
+            .map(|s| s.end_sec)
+            .filter(|v| v.is_finite())
+            .fold(start_sec, f64::max);
+        let end_sec = raw_end_sec.max(max_syl_end);
         let translation = find_closest_translation_monotonic_with_cursor(
             &trans_map,
             &mut trans_used,
@@ -3280,6 +3337,8 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
         return None;
     }
 
+    lines.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
     Some(ParsedLyrics {
         source_name: "逐字同步歌词".to_string(),
         is_syllable_synced: true,
@@ -3288,13 +3347,14 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
     })
 }
 
-fn parse_lrc_timestamp_map(lrc: &str) -> Vec<(f64, String)> {
+fn parse_lrc_timestamp_map_with_clears(lrc: &str) -> (Vec<(f64, String)>, Vec<f64>) {
     static TAG_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\[(\d{1,2}:\d{1,2}(?:[\.:]\d{1,3})?)\]").expect("lrc tag re"));
+        Lazy::new(|| Regex::new(r"\[(\d{1,4}:\d{1,2}(?:[\.:]\d{1,3})?)\]").expect("lrc tag re"));
 
     let lrc = lrc.trim_start_matches('\u{feff}');
     // Intentionally do NOT apply community `[offset:...]` tags (`0x22b047` — prevents bogus uploader offsets!)
     let mut out = Vec::new();
+    let mut clears = Vec::new();
     for raw in lrc.lines() {
         let mut times = Vec::new();
         let mut last_end = 0usize;
@@ -3311,16 +3371,28 @@ fn parse_lrc_timestamp_map(lrc: &str) -> Vec<(f64, String)> {
                 times.push(t.max(0.0));
             }
         }
+        if times.is_empty() {
+            continue;
+        }
         let body = raw[last_end..].trim();
-        if body.is_empty() || body == "//" {
+        if body.is_empty() {
+            clears.extend(times);
+            continue;
+        }
+        if body == "//" {
             continue;
         }
         for t in times {
             out.push((t, body.to_string()));
         }
     }
-    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    out
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    clears.sort_by(|a, b| a.total_cmp(b));
+    (out, clears)
+}
+
+fn parse_lrc_timestamp_map(lrc: &str) -> Vec<(f64, String)> {
+    parse_lrc_timestamp_map_with_clears(lrc).0
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3396,7 +3468,7 @@ fn find_closest_translation_monotonic_with_cursor(
 /// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!) and caps
 /// `end_sec = next_start.min(start_sec + 4.0)` (`0x229cb4`) so >= 7.0s interludes trigger cleanly.
 pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> Option<ParsedLyrics> {
-    let raw_pairs = parse_lrc_timestamp_map(lrc);
+    let (raw_pairs, clear_times) = parse_lrc_timestamp_map_with_clears(lrc);
     if raw_pairs.is_empty() {
         return None;
     }
@@ -3424,19 +3496,26 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
     }
 
     static INLINE_TAG_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"<(\d{1,2}:\d{1,2}(?:[\.:]\d{1,3})?)>").expect("inline word lrc tag re")
+        Regex::new(r"<(\d{1,4}:\d{1,2}(?:[\.:]\d{1,3})?)>").expect("inline word lrc tag re")
     });
 
     let mut any_word = false;
     let mut lines = Vec::with_capacity(merged.len());
     for i in 0..merged.len() {
         let (start_sec, ref raw_txt, ref tr) = merged[i];
-        let next_start = if i + 1 < merged.len() {
+        let next_line_start = if i + 1 < merged.len() {
             merged[i + 1].0
         } else {
             start_sec + 4.0
         };
-        let mut end_sec = next_start.min(start_sec + 4.0).max(start_sec + 0.25);
+        let clear_idx = clear_times.partition_point(|&ct| ct <= start_sec + 0.02);
+        let clear_bound = clear_times
+            .get(clear_idx)
+            .copied()
+            .filter(|&ct| ct < next_line_start);
+        let next_start = clear_bound.unwrap_or(next_line_start);
+        let min_dur = if clear_bound.is_some() { 0.10 } else { 0.25 };
+        let mut end_sec = next_start.min(start_sec + 4.0).max(start_sec + min_dur);
 
         let mut syllables = Vec::new();
         let mut main_text = String::new();
@@ -3502,20 +3581,29 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
                 });
             }
 
-            if syllables.len() >= 2 {
-                has_word = true;
-                any_word = true;
-                if let Some(last_s) = syllables.last() {
-                    end_sec = end_sec.max(last_s.end_sec).min(next_start.max(start_sec + 0.25));
-                }
+            if !syllables.is_empty() {
                 recompute_utf16_offsets_ex(&mut main_text, &mut syllables, false);
-            } else {
-                syllables.clear();
+                if !main_text.trim().is_empty() {
+                    has_word = true;
+                    any_word = true;
+                    if let Some(last_s) = syllables.last() {
+                        end_sec = end_sec
+                            .max(last_s.end_sec)
+                            .min(next_start.max(start_sec + min_dur));
+                    }
+                } else {
+                    syllables.clear();
+                    main_text.clear();
+                }
             }
         }
 
         if !has_word {
-            main_text = raw_txt.trim().to_string();
+            main_text = if tag_caps.is_empty() {
+                raw_txt.trim().to_string()
+            } else {
+                INLINE_TAG_RE.replace_all(raw_txt, "").trim().to_string()
+            };
         }
 
         if main_text.trim().is_empty() {
@@ -3562,32 +3650,67 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
 
 /// Auto-detects `.ttml`, `.yrc`, or `.lrc` from a local file string
 pub fn parse_any_lyrics_file(content: &str) -> Option<ParsedLyrics> {
+    static YRC_LINE_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^\[\d+,\d+\]\(\d+,\d+,").expect("yrc sniff re"));
+
     let trimmed = content.trim_start_matches('\u{feff}').trim();
     if trimmed.contains("<tt") && trimmed.contains("<p") {
-        return parse_ttml_lyrics(trimmed, "本地 TTML 逐词歌词");
+        if let Some(parsed) = parse_ttml_lyrics(trimmed, "本地 TTML 逐词歌词") {
+            return Some(parsed);
+        }
     }
-    if trimmed.lines().any(|l| l.starts_with('[') && l.contains("](")) {
-        return parse_yrc_lyrics(trimmed, None).map(|mut p| {
-            p.source_name = "本地 YRC 逐字歌词".to_string();
-            p
-        });
+    if trimmed.lines().any(|l| YRC_LINE_RE.is_match(l.trim())) {
+        if let Some(mut parsed) = parse_yrc_lyrics(trimmed, None) {
+            parsed.source_name = "本地 YRC 逐字歌词".to_string();
+            return Some(parsed);
+        }
     }
     parse_lrc_lyrics(trimmed, None, "本地 LRC 歌词")
 }
 
-static LOCAL_TRACK_PATHS: Lazy<std::sync::RwLock<HashMap<String, std::path::PathBuf>>> =
-    Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
+const LOCAL_TRACK_PATHS_MAX: usize = 8192;
+
+#[derive(Default)]
+struct BoundedLocalTrackPaths {
+    map: HashMap<String, std::path::PathBuf>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedLocalTrackPaths {
+    fn insert_bounded(&mut self, id: &str, path: std::path::PathBuf, max_entries: usize) {
+        if max_entries == 0 {
+            self.map.clear();
+            self.order.clear();
+            return;
+        }
+        if self.map.contains_key(id) {
+            self.map.insert(id.to_string(), path);
+            return;
+        }
+        while self.map.len() >= max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(id.to_string(), path);
+        self.order.push_back(id.to_string());
+    }
+}
+
+static LOCAL_TRACK_PATHS: Lazy<std::sync::RwLock<BoundedLocalTrackPaths>> =
+    Lazy::new(|| std::sync::RwLock::new(BoundedLocalTrackPaths::default()));
 
 /// Registers the backing filesystem path for a local/SMB track ID (e.g. `local:<hash>`)
 /// so `fetch_lyrics_with_pref_ex` can discover sibling `.ttml`/`.yrc`/`.lrc` sidecar files
-/// without coupling `lyrics.rs` to `local_media.rs`.
+/// with bounded memory across rescans.
 pub fn register_local_track_path(track_id: &str, path: std::path::PathBuf) {
     let id = track_id.trim();
     if id.is_empty() {
         return;
     }
-    if let Ok(mut map) = LOCAL_TRACK_PATHS.write() {
-        map.insert(id.to_string(), path);
+    if let Ok(mut cache) = LOCAL_TRACK_PATHS.write() {
+        cache.insert_bounded(id, path, LOCAL_TRACK_PATHS_MAX);
     }
 }
 
@@ -3596,7 +3719,12 @@ fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
     if id.is_empty() {
         return None;
     }
-    LOCAL_TRACK_PATHS.read().ok()?.get(id).cloned()
+    if let Ok(cache) = LOCAL_TRACK_PATHS.read() {
+        if let Some(path) = cache.map.get(id) {
+            return Some(path.clone());
+        }
+    }
+    crate::local_media::find_local_track_path(id)
 }
 
 fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
@@ -4142,7 +4270,7 @@ pub async fn fetch_lyrics_with_pref_ex(
                 }
                 line_fallback = Some(parsed);
             }
-        } else if raw_aid.starts_with("qq:") {
+        } else if raw_aid.starts_with("qq:") && pref == LyricsSourcePref::Auto {
             let qq_ck = crate::app_ui::active_qq_cookie();
             if let Some(parsed) =
                 crate::qq_api::fetch_lyrics_by_mid(raw_aid, qq_ck.as_deref()).await
@@ -5756,5 +5884,271 @@ mod bg_vocal_blur_regression_tests {
             0,
             "Explicit seek after reset_word_clamps() must jump immediately even for -0.17s"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_any_lyrics_file_accepts_lrc_lines_starting_with_paren_and_falls_through() {
+        let lrc_with_parens = "\
+[00:00.00](Intro)
+[00:14.50](Ooh yeah)
+[00:30.00](和声)
+[00:35.00]Normal vocal line
+";
+        let parsed = parse_any_lyrics_file(lrc_with_parens)
+            .expect("LRC with lines starting with '(' must not be rejected by YRC sniffer");
+        assert_eq!(parsed.lines.len(), 4);
+        assert_eq!(parsed.lines[0].text, "(Intro)");
+        assert_eq!(parsed.lines[1].text, "(Ooh yeah)");
+        assert_eq!(parsed.lines[2].text, "(和声)");
+        assert_eq!(parsed.lines[3].text, "Normal vocal line");
+
+        // LRC mentioning `<tt` and `<p` inside lyric text must also fall through to LRC cleanly
+        let lrc_with_xml_text = "[00:01.00]literal <tt and <p text\n[00:04.00]second line\n";
+        let parsed_xml_fallback = parse_any_lyrics_file(lrc_with_xml_text)
+            .expect("LRC containing <tt/<p substrings must fall through from TTML to LRC");
+        assert_eq!(parsed_xml_fallback.lines.len(), 2);
+
+        // Genuine YRC still parses as word-synced YRC
+        let yrc = "[1000,2000](1000,800,0)你(1800,1200,0)好\n";
+        let parsed_yrc = parse_any_lyrics_file(yrc).expect("valid YRC must parse");
+        assert!(parsed_yrc.is_syllable_synced);
+        assert_eq!(parsed_yrc.lines.len(), 1);
+        assert_eq!(parsed_yrc.lines[0].text, "你好");
+    }
+
+    #[test]
+    fn non_finite_and_negative_timestamps_are_rejected_without_sort_panic() {
+        for bad in [
+            "NaN",
+            "-NaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            "-1.5",
+            "-200ms",
+            "-3s",
+            "01:-5.0",
+            "NaN:00",
+            "1e309:00",
+            "1e308:00:00",
+        ] {
+            assert_eq!(
+                parse_timestamp_str(bad),
+                None,
+                "invalid timestamp `{bad}` must be rejected"
+            );
+        }
+        assert_eq!(parse_timestamp_str("00:01.500"), Some(1.5));
+        assert_eq!(parse_timestamp_str("1500ms"), Some(1.5));
+
+        // 35+ lines mixing NaN/inf/negative timestamps with out-of-order valid lines must never panic in driftsort
+        let mut ttml = String::from(r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>"#);
+        for i in 0..32usize {
+            let sec = 40.0 - (i as f64);
+            ttml.push_str(&format!(
+                r#"<p begin="{sec:.3}s" end="{:.3}s">Line {i}</p>"#,
+                sec + 1.0
+            ));
+            if i % 4 == 0 {
+                ttml.push_str(r#"<p begin="NaN" end="NaN">Bad NaN</p>"#);
+                ttml.push_str(r#"<p begin="inf" end="inf">Bad Inf</p>"#);
+                ttml.push_str(r#"<p begin="-5s" end="-1s">Bad Neg</p>"#);
+                ttml.push_str(
+                    r#"<p begin="10s" dur="1e309"><span begin="NaN" end="inf">Bad span</span></p>"#,
+                );
+            }
+        }
+        ttml.push_str("</div></body></tt>");
+
+        let parsed = parse_ttml_lyrics(&ttml, "TTML").expect("valid TTML lines must survive");
+        // 32 valid lines + 8 valid `<p begin="10s">` lines whose non-finite `dur` & `<span>`
+        // timings fell back safely to line-synced finite timestamps; all 24 NaN/Inf/Neg `<p>` lines dropped.
+        assert_eq!(parsed.lines.len(), 40);
+        for line in &parsed.lines {
+            assert!(
+                !matches!(line.text.as_str(), "Bad NaN" | "Bad Inf" | "Bad Neg"),
+                "malformed <p> line `{}` must be dropped",
+                line.text
+            );
+            assert!(line.start_sec.is_finite() && line.start_sec >= 0.0);
+            assert!(line.end_sec.is_finite() && line.end_sec >= line.start_sec);
+            if line.text == "Bad span" {
+                assert!(!line.has_word_sync);
+                assert!((line.start_sec - 10.0).abs() < 1e-6);
+            }
+        }
+        for w in parsed.lines.windows(2) {
+            assert!(w[0].start_sec <= w[1].start_sec);
+        }
+
+        // YRC with >308-digit overflow numbers (f64::INFINITY) must be skipped safely
+        let huge = "9".repeat(320);
+        let yrc_overflow = format!(
+            "[{huge},1000](1000,200,0)Overflow\n[2000,1000](2000,400,0)Good(2400,{huge},0)Ok\n"
+        );
+        let parsed_yrc = parse_yrc_lyrics(&yrc_overflow, None).expect("finite YRC line survives");
+        assert_eq!(parsed_yrc.lines.len(), 1);
+        assert!(parsed_yrc.lines[0].start_sec.is_finite());
+        assert!(parsed_yrc.lines[0].end_sec.is_finite());
+    }
+
+    #[test]
+    fn lrc_supports_100_plus_minutes_and_clearing_end_timestamps() {
+        let lrc = "\
+[ti:Long Podcast]
+[00:01.25]First cue
+[00:02.50]
+[00:15.00]Second cue
+[00:16.20]
+[100:00.50]Past 100 minutes
+[100:02.00]
+[125:30.00]<125:30.00>Long <125:31.00>karaoke<125:32.25>
+";
+        let parsed = parse_lrc_lyrics(lrc, None, "LRC").expect("parse long LRC");
+        assert_eq!(
+            parsed.lines.len(),
+            4,
+            "Empty clearing timestamps must bound preceding cues without emitting blank lines"
+        );
+        assert!((parsed.lines[0].start_sec - 1.25).abs() < 1e-6);
+        assert!(
+            (parsed.lines[0].end_sec - 2.50).abs() < 1e-6,
+            "Short cue must clear at [00:02.50], got {}",
+            parsed.lines[0].end_sec
+        );
+        assert!((parsed.lines[1].start_sec - 15.00).abs() < 1e-6);
+        assert!((parsed.lines[1].end_sec - 16.20).abs() < 1e-6);
+        assert!((parsed.lines[2].start_sec - 6000.50).abs() < 1e-6);
+        assert!((parsed.lines[2].end_sec - 6002.00).abs() < 1e-6);
+        assert_eq!(parsed.lines[2].text, "Past 100 minutes");
+        assert!((parsed.lines[3].start_sec - 7530.0).abs() < 1e-6);
+        assert!(parsed.lines[3].has_word_sync);
+        assert_eq!(parsed.lines[3].text, "Long karaoke");
+
+        // Round-trip Bilibili subtitle_body_to_lrc output with >= 100m cue and silence gap
+        let bili_body = serde_json::json!({
+            "body": [
+                { "from": 1.25, "to": 2.10, "content": "开场白" },
+                { "from": 6005.50, "to": 6007.00, "content": "百分钟以后" }
+            ]
+        });
+        let bili_lrc = crate::bilibili_api::subtitle_body_to_lrc(&bili_body, None)
+            .expect("bilibili subtitle converts to LRC");
+        let parsed_bili = parse_lrc_lyrics(&bili_lrc, None, "B站字幕").expect("parse bili lrc");
+        assert_eq!(parsed_bili.lines.len(), 2);
+        assert!((parsed_bili.lines[0].end_sec - 2.10).abs() < 1e-6);
+        assert!((parsed_bili.lines[1].start_sec - 6005.50).abs() < 1e-6);
+        assert!((parsed_bili.lines[1].end_sec - 6007.00).abs() < 1e-6);
+    }
+
+    #[test]
+    fn single_word_enhanced_lrc_keeps_word_sync_and_never_leaks_inline_tags() {
+        let lrc = "\
+[00:10.00]<00:10.00>Yeah<00:11.50>
+[00:15.00]Oh<00:16.25>
+[00:20.00]<00:20.00><00:21.00>
+[00:25.00]<00:25.00>Solo
+";
+        let parsed = parse_lrc_lyrics(lrc, None, "Enhanced LRC").expect("parse enhanced LRC");
+        assert_eq!(parsed.lines.len(), 3);
+        assert!(parsed.is_syllable_synced);
+
+        assert_eq!(parsed.lines[0].text, "Yeah");
+        assert!(!parsed.lines[0].text.contains('<'));
+        assert!(parsed.lines[0].has_word_sync);
+        assert_eq!(parsed.lines[0].syllables.len(), 1);
+        assert!((parsed.lines[0].end_sec - 11.50).abs() < 1e-6);
+
+        assert_eq!(parsed.lines[1].text, "Oh");
+        assert!(!parsed.lines[1].text.contains('<'));
+        assert!(parsed.lines[1].has_word_sync);
+        assert_eq!(parsed.lines[1].syllables.len(), 1);
+        assert!((parsed.lines[1].end_sec - 16.25).abs() < 1e-6);
+
+        assert_eq!(parsed.lines[2].text, "Solo");
+        assert!(!parsed.lines[2].text.contains('<'));
+        assert!(parsed.lines[2].has_word_sync);
+    }
+
+    #[test]
+    fn ttml_pretty_printed_indentation_collapses_to_single_space() {
+        assert_eq!(normalize_inter_span_xml_text("\n                "), " ");
+        assert_eq!(normalize_inter_span_xml_text("   \r\n\t   "), " ");
+        assert_eq!(normalize_inter_span_xml_text("  ,  "), " , ");
+
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:05.000" end="00:10.000">
+                <span begin="00:05.000" end="00:07.500">Line</span>
+                <span begin="00:07.500" end="00:10.000">zero</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:07.000" end="00:08.500">(part</span>
+                  <span begin="00:08.500" end="00:10.000">two)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse pretty-printed ttml");
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].text, "Line zero");
+        assert_eq!(parsed.lines[0].bg_text.as_deref(), Some("(part two)"));
+        assert!(!parsed.lines[0].text.contains("  "));
+        assert!(!parsed.lines[0].bg_text.as_deref().unwrap().contains("  "));
+    }
+
+    #[test]
+    fn yrc_extends_end_sec_to_last_syllable_and_sorts_out_of_order_lines() {
+        let yrc = "\
+[10000,0](10000,500,0)后(10500,1500,0)面
+[2000,100](2000,1000,0)前(3000,1500,0)面
+";
+        let parsed = parse_yrc_lyrics(yrc, None).expect("parse yrc");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "前面");
+        assert!((parsed.lines[0].start_sec - 2.0).abs() < 1e-6);
+        assert!(
+            (parsed.lines[0].end_sec - 4.5).abs() < 1e-6,
+            "YRC end_sec must extend to last syllable end (4.5s), got {}",
+            parsed.lines[0].end_sec
+        );
+        assert_eq!(parsed.lines[1].text, "后面");
+        assert!((parsed.lines[1].start_sec - 10.0).abs() < 1e-6);
+        assert!(
+            (parsed.lines[1].end_sec - 12.0).abs() < 1e-6,
+            "YRC line with dur=0 must extend end_sec to last syllable end (12.0s), got {}",
+            parsed.lines[1].end_sec
+        );
+    }
+
+    #[test]
+    fn local_track_paths_cache_evicts_oldest_entries_at_cap() {
+        let mut cache = BoundedLocalTrackPaths::default();
+        cache.insert_bounded("local:a", std::path::PathBuf::from("a.flac"), 2);
+        cache.insert_bounded("local:b", std::path::PathBuf::from("b.flac"), 2);
+        // Updating existing key must not evict or grow order queue
+        cache.insert_bounded("local:a", std::path::PathBuf::from("a2.flac"), 2);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(
+            cache.map.get("local:a"),
+            Some(&std::path::PathBuf::from("a2.flac"))
+        );
+
+        // Inserting a 3rd key evicts the oldest entry (`local:a`) and stays bounded at 2
+        cache.insert_bounded("local:c", std::path::PathBuf::from("c.flac"), 2);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert!(!cache.map.contains_key("local:a"));
+        assert!(cache.map.contains_key("local:b"));
+        assert!(cache.map.contains_key("local:c"));
     }
 }

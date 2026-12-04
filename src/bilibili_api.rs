@@ -2357,10 +2357,16 @@ fn parse_history_cursor_entry(node: &Value) -> Option<PlayHistoryEntry> {
         .or_else(|| node.get("cid"))
         .and_then(Value::as_u64)
         .filter(|&c| c > 0);
-    if let Some(c) = cid {
-        store_cached_cid(&bvid, c);
+    let page_num = hist
+        .and_then(|h| h.get("page"))
+        .or_else(|| node.pointer("/page/page"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if page_num == 1 {
+        if let Some(c) = cid {
+            store_cached_cid(&bvid, c);
+        }
     }
-    let page_num = hist.and_then(|h| h.get("page")).and_then(Value::as_u64).unwrap_or(1);
     let total_pages = node.get("videos").and_then(Value::as_u64).unwrap_or(1);
     let part = hist
         .and_then(|h| h.get("part"))
@@ -2605,7 +2611,6 @@ pub async fn report_playback_history(
     };
 
     let cid = if let Some(c) = cid_opt {
-        store_cached_cid(&bvid, c);
         c
     } else if let Some(c) = lookup_cached_cid(&bvid) {
         c
@@ -3737,18 +3742,27 @@ fn is_allowed_bili_redirect_host(host: &str) -> bool {
         || h.ends_with(".bilibili.com")
 }
 
+fn validate_short_link_url(raw: &str) -> Result<url::Url, String> {
+    let parsed_url =
+        url::Url::parse(raw.trim()).map_err(|e| format!("无效的 B 站短链接: {e}"))?;
+    let host = parsed_url.host_str().unwrap_or_default();
+    if !matches!(parsed_url.scheme(), "http" | "https")
+        || !parsed_url.username().is_empty()
+        || parsed_url.password().is_some()
+        || !is_allowed_bili_redirect_host(host)
+    {
+        return Err(format!("不支持跳转到非 B 站域名或非法链接: {host}"));
+    }
+    Ok(parsed_url)
+}
+
 async fn resolve_short_link_target(short_url: &str) -> Result<BiliInputTarget, String> {
     let mut current = short_url.trim().to_string();
     for _ in 0..5 {
-        let parsed_url = url::Url::parse(&current)
-            .map_err(|e| format!("无效的 B 站短链接: {e}"))?;
-        let host = parsed_url.host_str().unwrap_or_default();
-        if !is_allowed_bili_redirect_host(host) {
-            return Err(format!("不支持跳转到非 B 站域名: {host}"));
-        }
+        let parsed_url = validate_short_link_url(&current)?;
 
-        let resp = BILI_REDIRECT_HTTP
-            .get(&current)
+        let mut resp = BILI_REDIRECT_HTTP
+            .get(parsed_url.as_str())
             .header("Referer", BILI_REFERER)
             .send()
             .await
@@ -3776,10 +3790,33 @@ async fn resolve_short_link_target(short_url: &str) -> Result<BiliInputTarget, S
             current = next_url;
         } else if status.is_success() {
             // Bilibili's b23.tv occasionally serves HTTP 200 HTML containing `<link rel="canonical" href="...">`
-            // instead of a 302 Location header. Read bounded body and inspect canonical/og:url target.
-            if let Ok(bytes) = resp.bytes().await {
-                let slice = &bytes[..bytes.len().min(B23_MAX_HTML_BYTES)];
-                let html = String::from_utf8_lossy(slice);
+            // instead of a 302 Location header. Stream incrementally capped at `B23_MAX_HTML_BYTES`
+            // so oversized responses are never buffered into memory.
+            let mut buf = Vec::with_capacity(
+                resp.content_length()
+                    .map(|n| (n as usize).min(B23_MAX_HTML_BYTES))
+                    .unwrap_or(16 * 1024),
+            );
+            let mut read_ok = true;
+            while buf.len() < B23_MAX_HTML_BYTES {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = B23_MAX_HTML_BYTES - buf.len();
+                        let take = chunk.len().min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        read_ok = false;
+                        break;
+                    }
+                }
+            }
+            if read_ok && !buf.is_empty() {
+                let html = String::from_utf8_lossy(&buf);
                 if let Some(canonical) = extract_canonical_url_from_html(&html) {
                     let resolved_url = parsed_url
                         .join(&canonical)
@@ -4919,6 +4956,10 @@ async fn fetch_season_detail(raw_id: &str, cookie: Option<&str>) -> Result<BiliD
         return fetch_season_detail_via_fav_endpoint(season_id, cookie).await;
     }
 
+    if !mid.bytes().all(|b| b.is_ascii_digit()) || mid.parse::<u64>().is_err() {
+        return Err(format!("无效的 B 站合集 UP 主 UID: {raw_id}"));
+    }
+
     let mut title = "B 站音频合集".to_string();
     let mut description = String::new();
     let mut artwork_url = None;
@@ -5773,7 +5814,7 @@ pub fn select_best_dash_audio<'a>(
 
 fn dash_candidate_to_stream_ex(
     cand: &DashAudioCandidate,
-    merged_cookie: Option<String>,
+    _merged_cookie: Option<String>,
     cdn_pref: BilibiliCdnPref,
     loudness_lufs: Option<f32>,
     gain_db: Option<f32>,
@@ -5839,7 +5880,9 @@ fn dash_candidate_to_stream_ex(
     ResolvedAudioStream {
         url: primary_url,
         referer: BILI_REFERER.to_string(),
-        cookie: merged_cookie,
+        // DASH CDN / MCDN / PCDN nodes authenticate via signed query params + Referer/Origin
+        // and must never receive `SESSDATA`/`bili_jct` session cookies.
+        cookie: None,
         file_ext,
         quality_label,
         nominal_bitrate_kbps,
@@ -5901,7 +5944,6 @@ async fn resolve_bvid_and_cid(
 ) -> Result<(String, u64), String> {
     if vid.starts_with("BV") {
         if let Some(cid) = cid_opt {
-            store_cached_cid(vid, cid);
             return Ok((vid.to_string(), cid));
         }
         if let Some(cached_cid) = lookup_cached_cid(vid) {
@@ -5934,12 +5976,17 @@ async fn resolve_bvid_and_cid(
         .filter(|s| !s.is_empty())
         .unwrap_or(&param_val)
         .to_string();
-    let cid = cid_opt
-        .or_else(|| json.pointer("/data/cid").and_then(Value::as_u64))
+    let p1_cid = json
+        .pointer("/data/cid")
+        .and_then(Value::as_u64)
         .or_else(|| json.pointer("/data/pages/0/cid").and_then(Value::as_u64))
-        .filter(|&c| c > 0)
+        .filter(|&c| c > 0);
+    if let Some(first_cid) = p1_cid {
+        store_cached_cid(&bvid, first_cid);
+    }
+    let cid = cid_opt
+        .or(p1_cid)
         .ok_or_else(|| format!("稿件 {bvid} 缺少可播放的分 P cid"))?;
-    store_cached_cid(&bvid, cid);
     Ok((bvid, cid))
 }
 
@@ -6013,17 +6060,9 @@ pub async fn resolve_audio_stream_with_opts(
         .map(extract_playurl_loudness)
         .unwrap_or((None, None));
 
-    let buvid = ensure_buvid().await;
-    let merged = merge_cookies_with_buvid(cookie, buvid.as_ref());
-    let merged_opt = if merged.is_empty() {
-        None
-    } else {
-        Some(merged)
-    };
-
     Ok(dash_candidate_to_stream_ex(
         best,
-        merged_opt,
+        None,
         opts.cdn_pref,
         loudness_lufs,
         gain_db,
@@ -6988,5 +7027,118 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
 
         // Multi-byte cookie string straddling byte index 7 / 11 must not panic
         assert_eq!(normalize_bili_cookie("中文测试全部媒体测试=123"), "");
+    }
+
+    #[test]
+    fn dash_stream_never_attaches_session_cookies() {
+        let cand = DashAudioCandidate {
+            id: 30280,
+            base_url: "http://112.90.139.21:4480/v1/resource/12345.m4s?deadline=1893456000"
+                .to_string(),
+            backup_urls: vec![
+                "https://upos-sz-mirrorali.bilivideo.com/audio.m4s?deadline=1893456000".to_string(),
+            ],
+            bandwidth: 192_000,
+            codecs: "mp4a.40.2".to_string(),
+            mime_type: "audio/mp4".to_string(),
+        };
+        let secret = Some("SESSDATA=super_secret; bili_jct=csrf_token; DedeUserID=42".to_string());
+        let stream_ex =
+            dash_candidate_to_stream_ex(&cand, secret.clone(), BilibiliCdnPref::Auto, None, None);
+        assert!(
+            stream_ex.cookie.is_none(),
+            "DASH CDN stream must never carry SESSDATA/bili_jct cookies"
+        );
+        let stream_compat = dash_candidate_to_stream(&cand, secret);
+        assert!(stream_compat.cookie.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_p1_cid_does_not_poison_p1_cid_cache() {
+        let bvid = "BV1AuditCidCache01";
+        let p1_cid = 100_001u64;
+        let p2_cid = 200_002u64;
+        let p3_cid = 300_003u64;
+        store_cached_cid(bvid, p1_cid);
+        assert_eq!(lookup_cached_cid(bvid), Some(p1_cid));
+
+        // 1. Caller-supplied non-P1 cid in resolve_bvid_and_cid must NOT overwrite P1 in CID_CACHE
+        let (resolved_bv, resolved_cid) = resolve_bvid_and_cid(bvid, Some(p2_cid), None)
+            .await
+            .expect("explicit BV+cid resolves offline");
+        assert_eq!(resolved_bv, bvid);
+        assert_eq!(resolved_cid, p2_cid);
+        assert_eq!(
+            lookup_cached_cid(bvid),
+            Some(p1_cid),
+            "Explicit P2 cid must not overwrite P1 cid in CID_CACHE"
+        );
+
+        // 2. Cloud history cursor entry for page > 1 must NOT overwrite P1 in CID_CACHE
+        let p2_hist = json!({
+            "title": "Multi-P Concert",
+            "videos": 3,
+            "history": {
+                "business": "archive",
+                "bvid": bvid,
+                "cid": p2_cid,
+                "page": 2,
+                "part": "Encore"
+            }
+        });
+        let entry = parse_history_cursor_entry(&p2_hist).expect("p2 history entry parses");
+        assert_eq!(entry.track.id, format!("bili:{bvid}:{p2_cid}"));
+        assert_eq!(
+            lookup_cached_cid(bvid),
+            Some(p1_cid),
+            "Non-P1 history entry must not poison P1 CID_CACHE"
+        );
+
+        // 3. Legacy /x/v2/history shape with nested page.page > 1 must NOT overwrite P1 either
+        let legacy_p3 = json!({
+            "bvid": bvid,
+            "cid": p3_cid,
+            "title": "Multi-P Concert",
+            "videos": 3,
+            "page": { "page": 3 }
+        });
+        assert!(parse_history_cursor_entry(&legacy_p3).is_some());
+        assert_eq!(lookup_cached_cid(bvid), Some(p1_cid));
+
+        // 4. Genuine P1 history entry on a new bvid DOES populate CID_CACHE
+        let p1_only_bv = "BV1AuditCidCache02";
+        let p1_hist = json!({
+            "title": "Single-P Track",
+            "videos": 1,
+            "history": {
+                "business": "archive",
+                "bvid": p1_only_bv,
+                "cid": 400_004u64,
+                "page": 1
+            }
+        });
+        assert!(parse_history_cursor_entry(&p1_hist).is_some());
+        assert_eq!(lookup_cached_cid(p1_only_bv), Some(400_004));
+    }
+
+    #[test]
+    fn short_link_url_validation_enforces_scheme_userinfo_and_host() {
+        assert!(validate_short_link_url("https://b23.tv/abc123").is_ok());
+        assert!(validate_short_link_url("http://b23.tv/abc123").is_ok());
+        assert!(validate_short_link_url("https://www.bilibili.com/video/BV1GJ411x7h7").is_ok());
+        assert!(validate_short_link_url("ftp://b23.tv/abc123").is_err());
+        assert!(validate_short_link_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_short_link_url("https://user@b23.tv/abc123").is_err());
+        assert!(validate_short_link_url("https://user:pass@www.bilibili.com/video/BV1GJ411x7h7").is_err());
+        assert!(validate_short_link_url("https://evil.example.com/b23.tv").is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_season_detail_rejects_invalid_mid() {
+        assert!(fetch_season_detail("123&extra=1:456", None).await.is_err());
+        assert!(fetch_season_detail("abc:456", None).await.is_err());
+        assert!(fetch_season_detail("-1:456", None).await.is_err());
+        assert!(fetch_season_detail("+123:456", None).await.is_err());
+        assert!(fetch_season_detail("123:456&bad=1", None).await.is_err());
     }
 }

@@ -85,7 +85,7 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 8 Playback Ba
 - Fix occasional stutters during backend switching, spatial audio and motion cover teardown, and system media controls
 - Fix exit hangs caused by slow background playback engine cleanup when closing the app
 
-> **Experimental & Not Recommended Notice**: **Multi-Source Library Upload / Virtual Playlists** and the **Spotify Web Engine Backend (Built-in Edge Widevine)** remain **Experimental** and may exhibit bugs, rate limits, or sync issues; **Apple Music Web** is marked **Not Recommended** (capped at AAC 256kbps and dependent on local Edge processes — prefer **Apple Music Native**). Please open a GitHub Issue or join QQ Group `1124966703` to report feedback.
+> **Experimental & Not Recommended Notice**: **Multi-Source Library Upload / Virtual Playlists** remains **Experimental** and may exhibit bugs, rate limits, or sync issues; the **Spotify** backend has been upgraded to the pure-Rust Pathfinder/spclient catalog + lightweight Widevine audio engine; **Apple Music Web** is marked **Not Recommended** (capped at AAC 256kbps and dependent on local Edge processes — prefer **Apple Music Native**). Please open a GitHub Issue or join QQ Group `1124966703` to report feedback.
 
 ### Multi-Backend Playback & Cross-Platform Playlist Transfer
 
@@ -105,7 +105,7 @@ Switch seamlessly between **8 playback backends** under **Settings → Playback 
 > [!NOTE]
 > **Backend Recommendations & Experimental Notice**:
 > - **Apple Music Web (Not Recommended)**: Despite upgrading to a silent zero-render background engine with stale Edge profile lock self-healing, web playback is capped at **AAC 256kbps** and relies on local Edge browser processes. **We strongly recommend using the Apple Music Native lossless backend first.**
-> - **Experimental / Beta Features**: **Multi-Source Library Upload / Virtual Playlists** and the **Spotify Web Engine Backend** remain **Experimental / Testing features** and may exhibit bugs, rate limiting, or synchronization quirks. Feedback and bug reports via GitHub Issues are welcome.
+> - **Experimental / Beta Features**: **Multi-Source Library Upload / Virtual Playlists** remains an **Experimental / Testing feature** and may exhibit bugs, rate limiting, or synchronization quirks (feedback via GitHub Issues is welcome). The **Spotify** backend now uses the pure-Rust Pathfinder/spclient catalog + lightweight Widevine audio engine with guest browsing and full account sync.
 
 ### Native Multi-Language Support (Zero-Restart Live Switch)
 
@@ -146,7 +146,7 @@ When using the default **Apple Music Native** backend (powered by the official M
 
 > [!TIP]
 > **Prefer not to install the Store Apple Music app?**  
-> Launch AM Light directly and go to **Settings → Playback Backend & Music Source** to switch to **NetEase Cloud**, **QQ Music**, **Local & NAS**, **Bilibili Audio**, **External SMTC**, or fallback backends such as **Apple Music Web (Not Recommended — AAC 256kbps cap & Edge process dependency; prefer Native Lossless)** or **Spotify (Experimental)**.
+> Launch AM Light directly and go to **Settings → Playback Backend & Music Source** to switch to **NetEase Cloud**, **QQ Music**, **Local & NAS**, **Bilibili Audio**, **Spotify**, **External SMTC**, or the fallback **Apple Music Web (Not Recommended — AAC 256kbps cap & Edge process dependency; prefer Native Lossless)** backend.
 
 ### Fixing Official Apple Music 0:00 Stall / Instant Track Skip (DRM)
 

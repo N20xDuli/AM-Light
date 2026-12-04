@@ -2836,6 +2836,133 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "プレイリストに追加する前に Spotify にログインしてください",
             "플레이리스트에 추가하려면 Spotify 계정에 먼저 로그인해 주세요"
         ]),
+        // Backend descriptions, history empty states, quality/card badges & Spotify audio engine labels
+        ("仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC", [
+            "僅擷取純音訊串流播放（不下載影片畫面），支援音樂區推薦、ASMR/Podcast、觀看歷史同步、多 P 合集與無損 FLAC",
+            "Audio-only DASH streaming without video — music picks, ASMR/podcasts, watch history sync, multi-part series & lossless FLAC",
+            "映像なしで音声ストリームのみ再生（音楽おすすめ・ASMR/ポッドキャスト・視聴履歴同期・複数パート・ロスレスFLAC対応）",
+            "영상 없이 순수 오디오 스트림만 재생 (음악 추천, ASMR/팟캐스트, 시청 기록 동기화, 멀티파트 및 무손실 FLAC 지원)"
+        ]),
+        ("纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制", [
+            "純 Rust Pathfinder/spclient 曲庫與輕量 Widevine 音訊引擎，支援首頁推薦、最近播放、歌詞同步與完整播放控制",
+            "Pure-Rust Pathfinder/spclient catalog & lightweight Widevine audio engine with Home picks, recently played, synced lyrics & full playback controls",
+            "純Rust製 Pathfinder/spclient ライブラリと軽量 Widevine オーディオエンジン（ホーム推薦・再生履歴・同期歌詞・再生制御対応）",
+            "순수 Rust Pathfinder/spclient 라이브러리 및 경량 Widevine 오디오 엔진 (홈 추천, 최근 재생, 싱크 가사 및 전체 재생 제어 지원)"
+        ]),
+        ("暂无最近收听的歌单或专辑", [
+            "暫無最近收聽的歌單或專輯",
+            "No recently played playlists or albums",
+            "最近再生したプレイリストやアルバムはありません",
+            "최근 재생한 플레이리스트 또는 앨범이 없습니다"
+        ]),
+        ("暂无听歌排行数据（登录后自动同步，或开始播放歌曲累计记录）", [
+            "暫無聽歌排行資料（登入後自動同步，或開始播放歌曲累計紀錄）",
+            "No top tracks data yet (sign in to sync automatically or play tracks to build your history)",
+            "再生ランキングデータがありません（ログインで自動同期、または曲を再生すると記録されます）",
+            "재생 순위 데이터가 없습니다 (로그인 시 자동 동기화되거나 곡을 재생하면 기록이 누적됩니다)"
+        ]),
+        ("暂无听歌记录，开始播放任意曲目后将自动记录在此", [
+            "暫無聽歌紀錄，開始播放任意曲目後將自動記錄在此",
+            "No listening history yet — play any track and it will appear here automatically",
+            "再生履歴はまだありません。曲を再生すると自動的にここへ記録されます",
+            "재생 기록이 없습니다. 곡을 재생하면 여기에 자동으로 기록됩니다"
+        ]),
+        ("臻品母带 FLAC", [
+            "臻品母帶 FLAC",
+            "Master FLAC",
+            "マスター FLAC",
+            "마스터 FLAC"
+        ]),
+        ("本周听歌排行", [
+            "本週聽歌排行",
+            "Top Tracks This Week",
+            "今週の再生ランキング",
+            "이번 주 재생 순위"
+        ]),
+        ("所有时间排行", [
+            "所有時間排行",
+            "All-Time Top Tracks",
+            "累計再生ランキング",
+            "전체 기간 재생 순위"
+        ]),
+        ("每日推荐歌曲", [
+            "每日推薦歌曲",
+            "Daily Recommended Songs",
+            "毎日のおすすめ曲",
+            "오늘의 추천곡"
+        ]),
+        ("根据你的音乐口味每日更新", [
+            "根據你的音樂口味每日更新",
+            "Updated daily based on your taste",
+            "あなたの好みに合わせて毎日更新",
+            "음악 취향에 따라 매일 업데이트"
+        ]),
+        ("周榜", [
+            "週榜",
+            "Weekly",
+            "週間",
+            "주간"
+        ]),
+        ("雷达", [
+            "雷達",
+            "Radar",
+            "レーダー",
+            "레이더"
+        ]),
+        ("历史", [
+            "歷史",
+            "History",
+            "履歴",
+            "기록"
+        ]),
+        ("动态", [
+            "動態",
+            "Feed",
+            "フィード",
+            "피드"
+        ]),
+        ("Spotify 音频引擎运行中", [
+            "Spotify 音訊引擎執行中",
+            "Spotify audio engine running",
+            "Spotify オーディオエンジン稼働中",
+            "Spotify 오디오 엔진 실행 중"
+        ]),
+        ("Spotify 音频引擎未启动（点击下方「打开 Spotify 登录窗口」一键启动）", [
+            "Spotify 音訊引擎未啟動（點擊下方「開啟 Spotify 登入視窗」一鍵啟動）",
+            "Spotify audio engine stopped (click Open Spotify Login below to launch)",
+            "Spotify オーディオエンジン停止中（下の「Spotify ログインを開く」から起動）",
+            "Spotify 오디오 엔진 중지됨 (아래 'Spotify 로그인 창 열기'를 눌러 실행)"
+        ]),
+        ("Spotify 音频引擎未启动，请先点击「打开 Spotify 登录窗口」", [
+            "Spotify 音訊引擎未啟動，請先點擊「開啟 Spotify 登入視窗」",
+            "Spotify audio engine is not running — click Open Spotify Login first",
+            "Spotify オーディオエンジンが起動していません。先に「Spotify ログインを開く」をクリックしてください",
+            "Spotify 오디오 엔진이 실행 중이지 않습니다. 먼저 'Spotify 로그인 창 열기'를 눌러주세요"
+        ]),
+        ("正在关闭 Spotify 音频引擎...", [
+            "正在關閉 Spotify 音訊引擎...",
+            "Shutting down Spotify audio engine...",
+            "Spotify オーディオエンジンを終了しています...",
+            "Spotify 오디오 엔진을 종료하는 중..."
+        ]),
+        ("关闭音频引擎", [
+            "關閉音訊引擎",
+            "Stop Audio Engine",
+            "オーディオエンジン停止",
+            "오디오 엔진 종료"
+        ]),
+        ("提示：尚未登录 Spotify 账号，将先在 Spotify 曲库逐首匹配（登录后可自动写入云端歌单）。", [
+            "提示：尚未登入 Spotify 帳號，將先在 Spotify 曲庫逐首配對（登入後可自動寫入雲端歌單）。",
+            "Note: Not signed in to Spotify — tracks will be matched across the Spotify catalog first (sign in to save as a cloud playlist automatically).",
+            "ヒント：Spotify 未ログインのため先に曲目のみ照合します（ログインするとクラウドプレイリストへ自動作成できます）。",
+            "안내: Spotify에 로그인되어 있지 않아 먼저 카탈로그에서 곡을 매칭합니다 (로그인 시 클라우드 플레이리스트에 자동 저장됩니다)."
+        ]),
+        ("已连接 Spotify 账号：将自动逐首匹配 Spotify 曲库并新建云端歌单。", [
+            "已連接 Spotify 帳號：將自動逐首配對 Spotify 曲庫並新建雲端歌單。",
+            "Spotify account connected: tracks will be matched across Spotify and saved to a new cloud playlist.",
+            "Spotify アカウント接続済：Spotify ライブラリから曲を照合し、新しいクラウドプレイリストを作成します。",
+            "Spotify 계정 연결됨: Spotify 카탈로그에서 곡을 매칭하고 새 클라우드 플레이리스트를 생성합니다."
+        ]),
     ];
 
     let mut map = HashMap::with_capacity(entries.len() * 2);
@@ -3738,6 +3865,58 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
             }
         }
     }
+    if let Some(rest) = input.strip_prefix("已复制至 Spotify 歌单「") {
+        if let Some((pl_title, tail)) = rest.split_once("」：成功导入 ") {
+            if let Some(counts) = tail.strip_suffix(" 首") {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => {
+                        format!("已複製至 Spotify 歌單「{pl_title}」：成功匯入 {counts} 首")
+                    }
+                    ResolvedLang::En => {
+                        format!("Copied to Spotify playlist \"{pl_title}\": imported {counts} tracks")
+                    }
+                    ResolvedLang::Ja => {
+                        format!("Spotify プレイリスト「{pl_title}」にコピー完了：{counts} 曲を追加しました")
+                    }
+                    ResolvedLang::Ko => {
+                        format!("Spotify 플레이리스트 \"{pl_title}\"에 복사 완료: {counts}곡 가져옴")
+                    }
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已在 Spotify 匹配成功 ") {
+        if let Some(counts) = rest.strip_suffix(" 首（登录后可自动写入云端歌单）") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("已在 Spotify 配對成功 {counts} 首（登入後可自動寫入雲端歌單）")
+                }
+                ResolvedLang::En => {
+                    format!("Matched {counts} tracks on Spotify (sign in to save directly to a cloud playlist)")
+                }
+                ResolvedLang::Ja => {
+                    format!("Spotify で {counts} 曲を照合しました（ログインするとクラウドプレイリストへ自動保存できます）")
+                }
+                ResolvedLang::Ko => {
+                    format!("Spotify에서 {counts}곡 매칭 완료 (로그인 시 클라우드 플레이리스트에 자동 저장)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(err) = input.strip_prefix("已建歌单但写入曲目失败：") {
+        let p = pick(
+            lang,
+            [
+                "已建歌單但寫入曲目失敗：",
+                "Playlist created, but adding tracks failed: ",
+                "プレイリストは作成されましたが曲の追加に失敗しました：",
+                "플레이리스트는 생성되었으나 곡 추가에 실패했습니다: ",
+            ],
+        );
+        return Cow::Owned(format!("{p}{err}"));
+    }
     if let Some(rest) = input.strip_prefix("多源上传资料库 (实验性) · 待同步 ") {
         if let Some(cnt) = rest.strip_suffix(" 首") {
             return Cow::Owned(match lang {
@@ -3826,6 +4005,17 @@ fn translate_history_badge_segment(seg: &str, lang: ResolvedLang) -> Option<Stri
                     ResolvedLang::ZhCn => seg.to_string(),
                 });
             }
+        }
+    }
+    if let Some(cnt) = seg.strip_suffix(" 次") {
+        if !cnt.is_empty() && cnt.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{cnt} 次"),
+                ResolvedLang::En => format!("{cnt} plays"),
+                ResolvedLang::Ja => format!("{cnt} 回"),
+                ResolvedLang::Ko => format!("{cnt}회"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
         }
     }
     if let Some(ts) = seg.strip_prefix("看到 ") {
@@ -4615,5 +4805,84 @@ mod tests {
             let en = translate_ui_text_for(sample, ResolvedLang::En);
             assert!(!contains_cjk(&en), "English template contains CJK: {en}");
         }
+    }
+
+    #[test]
+    fn audit_ui_docs_five_locale_translations() {
+        let exact_keys = [
+            "仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC",
+            "纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制",
+            "暂无最近收听的歌单或专辑",
+            "暂无听歌排行数据（登录后自动同步，或开始播放歌曲累计记录）",
+            "暂无听歌记录，开始播放任意曲目后将自动记录在此",
+            "臻品母带 FLAC",
+            "本周听歌排行",
+            "所有时间排行",
+            "每日推荐歌曲",
+            "根据你的音乐口味每日更新",
+            "周榜",
+            "雷达",
+            "历史",
+            "动态",
+            "Spotify 音频引擎运行中",
+            "Spotify 音频引擎未启动（点击下方「打开 Spotify 登录窗口」一键启动）",
+            "Spotify 音频引擎未启动，请先点击「打开 Spotify 登录窗口」",
+            "正在关闭 Spotify 音频引擎...",
+            "关闭音频引擎",
+            "提示：尚未登录 Spotify 账号，将先在 Spotify 曲库逐首匹配（登录后可自动写入云端歌单）。",
+            "已连接 Spotify 账号：将自动逐首匹配 Spotify 曲库并新建云端歌单。",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "5 分钟前 · 3 次",
+            "刚刚 · 3 次",
+            "已复制至 Spotify 歌单「My Mix」：成功导入 12/15 首",
+            "已在 Spotify 匹配成功 8/10 首（登录后可自动写入云端歌单）",
+            "已建歌单但写入曲目失败：403",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "missing template translation for '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+        assert_eq!(
+            translate_ui_text_for("5 分钟前 · 3 次", ResolvedLang::En),
+            "5m ago · 3 plays"
+        );
+        assert_eq!(
+            translate_ui_text_for("刚刚 · 3 次", ResolvedLang::En),
+            "Just now · 3 plays"
+        );
     }
 }

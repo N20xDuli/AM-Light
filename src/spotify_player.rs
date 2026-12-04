@@ -27,7 +27,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -88,7 +88,11 @@ static HOOK_REGISTERED: Once = Once::new();
 
 /// Serializes Spotify Edge browser lifecycle transitions (`ensure_started`, `ensure_micro_host_started`, `shutdown_async`)
 /// so concurrent callers can never spawn duplicate Edge instances against the same profile.
+/// Strict lock ordering across this module: `LIFECYCLE_LOCK` -> `LOGIN_PROFILE_LOCK` -> `RUNTIME`.
 static LIFECYCLE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+/// Serializes operations that access or wipe `spotify_edge_profile` (`ensure_started(true)`,
+/// `zero_render_edge_refresh_once`, `logout_async`).
+static LOGIN_PROFILE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 const RUNTIME_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const CDP_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -949,6 +953,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   };
 
   let cur = null;
+  let loadSeq = 0;
   let desiredVol = 0.75;
   let widevineCert = null;
 
@@ -1110,13 +1115,17 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   }
 
   async function loadTrack(gen, startSec, wantPlay) {
+    const mySeq = ++loadSeq;
     teardown(cur);
+    cur = null;
     const metaResp = await fetch('/m/' + gen + '/meta.json', { headers: HDRS });
+    if (mySeq !== loadSeq) return;
     if (!metaResp.ok) {
       postEvent({ gen, type: 'error', t: 0, code: metaResp.status, msg: 'meta http=' + metaResp.status });
       return;
     }
     const meta = await metaResp.json();
+    if (mySeq !== loadSeq) return;
     const audio = document.createElement('audio');
     audio.volume = desiredVol;
     audio.preload = 'auto';
@@ -1130,6 +1139,8 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       audio,
       ms,
       sb: null,
+      initReady: false,
+      pendingSeek: null,
       objUrl,
       alive: true,
       wantPlay: !!wantPlay,
@@ -1150,12 +1161,18 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     try {
       await setupWidevine(session, meta.codec, meta.psshBase64 || '');
     } catch (err) {
-      if (session.alive) {
+      if (session.alive && mySeq === loadSeq && cur === session) {
         postEvent({ gen, type: 'error', t: 0, code: 0, msg: 'widevine init failed: ' + err });
+      }
+      if (!session.alive || mySeq !== loadSeq || cur !== session) {
+        teardown(session);
       }
       return;
     }
-    if (!session.alive) return;
+    if (!session.alive || mySeq !== loadSeq || cur !== session) {
+      teardown(session);
+      return;
+    }
 
     const sendEnded = (reason) => {
       if (!session.alive || session.endedSent) return;
@@ -1279,7 +1296,6 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       try {
         const sb = ms.addSourceBuffer(meta.codec);
         sb.mode = 'segments';
-        session.sb = sb;
         if (meta.duration > 0) {
           try { ms.duration = meta.duration; } catch (_) {}
         }
@@ -1287,14 +1303,24 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           const ir = await fetch('/m/' + gen + '/init', { headers: HDRS, signal: session.abort.signal });
           if (!ir.ok) throw new Error('init http=' + ir.status);
           const ibuf = await ir.arrayBuffer();
-          if (!session.alive) return;
+          if (!session.alive || ms.readyState === 'closed') return;
           sb.appendBuffer(ibuf);
           await waitUpdateEnd(sb);
         }
-        if (startSec > 0.25) {
-          try { audio.currentTime = startSec; } catch (_) {}
+        if (!session.alive || ms.readyState === 'closed') return;
+        session.sb = sb;
+        session.initReady = true;
+        const hadPendingSeek = session.pendingSeek !== null;
+        const effectiveStart = hadPendingSeek ? session.pendingSeek : (startSec || 0);
+        session.pendingSeek = null;
+        if (hadPendingSeek) {
+          session.nextIdx = findSegmentIndex(meta.segments, effectiveStart);
+          try { audio.currentTime = effectiveStart; } catch (_) {}
+        } else if (effectiveStart > 0.25) {
+          try { audio.currentTime = effectiveStart; } catch (_) {}
         }
         await pump();
+        if (!session.alive) return;
         if (session.wantPlay) {
           audio.play().catch(() => {});
         }
@@ -1329,6 +1355,10 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   async function seekTrack(gen, sec) {
     if (!cur || cur.gen !== gen || !cur.alive) return;
     const target = Math.max(0, Math.min(sec, cur.meta.duration || sec));
+    if (!cur.initReady || !cur.sb) {
+      cur.pendingSeek = target;
+      return;
+    }
     cur.endedSent = false;
     cur.endedStream = false;
     cur.stallTicks = 0;
@@ -1368,9 +1398,11 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       desiredVol = Math.max(0, Math.min(1, Number(cmd.val)));
       if (cur && cur.audio) cur.audio.volume = desiredVol;
     } else if (cmd.op === 'unload') {
+      ++loadSeq;
       teardown(cur);
       cur = null;
     } else if (cmd.op === 'shutdown') {
+      ++loadSeq;
       teardown(cur);
       cur = null;
       try { window.close(); } catch (_) {}
@@ -2047,9 +2079,38 @@ impl MicroHostState {
 struct LoginWindowState {
     child: Option<Child>,
     child_pid: Option<u32>,
+    job: Option<MicroHostJob>,
     cdp_port: u16,
     last_ws_url: Option<String>,
     window_visible: bool,
+}
+
+impl LoginWindowState {
+    fn is_alive(&mut self) -> bool {
+        if let Some(ref job) = self.job {
+            if let Some(active) = job.active_processes() {
+                return active > 0;
+            }
+        }
+        if let Some(ref mut ch) = self.child {
+            if ch.try_wait().ok().flatten().is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn visible_pids(&self) -> HashSet<u32> {
+        if let Some(ref job) = self.job {
+            let pids = job.process_ids();
+            if !pids.is_empty() {
+                return pids.into_iter().collect();
+            }
+        }
+        self.child_pid
+            .map(collect_process_tree_pids)
+            .unwrap_or_default()
+    }
 }
 
 struct SpotifyRuntime {
@@ -2058,6 +2119,8 @@ struct SpotifyRuntime {
     logged_in: bool,
     captured_bearer_token: Option<String>,
     active_gen: u64,
+    load_seq: u64,
+    active_reaper_gen: u64,
     queue: Vec<AgentTrackInput>,
     queue_index: usize,
     explicit_cred: Option<String>,
@@ -2088,6 +2151,8 @@ impl Default for SpotifyRuntime {
             logged_in: false,
             captured_bearer_token: None,
             active_gen: 0,
+            load_seq: 0,
+            active_reaper_gen: 0,
             queue: Vec::new(),
             queue_index: 0,
             explicit_cred: None,
@@ -2414,8 +2479,12 @@ fn find_chromium_browser() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn spotify_login_profile_dir_readonly() -> PathBuf {
+    auth::spotify_data_dir().join("spotify_edge_profile")
+}
+
 fn spotify_login_profile_dir() -> PathBuf {
-    let dir = auth::spotify_data_dir().join("spotify_edge_profile");
+    let dir = spotify_login_profile_dir_readonly();
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -3306,6 +3375,9 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
         RUNTIME_LOCK_TIMEOUT,
         "spotify_player::handle_micro_player_event",
     ) {
+        if !g.micro_host.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, host)) {
+            return;
+        }
         if gen != 0 && gen != g.active_gen {
             return;
         }
@@ -3426,6 +3498,71 @@ fn hide_host_windows(host: &MicroHostState, fallback_pid: u32) -> bool {
     }
     let pid_set: HashSet<u32> = pids.into_iter().collect();
     hide_or_show_pids_windows(&pid_set, false)
+}
+
+struct MicroHostStartupGuard {
+    host: Option<Arc<MicroHostState>>,
+}
+
+impl MicroHostStartupGuard {
+    fn new(host: Arc<MicroHostState>) -> Self {
+        Self { host: Some(host) }
+    }
+
+    fn disarm(&mut self) -> Option<Arc<MicroHostState>> {
+        self.host.take()
+    }
+}
+
+impl Drop for MicroHostStartupGuard {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            // Immediately break the localhost accept loop & any active HTTP connections,
+            // terminate the Win32 Job Object synchronously, and offload remaining reaping.
+            host.push_command(json!({ "op": "shutdown" }));
+            if let Some(ref tx) = host.server_stop {
+                let _ = tx.send(true);
+            }
+            host.cmd_notify.notify_waiters();
+            if let Ok(mut jg) = host.job.lock() {
+                if let Some(job) = jg.take() {
+                    job.terminate();
+                    drop(job);
+                }
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || teardown_micro_host_instance(host));
+            } else {
+                std::thread::spawn(move || teardown_micro_host_instance(host));
+            }
+        }
+    }
+}
+
+fn spawn_micro_http_accept_loop(
+    listener: TcpListener,
+    host_weak: Weak<MicroHostState>,
+    mut accept_stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = accept_stop.changed() => break,
+                acc = listener.accept() => {
+                    match acc {
+                        Ok((stream, _)) => {
+                            let Some(h) = host_weak.upgrade() else {
+                                break;
+                            };
+                            let sr = accept_stop.clone();
+                            tokio::spawn(handle_micro_http_connection(stream, h, sr));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
@@ -3572,27 +3709,12 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             last_activity_ms: AtomicU64::new(monotonic_now_ms()),
             gens: Mutex::new(HashMap::new()),
         });
+        let mut startup_guard = MicroHostStartupGuard::new(host.clone());
 
-        // Spawn localhost HTTP accept loop.
-        let host_srv = host.clone();
-        let mut accept_stop = stop_rx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = accept_stop.changed() => break,
-                    acc = listener.accept() => {
-                        match acc {
-                            Ok((stream, _)) => {
-                                let h = host_srv.clone();
-                                let sr = accept_stop.clone();
-                                tokio::spawn(handle_micro_http_connection(stream, h, sr));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-        });
+        // Spawn localhost HTTP accept loop holding ONLY `Weak<MicroHostState>` to break any
+        // `Arc<MicroHostState> <-> server_stop` reference cycle on cancellation.
+        let _accept_task =
+            spawn_micro_http_accept_loop(listener, Arc::downgrade(&host), stop_rx.clone());
 
         // Wait up to 12 seconds for `ready` + Widevine EME probe, with instant early-break
         // on profile lock (exit code 21) or full Job tree termination.
@@ -3603,7 +3725,8 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
         let mut logged_trampoline_exit = false;
         while Instant::now() < deadline {
             if lifecycle_cancelled(expected_gen) {
-                let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(host)).await;
+                let cancelled_host = startup_guard.disarm().unwrap_or(host);
+                let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(cancelled_host)).await;
                 return Err("Spotify 引擎已关闭".to_string());
             }
             if attempt_mode == SpotifyLaunchMode::FallbackHiddenWindow && !hid_once {
@@ -3688,17 +3811,21 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
                     None
                 } else {
                     g.micro_host = Some(host.clone());
+                    g.active_reaper_gen = g.active_reaper_gen.wrapping_add(1).max(1);
+                    let reaper_gen = g.active_reaper_gen;
                     g.last_error = None;
                     SPOTIFY_ACTIVE.store(true, Ordering::Release);
-                    Some(build_status_from_runtime(&g))
+                    let _ = startup_guard.disarm();
+                    Some((reaper_gen, build_status_from_runtime(&g)))
                 }
             };
-            let Some(st_snap) = installed_snap else {
-                let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(host)).await;
+            let Some((reaper_gen, st_snap)) = installed_snap else {
+                let cancelled_host = startup_guard.disarm().unwrap_or(host);
+                let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(cancelled_host)).await;
                 return Err("Spotify 引擎已关闭".to_string());
             };
             update_cached_status(&st_snap);
-            spawn_idle_reaper(expected_gen);
+            spawn_idle_reaper(expected_gen, reaper_gen, Arc::downgrade(&host));
             wake_ui();
             return Ok(host);
         }
@@ -3716,7 +3843,8 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             ),
         );
 
-        let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(host)).await;
+        let failed_host = startup_guard.disarm().unwrap_or(host);
+        let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(failed_host)).await;
 
         if profile_in_use && !retried_profile_lock {
             retried_profile_lock = true;
@@ -3808,7 +3936,7 @@ fn teardown_micro_host_instance(host: Arc<MicroHostState>) {
     }
 }
 
-fn spawn_idle_reaper(expected_gen: u64) {
+fn spawn_idle_reaper(expected_gen: u64, reaper_gen: u64, target_weak: Weak<MicroHostState>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
@@ -3817,34 +3945,74 @@ fn spawn_idle_reaper(expected_gen: u64) {
             if lifecycle_cancelled(expected_gen) {
                 break;
             }
-            let should_reap = RUNTIME
+            let Some(target) = target_weak.upgrade() else {
+                break;
+            };
+            let check = RUNTIME
                 .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::idle_reaper.check")
                 .map(|g| {
-                    g.micro_host.is_some()
+                    if g.active_reaper_gen != reaper_gen {
+                        return (true, false);
+                    }
+                    let same_host = g
+                        .micro_host
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &target));
+                    if !same_host {
+                        return (true, false);
+                    }
+                    let ready_to_reap = !g.is_playing_live
+                        && g.idle_since
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS));
+                    (false, ready_to_reap)
+                })
+                .unwrap_or((false, false));
+            drop(target);
+
+            let (should_exit, should_reap) = check;
+            if should_exit {
+                break;
+            }
+            if !should_reap {
+                continue;
+            }
+
+            let _lifecycle = LIFECYCLE_LOCK.lock().await;
+            if lifecycle_cancelled(expected_gen) {
+                break;
+            }
+            let Some(target) = target_weak.upgrade() else {
+                break;
+            };
+            let (still_ours, host_opt, st_snap) = RUNTIME
+                .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::idle_reaper.take")
+                .ok()
+                .map(|mut g| {
+                    let ours = g.active_reaper_gen == reaper_gen
+                        && g.micro_host
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &target));
+                    let taken = if ours
                         && !g.is_playing_live
                         && g.idle_since
                             .is_some_and(|t| t.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS))
+                    {
+                        g.micro_host.take()
+                    } else {
+                        None
+                    };
+                    (ours, taken, build_status_from_runtime(&g))
                 })
-                .unwrap_or(false);
-            if should_reap {
-                let (host_opt, st_snap) = RUNTIME
-                    .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::idle_reaper.take")
-                    .ok()
-                    .map(|mut g| {
-                        let taken = if !g.is_playing_live {
-                            g.micro_host.take()
-                        } else {
-                            None
-                        };
-                        (taken, build_status_from_runtime(&g))
-                    })
-                    .unwrap_or((None, read_cached_status()));
-                update_cached_status(&st_snap);
-                if let Some(h) = host_opt {
-                    crate::logger::info("spotify", "Idle micro-host exceeded 5-minute timeout; shutting down");
-                    let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(h)).await;
-                    wake_ui();
-                }
+                .unwrap_or((false, None, read_cached_status()));
+            drop(target);
+            update_cached_status(&st_snap);
+            if let Some(h) = host_opt {
+                crate::logger::info("spotify", "Idle micro-host exceeded 5-minute timeout; shutting down");
+                let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(h)).await;
+                wake_ui();
+                break;
+            }
+            if !still_ours {
                 break;
             }
         }
@@ -3872,11 +4040,41 @@ async fn load_and_play_single_track(
         return Err("无效的 Spotify 曲目 ID".to_string());
     }
 
+    // Reserve a monotonic `load_seq`, snapshot `LIFECYCLE_GEN`, and clear `idle_since`
+    // BEFORE awaiting so idle reaping can never kill the host mid-load and stale/cancelled
+    // loads can never hijack a newer track or resurrect "Playing" after shutdown.
+    let lifecycle_gen = current_lifecycle_gen();
+    let my_load_seq = {
+        let mut g = RUNTIME
+            .lock_timeout(
+                RUNTIME_LOCK_TIMEOUT,
+                "spotify_player::load_and_play_single_track.reserve",
+            )
+            .map_err(|e| e.to_string())?;
+        g.load_seq = g.load_seq.wrapping_add(1).max(1);
+        g.idle_since = None;
+        g.load_seq
+    };
+
     let quality = get_quality();
-    let (host, media) = tokio::try_join!(
+    let joined = tokio::try_join!(
         ensure_micro_host_started(),
         resolve_track_media(&clean_id, quality, explicit_cred)
-    )?;
+    );
+    let (host, media) = match joined {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Ok(mut g) = RUNTIME.lock_timeout(
+                RUNTIME_LOCK_TIMEOUT,
+                "spotify_player::load_and_play_single_track.err_idle",
+            ) {
+                if g.load_seq == my_load_seq && !g.is_playing_live && g.idle_since.is_none() {
+                    g.idle_since = Some(Instant::now());
+                }
+            }
+            return Err(err);
+        }
+    };
 
     let kbps = (media.bitrate_bps / 1000).max(96);
     let dur = if media.duration_sec > 0.0 {
@@ -3890,52 +4088,84 @@ async fn load_and_play_single_track(
         start_pos_sec.max(0.0)
     };
 
-    let (next_gen, state_snap, st_snap) = {
+    enum CommitDecision {
+        Committed(u64, SmtcState, SpotifyWebStatus),
+        Superseded(SmtcState),
+        Cancelled(&'static str),
+    }
+
+    let decision = {
         let mut g = RUNTIME
             .lock_timeout(
                 RUNTIME_LOCK_TIMEOUT,
                 "spotify_player::load_and_play_single_track",
             )
             .map_err(|e| e.to_string())?;
-        g.active_gen = g.active_gen.wrapping_add(1).max(1);
-        g.active_bitrate_kbps = kbps;
-        g.raw_pos_sec = pos_clamped;
-        g.raw_pos_at = Some(Instant::now());
-        g.saved_resume_pos_sec = pos_clamped;
-        g.is_playing_live = want_play;
-        g.idle_since = if want_play { None } else { Some(Instant::now()) };
-        g.last_error = None;
-        g.pause_latch.reset();
-        g.last_state = SmtcState {
-            active: true,
-            app_id: "AMLight.Spotify".to_string(),
-            title: track.name.clone(),
-            artist: track.artist_name.clone(),
-            album: track.album_name.clone(),
-            status: if want_play {
-                "Playing".to_string()
-            } else {
-                "Paused".to_string()
-            },
-            position_sec: pos_clamped,
-            duration_sec: dur,
-            thumbnail_base64: None,
-            artwork_url: track.artwork_url.clone(),
-            backend_mode: "spotify".to_string(),
-            audio_quality: Some(format!("Spotify AAC {kbps}k")),
-            volume: Some(get_saved_volume()),
-            agent_pid: None,
-            adam_id: Some(format!("sp:{clean_id}")),
-            stream_specs: None,
-            sampled_at: Some(Instant::now()),
-            timeline_updated_univ: 0,
-            position_is_calibrated: true,
-        };
-        (
-            g.active_gen,
-            g.last_state.clone(),
-            build_status_from_runtime(&g),
-        )
+        if lifecycle_cancelled(lifecycle_gen) {
+            CommitDecision::Cancelled("Spotify 引擎已关闭")
+        } else if g.load_seq != my_load_seq {
+            CommitDecision::Superseded(g.last_state.clone())
+        } else if !g
+            .micro_host
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &host))
+        {
+            CommitDecision::Cancelled("Spotify 音频引擎已重置，请重试")
+        } else {
+            g.active_gen = g.active_gen.wrapping_add(1).max(1);
+            g.active_bitrate_kbps = kbps;
+            g.raw_pos_sec = pos_clamped;
+            g.raw_pos_at = Some(Instant::now());
+            g.saved_resume_pos_sec = pos_clamped;
+            g.is_playing_live = want_play;
+            g.idle_since = if want_play { None } else { Some(Instant::now()) };
+            g.last_error = None;
+            g.pause_latch.reset();
+            g.last_state = SmtcState {
+                active: true,
+                app_id: "AMLight.Spotify".to_string(),
+                title: track.name.clone(),
+                artist: track.artist_name.clone(),
+                album: track.album_name.clone(),
+                status: if want_play {
+                    "Playing".to_string()
+                } else {
+                    "Paused".to_string()
+                },
+                position_sec: pos_clamped,
+                duration_sec: dur,
+                thumbnail_base64: None,
+                artwork_url: track.artwork_url.clone(),
+                backend_mode: "spotify".to_string(),
+                audio_quality: Some(format!("Spotify AAC {kbps}k")),
+                volume: Some(get_saved_volume()),
+                agent_pid: None,
+                adam_id: Some(format!("sp:{clean_id}")),
+                stream_specs: None,
+                sampled_at: Some(Instant::now()),
+                timeline_updated_univ: 0,
+                position_is_calibrated: true,
+            };
+            CommitDecision::Committed(
+                g.active_gen,
+                g.last_state.clone(),
+                build_status_from_runtime(&g),
+            )
+        }
+    };
+
+    let (next_gen, state_snap, st_snap) = match decision {
+        CommitDecision::Committed(gen_id, st, status) => (gen_id, st, status),
+        CommitDecision::Superseded(current_state) => {
+            crate::logger::info(
+                "spotify",
+                &format!("Skipping superseded Spotify track load (seq={my_load_seq} track={clean_id})"),
+            );
+            return Ok(current_state);
+        }
+        CommitDecision::Cancelled(msg) => {
+            return Err(msg.to_string());
+        }
     };
     update_cached_state(&state_snap);
     update_cached_status(&st_snap);
@@ -4090,6 +4320,54 @@ pub async fn control(
         )
     };
 
+    // Verify micro-host liveness for active playback/seek commands so commands never target
+    // a crashed host and fabricate a silent "Playing" state.
+    let mut host_was_dead = false;
+    let host_opt = if matches!(act.as_str(), "play" | "toggle" | "seek") {
+        match host_opt {
+            Some(host) if host.is_process_alive() => Some(host),
+            Some(dead_host) => {
+                host_was_dead = true;
+                crate::logger::warn(
+                    "spotify",
+                    &format!("Micro-host not alive during control({act}); clearing dead host"),
+                );
+                let taken = RUNTIME
+                    .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.clear_dead")
+                    .ok()
+                    .and_then(|mut g| {
+                        if g.micro_host
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &dead_host))
+                        {
+                            g.is_playing_live = false;
+                            g.idle_since = None;
+                            g.last_state.status = "Paused".to_string();
+                            let h = g.micro_host.take();
+                            let ps = g.last_state.clone();
+                            let st = build_status_from_runtime(&g);
+                            Some((h, ps, st))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((h_opt, ps, st)) = taken {
+                    update_cached_state(&ps);
+                    update_cached_status(&st);
+                    if let Some(h) = h_opt {
+                        let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(h))
+                            .await;
+                    }
+                    wake_ui();
+                }
+                None
+            }
+            None => None,
+        }
+    } else {
+        host_opt
+    };
+
     match act.as_str() {
         "volume" => {
             let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
@@ -4174,12 +4452,16 @@ pub async fn control(
                 wake_ui();
                 Ok(get_playback_state())
             } else if want_play {
-                // Idle micro-host was auto-reaped: transparently resume from saved position!
+                // Micro-host was idle-reaped or exited: transparently relaunch from saved position.
                 if let Some(tr) = resume_track {
                     return load_and_play_single_track(tr, resume_pos, true, cred_opt.as_deref())
                         .await;
                 }
-                Err("Spotify 尚未加载曲目".to_string())
+                if host_was_dead {
+                    Err("Spotify 音频引擎已停止且无可恢复曲目，请重新选择曲目播放".to_string())
+                } else {
+                    Err("Spotify 尚未加载曲目".to_string())
+                }
             } else {
                 Ok(get_playback_state())
             }
@@ -4192,6 +4474,9 @@ pub async fn control(
                 .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.pause")
                 .ok()
                 .map(|mut g| {
+                    if act == "stop" {
+                        g.load_seq = g.load_seq.wrapping_add(1).max(1);
+                    }
                     if g.is_playing_live {
                         if let Some(at) = g.raw_pos_at {
                             g.raw_pos_sec += at.elapsed().as_secs_f64();
@@ -4237,6 +4522,8 @@ pub async fn control(
                 Ok(get_playback_state())
             } else if let Some(tr) = resume_track {
                 load_and_play_single_track(tr, target_sec, was_playing, cred_opt.as_deref()).await
+            } else if host_was_dead {
+                Err("Spotify 音频引擎已停止，请重新选择曲目播放".to_string())
             } else {
                 Ok(get_playback_state())
             }
@@ -4259,6 +4546,7 @@ const LOGIN_CAPTURE_SCRIPT: &str = r#"(() => {
   const store = (window.__amLightSpAuth = window.__amLightSpAuth || {
     tokenObj: null,
     clientToken: "",
+    clientTokenTtlSecs: 0,
     bearer: ""
   });
 
@@ -4280,6 +4568,10 @@ const LOGIN_CAPTURE_SCRIPT: &str = r#"(() => {
         const ct = j && j.granted_token && j.granted_token.token;
         if (typeof ct === 'string' && ct.length >= 20) {
           store.clientToken = ct;
+          const exp = Number(j && j.granted_token && j.granted_token.expires_after_seconds);
+          if (Number.isFinite(exp) && exp > 0) {
+            store.clientTokenTtlSecs = Math.floor(exp);
+          }
         }
       }
     } catch (_) {}
@@ -4359,34 +4651,29 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
     let expected_gen = current_lifecycle_gen();
 
     // If login window is already open, bring it to foreground.
-    let (existing_pid, existing_snap) = {
+    let (existing_pids, existing_snap) = {
         let mut g = RUNTIME
             .lock_timeout(
                 RUNTIME_LOCK_TIMEOUT,
                 "spotify_player::ensure_started.login_check",
             )
             .map_err(|e| e.to_string())?;
-        let pid = if let Some(ref mut lw) = g.login_win {
-            if let Some(ref mut ch) = lw.child {
-                if ch.try_wait().ok().flatten().is_some() {
-                    g.login_win = None;
-                    None
-                } else {
-                    lw.window_visible = true;
-                    lw.child_pid
-                }
+        let pids = if let Some(ref mut lw) = g.login_win {
+            if !lw.is_alive() {
+                g.login_win = None;
+                None
             } else {
                 lw.window_visible = true;
-                lw.child_pid
+                Some(lw.visible_pids())
             }
         } else {
             None
         };
-        (pid, build_status_from_runtime(&g))
+        (pids, build_status_from_runtime(&g))
     };
     update_cached_status(&existing_snap);
-    if let Some(pid) = existing_pid {
-        let _ = tokio::task::spawn_blocking(move || hide_or_show_pid_windows(pid, true)).await;
+    if let Some(pids) = existing_pids {
+        let _ = tokio::task::spawn_blocking(move || hide_or_show_pids_windows(&pids, true)).await;
         wake_ui();
         return Ok(get_status());
     }
@@ -4401,6 +4688,28 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
     let profile = spotify_login_profile_dir();
     let epoch = auth::current_cookie_epoch();
 
+    // Serialize access to `spotify_edge_profile` against zero-render refresh / logout wipe,
+    // and proactively reap any orphaned browser process locking the login profile.
+    let login_profile_guard = LOGIN_PROFILE_LOCK.lock().await;
+    if lifecycle_cancelled(expected_gen) {
+        return Err("Spotify 引擎已关闭".to_string());
+    }
+    let profile_for_reap = profile.clone();
+    let pre_reaped =
+        tokio::task::spawn_blocking(move || reap_stale_profile_processes(&profile_for_reap))
+            .await
+            .unwrap_or(0);
+    if pre_reaped > 0 {
+        crate::logger::warn(
+            "spotify",
+            &format!("Reaped {pre_reaped} stale browser process(es) locking spotify_edge_profile"),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if lifecycle_cancelled(expected_gen) {
+        return Err("Spotify 引擎已关闭".to_string());
+    }
+
     // Launch at `about:blank` FIRST so CDP hooks arm BEFORE navigating to Spotify login!
     let args = build_edge_launch_args_for_mode(
         &profile,
@@ -4408,7 +4717,9 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
         "about:blank",
         SpotifyLaunchMode::InteractiveLogin,
     );
+    let login_job = MicroHostJob::create_kill_on_close();
     let mut cmd = Command::new(&browser);
+    cmd.env_remove("__COMPAT_LAYER");
     for a in args {
         cmd.arg(a);
     }
@@ -4417,8 +4728,12 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
         .spawn()
         .map_err(|e| format!("启动 Spotify 登录窗口失败: {e}"))?;
     let pid = child.id();
+    let job_assigned = login_job
+        .as_ref()
+        .is_some_and(|j| j.assign_raw_process_handle(child.as_raw_handle()));
 
     let mut child_slot = Some(child);
+    let mut job_slot = if job_assigned { login_job } else { None };
     let install_snap = {
         let mut g = RUNTIME
             .lock_timeout(
@@ -4432,6 +4747,7 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
             g.login_win = Some(LoginWindowState {
                 child: child_slot.take(),
                 child_pid: Some(pid),
+                job: job_slot.take(),
                 cdp_port: port,
                 last_ws_url: None,
                 window_visible: true,
@@ -4441,56 +4757,105 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
             Some(build_status_from_runtime(&g))
         }
     };
+    drop(login_profile_guard);
+
     let Some(st_snap) = install_snap else {
-        if let Some(mut ch) = child_slot {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = ch.kill();
-                terminate_process_tree(pid);
-                let _ = ch.wait();
-            })
-            .await;
+        if child_slot.is_some() || job_slot.is_some() {
+            let lw = LoginWindowState {
+                child: child_slot,
+                child_pid: Some(pid),
+                job: job_slot,
+                cdp_port: port,
+                last_ws_url: None,
+                window_visible: false,
+            };
+            let _ = tokio::task::spawn_blocking(move || teardown_login_window_blocking(lw)).await;
         }
         return Err("Spotify 引擎已关闭".to_string());
     };
     update_cached_status(&st_snap);
 
     // Wait up to 6s for CDP page, arm `Page.addScriptToEvaluateOnNewDocument` + `Network.enable`,
-    // then navigate to Spotify login page!
+    // then navigate to Spotify login page; fail & tear down cleanly if CDP attach/navigate fails.
+    let mut cdp_navigated = false;
+    let mut last_cdp_err: Option<String> = None;
     for _ in 0..30 {
         if lifecycle_cancelled(expected_gen) {
             let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
             return Err("Spotify 引擎已关闭".to_string());
+        }
+        let still_alive = RUNTIME
+            .lock_timeout(
+                RUNTIME_LOCK_TIMEOUT,
+                "spotify_player::ensure_started.login_alive",
+            )
+            .ok()
+            .is_some_and(|mut g| g.login_win.as_mut().is_some_and(LoginWindowState::is_alive));
+        if !still_alive {
+            last_cdp_err = Some("登录浏览器进程已提前退出".to_string());
+            break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         if lifecycle_cancelled(expected_gen) {
             let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
             return Err("Spotify 引擎已关闭".to_string());
         }
-        if let Ok(ws_url) = find_page_ws_url(port).await {
-            if let Ok(mut cdp) = CdpConn::connect(&ws_url).await {
-                if let Ok(mut g) = RUNTIME.lock_timeout(
-                    RUNTIME_LOCK_TIMEOUT,
-                    "spotify_player::ensure_started.login_ws",
-                ) {
-                    if let Some(ref mut lw) = g.login_win {
-                        lw.last_ws_url = Some(ws_url);
+        match find_page_ws_url(port).await {
+            Ok(ws_url) => match CdpConn::connect(&ws_url).await {
+                Ok(mut cdp) => {
+                    if let Ok(mut g) = RUNTIME.lock_timeout(
+                        RUNTIME_LOCK_TIMEOUT,
+                        "spotify_player::ensure_started.login_ws",
+                    ) {
+                        if let Some(ref mut lw) = g.login_win {
+                            lw.last_ws_url = Some(ws_url);
+                        }
+                    }
+                    let _ = cdp.send("Page.enable", json!({}), 4).await;
+                    let _ = cdp.send("Network.enable", json!({}), 4).await;
+                    if let Err(e) = cdp
+                        .send(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            json!({ "source": LOGIN_CAPTURE_SCRIPT }),
+                            4,
+                        )
+                        .await
+                    {
+                        last_cdp_err = Some(e);
+                        continue;
+                    }
+                    match cdp
+                        .send("Page.navigate", json!({ "url": auth::SPOTIFY_LOGIN_URL }), 6)
+                        .await
+                    {
+                        Ok(_) => {
+                            cdp_navigated = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_cdp_err = Some(e);
+                        }
                     }
                 }
-                let _ = cdp.send("Page.enable", json!({}), 4).await;
-                let _ = cdp.send("Network.enable", json!({}), 4).await;
-                let _ = cdp
-                    .send(
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({ "source": LOGIN_CAPTURE_SCRIPT }),
-                        4,
-                    )
-                    .await;
-                let _ = cdp
-                    .send("Page.navigate", json!({ "url": auth::SPOTIFY_LOGIN_URL }), 6)
-                    .await;
-                break;
+                Err(e) => {
+                    last_cdp_err = Some(e);
+                }
+            },
+            Err(e) => {
+                last_cdp_err = Some(e);
             }
         }
+    }
+
+    if !cdp_navigated {
+        let detail = last_cdp_err.unwrap_or_else(|| "CDP 初始化超时".to_string());
+        crate::logger::warn(
+            "spotify",
+            &format!("Login window failed to attach/navigate via CDP: {detail}"),
+        );
+        let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+        wake_ui();
+        return Err(format!("打开 Spotify 登录窗口失败：{detail}"));
     }
 
     // Spawn background login watcher that seals cookies via DPAPI and closes the window once signed in!
@@ -4505,7 +4870,9 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
 async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
     loop {
         tokio::time::sleep(Duration::from_millis(750)).await;
-        if lifecycle_cancelled(expected_gen) {
+        if lifecycle_cancelled(expected_gen) || auth::current_cookie_epoch() != epoch {
+            let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+            wake_ui();
             return;
         }
         let still_open = RUNTIME
@@ -4519,11 +4886,9 @@ async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
                     if lw.cdp_port != port {
                         return false;
                     }
-                    if let Some(ref mut ch) = lw.child {
-                        if ch.try_wait().ok().flatten().is_some() {
-                            g.login_win = None;
-                            return false;
-                        }
+                    if !lw.is_alive() {
+                        g.login_win = None;
+                        return false;
                     }
                     true
                 } else {
@@ -4535,9 +4900,19 @@ async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
             return;
         }
 
-        if let Ok(Some((identity, cookie_hdr))) = try_harvest_cdp_login(port).await {
+        if let Ok(Some((identity, cookie_hdr))) = try_harvest_cdp_login(port, epoch, true).await {
+            if auth::current_cookie_epoch() != epoch {
+                let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+                wake_ui();
+                return;
+            }
             if identity.is_valid_user() {
                 auth::install_captured_identity(identity.clone(), cookie_hdr.clone(), epoch);
+                if auth::current_cookie_epoch() != epoch {
+                    let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+                    wake_ui();
+                    return;
+                }
                 let st_snap = RUNTIME
                     .lock_timeout(
                         RUNTIME_LOCK_TIMEOUT,
@@ -4564,8 +4939,20 @@ async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
     }
 }
 
+/// Strictly checks that `href` is an HTTPS URL whose host is `open.spotify.com`
+/// (rejecting `accounts.spotify.com/login?continue=https://open.spotify.com/`).
+fn is_spotify_web_player_href(href: &str) -> bool {
+    url::Url::parse(href.trim()).ok().is_some_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("open.spotify.com"))
+    })
+}
+
 async fn try_harvest_cdp_login(
     port: u16,
+    epoch: u64,
+    allow_totp_cookie_import: bool,
 ) -> Result<Option<(SpotifyIdentity, Option<String>)>, String> {
     let ws_url = find_page_ws_url(port).await?;
     let mut cdp = CdpConn::connect(&ws_url).await?;
@@ -4586,7 +4973,7 @@ async fn try_harvest_cdp_login(
         .unwrap_or("{}");
     let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     let href = parsed.get("href").and_then(Value::as_str).unwrap_or("");
-    if !href.contains("open.spotify.com") {
+    if !is_spotify_web_player_href(href) {
         return Ok(None);
     }
 
@@ -4634,6 +5021,10 @@ async fn try_harvest_cdp_login(
         .unwrap_or("")
         .trim()
         .to_string();
+    let client_token_ttl_secs = auth_obj
+        .get("clientTokenTtlSecs")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0);
 
     if let Some(tok_obj) = auth_obj.get("tokenObj").filter(|v| v.is_object()) {
         let is_anon = tok_obj
@@ -4673,32 +5064,127 @@ async fn try_harvest_cdp_login(
                     expires_at_unix,
                     is_anonymous: false,
                     client_id,
+                    client_token_ttl_secs,
                 },
                 cookie_hdr,
             )));
         }
     }
 
-    // If cookies already contain `sp_dc` on open.spotify.com, we can immediately mint via `/api/token`!
-    if let Some(ref chdr) = cookie_hdr {
-        if let Ok(mut id) = auth::import_sp_dc_cookie(chdr).await {
-            if !client_token.is_empty() && id.client_token.is_empty() {
-                id.client_token = client_token;
+    // In interactive login mode, if cookies already contain `sp_dc` on open.spotify.com,
+    // mint via `/api/token` bound strictly to the pre-captured `COOKIE_EPOCH`.
+    // Disabled in `zero_render_edge_refresh_once` so TOTP failures never re-enter TOTP + JS scrape!
+    if allow_totp_cookie_import {
+        if let Some(ref chdr) = cookie_hdr {
+            if let Ok(mut id) = auth::import_sp_dc_cookie_for_epoch(chdr, epoch).await {
+                if !client_token.is_empty() && id.client_token.is_empty() {
+                    id.client_token = client_token;
+                    id.client_token_ttl_secs = client_token_ttl_secs;
+                }
+                return Ok(Some((id, cookie_hdr)));
             }
-            return Ok(Some((id, cookie_hdr)));
         }
     }
 
     Ok(None)
 }
 
+struct ZeroRenderRefreshGuard {
+    inner: Option<(u16, Option<MicroHostJob>, Child)>,
+}
+
+impl ZeroRenderRefreshGuard {
+    fn new(port: u16, job: Option<MicroHostJob>, child: Child) -> Self {
+        Self {
+            inner: Some((port, job, child)),
+        }
+    }
+
+    fn teardown_blocking(port: u16, job: Option<MicroHostJob>, mut child: Child) {
+        try_send_cdp_browser_close_sync(port, None);
+        if let Some(j) = job {
+            j.terminate();
+            for _ in 0..12 {
+                if j.active_processes() == Some(0) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(j);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    async fn teardown_async(mut self) {
+        if let Some((port, job, child)) = self.inner.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                Self::teardown_blocking(port, job, child);
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for ZeroRenderRefreshGuard {
+    fn drop(&mut self) {
+        if let Some((port, mut job, child)) = self.inner.take() {
+            if let Some(j) = job.take() {
+                j.terminate();
+                drop(j);
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || Self::teardown_blocking(port, None, child));
+            } else {
+                std::thread::spawn(move || Self::teardown_blocking(port, None, child));
+            }
+        }
+    }
+}
+
 /// Self-healing zero-render Edge cookie/token refresh fallback invoked by `spotify_auth` ONLY if
 /// Spotify rotates the Web Player TOTP scheme before dynamic bundle extraction catches up.
 async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<String>), String> {
+    if !auth::has_saved_cookies() {
+        return Err("未登录 Spotify 账号，跳过静默令牌刷新".to_string());
+    }
+    let Ok(_profile_guard) = LOGIN_PROFILE_LOCK.try_lock() else {
+        return Err("Spotify 登录配置目录正在使用中，跳过静默令牌刷新".to_string());
+    };
+    let login_win_active = RUNTIME
+        .lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "spotify_player::zero_render_edge_refresh_once.login_check",
+        )
+        .ok()
+        .is_some_and(|mut g| {
+            if let Some(ref mut lw) = g.login_win {
+                if lw.is_alive() {
+                    true
+                } else {
+                    g.login_win = None;
+                    false
+                }
+            } else {
+                false
+            }
+        });
+    if login_win_active {
+        return Err("Spotify 登录窗口正在运行，跳过静默令牌刷新".to_string());
+    }
+
+    let epoch = auth::current_cookie_epoch();
     let browser =
         find_chromium_browser().ok_or_else(|| "未找到 Edge/Chrome 进行静默令牌刷新".to_string())?;
     let port = allocate_local_port()?;
     let profile = spotify_login_profile_dir();
+
+    let profile_for_reap = profile.clone();
+    let _ = tokio::task::spawn_blocking(move || reap_stale_profile_processes(&profile_for_reap))
+        .await;
+    if auth::current_cookie_epoch() != epoch {
+        return Err("Spotify 已退出登录，取消静默令牌刷新".to_string());
+    }
 
     let args = build_edge_launch_args_for_mode(
         &profile,
@@ -4713,44 +5199,64 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
         cmd.arg(a);
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("启动静默令牌刷新进程失败: {e}"))?;
-    if let Some(ref j) = refresh_job {
-        let _ = j.assign_raw_process_handle(child.as_raw_handle());
-    }
+    let job_assigned = refresh_job
+        .as_ref()
+        .is_some_and(|j| j.assign_raw_process_handle(child.as_raw_handle()));
+    let refresh_guard = ZeroRenderRefreshGuard::new(
+        port,
+        if job_assigned { refresh_job } else { None },
+        child,
+    );
 
     let mut result = Err("静默刷新未捕获到已登录 Spotify 令牌".to_string());
     let deadline = Instant::now() + Duration::from_secs(9);
     let mut navigated = false;
 
     while Instant::now() < deadline {
+        if auth::current_cookie_epoch() != epoch {
+            result = Err("Spotify 已退出登录，中止静默令牌刷新".to_string());
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
+        if auth::current_cookie_epoch() != epoch {
+            result = Err("Spotify 已退出登录，中止静默令牌刷新".to_string());
+            break;
+        }
         if !navigated {
             if let Ok(ws) = find_page_ws_url(port).await {
                 if let Ok(mut cdp) = CdpConn::connect(&ws).await {
                     let _ = cdp.send("Page.enable", json!({}), 3).await;
                     let _ = cdp.send("Network.enable", json!({}), 3).await;
-                    let _ = cdp
+                    let hooked = cdp
                         .send(
                             "Page.addScriptToEvaluateOnNewDocument",
                             json!({ "source": LOGIN_CAPTURE_SCRIPT }),
                             3,
                         )
-                        .await;
-                    let _ = cdp
-                        .send(
-                            "Page.navigate",
-                            json!({ "url": auth::SPOTIFY_WEB_ORIGIN }),
-                            5,
-                        )
-                        .await;
-                    navigated = true;
+                        .await
+                        .is_ok();
+                    if hooked
+                        && cdp
+                            .send(
+                                "Page.navigate",
+                                json!({ "url": auth::SPOTIFY_WEB_ORIGIN }),
+                                5,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        navigated = true;
+                    }
                 }
             }
             continue;
         }
-        if let Ok(Some((id, cookies))) = try_harvest_cdp_login(port).await {
+        // `allow_totp_cookie_import = false`: wait for browser's live `tokenObj` without
+        // re-entering failing pure-Rust TOTP + JS scrape while `USER_RENEW_LOCK` is held!
+        if let Ok(Some((id, cookies))) = try_harvest_cdp_login(port, epoch, false).await {
             if id.is_valid_user() {
                 result = Ok((id, cookies));
                 break;
@@ -4758,13 +5264,7 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
         }
     }
 
-    try_send_cdp_browser_close_sync(port, None);
-    if let Some(j) = refresh_job {
-        j.terminate();
-        drop(j);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    refresh_guard.teardown_async().await;
     result
 }
 
@@ -4772,24 +5272,40 @@ fn teardown_login_window_blocking(mut lw: LoginWindowState) {
     if lw.cdp_port != 0 {
         try_send_cdp_browser_close_sync(lw.cdp_port, lw.last_ws_url.as_deref());
     }
-    if let Some(mut ch) = lw.child.take() {
-        let mut exited = false;
-        for _ in 0..10 {
-            if ch.try_wait().ok().flatten().is_some() {
-                exited = true;
+    let mut terminated_via_job = false;
+    if let Some(job) = lw.job.take() {
+        job.terminate();
+        for _ in 0..16 {
+            if job.active_processes() == Some(0) {
+                terminated_via_job = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(job);
+    }
+    if let Some(mut ch) = lw.child.take() {
+        let mut exited = terminated_via_job;
+        if !exited {
+            for _ in 0..10 {
+                if ch.try_wait().ok().flatten().is_some() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
         }
         if !exited {
             let _ = ch.kill();
             if let Some(pid) = lw.child_pid {
                 terminate_process_tree(pid);
             }
-            let _ = ch.wait();
         }
-    } else if let Some(pid) = lw.child_pid {
-        terminate_process_tree(pid);
+        let _ = ch.wait();
+    } else if !terminated_via_job {
+        if let Some(pid) = lw.child_pid {
+            terminate_process_tree(pid);
+        }
     }
 }
 
@@ -4809,37 +5325,32 @@ fn close_login_window_sync() {
 }
 
 fn apply_window_visibility(visible: bool) -> bool {
-    let (target_pid, st_snap) = {
+    let (target_pids, st_snap) = {
         let Ok(mut g) = RUNTIME.lock_timeout(
             RUNTIME_LOCK_TIMEOUT,
             "spotify_player::apply_window_visibility",
         ) else {
             return false;
         };
-        let pid = if let Some(ref mut lw) = g.login_win {
-            if let Some(ref mut ch) = lw.child {
-                if ch.try_wait().ok().flatten().is_some() {
-                    g.login_win = None;
-                    None
-                } else {
-                    lw.window_visible = visible;
-                    lw.child_pid
-                }
+        let pids = if let Some(ref mut lw) = g.login_win {
+            if !lw.is_alive() {
+                g.login_win = None;
+                None
             } else {
                 lw.window_visible = visible;
-                lw.child_pid
+                Some(lw.visible_pids())
             }
         } else {
             None
         };
-        (pid, build_status_from_runtime(&g))
+        (pids, build_status_from_runtime(&g))
     };
     update_cached_status(&st_snap);
-    let Some(root_pid) = target_pid else {
+    let Some(pids) = target_pids else {
         wake_ui();
         return false;
     };
-    let matched = hide_or_show_pid_windows(root_pid, visible);
+    let matched = hide_or_show_pids_windows(&pids, visible);
     wake_ui();
     matched
 }
@@ -4852,7 +5363,7 @@ pub async fn set_window_visible_async(visible: bool) -> Result<bool, String> {
 }
 
 pub fn toggle_window_visibility() -> Result<bool, String> {
-    let (pid, next_vis, st_snap) = {
+    let (pids, next_vis, st_snap) = {
         let mut g = RUNTIME
             .lock_timeout(
                 RUNTIME_LOCK_TIMEOUT,
@@ -4860,24 +5371,23 @@ pub fn toggle_window_visibility() -> Result<bool, String> {
             )
             .map_err(|e| e.to_string())?;
         if let Some(ref mut lw) = g.login_win {
-            if let Some(ref mut ch) = lw.child {
-                if ch.try_wait().ok().flatten().is_some() {
-                    g.login_win = None;
-                }
+            if !lw.is_alive() {
+                g.login_win = None;
             }
         }
         let Some(ref mut lw) = g.login_win else {
             return Err("当前未打开 Spotify 登录窗口（音频播放已在后台轻量无界面运行）".to_string());
         };
-        let Some(pid) = lw.child_pid else {
+        let pids = lw.visible_pids();
+        if pids.is_empty() {
             return Err("Spotify 登录窗口未就绪".to_string());
-        };
+        }
         lw.window_visible = !lw.window_visible;
         let vis = lw.window_visible;
-        (pid, vis, build_status_from_runtime(&g))
+        (pids, vis, build_status_from_runtime(&g))
     };
     update_cached_status(&st_snap);
-    let _ = hide_or_show_pid_windows(pid, next_vis);
+    let _ = hide_or_show_pids_windows(&pids, next_vis);
     wake_ui();
     Ok(next_vis)
 }
@@ -4908,6 +5418,8 @@ fn reset_runtime_for_shutdown() -> (Option<LoginWindowState>, Option<Arc<MicroHo
             return (None, None);
         };
         g.active_gen = g.active_gen.wrapping_add(1);
+        g.load_seq = g.load_seq.wrapping_add(1);
+        g.active_reaper_gen = g.active_reaper_gen.wrapping_add(1);
         g.is_playing_live = false;
         g.idle_since = None;
         g.last_state = SmtcState::default();
@@ -4990,17 +5502,88 @@ fn clear_logout_state() {
     wake_ui();
 }
 
-/// Logs out of Spotify completely: shuts down playback/login processes, clears DPAPI cookies,
-/// resets cached quality denials, and clears runtime state.
+fn wipe_login_profile_dir_blocking() {
+    let profile_dir = spotify_login_profile_dir_readonly();
+    let reaped = reap_stale_profile_processes(&profile_dir);
+    if reaped > 0 {
+        crate::logger::info(
+            "spotify",
+            &format!("Reaped {reaped} login browser process(es) before wiping spotify_edge_profile"),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if !profile_dir.exists() {
+        return;
+    }
+    for attempt in 0..5u8 {
+        match std::fs::remove_dir_all(&profile_dir) {
+            Ok(()) => {
+                crate::logger::info("spotify", "Wiped spotify_edge_profile on logout");
+                return;
+            }
+            Err(_) if attempt < 4 => {
+                if attempt == 1 {
+                    let _ = reap_stale_profile_processes(&profile_dir);
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(err) => {
+                // Fallback: remove cookie/session storage artifacts even if an unrelated cache file is locked.
+                for rel in [
+                    "Default/Network/Cookies",
+                    "Default/Network/Cookies-journal",
+                    "Default/Cookies",
+                    "Default/Cookies-journal",
+                    "Default/Local Storage",
+                    "Default/Session Storage",
+                    "Default/IndexedDB",
+                ] {
+                    let p = profile_dir.join(rel);
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else if p.is_file() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+                crate::logger::warn(
+                    "spotify",
+                    &format!("Partial wipe of spotify_edge_profile after retries: {err}"),
+                );
+            }
+        }
+    }
+}
+
+/// Logs out of Spotify completely: shuts down playback/login processes, clears DPAPI cookies
+/// and `client-token`, wipes `spotify_edge_profile` so sessions cannot resurrect, resets
+/// cached quality denials, and clears runtime state.
 pub fn logout() {
     shutdown();
     clear_logout_state();
+    wipe_login_profile_dir_blocking();
 }
 
 /// Non-blocking async variant of `logout()` for UI actions.
 pub async fn logout_async() {
-    shutdown_async().await;
+    bump_lifecycle_gen();
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
+    let (lw_opt, host_opt) = reset_runtime_for_shutdown();
+    // Bump `COOKIE_EPOCH` & clear DPAPI vault / client-token first so any concurrent
+    // `zero_render_edge_refresh_once()` aborts promptly and releases `LOGIN_PROFILE_LOCK`.
     clear_logout_state();
+    let _login_profile_guard = LOGIN_PROFILE_LOCK.lock().await;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(lw) = lw_opt {
+            teardown_login_window_blocking(lw);
+        }
+        if let Some(host) = host_opt {
+            crate::logger::info("spotify", "Shutting down Spotify micro-host");
+            teardown_micro_host_instance(host);
+        }
+        wipe_login_profile_dir_blocking();
+    })
+    .await;
+    wake_ui();
 }
 
 // ============================================================================
@@ -5172,6 +5755,9 @@ async fn ws_write_frame<W: AsyncWriteExt + Unpin>(
     ws_write_frame_with_timeout(stream, first_byte, payload, CDP_WRITE_TIMEOUT).await
 }
 
+const MAX_CDP_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CDP_VERSION_RESPONSE_BYTES: u64 = 65_536;
+
 async fn ws_read_text<R, W>(reader: &mut R, writer: &mut W) -> Result<String, String>
 where
     R: AsyncReadExt + Unpin,
@@ -5210,9 +5796,14 @@ where
                 .await
                 .map_err(|e| format!("CDP 掩码读取失败: {e}"))?;
         }
-        // Reject abnormally large frames cleanly instead of silently truncating & desyncing.
-        if len > 16 * 1024 * 1024 {
+        // Reject abnormally large single frames AND aggregate fragmented messages > 16 MiB.
+        if len > MAX_CDP_WS_MESSAGE_BYTES as u64 {
             return Err("CDP 帧超过 16 MiB 上限".to_string());
+        }
+        if !matches!(opcode, 0x8 | 0x9 | 0xA)
+            && acc.len().saturating_add(len as usize) > MAX_CDP_WS_MESSAGE_BYTES
+        {
+            return Err("CDP 消息总长度超过 16 MiB 上限".to_string());
         }
         let mut buf = vec![0u8; len as usize];
         if !buf.is_empty() {
@@ -5291,7 +5882,9 @@ fn fetch_browser_ws_url_sync(port: u16) -> Option<String> {
     );
     stream.write_all(req.as_bytes()).ok()?;
     let mut resp = Vec::with_capacity(1024);
-    let _ = stream.read_to_end(&mut resp);
+    let _ = stream
+        .take(MAX_CDP_VERSION_RESPONSE_BYTES)
+        .read_to_end(&mut resp);
     let txt = String::from_utf8_lossy(&resp);
     let (_, body) = txt.split_once("\r\n\r\n")?;
     let val: Value = serde_json::from_str(body).ok()?;
@@ -5858,6 +6451,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 g.login_win = Some(LoginWindowState {
                     child: None,
                     child_pid: None,
+                    job: None,
                     cdp_port: 1, // intentionally invalid unbound port
                     last_ws_url: None,
                     window_visible: false,
@@ -5896,6 +6490,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
             g.login_win = Some(LoginWindowState {
                 child: None,
                 child_pid: None,
+                job: None,
                 cdp_port: 9333,
                 last_ws_url: None,
                 window_visible: false,
@@ -6007,5 +6602,262 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
             "saved volume must not be mutated when non-finite value is rejected"
         );
         set_saved_volume(prev_vol);
+    }
+
+    #[test]
+    fn micro_host_accept_loop_weak_ref_breaks_cycle_and_exits_on_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let auth_key = generate_auth_key_64().expect("key");
+            let host = Arc::new(MicroHostState {
+                server_port: port,
+                auth_key,
+                profile_dir: None,
+                child: Mutex::new(None),
+                child_pid: None,
+                job: Mutex::new(None),
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+                server_stop: Some(stop_tx),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(false),
+                eme_status: AtomicU8::new(0),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(0),
+                last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+                gens: Mutex::new(HashMap::new()),
+            });
+
+            let weak = Arc::downgrade(&host);
+            let accept_task = spawn_micro_http_accept_loop(listener, weak.clone(), stop_rx);
+            // Yield once so the accept task starts polling `select!`.
+            tokio::task::yield_now().await;
+            assert!(weak.upgrade().is_some());
+
+            // Dropping the sole owner of `Arc<MicroHostState>` must immediately break the cycle
+            // (dropping `server_stop`) and terminate the detached accept loop without hanging.
+            drop(host);
+            assert!(
+                weak.upgrade().is_none(),
+                "Weak<MicroHostState> must drop cleanly with zero strong reference cycle"
+            );
+            tokio::time::timeout(Duration::from_secs(2), accept_task)
+                .await
+                .expect("accept loop must exit when MicroHostState drops")
+                .expect("accept task clean join");
+        });
+    }
+
+    #[test]
+    fn micro_host_startup_guard_triggers_stop_on_cancellation_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let host = Arc::new(MicroHostState {
+                server_port: 0,
+                auth_key: "0".repeat(64),
+                profile_dir: None,
+                child: Mutex::new(None),
+                child_pid: None,
+                job: Mutex::new(None),
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+                server_stop: Some(stop_tx),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(false),
+                eme_status: AtomicU8::new(0),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(0),
+                last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+                gens: Mutex::new(HashMap::new()),
+            });
+
+            {
+                let _guard = MicroHostStartupGuard::new(host.clone());
+                assert!(!*stop_rx.borrow());
+            }
+            assert!(
+                *stop_rx.borrow(),
+                "dropping MicroHostStartupGuard before disarm must signal server_stop"
+            );
+
+            // Disarmed guard must not trigger stop.
+            let (stop_tx2, stop_rx2) = watch::channel(false);
+            let host2 = Arc::new(MicroHostState {
+                server_port: 0,
+                auth_key: "1".repeat(64),
+                profile_dir: None,
+                child: Mutex::new(None),
+                child_pid: None,
+                job: Mutex::new(None),
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+                server_stop: Some(stop_tx2),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(false),
+                eme_status: AtomicU8::new(0),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(0),
+                last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+                gens: Mutex::new(HashMap::new()),
+            });
+            {
+                let mut guard = MicroHostStartupGuard::new(host2.clone());
+                assert!(guard.disarm().is_some());
+            }
+            assert!(!*stop_rx2.borrow());
+        });
+    }
+
+    #[test]
+    fn spotify_web_player_href_requires_exact_open_spotify_host() {
+        assert!(!is_spotify_web_player_href(auth::SPOTIFY_LOGIN_URL));
+        assert!(!is_spotify_web_player_href(
+            "https://accounts.spotify.com/login?continue=https://open.spotify.com/"
+        ));
+        assert!(!is_spotify_web_player_href(
+            "https://evil.example/open.spotify.com"
+        ));
+        assert!(!is_spotify_web_player_href("http://open.spotify.com/"));
+        assert!(!is_spotify_web_player_href("about:blank"));
+        assert!(is_spotify_web_player_href("https://open.spotify.com/"));
+        assert!(is_spotify_web_player_href(
+            "https://open.spotify.com/intl-zh/collection/tracks"
+        ));
+        assert!(is_spotify_web_player_href(
+            "https://OPEN.SPOTIFY.COM/track/4cOdK2wGLETKBW3PvgPWqT"
+        ));
+    }
+
+    #[test]
+    fn micro_player_html_guards_concurrent_load_and_defers_seek_during_init() {
+        assert!(MICRO_PLAYER_HTML.contains("let loadSeq = 0;"));
+        assert!(MICRO_PLAYER_HTML.contains("const mySeq = ++loadSeq;"));
+        assert!(MICRO_PLAYER_HTML.contains("if (mySeq !== loadSeq) return;"));
+        assert!(MICRO_PLAYER_HTML.contains("if (!cur.initReady || !cur.sb)"));
+        assert!(MICRO_PLAYER_HTML.contains("cur.pendingSeek = target;"));
+        let init_append_pos = MICRO_PLAYER_HTML
+            .find("sb.appendBuffer(ibuf);")
+            .expect("init append present");
+        let expose_sb_pos = MICRO_PLAYER_HTML
+            .find("session.sb = sb;")
+            .expect("session.sb assignment present");
+        assert!(
+            expose_sb_pos > init_append_pos,
+            "session.sb must only be exposed after /init appendBuffer completes"
+        );
+    }
+
+    #[test]
+    fn ws_read_text_rejects_oversized_aggregate_fragmented_message() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            // Frame 1: 9 MiB (fin=0, opcode=1 text), Frame 2: 8 MiB header (fin=1, opcode=0 cont)
+            // Aggregate = 17 MiB > 16 MiB cap -> must reject before reading frame 2 payload.
+            let frag1_len: u64 = 9 * 1024 * 1024;
+            let frag2_len: u64 = 8 * 1024 * 1024;
+            let mut wire = Vec::with_capacity(frag1_len as usize + 32);
+            wire.push(0x01); // fin=0, opcode=text
+            wire.push(127); // unmasked, 64-bit length
+            wire.extend_from_slice(&frag1_len.to_be_bytes());
+            wire.resize(wire.len() + frag1_len as usize, b'a');
+            wire.push(0x80); // fin=1, opcode=continuation
+            wire.push(127);
+            wire.extend_from_slice(&frag2_len.to_be_bytes());
+
+            let mut reader: &[u8] = &wire;
+            let mut writer = Vec::<u8>::new();
+            let err = ws_read_text(&mut reader, &mut writer)
+                .await
+                .expect_err("aggregate > 16 MiB must fail");
+            assert!(err.contains("16 MiB"), "unexpected error: {err}");
+        });
+    }
+
+    #[test]
+    fn control_play_and_seek_clear_dead_micro_host_instead_of_fake_playing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let (stop_tx, _stop_rx) = watch::channel(false);
+            let dead_host = Arc::new(MicroHostState {
+                server_port: 0,
+                auth_key: "2".repeat(64),
+                profile_dir: None,
+                child: Mutex::new(None),
+                child_pid: None,
+                job: Mutex::new(None),
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+                server_stop: Some(stop_tx),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(false), // dead / not ready
+                eme_status: AtomicU8::new(0),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(0),
+                last_activity_ms: AtomicU64::new(0),
+                gens: Mutex::new(HashMap::new()),
+            });
+            {
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::dead_host.setup")
+                    .unwrap();
+                *g = SpotifyRuntime::default();
+                g.micro_host = Some(dead_host.clone());
+                g.is_playing_live = false;
+                g.last_state.status = "Paused".to_string();
+            }
+
+            let err = control("play", None, None)
+                .await
+                .expect_err("play against dead host with empty queue must return Err");
+            assert!(err.contains("停止") || err.contains("曲目"), "got: {err}");
+            assert_ne!(get_playback_state().status, "Playing");
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::dead_host.verify")
+                    .unwrap();
+                assert!(g.micro_host.is_none(), "dead host must be cleared");
+            }
+
+            // Re-seed dead host and verify seek also clears dead host & returns Err.
+            {
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::dead_host.setup2")
+                    .unwrap();
+                g.micro_host = Some(dead_host);
+            }
+            let seek_err = control("seek", Some(12.0), None)
+                .await
+                .expect_err("seek against dead host with empty queue must return Err");
+            assert!(seek_err.contains("停止"), "got: {seek_err}");
+
+            {
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::dead_host.cleanup")
+                    .unwrap();
+                *g = SpotifyRuntime::default();
+            }
+            update_cached_state(&SmtcState::default());
+            update_cached_status(&SpotifyWebStatus::default());
+        });
     }
 }

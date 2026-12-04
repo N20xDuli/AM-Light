@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NE_REFERER: &str = "https://music.163.com/";
 const NE_BASE_COOKIE: &str = "os=pc; appver=3.1.17.204416; channel=netease";
@@ -667,13 +667,15 @@ pub fn parse_ne_song_with_privilege(
         let pl = p.get("pl").and_then(Value::as_i64).unwrap_or(-1);
         let dl = p.get("dl").and_then(Value::as_i64).unwrap_or(-1);
         let payed = p.get("payed").and_then(Value::as_i64).unwrap_or(0);
-        let has_trial_priv = p
-            .get("freeTrialPrivilege")
-            .and_then(Value::as_object)
-            .is_some_and(|ft| {
-                ft.get("resConsumable").and_then(Value::as_bool) != Some(true)
-                    || ft.get("listenType").is_some_and(|x| !x.is_null())
-            });
+        let has_trial_priv = match p.get("freeTrialPrivilege").and_then(Value::as_object) {
+            Some(ft) => {
+                let cannot_listen = ft.get("cannotListenReason").is_some_and(|x| !x.is_null());
+                !cannot_listen
+                    && (ft.get("resConsumable").and_then(Value::as_bool) != Some(true)
+                        || ft.get("listenType").is_some_and(|x| !x.is_null()))
+            }
+            None => true,
+        };
 
         if st < 0 || (no_copyright && pl <= 0) {
             ("ne:play-none", "ne:dl-none")
@@ -687,12 +689,8 @@ pub fn parse_ne_song_with_privilege(
             };
             ("ne:play-full", if can_dl { "ne:dl-ok" } else { "ne:dl-none" })
         } else if pl == 0 {
-            if (fee == 1 || fee == 4) && payed == 0 {
-                if has_trial_priv || !no_copyright {
-                    ("ne:play-trial", "ne:dl-none")
-                } else {
-                    ("ne:play-none", "ne:dl-none")
-                }
+            if (fee == 1 || fee == 4) && payed == 0 && has_trial_priv {
+                ("ne:play-trial", "ne:dl-none")
             } else {
                 ("ne:play-none", "ne:dl-none")
             }
@@ -1038,29 +1036,27 @@ pub fn parse_vip_info_json(vip_json: &Value, fallback_vip_type: i64) -> (bool, i
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    let redplus_rights = data
-        .pointer("/redplus/rights")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let assoc_rights = data
-        .pointer("/associator/rights")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let pkg_rights = data
+    let redplus_rights_opt = data.pointer("/redplus/rights").and_then(Value::as_bool);
+    let assoc_rights_opt = data.pointer("/associator/rights").and_then(Value::as_bool);
+    let pkg_rights_opt = data
         .pointer("/musicPackage/rights")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let assoc_code = data
-        .pointer("/associator/vipCode")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let is_vip = redplus_rights || assoc_rights || pkg_rights || fallback_vip_type >= 11;
+        .and_then(Value::as_bool);
+    let has_explicit_rights =
+        redplus_rights_opt.is_some() || assoc_rights_opt.is_some() || pkg_rights_opt.is_some();
+
+    let redplus_rights = redplus_rights_opt.unwrap_or(false);
+    let assoc_rights = assoc_rights_opt.unwrap_or(false);
+    let pkg_rights = pkg_rights_opt.unwrap_or(false);
+
+    let fallback_assoc = !has_explicit_rights && fallback_vip_type >= 11;
+    let fallback_pkg = !has_explicit_rights && fallback_vip_type > 0 && fallback_vip_type < 11;
+    let is_vip = redplus_rights || assoc_rights || pkg_rights || fallback_assoc;
 
     let base_name = if redplus_rights {
         "黑胶 SVIP"
-    } else if assoc_rights || fallback_vip_type >= 11 || assoc_code >= 100 {
+    } else if assoc_rights || fallback_assoc {
         "黑胶 VIP"
-    } else if pkg_rights || fallback_vip_type > 0 {
+    } else if pkg_rights || fallback_pkg {
         "音乐包"
     } else {
         "普通用户"
@@ -1908,13 +1904,7 @@ pub async fn fetch_home_bundle(
         )
         .await
         {
-            if let Some(arr) = j.pointer("/playlist/tracks").and_then(Value::as_array) {
-                for v in arr.iter().take(16) {
-                    if let Some(tr) = parse_ne_song(v, None) {
-                        songs.push(tr);
-                    }
-                }
-            }
+            songs.extend(parse_playlist_detail_inline_tracks(&j).into_iter().take(16));
         }
     }
 
@@ -2770,32 +2760,7 @@ pub async fn fetch_user_liked_playlist_seed(
 
     let det_url = format!("https://music.163.com/api/v6/playlist/detail?id={liked_pid}&n=10&s=0");
     let first_song_id = match ne_get_json(&det_url, Some(&norm_cookie)).await {
-        Ok(det_json) => det_json.get("playlist").and_then(|pl| {
-            // Prefer first inline track with non-negative privilege status, falling back to first track or trackIds[0]
-            if let Some(tracks) = pl.get("tracks").and_then(Value::as_array) {
-                if let Some(id) = tracks
-                    .iter()
-                    .find(|t| {
-                        t.pointer("/privilege/st")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            >= 0
-                    })
-                    .and_then(|t| t.get("id").and_then(extract_positive_i64))
-                {
-                    return Some(id.to_string());
-                }
-                if let Some(id) = tracks
-                    .iter()
-                    .find_map(|t| t.get("id").and_then(extract_positive_i64))
-                {
-                    return Some(id.to_string());
-                }
-            }
-            extract_playlist_track_ids(pl, 1)
-                .first()
-                .map(|id| id.to_string())
-        }),
+        Ok(det_json) => select_liked_playlist_seed_track_id(&det_json),
         Err(_) => None,
     };
 
@@ -3104,9 +3069,7 @@ pub fn build_song_detail_c_param(chunk_ids: &[i64]) -> String {
     out
 }
 
-/// Parses tracks from a `/api/v3/song/detail` JSON response (never stamping a shared fallback cover)
-/// and joins matching entries from the sibling `privileges` array for accurate VIP/play/download status.
-pub fn parse_song_detail_response(json: &Value) -> Vec<AgentTrackInput> {
+fn build_privilege_map(json: &Value) -> HashMap<i64, &Value> {
     let mut priv_by_id: HashMap<i64, &Value> = HashMap::new();
     if let Some(parr) = json.get("privileges").and_then(Value::as_array) {
         for p in parr {
@@ -3115,6 +3078,69 @@ pub fn parse_song_detail_response(json: &Value) -> Vec<AgentTrackInput> {
             }
         }
     }
+    priv_by_id
+}
+
+/// Parses inline tracks from a `/api/v6/playlist/detail` response while joining the top-level
+/// `privileges` array by song ID (never stamping the playlist cover onto individual tracks).
+pub fn parse_playlist_detail_inline_tracks(json: &Value) -> Vec<AgentTrackInput> {
+    let priv_by_id = build_privilege_map(json);
+    json.pointer("/playlist/tracks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let pid = v.get("id").and_then(extract_positive_i64);
+                    let priv_opt = v
+                        .get("privilege")
+                        .filter(|p| p.is_object())
+                        .or_else(|| pid.and_then(|id| priv_by_id.get(&id).copied()));
+                    parse_ne_song_with_privilege(v, priv_opt, None)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Picks the first playable seed track ID from a `/api/v6/playlist/detail` payload by checking
+/// both per-track `privilege.st` and top-level `privileges[id].st >= 0`.
+fn select_liked_playlist_seed_track_id(det_json: &Value) -> Option<String> {
+    let pl = det_json.get("playlist")?;
+    let priv_by_id = build_privilege_map(det_json);
+    if let Some(tracks) = pl.get("tracks").and_then(Value::as_array) {
+        if let Some(id) = tracks
+            .iter()
+            .find(|t| {
+                let tid = t.get("id").and_then(extract_positive_i64);
+                let st = t
+                    .get("privilege")
+                    .filter(|p| p.is_object())
+                    .or_else(|| tid.and_then(|id| priv_by_id.get(&id).copied()))
+                    .and_then(|p| p.get("st"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                st >= 0
+            })
+            .and_then(|t| t.get("id").and_then(extract_positive_i64))
+        {
+            return Some(id.to_string());
+        }
+        if let Some(id) = tracks
+            .iter()
+            .find_map(|t| t.get("id").and_then(extract_positive_i64))
+        {
+            return Some(id.to_string());
+        }
+    }
+    extract_playlist_track_ids(pl, 1)
+        .first()
+        .map(|id| id.to_string())
+}
+
+/// Parses tracks from a `/api/v3/song/detail` JSON response (never stamping a shared fallback cover)
+/// and joins matching entries from the sibling `privileges` array for accurate VIP/play/download status.
+pub fn parse_song_detail_response(json: &Value) -> Vec<AgentTrackInput> {
+    let priv_by_id = build_privilege_map(json);
     json.get("songs")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -3123,6 +3149,7 @@ pub fn parse_song_detail_response(json: &Value) -> Vec<AgentTrackInput> {
                     let pid = v.get("id").and_then(extract_positive_i64);
                     let priv_opt = v
                         .get("privilege")
+                        .filter(|p| p.is_object())
                         .or_else(|| pid.and_then(|id| priv_by_id.get(&id).copied()));
                     parse_ne_song_with_privilege(v, priv_opt, None)
                 })
@@ -5083,11 +5110,8 @@ async fn fetch_playlist_detail_inner(
     let is_subscribed = pl.get("subscribed").and_then(Value::as_bool);
 
     // Never stamp the playlist's coverImgUrl onto individual tracks — each track must carry its own album cover.
-    let inline_tracks: Vec<AgentTrackInput> = pl
-        .get("tracks")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| parse_ne_song(v, None)).collect())
-        .unwrap_or_default();
+    // Join sibling top-level `json["privileges"]` by ID so VIP/SVIP & no-copyright flags stay accurate.
+    let inline_tracks: Vec<AgentTrackInput> = parse_playlist_detail_inline_tracks(&json);
 
     let ordered_ids = extract_playlist_track_ids(pl, NE_PLAYLIST_MAX_TRACKS);
     let missing_ids = compute_missing_playlist_track_ids(&ordered_ids, &inline_tracks);
@@ -5804,24 +5828,349 @@ pub async fn search_best_song_match(
 // Audio Stream URL Resolver (EAPI + Quality Downgrade Ladder) & Upgraded Lyrics
 // ============================================================================
 
+/// Overall wall-clock budget for `resolve_song_stream` across EAPI, plain, and legacy fallbacks.
+const NE_STREAM_RESOLVE_DEADLINE: Duration = Duration::from_secs(18);
+/// Per-attempt cap inside `resolve_song_stream` so stalled connections fail fast within budget.
+const NE_STREAM_PER_ATTEMPT_CAP: Duration = Duration::from_secs(8);
+/// Consecutive transport timeouts before short-circuiting remaining stream probes.
+const NE_STREAM_MAX_CONSECUTIVE_TIMEOUTS: usize = 2;
+
+/// Validates that a NetEase media CDN host belongs exclusively to official NetEase domains.
+fn is_allowed_ne_stream_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "music.126.net"
+        || h.ends_with(".music.126.net")
+        || h == "126.net"
+        || h.ends_with(".126.net")
+        || h == "127.net"
+        || h.ends_with(".127.net")
+        || h == "music.163.com"
+        || h.ends_with(".music.163.com")
+}
+
+/// Validates and upgrades a NetEase media CDN URL:
+/// - allows only `http` / `https` on official NetEase CDN domains (rejecting raw IPs, loopback,
+///   private hosts, userinfo, and non-standard ports),
+/// - upgrades `http://` -> `https://` to prevent cleartext media fetches.
+pub fn sanitize_ne_stream_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_domain = match parsed.host()? {
+        url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+    };
+    if !is_allowed_ne_stream_host(&host_domain) {
+        return None;
+    }
+    match (scheme, parsed.port()) {
+        ("http", None | Some(80)) => {
+            let _ = parsed.set_port(None);
+            let _ = parsed.set_scheme("https");
+        }
+        ("https", None | Some(443)) => {
+            if parsed.port() == Some(443) {
+                let _ = parsed.set_port(None);
+            }
+        }
+        _ => return None,
+    }
+    Some(parsed.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NeStreamDenial {
+    None,
+    /// Authoritative denial at the lowest tier (skip plain/legacy fallback endpoints, return `best_trial` if any).
+    StopAfterChain,
+    /// Authoritative copyright/VIP/paid-album denial (stop all remaining tiers and fallback endpoints immediately).
+    StopImmediately,
+}
+
+fn classify_ne_stream_denial(
+    d: &Value,
+    is_authed: bool,
+    is_lowest_tier: bool,
+    candidate: Option<&ResolvedAudioStream>,
+) -> NeStreamDenial {
+    let row_code = d.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if matches!(row_code, -110 | -105 | 404) {
+        return NeStreamDenial::StopImmediately;
+    }
+    if row_code != 200 {
+        return NeStreamDenial::None;
+    }
+    let fee = d.get("fee").and_then(Value::as_i64).unwrap_or(0);
+    let payed = d.get("payed").and_then(Value::as_i64).unwrap_or(0);
+    let no_url = d
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    let is_trial = candidate.is_some_and(|s| s.is_trial)
+        || d.get("freeTrialInfo").is_some_and(|v| !v.is_null());
+    let cannot_listen = d
+        .pointer("/freeTrialPrivilege/cannotListenReason")
+        .is_some_and(|v| !v.is_null());
+
+    if cannot_listen && no_url {
+        return NeStreamDenial::StopImmediately;
+    }
+    if fee == 4 && payed == 0 && (no_url || is_trial) {
+        return NeStreamDenial::StopImmediately;
+    }
+    if fee == 1 && payed == 0 && !is_authed && (no_url || is_trial) {
+        return NeStreamDenial::StopImmediately;
+    }
+    if is_lowest_tier && (fee == 1 || fee == 4) && payed == 0 && (no_url || is_trial) {
+        return NeStreamDenial::StopAfterChain;
+    }
+    NeStreamDenial::None
+}
+
+struct NeResolveBudget {
+    deadline: Instant,
+    consecutive_timeouts: usize,
+    aborted_by_timeout: bool,
+}
+
+impl NeResolveBudget {
+    fn new(total: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + total,
+            consecutive_timeouts: 0,
+            aborted_by_timeout: false,
+        }
+    }
+
+    fn next_attempt_timeout(&mut self) -> Option<Duration> {
+        if self.consecutive_timeouts >= NE_STREAM_MAX_CONSECUTIVE_TIMEOUTS {
+            self.aborted_by_timeout = true;
+            return None;
+        }
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem < Duration::from_millis(150) {
+            self.aborted_by_timeout = true;
+            return None;
+        }
+        Some(rem.min(NE_STREAM_PER_ATTEMPT_CAP))
+    }
+
+    fn record_response(&mut self) {
+        self.consecutive_timeouts = 0;
+    }
+
+    fn record_timeout(&mut self) {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        if self.consecutive_timeouts >= NE_STREAM_MAX_CONSECUTIVE_TIMEOUTS
+            || Instant::now() >= self.deadline
+        {
+            self.aborted_by_timeout = true;
+        }
+    }
+}
+
+async fn ne_eapi_post_json_budgeted(
+    api_path: &str,
+    mut body: Value,
+    eff_cookie: Option<&str>,
+    budget: &mut NeResolveBudget,
+) -> Option<Value> {
+    let header_obj = build_eapi_header_json(eff_cookie);
+    if !body.is_object() {
+        body = json!({});
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("e_r".to_string(), Value::Bool(false));
+        obj.insert("header".to_string(), header_obj);
+    }
+    let payload_str = serde_json::to_string(&body).ok()?;
+    let params_hex = crate::listen_together::eapi_encrypt_params(api_path, &payload_str);
+    let eapi_sub = api_path
+        .strip_prefix("/api/")
+        .unwrap_or(api_path.trim_start_matches('/'));
+    let cookie_hdr = build_cookie_header(eff_cookie);
+
+    let mut last_val: Option<Value> = None;
+    for domain in [NE_EAPI_PRIMARY, NE_EAPI_FALLBACK] {
+        let Some(cap) = budget.next_attempt_timeout() else {
+            break;
+        };
+        let url = format!("{domain}/eapi/{eapi_sub}");
+        let req = NE_HTTP
+            .post(&url)
+            .header("Referer", NE_REFERER)
+            .header("Origin", "https://music.163.com")
+            .header("Cookie", &cookie_hdr)
+            .form(&[("params", params_hex.as_str())])
+            .send();
+        match tokio::time::timeout(cap, req).await {
+            Ok(Ok(resp)) => {
+                budget.record_response();
+                if resp.status().is_success() {
+                    let body_cap = budget
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(NE_STREAM_PER_ATTEMPT_CAP);
+                    match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
+                        Ok(Ok(v)) => {
+                            let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
+                            if code == 200 || code == 301 || code == 502 {
+                                return Some(v);
+                            }
+                            last_val = Some(v);
+                        }
+                        Ok(Err(e)) if e.is_timeout() => budget.record_timeout(),
+                        Ok(Err(_)) => {}
+                        Err(_) => budget.record_timeout(),
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                if e.is_timeout() {
+                    budget.record_timeout();
+                } else {
+                    budget.record_response();
+                }
+            }
+            Err(_) => {
+                budget.record_timeout();
+            }
+        }
+    }
+    last_val
+}
+
+async fn ne_post_form_json_budgeted(
+    url: &str,
+    form: &[(&str, String)],
+    eff_cookie: Option<&str>,
+    budget: &mut NeResolveBudget,
+) -> Option<Value> {
+    let cap = budget.next_attempt_timeout()?;
+    let req = NE_HTTP
+        .post(url)
+        .header("Referer", NE_REFERER)
+        .header("Origin", "https://music.163.com")
+        .header("Cookie", build_cookie_header(eff_cookie))
+        .form(form)
+        .send();
+    match tokio::time::timeout(cap, req).await {
+        Ok(Ok(resp)) => {
+            budget.record_response();
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body_cap = budget
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(NE_STREAM_PER_ATTEMPT_CAP);
+            match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
+                Ok(Ok(v)) => Some(v),
+                Ok(Err(e)) if e.is_timeout() => {
+                    budget.record_timeout();
+                    None
+                }
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    budget.record_timeout();
+                    None
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            if e.is_timeout() {
+                budget.record_timeout();
+            } else {
+                budget.record_response();
+            }
+            None
+        }
+        Err(_) => {
+            budget.record_timeout();
+            None
+        }
+    }
+}
+
+async fn ne_get_json_budgeted(
+    url: &str,
+    eff_cookie: Option<&str>,
+    budget: &mut NeResolveBudget,
+) -> Option<Value> {
+    let cap = budget.next_attempt_timeout()?;
+    let req = NE_HTTP
+        .get(url)
+        .header("Referer", NE_REFERER)
+        .header("Origin", "https://music.163.com")
+        .header("Cookie", build_cookie_header(eff_cookie))
+        .send();
+    match tokio::time::timeout(cap, req).await {
+        Ok(Ok(resp)) => {
+            budget.record_response();
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body_cap = budget
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(NE_STREAM_PER_ATTEMPT_CAP);
+            match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
+                Ok(Ok(v)) => Some(v),
+                Ok(Err(e)) if e.is_timeout() => {
+                    budget.record_timeout();
+                    None
+                }
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    budget.record_timeout();
+                    None
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            if e.is_timeout() {
+                budget.record_timeout();
+            } else {
+                budget.record_response();
+            }
+            None
+        }
+        Err(_) => {
+            budget.record_timeout();
+            None
+        }
+    }
+}
+
 /// Parses a single NetEase `player/url/v1` (or legacy `player/url`) `data[0]` object into a
 /// `ResolvedAudioStream`, including ReplayGain (`gain_db`/`peak`/`loudness_lufs`), URL expiry TTL,
 /// and `freeTrialInfo` start/end timestamps.
+///
+/// Security: validates and upgrades official NetEase CDN hosts to HTTPS and never attaches
+/// session cookies (`MUSIC_U` / `__csrf`) to media CDN streams (`cookie: None`).
 pub fn parse_song_stream_candidate(
     d: &Value,
     requested_quality: NetEaseQuality,
-    cookie: Option<&str>,
+    _cookie: Option<&str>,
     now_secs: u64,
 ) -> Option<ResolvedAudioStream> {
     let row_code = d.get("code").and_then(Value::as_i64).unwrap_or(200);
     if row_code != 200 {
         return None;
     }
-    let url = d
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+    let raw_url = d.get("url").and_then(Value::as_str)?;
+    let url = sanitize_ne_stream_url(raw_url)?;
 
     let br = d.get("br").and_then(Value::as_u64).unwrap_or(128_000) as u32;
     let default_ext = match requested_quality {
@@ -5905,9 +6254,9 @@ pub fn parse_song_stream_candidate(
     };
 
     Some(ResolvedAudioStream {
-        url: url.to_string(),
+        url,
         referer: NE_REFERER.to_string(),
-        cookie: cookie.map(|s| s.to_string()),
+        cookie: None,
         file_ext: ext.clone(),
         quality_label,
         nominal_bitrate_kbps: (br / 1000).max(128),
@@ -5965,32 +6314,135 @@ pub async fn resolve_song_stream(
     let norm_ck = cookie
         .map(normalize_netease_cookie)
         .filter(|s| !s.is_empty());
-    let eff_cookie = norm_ck
-        .as_deref()
-        .or_else(|| cookie.map(str::trim).filter(|s| !s.is_empty()));
+    let eff_cookie = norm_ck.as_deref().or_else(|| {
+        cookie
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+    });
+    let is_authed = eff_cookie.is_some_and(has_music_u_cookie);
     let ids_json = format!("[{sid}]");
     let now_s = now_unix_secs();
     let chain = quality.fallback_chain();
     let mut best_trial: Option<ResolvedAudioStream> = None;
+    let mut budget = NeResolveBudget::new(NE_STREAM_RESOLVE_DEADLINE);
+    let mut stop_all = false;
+    let mut skip_fallbacks = false;
 
     // 1. Primary: PC EAPI `/eapi/song/enhance/player/url/v1` walking the full `quality.fallback_chain()`.
     // Stops immediately on the first full (non-trial) stream so Black Vinyl VIP accounts requesting
     // SVIP-gated `HiRes` gracefully downgrade to full `Lossless` / `ExHigh` instead of dropping to `Standard`.
-    for &tier in chain {
+    for (idx, &tier) in chain.iter().enumerate() {
+        if budget.aborted_by_timeout || stop_all {
+            break;
+        }
         let body = json!({
             "ids": ids_json,
             "level": tier.api_level(),
             "encodeType": ne_encode_type_for_quality(tier),
         });
-        if let Ok(json) = ne_eapi_post_json(
+        if let Some(json) = ne_eapi_post_json_budgeted(
             "/api/song/enhance/player/url/v1",
             body,
             eff_cookie,
+            &mut budget,
         )
         .await
         {
+            let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+            if top_code == 200 {
+                if let Some(d) = json.pointer("/data/0") {
+                    let cand = parse_song_stream_candidate(d, tier, None, now_s);
+                    let is_lowest = idx + 1 == chain.len() || tier == NetEaseQuality::Standard;
+                    let denial = classify_ne_stream_denial(d, is_authed, is_lowest, cand.as_ref());
+                    if let Some(stream) = cand {
+                        if !stream.is_trial {
+                            return Ok(stream);
+                        }
+                        best_trial = Some(pick_preferred_stream(best_trial, stream));
+                    }
+                    match denial {
+                        NeStreamDenial::StopImmediately => {
+                            stop_all = true;
+                            break;
+                        }
+                        NeStreamDenial::StopAfterChain => {
+                            skip_fallbacks = true;
+                        }
+                        NeStreamDenial::None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: Plain `interface3` / `music.163.com` `player/url/v1`.
+    // Walk the full downgrade chain if EAPI produced no candidates at all; otherwise probe
+    // requested tier + `Standard` as a secondary check.
+    if !budget.aborted_by_timeout && !stop_all && !skip_fallbacks {
+        let plain_tiers: Vec<NetEaseQuality> = if best_trial.is_none() {
+            chain.to_vec()
+        } else if quality == NetEaseQuality::Standard {
+            vec![NetEaseQuality::Standard]
+        } else {
+            vec![quality, NetEaseQuality::Standard]
+        };
+        'plain: for (idx, &tier) in plain_tiers.iter().enumerate() {
+            let encode_type = ne_encode_type_for_quality(tier);
+            let is_lowest = idx + 1 == plain_tiers.len() || tier == NetEaseQuality::Standard;
+            for endpoint in [
+                "https://interface3.music.163.com/api/song/enhance/player/url/v1",
+                "https://music.163.com/api/song/enhance/player/url/v1",
+            ] {
+                if budget.aborted_by_timeout || stop_all {
+                    break 'plain;
+                }
+                if let Some(json) = ne_post_form_json_budgeted(
+                    endpoint,
+                    &[
+                        ("ids", ids_json.clone()),
+                        ("level", tier.api_level().to_string()),
+                        ("encodeType", encode_type.to_string()),
+                    ],
+                    eff_cookie,
+                    &mut budget,
+                )
+                .await
+                {
+                    let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+                    if top_code == 200 {
+                        if let Some(d) = json.pointer("/data/0") {
+                            let cand = parse_song_stream_candidate(d, tier, None, now_s);
+                            let denial =
+                                classify_ne_stream_denial(d, is_authed, is_lowest, cand.as_ref());
+                            if let Some(stream) = cand {
+                                if !stream.is_trial {
+                                    return Ok(stream);
+                                }
+                                best_trial = Some(pick_preferred_stream(best_trial, stream));
+                            }
+                            if denial == NeStreamDenial::StopImmediately {
+                                stop_all = true;
+                                break 'plain;
+                            }
+                            if denial == NeStreamDenial::StopAfterChain {
+                                skip_fallbacks = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Secondary: legacy player/url with br parameter
+    if !budget.aborted_by_timeout && !stop_all && !skip_fallbacks {
+        let legacy_url = format!(
+            "https://music.163.com/api/song/enhance/player/url?ids=[{sid}]&br={}",
+            quality.bitrate_param()
+        );
+        if let Some(json) = ne_get_json_budgeted(&legacy_url, eff_cookie, &mut budget).await {
             if let Some(d) = json.pointer("/data/0") {
-                if let Some(stream) = parse_song_stream_candidate(d, tier, eff_cookie, now_s) {
+                if let Some(stream) = parse_song_stream_candidate(d, quality, None, now_s) {
                     if !stream.is_trial {
                         return Ok(stream);
                     }
@@ -6000,63 +6452,12 @@ pub async fn resolve_song_stream(
         }
     }
 
-    // 2. Fallback: Plain `interface3` / `music.163.com` `player/url/v1`.
-    // Walk the full downgrade chain if EAPI produced no candidates at all; otherwise probe
-    // requested tier + `Standard` as a secondary check.
-    let plain_tiers: Vec<NetEaseQuality> = if best_trial.is_none() {
-        chain.to_vec()
-    } else if quality == NetEaseQuality::Standard {
-        vec![NetEaseQuality::Standard]
-    } else {
-        vec![quality, NetEaseQuality::Standard]
-    };
-    for &tier in &plain_tiers {
-        let encode_type = ne_encode_type_for_quality(tier);
-        for endpoint in [
-            "https://interface3.music.163.com/api/song/enhance/player/url/v1",
-            "https://music.163.com/api/song/enhance/player/url/v1",
-        ] {
-            if let Ok(json) = ne_post_form_json(
-                endpoint,
-                &[
-                    ("ids", ids_json.clone()),
-                    ("level", tier.api_level().to_string()),
-                    ("encodeType", encode_type.to_string()),
-                ],
-                eff_cookie,
-            )
-            .await
-            {
-                if let Some(d) = json.pointer("/data/0") {
-                    if let Some(stream) = parse_song_stream_candidate(d, tier, eff_cookie, now_s) {
-                        if !stream.is_trial {
-                            return Ok(stream);
-                        }
-                        best_trial = Some(pick_preferred_stream(best_trial, stream));
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Secondary: legacy player/url with br parameter
-    let legacy_url = format!(
-        "https://music.163.com/api/song/enhance/player/url?ids=[{sid}]&br={}",
-        quality.bitrate_param()
-    );
-    if let Ok(json) = ne_get_json(&legacy_url, eff_cookie).await {
-        if let Some(d) = json.pointer("/data/0") {
-            if let Some(stream) = parse_song_stream_candidate(d, quality, eff_cookie, now_s) {
-                if !stream.is_trial {
-                    return Ok(stream);
-                }
-                best_trial = Some(pick_preferred_stream(best_trial, stream));
-            }
-        }
-    }
-
     if let Some(trial) = best_trial {
         return Ok(trial);
+    }
+
+    if budget.aborted_by_timeout {
+        return Err("解析网易云音源超时，请检查网络连接后重试".to_string());
     }
 
     Err("该曲目在网易云需要 VIP 或暂无版权音源（可在设置登录黑胶 VIP 账号）".to_string())
@@ -6966,5 +7367,242 @@ mod tests {
             .block_on(fetch_daily_history_songs("2026-ab-04", "MUSIC_U=dummy"))
             .unwrap_err();
         assert!(date_err.contains("无效的历史日推日期格式"));
+    }
+
+    #[test]
+    fn parse_song_stream_candidate_strips_cookie_upgrades_https_and_rejects_untrusted_hosts() {
+        let http_official = json!({
+            "id": 186016,
+            "code": 200,
+            "url": "http://m701.music.126.net/2026/track.flac?auth=1",
+            "br": 999_000,
+            "type": "flac",
+            "level": "lossless"
+        });
+        let s = parse_song_stream_candidate(
+            &http_official,
+            NetEaseQuality::Lossless,
+            Some("MUSIC_U=secret_token; __csrf=csrf123"),
+            1_700_000_000,
+        )
+        .expect("official NetEase CDN must pass and upgrade to HTTPS");
+        assert_eq!(s.url, "https://m701.music.126.net/2026/track.flac?auth=1");
+        assert_eq!(s.cookie, None, "session cookies must never attach to CDN streams");
+
+        for bad_url in [
+            "http://127.0.0.1:8080/song.mp3",
+            "http://192.168.1.5/song.mp3",
+            "http://[::1]/song.mp3",
+            "https://evil.example.com/song.mp3",
+            "https://music.126.net.evil.com/song.mp3",
+            "file:///C:/Windows/win.ini",
+            "https://user:pass@m8.music.126.net/song.mp3",
+            "https://m8.music.126.net:8443/song.mp3",
+        ] {
+            let bad = json!({ "id": 186016, "code": 200, "url": bad_url, "br": 128_000, "type": "mp3" });
+            assert!(
+                parse_song_stream_candidate(&bad, NetEaseQuality::Standard, Some("MUSIC_U=x"), 0)
+                    .is_none(),
+                "must reject untrusted stream URL: {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn playlist_detail_joins_top_level_privileges_and_seed_skips_no_copyright() {
+        let payload = json!({
+            "code": 200,
+            "playlist": {
+                "id": 999,
+                "tracks": [
+                    {
+                        "id": 1001,
+                        "name": "无版权曲目",
+                        "ar": [{"name": "歌手甲"}],
+                        "al": {"name": "专甲"},
+                        "dt": 200000,
+                        "fee": 1
+                    },
+                    {
+                        "id": 1002,
+                        "name": "VIP 完整曲目",
+                        "ar": [{"name": "歌手乙"}],
+                        "al": {"name": "专乙"},
+                        "dt": 210000,
+                        "fee": 1
+                    }
+                ]
+            },
+            "privileges": [
+                { "id": 1001, "fee": 1, "payed": 0, "st": -200, "pl": 0, "dl": 0 },
+                { "id": 1002, "fee": 1, "payed": 0, "st": 0, "pl": 999000, "dl": 999000 }
+            ]
+        });
+
+        let tracks = parse_playlist_detail_inline_tracks(&payload);
+        assert_eq!(tracks.len(), 2);
+        let acc0 = inspect_ne_track_access(&tracks[0]);
+        assert_eq!(acc0.play, NePlayAccess::Unavailable);
+        assert_eq!(acc0.download, NeDownloadAccess::Restricted);
+
+        let acc1 = inspect_ne_track_access(&tracks[1]);
+        assert!(acc1.requires_vip);
+        assert_eq!(acc1.play, NePlayAccess::Full);
+        assert_eq!(acc1.download, NeDownloadAccess::Downloadable);
+
+        assert_eq!(
+            select_liked_playlist_seed_track_id(&payload).as_deref(),
+            Some("1002")
+        );
+    }
+
+    #[test]
+    fn stream_denial_and_timeout_budget_short_circuit_correctly() {
+        // Authoritative copyright / not-found codes stop immediately
+        assert_eq!(
+            classify_ne_stream_denial(&json!({"code": -110, "url": null}), true, false, None),
+            NeStreamDenial::StopImmediately
+        );
+        assert_eq!(
+            classify_ne_stream_denial(&json!({"code": 404, "url": null}), true, false, None),
+            NeStreamDenial::StopImmediately
+        );
+        // Unpurchased paid album stops immediately
+        assert_eq!(
+            classify_ne_stream_denial(
+                &json!({"code": 200, "fee": 4, "payed": 0, "url": null}),
+                true,
+                false,
+                None
+            ),
+            NeStreamDenial::StopImmediately
+        );
+        // Guest hitting VIP-only trial stops immediately
+        assert_eq!(
+            classify_ne_stream_denial(
+                &json!({"code": 200, "fee": 1, "payed": 0, "freeTrialInfo": {"start": 0, "end": 30}}),
+                false,
+                false,
+                None
+            ),
+            NeStreamDenial::StopImmediately
+        );
+        // Authenticated VIP hitting trial on HiRes must continue downgrading to Lossless/ExHigh
+        assert_eq!(
+            classify_ne_stream_denial(
+                &json!({"code": 200, "fee": 1, "payed": 0, "freeTrialInfo": {"start": 0, "end": 30}}),
+                true,
+                false,
+                None
+            ),
+            NeStreamDenial::None
+        );
+        // Authenticated user still getting trial at lowest Standard tier skips plain/legacy fallback
+        assert_eq!(
+            classify_ne_stream_denial(
+                &json!({"code": 200, "fee": 1, "payed": 0, "freeTrialInfo": {"start": 0, "end": 30}}),
+                true,
+                true,
+                None
+            ),
+            NeStreamDenial::StopAfterChain
+        );
+
+        // Consecutive timeout short-circuiting
+        let mut budget = NeResolveBudget::new(Duration::from_secs(18));
+        assert!(budget.next_attempt_timeout().is_some());
+        budget.record_timeout();
+        assert!(!budget.aborted_by_timeout);
+        budget.record_response();
+        assert_eq!(budget.consecutive_timeouts, 0);
+        budget.record_timeout();
+        budget.record_timeout();
+        assert!(budget.aborted_by_timeout);
+        assert!(budget.next_attempt_timeout().is_none());
+    }
+
+    #[test]
+    fn privilege_no_trial_and_expired_vip_classification() {
+        // Explicit no-trial VIP track (`resConsumable: true, listenType: null`) must be Unavailable
+        let no_trial_vip = parse_ne_song(
+            &json!({
+                "id": 5001,
+                "name": "无试听 VIP 曲",
+                "ar": [{"name": "歌手"}],
+                "al": {"name": "专辑"},
+                "dt": 200000,
+                "fee": 1,
+                "privilege": {
+                    "id": 5001,
+                    "st": 0,
+                    "pl": 0,
+                    "dl": 0,
+                    "fee": 1,
+                    "payed": 0,
+                    "freeTrialPrivilege": {
+                        "resConsumable": true,
+                        "userConsumable": false,
+                        "listenType": null
+                    }
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_ne_track_access(&no_trial_vip).play,
+            NePlayAccess::Unavailable
+        );
+
+        // Track with `cannotListenReason` must also be Unavailable
+        let cannot_listen = parse_ne_song(
+            &json!({
+                "id": 5002,
+                "name": "不可听曲",
+                "ar": [{"name": "歌手"}],
+                "al": {"name": "专辑"},
+                "dt": 200000,
+                "fee": 1,
+                "privilege": {
+                    "id": 5002,
+                    "st": 0,
+                    "pl": 0,
+                    "dl": 0,
+                    "fee": 1,
+                    "payed": 0,
+                    "freeTrialPrivilege": {
+                        "resConsumable": false,
+                        "listenType": null,
+                        "cannotListenReason": 1
+                    }
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_ne_track_access(&cannot_listen).play,
+            NePlayAccess::Unavailable
+        );
+
+        // Expired VIP (`rights: false, vipCode: 100`) must NOT be labeled "黑胶 VIP"
+        let expired_vip = json!({
+            "data": {
+                "redVipLevel": 4,
+                "associator": { "vipCode": 100, "rights": false },
+                "redplus": { "rights": false },
+                "musicPackage": { "rights": false }
+            }
+        });
+        let (is_vip, lvl, lbl) = parse_vip_info_json(&expired_vip, 0);
+        assert!(!is_vip);
+        assert_eq!(lvl, 4);
+        assert!(!lbl.contains("黑胶 VIP"));
+        assert!(lbl.starts_with("普通用户"));
+
+        // Even with stale fallback vipType=11, explicit `rights: false` wins
+        let (is_vip2, _, lbl2) = parse_vip_info_json(&expired_vip, 11);
+        assert!(!is_vip2);
+        assert!(!lbl2.contains("黑胶 VIP"));
     }
 }
