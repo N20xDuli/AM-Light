@@ -311,9 +311,31 @@ pub fn strip_ne_id(raw: &str) -> String {
     t.strip_prefix("ne:")
         .or_else(|| t.strip_prefix("ne-song:"))
         .or_else(|| t.strip_prefix("ne-playlist:"))
+        .or_else(|| t.strip_prefix("ne-album:"))
+        .or_else(|| t.strip_prefix("ne-artist:"))
         .unwrap_or(t)
         .trim()
         .to_string()
+}
+
+pub fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let month = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let day = (b[8] - b'0') * 10 + (b[9] - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn is_valid_ne_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn is_netease_placeholder_cover(url: &str) -> bool {
@@ -4354,7 +4376,7 @@ pub async fn fetch_daily_history_dates(cookie: &str) -> Result<Vec<String>, Stri
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(|s| s.trim().to_string())
-                .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+                .filter(|s| is_valid_iso_date(s))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -4371,7 +4393,7 @@ pub async fn fetch_daily_history_songs(
         return Err("请先登录网易云音乐账号以查看历史日推".to_string());
     }
     let d = date.trim();
-    if d.len() != 10 || d.as_bytes()[4] != b'-' || d.as_bytes()[7] != b'-' {
+    if !is_valid_iso_date(d) {
         return Err(format!("无效的历史日推日期格式: {date}"));
     }
     let plain_url =
@@ -4671,6 +4693,9 @@ pub async fn fetch_container_detail(
 
     if kind == "ne-album" {
         let clean_id = strip_ne_id(id);
+        if !is_valid_ne_numeric_id(&clean_id) {
+            return Err(format!("无效的网易云专辑 ID: {id}"));
+        }
         let plain_url = format!("https://music.163.com/api/v1/album/{clean_id}");
         let json = ne_eapi_or_get_json(
             &format!("/api/v1/album/{clean_id}"),
@@ -4764,6 +4789,9 @@ pub async fn fetch_container_detail(
 
     if kind == "ne-artist" {
         let clean_id = strip_ne_id(id);
+        if !is_valid_ne_numeric_id(&clean_id) {
+            return Err(format!("无效的网易云歌手 ID: {id}"));
+        }
         let legacy_url = format!("https://music.163.com/api/v1/artist/{clean_id}");
         let albums_eapi_path = format!("/api/artist/albums/{clean_id}");
         let albums_plain_url =
@@ -4995,6 +5023,9 @@ async fn fetch_playlist_detail_inner(
     cookie: Option<&str>,
 ) -> Result<NetEaseDetail, String> {
     let clean_id = strip_ne_id(id);
+    if !is_valid_ne_numeric_id(&clean_id) {
+        return Err(format!("无效的网易云歌单 ID: {id}"));
+    }
     let plain_url = format!(
         "https://music.163.com/api/v6/playlist/detail?id={clean_id}&n={NE_PLAYLIST_INLINE_N}&s=0"
     );
@@ -5914,13 +5945,20 @@ pub fn pick_preferred_stream(
     }
 }
 
+pub(crate) fn ne_encode_type_for_quality(quality: NetEaseQuality) -> &'static str {
+    match quality {
+        NetEaseQuality::HiRes | NetEaseQuality::Lossless => "flac",
+        NetEaseQuality::ExHigh | NetEaseQuality::Standard => "mp3",
+    }
+}
+
 pub async fn resolve_song_stream(
     raw_song_id: &str,
     quality: NetEaseQuality,
     cookie: Option<&str>,
 ) -> Result<ResolvedAudioStream, String> {
     let sid = strip_ne_id(raw_song_id);
-    if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
+    if !is_valid_ne_numeric_id(&sid) {
         return Err(format!("无效的网易云歌曲 ID: {raw_song_id}"));
     }
 
@@ -5935,19 +5973,14 @@ pub async fn resolve_song_stream(
     let chain = quality.fallback_chain();
     let mut best_trial: Option<ResolvedAudioStream> = None;
 
-    // 1. Primary: PC EAPI `/eapi/song/enhance/player/url/v1` walking `quality.fallback_chain()`.
-    // Stops immediately on the first full (non-trial) stream; if a high tier returns a trial clip,
-    // probes `Standard` once to see if a full non-VIP tier exists before accepting the trial.
-    let mut saw_eapi_trial = false;
-    for (idx, &tier) in chain.iter().enumerate() {
-        if saw_eapi_trial && idx + 1 < chain.len() {
-            // Skip intermediate tiers once a trial is returned and jump directly to `Standard` check.
-            continue;
-        }
+    // 1. Primary: PC EAPI `/eapi/song/enhance/player/url/v1` walking the full `quality.fallback_chain()`.
+    // Stops immediately on the first full (non-trial) stream so Black Vinyl VIP accounts requesting
+    // SVIP-gated `HiRes` gracefully downgrade to full `Lossless` / `ExHigh` instead of dropping to `Standard`.
+    for &tier in chain {
         let body = json!({
             "ids": ids_json,
             "level": tier.api_level(),
-            "encodeType": "flac",
+            "encodeType": ne_encode_type_for_quality(tier),
         });
         if let Ok(json) = ne_eapi_post_json(
             "/api/song/enhance/player/url/v1",
@@ -5961,24 +5994,24 @@ pub async fn resolve_song_stream(
                     if !stream.is_trial {
                         return Ok(stream);
                     }
-                    saw_eapi_trial = true;
                     best_trial = Some(pick_preferred_stream(best_trial, stream));
                 }
             }
         }
     }
 
-    // 2. Fallback: Plain `interface3` / `music.163.com` `player/url/v1` across requested tier + `Standard`.
-    let plain_tiers: Vec<NetEaseQuality> = if quality == NetEaseQuality::Standard {
+    // 2. Fallback: Plain `interface3` / `music.163.com` `player/url/v1`.
+    // Walk the full downgrade chain if EAPI produced no candidates at all; otherwise probe
+    // requested tier + `Standard` as a secondary check.
+    let plain_tiers: Vec<NetEaseQuality> = if best_trial.is_none() {
+        chain.to_vec()
+    } else if quality == NetEaseQuality::Standard {
         vec![NetEaseQuality::Standard]
     } else {
         vec![quality, NetEaseQuality::Standard]
     };
     for &tier in &plain_tiers {
-        let encode_type = match tier {
-            NetEaseQuality::Lossless | NetEaseQuality::HiRes => "flac",
-            _ => "mp3",
-        };
+        let encode_type = ne_encode_type_for_quality(tier);
         for endpoint in [
             "https://interface3.music.163.com/api/song/enhance/player/url/v1",
             "https://music.163.com/api/song/enhance/player/url/v1",
@@ -6157,14 +6190,22 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
         extract_netease_lyric_credits(l, &mut credits);
     }
 
-    let aux_owned: Option<String> = ytlrc
-        .or(tlyric)
-        .or(yromalrc)
-        .or(romalrc)
-        .map(normalize_aux_lyric_to_lrc)
-        .filter(|s| !s.trim().is_empty());
-    let aux_ref = aux_owned.as_deref();
-    let used_roma_only = ytlrc.is_none() && tlyric.is_none() && aux_ref.is_some();
+    let aux_selected: Option<(String, bool)> = [
+        (ytlrc, false),
+        (tlyric, false),
+        (yromalrc, true),
+        (romalrc, true),
+    ]
+    .into_iter()
+    .find_map(|(raw, is_roma)| {
+        let norm = normalize_aux_lyric_to_lrc(raw?);
+        (!norm.trim().is_empty()).then_some((norm, is_roma))
+    });
+    let aux_ref = aux_selected.as_ref().map(|(s, _)| s.as_str());
+    let used_roma_only = aux_selected
+        .as_ref()
+        .map(|(_, is_roma)| *is_roma)
+        .unwrap_or(false);
 
     let mut parsed_opt = None;
     if let Some(y) = yrc {
@@ -6832,5 +6873,98 @@ mod tests {
         assert!(!is_song_id_liked(&liked, "ne:999"));
         assert_eq!(format_year_from_ms(1_704_067_200_000).as_deref(), Some("2024"));
         assert_eq!(format_year_from_ms(0), None);
+    }
+
+    #[test]
+    fn parse_netease_lyrics_falls_through_credit_only_aux_to_tlyric_and_romalrc() {
+        // Credit-only ytlrc normalizes to empty and must fall through to valid tlyric (not roma-only).
+        let credit_only_ytlrc = json!({
+            "code": 200,
+            "yrc": {
+                "lyric": "[1000,2000](1000,1000,0)晴(2000,1000,0)天\n[4000,2000](4000,1000,0)刮(5000,1000,0)风"
+            },
+            "ytlrc": {
+                "lyric": "{\"t\":0,\"c\":[{\"tx\":\"翻译: 网易云\"}]}\n   "
+            },
+            "tlyric": {
+                "lyric": "[00:01.00]Sunny Day\n[00:04.00]Windy"
+            }
+        });
+        let parsed = parse_netease_lyrics_json(&credit_only_ytlrc).expect("yrc + fallback tlyric");
+        assert_eq!(parsed.source_name, "网易云逐字歌词 (YRC)");
+        assert_eq!(parsed.lines[0].translation.as_deref(), Some("Sunny Day"));
+        assert_eq!(parsed.lines[1].translation.as_deref(), Some("Windy"));
+
+        // Credit-only ytlrc + credit-only tlyric must fall through to romalrc and mark `·音译`.
+        let fallback_to_roma = json!({
+            "code": 200,
+            "lrc": { "lyric": "[00:01.00]夜に駆ける\n[00:05.00]沈むように" },
+            "ytlrc": { "lyric": "{\"t\":0,\"c\":[{\"tx\":\"翻译贡献者\"}]}" },
+            "tlyric": { "lyric": "{\"t\":0,\"c\":[{\"tx\":\"翻译: 无\"}]}\n" },
+            "romalrc": { "lyric": "[00:01.00]yo ru ni ka ke ru\n[00:05.00]shi zu mu yo u ni" }
+        });
+        let parsed_roma =
+            parse_netease_lyrics_json(&fallback_to_roma).expect("lrc + fallback romalrc");
+        assert_eq!(parsed_roma.source_name, "网易云歌词 (LRC·音译)");
+        assert_eq!(
+            parsed_roma.lines[0].translation.as_deref(),
+            Some("yo ru ni ka ke ru")
+        );
+    }
+
+    #[test]
+    fn ne_encode_type_matches_quality_tier_and_full_fallback_chain() {
+        assert_eq!(ne_encode_type_for_quality(NetEaseQuality::HiRes), "flac");
+        assert_eq!(ne_encode_type_for_quality(NetEaseQuality::Lossless), "flac");
+        assert_eq!(ne_encode_type_for_quality(NetEaseQuality::ExHigh), "mp3");
+        assert_eq!(ne_encode_type_for_quality(NetEaseQuality::Standard), "mp3");
+        assert_eq!(
+            NetEaseQuality::HiRes.fallback_chain(),
+            &[
+                NetEaseQuality::HiRes,
+                NetEaseQuality::Lossless,
+                NetEaseQuality::ExHigh,
+                NetEaseQuality::Standard,
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_iso_date_strip_ne_id_and_reject_invalid_container_ids() {
+        assert!(is_valid_iso_date("2026-12-04"));
+        assert!(is_valid_iso_date("2024-01-31"));
+        assert!(!is_valid_iso_date("2026-ab-04"));
+        assert!(!is_valid_iso_date("2026-13-04"));
+        assert!(!is_valid_iso_date("2026-12-00"));
+        assert!(!is_valid_iso_date("2026-12-04&x=1"));
+        assert!(!is_valid_iso_date("2026-1-4"));
+        assert!(!is_valid_iso_date(""));
+
+        assert_eq!(strip_ne_id("ne:186016"), "186016");
+        assert_eq!(strip_ne_id("ne-song:186016"), "186016");
+        assert_eq!(strip_ne_id("ne-playlist:19723756"), "19723756");
+        assert_eq!(strip_ne_id("ne-album:18905"), "18905");
+        assert_eq!(strip_ne_id("ne-artist:6452"), "6452");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let album_err = rt
+            .block_on(fetch_container_detail("ne-album", "../evil?x=1", "", None))
+            .unwrap_err();
+        assert!(album_err.contains("无效的网易云专辑 ID"));
+        let artist_err = rt
+            .block_on(fetch_container_detail("ne-artist", "6452&foo=bar", "", None))
+            .unwrap_err();
+        assert!(artist_err.contains("无效的网易云歌手 ID"));
+        let pl_err = rt
+            .block_on(fetch_container_detail("ne-playlist", "not-a-number", "", None))
+            .unwrap_err();
+        assert!(pl_err.contains("无效的网易云歌单 ID"));
+        let date_err = rt
+            .block_on(fetch_daily_history_songs("2026-ab-04", "MUSIC_U=dummy"))
+            .unwrap_err();
+        assert!(date_err.contains("无效的历史日推日期格式"));
     }
 }
