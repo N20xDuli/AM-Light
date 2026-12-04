@@ -1877,8 +1877,9 @@ pub enum UiAction {
     ToggleHomeShelfExpand(String),
     OpenShelfMore(ShelfMoreTarget),
     PlayShelfTrack {
-        tracks: Vec<AgentTrackInput>,
-        index: usize,
+        from_browse: bool,
+        section_index: usize,
+        track_index: usize,
     },
     SetPlayHistoryTab(PlayHistoryTab),
     ClearLocalPlayHistory,
@@ -2223,6 +2224,10 @@ pub struct AppUi {
     pub recent_history_bundle: PlayHistoryBundle,
     pub active_history_tab: PlayHistoryTab,
     pub recent_history_rev: u64,
+    cached_merged_recent_key: Option<(u64, PlaybackBackend)>,
+    cached_merged_recent_tracks: Vec<PlayHistoryEntry>,
+    cached_recent_containers_key: Option<(u64, PlaybackBackend)>,
+    cached_recent_containers: Vec<MediaCardItem>,
     pub play_history_store: PlayHistoryDiskStore,
     play_history_save_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     play_history_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3304,6 +3309,10 @@ impl AppUi {
             recent_history_bundle: PlayHistoryBundle::default(),
             active_history_tab: PlayHistoryTab::RecentTracks,
             recent_history_rev: 0,
+            cached_merged_recent_key: None,
+            cached_merged_recent_tracks: Vec::new(),
+            cached_recent_containers_key: None,
+            cached_recent_containers: Vec::new(),
             play_history_store: PlayHistoryDiskStore::default(),
             play_history_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             play_history_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4346,7 +4355,17 @@ impl AppUi {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         if let Ok(mut guard) = self.pending_settings_disk.lock() {
-            *guard = Some(self.settings.clone());
+            let mut sanitized = self.settings.clone();
+            // Never serialize plaintext `sp_dc=` cookies to settings_v2.json (DPAPI vault owns sp_dc)
+            if sanitized
+                .spotify_token
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("sp_dc=")
+            {
+                sanitized.spotify_token.clear();
+            }
+            *guard = Some(sanitized);
         }
         self.settings_dirty
             .store(true, std::sync::atomic::Ordering::Release);
@@ -5037,6 +5056,14 @@ impl AppUi {
             c.b.to_bits().hash(&mut h);
         }
         Self::hash_shelves_o1(&self.home_shelves, self.home_shelves_rev, &mut h);
+        self.expanded_shelves_rev.hash(&mut h);
+        self.home_sections.len().hash(&mut h);
+        let sp_guest_cta_fp = self.settings.playback_backend == PlaybackBackend::Spotify
+            && !self.spotify_account.as_ref().is_some_and(|a| a.logged_in)
+            && !self.spotify_status.logged_in
+            && self.settings.spotify_token.trim().is_empty()
+            && !spotify_api::has_saved_session();
+        sp_guest_cta_fp.hash(&mut h);
         self.home_fallback_rev.hash(&mut h);
         self.home_playlists.len().hash(&mut h);
         self.home_albums.len().hash(&mut h);
@@ -10936,7 +10963,19 @@ impl AppUi {
             }
             (tok, false)
         };
-        self.settings.spotify_token = clean.clone();
+        // When live (`wake_hwnd != 0`), never persist plaintext `sp_dc=` in `settings.spotify_token`;
+        // pass directly to `verify_spotify_account_async` which seals it in Windows DPAPI.
+        if !is_sp_dc || self.wake_hwnd == 0 {
+            self.settings.spotify_token = clean.clone();
+        } else if self
+            .settings
+            .spotify_token
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("sp_dc=")
+        {
+            self.settings.spotify_token.clear();
+        }
         self.spotify_token_box_focused = false;
         let msg = if is_sp_dc {
             "已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库..."
@@ -10951,7 +10990,9 @@ impl AppUi {
             message: msg.to_string(),
             ..Default::default()
         });
-        self.save_settings();
+        if !is_sp_dc || self.wake_hwnd == 0 {
+            self.save_settings();
+        }
         if self.wake_hwnd != 0 {
             self.verify_spotify_account_async(clean);
         }
@@ -17352,24 +17393,54 @@ impl AppUi {
                 }
             }
             UiAction::ShutdownSpotify => {
-                spotify_player::shutdown();
-                self.spotify_status = spotify_player::get_status();
+                if self.wake_hwnd != 0 {
+                    self.spotify_status.running = false;
+                    self.spotify_status.window_visible = false;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn_blocking(move || {
+                        spotify_player::shutdown();
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else {
+                    spotify_player::shutdown();
+                    self.spotify_status = spotify_player::get_status();
+                }
                 self.set_banner("已关闭 Spotify 音频引擎进程".to_string(), false);
             }
             UiAction::LogoutSpotify => {
-                spotify_player::logout();
                 self.settings.spotify_token.clear();
                 self.settings.spotify_user_id.clear();
                 self.settings.spotify_display_name.clear();
                 self.settings.spotify_is_premium = false;
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
-                self.spotify_status = spotify_player::get_status();
                 self.spotify_account = None;
+                self.spotify_status.running = false;
+                self.spotify_status.logged_in = false;
+                self.spotify_status.token_captured = false;
+                self.spotify_status.window_visible = false;
                 if self.settings.playback_backend == PlaybackBackend::Spotify {
                     self.sidebar_playlists.clear();
                     self.recent_history_bundle = PlayHistoryBundle::default();
                     self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                }
+                if self.wake_hwnd != 0 {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn_blocking(move || {
+                        spotify_player::logout();
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else {
+                    spotify_player::logout();
+                    self.spotify_status = spotify_player::get_status();
                 }
                 self.set_banner("已退出 Spotify 账号".to_string(), false);
             }
@@ -17807,10 +17878,20 @@ impl AppUi {
                     self.navigate_to(route);
                 }
             },
-            UiAction::PlayShelfTrack { tracks, index } => {
+            UiAction::PlayShelfTrack {
+                from_browse,
+                section_index,
+                track_index,
+            } => {
+                let sec_opt = if from_browse {
+                    self.browse_sections.get(section_index)
+                } else {
+                    self.home_sections.get(section_index)
+                };
+                let tracks = sec_opt.map(resolve_section_tracks).unwrap_or_default();
                 if !tracks.is_empty() {
                     let mut list = tracks;
-                    let mut idx = index.min(list.len() - 1);
+                    let mut idx = track_index.min(list.len() - 1);
                     if self.shuffle_on && list.len() > 2 {
                         list.swap(0, idx);
                         shuffle_slice_from(&mut list, 1);
@@ -27281,6 +27362,7 @@ impl AppUi {
                         heading,
                         &sections,
                         allow_motion,
+                        false,
                     );
                     self.home_sections = sections;
                     out_y
@@ -27323,6 +27405,7 @@ impl AppUi {
                         heading,
                         &sections,
                         false,
+                        true,
                     );
                     self.browse_sections = sections;
                     out_y
@@ -27348,6 +27431,7 @@ impl AppUi {
                         inner_w,
                         heading,
                         &sections,
+                        false,
                         false,
                     );
                     self.home_sections = sections;
@@ -29231,6 +29315,7 @@ impl AppUi {
         heading: &str,
         sections: &[HomeSection],
         allow_motion: bool,
+        from_browse: bool,
     ) -> f32 {
         let win_h = r.logical_height();
         let dpi_scale = r.dpi_scale.max(1.0);
@@ -29442,40 +29527,6 @@ impl AppUi {
                     y += 6.0;
                 }
             }
-
-            let resolve_section_tracks = |s: &HomeSection| -> Vec<AgentTrackInput> {
-                if !s.tracks.is_empty() {
-                    return s.tracks.clone();
-                }
-                s.items
-                    .iter()
-                    .filter_map(|c| {
-                        c.track_input.clone().or_else(|| {
-                            matches!(
-                                c.kind.as_str(),
-                                "songs"
-                                    | "ne-song"
-                                    | "qq-song"
-                                    | "local-song"
-                                    | "bili-song"
-                                    | "sp-song"
-                                    | "sp-track"
-                            )
-                            .then(|| AgentTrackInput {
-                                id: c.id.clone(),
-                                catalog_id: None,
-                                kind: Some(c.kind.clone()),
-                                name: c.title.clone(),
-                                artist_name: c.subtitle.clone(),
-                                album_name: String::new(),
-                                duration_sec: 0.0,
-                                artwork_url: c.artwork_url.clone(),
-                                audio_traits: Vec::new(),
-                            })
-                        })
-                    })
-                    .collect()
-            };
 
             match sec.layout {
                 HomeSectionLayout::HomeTopPicks => {
@@ -30100,10 +30151,9 @@ impl AppUi {
                     let cols = ((w + gap) / 320.0).floor().clamp(1.0, 3.0) as usize;
                     let col_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
                     let row_h = 58.0;
-                    let full_tracks = resolve_section_tracks(sec);
-                    let use_tracks = !full_tracks.is_empty();
-                    let total_n = if use_tracks {
-                        full_tracks.len()
+                    let has_explicit_tracks = !sec.tracks.is_empty();
+                    let total_n = if has_explicit_tracks {
+                        sec.tracks.len()
                     } else {
                         sec.items.len()
                     };
@@ -30112,27 +30162,48 @@ impl AppUi {
                     } else {
                         total_n.min(cols * 4)
                     };
+                    let mut track_ord = 0usize;
                     for idx in 0..show_n {
                         let col = idx % cols;
                         let row = idx / cols;
                         let cx = x0 + (col as f32) * (col_w + gap);
                         let cy = y + (row as f32) * (row_h + 4.0);
-                        let (item_id, title_s, sub_s, art_u) = if use_tracks {
-                            let tr = &full_tracks[idx];
+                        let (item_id, title_s, sub_s, art_u, play_track_idx) = if has_explicit_tracks {
+                            let tr = &sec.tracks[idx];
                             (
                                 tr.id.as_str(),
                                 tr.name.as_str(),
                                 tr.artist_name.as_str(),
                                 tr.artwork_url.as_deref().unwrap_or(""),
+                                Some(idx),
                             )
                         } else {
                             let it = &sec.items[idx];
-                            (
-                                it.id.as_str(),
-                                it.title.as_str(),
-                                it.subtitle.as_str(),
-                                it.artwork_url.as_deref().unwrap_or(""),
-                            )
+                            let is_tr = it.track_input.is_some() || is_direct_song_kind(&it.kind);
+                            let ord = if is_tr {
+                                let o = track_ord;
+                                track_ord += 1;
+                                Some(o)
+                            } else {
+                                None
+                            };
+                            if let Some(ref tr) = it.track_input {
+                                (
+                                    tr.id.as_str(),
+                                    tr.name.as_str(),
+                                    tr.artist_name.as_str(),
+                                    tr.artwork_url.as_deref().unwrap_or(""),
+                                    ord,
+                                )
+                            } else {
+                                (
+                                    it.id.as_str(),
+                                    it.title.as_str(),
+                                    it.subtitle.as_str(),
+                                    it.artwork_url.as_deref().unwrap_or(""),
+                                    ord,
+                                )
+                            }
                         };
                         if cy + row_h >= -300.0 && cy <= win_h + 480.0 && !art_u.is_empty() {
                             self.request_artwork(r, art_u, false);
@@ -30202,12 +30273,13 @@ impl AppUi {
                             Theme::SEPARATOR,
                             1.0,
                         );
-                        if use_tracks {
+                        if let Some(t_idx) = play_track_idx {
                             self.hit_regions.push(HitRegion {
                                 rect: row_r,
                                 action: UiAction::PlayShelfTrack {
-                                    tracks: full_tracks.clone(),
-                                    index: idx,
+                                    from_browse,
+                                    section_index: s_idx,
+                                    track_index: t_idx,
                                 },
                             });
                         } else if !item_id.is_empty() {
@@ -30231,17 +30303,75 @@ impl AppUi {
                 }
                 HomeSectionLayout::RankedTracks => {
                     let row_h = 54.0f32;
-                    let full_tracks = resolve_section_tracks(sec);
-                    let total_n = full_tracks.len();
+                    let has_explicit_tracks = !sec.tracks.is_empty();
+                    let total_n = if has_explicit_tracks {
+                        sec.tracks.len()
+                    } else {
+                        sec.items
+                            .iter()
+                            .filter(|c| c.track_input.is_some() || is_direct_song_kind(&c.kind))
+                            .count()
+                    };
                     let show_n = if is_expanded {
                         total_n
                     } else {
                         total_n.min(10)
                     };
+                    let mut item_iter = if has_explicit_tracks {
+                        None
+                    } else {
+                        Some(
+                            sec.items
+                                .iter()
+                                .filter(|c| c.track_input.is_some() || is_direct_song_kind(&c.kind)),
+                        )
+                    };
                     for idx in 0..show_n {
                         let ry = y + (idx as f32) * row_h;
-                        let tr = &full_tracks[idx];
-                        let art_u = tr.artwork_url.as_deref().unwrap_or("");
+                        let (tr_id, tr_name, tr_artist, tr_album, art_u, dur_sec, badge_txt) =
+                            if has_explicit_tracks {
+                                let tr = &sec.tracks[idx];
+                                let b = sec
+                                    .items
+                                    .get(idx)
+                                    .and_then(|c| c.badge.as_deref())
+                                    .unwrap_or("");
+                                (
+                                    tr.id.as_str(),
+                                    tr.name.as_str(),
+                                    tr.artist_name.as_str(),
+                                    tr.album_name.as_str(),
+                                    tr.artwork_url.as_deref().unwrap_or(""),
+                                    tr.duration_sec,
+                                    b,
+                                )
+                            } else {
+                                let Some(it) = item_iter.as_mut().and_then(|it| it.next()) else {
+                                    break;
+                                };
+                                let b = it.badge.as_deref().unwrap_or("");
+                                if let Some(ref tr) = it.track_input {
+                                    (
+                                        tr.id.as_str(),
+                                        tr.name.as_str(),
+                                        tr.artist_name.as_str(),
+                                        tr.album_name.as_str(),
+                                        tr.artwork_url.as_deref().unwrap_or(""),
+                                        tr.duration_sec,
+                                        b,
+                                    )
+                                } else {
+                                    (
+                                        it.id.as_str(),
+                                        it.title.as_str(),
+                                        it.subtitle.as_str(),
+                                        "",
+                                        it.artwork_url.as_deref().unwrap_or(""),
+                                        0.0,
+                                        b,
+                                    )
+                                }
+                            };
                         if ry + row_h >= -280.0 && ry <= win_h + 420.0 && !art_u.is_empty() {
                             self.request_artwork(r, art_u, false);
                         }
@@ -30251,7 +30381,7 @@ impl AppUi {
                         let row_r = RectF::new(x0, ry, w, row_h);
                         let is_hov = allow_hov && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                         let hov_t = self.eval_hover_alpha(
-                            fnv1a_hover_key("hs_rk", &tr.id)
+                            fnv1a_hover_key("hs_rk", tr_id)
                                 ^ ((s_idx as u64) << 16)
                                 ^ ((idx as u64) << 32),
                             is_hov,
@@ -30289,16 +30419,11 @@ impl AppUi {
                                 Theme::TEXT_MUTED,
                             );
                         }
-                        let badge_txt = sec
-                            .items
-                            .get(idx)
-                            .and_then(|c| c.badge.as_deref())
-                            .unwrap_or("");
                         let right_w = if !badge_txt.is_empty() { 130.0 } else { 56.0 };
                         let mid_x = art_r.right() + 12.0;
                         let mid_w = (x0 + w - right_w - mid_x - 8.0).max(80.0);
                         r.draw_text(
-                            &tr.name,
+                            tr_name,
                             RectF::new(mid_x, ry + 7.0, mid_w, 20.0),
                             13.8,
                             500,
@@ -30307,13 +30432,15 @@ impl AppUi {
                             true,
                             false,
                         );
-                        let sub = if !tr.album_name.is_empty() {
-                            format!("{} · {}", tr.artist_name, tr.album_name)
+                        let sub_owned;
+                        let sub_ref: &str = if !tr_album.is_empty() {
+                            sub_owned = format!("{tr_artist} · {tr_album}");
+                            sub_owned.as_str()
                         } else {
-                            tr.artist_name.clone()
+                            tr_artist
                         };
                         r.draw_text(
-                            &sub,
+                            sub_ref,
                             RectF::new(mid_x, ry + 29.0, mid_w, 17.0),
                             12.0,
                             400,
@@ -30333,8 +30460,8 @@ impl AppUi {
                                 true,
                                 false,
                             );
-                        } else if tr.duration_sec > 0.5 {
-                            let ds = tr.duration_sec.round() as u64;
+                        } else if dur_sec > 0.5 {
+                            let ds = dur_sec.round() as u64;
                             r.draw_text(
                                 &format!("{}:{:02}", ds / 60, ds % 60),
                                 RectF::new(x0 + w - 56.0, ry, 46.0, row_h),
@@ -30357,8 +30484,9 @@ impl AppUi {
                         self.hit_regions.push(HitRegion {
                             rect: row_r,
                             action: UiAction::PlayShelfTrack {
-                                tracks: full_tracks.clone(),
-                                index: idx,
+                                from_browse,
+                                section_index: s_idx,
+                                track_index: idx,
                             },
                         });
                     }
@@ -31016,44 +31144,61 @@ impl AppUi {
 
         let active_tab = self.active_history_tab;
         if active_tab == PlayHistoryTab::RecentContainers {
-            let mut cards: Vec<MediaCardItem> = self
-                .recent_history_bundle
-                .recent_containers
-                .iter()
-                .cloned()
-                .map(platform_card_to_media_card)
-                .collect();
-            if cards.is_empty() {
-                if let Some(c) = self.lib_cards.get("recent") {
-                    cards = c.clone();
+            let cache_key = Some((self.recent_history_rev, be));
+            let use_bundle = !self.recent_history_bundle.recent_containers.is_empty();
+            if use_bundle {
+                if self.cached_recent_containers_key != cache_key {
+                    self.cached_recent_containers = self
+                        .recent_history_bundle
+                        .recent_containers
+                        .iter()
+                        .cloned()
+                        .map(platform_card_to_media_card)
+                        .collect();
+                    self.cached_recent_containers_key = cache_key;
                 }
+                let cards = std::mem::take(&mut self.cached_recent_containers);
+                let out = self.draw_media_card_grid(r, x0, y, w, &cards);
+                self.cached_recent_containers = cards;
+                return out;
             }
-            if cards.is_empty() {
-                if be.is_apple_music() && self.settings.user_token.is_empty() {
-                    return self.draw_connect_account_prompt(r, x0, y, w);
-                }
-                if self.is_showing_loading_skeleton() {
-                    return self.draw_skeleton_card_grid(r, x0, y, w, 2);
-                }
-                r.draw_text(
-                    "暂无最近收听的歌单或专辑",
-                    RectF::new(x0, y + 16.0, w, 26.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_SECONDARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                return y + 72.0;
+            let has_lib_recent = self.lib_cards.get("recent").is_some_and(|v| !v.is_empty());
+            if has_lib_recent {
+                let cards = self.lib_cards.remove("recent").unwrap_or_default();
+                let out = self.draw_media_card_grid(r, x0, y, w, &cards);
+                self.lib_cards.insert("recent".to_string(), cards);
+                return out;
             }
-            return self.draw_media_card_grid(r, x0, y, w, &cards);
+            if be.is_apple_music() && self.settings.user_token.is_empty() {
+                return self.draw_connect_account_prompt(r, x0, y, w);
+            }
+            if self.is_showing_loading_skeleton() {
+                return self.draw_skeleton_card_grid(r, x0, y, w, 2);
+            }
+            r.draw_text(
+                "暂无最近收听的歌单或专辑",
+                RectF::new(x0, y + 16.0, w, 26.0),
+                14.2,
+                400,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            return y + 72.0;
         }
 
+        let cache_key = Some((self.recent_history_rev, be));
+        if active_tab == PlayHistoryTab::RecentTracks && self.cached_merged_recent_key != cache_key {
+            self.cached_merged_recent_tracks = self.merged_recent_history_tracks();
+            self.cached_merged_recent_key = cache_key;
+        }
         let entries: Vec<PlayHistoryEntry> = match active_tab {
-            PlayHistoryTab::RecentTracks => self.merged_recent_history_tracks(),
-            PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week.clone(),
-            PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time.clone(),
+            PlayHistoryTab::RecentTracks => std::mem::take(&mut self.cached_merged_recent_tracks),
+            PlayHistoryTab::TopWeek => std::mem::take(&mut self.recent_history_bundle.top_week),
+            PlayHistoryTab::TopAllTime => {
+                std::mem::take(&mut self.recent_history_bundle.top_all_time)
+            }
             PlayHistoryTab::RecentContainers => Vec::new(),
         };
 
@@ -31284,6 +31429,13 @@ impl AppUi {
                     index: idx,
                 },
             });
+        }
+
+        match active_tab {
+            PlayHistoryTab::RecentTracks => self.cached_merged_recent_tracks = entries,
+            PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week = entries,
+            PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time = entries,
+            PlayHistoryTab::RecentContainers => {}
         }
 
         y + (total as f32) * row_h + 20.0
@@ -35899,7 +36051,8 @@ impl AppUi {
                     let logged_in = acct.is_some_and(|a| a.logged_in) || self.spotify_status.logged_in;
                     let is_premium = acct.map(|a| a.is_premium).unwrap_or(self.settings.spotify_is_premium);
                     let has_tok = !self.settings.spotify_token.trim().is_empty()
-                        || self.spotify_status.token_captured;
+                        || self.spotify_status.token_captured
+                        || spotify_api::has_saved_session();
                     let badge_lbl = if logged_in {
                         if is_premium { "Premium" } else { "Free" }
                     } else if self.spotify_status.running {
@@ -44786,6 +44939,43 @@ fn infer_nas_source_name(kind: LocalSourceKind, path_or_url: &str) -> String {
     } else {
         last.to_string()
     }
+}
+
+fn is_direct_song_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "songs"
+            | "ne-song"
+            | "qq-song"
+            | "local-song"
+            | "bili-song"
+            | "sp-song"
+            | "sp-track"
+    )
+}
+
+fn resolve_section_tracks(s: &HomeSection) -> Vec<AgentTrackInput> {
+    if !s.tracks.is_empty() {
+        return s.tracks.clone();
+    }
+    s.items
+        .iter()
+        .filter_map(|c| {
+            c.track_input.clone().or_else(|| {
+                is_direct_song_kind(c.kind.as_str()).then(|| AgentTrackInput {
+                    id: c.id.clone(),
+                    catalog_id: None,
+                    kind: Some(c.kind.clone()),
+                    name: c.title.clone(),
+                    artist_name: c.subtitle.clone(),
+                    album_name: String::new(),
+                    duration_sec: 0.0,
+                    artwork_url: c.artwork_url.clone(),
+                    audio_traits: Vec::new(),
+                })
+            })
+        })
+        .collect()
 }
 
 fn platform_card_to_media_card(c: PlatformCard) -> MediaCardItem {
