@@ -4561,6 +4561,7 @@ pub async fn resolve_track_stream(
             fallback_urls: Vec::new(),
             local_path: Some(path.to_string_lossy().to_string()),
             use_range_stream: false,
+            ..Default::default()
         });
     }
 
@@ -4616,6 +4617,7 @@ pub async fn resolve_track_stream(
             fallback_urls: Vec::new(),
             local_path: None,
             use_range_stream: true,
+            ..Default::default()
         });
     }
 
@@ -4668,6 +4670,7 @@ pub async fn resolve_track_stream(
             fallback_urls: Vec::new(),
             local_path: None,
             use_range_stream: true,
+            ..Default::default()
         });
     }
 

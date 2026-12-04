@@ -4083,8 +4083,13 @@ pub async fn fetch_lyrics_with_pref_ex(
 
     // Direct native-backend fast-paths:
     // - `local:` / registered local path: check sibling `.ttml` / `.yrc` / `.lrc` sidecar files FIRST!
-    // - `bili:` with ASMR / white noise / podcast cues: skip noisy music-lyrics fuzzy search!
-    // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC
+    // - `bili:` with ASMR / white noise / podcast cues: skip noisy music-lyrics fuzzy search (try CC subtitle only)!
+    // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC / `sp:<id>` Spotify color-lyrics
+    let mut title = title;
+    let is_bili_track = adam_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.starts_with("bili:"));
     if let Some(raw_aid) = adam_id.as_deref().map(str::trim) {
         if pref == LyricsSourcePref::Auto {
             if let Some(local_path) = lookup_local_track_path(raw_aid) {
@@ -4102,11 +4107,33 @@ pub async fn fetch_lyrics_with_pref_ex(
                 }
             }
             if raw_aid.starts_with("bili:") && is_non_music_bili_audio(&title, &album) {
+                let bili_ck = crate::app_ui::active_bili_cookie();
+                if let Ok(Some(lrc)) =
+                    crate::bilibili_api::fetch_subtitle_lrc(raw_aid, bili_ck.as_deref()).await
+                {
+                    if let Some(parsed) = parse_lrc_lyrics(&lrc, None, "B 站字幕歌词") {
+                        if can_cache {
+                            put_cache_bounded(&key, Some(parsed.clone()));
+                        }
+                        return Some(parsed);
+                    }
+                }
                 return None;
             }
         }
-        if raw_aid.starts_with("ne:") && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase) {
-            if let Some(parsed) = crate::netease_api::fetch_lyrics_by_id(raw_aid, None).await {
+        if raw_aid.starts_with("bili:") {
+            let cleaned = crate::bilibili_api::clean_bili_music_title(&title);
+            if !cleaned.is_empty() {
+                title = cleaned;
+            }
+        }
+        if raw_aid.starts_with("ne:")
+            && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase)
+        {
+            let ne_ck = crate::app_ui::active_netease_cookie();
+            if let Some(parsed) =
+                crate::netease_api::fetch_lyrics_by_id(raw_aid, ne_ck.as_deref()).await
+            {
                 if parsed.is_syllable_synced || pref == LyricsSourcePref::NetEase {
                     if can_cache {
                         put_cache_bounded(&key, Some(parsed.clone()));
@@ -4116,7 +4143,20 @@ pub async fn fetch_lyrics_with_pref_ex(
                 line_fallback = Some(parsed);
             }
         } else if raw_aid.starts_with("qq:") {
-            if let Some(parsed) = crate::qq_api::fetch_lyrics_by_mid(raw_aid, None).await {
+            let qq_ck = crate::app_ui::active_qq_cookie();
+            if let Some(parsed) =
+                crate::qq_api::fetch_lyrics_by_mid(raw_aid, qq_ck.as_deref()).await
+            {
+                if parsed.is_syllable_synced {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+                line_fallback = Some(parsed);
+            }
+        } else if raw_aid.starts_with("sp:") && pref == LyricsSourcePref::Auto {
+            if let Some(parsed) = crate::spotify_api::fetch_lyrics_by_id(raw_aid).await {
                 if parsed.is_syllable_synced {
                     if can_cache {
                         put_cache_bounded(&key, Some(parsed.clone()));
@@ -4366,6 +4406,23 @@ pub async fn fetch_lyrics_with_pref_ex(
                 put_cache_bounded(&key, Some(parsed.clone()));
             }
             return Some(parsed);
+        }
+    }
+
+    // Final fallback for Bilibili videos: official Bilibili CC subtitles (if present)
+    if is_bili_track && pref == LyricsSourcePref::Auto {
+        if let Some(raw_aid) = adam_id.as_deref().map(str::trim) {
+            let bili_ck = crate::app_ui::active_bili_cookie();
+            if let Ok(Some(lrc)) =
+                crate::bilibili_api::fetch_subtitle_lrc(raw_aid, bili_ck.as_deref()).await
+            {
+                if let Some(parsed) = parse_lrc_lyrics(&lrc, None, "B 站字幕歌词") {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+            }
         }
     }
 

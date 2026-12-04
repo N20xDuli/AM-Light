@@ -1,3 +1,5 @@
+use crate::am_agent::AgentTrackInput;
+use crate::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
 use crate::theme::Color;
 use serde::{Deserialize, Serialize};
 
@@ -14,9 +16,9 @@ pub enum PlaybackBackend {
     QQMusic,
     /// 本地硬盘与 NAS 曲库 (SMB / WebDAV / Subsonic / Navidrome，原生 MediaFoundation + WASAPI 直出)
     Local,
-    /// B 站纯音频流播放 (仅拉取 DASH 音频轨，适合 ASMR、白噪音、故事电台与多 P 合集)
+    /// B 站纯音频流播放 (仅拉取 DASH 音频轨，支持音乐区推荐、ASMR/播客、观看历史与多 P 合集)
     Bilibili,
-    /// Spotify 网页播放引擎 (实验性：内置 Edge Widevine 网页播放器 + Spotify Web API)
+    /// Spotify 原生曲库与轻量 Widevine 音频引擎 (纯 Rust Pathfinder/spclient + 后台音频解码)
     Spotify,
     /// 通用外置播放器接管 (Windows SMTC：兼容任意桌面/网页播放器 + 歌词与可视化)
     ExternalSmtc,
@@ -42,7 +44,7 @@ impl PlaybackBackend {
             Self::QQMusic => "QQ 音乐",
             Self::Local => "本地与 NAS",
             Self::Bilibili => "B 站音频",
-            Self::Spotify => "Spotify (实验性)",
+            Self::Spotify => "Spotify",
             Self::ExternalSmtc => "外置 SMTC",
         }
     }
@@ -55,7 +57,7 @@ impl PlaybackBackend {
             Self::QQMusic => "QQ 音乐",
             Self::Local => "本地与 NAS",
             Self::Bilibili => "B 站音频",
-            Self::Spotify => "Spotify (实验性)",
+            Self::Spotify => "Spotify",
             Self::ExternalSmtc => "外置媒体接管",
         }
     }
@@ -80,8 +82,8 @@ impl PlaybackBackend {
             Self::NetEase => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为网易云曲库，支持内置扫码登录与 YRC 逐字歌词",
             Self::QQMusic => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为 QQ 音乐巅峰榜与歌单，支持 Cookie 解锁高音质",
             Self::Local => "播放本机硬盘、SMB 共享 (\\\\nas\\share)、WebDAV 与 Subsonic/Navidrome 曲库，原生 MediaFoundation + WASAPI 直出",
-            Self::Bilibili => "仅提取纯音频流播放（不下载视频画面），适合 ASMR、白噪音、故事电台与多 P 合集，支持扫码同步收藏夹",
-            Self::Spotify => "实验性功能：通过内置 Edge 网页引擎（Widevine）与 Spotify Web API 播放与控制曲库，目前处于测试阶段，可能存在较多 Bug",
+            Self::Bilibili => "仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC",
+            Self::Spotify => "纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制",
             Self::ExternalSmtc => "只读/控制当前系统正在播放的任意音乐软件（Spotify / 客户端 / 浏览器），专注歌词与音频可视化",
         }
     }
@@ -128,8 +130,8 @@ impl PlaybackBackend {
             Self::NetEase => "网易云 · 发现主页",
             Self::QQMusic => "QQ 音乐 · 推荐主页",
             Self::Local => "本地与 NAS 音乐库",
-            Self::Bilibili => "B 站音频 · 助眠与电台",
-            Self::Spotify => "Spotify (实验性) · 主页",
+            Self::Bilibili => "B 站音频 · 音乐与电台",
+            Self::Spotify => "Spotify · 主页",
             Self::ExternalSmtc => "主页",
         }
     }
@@ -170,6 +172,113 @@ impl PlaybackBackend {
             Self::ExternalSmtc => Self::AppleMusicNative,
         }
     }
+
+    pub fn capabilities(self) -> BackendCapabilities {
+        match self {
+            Self::AppleMusicNative | Self::AppleMusicWeb => BackendCapabilities {
+                has_cloud_history: false,
+                has_top_rank: false,
+                has_scrobble_report: false,
+                has_daily_recs: false,
+                has_personal_fm: false,
+                supports_guest_browse: true,
+                supports_playlist_write: true,
+                supports_like_track: false,
+                supports_artist_tabs: true,
+                supports_user_albums: true,
+                supports_user_artists: true,
+                supports_quality_select: false,
+            },
+            Self::NetEase => BackendCapabilities {
+                has_cloud_history: true,
+                has_top_rank: true,
+                has_scrobble_report: true,
+                has_daily_recs: true,
+                has_personal_fm: true,
+                supports_guest_browse: true,
+                supports_playlist_write: true,
+                supports_like_track: true,
+                supports_artist_tabs: true,
+                supports_user_albums: true,
+                supports_user_artists: true,
+                supports_quality_select: true,
+            },
+            Self::QQMusic => BackendCapabilities {
+                has_cloud_history: true,
+                has_top_rank: false,
+                has_scrobble_report: false,
+                has_daily_recs: true,
+                has_personal_fm: true,
+                supports_guest_browse: true,
+                supports_playlist_write: true,
+                supports_like_track: true,
+                supports_artist_tabs: true,
+                supports_user_albums: false,
+                supports_user_artists: true,
+                supports_quality_select: true,
+            },
+            Self::Local => BackendCapabilities {
+                has_cloud_history: false,
+                has_top_rank: false,
+                has_scrobble_report: false,
+                has_daily_recs: false,
+                has_personal_fm: false,
+                supports_guest_browse: true,
+                supports_playlist_write: false,
+                supports_like_track: false,
+                supports_artist_tabs: true,
+                supports_user_albums: true,
+                supports_user_artists: true,
+                supports_quality_select: false,
+            },
+            Self::Bilibili => BackendCapabilities {
+                has_cloud_history: true,
+                has_top_rank: false,
+                has_scrobble_report: true,
+                has_daily_recs: true,
+                has_personal_fm: false,
+                supports_guest_browse: true,
+                supports_playlist_write: true,
+                supports_like_track: false,
+                supports_artist_tabs: true,
+                supports_user_albums: false,
+                supports_user_artists: true,
+                supports_quality_select: true,
+            },
+            Self::Spotify => BackendCapabilities {
+                has_cloud_history: true,
+                has_top_rank: true,
+                has_scrobble_report: false,
+                has_daily_recs: true,
+                has_personal_fm: false,
+                supports_guest_browse: true,
+                supports_playlist_write: true,
+                supports_like_track: true,
+                supports_artist_tabs: true,
+                supports_user_albums: true,
+                supports_user_artists: true,
+                supports_quality_select: true,
+            },
+            Self::ExternalSmtc => BackendCapabilities::default(),
+        }
+    }
+}
+
+/// Capability matrix describing what catalog, history, library, and write actions a backend supports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub has_cloud_history: bool,
+    pub has_top_rank: bool,
+    pub has_scrobble_report: bool,
+    pub has_daily_recs: bool,
+    pub has_personal_fm: bool,
+    pub supports_guest_browse: bool,
+    pub supports_playlist_write: bool,
+    pub supports_like_track: bool,
+    pub supports_artist_tabs: bool,
+    pub supports_user_albums: bool,
+    pub supports_user_artists: bool,
+    pub supports_quality_select: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -215,6 +324,16 @@ impl NetEaseQuality {
             Self::HiRes => "Hi-Res 无损",
         }
     }
+
+    /// Ordered downgrade ladder so VIP/Hi-Res tracks degrade gracefully without jumping to 30s trials.
+    pub fn fallback_chain(self) -> &'static [NetEaseQuality] {
+        match self {
+            Self::HiRes => &[Self::HiRes, Self::Lossless, Self::ExHigh, Self::Standard],
+            Self::Lossless => &[Self::Lossless, Self::ExHigh, Self::Standard],
+            Self::ExHigh => &[Self::ExHigh, Self::Standard],
+            Self::Standard => &[Self::Standard],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -224,14 +343,16 @@ pub enum QQQuality {
     #[default]
     Mp3_320,
     Flac,
+    HiRes,
 }
 
 impl QQQuality {
-    pub const ALL: [QQQuality; 4] = [
+    pub const ALL: [QQQuality; 5] = [
         QQQuality::M4a,
         QQQuality::Mp3_128,
         QQQuality::Mp3_320,
         QQQuality::Flac,
+        QQQuality::HiRes,
     ];
 
     pub fn label(self) -> &'static str {
@@ -240,12 +361,21 @@ impl QQQuality {
             Self::Mp3_128 => "MP3 128k",
             Self::Mp3_320 => "HQ 320k",
             Self::Flac => "SQ 无损 FLAC",
+            Self::HiRes => "Hi-Res 无损",
         }
     }
 
-    /// Ordered fallback chain `(prefix, ext, label, nominal_kbps)` so VIP-gated qualities degrade smoothly.
+    /// Ordered plaintext fallback chain `(prefix, ext, label, nominal_kbps)` so VIP-gated qualities degrade smoothly.
     pub fn fallback_chain(self) -> &'static [(&'static str, &'static str, &'static str, u32)] {
         match self {
+            Self::HiRes => &[
+                ("AI00", "flac", "臻品母带 FLAC", 2304),
+                ("Q000", "flac", "Hi-Res FLAC", 1920),
+                ("F000", "flac", "SQ 无损 FLAC", 960),
+                ("M800", "mp3", "HQ 320k MP3", 320),
+                ("M500", "mp3", "标准 128k MP3", 128),
+                ("C400", "m4a", "M4A 96k", 96),
+            ],
             Self::Flac => &[
                 ("F000", "flac", "SQ 无损 FLAC", 960),
                 ("M800", "mp3", "HQ 320k MP3", 320),
@@ -265,6 +395,78 @@ impl QQQuality {
                 ("C400", "m4a", "M4A 96k", 96),
                 ("M500", "mp3", "标准 128k MP3", 128),
             ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SpotifyQuality {
+    Standard128,
+    #[default]
+    High256,
+}
+
+impl SpotifyQuality {
+    pub const ALL: [SpotifyQuality; 2] = [SpotifyQuality::Standard128, SpotifyQuality::High256];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard128 => "标准 128k AAC",
+            Self::High256 => "高音质 256k AAC",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard128 => "128k",
+            Self::High256 => "256k",
+        }
+    }
+
+    pub fn bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Standard128 => 128,
+            Self::High256 => 256,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BilibiliCdnPref {
+    #[default]
+    Auto,
+    Ali,
+    Tencent,
+    Huawei,
+    Akamai,
+}
+
+impl BilibiliCdnPref {
+    pub const ALL: [BilibiliCdnPref; 5] = [
+        BilibiliCdnPref::Auto,
+        BilibiliCdnPref::Ali,
+        BilibiliCdnPref::Tencent,
+        BilibiliCdnPref::Huawei,
+        BilibiliCdnPref::Akamai,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动优选",
+            Self::Ali => "阿里云 UPOS",
+            Self::Tencent => "腾讯云 UPOS",
+            Self::Huawei => "华为云 UPOS",
+            Self::Akamai => "海外 Akamai",
+        }
+    }
+
+    pub fn host_keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Auto => &[],
+            Self::Ali => &["mirrorali", "upos-sz-mirrorali", "ali"],
+            Self::Tencent => &["mirrorcos", "upos-sz-mirrorcos", "cos"],
+            Self::Huawei => &["mirrorhw", "upos-sz-mirrorhw", "hw"],
+            Self::Akamai => &["akamaized", "akamai"],
         }
     }
 }
@@ -374,6 +576,479 @@ pub struct ResolvedAudioStream {
     pub local_path: Option<String>,
     #[serde(default)]
     pub use_range_stream: bool,
+    #[serde(default)]
+    pub loudness_lufs: Option<f32>,
+    #[serde(default)]
+    pub gain_db: Option<f32>,
+    #[serde(default)]
+    pub peak: Option<f32>,
+    #[serde(default)]
+    pub expires_at_unix: Option<u64>,
+    #[serde(default)]
+    pub trial_start_ms: Option<u64>,
+    #[serde(default)]
+    pub trial_end_ms: Option<u64>,
+}
+
+// ============================================================================
+// Unified Multi-Platform Catalog, Home, Detail & Listening History DTOs
+// ============================================================================
+
+/// Canonical media card shared across Apple Music, NetEase, QQ Music, Bilibili, Spotify, and Local.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlatformCard {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub artwork_url: Option<String>,
+    pub badge: Option<String>,
+    pub track_input: Option<AgentTrackInput>,
+    pub play_count: Option<u64>,
+    pub item_count: Option<u32>,
+    pub motion_video_url: Option<String>,
+    pub motion_tall_video_url: Option<String>,
+}
+
+impl PlatformCard {
+    pub fn from_editorial_item(it: EditorialItem) -> Self {
+        let kind = if !it.play_kind.is_empty() {
+            it.play_kind
+        } else {
+            it.kind
+        };
+        let artwork_url = (!it.artwork_url.is_empty()).then_some(it.artwork_url);
+        let badge = (!it.badge.is_empty()).then_some(it.badge);
+        let track_input = matches!(
+            kind.as_str(),
+            "songs" | "ne-song" | "qq-song" | "local-song" | "bili-song" | "sp-song" | "sp-track"
+        )
+        .then(|| AgentTrackInput {
+            id: it.id.clone(),
+            catalog_id: None,
+            kind: Some(kind.clone()),
+            name: it.title.clone(),
+            artist_name: it.subtitle.clone(),
+            album_name: String::new(),
+            duration_sec: 0.0,
+            artwork_url: artwork_url.clone(),
+            audio_traits: Vec::new(),
+        });
+        Self {
+            id: it.id,
+            kind,
+            title: it.title,
+            subtitle: it.subtitle,
+            description: String::new(),
+            artwork_url,
+            badge,
+            track_input,
+            play_count: None,
+            item_count: None,
+            motion_video_url: it.motion_video_url,
+            motion_tall_video_url: it.motion_tall_video_url,
+        }
+    }
+
+    pub fn to_editorial_item(&self) -> EditorialItem {
+        EditorialItem {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            play_kind: self.kind.clone(),
+            title: self.title.clone(),
+            subtitle: self.subtitle.clone(),
+            badge: self.badge.clone().unwrap_or_default(),
+            artwork_url: self.artwork_url.clone().unwrap_or_default(),
+            motion_video_url: self.motion_video_url.clone(),
+            motion_tall_video_url: self.motion_tall_video_url.clone(),
+            storefront: String::new(),
+        }
+    }
+}
+
+/// Categorized discography / collection tab inside artist, UP space, or container detail pages.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlatformReleaseSection {
+    pub key: String,
+    pub title: String,
+    pub items: Vec<PlatformCard>,
+}
+
+/// Visual layout hint for unified Home / Browse / Radio shelves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum HomeSectionLayout {
+    HomeTopPicks,
+    NewFeatureHero,
+    HeroFlowcase,
+    TrackGrid,
+    #[default]
+    SquareShelf,
+    RadioStationRow,
+    /// Circular avatar row (artists / UP creators / followed channels).
+    CircularArtists,
+    /// Numbered track rows with optional play-count / rank score badge.
+    RankedTracks,
+    /// Compact 2-column quick entry cards (Daily Rec / Personal FM / Watch Later / Liked).
+    QuickActionGrid,
+}
+
+impl From<EditorialShelfKind> for HomeSectionLayout {
+    fn from(kind: EditorialShelfKind) -> Self {
+        match kind {
+            EditorialShelfKind::HomeTopPicks => Self::HomeTopPicks,
+            EditorialShelfKind::NewFeatureHero => Self::NewFeatureHero,
+            EditorialShelfKind::HeroFlowcase => Self::HeroFlowcase,
+            EditorialShelfKind::TrackGrid => Self::TrackGrid,
+            EditorialShelfKind::SquareShelf => Self::SquareShelf,
+            EditorialShelfKind::RadioStationRow => Self::RadioStationRow,
+        }
+    }
+}
+
+impl HomeSectionLayout {
+    pub fn to_editorial_kind(self) -> EditorialShelfKind {
+        match self {
+            Self::HomeTopPicks => EditorialShelfKind::HomeTopPicks,
+            Self::NewFeatureHero => EditorialShelfKind::NewFeatureHero,
+            Self::HeroFlowcase => EditorialShelfKind::HeroFlowcase,
+            Self::TrackGrid | Self::RankedTracks => EditorialShelfKind::TrackGrid,
+            Self::SquareShelf | Self::CircularArtists | Self::QuickActionGrid => {
+                EditorialShelfKind::SquareShelf
+            }
+            Self::RadioStationRow => EditorialShelfKind::RadioStationRow,
+        }
+    }
+}
+
+/// Canonical sidebar Library tab target referenced by interactive shelf headers (`标题 ›`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum LibraryTabKind {
+    #[default]
+    RecentHistory,
+    Playlists,
+    Albums,
+    Artists,
+    Songs,
+    ForYou,
+}
+
+/// Click target when a user activates a Home / Browse shelf header (`标题 ›`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ShelfMoreTarget {
+    #[default]
+    None,
+    /// Toggle showing all items of this shelf inline without leaving Home/Browse.
+    ExpandInline,
+    /// Navigate directly to a container detail page (e.g. Daily Rec, Toplist, History, Category).
+    OpenContainer {
+        kind: String,
+        id: String,
+        title: String,
+    },
+    /// Jump to a Library tab (e.g. RecentHistory, Artists, Albums, Songs, Playlists, ForYou).
+    OpenRoute(LibraryTabKind),
+}
+
+/// Unified typed Home / Browse / Radio section carrying full cards AND full track inputs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeSection {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub layout: HomeSectionLayout,
+    pub items: Vec<PlatformCard>,
+    pub tracks: Vec<AgentTrackInput>,
+    pub more: ShelfMoreTarget,
+}
+
+impl HomeSection {
+    pub fn from_editorial_shelf(shelf: EditorialShelf) -> Self {
+        let layout = HomeSectionLayout::from(shelf.kind);
+        let items: Vec<PlatformCard> = shelf
+            .items
+            .into_iter()
+            .map(PlatformCard::from_editorial_item)
+            .collect();
+        let tracks: Vec<AgentTrackInput> = if matches!(layout, HomeSectionLayout::TrackGrid) {
+            items.iter().filter_map(|c| c.track_input.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let more = if items.len() > 6
+            && matches!(
+                layout,
+                HomeSectionLayout::SquareShelf
+                    | HomeSectionLayout::TrackGrid
+                    | HomeSectionLayout::CircularArtists
+            ) {
+            ShelfMoreTarget::ExpandInline
+        } else {
+            ShelfMoreTarget::None
+        };
+        Self {
+            id: shelf.title.clone(),
+            title: shelf.title,
+            subtitle: shelf.subtitle,
+            layout,
+            items,
+            tracks,
+            more,
+        }
+    }
+
+    pub fn to_editorial_shelf(&self) -> EditorialShelf {
+        let items: Vec<EditorialItem> = if !self.items.is_empty() {
+            self.items.iter().map(PlatformCard::to_editorial_item).collect()
+        } else {
+            self.tracks
+                .iter()
+                .map(|t| EditorialItem {
+                    id: t.id.clone(),
+                    kind: t.kind.clone().unwrap_or_else(|| "songs".to_string()),
+                    play_kind: t.kind.clone().unwrap_or_else(|| "songs".to_string()),
+                    title: t.name.clone(),
+                    subtitle: t.artist_name.clone(),
+                    badge: String::new(),
+                    artwork_url: t.artwork_url.clone().unwrap_or_default(),
+                    motion_video_url: None,
+                    motion_tall_video_url: None,
+                    storefront: String::new(),
+                })
+                .collect()
+        };
+        EditorialShelf {
+            title: self.title.clone(),
+            subtitle: self.subtitle.clone(),
+            kind: self.layout.to_editorial_kind(),
+            items,
+        }
+    }
+}
+
+/// Unified Home + Browse payload returned by platform catalog backends.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomePageData {
+    pub home_sections: Vec<HomeSection>,
+    pub browse_sections: Vec<HomeSection>,
+    pub albums: Vec<PlatformCard>,
+    pub playlists: Vec<PlatformCard>,
+    pub songs: Vec<AgentTrackInput>,
+}
+
+/// Active tab inside the unified Listening History / Recent Play view (`PageRoute::LibRecent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PlayHistoryTab {
+    #[default]
+    RecentTracks,
+    RecentContainers,
+    TopWeek,
+    TopAllTime,
+}
+
+impl PlayHistoryTab {
+    pub const ALL: [PlayHistoryTab; 4] = [
+        PlayHistoryTab::RecentTracks,
+        PlayHistoryTab::RecentContainers,
+        PlayHistoryTab::TopWeek,
+        PlayHistoryTab::TopAllTime,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RecentTracks => "最近播放",
+            Self::RecentContainers => "最近歌单与专辑",
+            Self::TopWeek => "本周听歌排行",
+            Self::TopAllTime => "所有时间排行",
+        }
+    }
+}
+
+/// Ranking window for platform play-count leaderboards (e.g. NetEase `user/record`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PlayRecordPeriod {
+    #[default]
+    Week,
+    AllTime,
+}
+
+/// Single listening-history or play-ranking entry shared across all platforms and local history.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayHistoryEntry {
+    pub track: AgentTrackInput,
+    /// Unix timestamp in seconds when last played (if known).
+    pub played_at_unix: Option<u64>,
+    /// Optional millisecond precision Unix timestamp (NetEase / Spotify).
+    pub played_at_ms: Option<i64>,
+    /// Resume position in seconds (e.g. Bilibili watch history progress).
+    pub progress_sec: Option<f64>,
+    /// Cumulative play count (e.g. NetEase `user/record` / local play counter).
+    pub play_count: Option<u64>,
+    /// Normalized relative rank score `0.0..=100.0` (e.g. NetEase play ranking bar).
+    pub score: Option<f32>,
+    /// Optional human-readable recommendation or play-history reason.
+    pub reason: Option<String>,
+    /// Optional compact right-side badge (e.g. "播放 18 次", "看到 04:12", "3 分钟前").
+    pub subtitle_badge: Option<String>,
+    /// Optional playback source container (`kind`, `id`, `title`).
+    pub context_kind: Option<String>,
+    pub context_id: Option<String>,
+    pub context_title: Option<String>,
+}
+
+impl PlayHistoryEntry {
+    pub fn from_track(track: AgentTrackInput, played_at_unix: u64) -> Self {
+        Self {
+            track,
+            played_at_unix: Some(played_at_unix),
+            played_at_ms: Some((played_at_unix as i64).saturating_mul(1000)),
+            play_count: Some(1),
+            ..Default::default()
+        }
+    }
+
+    /// Best-available sort timestamp in milliseconds (0 when unknown).
+    pub fn effective_played_at_ms(&self) -> i64 {
+        if let Some(ms) = self.played_at_ms {
+            if ms > 0 {
+                return ms;
+            }
+        }
+        self.played_at_unix
+            .map(|s| (s as i64).saturating_mul(1000))
+            .unwrap_or(0)
+    }
+}
+
+/// Unified listening-history payload returned by cloud backends and merged with local play history.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayHistoryBundle {
+    pub recent_tracks: Vec<PlayHistoryEntry>,
+    pub recent_containers: Vec<PlatformCard>,
+    pub top_week: Vec<PlayHistoryEntry>,
+    pub top_all_time: Vec<PlayHistoryEntry>,
+    pub supports_cloud_history: bool,
+    pub supports_top_rank: bool,
+    pub note: Option<String>,
+}
+
+/// Event emitted asynchronously off the UI thread when a track crosses play-report threshold / EOF.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayReportEvent {
+    pub backend: PlaybackBackend,
+    pub track: AgentTrackInput,
+    pub played_sec: f64,
+    pub duration_sec: f64,
+    pub source_kind: Option<String>,
+    pub source_id: Option<String>,
+    pub completed: bool,
+}
+
+/// Unified detail payload for playlists, albums, artists, UP spaces, multi-P videos, and charts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlatformDetail {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub artwork_url: Option<String>,
+    pub motion_video_url: Option<String>,
+    pub tracks: Vec<AgentTrackInput>,
+    pub related_cards: Vec<PlatformCard>,
+    pub release_sections: Vec<PlatformReleaseSection>,
+    pub creator_name: Option<String>,
+    pub creator_id: Option<String>,
+    pub creator_kind: Option<String>,
+    pub extra_tags: Vec<String>,
+    pub initial_track_index: Option<usize>,
+    pub total_track_count: Option<usize>,
+    pub is_subscribed: Option<bool>,
+}
+
+/// Merges cloud and local play-history entries, deduplicating by track ID (or normalized title+artist)
+/// while keeping the most recent timestamp and richest metadata, sorted newest-first.
+pub fn merge_play_history_entries(
+    cloud: Vec<PlayHistoryEntry>,
+    local: &[PlayHistoryEntry],
+    max_entries: usize,
+) -> Vec<PlayHistoryEntry> {
+    fn entry_key(e: &PlayHistoryEntry) -> String {
+        let id = e.track.id.trim();
+        if !id.is_empty() {
+            format!("id:{id}")
+        } else {
+            format!(
+                "meta:{}:{}",
+                normalize_match_text(&e.track.name),
+                normalize_match_text(&e.track.artist_name)
+            )
+        }
+    }
+
+    let cap = max_entries.max(1);
+    let mut merged: Vec<(String, PlayHistoryEntry)> =
+        Vec::with_capacity((cloud.len() + local.len()).min(cap));
+
+    for incoming in cloud.into_iter().chain(local.iter().cloned()) {
+        if incoming.track.name.trim().is_empty() && incoming.track.id.trim().is_empty() {
+            continue;
+        }
+        let key = entry_key(&incoming);
+        if let Some((_, existing)) = merged.iter_mut().find(|(k, _)| *k == key) {
+            let inc_ts = incoming.effective_played_at_ms();
+            let cur_ts = existing.effective_played_at_ms();
+            if inc_ts > cur_ts {
+                existing.played_at_unix = incoming.played_at_unix.or(existing.played_at_unix);
+                existing.played_at_ms = Some(inc_ts);
+            }
+            if existing.track.artwork_url.is_none() {
+                existing.track.artwork_url = incoming.track.artwork_url;
+            }
+            if existing.track.duration_sec <= 0.0 && incoming.track.duration_sec > 0.0 {
+                existing.track.duration_sec = incoming.track.duration_sec;
+            }
+            if existing.progress_sec.is_none() {
+                existing.progress_sec = incoming.progress_sec;
+            }
+            if existing.play_count.is_none() {
+                existing.play_count = incoming.play_count;
+            } else if let (Some(a), Some(b)) = (existing.play_count, incoming.play_count) {
+                existing.play_count = Some(a.max(b));
+            }
+            if existing.score.is_none() {
+                existing.score = incoming.score;
+            }
+            if existing.reason.is_none() {
+                existing.reason = incoming.reason;
+            }
+            if existing.subtitle_badge.is_none() {
+                existing.subtitle_badge = incoming.subtitle_badge;
+            }
+            if existing.context_id.is_none() {
+                existing.context_kind = incoming.context_kind;
+                existing.context_id = incoming.context_id;
+                existing.context_title = incoming.context_title;
+            }
+        } else {
+            merged.push((key, incoming));
+        }
+    }
+
+    merged.sort_by(|(_, a), (_, b)| {
+        b.effective_played_at_ms()
+            .cmp(&a.effective_played_at_ms())
+    });
+    merged.truncate(cap);
+    merged.into_iter().map(|(_, e)| e).collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1543,8 +2218,8 @@ mod tests {
         assert_eq!(PlaybackBackend::Local.mode_tag(), "local");
         assert_eq!(PlaybackBackend::Bilibili.mode_tag(), "bilibili");
         assert_eq!(PlaybackBackend::Spotify.mode_tag(), "spotify");
-        assert_eq!(PlaybackBackend::Spotify.short_label(), "Spotify (实验性)");
-        assert_eq!(PlaybackBackend::Spotify.display_name(), "Spotify (实验性)");
+        assert_eq!(PlaybackBackend::Spotify.short_label(), "Spotify");
+        assert_eq!(PlaybackBackend::Spotify.display_name(), "Spotify");
         assert_eq!(PlaybackBackend::AppleMusicWeb.short_label(), "AM 网页 (不推荐)");
         assert_eq!(
             PlaybackBackend::AppleMusicWeb.display_name(),
@@ -1554,7 +2229,11 @@ mod tests {
         assert!(PlaybackBackend::AppleMusicWeb.description().contains("AAC 256kbps"));
         assert_eq!(
             PlaybackBackend::Spotify.home_heading(),
-            "Spotify (实验性) · 主页"
+            "Spotify · 主页"
+        );
+        assert_eq!(
+            PlaybackBackend::Bilibili.home_heading(),
+            "B 站音频 · 音乐与电台"
         );
         assert_eq!(
             PlaybackBackend::Spotify.browse_heading(),
@@ -1565,6 +2244,95 @@ mod tests {
             PlaybackBackend::Spotify.accent_color(),
             Color::rgba(29, 185, 84, 1.0)
         );
+        assert!(PlaybackBackend::NetEase.capabilities().has_top_rank);
+        assert!(PlaybackBackend::NetEase.capabilities().has_scrobble_report);
+        assert!(PlaybackBackend::QQMusic.capabilities().has_cloud_history);
+        assert!(PlaybackBackend::Bilibili.capabilities().has_scrobble_report);
+        assert!(PlaybackBackend::Spotify.capabilities().supports_guest_browse);
+        assert!(PlaybackBackend::Spotify.capabilities().has_cloud_history);
+    }
+
+    #[test]
+    fn unified_quality_enums_and_history_dtos_roundtrip() {
+        assert_eq!(
+            NetEaseQuality::HiRes.fallback_chain(),
+            &[
+                NetEaseQuality::HiRes,
+                NetEaseQuality::Lossless,
+                NetEaseQuality::ExHigh,
+                NetEaseQuality::Standard,
+            ]
+        );
+        assert_eq!(QQQuality::ALL.len(), 5);
+        assert_eq!(QQQuality::HiRes.label(), "Hi-Res 无损");
+        assert_eq!(QQQuality::HiRes.fallback_chain()[0].0, "AI00");
+        assert_eq!(QQQuality::HiRes.fallback_chain()[1].0, "Q000");
+        assert_eq!(QQQuality::HiRes.fallback_chain()[2].0, "F000");
+
+        assert_eq!(SpotifyQuality::default(), SpotifyQuality::High256);
+        assert_eq!(SpotifyQuality::Standard128.bitrate_kbps(), 128);
+        assert_eq!(SpotifyQuality::High256.bitrate_kbps(), 256);
+
+        assert_eq!(BilibiliCdnPref::default(), BilibiliCdnPref::Auto);
+        assert_eq!(BilibiliCdnPref::ALL.len(), 5);
+        assert!(!BilibiliCdnPref::Ali.host_keywords().is_empty());
+
+        let t1 = AgentTrackInput {
+            id: "ne:101".to_string(),
+            name: "Track One".to_string(),
+            artist_name: "Artist A".to_string(),
+            duration_sec: 200.0,
+            ..Default::default()
+        };
+        let t2 = AgentTrackInput {
+            id: "ne:202".to_string(),
+            name: "Track Two".to_string(),
+            artist_name: "Artist B".to_string(),
+            duration_sec: 180.0,
+            ..Default::default()
+        };
+        let cloud = vec![
+            PlayHistoryEntry {
+                track: t1.clone(),
+                played_at_unix: Some(1_700_000_100),
+                play_count: Some(5),
+                ..Default::default()
+            },
+        ];
+        let local = vec![
+            PlayHistoryEntry {
+                track: t1,
+                played_at_unix: Some(1_700_000_200),
+                progress_sec: Some(42.0),
+                ..Default::default()
+            },
+            PlayHistoryEntry::from_track(t2, 1_700_000_150),
+        ];
+        let merged = merge_play_history_entries(cloud, &local, 10);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].track.id, "ne:101");
+        assert_eq!(merged[0].played_at_unix, Some(1_700_000_200));
+        assert_eq!(merged[0].play_count, Some(5));
+        assert_eq!(merged[0].progress_sec, Some(42.0));
+        assert_eq!(merged[1].track.id, "ne:202");
+
+        let shelf = EditorialShelf {
+            title: "热门单曲".to_string(),
+            subtitle: "实时更新".to_string(),
+            kind: EditorialShelfKind::TrackGrid,
+            items: vec![EditorialItem {
+                id: "ne:101".to_string(),
+                kind: "ne-song".to_string(),
+                play_kind: "ne-song".to_string(),
+                title: "Track One".to_string(),
+                subtitle: "Artist A".to_string(),
+                ..Default::default()
+            }],
+        };
+        let sec = HomeSection::from_editorial_shelf(shelf);
+        assert_eq!(sec.layout, HomeSectionLayout::TrackGrid);
+        assert_eq!(sec.tracks.len(), 1);
+        assert_eq!(sec.to_editorial_shelf().items.len(), 1);
     }
 
     #[test]
@@ -1593,6 +2361,12 @@ mod tests {
         assert!(legacy_stream.fallback_urls.is_empty());
         assert!(legacy_stream.local_path.is_none());
         assert!(!legacy_stream.use_range_stream);
+        assert!(legacy_stream.loudness_lufs.is_none());
+        assert!(legacy_stream.gain_db.is_none());
+        assert!(legacy_stream.peak.is_none());
+        assert!(legacy_stream.expires_at_unix.is_none());
+        assert!(legacy_stream.trial_start_ms.is_none());
+        assert!(legacy_stream.trial_end_ms.is_none());
     }
 
     #[test]

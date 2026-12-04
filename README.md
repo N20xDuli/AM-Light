@@ -95,11 +95,11 @@
 | :--- | :--- | :--- |
 | **Apple Music 原生** | 本地微软商店版 `AMPLibraryAgent` | Hi-Res 无损 / ALAC 完整曲库、兼容 `1.1792+` 新版服务与自检诊断、内置 DRM 一键修复、个人资料库同步 |
 | **Apple Music 网页版（不推荐）** | 本机 Edge 后台零渲染引擎 + MusicKit JS | ⚠️ **不推荐（优先建议 Apple Music 原生无损后端）**：已升级静默后台零渲染引擎、登录后自动隐藏与 Edge 配置锁残留自愈、自动同步 Token；但音质上限仅 AAC 256kbps 且依赖本机浏览器进程 |
-| **网易云音乐** | MediaFoundation + WASAPI 原生直出 | 原生 Direct2D 扫码/Cookie 登录与 VIP 等级展示、**心动模式 & 无限私人 FM**、**一起听（与手机端互通、口令短链加入、互关一键邀请）**、YRC 逐字歌词 |
-| **QQ 音乐** | MediaFoundation + WASAPI 原生直出 | 巅峰榜 / 新歌 / 电台浏览、5,000 首分页同步、Cookie 解锁高音质并在无权限时平滑降级 |
+| **网易云音乐** | MediaFoundation + WASAPI 原生直出 | 原生 Direct2D 扫码/Cookie 登录与 VIP 等级、每日推荐/私人雷达、**听歌记录 & 听歌排行**、**心动模式 & 无限私人 FM**、**一起听**、YRC 逐字歌词 |
+| **QQ 音乐** | MediaFoundation + WASAPI 原生直出 | 每日 30 首 / 猜你喜欢 / 巅峰榜 / 新歌 / 电台浏览、5,000 首分页同步、最近播放、Hi-Res/无损 Cookie 解锁与平滑降级 |
 | **本地与 NAS** | MediaFoundation + WASAPI 原生直出 | 本机硬盘目录、SMB 共享（`\\nas\share`）、WebDAV 与 Subsonic / Navidrome 原生扫描与无损直出 |
-| **B 站音频** | MediaFoundation + WASAPI 原生直出 | 仅拉取 DASH 纯音频流、支持 BV 号 / 收藏夹 / 多 P 合集与定时关闭，适合 ASMR、白噪音与故事电台 |
-| **Spotify（实验性 / 测试）** | 本机 Edge Widevine + Spotify Web API | ⚠️ **实验性 / 测试功能（可能存在较多 Bug）**：内置 Edge 网页引擎播放与控制 Spotify 曲库、歌单与随心听 |
+| **B 站音频** | MediaFoundation + WASAPI 原生直出 | 仅拉取 DASH 纯音频流、音乐区推荐 / 观看历史同步 / 稍后再看 / 多 P 合集 / CDN 优选与定时关闭，支持无损 FLAC |
+| **Spotify** | 纯 Rust Pathfinder/spclient + 轻量 Widevine 引擎 | 无需重型网页 SPA，支持主页推荐、最近播放、歌单/专辑/艺人详情、实时歌词与完整播控 |
 | **外置 SMTC 接管** | Windows SMTC 系统媒体会话 | 零焦点抢占接管 Spotify / 浏览器 / 任意播放器，完整复用歌词与可视化 |
 
 > [!NOTE]
@@ -209,7 +209,10 @@ cargo build --release --manifest-path installer\Cargo.toml
 
 - 本项目的歌词解析、时间轴校准、逐字动效曲线与双通道模糊流光界面**参考了 LyricsBlossom 的实现及其作者公开分享的技术资料**，在此致以诚挚感谢。
 - Apple Music Windows 版无法播放 / 点歌秒切诊断与内置 DRM 修复逻辑集成自：[N20xDuli/apple-music-windows-drm-fix](https://github.com/N20xDuli/apple-music-windows-drm-fix)。
+- 网易云音乐推荐与听歌记录接口设计参考了 MIT 协议开源项目 [CirrusMusic](https://github.com/Guang233/CirrusMusic) 与 [NeteaseCloudMusicApiEnhanced/api-enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)。
+- B 站音频推荐、观看历史与 CDN 优选设计参考了 MIT 协议开源项目 [BBPlayer](https://github.com/bbplayer-app/bbplayer)。
 - 内置拉丁/数字界面字体采用开源字体 **Inter**（[SIL Open Font License 1.1](assets/fonts/OFL.txt)）。
+- 完整第三方开源许可声明请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
