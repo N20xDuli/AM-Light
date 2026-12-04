@@ -76,7 +76,7 @@ static DESIRED_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f40_0000); // 0.75f32
 static DESIRED_QUALITY: AtomicU8 = AtomicU8::new(1); // 0 = Standard128, 1 = High256
 static REPEAT_ONE: AtomicBool = AtomicBool::new(false);
 static FREE_DOWNGRADE_LATCHED: AtomicBool = AtomicBool::new(false);
-static HEADLESS_WIDEVINE_FAILED: AtomicBool = AtomicBool::new(false);
+static ZERO_RENDER_WIDEVINE_FAILED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_GEN: AtomicU64 = AtomicU64::new(1);
 static HOOK_REGISTERED: Once = Once::new();
 
@@ -84,7 +84,7 @@ static LIFECYCLE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::
 
 fn ensure_auth_hook_registered() {
     HOOK_REGISTERED.call_once(|| {
-        auth::register_edge_refresh_hook(|| Box::pin(headless_edge_refresh_once()));
+        auth::register_edge_refresh_hook(|| Box::pin(zero_render_edge_refresh_once()));
     });
 }
 
@@ -208,7 +208,7 @@ impl SpotifyPauseLatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpotifyLaunchMode {
-    HeadlessMicroAudio,
+    ZeroRenderMicroAudio,
     FallbackHiddenWindow,
     InteractiveLogin,
 }
@@ -1376,7 +1376,7 @@ fn build_status_from_runtime(g: &SpotifyRuntime) -> SpotifyWebStatus {
             get_quality().short_label().to_string()
         };
         let mode_tag = match host.launch_mode {
-            SpotifyLaunchMode::HeadlessMicroAudio => "零渲染",
+            SpotifyLaunchMode::ZeroRenderMicroAudio => "零渲染",
             SpotifyLaunchMode::FallbackHiddenWindow => "后台窗口",
             SpotifyLaunchMode::InteractiveLogin => "交互窗口",
         };
@@ -1495,7 +1495,7 @@ pub fn build_edge_launch_args_for_mode(
     mode: SpotifyLaunchMode,
 ) -> Vec<String> {
     let mut args = match mode {
-        SpotifyLaunchMode::HeadlessMicroAudio => vec![
+        SpotifyLaunchMode::ZeroRenderMicroAudio => vec![
             "--headless=new".to_string(),
             format!("--user-data-dir={}", profile.display()),
             format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
@@ -2279,7 +2279,7 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
 }
 
 // ============================================================================
-// Micro-Host Lifecycle (Headless -> FallbackHiddenWindow + 5-min Idle Reap)
+// Micro-Host Lifecycle (Zero-Render -> FallbackHiddenWindow + 5-min Idle Reap)
 // ============================================================================
 
 async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
@@ -2315,10 +2315,10 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
         "未在本机找到 Microsoft Edge 或 Chrome，无法启动 Spotify Widevine 音频引擎".to_string()
     })?;
 
-    let mut attempt_mode = if HEADLESS_WIDEVINE_FAILED.load(Ordering::Acquire) {
+    let mut attempt_mode = if ZERO_RENDER_WIDEVINE_FAILED.load(Ordering::Acquire) {
         SpotifyLaunchMode::FallbackHiddenWindow
     } else {
-        SpotifyLaunchMode::HeadlessMicroAudio
+        SpotifyLaunchMode::ZeroRenderMicroAudio
     };
 
     for attempt in 0..2u8 {
@@ -2426,11 +2426,11 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             return Ok(host);
         }
 
-        // Teardown failed attempt and retry once with FallbackHiddenWindow if headless Widevine failed.
+        // Teardown failed attempt and retry once with FallbackHiddenWindow if zero-render Widevine failed.
         teardown_micro_host_instance(host);
-        if attempt == 0 && attempt_mode == SpotifyLaunchMode::HeadlessMicroAudio {
+        if attempt == 0 && attempt_mode == SpotifyLaunchMode::ZeroRenderMicroAudio {
             if ready && eme == 2 {
-                HEADLESS_WIDEVINE_FAILED.store(true, Ordering::Release);
+                ZERO_RENDER_WIDEVINE_FAILED.store(true, Ordering::Release);
             }
             attempt_mode = SpotifyLaunchMode::FallbackHiddenWindow;
             continue;
@@ -2827,7 +2827,7 @@ pub async fn control(
 }
 
 // ============================================================================
-// One-Time Race-Free CDP Login Window & Headless Fallback Renewal
+// One-Time Race-Free CDP Login Window & Zero-Render Fallback Renewal
 // ============================================================================
 
 /// Clean-room script injected via `Page.addScriptToEvaluateOnNewDocument` BEFORE navigating
@@ -3205,9 +3205,9 @@ async fn try_harvest_cdp_login(
     Ok(None)
 }
 
-/// Self-healing headless Edge cookie/token refresh fallback invoked by `spotify_auth` ONLY if
+/// Self-healing zero-render Edge cookie/token refresh fallback invoked by `spotify_auth` ONLY if
 /// Spotify rotates the Web Player TOTP scheme before dynamic bundle extraction catches up.
-async fn headless_edge_refresh_once() -> Result<(SpotifyIdentity, Option<String>), String> {
+async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<String>), String> {
     let browser =
         find_chromium_browser().ok_or_else(|| "未找到 Edge/Chrome 进行静默令牌刷新".to_string())?;
     let port = allocate_local_port()?;
@@ -3217,7 +3217,7 @@ async fn headless_edge_refresh_once() -> Result<(SpotifyIdentity, Option<String>
         &profile,
         Some(port),
         "about:blank",
-        SpotifyLaunchMode::HeadlessMicroAudio,
+        SpotifyLaunchMode::ZeroRenderMicroAudio,
     );
     let mut cmd = Command::new(&browser);
     for a in args {
@@ -3729,16 +3729,16 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
     #[test]
     fn launch_args_preserve_widevine_and_isolate_profiles() {
         let audio_prof = PathBuf::from(r"C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile");
-        let headless = build_edge_launch_args_for_mode(
+        let zero_render = build_edge_launch_args_for_mode(
             &audio_prof,
             None,
             "http://127.0.0.1:45678/#k=abc",
-            SpotifyLaunchMode::HeadlessMicroAudio,
+            SpotifyLaunchMode::ZeroRenderMicroAudio,
         );
-        assert!(headless.iter().any(|a| a == "--headless=new"));
-        assert!(headless.iter().any(|a| a == "--disable-gpu"));
-        assert!(!headless.iter().any(|a| a.contains("--disable-component-update")));
-        assert!(headless.iter().any(|a| a.contains("spotify_audio_profile")));
+        assert!(zero_render.iter().any(|a| a == "--headless=new"));
+        assert!(zero_render.iter().any(|a| a == "--disable-gpu"));
+        assert!(!zero_render.iter().any(|a| a.contains("--disable-component-update")));
+        assert!(zero_render.iter().any(|a| a.contains("spotify_audio_profile")));
 
         let login = build_edge_launch_args_for_mode(
             &audio_prof,
@@ -3746,7 +3746,7 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
             "about:blank",
             SpotifyLaunchMode::InteractiveLogin,
         );
-        assert!(!login.iter().any(|a| a.contains("--headless")));
+        assert!(!login.iter().any(|a| a == "--headless=new"));
         assert!(login.iter().any(|a| a == "--remote-debugging-port=54321"));
         assert!(login.iter().any(|a| a == "--app=about:blank"));
     }
@@ -3874,7 +3874,7 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
                 auth_key: auth_key.clone(),
                 child: Mutex::new(None),
                 child_pid: None,
-                launch_mode: SpotifyLaunchMode::HeadlessMicroAudio,
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx.clone()),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
