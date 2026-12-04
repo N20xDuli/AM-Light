@@ -39,6 +39,8 @@ const CHARTS_DAILY_SECTION_URI: &str = "spotify:section:0JQ5DAzQHECxDlYNI6xD1i";
 const DETAIL_MAX_TRACKS: usize = 300;
 const SAVED_MAX_TRACKS: usize = 200;
 const HASH_REFRESH_COOLDOWN_SECS: u64 = 600;
+const HASH_REFRESH_FAILURE_BACKOFF_SECS: u64 = 15;
+const MAX_WEBPACK_CHUNK_FETCHES: usize = 160;
 
 const RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -183,7 +185,23 @@ pub fn cached_account_user_id() -> Option<String> {
 struct OpsRegistry {
     hashes: HashMap<String, String>,
     loaded_disk: bool,
-    last_refresh: Option<Instant>,
+    next_refresh_allowed_at: Option<Instant>,
+}
+
+impl OpsRegistry {
+    fn can_refresh_at(&self, now: Instant) -> bool {
+        self.next_refresh_allowed_at
+            .map_or(true, |until| now >= until)
+    }
+
+    fn record_refresh_outcome(&mut self, now: Instant, completed_scrape: bool) {
+        let delay_secs = if completed_scrape {
+            HASH_REFRESH_COOLDOWN_SECS
+        } else {
+            HASH_REFRESH_FAILURE_BACKOFF_SECS
+        };
+        self.next_refresh_allowed_at = Some(now + Duration::from_secs(delay_secs));
+    }
 }
 
 fn baseline_pathfinder_hashes() -> HashMap<String, String> {
@@ -303,7 +321,7 @@ static OPS_REGISTRY: Lazy<RwLock<OpsRegistry>> = Lazy::new(|| {
     RwLock::new(OpsRegistry {
         hashes: baseline_pathfinder_hashes(),
         loaded_disk: false,
-        last_refresh: None,
+        next_refresh_allowed_at: None,
     })
 });
 
@@ -396,68 +414,27 @@ pub fn extract_webpack_chunk_urls(main_js: &str, main_js_url: &str) -> Vec<Strin
     urls
 }
 
-async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
-    let _lock = OPS_REFRESH_LOCK.lock().await;
-    if get_persisted_query_hash(stale_op).as_deref() != Some(stale_hash) {
-        return true;
-    }
-    if let Ok(g) = OPS_REGISTRY.read() {
-        if g.last_refresh
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(HASH_REFRESH_COOLDOWN_SECS))
-        {
-            return false;
-        }
-    }
-    if let Ok(mut g) = OPS_REGISTRY.write() {
-        g.last_refresh = Some(Instant::now());
-    }
-
-    let needed: HashSet<String> = OPS_REGISTRY
-        .read()
-        .ok()
-        .map(|g| g.hashes.keys().cloned().collect())
-        .unwrap_or_default();
-
-    let Ok(page_resp) = SP_HTTP.get(auth::SPOTIFY_WEB_ORIGIN).send().await else {
-        return false;
-    };
+async fn scrape_pathfinder_ops(needed: &HashSet<String>) -> Option<HashMap<String, String>> {
+    let page_resp = SP_HTTP.get(auth::SPOTIFY_WEB_ORIGIN).send().await.ok()?;
     if page_resp.status().as_u16() != 200 {
-        return false;
+        return None;
     }
-    let Ok(page_html) = page_resp.text().await else {
-        return false;
-    };
+    let page_html = page_resp.text().await.ok()?;
 
     static SCRIPT_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r#"<script[^>]+src="([^"]+/web-player\.[^"]+\.js)""#).expect("script regex")
     });
-    let Some(main_rel) = SCRIPT_RE
+    let main_rel = SCRIPT_RE
         .captures(&page_html)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-    else {
-        return false;
-    };
-    let Ok(origin_url) = url::Url::parse(auth::SPOTIFY_WEB_ORIGIN) else {
-        return false;
-    };
-    let Ok(main_url) = origin_url.join(&main_rel) else {
-        return false;
-    };
-    let Ok(main_js) = SP_HTTP
-        .get(main_url.as_str())
-        .send()
-        .await
-        .and_then(|r| Ok(r))
-    else {
-        return false;
-    };
+        .map(|m| m.as_str().to_string())?;
+    let origin_url = url::Url::parse(auth::SPOTIFY_WEB_ORIGIN).ok()?;
+    let main_url = origin_url.join(&main_rel).ok()?;
+    let main_js = SP_HTTP.get(main_url.as_str()).send().await.ok()?;
     if main_js.status().as_u16() != 200 {
-        return false;
+        return None;
     }
-    let Ok(main_text) = main_js.text().await else {
-        return false;
-    };
+    let main_text = main_js.text().await.ok()?;
 
     let found = Arc::new(Mutex::new(HashMap::<String, String>::new()));
     if let Ok(mut f) = found.lock() {
@@ -477,7 +454,7 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
         let chunks = extract_webpack_chunk_urls(&main_text, main_url.as_str());
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
         let mut handles = Vec::new();
-        for chunk_url in chunks {
+        for chunk_url in chunks.into_iter().take(MAX_WEBPACK_CHUNK_FETCHES) {
             if found.lock().map(|f| !missing_any(&f)).unwrap_or(false) {
                 break;
             }
@@ -503,20 +480,54 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
         }
     }
 
+    let found_map = found.lock().ok()?.clone();
+    if found_map.is_empty() {
+        return None;
+    }
+    Some(found_map)
+}
+
+async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
+    let _lock = OPS_REFRESH_LOCK.lock().await;
+    if get_persisted_query_hash(stale_op).as_deref() != Some(stale_hash) {
+        return true;
+    }
+    if let Ok(g) = OPS_REGISTRY.read() {
+        if !g.can_refresh_at(Instant::now()) {
+            return false;
+        }
+    }
+
+    let needed: HashSet<String> = OPS_REGISTRY
+        .read()
+        .ok()
+        .map(|g| g.hashes.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let scraped = scrape_pathfinder_ops(&needed).await;
     let mut updated = false;
-    if let (Ok(found_map), Ok(mut reg)) = (found.lock(), OPS_REGISTRY.write()) {
-        for (op, h) in found_map.iter() {
-            if reg.hashes.contains_key(op) && HEX64_RE.is_match(h) {
-                if reg.hashes.get(op).map(String::as_str) != Some(h.as_str()) {
-                    reg.hashes.insert(op.clone(), h.clone());
-                    if op == stale_op {
-                        updated = true;
+    if let Ok(mut reg) = OPS_REGISTRY.write() {
+        match scraped {
+            Some(found_map) => {
+                for (op, h) in found_map.iter() {
+                    if reg.hashes.contains_key(op) && HEX64_RE.is_match(h) {
+                        if reg.hashes.get(op).map(String::as_str) != Some(h.as_str()) {
+                            reg.hashes.insert(op.clone(), h.clone());
+                            if op == stale_op {
+                                updated = true;
+                            }
+                        }
                     }
                 }
+                reg.record_refresh_outcome(Instant::now(), true);
+                if let Ok(bytes) = serde_json::to_vec_pretty(&reg.hashes) {
+                    let _ = auth::write_file_atomic(&ops_cache_path(), &bytes);
+                }
             }
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&reg.hashes) {
-            let _ = auth::write_file_atomic(&ops_cache_path(), &bytes);
+            None => {
+                // Transient fetch/parse failure: apply short backoff instead of 10-minute lockout.
+                reg.record_refresh_outcome(Instant::now(), false);
+            }
         }
     }
     updated
@@ -3673,8 +3684,14 @@ pub fn parse_spotify_color_lyrics_json(val: &Value) -> Option<ParsedLyrics> {
     let mut non_empty = 0usize;
     for line in lines {
         let start_ms: i64 = match line.get("startTimeMs") {
-            Some(Value::String(s)) => s.trim().parse().ok()?,
-            Some(Value::Number(n)) => n.as_i64()?,
+            Some(Value::String(s)) => match s.trim().parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(v) => v,
+                None => continue,
+            },
             _ => continue,
         };
         if start_ms < 0 {
@@ -3929,6 +3946,48 @@ mod tests {
             }
         });
         assert!(parse_spotify_color_lyrics_json(&unsynced).is_none());
+    }
+
+    #[test]
+    fn ops_registry_failure_backoff_is_short_and_success_cooldown_is_long() {
+        let mut reg = OpsRegistry {
+            hashes: baseline_pathfinder_hashes(),
+            loaded_disk: true,
+            next_refresh_allowed_at: None,
+        };
+        let t0 = Instant::now();
+        assert!(reg.can_refresh_at(t0));
+
+        // Transient failure applies short 15s backoff, NOT 600s lockout.
+        reg.record_refresh_outcome(t0, false);
+        assert!(!reg.can_refresh_at(t0 + Duration::from_secs(5)));
+        assert!(reg.can_refresh_at(t0 + Duration::from_secs(HASH_REFRESH_FAILURE_BACKOFF_SECS)));
+
+        // Completed scrape applies full 600s cooldown.
+        reg.record_refresh_outcome(t0, true);
+        assert!(!reg.can_refresh_at(t0 + Duration::from_secs(HASH_REFRESH_COOLDOWN_SECS - 1)));
+        assert!(reg.can_refresh_at(t0 + Duration::from_secs(HASH_REFRESH_COOLDOWN_SECS)));
+    }
+
+    #[test]
+    fn parse_spotify_color_lyrics_skips_malformed_timestamps() {
+        let mixed = json!({
+            "lyrics": {
+                "syncType": "LINE_SYNCED",
+                "lines": [
+                    { "startTimeMs": "not-a-number", "words": "Bad string ts" },
+                    { "startTimeMs": 12.5, "words": "Non-integer float ts" },
+                    { "startTimeMs": "-50", "words": "Negative ts" },
+                    { "startTimeMs": "15000", "words": "Valid line one" },
+                    { "startTimeMs": 22500, "words": "Valid line two" }
+                ]
+            }
+        });
+        let parsed =
+            parse_spotify_color_lyrics_json(&mixed).expect("valid lines survive malformed rows");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "Valid line one");
+        assert_eq!(parsed.lines[1].text, "Valid line two");
     }
 
     #[test]

@@ -6246,8 +6246,25 @@ pub async fn fetch_player_meta(
     })
 }
 
+const BILI_SUBTITLE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const BILI_SUBTITLE_MAX_REDIRECTS: usize = 3;
+
+fn validate_subtitle_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|e| format!("无效的 B 站字幕 URL: {e}"))?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !parsed.host_str().is_some_and(is_allowed_subtitle_host)
+    {
+        return Err("拒绝访问非官方域名的 B 站字幕地址".to_string());
+    }
+    Ok(parsed)
+}
+
 /// Fetches the best available Bilibili CC/AI subtitle for a video and converts it into synced LRC.
-/// Enforces HTTPS-only + `hdslb.com`/`bilibili.com` host validation before downloading subtitle JSON.
+/// Enforces HTTPS-only + `hdslb.com`/`bilibili.com` host validation on the initial URL and every
+/// redirect hop (`Policy::none()`), plus a hard 2 MiB streaming body cap before JSON parsing.
 pub async fn fetch_subtitle_lrc(
     bvid_or_track_id: &str,
     cookie: Option<&str>,
@@ -6256,24 +6273,56 @@ pub async fn fetch_subtitle_lrc(
     let Some(track) = select_preferred_subtitle(&meta.subtitles) else {
         return Ok(None);
     };
-    let parsed = url::Url::parse(&track.subtitle_url)
-        .map_err(|e| format!("无效的 B 站字幕 URL: {e}"))?;
-    if parsed.scheme() != "https" || !parsed.host_str().is_some_and(is_allowed_subtitle_host) {
-        return Err("拒绝访问非官方域名的 B 站字幕地址".to_string());
+    let mut current_url = validate_subtitle_url(&track.subtitle_url)?;
+    let mut final_resp = None;
+    for _ in 0..=BILI_SUBTITLE_MAX_REDIRECTS {
+        let resp = BILI_REDIRECT_HTTP
+            .get(current_url.as_str())
+            .header("Referer", BILI_REFERER)
+            .header("Accept", "application/json, text/plain, */*")
+            .send()
+            .await
+            .map_err(|e| format!("下载 B 站字幕失败: {e}"))?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "B 站字幕重定向缺少 Location 头".to_string())?;
+            let next = current_url
+                .join(loc)
+                .map_err(|e| format!("无效的 B 站字幕重定向 URL: {e}"))?;
+            current_url = validate_subtitle_url(next.as_str())?;
+            continue;
+        }
+        final_resp = Some(resp);
+        break;
     }
-    let resp = BILI_HTTP
-        .get(parsed.as_str())
-        .header("Referer", BILI_REFERER)
-        .header("Accept", "application/json, text/plain, */*")
-        .send()
-        .await
-        .map_err(|e| format!("下载 B 站字幕失败: {e}"))?;
+    let mut resp = final_resp.ok_or_else(|| "B 站字幕重定向次数过多".to_string())?;
     if !resp.status().is_success() {
         return Err(format!("B 站字幕请求 HTTP {}", resp.status().as_u16()));
     }
-    let body_json = resp
-        .json::<Value>()
+    if let Some(len) = resp.content_length() {
+        if len > BILI_SUBTITLE_MAX_BYTES as u64 {
+            return Err("B 站字幕文件超过 2 MiB 安全上限".to_string());
+        }
+    }
+    let mut buf = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(BILI_SUBTITLE_MAX_BYTES))
+            .unwrap_or(16 * 1024),
+    );
+    while let Some(chunk) = resp
+        .chunk()
         .await
+        .map_err(|e| format!("读取 B 站字幕响应失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > BILI_SUBTITLE_MAX_BYTES {
+            return Err("B 站字幕文件超过 2 MiB 安全上限".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let body_json: Value = serde_json::from_slice(&buf)
         .map_err(|e| format!("解析 B 站字幕 JSON 失败: {e}"))?;
     Ok(subtitle_body_to_lrc(&body_json, None))
 }
@@ -6826,7 +6875,20 @@ mod tests {
         assert!(is_allowed_subtitle_host("i0.hdslb.com"));
         assert!(is_allowed_subtitle_host("api.bilibili.com"));
         assert!(!is_allowed_subtitle_host("evil-hdslb.com"));
+        assert!(!is_allowed_subtitle_host("hdslb.com.evil.com"));
         assert!(!is_allowed_subtitle_host("example.com"));
+        assert!(validate_subtitle_url("https://aisubtitle.hdslb.com/bfs/subtitle/123.json").is_ok());
+        assert!(validate_subtitle_url("http://aisubtitle.hdslb.com/bfs/subtitle/123.json").is_err());
+        assert!(validate_subtitle_url("https://127.0.0.1/internal.json").is_err());
+        assert!(validate_subtitle_url("https://hdslb.com.evil.com/sub.json").is_err());
+        assert!(validate_subtitle_url("https://user@aisubtitle.hdslb.com/sub.json").is_err());
+        let base = validate_subtitle_url("https://aisubtitle.hdslb.com/bfs/sub/a.json").unwrap();
+        let ok_hop = base.join("https://i0.hdslb.com/bfs/sub/b.json").unwrap();
+        assert!(validate_subtitle_url(ok_hop.as_str()).is_ok());
+        let evil_hop = base.join("https://evil.example.com/pwn.json").unwrap();
+        assert!(validate_subtitle_url(evil_hop.as_str()).is_err());
+        let http_downgrade = base.join("http://i0.hdslb.com/bfs/sub/b.json").unwrap();
+        assert!(validate_subtitle_url(http_downgrade.as_str()).is_err());
 
         let tracks = vec![
             BiliSubtitleTrack {
