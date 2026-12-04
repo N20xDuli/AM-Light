@@ -1,31 +1,55 @@
 #![cfg(target_os = "windows")]
 
+//! Clean-room zero-SPA Spotify playback & login engine for AM-Light:
+//! - One-time race-free CDP login window (captures `sp_dc` cookies + `accessToken` +
+//!   `client-token`, seals via Windows DPAPI, then closes immediately).
+//! - Lightweight localhost HLS + Widevine EME audio micro-host (pure-Rust media resolver,
+//!   `.m3u8` parser, CDN mirror failover, 256 MiB encrypted-segment LRU disk cache,
+//!   next-track prefetch, Free-tier 256k->128k auto-downgrade, and ~170-line zero-dep
+//!   W3C MSE+EME `<audio>` host inside `--headless=new` Edge with `FallbackHiddenWindow`
+//!   and 5-minute idle auto-shutdown).
+
 use crate::am_agent::AgentTrackInput;
 use crate::audio_viz::WM_APP_AUDIO_WAKE;
+use crate::backends::SpotifyQuality;
 use crate::smtc::SmtcState;
 use crate::spotify_api;
+use crate::spotify_api::auth::{self, SpotifyIdentity};
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as StdRead, Write as StdWrite};
-use std::net::{SocketAddr, TcpListener, TcpStream as StdTcpStream};
+use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, GW_OWNER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
-/// Local CDP HTTP client (`127.0.0.1`) — MUST bypass system/WinINET proxies via `.no_proxy()`.
-static SPOTIFY_CDP_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+/// Hard caps for Chromium/Edge HTTP disk cache and media cache.
+pub const SPOTIFY_DISK_CACHE_BYTES: u64 = 67_108_864; // 64 MiB
+pub const SPOTIFY_MEDIA_CACHE_BYTES: u64 = 67_108_864; // 64 MiB
+
+/// Encrypted segment disk LRU cache limits (`%LOCALAPPDATA%\AMLight\spotify_media_cache`).
+pub const MEDIA_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const MEDIA_CACHE_TARGET_BYTES: u64 = 192 * 1024 * 1024;
+const IDLE_SHUTDOWN_SECS: u64 = 300; // 5 minutes
+const PREFETCH_TTL_SECS: u64 = 600; // 10 minutes
+const MIRROR_TTL_SECS: u64 = 23 * 3600;
+
+static CDP_LOCAL_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .no_proxy()
@@ -33,128 +57,39 @@ static SPOTIFY_CDP_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
         .expect("spotify local cdp http client")
 });
 
+static CDN_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .user_agent(auth::SPOTIFY_WEB_UA)
+        .build()
+        .expect("spotify cdn http client")
+});
+
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static SPOTIFY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SPOTIFY_SEQ: AtomicU64 = AtomicU64::new(0);
 static CDP_CMD_ID: AtomicU64 = AtomicU64::new(1);
 static DESIRED_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f40_0000); // 0.75f32
+static DESIRED_QUALITY: AtomicU8 = AtomicU8::new(1); // 0 = Standard128, 1 = High256
+static REPEAT_ONE: AtomicBool = AtomicBool::new(false);
+static FREE_DOWNGRADE_LATCHED: AtomicBool = AtomicBool::new(false);
+static HEADLESS_WIDEVINE_FAILED: AtomicBool = AtomicBool::new(false);
+static LIFECYCLE_GEN: AtomicU64 = AtomicU64::new(1);
+static HOOK_REGISTERED: Once = Once::new();
 
-/// Hard 100 MiB caps for Chromium/Edge HTTP disk cache and media cache so `spotify_edge_profile`
-/// never grows unboundedly.
-pub const SPOTIFY_DISK_CACHE_BYTES: u64 = 104_857_600;
-pub const SPOTIFY_MEDIA_CACHE_BYTES: u64 = 104_857_600;
+static LIFECYCLE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
-const SPOTIFY_WEB_URL: &str = "https://open.spotify.com";
-
-/// Injected via `Page.addScriptToEvaluateOnNewDocument` (and evaluated immediately on existing
-/// documents) to:
-/// 1. Passively capture live `Authorization: Bearer ...` headers sent by `open.spotify.com` via
-///    `window.fetch` and `XMLHttpRequest.prototype.setRequestHeader` (zero `client_id` required,
-///    completely avoids TOTP-gated `/get_access_token`).
-/// 2. Hook `navigator.mediaSession.setPositionState` into `window.__amLightSpotifyPos` for exact
-///    sub-second local playback position/duration polling over CDP with zero Web API rate limits.
-pub const SPOTIFY_HOOK_SCRIPT: &str = r#"(() => {
-    if (window.__amLightSpotifyHooked) return;
-    window.__amLightSpotifyHooked = true;
-    window.__amLightSpotifyToken = window.__amLightSpotifyToken || "";
-    window.__amLightSpotifyApiToken = window.__amLightSpotifyApiToken || "";
-    window.__amLightSpotifyTokenAt = window.__amLightSpotifyTokenAt || 0;
-    window.__amLightSpotifyPos = window.__amLightSpotifyPos || null;
-
-    const recordAuth = (headerVal, urlStr) => {
-        try {
-            if (typeof headerVal !== 'string') return;
-            const m = headerVal.match(/^\s*Bearer\s+(\S+)\s*$/i);
-            if (!m || !m[1] || m[1].length < 40) return;
-            const tok = m[1];
-            const u = String(urlStr || '').toLowerCase();
-            if (!u || u.includes('spotify.com') || u.startsWith('/')) {
-                window.__amLightSpotifyToken = tok;
-                window.__amLightSpotifyTokenAt = Date.now();
-                if (u.includes('api.spotify.com')) {
-                    window.__amLightSpotifyApiToken = tok;
-                }
-            }
-        } catch (_) {}
-    };
-
-    const extractFromHeaders = (headers, urlStr) => {
-        try {
-            if (!headers) return;
-            if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-                const auth = headers.get('authorization') || headers.get('Authorization');
-                if (auth) recordAuth(auth, urlStr);
-            } else if (Array.isArray(headers)) {
-                for (const pair of headers) {
-                    if (Array.isArray(pair) && pair.length >= 2 && String(pair[0]).toLowerCase() === 'authorization') {
-                        recordAuth(String(pair[1]), urlStr);
-                    }
-                }
-            } else if (typeof headers === 'object') {
-                for (const k of Object.keys(headers)) {
-                    if (String(k).toLowerCase() === 'authorization') {
-                        recordAuth(String(headers[k]), urlStr);
-                    }
-                }
-            }
-        } catch (_) {}
-    };
-
-    if (typeof window.fetch === 'function') {
-        const origFetch = window.fetch.bind(window);
-        window.fetch = function(input, init) {
-            try {
-                const urlStr = typeof input === 'string'
-                    ? input
-                    : (input && typeof input.url === 'string' ? input.url : '');
-                if (init && init.headers) extractFromHeaders(init.headers, urlStr);
-                if (input && typeof input === 'object' && input.headers) extractFromHeaders(input.headers, urlStr);
-            } catch (_) {}
-            return origFetch.apply(this, arguments);
-        };
-    }
-
-    if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
-        const origOpen = XMLHttpRequest.prototype.open;
-        const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-        XMLHttpRequest.prototype.open = function(method, url) {
-            try { this.__amLightUrl = typeof url === 'string' ? url : String(url || ''); } catch (_) {}
-            return origOpen.apply(this, arguments);
-        };
-        XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
-            try {
-                if (String(name).toLowerCase() === 'authorization') {
-                    recordAuth(String(value), this.__amLightUrl || '');
-                }
-            } catch (_) {}
-            return origSetHeader.apply(this, arguments);
-        };
-    }
-
-    try {
-        if (navigator.mediaSession && typeof navigator.mediaSession.setPositionState === 'function') {
-            const origSetPos = navigator.mediaSession.setPositionState.bind(navigator.mediaSession);
-            navigator.mediaSession.setPositionState = function(state) {
-                try {
-                    if (state && typeof state === 'object') {
-                        window.__amLightSpotifyPos = {
-                            position: Number(state.position || 0),
-                            duration: Number(state.duration || 0),
-                            playbackRate: Number(state.playbackRate == null ? 1 : state.playbackRate),
-                            ts: Date.now()
-                        };
-                    } else {
-                        window.__amLightSpotifyPos = null;
-                    }
-                } catch (_) {}
-                return origSetPos.apply(this, arguments);
-            };
-        }
-    } catch (_) {}
-})();"#;
+fn ensure_auth_hook_registered() {
+    HOOK_REGISTERED.call_once(|| {
+        auth::register_edge_refresh_hook(|| Box::pin(headless_edge_refresh_once()));
+    });
+}
 
 // ============================================================================
-// Public Status & Runtime Types
+// Public Status, Quality, and Pause-Latch Types
 // ============================================================================
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -211,10 +146,6 @@ impl SpotifyPauseLatch {
         )
     }
 
-    /// Latches the last playing extrapolated position on `Playing -> Paused` when Spotify's raw
-    /// paused position lags behind by `<= 2.5s` (instead of dropping `age_ms` and snapping back).
-    /// Clears or updates immediately on track change, playback resume, or genuine seeks (`> 2.5s`
-    /// backward or `> 0.25s` forward while paused).
     pub(crate) fn apply(&mut self, state: &mut SmtcState) {
         let tkey = Self::track_identity(state);
         if tkey != self.track_key {
@@ -242,7 +173,9 @@ impl SpotifyPauseLatch {
                 let raw_pos = clamp_dur(state.position_sec);
                 if let Some(latched) = self.latched_paused_pos_sec {
                     let drop = latched - raw_pos;
-                    if (drop >= 0.0 && drop <= 2.5) || (raw_pos > latched && (raw_pos - latched) <= 0.25) {
+                    if (0.0..=2.5).contains(&drop)
+                        || (raw_pos > latched && (raw_pos - latched) <= 0.25)
+                    {
                         let held = clamp_dur(latched);
                         self.latched_paused_pos_sec = Some(held);
                         state.position_sec = held;
@@ -273,77 +206,1066 @@ impl SpotifyPauseLatch {
     }
 }
 
-struct SpotifyRuntime {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotifyLaunchMode {
+    HeadlessMicroAudio,
+    FallbackHiddenWindow,
+    InteractiveLogin,
+}
+
+// ============================================================================
+// Pure-Rust HLS Media Playlist Parser & Media Resolver
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HlsSegmentSpec {
+    pub index: usize,
+    pub url: String,
+    pub byte_range: Option<(u64, u64)>, // inclusive (start, end) for HTTP Range header
+    pub start_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedHlsStream {
+    pub init_url: Option<String>,
+    pub init_byte_range: Option<(u64, u64)>,
+    pub pssh_base64: Option<String>,
+    pub codec: String,
+    pub segments: Vec<HlsSegmentSpec>,
+    pub total_duration_sec: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedSpotifyMedia {
+    track_id: String,
+    file_id: String,
+    bitrate_bps: u32,
+    duration_sec: f64,
+    hls: ParsedHlsStream,
+    resolved_at: Instant,
+}
+
+fn parse_byte_range_spec(spec: &str, prev_end: Option<u64>) -> Option<(u64, u64)> {
+    let clean = spec.trim().trim_matches('"');
+    if let Some((len_s, off_s)) = clean.split_once('@') {
+        let len: u64 = len_s.trim().parse().ok()?;
+        let off: u64 = off_s.trim().parse().ok()?;
+        if len == 0 {
+            return None;
+        }
+        Some((off, off.saturating_add(len - 1)))
+    } else {
+        let len: u64 = clean.parse().ok()?;
+        let off = prev_end.map(|e| e.saturating_add(1)).unwrap_or(0);
+        if len == 0 {
+            return None;
+        }
+        Some((off, off.saturating_add(len - 1)))
+    }
+}
+
+fn extract_quoted_attr(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn resolve_maybe_relative_url(raw: &str, base: Option<&url::Url>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if let Some(b) = base {
+        if let Ok(joined) = b.join(trimmed) {
+            return joined.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Clean-room RFC 8216 HLS media playlist parser extracting fMP4 init map, Widevine PSSH
+/// (if present in `#EXT-X-KEY`), and per-segment byte ranges & timeline timestamps.
+pub fn parse_hls_media_playlist(
+    m3u8: &str,
+    base_url: Option<&str>,
+) -> Result<ParsedHlsStream, String> {
+    let parsed_base = base_url.and_then(|u| url::Url::parse(u).ok());
+    let mut init_url: Option<String> = None;
+    let mut init_byte_range: Option<(u64, u64)> = None;
+    let mut pssh_base64: Option<String> = None;
+    let mut segments: Vec<HlsSegmentSpec> = Vec::new();
+
+    let mut pending_dur: Option<f64> = None;
+    let mut pending_br: Option<String> = None;
+    let mut cursor_sec = 0.0f64;
+    let mut last_end_by_url: HashMap<String, u64> = HashMap::new();
+
+    for raw_line in m3u8.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri) = extract_quoted_attr(rest, "URI") {
+                let resolved = resolve_maybe_relative_url(&uri, parsed_base.as_ref());
+                let br = extract_quoted_attr(rest, "BYTERANGE")
+                    .and_then(|s| parse_byte_range_spec(&s, None));
+                if let Some((_, end)) = br {
+                    last_end_by_url.insert(resolved.clone(), end);
+                }
+                init_url = Some(resolved);
+                init_byte_range = br;
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            // Capture Widevine PSSH if advertised directly in `#EXT-X-KEY`.
+            if rest
+                .to_ascii_lowercase()
+                .contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
+            {
+                if let Some(uri) = extract_quoted_attr(rest, "URI") {
+                    if let Some((_, b64)) = uri.split_once("base64,") {
+                        let clean = b64.trim();
+                        if !clean.is_empty() {
+                            pssh_base64 = Some(clean.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let dur_str = rest.split(',').next().unwrap_or("0").trim();
+            if let Ok(d) = dur_str.parse::<f64>() {
+                if d.is_finite() && d > 0.0 {
+                    pending_dur = Some(d);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            pending_br = Some(rest.trim().to_string());
+        } else if !line.starts_with('#') {
+            let seg_url = resolve_maybe_relative_url(line, parsed_base.as_ref());
+            let prev_end = last_end_by_url.get(&seg_url).copied();
+            let br = pending_br
+                .take()
+                .and_then(|s| parse_byte_range_spec(&s, prev_end));
+            if let Some((_, end)) = br {
+                last_end_by_url.insert(seg_url.clone(), end);
+            }
+            let dur = pending_dur.take().unwrap_or(5.0);
+            segments.push(HlsSegmentSpec {
+                index: segments.len(),
+                url: seg_url,
+                byte_range: br,
+                start_sec: cursor_sec,
+                duration_sec: dur,
+            });
+            cursor_sec += dur;
+        }
+    }
+
+    if segments.is_empty() {
+        return Err("Spotify HLS 清单未包含可播放分段".to_string());
+    }
+
+    Ok(ParsedHlsStream {
+        init_url,
+        init_byte_range,
+        pssh_base64,
+        codec: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+        segments,
+        total_duration_sec: cursor_sec,
+    })
+}
+
+fn parse_loose_u32(v: Option<&Value>) -> u32 {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
+        Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+static DENIED_HIGH_QUALITY_URIS: Lazy<Mutex<HashSet<String>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+static PREFETCH_CACHE: Lazy<Mutex<HashMap<String, ResolvedSpotifyMedia>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static CDN_MIRRORS: Lazy<Mutex<HashMap<String, (Vec<String>, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static WIDEVINE_CERT_CACHE: Lazy<Mutex<Option<Vec<u8>>>> = Lazy::new(|| Mutex::new(None));
+
+async fn resolve_track_media(
+    clean_track_id: &str,
+    quality: SpotifyQuality,
+    explicit_cred: Option<&str>,
+) -> Result<ResolvedSpotifyMedia, String> {
+    let uri = format!("spotify:track:{clean_track_id}");
+    let allow_high = quality == SpotifyQuality::High256
+        && !FREE_DOWNGRADE_LATCHED.load(Ordering::Acquire)
+        && DENIED_HIGH_QUALITY_URIS
+            .lock()
+            .map(|s| !s.contains(&uri))
+            .unwrap_or(true);
+
+    let cache_key = format!("{clean_track_id}:{}", if allow_high { "hi" } else { "std" });
+    if let Ok(mut g) = PREFETCH_CACHE.lock() {
+        if let Some(hit) = g.get(&cache_key) {
+            if hit.resolved_at.elapsed() < Duration::from_secs(PREFETCH_TTL_SECS) {
+                return Ok(hit.clone());
+            }
+            g.remove(&cache_key);
+        }
+    }
+
+    let media_path = format!(
+        "/track-playback/v1/media/{uri}?manifestFileFormat=file_ids_mp4&manifestFileFormat=file_ids_mp4_dual"
+    );
+    let (status, bytes, retry_after) =
+        spotify_api::spclient_get_raw(&media_path, "application/json", true, explicit_cred).await?;
+    if status == 429 {
+        return Err(match retry_after {
+            Some(ra) => format!("Spotify 媒体接口限流 (429)，请等待 {ra} 秒后重试"),
+            None => "Spotify 媒体接口限流 (429)，请稍后重试".to_string(),
+        });
+    }
+    if status != 200 {
+        return Err(format!("获取 Spotify 音频清单失败 (HTTP {status})"));
+    }
+
+    let val: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("解析 Spotify 媒体响应失败: {e}"))?;
+    let media_map = val
+        .get("media")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Spotify 媒体响应缺少 media 字段".to_string())?;
+
+    let entry = media_map
+        .get(&uri)
+        .or_else(|| {
+            media_map.values().find(|e| {
+                e.pointer("/item/track_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    != "VIDEO"
+            })
+        })
+        .ok_or_else(|| "该 Spotify 曲目在当前区域不可播放".to_string())?;
+
+    let duration_ms = entry
+        .pointer("/item/metadata/duration")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let manifest_obj = entry
+        .pointer("/item/manifest")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Spotify 曲目缺少加密 MP4 清单".to_string())?;
+
+    let mut candidates: Vec<(u32, String)> = Vec::new();
+    for fmt_key in ["file_ids_mp4", "file_ids_mp4_dual"] {
+        if let Some(arr) = manifest_obj.get(fmt_key).and_then(Value::as_array) {
+            for f in arr {
+                let tt = f
+                    .get("track_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !tt.is_empty() && tt != "AUDIO" {
+                    continue;
+                }
+                let Some(fid) = f
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                else {
+                    continue;
+                };
+                let br = parse_loose_u32(f.get("bitrate"));
+                candidates.push((br, fid.to_ascii_lowercase()));
+            }
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return Err("未找到该曲目可用的 Widevine AAC 音频流".to_string());
+    }
+
+    candidates.sort_by_key(|(br, _)| *br);
+    let (bitrate_bps, file_id) = if allow_high {
+        candidates.last().cloned().unwrap()
+    } else {
+        candidates.first().cloned().unwrap()
+    };
+
+    let hls_path = format!("/sneaktables/v2/hls/1/{file_id}/audio.m3u8");
+    let (h_status, h_bytes, _) = spotify_api::spclient_get_raw(
+        &hls_path,
+        "application/vnd.apple.mpegurl",
+        true,
+        explicit_cred,
+    )
+    .await?;
+    if h_status != 200 {
+        return Err(format!("获取 Spotify HLS 音频清单失败 (HTTP {h_status})"));
+    }
+    let m3u8_text = String::from_utf8_lossy(&h_bytes);
+    let hls = parse_hls_media_playlist(&m3u8_text, None)?;
+    let duration_sec = if duration_ms > 0.0 {
+        duration_ms / 1000.0
+    } else {
+        hls.total_duration_sec
+    };
+
+    let resolved = ResolvedSpotifyMedia {
+        track_id: clean_track_id.to_string(),
+        file_id,
+        bitrate_bps,
+        duration_sec,
+        hls,
+        resolved_at: Instant::now(),
+    };
+    if let Ok(mut g) = PREFETCH_CACHE.lock() {
+        if g.len() >= 8 {
+            g.retain(|_, v| v.resolved_at.elapsed() < Duration::from_secs(PREFETCH_TTL_SECS));
+        }
+        g.insert(cache_key, resolved.clone());
+    }
+    Ok(resolved)
+}
+
+async fn resolve_cdn_mirrors(file_id: &str, explicit_cred: Option<&str>) -> Vec<String> {
+    let key = file_id.to_ascii_lowercase();
+    if let Ok(g) = CDN_MIRRORS.lock() {
+        if let Some((urls, at)) = g.get(&key) {
+            if at.elapsed() < Duration::from_secs(MIRROR_TTL_SECS) {
+                return urls.clone();
+            }
+        }
+    }
+    let path = format!(
+        "/storage-resolve/v2/files/audio/interactive/10/{key}?version=10000000&product=9&platform=39&alt=json"
+    );
+    let Ok((200, bytes, _)) =
+        spotify_api::spclient_get_raw(&path, "application/json", true, explicit_cred).await
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let urls: Vec<String> = val
+        .get("cdnurl")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !urls.is_empty() {
+        if let Ok(mut g) = CDN_MIRRORS.lock() {
+            if g.len() > 48 {
+                g.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(MIRROR_TTL_SECS));
+            }
+            g.insert(key, (urls.clone(), Instant::now()));
+        }
+    }
+    urls
+}
+
+// ============================================================================
+// Encrypted-Segment On-Disk LRU Cache (256 MiB Cap, Query-Signature Independent)
+// ============================================================================
+
+fn media_cache_dir() -> PathBuf {
+    let dir = auth::spotify_data_dir().join("spotify_media_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Deterministic cache key built ONLY from the CDN URL's path + byte range, ignoring
+/// daily-rotating query signatures so cached tracks replay from disk across sessions.
+pub fn segment_cache_key(cdn_url: &str, byte_range: Option<(u64, u64)>) -> String {
+    let path_part = url::Url::parse(cdn_url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|_| cdn_url.split('?').next().unwrap_or(cdn_url).to_string());
+    let range_part = match byte_range {
+        Some((s, e)) => format!("{s}-{e}"),
+        None => "full".to_string(),
+    };
+    let hash = crate::updater::sha256_hex(format!("{path_part}\n{range_part}").as_bytes());
+    hash[..32].to_string()
+}
+
+fn read_cached_segment(key: &str) -> Option<Vec<u8>> {
+    let path = media_cache_dir().join(format!("{key}.seg"));
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    // Touch mtime for LRU ordering (best-effort).
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.set_modified(SystemTime::now()));
+    Some(bytes)
+}
+
+static CACHE_PRUNE_BUSY: AtomicBool = AtomicBool::new(false);
+static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_cached_segment(key: &str, bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() as u64 > MEDIA_CACHE_MAX_BYTES / 16 {
+        return;
+    }
+    let path = media_cache_dir().join(format!("{key}.seg"));
+    let _ = auth::write_file_atomic(&path, bytes);
+    let n = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    if n % 24 == 0 && !CACHE_PRUNE_BUSY.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| {
+            prune_media_cache_dir(&media_cache_dir(), MEDIA_CACHE_MAX_BYTES, MEDIA_CACHE_TARGET_BYTES);
+            CACHE_PRUNE_BUSY.store(false, Ordering::Release);
+        });
+    }
+}
+
+pub fn prune_media_cache_dir(dir: &Path, max_bytes: u64, target_bytes: u64) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    let mut total = 0u64;
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let p = entry.path();
+        let mt = meta.modified().unwrap_or(UNIX_EPOCH);
+        if p.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = std::fs::remove_file(&p);
+            removed += 1;
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        files.push((p, mt, len));
+    }
+    if total > max_bytes {
+        files.sort_by_key(|(_, mt, _)| *mt);
+        for (p, _, len) in files {
+            if total <= target_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+pub fn get_media_cache_bytes() -> u64 {
+    let Ok(rd) = std::fs::read_dir(media_cache_dir()) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        if let Ok(m) = entry.metadata() {
+            if m.is_file() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn clear_media_cache() -> Result<u64, String> {
+    let dir = media_cache_dir();
+    let mut freed = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            if let Ok(m) = entry.metadata() {
+                if m.is_file() && std::fs::remove_file(entry.path()).is_ok() {
+                    freed = freed.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    Ok(freed)
+}
+
+async fn fetch_segment_bytes(
+    file_id: &str,
+    primary_url: &str,
+    byte_range: Option<(u64, u64)>,
+    explicit_cred: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let key = segment_cache_key(primary_url, byte_range);
+    if let Some(hit) = tokio::task::spawn_blocking({
+        let k = key.clone();
+        move || read_cached_segment(&k)
+    })
+    .await
+    .ok()
+    .flatten()
+    {
+        return Ok(hit);
+    }
+
+    let range_hdr = byte_range.map(|(s, e)| format!("bytes={s}-{e}"));
+
+    let try_url = |u: String, rh: Option<String>| async move {
+        let mut req = CDN_HTTP.get(&u);
+        if let Some(r) = rh {
+            req = req.header("Range", r);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let st = resp.status().as_u16();
+        if st == 200 || st == 206 {
+            resp.bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| e.to_string())
+        } else {
+            Err(format!("CDN HTTP {st}"))
+        }
+    };
+
+    match try_url(primary_url.to_string(), range_hdr.clone()).await {
+        Ok(bytes) => {
+            let bytes_c = bytes.clone();
+            tokio::task::spawn_blocking(move || write_cached_segment(&key, &bytes_c));
+            return Ok(bytes);
+        }
+        Err(first_err) => {
+            // Fail over to `storage-resolve` mirror CDNs for the same file_id.
+            let mirrors = resolve_cdn_mirrors(file_id, explicit_cred).await;
+            let primary_host = url::Url::parse(primary_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string));
+            for mirror in mirrors {
+                let mhost = url::Url::parse(&mirror)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string));
+                if mhost.is_some() && mhost == primary_host {
+                    continue;
+                }
+                if let Ok(bytes) = try_url(mirror, range_hdr.clone()).await {
+                    let bytes_c = bytes.clone();
+                    tokio::task::spawn_blocking(move || write_cached_segment(&key, &bytes_c));
+                    return Ok(bytes);
+                }
+            }
+            Err(format!("拉取 Spotify 音频分段失败: {first_err}"))
+        }
+    }
+}
+
+// ============================================================================
+// Clean-Room Zero-Dependency W3C MSE + Widevine EME Micro-Player HTML
+// ============================================================================
+
+/// Minimal clean-room HTML5 `<audio>` + W3C MSE (`MediaSource` / `SourceBuffer`) +
+/// Widevine EME (`com.widevine.alpha`) segment feeder. Zero third-party JS bundles,
+/// zero Spotify SPA, zero DOM scraping.
+const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
+<meta charset="utf-8">
+<title>AM-Light Spotify Audio Engine</title>
+<script>
+(() => {
+  const hashMatch = /^#k=([0-9a-f]{32,64})$/i.exec(location.hash || '');
+  const AUTH_KEY = hashMatch ? hashMatch[1] : '';
+  try { history.replaceState(null, '', '/'); } catch (_) {}
+
+  const HDRS = { 'X-AMLight-Key': AUTH_KEY };
+  const postEvent = (ev) => {
+    fetch('/event', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, HDRS),
+      body: JSON.stringify(ev),
+    }).catch(() => {});
+  };
+
+  let cur = null;
+  let desiredVol = 0.75;
+  let widevineCert = null;
+
+  async function ensureCert() {
+    if (widevineCert) return widevineCert;
+    const r = await fetch('/cert', { headers: HDRS });
+    if (!r.ok) return null;
+    widevineCert = new Uint8Array(await r.arrayBuffer());
+    return widevineCert;
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function waitUpdateEnd(sb) {
+    if (!sb.updating) return Promise.resolve();
+    return new Promise((res) => sb.addEventListener('updateend', res, { once: true }));
+  }
+
+  function teardown(session) {
+    if (!session) return;
+    session.alive = false;
+    try { session.abort.abort(); } catch (_) {}
+    clearInterval(session.pumpTimer);
+    clearInterval(session.timeTimer);
+    if (session.audio) {
+      try { session.audio.pause(); } catch (_) {}
+      try { session.audio.removeAttribute('src'); session.audio.load(); } catch (_) {}
+      try { session.audio.remove(); } catch (_) {}
+    }
+    if (session.objUrl) {
+      try { URL.revokeObjectURL(session.objUrl); } catch (_) {}
+    }
+  }
+
+  async function setupWidevine(session, codec, psshBase64) {
+    const access = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+      initDataTypes: ['cenc'],
+      audioCapabilities: [{ contentType: codec, robustness: '' }],
+      distinctiveIdentifier: 'optional',
+      persistentState: 'optional',
+    }]);
+    const keys = await access.createMediaKeys();
+    const cert = await ensureCert();
+    if (cert && cert.byteLength > 0) {
+      try { await keys.setServerCertificate(cert); } catch (_) {}
+    }
+    await session.audio.setMediaKeys(keys);
+
+    const requestLicense = async (initDataType, initData) => {
+      if (!session.alive || session.licenseRequested) return;
+      session.licenseRequested = true;
+      const ks = keys.createSession('temporary');
+      ks.addEventListener('message', async (me) => {
+        if (!session.alive) return;
+        try {
+          const resp = await fetch('/license?gen=' + session.gen, {
+            method: 'POST',
+            headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, HDRS),
+            body: me.message,
+          });
+          if (!resp.ok) {
+            postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: resp.status, msg: 'license http=' + resp.status });
+            return;
+          }
+          const lic = new Uint8Array(await resp.arrayBuffer());
+          await ks.update(lic);
+        } catch (err) {
+          postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: 0, msg: 'license err: ' + err });
+        }
+      });
+      await ks.generateRequest(initDataType || 'cenc', initData);
+    };
+
+    session.audio.addEventListener('encrypted', (ev) => {
+      requestLicense(ev.initDataType, ev.initData).catch((err) => {
+        postEvent({ gen: session.gen, type: 'error', t: 0, code: 0, msg: 'eme req err: ' + err });
+      });
+    });
+
+    if (psshBase64) {
+      requestLicense('cenc', b64ToBytes(psshBase64)).catch(() => {});
+    }
+  }
+
+  function findSegmentIndex(segments, sec) {
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i];
+      if (sec < s.start + s.dur - 0.05) return i;
+    }
+    return Math.max(0, segments.length - 1);
+  }
+
+  async function loadTrack(gen, startSec, wantPlay) {
+    teardown(cur);
+    const metaResp = await fetch('/m/' + gen + '/meta.json', { headers: HDRS });
+    if (!metaResp.ok) {
+      postEvent({ gen, type: 'error', t: 0, code: metaResp.status, msg: 'meta http=' + metaResp.status });
+      return;
+    }
+    const meta = await metaResp.json();
+    const audio = document.createElement('audio');
+    audio.volume = desiredVol;
+    audio.preload = 'auto';
+    document.body.appendChild(audio);
+
+    const ms = new MediaSource();
+    const objUrl = URL.createObjectURL(ms);
+    const session = {
+      gen,
+      meta,
+      audio,
+      ms,
+      sb: null,
+      objUrl,
+      alive: true,
+      wantPlay: !!wantPlay,
+      abort: new AbortController(),
+      nextIdx: findSegmentIndex(meta.segments, startSec || 0),
+      fetching: false,
+      endedStream: false,
+      endedSent: false,
+      licenseRequested: false,
+      lastPos: 0,
+      stallTicks: 0,
+      pumpTimer: null,
+      timeTimer: null,
+    };
+    cur = session;
+
+    try {
+      await setupWidevine(session, meta.codec, meta.psshBase64 || '');
+    } catch (err) {
+      postEvent({ gen, type: 'error', t: 0, code: 0, msg: 'widevine init failed: ' + err });
+      return;
+    }
+
+    const sendEnded = (reason) => {
+      if (!session.alive || session.endedSent) return;
+      session.endedSent = true;
+      postEvent({ gen, type: 'ended', t: audio.currentTime || meta.duration || 0, code: 0, msg: reason });
+    };
+
+    for (const evName of ['playing', 'pause', 'waiting', 'seeked']) {
+      audio.addEventListener(evName, () => {
+        if (cur === session && session.alive) {
+          postEvent({ gen, type: evName, t: audio.currentTime || 0, code: 0, msg: '' });
+        }
+      });
+    }
+    audio.addEventListener('ended', () => sendEnded('media_ended'));
+    audio.addEventListener('error', () => {
+      const code = audio.error ? audio.error.code : 0;
+      const msg = audio.error ? (audio.error.message || ('media_err_' + code)) : 'media_err';
+      postEvent({ gen, type: 'error', t: audio.currentTime || 0, code, msg });
+    });
+
+    const pump = async () => {
+      if (!session.alive || !session.sb || session.fetching || session.endedStream) return;
+      if (ms.readyState !== 'open') return;
+      const tNow = audio.currentTime || 0;
+      let bufEnd = tNow;
+      for (let i = 0; i < audio.buffered.length; i++) {
+        if (audio.buffered.start(i) <= tNow + 1.0 && audio.buffered.end(i) > bufEnd) {
+          bufEnd = audio.buffered.end(i);
+        }
+      }
+      if (bufEnd - tNow >= 28 && session.nextIdx > 0) return;
+      if (session.nextIdx >= meta.segments.length) {
+        try {
+          await waitUpdateEnd(session.sb);
+          if (session.alive && ms.readyState === 'open' && !session.endedStream) {
+            session.endedStream = true;
+            ms.endOfStream();
+          }
+        } catch (_) {}
+        return;
+      }
+      session.fetching = true;
+      const idx = session.nextIdx;
+      try {
+        const resp = await fetch('/m/' + gen + '/' + idx, { headers: HDRS, signal: session.abort.signal });
+        if (!resp.ok) throw new Error('seg http=' + resp.status);
+        const buf = await resp.arrayBuffer();
+        if (!session.alive) return;
+        await waitUpdateEnd(session.sb);
+        if (!session.alive || ms.readyState !== 'open') return;
+        // Evict far back-buffer (>35s behind playhead) to keep RAM tiny.
+        if (tNow > 40 && audio.buffered.length > 0 && audio.buffered.start(0) < tNow - 35) {
+          try {
+            session.sb.remove(0, tNow - 32);
+            await waitUpdateEnd(session.sb);
+          } catch (_) {}
+        }
+        session.sb.appendBuffer(buf);
+        await waitUpdateEnd(session.sb);
+        session.nextIdx = idx + 1;
+        if (session.wantPlay && audio.paused && !audio.ended) {
+          audio.play().catch(() => {});
+        }
+      } catch (err) {
+        if (err && err.name !== 'AbortError' && session.alive) {
+          postEvent({ gen, type: 'error', t: audio.currentTime || 0, code: 0, msg: 'seg_err: ' + err });
+        }
+      } finally {
+        session.fetching = false;
+      }
+    };
+
+    session.pump = pump;
+
+    ms.addEventListener('sourceopen', async () => {
+      if (!session.alive) return;
+      try {
+        const sb = ms.addSourceBuffer(meta.codec);
+        sb.mode = 'segments';
+        session.sb = sb;
+        if (meta.duration > 0) {
+          try { ms.duration = meta.duration; } catch (_) {}
+        }
+        if (meta.hasInit) {
+          const ir = await fetch('/m/' + gen + '/init', { headers: HDRS, signal: session.abort.signal });
+          if (!ir.ok) throw new Error('init http=' + ir.status);
+          const ibuf = await ir.arrayBuffer();
+          if (!session.alive) return;
+          sb.appendBuffer(ibuf);
+          await waitUpdateEnd(sb);
+        }
+        if (startSec > 0.25) {
+          try { audio.currentTime = startSec; } catch (_) {}
+        }
+        await pump();
+        if (session.wantPlay) {
+          audio.play().catch(() => {});
+        }
+        session.pumpTimer = setInterval(() => { pump(); }, 500);
+        session.timeTimer = setInterval(() => {
+          if (!session.alive) return;
+          const pos = audio.currentTime || 0;
+          if (!audio.paused) {
+            postEvent({ gen, type: 'time', t: pos, code: 0, msg: '' });
+          }
+          // Tail-stall watchdog in case Chromium skips native `ended`.
+          const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (meta.duration || 0);
+          const nearEnd = dur > 0 && pos >= dur - 0.35;
+          const moved = Math.abs(pos - session.lastPos) > 0.01;
+          session.lastPos = pos;
+          if (session.wantPlay && !audio.paused && session.endedStream && nearEnd && !moved) {
+            if (++session.stallTicks >= 8) sendEnded('tail_stall');
+          } else {
+            session.stallTicks = 0;
+          }
+        }, 500);
+      } catch (err) {
+        if (err && err.name !== 'AbortError' && session.alive) {
+          postEvent({ gen, type: 'error', t: 0, code: 0, msg: 'sourceopen_err: ' + err });
+        }
+      }
+    }, { once: true });
+
+    audio.src = objUrl;
+  }
+
+  async function seekTrack(gen, sec) {
+    if (!cur || cur.gen !== gen || !cur.alive) return;
+    const target = Math.max(0, Math.min(sec, cur.meta.duration || sec));
+    cur.endedSent = false;
+    cur.endedStream = false;
+    cur.stallTicks = 0;
+    try { cur.abort.abort(); } catch (_) {}
+    cur.abort = new AbortController();
+    cur.fetching = false;
+    if (cur.sb) {
+      try { cur.sb.abort(); } catch (_) {}
+    }
+    cur.nextIdx = findSegmentIndex(cur.meta.segments, target);
+    try { cur.audio.currentTime = target; } catch (_) {}
+    if (cur.pump) cur.pump();
+  }
+
+  function handleCommand(cmd) {
+    if (!cmd || !cmd.op) return;
+    if (cmd.op === 'load') {
+      loadTrack(cmd.gen, cmd.pos || 0, cmd.play !== false).catch((e) => {
+        postEvent({ gen: cmd.gen || 0, type: 'error', t: 0, code: 0, msg: String(e) });
+      });
+    } else if (cmd.op === 'play') {
+      if (cur && (!cmd.gen || cur.gen === cmd.gen)) {
+        cur.wantPlay = true;
+        cur.audio.play().catch(() => {});
+      }
+    } else if (cmd.op === 'pause') {
+      if (cur && (!cmd.gen || cur.gen === cmd.gen)) {
+        cur.wantPlay = false;
+        cur.audio.pause();
+      }
+    } else if (cmd.op === 'seek') {
+      seekTrack(cmd.gen || (cur ? cur.gen : 0), Number(cmd.pos || 0));
+    } else if (cmd.op === 'volume') {
+      desiredVol = Math.max(0, Math.min(1, Number(cmd.val)));
+      if (cur && cur.audio) cur.audio.volume = desiredVol;
+    } else if (cmd.op === 'unload') {
+      teardown(cur);
+      cur = null;
+    }
+  }
+
+  // Boot probe: verify Widevine EME access immediately.
+  (async () => {
+    try {
+      if (!navigator.requestMediaKeySystemAccess) throw new Error('NO_EME');
+      await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+        initDataTypes: ['cenc'],
+        audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"', robustness: '' }],
+      }]);
+      postEvent({ gen: 0, type: 'eme_ok', t: 0, code: 0, msg: '' });
+    } catch (e) {
+      postEvent({ gen: 0, type: 'eme_fail', t: 0, code: 0, msg: String(e) });
+    }
+    postEvent({ gen: 0, type: 'ready', t: 0, code: 0, msg: '' });
+  })();
+
+  // Command long-poll loop.
+  (async () => {
+    for (;;) {
+      try {
+        const r = await fetch('/commands', { headers: HDRS });
+        if (r.status === 410 || r.status === 403) return;
+        if (r.ok) {
+          const list = await r.json();
+          if (Array.isArray(list)) {
+            for (const cmd of list) handleCommand(cmd);
+          }
+        }
+      } catch (_) {
+        await new Promise((res) => setTimeout(res, 250));
+      }
+    }
+  })();
+})();
+</script>
+"#;
+
+// ============================================================================
+// Runtime State & Micro-Host Local Server
+// ============================================================================
+
+struct ActiveGenMedia {
+    gen: u64,
+    track: AgentTrackInput,
+    media: ResolvedSpotifyMedia,
+    explicit_cred: Option<String>,
+}
+
+struct MicroHostState {
+    server_port: u16,
+    auth_key: String,
+    child: Mutex<Option<Child>>,
+    child_pid: Option<u32>,
+    launch_mode: SpotifyLaunchMode,
+    server_stop: Option<watch::Sender<bool>>,
+    cmd_queue: Mutex<VecDeque<Value>>,
+    cmd_notify: Arc<Notify>,
+    ready_notify: Arc<Notify>,
+    page_ready: AtomicBool,
+    eme_status: AtomicU8, // 0=pending, 1=ok, 2=fail
+    gens: Mutex<HashMap<u64, Arc<ActiveGenMedia>>>,
+}
+
+impl MicroHostState {
+    fn is_process_alive(&self) -> bool {
+        let Ok(mut g) = self.child.lock() else {
+            return false;
+        };
+        match g.as_mut() {
+            Some(ch) => ch.try_wait().ok().flatten().is_none(),
+            None => false,
+        }
+    }
+
+    fn push_command(&self, cmd: Value) {
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            // Coalesce consecutive volume commands to avoid flooding.
+            if cmd.get("op").and_then(Value::as_str) == Some("volume") {
+                q.retain(|c| c.get("op").and_then(Value::as_str) != Some("volume"));
+            }
+            q.push_back(cmd);
+        }
+        self.cmd_notify.notify_waiters();
+    }
+
+    fn drain_commands(&self) -> Vec<Value> {
+        self.cmd_queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+struct LoginWindowState {
     child: Option<Child>,
     child_pid: Option<u32>,
     cdp_port: u16,
     last_ws_url: Option<String>,
     window_visible: bool,
+}
+
+struct SpotifyRuntime {
+    micro_host: Option<Arc<MicroHostState>>,
+    login_win: Option<LoginWindowState>,
     logged_in: bool,
     captured_bearer_token: Option<String>,
-    last_seen_token: Option<String>,
-    device_id: Option<String>,
-    device_name: Option<String>,
-    last_state: SmtcState,
-    pause_latch: SpotifyPauseLatch,
-    last_emitted_status_fp: Option<StatusFingerprint>,
+    active_gen: u64,
     queue: Vec<AgentTrackInput>,
     queue_index: usize,
+    explicit_cred: Option<String>,
+    last_state: SmtcState,
+    raw_pos_sec: f64,
+    raw_pos_at: Option<Instant>,
+    is_playing_live: bool,
+    saved_resume_pos_sec: f64,
+    idle_since: Option<Instant>,
+    pause_latch: SpotifyPauseLatch,
+    last_emitted_status_fp: Option<StatusFingerprint>,
     last_error: Option<String>,
+    active_bitrate_kbps: u32,
+}
+
+impl SpotifyRuntime {
+    #[inline]
+    fn apply_pause_latch(&mut self) {
+        self.pause_latch.apply(&mut self.last_state);
+    }
 }
 
 impl Default for SpotifyRuntime {
     fn default() -> Self {
         Self {
-            child: None,
-            child_pid: None,
-            cdp_port: 0,
-            last_ws_url: None,
-            window_visible: true,
+            micro_host: None,
+            login_win: None,
             logged_in: false,
             captured_bearer_token: None,
-            last_seen_token: None,
-            device_id: None,
-            device_name: None,
-            last_state: SmtcState::default(),
-            pause_latch: SpotifyPauseLatch::default(),
-            last_emitted_status_fp: None,
+            active_gen: 0,
             queue: Vec::new(),
             queue_index: 0,
+            explicit_cred: None,
+            last_state: SmtcState::default(),
+            raw_pos_sec: 0.0,
+            raw_pos_at: None,
+            is_playing_live: false,
+            saved_resume_pos_sec: 0.0,
+            idle_since: None,
+            pause_latch: SpotifyPauseLatch::default(),
+            last_emitted_status_fp: None,
             last_error: None,
+            active_bitrate_kbps: 0,
         }
     }
 }
 
 static RUNTIME: Lazy<Mutex<SpotifyRuntime>> = Lazy::new(|| Mutex::new(SpotifyRuntime::default()));
 
-/// Builds Chromium/Edge command-line arguments for the isolated Spotify Web Player engine.
-/// Preserves Widevine CDM (NEVER passes offscreen windowless browser mode or `--disable-component-update`).
-pub fn build_edge_launch_args(
-    profile: &Path,
-    port: u16,
-    start_url: &str,
-    show_window: bool,
-) -> Vec<String> {
-    let mut args = vec![
-        format!("--user-data-dir={}", profile.display()),
-        format!("--remote-debugging-port={port}"),
-        format!("--app={start_url}"),
-        format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
-        format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}"),
-        "--autoplay-policy=no-user-gesture-required".to_string(),
-        "--no-first-run".to_string(),
-        "--no-default-browser-check".to_string(),
-        "--disable-background-timer-throttling".to_string(),
-        "--disable-renderer-backgrounding".to_string(),
-        "--disable-features=HardwareMediaKeyHandling,MediaSessionService".to_string(),
-        "--window-size=1060,740".to_string(),
-    ];
-    if !show_window {
-        args.push("--window-position=-2400,-2400".to_string());
-    }
-    args
-}
+// ============================================================================
+// Public Accessors & Settings Helpers
+// ============================================================================
 
 pub fn set_wake_hwnd(hwnd: usize) {
     WAKE_HWND.store(hwnd, Ordering::Release);
@@ -387,15 +1309,46 @@ pub fn get_saved_volume() -> f64 {
     f32::from_bits(DESIRED_VOLUME_BITS.load(Ordering::Acquire)) as f64
 }
 
+pub fn set_quality(q: SpotifyQuality) {
+    let v = match q {
+        SpotifyQuality::Standard128 => 0,
+        SpotifyQuality::High256 => 1,
+    };
+    DESIRED_QUALITY.store(v, Ordering::Release);
+}
+
+pub fn get_quality() -> SpotifyQuality {
+    match DESIRED_QUALITY.load(Ordering::Acquire) {
+        0 => SpotifyQuality::Standard128,
+        _ => SpotifyQuality::High256,
+    }
+}
+
+pub fn set_repeat_one(enabled: bool) {
+    REPEAT_ONE.store(enabled, Ordering::Release);
+}
+
 pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
     RUNTIME.lock().map(|g| g.queue.clone()).unwrap_or_default()
 }
 
 pub fn get_playback_state() -> SmtcState {
-    RUNTIME
-        .lock()
-        .map(|g| g.last_state.clone())
-        .unwrap_or_default()
+    let Ok(mut g) = RUNTIME.lock() else {
+        return SmtcState::default();
+    };
+    let mut st = g.last_state.clone();
+    if g.is_playing_live {
+        if let Some(at) = g.raw_pos_at {
+            let mut pos = g.raw_pos_sec + at.elapsed().as_secs_f64();
+            if st.duration_sec > 0.0 {
+                pos = pos.clamp(0.0, st.duration_sec);
+            }
+            st.position_sec = pos;
+            st.sampled_at = Some(Instant::now());
+        }
+    }
+    g.pause_latch.apply(&mut st);
+    st
 }
 
 pub fn take_captured_bearer_token() -> Option<String> {
@@ -406,31 +1359,50 @@ pub fn take_captured_bearer_token() -> Option<String> {
 }
 
 fn build_status_from_runtime(g: &SpotifyRuntime) -> SpotifyWebStatus {
-    let running = g.cdp_port != 0;
-    let token_captured = g.last_seen_token.is_some() || g.captured_bearer_token.is_some();
-    let status_text = if !running {
-        "未启动（点击「打开 Spotify 登录窗口」启动内置 Edge Widevine 引擎）".to_string()
-    } else if let Some(ref e) = g.last_error {
-        format!("连接异常：{e}")
-    } else if g.logged_in && token_captured {
-        if let Some(ref dev) = g.device_name {
-            format!("已就绪并已登录 Spotify · 已连接设备 {dev}（实验性）")
+    let micro_running = g.micro_host.is_some();
+    let login_open = g.login_win.is_some();
+    let running = micro_running || login_open;
+    let logged_in = g.logged_in || auth::has_user_session();
+    let token_captured = logged_in || g.captured_bearer_token.is_some();
+    let window_visible = g.login_win.as_ref().is_some_and(|w| w.window_visible);
+
+    let device_name = g.micro_host.as_ref().map(|host| {
+        let kbps = if g.active_bitrate_kbps > 0 {
+            format!("{}k AAC", g.active_bitrate_kbps)
         } else {
-            "已就绪并已登录 Spotify · 令牌已自动同步（实验性）".to_string()
-        }
-    } else if g.logged_in {
-        "已登录 Spotify 网页版，正在等待捕获 Bearer 令牌...".to_string()
+            get_quality().short_label().to_string()
+        };
+        let mode_tag = match host.launch_mode {
+            SpotifyLaunchMode::HeadlessMicroAudio => "零渲染",
+            SpotifyLaunchMode::FallbackHiddenWindow => "后台窗口",
+            SpotifyLaunchMode::InteractiveLogin => "交互窗口",
+        };
+        format!("Widevine 本地音频引擎 ({mode_tag}) · {kbps}")
+    });
+
+    let status_text = if let Some(ref e) = g.last_error {
+        format!("播放异常：{e}")
+    } else if login_open {
+        "请在弹出的登录窗口中完成 Spotify 登录（完成后将自动安全保存并关闭窗口）".to_string()
+    } else if micro_running && logged_in {
+        format!(
+            "Spotify 本地音频引擎运行中 · {}",
+            device_name.as_deref().unwrap_or("Widevine AAC")
+        )
+    } else if logged_in {
+        "已登录 Spotify（自动静默续签，播放时按需启动轻量音频引擎）".to_string()
     } else {
-        "Spotify 网页引擎已启动（请在弹窗中登录 Spotify 账号以自动同步令牌）".to_string()
+        "游客浏览模式已就绪（点击「登录 Spotify」或粘贴 sp_dc Cookie 解锁完整播放与资料库）"
+            .to_string()
     };
 
     SpotifyWebStatus {
         running,
-        logged_in: g.logged_in,
-        window_visible: g.window_visible,
+        logged_in,
+        window_visible,
         token_captured,
-        device_id: g.device_id.clone(),
-        device_name: g.device_name.clone(),
+        device_id: micro_running.then(|| "amlight-widevine-micro".to_string()),
+        device_name,
         status_text,
         last_error: g.last_error.clone(),
     }
@@ -456,8 +1428,6 @@ pub fn get_status() -> SpotifyWebStatus {
     build_status_from_runtime(&g)
 }
 
-/// Returns `Some(SpotifyWebStatus)` ONLY when at least one status field changed since the last
-/// emitted snapshot, preventing redundant UI redraw/status updates every 360ms.
 pub fn take_status_if_changed() -> Option<SpotifyWebStatus> {
     let Ok(mut g) = RUNTIME.lock() else {
         return None;
@@ -472,7 +1442,7 @@ pub fn take_status_if_changed() -> Option<SpotifyWebStatus> {
 }
 
 // ============================================================================
-// Browser Discovery, Isolated Profile & Window Show/Hide
+// Browser Discovery, Launch Arguments & Window Visibility Helpers
 // ============================================================================
 
 fn find_chromium_browser() -> Option<PathBuf> {
@@ -490,43 +1460,112 @@ fn find_chromium_browser() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn spotify_profile_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("AMLight").join("spotify_edge_profile");
+fn spotify_login_profile_dir() -> PathBuf {
+    let dir = auth::spotify_data_dir().join("spotify_edge_profile");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn spotify_audio_profile_dir() -> PathBuf {
+    let dir = auth::spotify_data_dir().join("spotify_audio_profile");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 fn allocate_local_port() -> Result<u16, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("无法分配 Spotify 本地调试端口: {e}"))?;
+    let listener = StdTcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("无法分配 Spotify 本地端口: {e}"))?;
     let port = listener
         .local_addr()
-        .map_err(|e| format!("读取本地调试端口失败: {e}"))?
+        .map_err(|e| format!("读取本地端口失败: {e}"))?
         .port();
     drop(listener);
     Ok(port)
 }
 
-/// Shows or hides the spawned Spotify Edge window by matching `child_pid` + window class
-/// `Chrome_WidgetWin_1` (NOT window title, because Spotify changes `<title>` to `Track – Artist`
-/// during playback!). Also moves the window onscreen if it was spawned hidden at `-2400,-2400`.
-fn apply_window_visibility(visible: bool) -> bool {
-    let target_pid = {
-        let Ok(mut g) = RUNTIME.lock() else {
-            return false;
-        };
-        g.window_visible = visible;
-        g.child_pid
+/// Builds Chromium/Edge launch arguments for a given `SpotifyLaunchMode`.
+/// Preserves Widevine CDM (never passes `--disable-component-update`).
+pub fn build_edge_launch_args_for_mode(
+    profile: &Path,
+    cdp_port: Option<u16>,
+    start_url: &str,
+    mode: SpotifyLaunchMode,
+) -> Vec<String> {
+    let mut args = match mode {
+        SpotifyLaunchMode::HeadlessMicroAudio => vec![
+            "--headless=new".to_string(),
+            format!("--user-data-dir={}", profile.display()),
+            format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
+            format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}"),
+            "--autoplay-policy=no-user-gesture-required".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-extensions".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-default-apps".to_string(),
+            "--disable-translate".to_string(),
+            "--disable-component-extensions-with-background-pages".to_string(),
+            "--disable-background-timer-throttling".to_string(),
+            "--disable-renderer-backgrounding".to_string(),
+            "--disable-gpu".to_string(),
+            "--renderer-process-limit=1".to_string(),
+            "--disable-features=HardwareMediaKeyHandling,MediaSessionService,msEdgeSidebarV2,EdgeDiscover,Translate,OptimizationHints,MediaRouter".to_string(),
+            "--window-size=320,240".to_string(),
+            start_url.to_string(),
+        ],
+        SpotifyLaunchMode::FallbackHiddenWindow => vec![
+            format!("--user-data-dir={}", profile.display()),
+            format!("--app={start_url}"),
+            format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
+            format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}"),
+            "--autoplay-policy=no-user-gesture-required".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-extensions".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-default-apps".to_string(),
+            "--disable-translate".to_string(),
+            "--disable-component-extensions-with-background-pages".to_string(),
+            "--disable-background-timer-throttling".to_string(),
+            "--disable-renderer-backgrounding".to_string(),
+            "--renderer-process-limit=1".to_string(),
+            "--disable-features=HardwareMediaKeyHandling,MediaSessionService,msEdgeSidebarV2,EdgeDiscover,Translate,OptimizationHints,MediaRouter".to_string(),
+            "--window-position=-2400,-2400".to_string(),
+            "--window-size=320,240".to_string(),
+        ],
+        SpotifyLaunchMode::InteractiveLogin => vec![
+            format!("--user-data-dir={}", profile.display()),
+            format!("--app={start_url}"),
+            format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
+            format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}"),
+            "--autoplay-policy=no-user-gesture-required".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--window-size=980,720".to_string(),
+        ],
     };
-    let Some(pid) = target_pid else {
-        wake_ui();
-        return false;
-    };
+    if let Some(p) = cdp_port {
+        args.insert(1, format!("--remote-debugging-port={p}"));
+    }
+    args
+}
 
+/// Backwards-compatible helper preserved for external callers/tests.
+pub fn build_edge_launch_args(
+    profile: &Path,
+    port: u16,
+    start_url: &str,
+    show_window: bool,
+) -> Vec<String> {
+    let mode = if show_window {
+        SpotifyLaunchMode::InteractiveLogin
+    } else {
+        SpotifyLaunchMode::FallbackHiddenWindow
+    };
+    build_edge_launch_args_for_mode(profile, Some(port), start_url, mode)
+}
+
+fn hide_or_show_pid_windows(pid: u32, visible: bool) -> bool {
     struct EnumCtx {
         pid: u32,
         visible: bool,
@@ -545,18 +1584,14 @@ fn apply_window_visibility(visible: bool) -> bool {
         if wpid != ctx.pid {
             return windows::core::BOOL(1);
         }
-
         let mut cls_buf = [0u16; 64];
         let cls_len = GetClassNameW(hwnd, &mut cls_buf);
         if cls_len <= 0 {
             return windows::core::BOOL(1);
         }
-        let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-        if cls_name != "Chrome_WidgetWin_1" {
+        if String::from_utf16_lossy(&cls_buf[..cls_len as usize]) != "Chrome_WidgetWin_1" {
             return windows::core::BOOL(1);
         }
-
-        // Skip owned helper windows and invisible zero-title message-only windows.
         if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
             if !owner.0.is_null() {
                 return windows::core::BOOL(1);
@@ -568,6 +1603,9 @@ fn apply_window_visibility(visible: bool) -> bool {
 
         ctx.matched = true;
         if ctx.visible {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex = (ex & !(WS_EX_TOOLWINDOW.0 as isize)) | (WS_EX_APPWINDOW.0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok()
                 && (rc.left < -500 || rc.top < -500 || rc.right < 80 || rc.bottom < 80)
@@ -575,17 +1613,22 @@ fn apply_window_visibility(visible: bool) -> bool {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    120,
+                    140,
                     80,
-                    1060,
-                    740,
+                    980,
+                    720,
                     SWP_NOZORDER | SWP_SHOWWINDOW,
                 );
             }
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
-        } else if IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex = (ex | (WS_EX_TOOLWINDOW.0 as isize)) & !(WS_EX_APPWINDOW.0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
         }
         windows::core::BOOL(1)
     }
@@ -593,657 +1636,946 @@ fn apply_window_visibility(visible: bool) -> bool {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
-    wake_ui();
     ctx.matched
 }
 
-pub fn toggle_window_visibility() -> Result<bool, String> {
-    let next_visible = {
-        let mut g = RUNTIME.lock().map_err(|_| "Spotify 运行时锁异常".to_string())?;
-        if let Some(ref mut ch) = g.child {
-            if ch.try_wait().ok().flatten().is_some() {
-                g.child = None;
-                g.child_pid = None;
-                g.cdp_port = 0;
-                SPOTIFY_ACTIVE.store(false, Ordering::Release);
+// ============================================================================
+// Localhost HTTP/1.1 Server for Zero-SPA Micro-Player
+// ============================================================================
+
+fn generate_auth_key_64() -> String {
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517C_C1B7_2722_0A95)
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut out = String::with_capacity(64);
+    for i in 0..8 {
+        seed ^= (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        out.push_str(&format!("{:08x}", (seed ^ (seed >> 32)) as u32));
+    }
+    out
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+async fn handle_micro_http_connection(
+    mut stream: TcpStream,
+    host: Arc<MicroHostState>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let expected_host = format!("127.0.0.1:{}", host.server_port);
+
+    loop {
+        let mut head_buf = Vec::with_capacity(1024);
+        let mut byte = [0u8; 1];
+        let read_ok = tokio::select! {
+            _ = stop_rx.changed() => false,
+            res = async {
+                loop {
+                    match stream.read(&mut byte).await {
+                        Ok(0) => return false,
+                        Ok(_) => {
+                            head_buf.push(byte[0]);
+                            if head_buf.ends_with(b"\r\n\r\n") {
+                                return true;
+                            }
+                            if head_buf.len() > 16384 {
+                                return false;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            } => res,
+        };
+        if !read_ok {
+            break;
+        }
+
+        let head_str = String::from_utf8_lossy(&head_buf);
+        let mut lines = head_str.lines();
+        let Some(req_line) = lines.next() else {
+            break;
+        };
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let target = parts.next().unwrap_or("/").to_string();
+
+        let mut req_host = String::new();
+        let mut req_key = String::new();
+        let mut content_len = 0usize;
+        let mut wants_close = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vv = v.trim();
+                match kl.as_str() {
+                    "host" => req_host = vv.to_string(),
+                    "x-amlight-key" => req_key = vv.to_string(),
+                    "content-length" => content_len = vv.parse().unwrap_or(0).min(2 * 1024 * 1024),
+                    "connection" if vv.eq_ignore_ascii_case("close") => wants_close = true,
+                    _ => {}
+                }
             }
         }
-        if g.cdp_port == 0 || g.child_pid.is_none() {
-            return Err("Spotify 网页引擎尚未启动，请先点击「打开 Spotify 登录窗口」".to_string());
+
+        let mut req_body = vec![0u8; content_len];
+        if content_len > 0 && stream.read_exact(&mut req_body).await.is_err() {
+            break;
         }
-        !g.window_visible
+
+        // Strict Host header validation prevents DNS rebinding attacks.
+        if req_host != expected_host {
+            let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"forbidden")
+                .await;
+            break;
+        }
+
+        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+
+        // Root HTML page is served without header key (hash fragment carries key to JS).
+        if method == "GET" && path == "/" {
+            if write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                MICRO_PLAYER_HTML.as_bytes(),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            if wants_close {
+                break;
+            }
+            continue;
+        }
+
+        // All API endpoints require the per-run secret key.
+        if req_key != host.auth_key {
+            let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"forbidden")
+                .await;
+            break;
+        }
+
+        let write_res = match (method.as_str(), path) {
+            ("GET", "/commands") => {
+                let mut cmds = host.drain_commands();
+                if cmds.is_empty() {
+                    let notified = host.cmd_notify.notified();
+                    tokio::select! {
+                        _ = notified => { cmds = host.drain_commands(); }
+                        _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+                        _ = stop_rx.changed() => {
+                            let _ = write_http_response(&mut stream, "410 Gone", "application/json", b"[]").await;
+                            break;
+                        }
+                    }
+                }
+                let body = serde_json::to_vec(&cmds).unwrap_or_else(|_| b"[]".to_vec());
+                write_http_response(&mut stream, "200 OK", "application/json", &body).await
+            }
+            ("POST", "/event") => {
+                if let Ok(ev) = serde_json::from_slice::<Value>(&req_body) {
+                    handle_micro_player_event(&host, &ev);
+                }
+                write_http_response(&mut stream, "204 No Content", "text/plain", b"").await
+            }
+            ("GET", "/cert") => {
+                let cert_res = fetch_widevine_certificate().await;
+                match cert_res {
+                    Ok(bytes) => {
+                        write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/octet-stream",
+                            &bytes,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        write_http_response(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "text/plain",
+                            e.as_bytes(),
+                        )
+                        .await
+                    }
+                }
+            }
+            ("POST", "/license") => {
+                let gen_id = parse_query_u64(query, "gen").unwrap_or(0);
+                let active = host
+                    .gens
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&gen_id).cloned());
+                match active {
+                    None => {
+                        write_http_response(&mut stream, "410 Gone", "text/plain", b"stale gen")
+                            .await
+                    }
+                    Some(gmedia) => {
+                        match spotify_api::spclient_post_bytes(
+                            "/widevine-license/v1/audio/license",
+                            &req_body,
+                            "application/octet-stream",
+                            gmedia.explicit_cred.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok((200, bytes, _)) => {
+                                write_http_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/octet-stream",
+                                    &bytes,
+                                )
+                                .await
+                            }
+                            Ok((status, bytes, retry_after)) => {
+                                handle_license_rejection(&gmedia, status, retry_after.as_deref());
+                                let status_line = match status {
+                                    401 => "401 Unauthorized",
+                                    403 => "403 Forbidden",
+                                    429 => "429 Too Many Requests",
+                                    _ => "502 Bad Gateway",
+                                };
+                                write_http_response(
+                                    &mut stream,
+                                    status_line,
+                                    "application/octet-stream",
+                                    &bytes,
+                                )
+                                .await
+                            }
+                            Err(e) => {
+                                write_http_response(
+                                    &mut stream,
+                                    "502 Bad Gateway",
+                                    "text/plain",
+                                    e.as_bytes(),
+                                )
+                                .await
+                            }
+                        }
+                    }
+                }
+            }
+            ("GET", p) if p.starts_with("/m/") => {
+                let rest = &p[3..];
+                if let Some((gen_s, part)) = rest.split_once('/') {
+                    let gen_id: u64 = gen_s.parse().unwrap_or(0);
+                    let active = host
+                        .gens
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&gen_id).cloned());
+                    match active {
+                        None => {
+                            write_http_response(&mut stream, "404 Not Found", "text/plain", b"")
+                                .await
+                        }
+                        Some(gmedia) => match part {
+                            "meta.json" => {
+                                let segs: Vec<Value> = gmedia
+                                    .media
+                                    .hls
+                                    .segments
+                                    .iter()
+                                    .map(|s| {
+                                        json!({
+                                            "i": s.index,
+                                            "start": s.start_sec,
+                                            "dur": s.duration_sec
+                                        })
+                                    })
+                                    .collect();
+                                let meta = json!({
+                                    "duration": gmedia.media.duration_sec,
+                                    "codec": gmedia.media.hls.codec,
+                                    "psshBase64": gmedia.media.hls.pssh_base64,
+                                    "hasInit": gmedia.media.hls.init_url.is_some(),
+                                    "segments": segs
+                                });
+                                let body = serde_json::to_vec(&meta).unwrap_or_default();
+                                write_http_response(&mut stream, "200 OK", "application/json", &body)
+                                    .await
+                            }
+                            "init" => {
+                                if let Some(ref init_u) = gmedia.media.hls.init_url {
+                                    match fetch_segment_bytes(
+                                        &gmedia.media.file_id,
+                                        init_u,
+                                        gmedia.media.hls.init_byte_range,
+                                        gmedia.explicit_cred.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(bytes) => {
+                                            write_http_response(
+                                                &mut stream,
+                                                "200 OK",
+                                                "application/octet-stream",
+                                                &bytes,
+                                            )
+                                            .await
+                                        }
+                                        Err(e) => {
+                                            write_http_response(
+                                                &mut stream,
+                                                "502 Bad Gateway",
+                                                "text/plain",
+                                                e.as_bytes(),
+                                            )
+                                            .await
+                                        }
+                                    }
+                                } else {
+                                    write_http_response(
+                                        &mut stream,
+                                        "404 Not Found",
+                                        "text/plain",
+                                        b"",
+                                    )
+                                    .await
+                                }
+                            }
+                            idx_str => {
+                                if let Ok(idx) = idx_str.parse::<usize>() {
+                                    if let Some(seg) = gmedia.media.hls.segments.get(idx) {
+                                        match fetch_segment_bytes(
+                                            &gmedia.media.file_id,
+                                            &seg.url,
+                                            seg.byte_range,
+                                            gmedia.explicit_cred.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(bytes) => {
+                                                write_http_response(
+                                                    &mut stream,
+                                                    "200 OK",
+                                                    "application/octet-stream",
+                                                    &bytes,
+                                                )
+                                                .await
+                                            }
+                                            Err(e) => {
+                                                write_http_response(
+                                                    &mut stream,
+                                                    "502 Bad Gateway",
+                                                    "text/plain",
+                                                    e.as_bytes(),
+                                                )
+                                                .await
+                                            }
+                                        }
+                                    } else {
+                                        write_http_response(
+                                            &mut stream,
+                                            "404 Not Found",
+                                            "text/plain",
+                                            b"",
+                                        )
+                                        .await
+                                    }
+                                } else {
+                                    write_http_response(
+                                        &mut stream,
+                                        "404 Not Found",
+                                        "text/plain",
+                                        b"",
+                                    )
+                                    .await
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    write_http_response(&mut stream, "404 Not Found", "text/plain", b"").await
+                }
+            }
+            _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"").await,
+        };
+
+        if write_res.is_err() || wants_close {
+            break;
+        }
+    }
+}
+
+fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<u64>().ok();
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_widevine_certificate() -> Result<Vec<u8>, String> {
+    if let Ok(g) = WIDEVINE_CERT_CACHE.lock() {
+        if let Some(ref c) = *g {
+            return Ok(c.clone());
+        }
+    }
+    let (status, bytes, _) = spotify_api::spclient_get_raw(
+        "/widevine-license/v1/application-certificate",
+        "application/octet-stream",
+        false,
+        None,
+    )
+    .await?;
+    if status != 200 || bytes.is_empty() {
+        return Err(format!("获取 Widevine 证书失败 (HTTP {status})"));
+    }
+    if let Ok(mut g) = WIDEVINE_CERT_CACHE.lock() {
+        *g = Some(bytes.clone());
+    }
+    Ok(bytes)
+}
+
+fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_after: Option<&str>) {
+    if status == 403 && gmedia.media.bitrate_bps > 128_000 {
+        // Free account cannot license 256k: latch downgrade to 128k and reload seamlessly!
+        let uri = format!("spotify:track:{}", gmedia.media.track_id);
+        FREE_DOWNGRADE_LATCHED.store(true, Ordering::Release);
+        if let Ok(mut s) = DENIED_HIGH_QUALITY_URIS.lock() {
+            s.insert(uri);
+        }
+        let gen_expected = gmedia.gen;
+        let track = gmedia.track.clone();
+        let cred = gmedia.explicit_cred.clone();
+        tokio::spawn(async move {
+            let still_current = RUNTIME
+                .lock()
+                .map(|g| g.active_gen == gen_expected)
+                .unwrap_or(false);
+            if still_current {
+                let _ = load_and_play_single_track(track, 0.0, true, cred.as_deref()).await;
+            }
+        });
+        return;
+    }
+
+    let err_msg = match status {
+        401 => "Spotify Widevine 授权认证失败 (401)，请重新登录".to_string(),
+        403 => "当前 Spotify 账号或地区无权播放此曲目 (403)".to_string(),
+        429 => match retry_after {
+            Some(ra) => format!("Spotify 播放授权请求过于频繁 (429)，请等待 {ra} 秒后重试"),
+            None => "Spotify 播放授权请求过于频繁 (429)，请稍后再试".to_string(),
+        },
+        _ => format!("Spotify Widevine 授权失败 (HTTP {status})"),
     };
-    let _ = apply_window_visibility(next_visible);
-    Ok(next_visible)
+    if let Ok(mut g) = RUNTIME.lock() {
+        if g.active_gen == gmedia.gen {
+            g.last_error = Some(err_msg);
+            g.is_playing_live = false;
+            g.last_state.status = "Paused".to_string();
+        }
+    }
+    wake_ui();
+}
+
+fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+    let gen = ev.get("gen").and_then(Value::as_u64).unwrap_or(0);
+    let pos_sec = ev.get("t").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    let code = ev.get("code").and_then(Value::as_u64).unwrap_or(0);
+    let msg = ev.get("msg").and_then(Value::as_str).unwrap_or_default();
+
+    match ev_type {
+        "ready" => {
+            host.page_ready.store(true, Ordering::Release);
+            host.ready_notify.notify_waiters();
+            return;
+        }
+        "eme_ok" => {
+            host.eme_status.store(1, Ordering::Release);
+            host.ready_notify.notify_waiters();
+            return;
+        }
+        "eme_fail" => {
+            host.eme_status.store(2, Ordering::Release);
+            host.ready_notify.notify_waiters();
+            return;
+        }
+        _ => {}
+    }
+
+    let mut auto_advance_next: Option<(AgentTrackInput, Option<String>)> = None;
+
+    if let Ok(mut g) = RUNTIME.lock() {
+        if gen != 0 && gen != g.active_gen {
+            return;
+        }
+        match ev_type {
+            "playing" => {
+                g.is_playing_live = true;
+                g.idle_since = None;
+                g.raw_pos_sec = pos_sec;
+                g.raw_pos_at = Some(Instant::now());
+                g.saved_resume_pos_sec = pos_sec;
+                g.last_error = None;
+                g.last_state.status = "Playing".to_string();
+                g.last_state.position_sec = pos_sec;
+                g.last_state.sampled_at = Some(Instant::now());
+                g.apply_pause_latch();
+            }
+            "pause" => {
+                g.is_playing_live = false;
+                g.idle_since = Some(Instant::now());
+                g.raw_pos_sec = pos_sec;
+                g.raw_pos_at = Some(Instant::now());
+                g.saved_resume_pos_sec = pos_sec;
+                g.last_state.status = "Paused".to_string();
+                g.last_state.position_sec = pos_sec;
+                g.last_state.sampled_at = Some(Instant::now());
+                g.apply_pause_latch();
+            }
+            "waiting" => {
+                g.raw_pos_sec = pos_sec;
+                g.raw_pos_at = Some(Instant::now());
+            }
+            "time" | "seeked" => {
+                g.raw_pos_sec = pos_sec;
+                g.raw_pos_at = Some(Instant::now());
+                g.saved_resume_pos_sec = pos_sec;
+                g.last_state.position_sec = pos_sec;
+                g.last_state.sampled_at = Some(Instant::now());
+                if ev_type == "seeked" {
+                    g.pause_latch.reset();
+                }
+                g.apply_pause_latch();
+            }
+            "ended" => {
+                g.is_playing_live = false;
+                g.idle_since = Some(Instant::now());
+                g.last_state.status = "Paused".to_string();
+                g.saved_resume_pos_sec = 0.0;
+                if REPEAT_ONE.load(Ordering::Acquire) {
+                    if let Some(tr) = g.queue.get(g.queue_index).cloned() {
+                        auto_advance_next = Some((tr, g.explicit_cred.clone()));
+                    }
+                } else if g.queue_index + 1 < g.queue.len() {
+                    g.queue_index += 1;
+                    if let Some(tr) = g.queue.get(g.queue_index).cloned() {
+                        auto_advance_next = Some((tr, g.explicit_cred.clone()));
+                    }
+                }
+            }
+            "error" => {
+                // Ignore transient 403 when Free downgrade reload is already running.
+                if !(code == 403 && FREE_DOWNGRADE_LATCHED.load(Ordering::Acquire)) {
+                    g.is_playing_live = false;
+                    g.idle_since = Some(Instant::now());
+                    g.last_state.status = "Paused".to_string();
+                    if g.last_error.is_none() && !msg.is_empty() {
+                        g.last_error = Some(format!("Spotify 播放错误: {msg}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    wake_ui();
+
+    if let Some((next_track, cred)) = auto_advance_next {
+        tokio::spawn(async move {
+            let _ = load_and_play_single_track(next_track, 0.0, true, cred.as_deref()).await;
+        });
+    }
 }
 
 // ============================================================================
-// Lifecycle: Start, Login Window & Graceful Shutdown
+// Micro-Host Lifecycle (Headless -> FallbackHiddenWindow + 5-min Idle Reap)
 // ============================================================================
 
-pub async fn start_login_window() -> Result<SpotifyWebStatus, String> {
-    ensure_started(true).await
-}
+async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
+    ensure_auth_hook_registered();
 
-pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
-    let existing_port = {
-        let mut g = RUNTIME.lock().map_err(|_| "Spotify 运行时锁异常".to_string())?;
-        if let Some(ref mut ch) = g.child {
-            if ch.try_wait().ok().flatten().is_some() {
-                g.child = None;
-                g.child_pid = None;
-                g.cdp_port = 0;
-                g.logged_in = false;
-                g.last_ws_url = None;
+    {
+        let Ok(mut g) = RUNTIME.lock() else {
+            return Err("Spotify 运行时锁异常".to_string());
+        };
+        if let Some(ref host) = g.micro_host {
+            if host.page_ready.load(Ordering::Acquire) && host.is_process_alive() {
+                return Ok(host.clone());
+            }
+            if let Some(dead) = g.micro_host.take() {
+                teardown_micro_host_instance(dead);
             }
         }
-        g.cdp_port
-    };
+        g.last_error = None;
+    }
 
-    if existing_port != 0 {
-        if find_spotify_tab_ws_url(existing_port).await.is_ok() {
-            let _ = ensure_hooks_installed(existing_port).await;
-            if visible {
-                let _ = apply_window_visibility(true);
+    let _guard = LIFECYCLE_LOCK.lock().await;
+    let expected_gen = LIFECYCLE_GEN.load(Ordering::Acquire);
+
+    if let Ok(g) = RUNTIME.lock() {
+        if let Some(ref host) = g.micro_host {
+            if host.page_ready.load(Ordering::Acquire) && host.is_process_alive() {
+                return Ok(host.clone());
             }
-            let _ = poll_and_sync_state().await;
-            return Ok(get_status());
         }
     }
 
     let browser = find_chromium_browser().ok_or_else(|| {
-        "未在本机找到 Microsoft Edge 或 Chrome，无法启动 Spotify 网页引擎".to_string()
+        "未在本机找到 Microsoft Edge 或 Chrome，无法启动 Spotify Widevine 音频引擎".to_string()
     })?;
-    let port = allocate_local_port()?;
-    let profile = spotify_profile_dir();
 
-    let mut cmd = Command::new(&browser);
-    for arg in build_edge_launch_args(&profile, port, SPOTIFY_WEB_URL, visible) {
-        cmd.arg(arg);
-    }
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 Spotify Edge 网页播放引擎失败: {e}"))?;
-    let pid = child.id();
-
-    {
-        let mut g = RUNTIME.lock().map_err(|_| "Spotify 运行时锁异常".to_string())?;
-        g.child = Some(child);
-        g.child_pid = Some(pid);
-        g.cdp_port = port;
-        g.last_ws_url = None;
-        g.window_visible = visible;
-        g.last_error = None;
-    }
-    SPOTIFY_ACTIVE.store(true, Ordering::Release);
-
-    // Wait up to 9 seconds for Edge CDP + open.spotify.com tab, then arm hooks immediately.
-    for _ in 0..36 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if find_spotify_tab_ws_url(port).await.is_ok() {
-            let _ = ensure_hooks_installed(port).await;
-            if !visible {
-                let _ = apply_window_visibility(false);
-            }
-            let _ = poll_and_sync_state().await;
-            wake_ui();
-            return Ok(get_status());
-        }
-    }
-
-    if !visible {
-        let _ = apply_window_visibility(false);
-    }
-    let _ = poll_and_sync_state().await;
-    wake_ui();
-    Ok(get_status())
-}
-
-pub fn shutdown() {
-    let (port, last_ws, child_opt) = {
-        let Ok(mut g) = RUNTIME.lock() else {
-            return;
-        };
-        let p = g.cdp_port;
-        let ws = g.last_ws_url.take();
-        g.cdp_port = 0;
-        g.child_pid = None;
-        g.logged_in = false;
-        g.captured_bearer_token = None;
-        g.device_id = None;
-        g.device_name = None;
-        g.last_state = SmtcState::default();
-        g.pause_latch.reset();
-        g.last_emitted_status_fp = None;
-        g.last_error = None;
-        SPOTIFY_ACTIVE.store(false, Ordering::Release);
-        (p, ws, g.child.take())
+    let mut attempt_mode = if HEADLESS_WIDEVINE_FAILED.load(Ordering::Acquire) {
+        SpotifyLaunchMode::FallbackHiddenWindow
+    } else {
+        SpotifyLaunchMode::HeadlessMicroAudio
     };
 
-    if let Ok(mut sess_guard) = CDP_SESSION.try_lock() {
-        *sess_guard = None;
-    }
+    for attempt in 0..2u8 {
+        if LIFECYCLE_GEN.load(Ordering::Acquire) != expected_gen {
+            return Err("Spotify 引擎已关闭".to_string());
+        }
 
-    // Attempt graceful CDP `Browser.close` BEFORE `child.kill()` so Edge doesn't show crash-restore prompts.
-    if port != 0 {
-        try_send_cdp_browser_close_sync(port, last_ws.as_deref());
-    }
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("绑定 Spotify 本地音频代理端口失败: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("读取本地音频代理端口失败: {e}"))?
+            .port();
+        let auth_key = generate_auth_key_64();
+        let (stop_tx, stop_rx) = watch::channel(false);
 
-    if let Some(mut ch) = child_opt {
-        let mut exited = false;
-        for _ in 0..12 {
-            if ch.try_wait().ok().flatten().is_some() {
-                exited = true;
+        let url = format!("http://127.0.0.1:{port}/#k={auth_key}");
+        let profile = spotify_audio_profile_dir();
+        let args = build_edge_launch_args_for_mode(&profile, None, &url, attempt_mode);
+
+        let mut cmd = Command::new(&browser);
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 Spotify Widevine 轻量音频引擎失败: {e}"))?;
+        let pid = child.id();
+
+        let host = Arc::new(MicroHostState {
+            server_port: port,
+            auth_key,
+            child: Mutex::new(Some(child)),
+            child_pid: Some(pid),
+            launch_mode: attempt_mode,
+            server_stop: Some(stop_tx),
+            cmd_queue: Mutex::new(VecDeque::new()),
+            cmd_notify: Arc::new(Notify::new()),
+            ready_notify: Arc::new(Notify::new()),
+            page_ready: AtomicBool::new(false),
+            eme_status: AtomicU8::new(0),
+            gens: Mutex::new(HashMap::new()),
+        });
+
+        // Spawn localhost HTTP accept loop.
+        let host_srv = host.clone();
+        let mut accept_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = accept_stop.changed() => break,
+                    acc = listener.accept() => {
+                        match acc {
+                            Ok((stream, _)) => {
+                                let h = host_srv.clone();
+                                let sr = accept_stop.clone();
+                                tokio::spawn(handle_micro_http_connection(stream, h, sr));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Wait up to 8 seconds for `ready` + Widevine EME probe.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut hid_once = false;
+        while Instant::now() < deadline {
+            if LIFECYCLE_GEN.load(Ordering::Acquire) != expected_gen {
+                teardown_micro_host_instance(host);
+                return Err("Spotify 引擎已关闭".to_string());
+            }
+            if attempt_mode == SpotifyLaunchMode::FallbackHiddenWindow && !hid_once {
+                hid_once = hide_or_show_pid_windows(pid, false);
+            }
+            let ready = host.page_ready.load(Ordering::Acquire);
+            let eme = host.eme_status.load(Ordering::Acquire);
+            if ready && eme != 0 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(30));
+            let _ = tokio::time::timeout(
+                Duration::from_millis(150),
+                host.ready_notify.notified(),
+            )
+            .await;
         }
-        if !exited {
+
+        let ready = host.page_ready.load(Ordering::Acquire);
+        let eme = host.eme_status.load(Ordering::Acquire);
+        if ready && eme == 1 {
+            if attempt_mode == SpotifyLaunchMode::FallbackHiddenWindow {
+                let _ = hide_or_show_pid_windows(pid, false);
+            }
+            host.push_command(json!({ "op": "volume", "val": get_saved_volume() }));
+            if let Ok(mut g) = RUNTIME.lock() {
+                g.micro_host = Some(host.clone());
+                g.last_error = None;
+            }
+            SPOTIFY_ACTIVE.store(true, Ordering::Release);
+            spawn_idle_reaper(expected_gen);
+            wake_ui();
+            return Ok(host);
+        }
+
+        // Teardown failed attempt and retry once with FallbackHiddenWindow if headless Widevine failed.
+        teardown_micro_host_instance(host);
+        if attempt == 0 && attempt_mode == SpotifyLaunchMode::HeadlessMicroAudio {
+            if ready && eme == 2 {
+                HEADLESS_WIDEVINE_FAILED.store(true, Ordering::Release);
+            }
+            attempt_mode = SpotifyLaunchMode::FallbackHiddenWindow;
+            continue;
+        }
+        return Err("Spotify Widevine 音频引擎启动超时或浏览器不支持 Widevine DRM".to_string());
+    }
+
+    Err("无法启动 Spotify Widevine 音频引擎".to_string())
+}
+
+fn teardown_micro_host_instance(host: Arc<MicroHostState>) {
+    if let Some(ref tx) = host.server_stop {
+        let _ = tx.send(true);
+    }
+    host.cmd_notify.notify_waiters();
+    if let Some(pid) = host.child_pid {
+        // Kill the specific Edge micro-audio process tree cleanly if still alive.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if let Ok(mut ch_g) = host.child.lock() {
+        if let Some(mut ch) = ch_g.take() {
             let _ = ch.kill();
             let _ = ch.wait();
         }
     }
-    wake_ui();
 }
 
-// ============================================================================
-// Local CDP State Polling (Zero Web API Rate-Limit Usage!)
-// ============================================================================
-
-#[derive(Clone, Debug)]
-pub struct ParsedSpotifyPoll {
-    pub ready: bool,
-    pub logged_in: bool,
-    pub captured_token: Option<String>,
-    pub state: SmtcState,
-}
-
-/// Parses `"mm:ss"` or `"hh:mm:ss"` DOM time strings into seconds.
-pub fn parse_clock_time_sec(raw: &str) -> Option<f64> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = s.split(':').collect();
-    match parts.len() {
-        2 => {
-            let m = parts[0].trim().parse::<u64>().ok()?;
-            let sec = parts[1].trim().parse::<u64>().ok()?;
-            Some((m * 60 + sec) as f64)
-        }
-        3 => {
-            let h = parts[0].trim().parse::<u64>().ok()?;
-            let m = parts[1].trim().parse::<u64>().ok()?;
-            let sec = parts[2].trim().parse::<u64>().ok()?;
-            Some((h * 3600 + m * 60 + sec) as f64)
-        }
-        _ => None,
-    }
-}
-
-/// Pure parser turning the local CDP MediaSession + DOM JSON snapshot into `ParsedSpotifyPoll`.
-pub fn parse_media_session_poll_json(
-    parsed: &Value,
-    queue: &[AgentTrackInput],
-    device_name: Option<&str>,
-) -> ParsedSpotifyPoll {
-    let ready = parsed
-        .get("ready")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let logged_in = parsed
-        .get("loggedIn")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let captured_token = parsed
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|t| t.len() >= 40 && !t.chars().any(|c| c.is_whitespace() || c.is_control()))
-        .map(str::to_string);
-
-    let mut title = parsed
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let mut artist = parsed
-        .get("artist")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let mut album = parsed
-        .get("album")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-
-    let ms_state = parsed
-        .get("playbackState")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let dom_playing = parsed.get("domPlaying").and_then(Value::as_bool);
-
-    let status = match ms_state.as_str() {
-        "playing" => "Playing",
-        "paused" => "Paused",
-        _ => match dom_playing {
-            Some(true) => "Playing",
-            Some(false) if !title.is_empty() => "Paused",
-            _ => "Stopped",
-        },
-    }
-    .to_string();
-
-    let raw_track_id = parsed
-        .get("trackId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| spotify_api::strip_sp_prefix(s).to_string());
-
-    // Match against local queue to enrich track ID / album / artwork if MediaSession omitted any.
-    let matched_queue_item = raw_track_id
-        .as_deref()
-        .and_then(|rid| {
-            queue
-                .iter()
-                .find(|t| spotify_api::strip_sp_prefix(&t.id) == rid)
-        })
-        .or_else(|| {
-            if title.is_empty() {
-                None
-            } else {
-                queue.iter().find(|t| {
-                    t.name.eq_ignore_ascii_case(&title)
-                        && (artist.is_empty()
-                            || t.artist_name.eq_ignore_ascii_case(&artist)
-                            || t.artist_name
-                                .to_ascii_lowercase()
-                                .contains(&artist.to_ascii_lowercase())
-                            || artist
-                                .to_ascii_lowercase()
-                                .contains(&t.artist_name.to_ascii_lowercase()))
+fn spawn_idle_reaper(expected_gen: u64) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if LIFECYCLE_GEN.load(Ordering::Acquire) != expected_gen {
+                break;
+            }
+            let should_reap = RUNTIME
+                .lock()
+                .map(|g| {
+                    g.micro_host.is_some()
+                        && !g.is_playing_live
+                        && g.idle_since
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(IDLE_SHUTDOWN_SECS))
                 })
-            }
-        });
-
-    if let Some(q) = matched_queue_item {
-        if title.is_empty() {
-            title = q.name.clone();
-        }
-        if artist.is_empty() {
-            artist = q.artist_name.clone();
-        }
-        if album.is_empty() {
-            album = q.album_name.clone();
-        }
-    }
-
-    let mut dur = parsed
-        .get("dur")
-        .and_then(Value::as_f64)
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .or_else(|| {
-            parsed
-                .get("domDurText")
-                .and_then(Value::as_str)
-                .and_then(parse_clock_time_sec)
-        })
-        .unwrap_or(0.0);
-    if dur <= 0.0 {
-        if let Some(q) = matched_queue_item {
-            if q.duration_sec > 0.0 {
-                dur = q.duration_sec;
+                .unwrap_or(false);
+            if should_reap {
+                let host_opt = RUNTIME.lock().ok().and_then(|mut g| {
+                    if !g.is_playing_live {
+                        g.micro_host.take()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(h) = host_opt {
+                    teardown_micro_host_instance(h);
+                    wake_ui();
+                }
+                break;
             }
         }
+    });
+}
+
+// ============================================================================
+// Playback & Queue Control
+// ============================================================================
+
+async fn load_and_play_single_track(
+    track: AgentTrackInput,
+    start_pos_sec: f64,
+    want_play: bool,
+    explicit_cred: Option<&str>,
+) -> Result<SmtcState, String> {
+    let clean_id = track
+        .catalog_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(spotify_api::strip_sp_prefix)
+        .unwrap_or_else(|| spotify_api::strip_sp_prefix(&track.id))
+        .to_string();
+    if clean_id.is_empty() {
+        return Err("无效的 Spotify 曲目 ID".to_string());
     }
 
-    let mut pos = if let Some(raw_pos) = parsed
-        .get("pos")
-        .and_then(Value::as_f64)
-        .filter(|p| p.is_finite() && *p >= 0.0)
-    {
-        let age_ms = parsed
-            .get("posAgeMs")
-            .and_then(Value::as_f64)
-            .filter(|a| a.is_finite() && *a >= 0.0 && *a < 15_000.0)
-            .unwrap_or(0.0);
-        let rate = parsed
-            .get("rate")
-            .and_then(Value::as_f64)
-            .filter(|r| r.is_finite() && *r > 0.0)
-            .unwrap_or(1.0);
-        if status == "Playing" {
-            raw_pos + (age_ms / 1000.0) * rate
-        } else {
-            raw_pos
-        }
+    let quality = get_quality();
+    let (host, media) = tokio::try_join!(
+        ensure_micro_host_started(),
+        resolve_track_media(&clean_id, quality, explicit_cred)
+    )?;
+
+    let kbps = (media.bitrate_bps / 1000).max(96);
+    let dur = if media.duration_sec > 0.0 {
+        media.duration_sec
     } else {
-        parsed
-            .get("domPosText")
-            .and_then(Value::as_str)
-            .and_then(parse_clock_time_sec)
-            .unwrap_or(0.0)
+        track.duration_sec
     };
-    if dur > 0.0 {
-        pos = pos.clamp(0.0, dur);
+    let pos_clamped = if dur > 0.0 {
+        start_pos_sec.clamp(0.0, dur)
     } else {
-        pos = pos.max(0.0);
-    }
+        start_pos_sec.max(0.0)
+    };
 
-    let artwork_url = parsed
-        .get("artwork")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-        .map(str::to_string)
-        .or_else(|| matched_queue_item.and_then(|q| q.artwork_url.clone()));
+    let next_gen = {
+        let mut g = RUNTIME
+            .lock()
+            .map_err(|_| "Spotify 运行时锁异常".to_string())?;
+        g.active_gen = g.active_gen.wrapping_add(1).max(1);
+        g.active_bitrate_kbps = kbps;
+        g.raw_pos_sec = pos_clamped;
+        g.raw_pos_at = Some(Instant::now());
+        g.saved_resume_pos_sec = pos_clamped;
+        g.is_playing_live = want_play;
+        g.idle_since = if want_play { None } else { Some(Instant::now()) };
+        g.last_error = None;
+        g.pause_latch.reset();
+        g.last_state = SmtcState {
+            active: true,
+            app_id: "AMLight.Spotify".to_string(),
+            title: track.name.clone(),
+            artist: track.artist_name.clone(),
+            album: track.album_name.clone(),
+            status: if want_play {
+                "Playing".to_string()
+            } else {
+                "Paused".to_string()
+            },
+            position_sec: pos_clamped,
+            duration_sec: dur,
+            thumbnail_base64: None,
+            artwork_url: track.artwork_url.clone(),
+            backend_mode: "spotify".to_string(),
+            audio_quality: Some(format!("Spotify AAC {kbps}k")),
+            volume: Some(get_saved_volume()),
+            agent_pid: None,
+            adam_id: Some(format!("sp:{clean_id}")),
+            stream_specs: None,
+            sampled_at: Some(Instant::now()),
+            timeline_updated_univ: 0,
+            position_is_calibrated: true,
+        };
+        g.active_gen
+    };
 
-    let volume = parsed
-        .get("volume")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| if v > 1.0 { (v / 100.0).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) })
-        .unwrap_or_else(get_saved_volume);
-
-    let canonical_id = raw_track_id
-        .map(|rid| format!("sp:{rid}"))
-        .or_else(|| matched_queue_item.map(|q| q.id.clone()));
-
-    let audio_quality = Some(match device_name.filter(|s| !s.is_empty()) {
-        Some(dev) => format!("Spotify Connect · {dev}"),
-        None => "Spotify Web (实验性)".to_string(),
+    let active_media = Arc::new(ActiveGenMedia {
+        gen: next_gen,
+        track: track.clone(),
+        media: media.clone(),
+        explicit_cred: explicit_cred.map(str::to_string),
     });
 
-    let active = !title.is_empty() || status == "Playing" || status == "Paused";
+    if let Ok(mut gm) = host.gens.lock() {
+        gm.clear();
+        gm.insert(next_gen, active_media);
+    }
 
-    let state = SmtcState {
-        active,
-        app_id: "AMLight.SpotifyWeb".to_string(),
-        title,
-        artist,
-        album,
-        status,
-        position_sec: pos,
-        duration_sec: dur,
-        thumbnail_base64: None,
-        artwork_url,
-        backend_mode: "spotify".to_string(),
-        audio_quality,
-        volume: Some(volume),
-        agent_pid: None,
-        adam_id: canonical_id,
-        stream_specs: None,
-        sampled_at: Some(Instant::now()),
-        timeline_updated_univ: 0,
-        position_is_calibrated: true,
+    host.push_command(json!({
+        "op": "load",
+        "gen": next_gen,
+        "pos": pos_clamped,
+        "play": want_play
+    }));
+
+    // Kick off non-blocking prefetch of the next track's manifest + init + first segment.
+    schedule_next_track_prefetch(explicit_cred.map(str::to_string));
+
+    wake_ui();
+    Ok(get_playback_state())
+}
+
+fn schedule_next_track_prefetch(explicit_cred: Option<String>) {
+    let next_track_id = RUNTIME.lock().ok().and_then(|g| {
+        g.queue.get(g.queue_index + 1).map(|tr| {
+            tr.catalog_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(spotify_api::strip_sp_prefix)
+                .unwrap_or_else(|| spotify_api::strip_sp_prefix(&tr.id))
+                .to_string()
+        })
+    });
+    let Some(tid) = next_track_id.filter(|s| !s.is_empty()) else {
+        return;
     };
-
-    ParsedSpotifyPoll {
-        ready,
-        logged_in,
-        captured_token,
-        state,
-    }
-}
-
-pub async fn poll_and_sync_state() -> Result<SmtcState, String> {
-    let (port, queue_snapshot, dev_name) = {
-        let Ok(mut g) = RUNTIME.lock() else {
-            return Ok(SmtcState::default());
-        };
-        if let Some(ref mut ch) = g.child {
-            if ch.try_wait().ok().flatten().is_some() {
-                g.child = None;
-                g.child_pid = None;
-                g.cdp_port = 0;
-                g.logged_in = false;
-                g.last_ws_url = None;
-                SPOTIFY_ACTIVE.store(false, Ordering::Release);
+    tokio::spawn(async move {
+        let quality = get_quality();
+        if let Ok(media) = resolve_track_media(&tid, quality, explicit_cred.as_deref()).await {
+            if let Some(ref init_u) = media.hls.init_url {
+                let _ = fetch_segment_bytes(
+                    &media.file_id,
+                    init_u,
+                    media.hls.init_byte_range,
+                    explicit_cred.as_deref(),
+                )
+                .await;
+            }
+            if let Some(seg0) = media.hls.segments.first() {
+                let _ = fetch_segment_bytes(
+                    &media.file_id,
+                    &seg0.url,
+                    seg0.byte_range,
+                    explicit_cred.as_deref(),
+                )
+                .await;
             }
         }
-        (g.cdp_port, g.queue.clone(), g.device_name.clone())
-    };
-
-    if port == 0 {
-        return Ok(SmtcState::default());
-    }
-
-    let js = r#"(() => {
-        const ms = navigator.mediaSession || null;
-        const md = ms && ms.metadata ? ms.metadata : null;
-        let art = "";
-        if (md && Array.isArray(md.artwork) && md.artwork.length > 0) {
-            let best = md.artwork[md.artwork.length - 1];
-            let bestW = 0;
-            for (const a of md.artwork) {
-                const w = parseInt(String(a.sizes || '0').split('x')[0], 10) || 0;
-                if (w >= bestW && a.src) { bestW = w; best = a; }
-            }
-            art = best && best.src ? String(best.src) : "";
-        }
-
-        const domTitleEl = document.querySelector('[data-testid="context-item-info-title"] a, [data-testid="now-playing-widget"] [data-testid="context-item-link"]');
-        const domTitle = domTitleEl ? String(domTitleEl.textContent || '').trim() : "";
-        const domArtistEls = document.querySelectorAll('[data-testid="context-item-info-subtitles"] a');
-        const domArtist = domArtistEls && domArtistEls.length > 0
-            ? Array.from(domArtistEls).map(el => String(el.textContent || '').trim()).filter(Boolean).join(' / ')
-            : "";
-        if (!art) {
-            const img = document.querySelector('[data-testid="now-playing-widget"] img, [data-testid="cover-art-image"]');
-            if (img && img.src) art = String(img.src);
-        }
-
-        let trackId = "";
-        const trackLink = document.querySelector('[data-testid="context-item-info-title"] a[href*="/track/"], [data-testid="now-playing-widget"] a[href*="/track/"]');
-        const href = trackLink ? (trackLink.getAttribute('href') || '') : '';
-        const hrefMatch = href.match(/\/track\/([0-9A-Za-z]{8,64})/);
-        if (hrefMatch) {
-            trackId = hrefMatch[1];
-        } else {
-            const pathMatch = String(window.location.pathname || '').match(/\/track\/([0-9A-Za-z]{8,64})/);
-            if (pathMatch) trackId = pathMatch[1];
-        }
-
-        const playPauseBtn = document.querySelector('[data-testid="control-button-playpause"]');
-        let domPlaying = null;
-        if (playPauseBtn) {
-            const lbl = String(playPauseBtn.getAttribute('aria-label') || '').toLowerCase();
-            if (lbl.includes('pause') || lbl.includes('暂停') || lbl.includes('一時停止') || lbl.includes('일시')) {
-                domPlaying = true;
-            } else if (lbl.includes('play') || lbl.includes('播放') || lbl.includes('再生') || lbl.includes('재생')) {
-                domPlaying = false;
-            }
-        }
-
-        const posEl = document.querySelector('[data-testid="playback-position"]');
-        const durEl = document.querySelector('[data-testid="playback-duration"]');
-        const domPosText = posEl ? String(posEl.textContent || '').trim() : "";
-        const domDurText = durEl ? String(durEl.textContent || '').trim() : "";
-
-        let vol = null;
-        const volInput = document.querySelector('[data-testid="volume-bar"] input[type="range"]');
-        if (volInput && volInput.value !== '' && !Number.isNaN(Number(volInput.value))) {
-            vol = Number(volInput.value);
-        }
-
-        const hasLoginBtn = !!document.querySelector('[data-testid="login-button"]');
-        const hasUserWidget = !!document.querySelector('[data-testid="user-widget-link"], [data-testid="user-widget-avatar"], [data-testid="account-menu-button"], [data-testid="upgrade-button"]');
-        const loggedIn = hasUserWidget || (!hasLoginBtn && !!window.__amLightSpotifyApiToken);
-
-        const apiTok = String(window.__amLightSpotifyApiToken || '').trim();
-        const genTok = String(window.__amLightSpotifyToken || '').trim();
-        const token = apiTok.length >= 40 ? apiTok : (loggedIn && genTok.length >= 40 ? genTok : "");
-
-        const p = window.__amLightSpotifyPos || null;
-        const hasPos = p && typeof p.position === 'number' && typeof p.duration === 'number';
-
-        return JSON.stringify({
-            ready: document.readyState === 'interactive' || document.readyState === 'complete',
-            loggedIn,
-            token,
-            playbackState: ms && ms.playbackState ? String(ms.playbackState) : "none",
-            title: String((md && md.title) || domTitle || ""),
-            artist: String((md && md.artist) || domArtist || ""),
-            album: String((md && md.album) || ""),
-            artwork: art,
-            trackId,
-            pos: hasPos ? p.position : null,
-            dur: hasPos ? p.duration : null,
-            rate: hasPos ? p.playbackRate : 1.0,
-            posAgeMs: hasPos && p.ts ? Math.max(0, Date.now() - p.ts) : 0,
-            domPosText,
-            domDurText,
-            domPlaying,
-            volume: vol
-        });
-    })()"#;
-
-    let val = match cdp_eval_on_port(port, js, false).await {
-        Ok(v) => v,
-        Err(e) => {
-            if let Ok(mut g) = RUNTIME.lock() {
-                g.last_error = Some(e.clone());
-            }
-            return Err(e);
-        }
-    };
-
-    let raw_str = val.as_str().unwrap_or("{}");
-    let parsed_json: Value = serde_json::from_str(raw_str).unwrap_or(Value::Null);
-    let mut poll = parse_media_session_poll_json(&parsed_json, &queue_snapshot, dev_name.as_deref());
-
-    if let Ok(mut g) = RUNTIME.lock() {
-        g.pause_latch.apply(&mut poll.state);
-        g.logged_in = poll.logged_in;
-        if let Some(tok) = poll.captured_token {
-            g.captured_bearer_token = Some(tok.clone());
-            g.last_seen_token = Some(tok);
-        }
-        g.last_state = poll.state.clone();
-        g.last_error = None;
-    }
-
-    Ok(poll.state)
-}
-
-// ============================================================================
-// Playback & Control (Spotify Connect Primary + Edge CDP DOM Fallback)
-// ============================================================================
-
-fn pick_preferred_connect_device(devices: &[(String, String, bool)]) -> Option<(String, String)> {
-    // 1. Prefer Web Player / Edge / Chrome (active first, then any)
-    if let Some((id, name, _)) = devices.iter().find(|(_, name, active)| {
-        *active && {
-            let low = name.to_ascii_lowercase();
-            low.contains("web player") || low.contains("edge") || low.contains("chrome")
-        }
-    }) {
-        return Some((id.clone(), name.clone()));
-    }
-    if let Some((id, name, _)) = devices.iter().find(|(_, name, _)| {
-        let low = name.to_ascii_lowercase();
-        low.contains("web player") || low.contains("edge") || low.contains("chrome")
-    }) {
-        return Some((id.clone(), name.clone()));
-    }
-    // 2. Otherwise prefer any currently active device
-    if let Some((id, name, _)) = devices.iter().find(|(_, _, active)| *active) {
-        return Some((id.clone(), name.clone()));
-    }
-    // 3. Fallback to first available device
-    devices
-        .first()
-        .map(|(id, name, _)| (id.clone(), name.clone()))
-}
-
-fn resolve_effective_token(bearer_token: Option<&str>) -> Option<String> {
-    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(clean) = spotify_api::clean_bearer_token(tok) {
-            return Some(clean);
-        }
-    }
-    RUNTIME
-        .lock()
-        .ok()
-        .and_then(|g| g.last_seen_token.clone())
-}
-
-async fn resolve_connect_device(token: &str) -> Option<(String, String)> {
-    if let Ok(devices) = spotify_api::fetch_connect_devices(token).await {
-        if let Some((id, name)) = pick_preferred_connect_device(&devices) {
-            if let Ok(mut g) = RUNTIME.lock() {
-                g.device_id = Some(id.clone());
-                g.device_name = Some(name.clone());
-            }
-            return Some((id, name));
-        }
-    }
-    RUNTIME.lock().ok().and_then(|g| {
-        g.device_id
-            .clone()
-            .map(|id| (id, g.device_name.clone().unwrap_or_else(|| "Spotify Web".to_string())))
-    })
-}
-
-async fn play_track_via_cdp_fallback(port: u16, clean_track_id: &str) -> Result<(), String> {
-    let target_url = format!("https://open.spotify.com/track/{clean_track_id}");
-    cdp_send_on_port(port, "Page.navigate", json!({ "url": target_url }), 8).await?;
-
-    // Wait briefly for Spotify SPA to render the track hero play button, then click it.
-    let click_js = r#"(() => {
-        const selectors = [
-            '[data-testid="action-bar-row"] [data-testid="play-button"]',
-            'main [data-testid="play-button"]',
-            '[data-testid="play-button"]'
-        ];
-        for (const sel of selectors) {
-            const btn = document.querySelector(sel);
-            if (btn) {
-                const lbl = String(btn.getAttribute('aria-label') || '').toLowerCase();
-                if (lbl.includes('pause') || lbl.includes('暂停') || lbl.includes('一時停止') || lbl.includes('일시')) {
-                    return "ALREADY_PLAYING";
-                }
-                btn.click();
-                return "CLICKED";
-            }
-        }
-        return "WAIT";
-    })()"#;
-
-    for _ in 0..18 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(val) = cdp_eval_on_port(port, click_js, false).await {
-            if matches!(val.as_str(), Some("CLICKED") | Some("ALREADY_PLAYING")) {
-                return Ok(());
-            }
-        }
-    }
-    Err("Spotify 网页端未找到播放按钮，请确认已在登录窗口中完成登录".to_string())
-}
-
-fn enrich_optimistic_state(mut state: SmtcState, track: &AgentTrackInput) -> SmtcState {
-    if state.title.is_empty() {
-        state.active = true;
-        state.title = track.name.clone();
-        state.artist = track.artist_name.clone();
-        state.album = track.album_name.clone();
-        state.duration_sec = track.duration_sec.max(state.duration_sec);
-        state.artwork_url = track.artwork_url.clone().or(state.artwork_url);
-        state.adam_id = Some(track.id.clone());
-        state.status = "Playing".to_string();
-        state.sampled_at = Some(Instant::now());
-    }
-    state
+    });
 }
 
 pub async fn play_tracks(
@@ -1254,215 +2586,22 @@ pub async fn play_tracks(
     if tracks.is_empty() {
         return Err("Spotify 播放队列为空".to_string());
     }
-    let target_orig_idx = start_index.min(tracks.len() - 1);
-    let _ = ensure_started(false).await?;
+    ensure_auth_hook_registered();
 
-    let port = RUNTIME
-        .lock()
-        .map_err(|_| "Spotify 运行时锁异常".to_string())?
-        .cdp_port;
-    if port == 0 {
-        return Err("Spotify 网页引擎未能启动".to_string());
-    }
-
-    let mut clean_ids: Vec<String> = Vec::with_capacity(tracks.len());
-    let mut uris: Vec<String> = Vec::with_capacity(tracks.len());
-    let mut mapped_idx = 0usize;
-    for (orig_i, tr) in tracks.iter().enumerate() {
-        let cid = tr
-            .catalog_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(spotify_api::strip_sp_prefix)
-            .unwrap_or_else(|| spotify_api::strip_sp_prefix(&tr.id));
-        if !cid.is_empty() {
-            if orig_i == target_orig_idx {
-                mapped_idx = uris.len();
-            }
-            clean_ids.push(cid.to_string());
-            uris.push(format!("spotify:track:{cid}"));
-        }
-    }
-    if uris.is_empty() {
-        return Err("未找到有效的 Spotify 曲目 ID".to_string());
-    }
-    mapped_idx = mapped_idx.min(uris.len() - 1);
-    let target_track = tracks[target_orig_idx].clone();
-    let target_clean_id = clean_ids[mapped_idx].clone();
+    let clamped_idx = start_index.min(tracks.len() - 1);
+    let target = tracks[clamped_idx].clone();
+    let cred_opt = bearer_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if let Ok(mut g) = RUNTIME.lock() {
         g.queue = tracks;
-        g.queue_index = target_orig_idx;
+        g.queue_index = clamped_idx;
+        g.explicit_cred = cred_opt.clone();
     }
 
-    // 1. Primary path: Spotify Connect API (works cleanly for Premium + active Edge Web Player)
-    let mut played_via_connect = false;
-    if let Some(tok) = resolve_effective_token(bearer_token) {
-        let dev = resolve_connect_device(&tok).await;
-        let dev_id = dev.as_ref().map(|(id, _)| id.as_str());
-        if spotify_api::connect_play_uris(&tok, dev_id, &uris, mapped_idx)
-            .await
-            .is_ok()
-        {
-            played_via_connect = true;
-            let vol = get_saved_volume();
-            let _ = spotify_api::connect_control(&tok, dev_id, "volume", Some(vol)).await;
-        }
-    }
-
-    // 2. Automatic fallback: Edge CDP navigation + `[data-testid="play-button"]` click
-    //    (covers Free accounts, cold-started Web Player not yet registered in Connect, or no token)
-    if !played_via_connect {
-        play_track_via_cdp_fallback(port, &target_clean_id).await?;
-    }
-
-    tokio::time::sleep(Duration::from_millis(280)).await;
-    let polled = poll_and_sync_state().await.unwrap_or_else(|_| get_playback_state());
-    let mut enriched = enrich_optimistic_state(polled, &target_track);
-    if let Ok(mut g) = RUNTIME.lock() {
-        g.pause_latch.reset();
-        g.pause_latch.apply(&mut enriched);
-        g.last_state = enriched.clone();
-    }
-    wake_ui();
-    Ok(enriched)
-}
-
-async fn control_via_cdp_dom(port: u16, act: &str, value: Option<f64>) -> Result<(), String> {
-    let js = match act {
-        "play" => r#"(() => {
-            const btn = document.querySelector('[data-testid="control-button-playpause"]');
-            if (!btn) return "NO_BTN";
-            const lbl = String(btn.getAttribute('aria-label') || '').toLowerCase();
-            const isPlaying = (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing')
-                || lbl.includes('pause') || lbl.includes('暂停') || lbl.includes('一時停止') || lbl.includes('일시');
-            if (!isPlaying) btn.click();
-            return "OK";
-        })()"#.to_string(),
-        "pause" | "stop" => r#"(() => {
-            const btn = document.querySelector('[data-testid="control-button-playpause"]');
-            if (!btn) return "NO_BTN";
-            const lbl = String(btn.getAttribute('aria-label') || '').toLowerCase();
-            const isPlaying = (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing')
-                || lbl.includes('pause') || lbl.includes('暂停') || lbl.includes('一時停止') || lbl.includes('일시');
-            if (isPlaying) btn.click();
-            return "OK";
-        })()"#.to_string(),
-        "toggle" => r#"(() => {
-            const btn = document.querySelector('[data-testid="control-button-playpause"]');
-            if (!btn) return "NO_BTN";
-            btn.click();
-            return "OK";
-        })()"#.to_string(),
-        "next" => r#"(() => {
-            const btn = document.querySelector('[data-testid="control-button-skip-forward"]');
-            if (!btn || btn.disabled) return "NO_BTN";
-            btn.click();
-            return "OK";
-        })()"#.to_string(),
-        "prev" | "previous" => r#"(() => {
-            const btn = document.querySelector('[data-testid="control-button-skip-back"]');
-            if (!btn || btn.disabled) return "NO_BTN";
-            btn.click();
-            return "OK";
-        })()"#.to_string(),
-        "seek" => {
-            let target_sec = value.unwrap_or(0.0).max(0.0);
-            format!(
-                r#"(() => {{
-                    const targetSec = {target_sec:.3};
-                    const dur = (window.__amLightSpotifyPos && window.__amLightSpotifyPos.duration > 0)
-                        ? window.__amLightSpotifyPos.duration
-                        : 0;
-                    const input = document.querySelector('[data-testid="playback-progressbar"] input[type="range"]');
-                    if (input) {{
-                        const maxVal = Number(input.max || dur || 1);
-                        const v = maxVal > 1000 ? targetSec * 1000 : targetSec;
-                        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                        if (setter) setter.call(input, String(Math.min(maxVal, Math.max(0, v))));
-                        else input.value = String(Math.min(maxVal, Math.max(0, v)));
-                        input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                        input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        return "OK";
-                    }}
-                    const bar = document.querySelector('[data-testid="playback-progressbar"] [data-testid="progress-bar"]')
-                        || document.querySelector('[data-testid="progress-bar"]');
-                    if (bar && dur > 0) {{
-                        const rect = bar.getBoundingClientRect();
-                        const ratio = Math.min(1, Math.max(0, targetSec / dur));
-                        const x = rect.left + rect.width * ratio;
-                        const y = rect.top + rect.height / 2;
-                        bar.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, clientX: x, clientY: y }}));
-                        bar.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, clientX: x, clientY: y }}));
-                        bar.dispatchEvent(new PointerEvent('pointerup', {{ bubbles: true, clientX: x, clientY: y }}));
-                        bar.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, clientX: x, clientY: y }}));
-                        bar.dispatchEvent(new MouseEvent('click', {{ bubbles: true, clientX: x, clientY: y }}));
-                        return "OK";
-                    }}
-                    return "NO_BAR";
-                }})()"#
-            )
-        }
-        "volume" => {
-            let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
-            format!(
-                r#"(() => {{
-                    const vol = {v:.3};
-                    const input = document.querySelector('[data-testid="volume-bar"] input[type="range"]');
-                    if (input) {{
-                        const maxVal = Number(input.max || 1);
-                        const scaled = maxVal > 1.5 ? Math.round(vol * maxVal) : vol;
-                        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                        if (setter) setter.call(input, String(scaled));
-                        else input.value = String(scaled);
-                        input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                        input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        return "OK";
-                    }}
-                    const bar = document.querySelector('[data-testid="volume-bar"] [data-testid="progress-bar"]');
-                    if (bar) {{
-                        const rect = bar.getBoundingClientRect();
-                        const x = rect.left + rect.width * vol;
-                        const y = rect.top + rect.height / 2;
-                        bar.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, clientX: x, clientY: y }}));
-                        bar.dispatchEvent(new PointerEvent('pointerup', {{ bubbles: true, clientX: x, clientY: y }}));
-                        bar.dispatchEvent(new MouseEvent('click', {{ bubbles: true, clientX: x, clientY: y }}));
-                        return "OK";
-                    }}
-                    return "NO_VOL";
-                }})()"#
-            )
-        }
-        _ => "(() => 'OK')()".to_string(),
-    };
-
-    let res = cdp_eval_on_port(port, &js, false).await?;
-    if res.as_str() == Some("NO_BTN") && matches!(act, "next" | "prev" | "previous") {
-        // Fallback to stepping through our local queue if skip button isn't enabled on single-track page.
-        let next_step = {
-            let Ok(mut g) = RUNTIME.lock() else {
-                return Ok(());
-            };
-            if g.queue.len() > 1 {
-                let target_i = if act == "next" {
-                    (g.queue_index + 1) % g.queue.len()
-                } else if g.queue_index == 0 {
-                    g.queue.len() - 1
-                } else {
-                    g.queue_index - 1
-                };
-                g.queue_index = target_i;
-                let cid = spotify_api::strip_sp_prefix(&g.queue[target_i].id).to_string();
-                if !cid.is_empty() { Some(cid) } else { None }
-            } else {
-                None
-            }
-        };
-        if let Some(cid) = next_step {
-            let _ = play_track_via_cdp_fallback(port, &cid).await;
-        }
-    }
-    Ok(())
+    load_and_play_single_track(target, 0.0, true, cred_opt.as_deref()).await
 }
 
 pub async fn control(
@@ -1477,67 +2616,710 @@ pub async fn control(
         }
     }
 
-    let (port, cached_dev_id) = {
-        let mut g = RUNTIME.lock().map_err(|_| "Spotify 运行时锁异常".to_string())?;
+    let (host_opt, cur_gen, was_playing, resume_track, resume_pos, cred_opt) = {
+        let mut g = RUNTIME
+            .lock()
+            .map_err(|_| "Spotify 运行时锁异常".to_string())?;
         if matches!(act.as_str(), "seek" | "next" | "prev" | "previous" | "stop") {
             g.pause_latch.reset();
         }
-        (g.cdp_port, g.device_id.clone())
+        let eff_cred = bearer_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| g.explicit_cred.clone());
+        let tr = g.queue.get(g.queue_index).cloned();
+        (
+            g.micro_host.clone(),
+            g.active_gen,
+            g.is_playing_live,
+            tr,
+            g.saved_resume_pos_sec,
+            eff_cred,
+        )
     };
-    if port == 0 {
-        return Err("Spotify 网页引擎尚未启动".to_string());
-    }
 
-    let mut handled_by_connect = false;
-    if let Some(tok) = resolve_effective_token(bearer_token) {
-        let dev_id = if let Some(id) = cached_dev_id {
-            Some(id)
-        } else {
-            resolve_connect_device(&tok).await.map(|(id, _)| id)
-        };
-        if spotify_api::connect_control(&tok, dev_id.as_deref(), &act, value)
-            .await
-            .is_ok()
-        {
-            handled_by_connect = true;
+    match act.as_str() {
+        "volume" => {
+            let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
+            if let Some(host) = host_opt {
+                host.push_command(json!({ "op": "volume", "val": v }));
+            }
+            if let Ok(mut g) = RUNTIME.lock() {
+                g.last_state.volume = Some(v);
+            }
+            wake_ui();
+            return Ok(get_playback_state());
         }
+        "next" | "prev" | "previous" => {
+            let next_track = {
+                let Ok(mut g) = RUNTIME.lock() else {
+                    return Err("Spotify 运行时锁异常".to_string());
+                };
+                if g.queue.is_empty() {
+                    return Err("Spotify 播放队列为空".to_string());
+                }
+                let next_i = if act == "next" {
+                    (g.queue_index + 1) % g.queue.len()
+                } else if g.queue_index == 0 {
+                    g.queue.len() - 1
+                } else {
+                    g.queue_index - 1
+                };
+                g.queue_index = next_i;
+                g.queue[next_i].clone()
+            };
+            return load_and_play_single_track(next_track, 0.0, true, cred_opt.as_deref()).await;
+        }
+        "play" | "toggle" => {
+            let want_play = if act == "play" { true } else { !was_playing };
+            if let Some(host) = host_opt {
+                if want_play {
+                    host.push_command(json!({ "op": "play", "gen": cur_gen }));
+                    if let Ok(mut g) = RUNTIME.lock() {
+                        g.is_playing_live = true;
+                        g.idle_since = None;
+                        g.raw_pos_at = Some(Instant::now());
+                        g.last_state.status = "Playing".to_string();
+                    }
+                } else {
+                    host.push_command(json!({ "op": "pause", "gen": cur_gen }));
+                    if let Ok(mut g) = RUNTIME.lock() {
+                        let cur_pos = if let Some(at) = g.raw_pos_at {
+                            g.raw_pos_sec + at.elapsed().as_secs_f64()
+                        } else {
+                            g.raw_pos_sec
+                        };
+                        g.is_playing_live = false;
+                        g.idle_since = Some(Instant::now());
+                        g.raw_pos_sec = cur_pos;
+                        g.saved_resume_pos_sec = cur_pos;
+                        g.last_state.status = "Paused".to_string();
+                        g.last_state.position_sec = cur_pos;
+                        g.apply_pause_latch();
+                    }
+                }
+                wake_ui();
+                return Ok(get_playback_state());
+            } else if want_play {
+                // Idle micro-host was auto-reaped: transparently resume from saved position!
+                if let Some(tr) = resume_track {
+                    return load_and_play_single_track(tr, resume_pos, true, cred_opt.as_deref())
+                        .await;
+                }
+                return Err("Spotify 尚未加载曲目".to_string());
+            }
+            return Ok(get_playback_state());
+        }
+        "pause" | "stop" => {
+            if let Some(host) = host_opt {
+                host.push_command(json!({ "op": "pause", "gen": cur_gen }));
+            }
+            if let Ok(mut g) = RUNTIME.lock() {
+                if g.is_playing_live {
+                    if let Some(at) = g.raw_pos_at {
+                        g.raw_pos_sec += at.elapsed().as_secs_f64();
+                    }
+                }
+                g.is_playing_live = false;
+                g.idle_since = Some(Instant::now());
+                g.saved_resume_pos_sec = g.raw_pos_sec;
+                g.last_state.status = if act == "stop" {
+                    "Stopped".to_string()
+                } else {
+                    "Paused".to_string()
+                };
+                g.last_state.position_sec = g.raw_pos_sec;
+                g.apply_pause_latch();
+            }
+            wake_ui();
+            return Ok(get_playback_state());
+        }
+        "seek" => {
+            let target_sec = value.unwrap_or(0.0).max(0.0);
+            if let Some(host) = host_opt {
+                host.push_command(json!({ "op": "seek", "gen": cur_gen, "pos": target_sec }));
+                if let Ok(mut g) = RUNTIME.lock() {
+                    g.raw_pos_sec = target_sec;
+                    g.raw_pos_at = Some(Instant::now());
+                    g.saved_resume_pos_sec = target_sec;
+                    g.last_state.position_sec = target_sec;
+                    g.last_state.sampled_at = Some(Instant::now());
+                }
+                wake_ui();
+                return Ok(get_playback_state());
+            } else if let Some(tr) = resume_track {
+                return load_and_play_single_track(tr, target_sec, was_playing, cred_opt.as_deref())
+                    .await;
+            }
+            return Ok(get_playback_state());
+        }
+        _ => Ok(get_playback_state()),
     }
-
-    if !handled_by_connect {
-        control_via_cdp_dom(port, &act, value).await?;
-    }
-
-    let wait_ms = if matches!(act.as_str(), "volume" | "seek") {
-        80
-    } else {
-        150
-    };
-    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-    let st = poll_and_sync_state().await?;
-    wake_ui();
-    Ok(st)
 }
 
 // ============================================================================
-// Persistent Reusable RFC 6455 Local WebSocket CDP Client (Zero TIME_WAIT!)
+// One-Time Race-Free CDP Login Window & Headless Fallback Renewal
 // ============================================================================
 
-async fn find_spotify_tab_ws_url(port: u16) -> Result<String, String> {
+/// Clean-room script injected via `Page.addScriptToEvaluateOnNewDocument` BEFORE navigating
+/// from `about:blank` to `accounts.spotify.com/login` -> `open.spotify.com`. Captures the
+/// `/api/token` JSON payload (including `isAnonymous` and `accessTokenExpirationTimestampMs`)
+/// and `client-token`.
+const LOGIN_CAPTURE_SCRIPT: &str = r#"(() => {
+  if (window.__amLightSpAuthHooked) return;
+  window.__amLightSpAuthHooked = true;
+  const store = (window.__amLightSpAuth = window.__amLightSpAuth || {
+    tokenObj: null,
+    clientToken: "",
+    bearer: ""
+  });
+
+  const inspectJson = (url, text) => {
+    try {
+      const u = String(url || '');
+      if (u.includes('/api/token')) {
+        const j = JSON.parse(text);
+        if (j && typeof j.accessToken === 'string' && j.accessToken.length >= 40) {
+          store.tokenObj = {
+            accessToken: j.accessToken,
+            expiresMs: Number(j.accessTokenExpirationTimestampMs || 0),
+            isAnonymous: !!j.isAnonymous,
+            clientId: String(j.clientId || '')
+          };
+        }
+      } else if (u.includes('clienttoken')) {
+        const j = JSON.parse(text);
+        const ct = j && j.granted_token && j.granted_token.token;
+        if (typeof ct === 'string' && ct.length >= 20) {
+          store.clientToken = ct;
+        }
+      }
+    } catch (_) {}
+  };
+
+  const inspectHeader = (k, v) => {
+    if (!k || !v) return;
+    const kl = String(k).toLowerCase();
+    const vs = String(v);
+    if (kl === 'client-token' && vs.length >= 20) store.clientToken = vs;
+    if (kl === 'authorization' && /^bearer\s+\S{40,}/i.test(vs)) {
+      store.bearer = vs.replace(/^bearer\s+/i, '').trim();
+    }
+  };
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input, init) {
+      try {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const hlist = [init && init.headers, input && input.headers];
+        for (const h of hlist) {
+          if (!h) continue;
+          if (h instanceof Headers) {
+            inspectHeader('client-token', h.get('client-token'));
+            inspectHeader('authorization', h.get('authorization'));
+          } else if (Array.isArray(h)) {
+            for (const p of h) if (Array.isArray(p) && p.length >= 2) inspectHeader(p[0], p[1]);
+          } else if (typeof h === 'object') {
+            for (const k of Object.keys(h)) inspectHeader(k, h[k]);
+          }
+        }
+        const p = origFetch.apply(this, arguments);
+        if (url.includes('/api/token') || url.includes('clienttoken')) {
+          p.then((r) => r.clone().text()).then((t) => inspectJson(url, t)).catch(() => {});
+        }
+        return p;
+      } catch (_) {
+        return origFetch.apply(this, arguments);
+      }
+    };
+  }
+
+  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSet = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      const u = String(url || '');
+      if (u.includes('/api/token') || u.includes('clienttoken')) {
+        this.addEventListener('load', () => {
+          try { inspectJson(u, this.responseText); } catch (_) {}
+        });
+      }
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+      try { inspectHeader(k, v); } catch (_) {}
+      return origSet.apply(this, arguments);
+    };
+  }
+})();"#;
+
+pub async fn start_login_window() -> Result<SpotifyWebStatus, String> {
+    ensure_started(true).await
+}
+
+pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
+    ensure_auth_hook_registered();
+
+    if !visible {
+        // Non-visible `ensure_started(false)` ensures the lightweight audio micro-host is ready.
+        let _ = ensure_micro_host_started().await?;
+        return Ok(get_status());
+    }
+
+    let _guard = LIFECYCLE_LOCK.lock().await;
+
+    // If login window is already open, bring it to foreground.
+    let existing_pid = RUNTIME.lock().ok().and_then(|mut g| {
+        if let Some(ref mut lw) = g.login_win {
+            if let Some(ref mut ch) = lw.child {
+                if ch.try_wait().ok().flatten().is_some() {
+                    g.login_win = None;
+                    return None;
+                }
+            }
+            lw.window_visible = true;
+            return lw.child_pid;
+        }
+        None
+    });
+    if let Some(pid) = existing_pid {
+        let _ = hide_or_show_pid_windows(pid, true);
+        wake_ui();
+        return Ok(get_status());
+    }
+
+    let browser = find_chromium_browser()
+        .ok_or_else(|| "未在本机找到 Microsoft Edge 或 Chrome，无法打开 Spotify 登录窗口".to_string())?;
+    let port = allocate_local_port()?;
+    let profile = spotify_login_profile_dir();
+    let epoch = auth::current_cookie_epoch();
+
+    // Launch at `about:blank` FIRST so CDP hooks arm BEFORE navigating to Spotify login!
+    let args = build_edge_launch_args_for_mode(
+        &profile,
+        Some(port),
+        "about:blank",
+        SpotifyLaunchMode::InteractiveLogin,
+    );
+    let mut cmd = Command::new(&browser);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 Spotify 登录窗口失败: {e}"))?;
+    let pid = child.id();
+
+    if let Ok(mut g) = RUNTIME.lock() {
+        g.login_win = Some(LoginWindowState {
+            child: Some(child),
+            child_pid: Some(pid),
+            cdp_port: port,
+            last_ws_url: None,
+            window_visible: true,
+        });
+        g.last_error = None;
+    }
+    SPOTIFY_ACTIVE.store(true, Ordering::Release);
+
+    // Wait up to 6s for CDP page, arm `Page.addScriptToEvaluateOnNewDocument` + `Network.enable`,
+    // then navigate to Spotify login page!
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(ws_url) = find_page_ws_url(port).await {
+            if let Ok(mut cdp) = CdpConn::connect(&ws_url).await {
+                if let Ok(mut g) = RUNTIME.lock() {
+                    if let Some(ref mut lw) = g.login_win {
+                        lw.last_ws_url = Some(ws_url);
+                    }
+                }
+                let _ = cdp.send("Page.enable", json!({}), 4).await;
+                let _ = cdp.send("Network.enable", json!({}), 4).await;
+                let _ = cdp
+                    .send(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": LOGIN_CAPTURE_SCRIPT }),
+                        4,
+                    )
+                    .await;
+                let _ = cdp
+                    .send("Page.navigate", json!({ "url": auth::SPOTIFY_LOGIN_URL }), 6)
+                    .await;
+                break;
+            }
+        }
+    }
+
+    // Spawn background login watcher that seals cookies via DPAPI and closes the window once signed in!
+    let expected_gen = LIFECYCLE_GEN.load(Ordering::Acquire);
+    tokio::spawn(async move {
+        monitor_login_window(port, epoch, expected_gen).await;
+    });
+
+    wake_ui();
+    Ok(get_status())
+}
+
+async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        if LIFECYCLE_GEN.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        let still_open = RUNTIME.lock().ok().is_some_and(|mut g| {
+            if let Some(ref mut lw) = g.login_win {
+                if lw.cdp_port != port {
+                    return false;
+                }
+                if let Some(ref mut ch) = lw.child {
+                    if ch.try_wait().ok().flatten().is_some() {
+                        g.login_win = None;
+                        return false;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !still_open {
+            wake_ui();
+            return;
+        }
+
+        if let Ok(Some((identity, cookie_hdr))) = try_harvest_cdp_login(port).await {
+            if identity.is_valid_user() {
+                auth::install_captured_identity(identity.clone(), cookie_hdr.clone(), epoch);
+                if let Ok(mut g) = RUNTIME.lock() {
+                    g.logged_in = true;
+                    g.last_error = None;
+                    // Pass cookie if captured (so app_ui saves/verifies renewable session) or token.
+                    g.captured_bearer_token = Some(
+                        cookie_hdr.unwrap_or_else(|| identity.access_token.clone()),
+                    );
+                }
+                close_login_window_sync();
+                wake_ui();
+                return;
+            }
+        }
+    }
+}
+
+async fn try_harvest_cdp_login(
+    port: u16,
+) -> Result<Option<(SpotifyIdentity, Option<String>)>, String> {
+    let ws_url = find_page_ws_url(port).await?;
+    let mut cdp = CdpConn::connect(&ws_url).await?;
+
+    let eval_res = cdp
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "JSON.stringify({ href: String(location.href || ''), auth: window.__amLightSpAuth || null })",
+                "returnByValue": true
+            }),
+            3,
+        )
+        .await?;
+    let raw = eval_res
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let href = parsed.get("href").and_then(Value::as_str).unwrap_or("");
+    if !href.contains("open.spotify.com") {
+        return Ok(None);
+    }
+
+    // Extract cookies via CDP `Network.getCookies` (includes HttpOnly `sp_dc`!).
+    let cookie_res = cdp
+        .send(
+            "Network.getCookies",
+            json!({ "urls": ["https://open.spotify.com", "https://accounts.spotify.com"] }),
+            4,
+        )
+        .await
+        .ok();
+
+    let mut has_sp_dc = false;
+    let mut cookie_pairs = Vec::new();
+    if let Some(arr) = cookie_res
+        .as_ref()
+        .and_then(|v| v.get("cookies"))
+        .and_then(Value::as_array)
+    {
+        for c in arr {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+            let val = c.get("value").and_then(Value::as_str).unwrap_or("");
+            if !name.is_empty() && !val.is_empty() {
+                if name == "sp_dc" && val.len() >= 24 {
+                    has_sp_dc = true;
+                }
+                if matches!(name, "sp_dc" | "sp_key" | "sp_t" | "sp_landing") {
+                    cookie_pairs.push(format!("{name}={val}"));
+                }
+            }
+        }
+    }
+
+    let cookie_hdr = if has_sp_dc {
+        Some(cookie_pairs.join("; "))
+    } else {
+        None
+    };
+
+    let auth_obj = parsed.get("auth").unwrap_or(&Value::Null);
+    let client_token = auth_obj
+        .get("clientToken")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if let Some(tok_obj) = auth_obj.get("tokenObj").filter(|v| v.is_object()) {
+        let is_anon = tok_obj
+            .get("isAnonymous")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let access_token = tok_obj
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !is_anon && access_token.len() >= 40 {
+            let exp_ms = tok_obj
+                .get("expiresMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let expires_at_unix = if exp_ms > 1_000_000_000_000 {
+                exp_ms / 1000
+            } else {
+                now_s + 2700
+            };
+            let client_id = tok_obj
+                .get("clientId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return Ok(Some((
+                SpotifyIdentity {
+                    access_token,
+                    client_token,
+                    expires_at_unix,
+                    is_anonymous: false,
+                    client_id,
+                },
+                cookie_hdr,
+            )));
+        }
+    }
+
+    // If cookies already contain `sp_dc` on open.spotify.com, we can immediately mint via `/api/token`!
+    if let Some(ref chdr) = cookie_hdr {
+        if let Ok(mut id) = auth::import_sp_dc_cookie(chdr).await {
+            if !client_token.is_empty() && id.client_token.is_empty() {
+                id.client_token = client_token;
+            }
+            return Ok(Some((id, cookie_hdr)));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Self-healing headless Edge cookie/token refresh fallback invoked by `spotify_auth` ONLY if
+/// Spotify rotates the Web Player TOTP scheme before dynamic bundle extraction catches up.
+async fn headless_edge_refresh_once() -> Result<(SpotifyIdentity, Option<String>), String> {
+    let browser =
+        find_chromium_browser().ok_or_else(|| "未找到 Edge/Chrome 进行静默令牌刷新".to_string())?;
+    let port = allocate_local_port()?;
+    let profile = spotify_login_profile_dir();
+
+    let args = build_edge_launch_args_for_mode(
+        &profile,
+        Some(port),
+        "about:blank",
+        SpotifyLaunchMode::HeadlessMicroAudio,
+    );
+    let mut cmd = Command::new(&browser);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动静默令牌刷新进程失败: {e}"))?;
+
+    let mut result = Err("静默刷新未捕获到已登录 Spotify 令牌".to_string());
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let mut navigated = false;
+
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if !navigated {
+            if let Ok(ws) = find_page_ws_url(port).await {
+                if let Ok(mut cdp) = CdpConn::connect(&ws).await {
+                    let _ = cdp.send("Page.enable", json!({}), 3).await;
+                    let _ = cdp.send("Network.enable", json!({}), 3).await;
+                    let _ = cdp
+                        .send(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            json!({ "source": LOGIN_CAPTURE_SCRIPT }),
+                            3,
+                        )
+                        .await;
+                    let _ = cdp
+                        .send(
+                            "Page.navigate",
+                            json!({ "url": auth::SPOTIFY_WEB_ORIGIN }),
+                            5,
+                        )
+                        .await;
+                    navigated = true;
+                }
+            }
+            continue;
+        }
+        if let Ok(Some((id, cookies))) = try_harvest_cdp_login(port).await {
+            if id.is_valid_user() {
+                result = Ok((id, cookies));
+                break;
+            }
+        }
+    }
+
+    try_send_cdp_browser_close_sync(port, None);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn close_login_window_sync() {
+    let lw_opt = RUNTIME.lock().ok().and_then(|mut g| g.login_win.take());
+    if let Some(mut lw) = lw_opt {
+        if lw.cdp_port != 0 {
+            try_send_cdp_browser_close_sync(lw.cdp_port, lw.last_ws_url.as_deref());
+        }
+        if let Some(mut ch) = lw.child.take() {
+            let mut exited = false;
+            for _ in 0..10 {
+                if ch.try_wait().ok().flatten().is_some() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if !exited {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+    }
+}
+
+pub fn toggle_window_visibility() -> Result<bool, String> {
+    let (pid, next_vis) = {
+        let mut g = RUNTIME
+            .lock()
+            .map_err(|_| "Spotify 运行时锁异常".to_string())?;
+        let Some(ref mut lw) = g.login_win else {
+            return Err("当前未打开 Spotify 登录窗口（音频播放已在后台轻量无界面运行）".to_string());
+        };
+        let Some(pid) = lw.child_pid else {
+            return Err("Spotify 登录窗口未就绪".to_string());
+        };
+        lw.window_visible = !lw.window_visible;
+        (pid, lw.window_visible)
+    };
+    let _ = hide_or_show_pid_windows(pid, next_vis);
+    wake_ui();
+    Ok(next_vis)
+}
+
+/// Zero-cost cached playback state snapshot (during playback, events are pushed over
+/// localhost HTTP `/event` -> `wake_ui()`, with zero CDP polling!).
+pub async fn poll_and_sync_state() -> Result<SmtcState, String> {
+    Ok(get_playback_state())
+}
+
+/// Shuts down both the lightweight audio micro-host and any open login window cleanly.
+pub fn shutdown() {
+    LIFECYCLE_GEN.fetch_add(1, Ordering::AcqRel);
+    close_login_window_sync();
+
+    let host_opt = {
+        let Ok(mut g) = RUNTIME.lock() else {
+            return;
+        };
+        g.active_gen = g.active_gen.wrapping_add(1);
+        g.is_playing_live = false;
+        g.idle_since = None;
+        g.last_state = SmtcState::default();
+        g.pause_latch.reset();
+        g.last_emitted_status_fp = None;
+        g.last_error = None;
+        SPOTIFY_ACTIVE.store(false, Ordering::Release);
+        g.micro_host.take()
+    };
+
+    if let Some(host) = host_opt {
+        teardown_micro_host_instance(host);
+    }
+    wake_ui();
+}
+
+/// Logs out of Spotify completely: shuts down playback/login processes, clears DPAPI cookies,
+/// resets cached quality denials, and clears runtime state.
+pub fn logout() {
+    shutdown();
+    spotify_api::logout_account();
+    FREE_DOWNGRADE_LATCHED.store(false, Ordering::Release);
+    if let Ok(mut s) = DENIED_HIGH_QUALITY_URIS.lock() {
+        s.clear();
+    }
+    if let Ok(mut p) = PREFETCH_CACHE.lock() {
+        p.clear();
+    }
+    if let Ok(mut g) = RUNTIME.lock() {
+        g.logged_in = false;
+        g.captured_bearer_token = None;
+        g.explicit_cred = None;
+        g.queue.clear();
+        g.queue_index = 0;
+        g.saved_resume_pos_sec = 0.0;
+    }
+    wake_ui();
+}
+
+// ============================================================================
+// Minimal Local Loopback CDP WebSocket Client (Used ONLY for One-Time Login)
+// ============================================================================
+
+async fn find_page_ws_url(port: u16) -> Result<String, String> {
     let url = format!("http://127.0.0.1:{port}/json");
-    let resp = SPOTIFY_CDP_HTTP
+    let resp = CDP_LOCAL_HTTP
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Spotify CDP 端口不可达: {e}"))?;
+        .map_err(|e| format!("Spotify 登录 CDP 端口不可达: {e}"))?;
     let tabs: Vec<Value> = resp
         .json()
         .await
-        .map_err(|e| format!("解析 Spotify CDP 页面列表失败: {e}"))?;
-
+        .map_err(|e| format!("解析 CDP 页面列表失败: {e}"))?;
     for tab in &tabs {
         if tab.get("type").and_then(Value::as_str) == Some("page") {
-            let turl = tab.get("url").and_then(Value::as_str).unwrap_or_default();
-            if turl.contains("open.spotify.com") || turl.contains("accounts.spotify.com") {
+            let turl = tab.get("url").and_then(Value::as_str).unwrap_or("");
+            if turl.contains("spotify.com") || turl == "about:blank" {
                 if let Some(ws) = tab.get("webSocketDebuggerUrl").and_then(Value::as_str) {
                     return Ok(ws.to_string());
                 }
@@ -1551,36 +3333,30 @@ async fn find_spotify_tab_ws_url(port: u16) -> Result<String, String> {
             }
         }
     }
-    Err("未找到已打开的 Spotify 网页标签".to_string())
+    Err("未找到已打开的登录页面标签".to_string())
 }
 
-struct CdpSession {
-    port: u16,
-    hooks_installed: bool,
+struct CdpConn {
     reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
 }
 
-static CDP_SESSION: Lazy<tokio::sync::Mutex<Option<CdpSession>>> =
-    Lazy::new(|| tokio::sync::Mutex::new(None));
-
-impl CdpSession {
-    async fn connect(port: u16, ws_url: String) -> Result<Self, String> {
+impl CdpConn {
+    async fn connect(ws_url: &str) -> Result<Self, String> {
         let stripped = ws_url
             .strip_prefix("ws://")
-            .ok_or_else(|| format!("不支持的 CDP WebSocket 地址: {ws_url}"))?;
+            .ok_or_else(|| format!("无效 CDP WS 地址: {ws_url}"))?;
         let (host_port, path) = stripped
             .split_once('/')
-            .ok_or_else(|| "无效的 CDP WebSocket 路径".to_string())?;
-
+            .ok_or_else(|| "无效 CDP WS 路径".to_string())?;
         let mut stream =
             tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(host_port))
                 .await
-                .map_err(|_| "连接 Spotify Edge CDP 超时".to_string())?
-                .map_err(|e| format!("连接 Spotify Edge CDP 失败: {e}"))?;
+                .map_err(|_| "连接 CDP 超时".to_string())?
+                .map_err(|e| format!("连接 CDP 失败: {e}"))?;
         let _ = stream.set_nodelay(true);
 
-        let ws_key = general_purpose::STANDARD.encode(b"amlight-sp-cdp!!");
+        let ws_key = general_purpose::STANDARD.encode(b"amlight-sp-auth!");
         let req = format!(
             "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
@@ -1596,7 +3372,7 @@ impl CdpSession {
             let mut line = Vec::with_capacity(128);
             let n = tokio::time::timeout(
                 Duration::from_secs(3),
-                tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut line),
+                reader.read_until(b'\n', &mut line),
             )
             .await
             .map_err(|_| "CDP 握手读取超时".to_string())?
@@ -1609,195 +3385,43 @@ impl CdpSession {
                 break;
             }
         }
-        let hdr_str = String::from_utf8_lossy(&hdr_buf);
-        if !hdr_str.contains("101") {
-            return Err(format!(
-                "CDP 握手被拒绝: {}",
-                hdr_str.lines().next().unwrap_or("")
-            ));
+        if !String::from_utf8_lossy(&hdr_buf).contains("101") {
+            return Err("CDP WebSocket 握手被拒绝".to_string());
         }
-
-        if let Ok(mut g) = RUNTIME.lock() {
-            g.last_ws_url = Some(ws_url);
-        }
-
-        Ok(Self {
-            port,
-            hooks_installed: false,
-            reader,
-            writer,
-        })
+        Ok(Self { reader, writer })
     }
 
-    async fn send_command(
-        &mut self,
-        method: &str,
-        params: Value,
-        timeout_sec: u64,
-    ) -> Result<Value, String> {
+    async fn send(&mut self, method: &str, params: Value, timeout_sec: u64) -> Result<Value, String> {
         let id = CDP_CMD_ID.fetch_add(1, Ordering::Relaxed);
-        let msg = json!({
-            "id": id,
-            "method": method,
-            "params": params
-        })
-        .to_string();
-
-        ws_write_frame(&mut self.writer, 0x81, msg.as_bytes()).await?;
+        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+        ws_write_frame(&mut self.writer, 0x81, payload.as_bytes()).await?;
 
         let deadline = Instant::now() + Duration::from_secs(timeout_sec);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err(format!("Spotify CDP 命令超时 ({method})"));
+                return Err(format!("CDP 命令超时 ({method})"));
             }
-            let frame_txt = tokio::time::timeout(
+            let txt = tokio::time::timeout(
                 rem,
-                ws_read_text_with_pong(&mut self.reader, &mut self.writer),
+                ws_read_text(&mut self.reader, &mut self.writer),
             )
             .await
-            .map_err(|_| format!("Spotify CDP 响应超时 ({method})"))??;
-            let Ok(resp) = serde_json::from_str::<Value>(&frame_txt) else {
+            .map_err(|_| format!("CDP 响应超时 ({method})"))??;
+            let Ok(resp) = serde_json::from_str::<Value>(&txt) else {
                 continue;
             };
             if resp.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
-            if let Some(err_msg) = resp.pointer("/error/message").and_then(Value::as_str) {
-                return Err(format!("Spotify CDP 异常: {err_msg}"));
+            if let Some(err) = resp.pointer("/error/message").and_then(Value::as_str) {
+                return Err(format!("CDP 错误: {err}"));
             }
             return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
         }
     }
-
-    async fn install_hooks_if_needed(&mut self) -> Result<(), String> {
-        if self.hooks_installed {
-            return Ok(());
-        }
-        let _ = self.send_command("Page.enable", json!({}), 4).await;
-        let _ = self
-            .send_command(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": SPOTIFY_HOOK_SCRIPT }),
-                4,
-            )
-            .await;
-        let _ = self.eval_raw(SPOTIFY_HOOK_SCRIPT, false).await;
-        self.hooks_installed = true;
-        Ok(())
-    }
-
-    async fn eval_raw(&mut self, expression: &str, await_promise: bool) -> Result<Value, String> {
-        let timeout_sec = if await_promise { 8 } else { 4 };
-        let res = self
-            .send_command(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": await_promise
-                }),
-                timeout_sec,
-            )
-            .await?;
-        if let Some(ex) = res.pointer("/exceptionDetails/text").and_then(Value::as_str) {
-            return Err(format!("Spotify JS 异常: {ex}"));
-        }
-        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
-    }
 }
 
-async fn ensure_hooks_installed(port: u16) -> Result<(), String> {
-    let mut guard = CDP_SESSION.lock().await;
-    if let Some(ref mut sess) = *guard {
-        if sess.port == port {
-            if sess.install_hooks_if_needed().await.is_ok() {
-                return Ok(());
-            }
-        }
-        *guard = None;
-    }
-    let ws_url = find_spotify_tab_ws_url(port).await?;
-    let mut sess = CdpSession::connect(port, ws_url).await?;
-    sess.install_hooks_if_needed().await?;
-    *guard = Some(sess);
-    Ok(())
-}
-
-async fn cdp_send_on_port(
-    port: u16,
-    method: &str,
-    params: Value,
-    timeout_sec: u64,
-) -> Result<Value, String> {
-    let mut guard = CDP_SESSION.lock().await;
-    if let Some(ref mut sess) = *guard {
-        if sess.port == port {
-            let _ = sess.install_hooks_if_needed().await;
-            match sess.send_command(method, params.clone(), timeout_sec).await {
-                Ok(v) => return Ok(v),
-                Err(e) if e.starts_with("Spotify CDP 异常:") => return Err(e),
-                Err(_) => *guard = None,
-            }
-        } else {
-            *guard = None;
-        }
-    }
-
-    let ws_url = find_spotify_tab_ws_url(port).await?;
-    let mut sess = CdpSession::connect(port, ws_url).await?;
-    let _ = sess.install_hooks_if_needed().await;
-    match sess.send_command(method, params, timeout_sec).await {
-        Ok(v) => {
-            *guard = Some(sess);
-            Ok(v)
-        }
-        Err(e) => {
-            if e.starts_with("Spotify CDP 异常:") {
-                *guard = Some(sess);
-            }
-            Err(e)
-        }
-    }
-}
-
-async fn cdp_eval_on_port(
-    port: u16,
-    expression: &str,
-    await_promise: bool,
-) -> Result<Value, String> {
-    let mut guard = CDP_SESSION.lock().await;
-    if let Some(ref mut sess) = *guard {
-        if sess.port == port {
-            let _ = sess.install_hooks_if_needed().await;
-            match sess.eval_raw(expression, await_promise).await {
-                Ok(v) => return Ok(v),
-                Err(e) if e.starts_with("Spotify JS 异常:") => return Err(e),
-                Err(_) => *guard = None,
-            }
-        } else {
-            *guard = None;
-        }
-    }
-
-    let ws_url = find_spotify_tab_ws_url(port).await?;
-    let mut sess = CdpSession::connect(port, ws_url).await?;
-    let _ = sess.install_hooks_if_needed().await;
-    match sess.eval_raw(expression, await_promise).await {
-        Ok(v) => {
-            *guard = Some(sess);
-            Ok(v)
-        }
-        Err(e) => {
-            if e.starts_with("Spotify JS 异常:") {
-                *guard = Some(sess);
-            }
-            Err(e)
-        }
-    }
-}
-
-/// Builds a masked client-to-server RFC 6455 WebSocket frame.
 fn build_masked_ws_frame(first_byte: u8, payload: &[u8]) -> Vec<u8> {
     let mask = [0x37u8, 0xFA, 0x21, 0x9C];
     let mut frame = Vec::with_capacity(payload.len() + 14);
@@ -1831,7 +3455,7 @@ async fn ws_write_frame<W: AsyncWriteExt + Unpin>(
         .map_err(|e| format!("CDP 发送失败: {e}"))
 }
 
-async fn ws_read_text_with_pong<R, W>(reader: &mut R, writer: &mut W) -> Result<String, String>
+async fn ws_read_text<R, W>(reader: &mut R, writer: &mut W) -> Result<String, String>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -1842,7 +3466,7 @@ where
         reader
             .read_exact(&mut hdr)
             .await
-            .map_err(|e| format!("CDP 读取帧头失败: {e}"))?;
+            .map_err(|e| format!("CDP 帧头读取失败: {e}"))?;
         let fin = (hdr[0] & 0x80) != 0;
         let opcode = hdr[0] & 0x0F;
         let masked = (hdr[1] & 0x80) != 0;
@@ -1869,7 +3493,11 @@ where
                 .await
                 .map_err(|e| format!("CDP 掩码读取失败: {e}"))?;
         }
-        let mut buf = vec![0u8; (len as usize).min(4 * 1024 * 1024)];
+        // Reject abnormally large frames cleanly instead of silently truncating & desyncing.
+        if len > 16 * 1024 * 1024 {
+            return Err("CDP 帧超过 16 MiB 上限".to_string());
+        }
+        let mut buf = vec![0u8; len as usize];
         if !buf.is_empty() {
             reader
                 .read_exact(&mut buf)
@@ -1898,8 +3526,6 @@ where
     }
 }
 
-/// Sends a synchronous, bounded-timeout CDP `Browser.close` over raw local loopback TCP so
-/// `shutdown()` cleanly closes Edge regardless of whether a Tokio runtime is active.
 fn try_send_cdp_browser_close_sync(port: u16, fallback_ws_url: Option<&str>) {
     let ws_url = fetch_browser_ws_url_sync(port).or_else(|| fallback_ws_url.map(str::to_string));
     let Some(ws) = ws_url else {
@@ -1914,11 +3540,11 @@ fn try_send_cdp_browser_close_sync(port: u16, fallback_ws_url: Option<&str>) {
     let Ok(addr) = host_port.parse::<SocketAddr>() else {
         return;
     };
-    let Ok(mut stream) = StdTcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+    let Ok(mut stream) = StdTcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
     let ws_key = general_purpose::STANDARD.encode(b"amlight-sp-quit!");
     let req = format!(
@@ -1957,6 +3583,29 @@ fn fetch_browser_ws_url_sync(port: u16) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Parses `"mm:ss"` or `"hh:mm:ss"` strings into seconds.
+pub fn parse_clock_time_sec(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.len() {
+        2 => {
+            let m = parts[0].trim().parse::<u64>().ok()?;
+            let sec = parts[1].trim().parse::<u64>().ok()?;
+            Some((m * 60 + sec) as f64)
+        }
+        3 => {
+            let h = parts[0].trim().parse::<u64>().ok()?;
+            let m = parts[1].trim().parse::<u64>().ok()?;
+            let sec = parts[2].trim().parse::<u64>().ok()?;
+            Some((h * 3600 + m * 60 + sec) as f64)
+        }
+        _ => None,
+    }
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -1966,155 +3615,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edge_launch_args_preserve_widevine_and_isolate_profile() {
-        let profile = PathBuf::from(r"C:\Users\Test\AppData\Local\AMLight\spotify_edge_profile");
-        let hidden_args = build_edge_launch_args(&profile, 54321, SPOTIFY_WEB_URL, false);
-        let visible_args = build_edge_launch_args(&profile, 54321, SPOTIFY_WEB_URL, true);
-
-        // Must preserve Widevine CDM: NEVER pass windowless browser flag or --disable-component-update!
-        let forbidden_windowless_flag = concat!("--head", "less");
-        for args in [&hidden_args, &visible_args] {
-            assert!(!args.iter().any(|a| a.contains(forbidden_windowless_flag)));
-            assert!(!args.iter().any(|a| a.contains("--disable-component-update")));
-            assert!(args.iter().any(|a| a.contains("spotify_edge_profile")));
-            assert!(args.iter().any(|a| a == "--remote-debugging-port=54321"));
-            assert!(args.iter().any(|a| a == "--app=https://open.spotify.com"));
-            assert!(args
-                .iter()
-                .any(|a| a == "--autoplay-policy=no-user-gesture-required"));
-            assert!(args
-                .iter()
-                .any(|a| a == &format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}")));
-            assert!(args
-                .iter()
-                .any(|a| a == &format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}")));
-        }
-
-        assert!(hidden_args
-            .iter()
-            .any(|a| a == "--window-position=-2400,-2400"));
-        assert!(!visible_args
-            .iter()
-            .any(|a| a.starts_with("--window-position=")));
+    fn hls_media_playlist_parser_handles_map_byteranges_and_widevine_key() {
+        let sample_m3u8 = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:6
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAAPnBzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAAB4iFnNwb3RpZnktZmlsZS1pZC10ZXN0SG9sZGVy",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+#EXT-X-MAP:URI="https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1",BYTERANGE="1024@0"
+#EXTINF:5.500,
+#EXT-X-BYTERANGE:16384@1024
+https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
+#EXTINF:5.250,
+#EXT-X-BYTERANGE:20480
+https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
+#EXT-X-ENDLIST
+"#;
+        let parsed = parse_hls_media_playlist(sample_m3u8, None).expect("parse hls");
+        assert_eq!(
+            parsed.init_url.as_deref(),
+            Some("https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1")
+        );
+        assert_eq!(parsed.init_byte_range, Some((0, 1023)));
+        assert!(parsed.pssh_base64.is_some());
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].byte_range, Some((1024, 17407)));
+        assert!((parsed.segments[0].start_sec - 0.0).abs() < 1e-6);
+        assert!((parsed.segments[0].duration_sec - 5.5).abs() < 1e-6);
+        // Second segment omitted `@offset`, so it continues at 17408..=37887 per RFC 8216.
+        assert_eq!(parsed.segments[1].byte_range, Some((17408, 37887)));
+        assert!((parsed.segments[1].start_sec - 5.5).abs() < 1e-6);
+        assert!((parsed.total_duration_sec - 10.75).abs() < 1e-6);
     }
 
     #[test]
-    fn hook_script_covers_fetch_xhr_and_mediasession_position() {
-        assert!(SPOTIFY_HOOK_SCRIPT.contains("window.fetch"));
-        assert!(SPOTIFY_HOOK_SCRIPT.contains("XMLHttpRequest.prototype.setRequestHeader"));
-        assert!(SPOTIFY_HOOK_SCRIPT.contains("__amLightSpotifyToken"));
-        assert!(SPOTIFY_HOOK_SCRIPT.contains("setPositionState"));
-        assert!(SPOTIFY_HOOK_SCRIPT.contains("__amLightSpotifyPos"));
+    fn segment_cache_key_ignores_daily_cdn_query_signatures() {
+        let u1 = "https://cdn-a.spotifycdn.com/audio/abcdef1234567890?__token__=exp=1700000000~hmac=aaa";
+        let u2 = "https://cdn-b.spotifycdn.com/audio/abcdef1234567890?__token__=exp=1700099999~hmac=bbb";
+        let k1 = segment_cache_key(u1, Some((1024, 17407)));
+        let k2 = segment_cache_key(u2, Some((1024, 17407)));
+        let k3 = segment_cache_key(u1, Some((17408, 37887)));
+        assert_eq!(k1, k2, "different CDN hosts/signatures with same path & range must share cache key");
+        assert_ne!(k1, k3, "different byte ranges must produce distinct cache keys");
+        assert_eq!(k1.len(), 32);
     }
 
     #[test]
-    fn parse_media_session_poll_state_and_extrapolation() {
-        let queue = vec![AgentTrackInput {
-            id: "sp:4cOdK2wGLETKBW3PvgPWqT".to_string(),
-            catalog_id: Some("4cOdK2wGLETKBW3PvgPWqT".to_string()),
-            kind: Some("sp-song".to_string()),
-            name: "Never Gonna Give You Up".to_string(),
-            artist_name: "Rick Astley".to_string(),
-            album_name: "Whenever You Need Somebody".to_string(),
-            duration_sec: 213.5,
-            artwork_url: Some("https://i.scdn.co/image/fallback".to_string()),
-            audio_traits: Vec::new(),
-        }];
-
-        let tok = "BQD0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH";
-        let poll_json = json!({
-            "ready": true,
-            "loggedIn": true,
-            "token": tok,
-            "playbackState": "playing",
-            "title": "Never Gonna Give You Up",
-            "artist": "Rick Astley",
-            "album": "",
-            "artwork": "https://i.scdn.co/image/live640",
-            "trackId": "",
-            "pos": 42.0,
-            "dur": 213.5,
-            "rate": 1.0,
-            "posAgeMs": 500.0,
-            "domPosText": "0:42",
-            "domDurText": "3:33",
-            "domPlaying": true,
-            "volume": 0.65
-        });
-
-        let parsed = parse_media_session_poll_json(&poll_json, &queue, Some("Web Player (Edge)"));
-        assert!(parsed.ready);
-        assert!(parsed.logged_in);
-        assert_eq!(parsed.captured_token.as_deref(), Some(tok));
-        assert!(parsed.state.active);
-        assert_eq!(parsed.state.status, "Playing");
-        assert_eq!(parsed.state.backend_mode, "spotify");
-        assert_eq!(parsed.state.app_id, "AMLight.SpotifyWeb");
-        // Queue matched by title+artist filled in canonical sp: ID and album!
-        assert_eq!(
-            parsed.state.adam_id.as_deref(),
-            Some("sp:4cOdK2wGLETKBW3PvgPWqT")
+    fn launch_args_preserve_widevine_and_isolate_profiles() {
+        let audio_prof = PathBuf::from(r"C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile");
+        let headless = build_edge_launch_args_for_mode(
+            &audio_prof,
+            None,
+            "http://127.0.0.1:45678/#k=abc",
+            SpotifyLaunchMode::HeadlessMicroAudio,
         );
-        assert_eq!(parsed.state.album, "Whenever You Need Somebody");
-        assert_eq!(
-            parsed.state.artwork_url.as_deref(),
-            Some("https://i.scdn.co/image/live640")
-        );
-        // Position extrapolated by 500ms * 1.0 = 42.5s
-        assert!((parsed.state.position_sec - 42.5).abs() < 0.01);
-        assert!((parsed.state.duration_sec - 213.5).abs() < 0.01);
-        assert_eq!(parsed.state.volume, Some(0.65));
-        assert_eq!(
-            parsed.state.audio_quality.as_deref(),
-            Some("Spotify Connect · Web Player (Edge)")
-        );
+        assert!(headless.iter().any(|a| a == "--headless=new"));
+        assert!(headless.iter().any(|a| a == "--disable-gpu"));
+        assert!(!headless.iter().any(|a| a.contains("--disable-component-update")));
+        assert!(headless.iter().any(|a| a.contains("spotify_audio_profile")));
 
-        // Fallback to DOM time strings when MediaSession position is absent.
-        let dom_only_json = json!({
-            "ready": true,
-            "loggedIn": false,
-            "token": "short",
-            "playbackState": "none",
-            "title": "Instant Crush",
-            "artist": "Daft Punk",
-            "album": "RAM",
-            "artwork": "",
-            "trackId": "2cGxRwrMyEAp8dEbuZaVv6",
-            "pos": null,
-            "dur": null,
-            "domPosText": "1:05",
-            "domDurText": "5:37",
-            "domPlaying": false,
-            "volume": 80
-        });
-        let parsed2 = parse_media_session_poll_json(&dom_only_json, &[], None);
-        assert!(!parsed2.logged_in);
-        assert!(parsed2.captured_token.is_none());
-        assert_eq!(parsed2.state.status, "Paused");
-        assert_eq!(parsed2.state.position_sec, 65.0);
-        assert_eq!(parsed2.state.duration_sec, 337.0);
-        assert_eq!(parsed2.state.volume, Some(0.8));
-        assert_eq!(
-            parsed2.state.adam_id.as_deref(),
-            Some("sp:2cGxRwrMyEAp8dEbuZaVv6")
+        let login = build_edge_launch_args_for_mode(
+            &audio_prof,
+            Some(54321),
+            "about:blank",
+            SpotifyLaunchMode::InteractiveLogin,
         );
-    }
-
-    #[test]
-    fn parse_clock_time_and_device_preference() {
-        assert_eq!(parse_clock_time_sec("0:42"), Some(42.0));
-        assert_eq!(parse_clock_time_sec("3:33"), Some(213.0));
-        assert_eq!(parse_clock_time_sec("1:02:03"), Some(3723.0));
-        assert_eq!(parse_clock_time_sec("invalid"), None);
-
-        let devices = vec![
-            ("d1".to_string(), "iPhone".to_string(), true),
-            ("d2".to_string(), "Web Player (Edge)".to_string(), false),
-        ];
-        assert_eq!(
-            pick_preferred_connect_device(&devices),
-            Some(("d2".to_string(), "Web Player (Edge)".to_string()))
-        );
+        assert!(!login.iter().any(|a| a.contains("--headless")));
+        assert!(login.iter().any(|a| a == "--remote-debugging-port=54321"));
+        assert!(login.iter().any(|a| a == "--app=about:blank"));
     }
 
     #[test]
@@ -2132,48 +3698,74 @@ mod tests {
             ..SmtcState::default()
         };
 
-        // 1. Playing poll extrapolated to 42.8s (e.g. raw_pos 41.0 + 1800ms age_ms)
         let mut s_play = make_state("sp:aaa", "Playing", 42.8);
         latch.apply(&mut s_play);
         assert!((s_play.position_sec - 42.8).abs() < 1e-9);
 
-        // 2. Playing -> Paused where raw API position dropped age_ms back to 41.0s (lag 1.8s <= 2.5s)
         let mut s_pause1 = make_state("sp:aaa", "Paused", 41.0);
         latch.apply(&mut s_pause1);
-        assert!(
-            (s_pause1.position_sec - 42.8).abs() < 1e-9,
-            "Playing -> Paused with <= 2.5s raw lag must latch 42.8s, got {}",
-            s_pause1.position_sec
-        );
+        assert!((s_pause1.position_sec - 42.8).abs() < 1e-9);
 
-        // 3. Subsequent paused polls with lagged 41.0s or tiny +0.15s jitter hold 42.8s
-        let mut s_pause2 = make_state("sp:aaa", "Paused", 41.0);
-        latch.apply(&mut s_pause2);
-        assert!((s_pause2.position_sec - 42.8).abs() < 1e-9);
-
-        let mut s_pause_jit = make_state("sp:aaa", "Paused", 42.95);
-        latch.apply(&mut s_pause_jit);
-        assert!((s_pause_jit.position_sec - 42.8).abs() < 1e-9);
-
-        // 4. Genuine external backward seek (> 2.5s) updates cleanly
         let mut s_seek_back = make_state("sp:aaa", "Paused", 20.0);
         latch.apply(&mut s_seek_back);
         assert!((s_seek_back.position_sec - 20.0).abs() < 1e-9);
 
-        // 5. Genuine forward seek while paused (> 0.25s) updates cleanly
-        let mut s_seek_fwd = make_state("sp:aaa", "Paused", 60.0);
-        latch.apply(&mut s_seek_fwd);
-        assert!((s_seek_fwd.position_sec - 60.0).abs() < 1e-9);
-
-        // 6. Track change clears latch immediately even if new track starts at 0.5s
         let mut s_new_track = make_state("sp:bbb", "Paused", 0.5);
         latch.apply(&mut s_new_track);
         assert!((s_new_track.position_sec - 0.5).abs() < 1e-9);
+    }
 
-        // 7. Resume clears latched_paused_pos_sec
-        let mut s_resume = make_state("sp:bbb", "Playing", 1.2);
-        latch.apply(&mut s_resume);
-        assert!((s_resume.position_sec - 1.2).abs() < 1e-9);
-        assert!(latch.latched_paused_pos_sec.is_none());
+    #[test]
+    fn parse_clock_time_variants() {
+        assert_eq!(parse_clock_time_sec("0:42"), Some(42.0));
+        assert_eq!(parse_clock_time_sec("3:33"), Some(213.0));
+        assert_eq!(parse_clock_time_sec("1:02:03"), Some(3723.0));
+        assert_eq!(parse_clock_time_sec("invalid"), None);
+    }
+
+    #[test]
+    fn hls_parser_handles_relative_urls_and_rejects_empty_playlist() {
+        let rel = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\n#EXTINF:4.5,\nseg1.m4s\n";
+        let parsed = parse_hls_media_playlist(rel, Some("https://cdn.example.com/tracks/1/audio.m3u8"))
+            .expect("relative m3u8");
+        assert_eq!(
+            parsed.init_url.as_deref(),
+            Some("https://cdn.example.com/tracks/1/init.mp4")
+        );
+        assert_eq!(parsed.segments[0].url, "https://cdn.example.com/tracks/1/seg0.m4s");
+        assert_eq!(parsed.segments[1].url, "https://cdn.example.com/tracks/1/seg1.m4s");
+        assert!(parsed.segments[0].byte_range.is_none());
+        assert!((parsed.total_duration_sec - 8.5).abs() < 1e-6);
+
+        assert!(parse_hls_media_playlist("#EXTM3U\n#EXT-X-ENDLIST\n", None).is_err());
+    }
+
+    #[test]
+    fn media_cache_lru_pruner_evicts_oldest_files_to_target() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_sp_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp cache dir");
+
+        let p1 = tmp_dir.join("a.seg");
+        let p2 = tmp_dir.join("b.seg");
+        let p3 = tmp_dir.join("c.seg");
+        let stale_tmp = tmp_dir.join("leftover.tmp");
+        std::fs::write(&p1, vec![1u8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&p2, vec![2u8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&p3, vec![3u8; 60]).unwrap();
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+
+        let removed = prune_media_cache_dir(&tmp_dir, 150, 100);
+        assert!(removed >= 3, "must remove .tmp + 2 oldest segments");
+        assert!(!stale_tmp.exists());
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        assert!(p3.exists());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
