@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -276,14 +276,22 @@ pub fn spotify_accept_language() -> &'static str {
     }
 }
 
-pub fn spotify_data_dir() -> PathBuf {
+fn spotify_data_dir_readonly() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("AMLight");
+    base.join("AMLight")
+}
+
+pub fn spotify_data_dir() -> PathBuf {
+    let dir = spotify_data_dir_readonly();
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+fn cookie_vault_path_readonly() -> PathBuf {
+    spotify_data_dir_readonly().join("spotify_cookies.bin")
 }
 
 fn cookie_vault_path() -> PathBuf {
@@ -510,11 +518,23 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
 
 static COOKIE_VAULT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+const SAVED_COOKIES_UNKNOWN: u8 = 0;
+const SAVED_COOKIES_ABSENT: u8 = 1;
+const SAVED_COOKIES_PRESENT: u8 = 2;
+
+static SAVED_COOKIES_STATE: AtomicU8 = AtomicU8::new(SAVED_COOKIES_UNKNOWN);
+
 pub fn current_cookie_epoch() -> u64 {
     COOKIE_EPOCH.load(Ordering::Acquire)
 }
 
-pub fn save_sealed_cookies_for_epoch(epoch: u64, cookie_header: &str) -> Result<(), String> {
+fn save_sealed_cookies_at(
+    path: &Path,
+    state: &AtomicU8,
+    epoch_ref: &AtomicU64,
+    epoch: u64,
+    cookie_header: &str,
+) -> Result<(), String> {
     let trimmed = cookie_header.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -522,55 +542,86 @@ pub fn save_sealed_cookies_for_epoch(epoch: u64, cookie_header: &str) -> Result<
     let _guard = COOKIE_VAULT_LOCK
         .lock()
         .map_err(|_| "Cookie 保险库锁异常".to_string())?;
-    if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+    if epoch_ref.load(Ordering::Acquire) != epoch {
         return Ok(());
     }
     let sealed = dpapi_protect(trimmed.as_bytes())?;
     let mut blob = Vec::with_capacity(DPAPI_FILE_MAGIC.len() + sealed.len());
     blob.extend_from_slice(DPAPI_FILE_MAGIC);
     blob.extend_from_slice(&sealed);
-    write_file_atomic(&cookie_vault_path(), &blob)
+    write_file_atomic(path, &blob)?;
+    state.store(SAVED_COOKIES_PRESENT, Ordering::Release);
+    Ok(())
 }
 
-pub fn load_sealed_cookies() -> Option<String> {
+pub fn save_sealed_cookies_for_epoch(epoch: u64, cookie_header: &str) -> Result<(), String> {
+    save_sealed_cookies_at(
+        &cookie_vault_path(),
+        &SAVED_COOKIES_STATE,
+        &COOKIE_EPOCH,
+        epoch,
+        cookie_header,
+    )
+}
+
+fn load_sealed_cookies_at(path: &Path, state: &AtomicU8) -> Option<String> {
     let _guard = COOKIE_VAULT_LOCK.lock().ok()?;
-    let path = cookie_vault_path();
-    let bytes = std::fs::read(&path).ok()?;
+    let Ok(bytes) = std::fs::read(path) else {
+        state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
+        return None;
+    };
     if bytes.len() <= DPAPI_FILE_MAGIC.len() || &bytes[..DPAPI_FILE_MAGIC.len()] != DPAPI_FILE_MAGIC {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
+        state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
         return None;
     }
     match dpapi_unprotect(&bytes[DPAPI_FILE_MAGIC.len()..]) {
         Ok(plain) => {
-            let s = String::from_utf8(plain).ok()?.trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
+            let valid = String::from_utf8(plain)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(s) = valid {
+                state.store(SAVED_COOKIES_PRESENT, Ordering::Release);
                 Some(s)
+            } else {
+                let _ = std::fs::remove_file(path);
+                state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
+                None
             }
         }
         Err(_) => {
             // Sealed on another Windows profile or corrupted: discard cleanly.
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
+            state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
             None
         }
     }
 }
 
-pub fn clear_sealed_cookies() {
-    COOKIE_EPOCH.fetch_add(1, Ordering::AcqRel);
+pub fn load_sealed_cookies() -> Option<String> {
+    load_sealed_cookies_at(&cookie_vault_path_readonly(), &SAVED_COOKIES_STATE)
+}
+
+fn clear_sealed_cookies_at(path: &Path, state: &AtomicU8, epoch_ref: &AtomicU64) {
+    epoch_ref.fetch_add(1, Ordering::AcqRel);
+    state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
     if let Ok(_guard) = COOKIE_VAULT_LOCK.lock() {
-        let _ = std::fs::remove_file(cookie_vault_path());
+        let _ = std::fs::remove_file(path);
+        state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
     }
 }
 
-fn drop_stale_cookies_if_unchanged(stale_cookie: &str) {
+pub fn clear_sealed_cookies() {
+    clear_sealed_cookies_at(&cookie_vault_path_readonly(), &SAVED_COOKIES_STATE, &COOKIE_EPOCH);
+}
+
+fn drop_stale_cookies_at(path: &Path, state: &AtomicU8, stale_cookie: &str) {
     if stale_cookie.trim().is_empty() {
         return;
     }
     if let Ok(_guard) = COOKIE_VAULT_LOCK.lock() {
-        let path = cookie_vault_path();
-        if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(bytes) = std::fs::read(path) {
             if bytes.len() > DPAPI_FILE_MAGIC.len()
                 && &bytes[..DPAPI_FILE_MAGIC.len()] == DPAPI_FILE_MAGIC
             {
@@ -579,7 +630,8 @@ fn drop_stale_cookies_if_unchanged(stale_cookie: &str) {
                         .ok()
                         .is_some_and(|cur| cur.trim() == stale_cookie.trim())
                     {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(path);
+                        state.store(SAVED_COOKIES_ABSENT, Ordering::Release);
                     }
                 }
             }
@@ -587,8 +639,36 @@ fn drop_stale_cookies_if_unchanged(stale_cookie: &str) {
     }
 }
 
+fn drop_stale_cookies_if_unchanged(stale_cookie: &str) {
+    drop_stale_cookies_at(&cookie_vault_path_readonly(), &SAVED_COOKIES_STATE, stale_cookie);
+}
+
+fn has_saved_cookies_with_state<F: FnOnce() -> PathBuf>(state: &AtomicU8, vault_path: F) -> bool {
+    match state.load(Ordering::Acquire) {
+        SAVED_COOKIES_PRESENT => true,
+        SAVED_COOKIES_ABSENT => false,
+        _ => {
+            let present = vault_path().is_file();
+            let next = if present {
+                SAVED_COOKIES_PRESENT
+            } else {
+                SAVED_COOKIES_ABSENT
+            };
+            let _ = state.compare_exchange(
+                SAVED_COOKIES_UNKNOWN,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            state.load(Ordering::Acquire) == SAVED_COOKIES_PRESENT
+        }
+    }
+}
+
+/// Fast lock-free check suitable for Direct2D render loops (single atomic load in steady state;
+/// performs at most one read-only `is_file()` check on cold start, zero `create_dir_all` or DPAPI RPC).
 pub fn has_saved_cookies() -> bool {
-    load_sealed_cookies().is_some()
+    has_saved_cookies_with_state(&SAVED_COOKIES_STATE, cookie_vault_path_readonly)
 }
 
 // ============================================================================
@@ -1380,6 +1460,82 @@ mod tests {
         assert_ne!(sealed.as_slice(), sample);
         let plain = dpapi_unprotect(&sealed).expect("dpapi unprotect");
         assert_eq!(plain.as_slice(), sample);
+    }
+
+    #[test]
+    fn saved_cookies_state_caches_and_tracks_all_vault_transitions() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_sp_vault_state_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault_path = tmp_dir.join("spotify_cookies.bin");
+
+        let state = AtomicU8::new(SAVED_COOKIES_UNKNOWN);
+        let epoch = AtomicU64::new(1);
+        let stat_probes = AtomicUsize::new(0);
+        let probe_path = || {
+            stat_probes.fetch_add(1, Ordering::Relaxed);
+            vault_path.clone()
+        };
+
+        // 1. Cold start without file: single read-only probe, caches ABSENT (no dir created).
+        assert!(!has_saved_cookies_with_state(&state, probe_path));
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_ABSENT);
+        assert_eq!(stat_probes.load(Ordering::Relaxed), 1);
+        assert!(!tmp_dir.exists(), "read-only probe must not create directory");
+
+        // Steady-state calls hit atomic fast-path with zero disk probes.
+        assert!(!has_saved_cookies_with_state(&state, probe_path));
+        assert!(!has_saved_cookies_with_state(&state, probe_path));
+        assert_eq!(stat_probes.load(Ordering::Relaxed), 1);
+
+        // 2. Save sealed cookies transitions ABSENT -> PRESENT.
+        let sample = "sp_dc=AQTestStateCookie1234567890abcdef";
+        save_sealed_cookies_at(&vault_path, &state, &epoch, 1, sample).expect("save vault");
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_PRESENT);
+        assert!(has_saved_cookies_with_state(&state, probe_path));
+        assert_eq!(stat_probes.load(Ordering::Relaxed), 1);
+
+        // 3. Cold start with existing file transitions UNKNOWN -> PRESENT in one probe.
+        state.store(SAVED_COOKIES_UNKNOWN, Ordering::Release);
+        assert!(has_saved_cookies_with_state(&state, probe_path));
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_PRESENT);
+        assert_eq!(stat_probes.load(Ordering::Relaxed), 2);
+
+        // 4. Load reads valid cookie and preserves PRESENT.
+        assert_eq!(
+            load_sealed_cookies_at(&vault_path, &state).as_deref(),
+            Some(sample)
+        );
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_PRESENT);
+
+        // 5. drop_stale with non-matching cookie keeps PRESENT; matching cookie removes & marks ABSENT.
+        drop_stale_cookies_at(&vault_path, &state, "sp_dc=OtherCookie");
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_PRESENT);
+        drop_stale_cookies_at(&vault_path, &state, sample);
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_ABSENT);
+        assert!(!has_saved_cookies_with_state(&state, probe_path));
+        assert_eq!(stat_probes.load(Ordering::Relaxed), 2);
+
+        // 6. Re-save then clear transitions PRESENT -> ABSENT and rejects stale-epoch save.
+        save_sealed_cookies_at(&vault_path, &state, &epoch, 1, sample).expect("re-save vault");
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_PRESENT);
+        clear_sealed_cookies_at(&vault_path, &state, &epoch);
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_ABSENT);
+        save_sealed_cookies_at(&vault_path, &state, &epoch, 1, sample).expect("stale epoch ignored");
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_ABSENT);
+
+        // 7. Corrupted vault file loaded -> deleted & transitions to ABSENT.
+        std::fs::write(&vault_path, b"CORRUPT").expect("write corrupt");
+        state.store(SAVED_COOKIES_PRESENT, Ordering::Release);
+        assert!(load_sealed_cookies_at(&vault_path, &state).is_none());
+        assert_eq!(state.load(Ordering::Acquire), SAVED_COOKIES_ABSENT);
+        assert!(!vault_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
