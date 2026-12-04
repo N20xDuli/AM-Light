@@ -2462,6 +2462,24 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "CDN ノード優先設定",
             "CDN 노드 우선 설정"
         ]),
+        ("优先杜比音轨 (Dolby)", [
+            "優先杜比音軌 (Dolby)",
+            "Prefer Dolby Audio",
+            "Dolby 音声を優先",
+            "Dolby 오디오 우선"
+        ]),
+        ("已开启优先杜比音轨（需系统安装杜比解码器）", [
+            "已開啟優先杜比音軌（需系統安裝杜比解碼器）",
+            "Dolby audio preference enabled (requires system Dolby decoder)",
+            "Dolby 音声優先を有効にしました（システムに Dolby デコーダーが必要です）",
+            "Dolby 오디오 우선을 켰습니다 (시스템 Dolby 디코더 필요)"
+        ]),
+        ("已关闭优先杜比音轨（优先 FLAC / 192k AAC）", [
+            "已關閉優先杜比音軌（優先 FLAC / 192k AAC）",
+            "Dolby audio preference disabled (preferring FLAC / 192k AAC)",
+            "Dolby 音声優先を無効にしました（FLAC / 192k AAC 優先）",
+            "Dolby 오디오 우선을 껐습니다 (FLAC / 192k AAC 우선)"
+        ]),
         ("优先杜比全景声音轨", [
             "優先杜比全景聲音軌",
             "Prefer Dolby Atmos Audio",
@@ -2587,6 +2605,157 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Just now",
             "たった今",
             "방금 전"
+        ]),
+        // Phase 2C integrated multi-platform routes, actions, and lyrics labels
+        ("Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放", [
+            "Spotify 訪客瀏覽模式 · 登入以同步個人歌單、每日推薦與完整曲庫播放",
+            "Spotify Guest Mode · Sign in to sync playlists, Daily Mixes, and full playback",
+            "Spotify ゲスト閲覧モード・ログインしてプレイリストやデイリーミックスを同期",
+            "Spotify 게스트 탐색 모드 · 로그인하여 플레이리스트, 데일리 믹스 및 전체 재생 동기화"
+        ]),
+        ("网易云 · 我喜欢的音乐", [
+            "網易雲 · 我喜歡的音樂",
+            "NetEase · Liked Songs",
+            "NetEase・お気に入りの曲",
+            "NetEase · 좋아요 표시한 곡"
+        ]),
+        ("QQ 音乐 · 我喜欢的音乐", [
+            "QQ 音樂 · 我喜歡的音樂",
+            "QQ Music · Liked Songs",
+            "QQ 音楽・お気に入りの曲",
+            "QQ 뮤직 · 좋아요 표시한 곡"
+        ]),
+        ("稍后再看", [
+            "稍後再看",
+            "Watch Later",
+            "後で見る",
+            "나중에 볼 동영상"
+        ]),
+        ("B 站稍后再看列表", [
+            "B 站稍後再看清單",
+            "Bilibili Watch Later queue",
+            "Bilibili 後で見るリスト",
+            "Bilibili 나중에 볼 목록"
+        ]),
+        ("观看历史", [
+            "觀看歷史",
+            "Watch History",
+            "再生履歴",
+            "시청 기록"
+        ]),
+        ("B 站云端历史记录", [
+            "B 站雲端歷史紀錄",
+            "Bilibili cloud watch history",
+            "Bilibili クラウド視聴履歴",
+            "Bilibili 클라우드 시청 기록"
+        ]),
+        ("关注 UP 主动态", [
+            "關注 UP 主動態",
+            "Followed Uploaders Feed",
+            "フォロー中投稿者の最新動画",
+            "팔로우 업로더 새 소식"
+        ]),
+        ("已关注 UP 主最新投稿", [
+            "已關注 UP 主最新投稿",
+            "Latest uploads from followed creators",
+            "フォロー中の投稿者の最新投稿",
+            "팔로우한 업로더의 최신 업로드"
+        ]),
+        ("历史日推", [
+            "歷史日推",
+            "Past Daily Mixes",
+            "過去の日替わり推薦",
+            "이전 일일 추천"
+        ]),
+        ("回顾往期每日推荐歌单", [
+            "回顧往期每日推薦歌單",
+            "Revisit previous daily recommendations",
+            "過去の日替わりおすすめを振り返る",
+            "이전 일일 추천 플레이리스트 다시 보기"
+        ]),
+        ("近 7 天最常播放曲目", [
+            "近 7 天最常播放曲目",
+            "Most played tracks in the last 7 days",
+            "過去7日間で最も再生された曲",
+            "최근 7일간 가장 많이 재생한 곡"
+        ]),
+        ("每日 30 首", [
+            "每日 30 首",
+            "Daily 30",
+            "デイリー30曲",
+            "데일리 30곡"
+        ]),
+        ("QQ 音乐每日个性推荐", [
+            "QQ 音樂每日個性推薦",
+            "QQ Music daily personalized picks",
+            "QQ 音楽デイリーパーソナライズ推薦",
+            "QQ 뮤직 일일 맞춤 추천"
+        ]),
+        ("猜你喜欢雷达", [
+            "猜你喜歡雷達",
+            "Discovery Radar",
+            "おすすめレーダー",
+            "취향 저격 레이더"
+        ]),
+        ("个性算法随心听", [
+            "個性演算法隨心聽",
+            "Personalized radio radar",
+            "パーソナライズラジオ",
+            "맞춤 알고리즘 라디오"
+        ]),
+        ("投稿合集与系列", [
+            "投稿合集與系列",
+            "Collections & Series",
+            "コレクション＆シリーズ",
+            "컬렉션 및 시리즈"
+        ]),
+        ("相关内容", [
+            "相關內容",
+            "Related",
+            "関連コンテンツ",
+            "관련 콘텐츠"
+        ]),
+        ("Spotify 歌单", [
+            "Spotify 歌單",
+            "Spotify Playlist",
+            "Spotify プレイリスト",
+            "Spotify 플레이리스트"
+        ]),
+        ("B 站字幕歌词", [
+            "B 站字幕歌詞",
+            "Bilibili CC Subtitles",
+            "Bilibili 字幕歌詞",
+            "Bilibili 자막 가사"
+        ]),
+        ("Spotify 同步歌词", [
+            "Spotify 同步歌詞",
+            "Spotify Synced Lyrics",
+            "Spotify 同期歌詞",
+            "Spotify 싱크 가사"
+        ]),
+        ("Spotify 逐词歌词", [
+            "Spotify 逐詞歌詞",
+            "Spotify Word Lyrics",
+            "Spotify 単語同期歌詞",
+            "Spotify 단어별 가사"
+        ]),
+        ("请先在设置中粘贴 QQ 音乐 Cookie 后再收藏至歌单", [
+            "請先在設定中貼上 QQ 音樂 Cookie 後再收藏至歌單",
+            "Sign in with QQ Music cookie in Settings before saving to playlists",
+            "プレイリストに追加する前に設定で QQ 音楽 Cookie を入力してください",
+            "플레이리스트에 추가하려면 설정에서 QQ 뮤직 쿠키를 먼저 입력해 주세요"
+        ]),
+        ("请先在设置中登录 B 站账号后再收藏音频", [
+            "請先在設定中登入 B 站帳號後再收藏音訊",
+            "Sign in to Bilibili in Settings before adding to favorites",
+            "お気に入りに追加する前に設定で Bilibili アカウントにログインしてください",
+            "즐겨찾기에 추가하려면 설정에서 Bilibili 계정에 먼저 로그인해 주세요"
+        ]),
+        ("请先登录 Spotify 账号后再收藏至歌单", [
+            "請先登入 Spotify 帳號後再收藏至歌單",
+            "Sign in to Spotify before saving to playlists",
+            "プレイリストに追加する前に Spotify にログインしてください",
+            "플레이리스트에 추가하려면 Spotify 계정에 먼저 로그인해 주세요"
         ]),
     ];
 
@@ -3462,6 +3631,17 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
 }
 
 fn translate_history_badge_segment(seg: &str, lang: ResolvedLang) -> Option<String> {
+    if let Some(pnum) = seg.strip_prefix("播放 P") {
+        if !pnum.is_empty() && pnum.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("播放 P{pnum}"),
+                ResolvedLang::En => format!("Play P{pnum}"),
+                ResolvedLang::Ja => format!("P{pnum} を再生"),
+                ResolvedLang::Ko => format!("P{pnum} 재생"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
     if let Some(rest) = seg.strip_prefix("播放 ") {
         if let Some(cnt) = rest.strip_suffix(" 次") {
             if !cnt.is_empty() && cnt.chars().all(|c| c.is_ascii_digit()) {
@@ -4142,7 +4322,7 @@ mod tests {
             "Spotify 音质",
             "听歌记录上报 (Scrobble)",
             "CDN 节点优选",
-            "优先杜比全景声音轨",
+            "优先杜比音轨 (Dolby)",
             "同步观看历史至 B 站",
             "听歌记录",
             "最近添加与听歌记录",

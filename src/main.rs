@@ -562,11 +562,12 @@ mod tests {
                         path
                     );
                 }
-                let headless_scan = if file_name == "web_am_player.rs" {
-                    prod_txt.replace("--headless=new", "")
-                } else {
-                    prod_txt.to_string()
-                };
+                let headless_scan =
+                    if file_name == "web_am_player.rs" || file_name == "spotify_player.rs" {
+                        prod_txt.replace("--headless=new", "")
+                    } else {
+                        prod_txt.to_string()
+                    };
                 assert!(
                     !headless_scan.contains("headless"),
                     "forbidden copy 'headless' found in {:?}",
@@ -15761,5 +15762,156 @@ avc_1080.m3u8
         assert_eq!(defaults.close_window_action, CloseWindowAction::Ask);
         assert!(defaults.follow_system_default_output);
         assert!(defaults.preferred_output_device_id.is_empty());
+    }
+
+    #[test]
+    fn test_multiplatform_overhaul_routes_history_settings_and_lyrics_hooks() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{
+            active_bili_cdn_pref, active_bili_prefer_dolby, active_spotify_quality, AppSettings,
+            AppUi, UiAction,
+        };
+        use am_light_lib::backends::{
+            merge_play_history_entries, BilibiliCdnPref, NetEaseQuality, PlayHistoryEntry,
+            PlayHistoryTab, PlaybackBackend, QQQuality, SpotifyQuality,
+        };
+        use am_light_lib::bilibili_api::clean_bili_music_title;
+        use am_light_lib::i18n::{translate_ui_text_for, ResolvedLang};
+        use am_light_lib::netease_api::is_song_id_liked;
+        use am_light_lib::qq_api::strip_html_em_tags;
+        use am_light_lib::spotify_api::{auth::ParsedSpotifyCredential, parse_spotify_credential};
+        use am_light_lib::spotify_player;
+
+        // 1. Backend capabilities & expanded quality/CDN enums
+        assert_eq!(QQQuality::ALL.len(), 5);
+        assert_eq!(QQQuality::ALL[4], QQQuality::HiRes);
+        assert_eq!(SpotifyQuality::ALL.len(), 2);
+        assert_eq!(BilibiliCdnPref::ALL.len(), 5);
+        assert_eq!(NetEaseQuality::HiRes.fallback_chain().len(), 4);
+        assert!(PlaybackBackend::NetEase.capabilities().has_top_rank);
+        assert!(PlaybackBackend::NetEase.capabilities().has_scrobble_report);
+        assert!(PlaybackBackend::Bilibili.capabilities().has_scrobble_report);
+        assert!(PlaybackBackend::Spotify.capabilities().has_cloud_history);
+        assert!(PlaybackBackend::Spotify.capabilities().supports_guest_browse);
+        assert!(!PlaybackBackend::Spotify.display_name().contains("实验性"));
+
+        // 2. Cloud + local PlayHistoryEntry merging deduplicates & sorts newest-first
+        let make_tr = |id: &str, name: &str| AgentTrackInput {
+            id: id.to_string(),
+            name: name.to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: 210.0,
+            ..Default::default()
+        };
+        let cloud = vec![
+            PlayHistoryEntry {
+                track: make_tr("ne:1", "Track 1"),
+                played_at_unix: Some(1000),
+                play_count: Some(3),
+                ..Default::default()
+            },
+            PlayHistoryEntry {
+                track: make_tr("ne:2", "Track 2"),
+                played_at_unix: Some(1500),
+                play_count: Some(1),
+                ..Default::default()
+            },
+        ];
+        let local = vec![
+            PlayHistoryEntry {
+                track: make_tr("ne:1", "Track 1"),
+                played_at_unix: Some(2000),
+                play_count: Some(4),
+                progress_sec: Some(88.0),
+                ..Default::default()
+            },
+            PlayHistoryEntry {
+                track: make_tr("ne:3", "Track 3"),
+                played_at_unix: Some(1200),
+                ..Default::default()
+            },
+        ];
+        let merged = merge_play_history_entries(cloud, &local, 10);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].track.id, "ne:1");
+        assert_eq!(merged[0].played_at_unix, Some(2000));
+        assert_eq!(merged[1].track.id, "ne:2");
+        assert_eq!(merged[2].track.id, "ne:3");
+
+        // 3. Legacy AppSettings JSON migration & runtime global sync
+        let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"us"}"#).unwrap();
+        assert!(legacy.netease_scrobble);
+        assert_eq!(legacy.bili_cdn_pref, BilibiliCdnPref::Auto);
+        assert!(!legacy.bili_prefer_dolby);
+        assert!(legacy.bili_report_history);
+        assert_eq!(legacy.spotify_quality, SpotifyQuality::High256);
+
+        let mut ui = AppUi::new(0);
+        ui.execute_action(UiAction::SetSpotifyQuality(SpotifyQuality::Standard128));
+        assert_eq!(active_spotify_quality(), SpotifyQuality::Standard128);
+        assert_eq!(spotify_player::get_quality(), SpotifyQuality::Standard128);
+
+        ui.execute_action(UiAction::SetBiliCdnPref(BilibiliCdnPref::Tencent));
+        assert_eq!(active_bili_cdn_pref(), BilibiliCdnPref::Tencent);
+        ui.execute_action(UiAction::ToggleBiliPreferDolby);
+        assert!(active_bili_prefer_dolby());
+        ui.execute_action(UiAction::ToggleNetEaseScrobble);
+        assert!(!ui.settings.netease_scrobble);
+        ui.execute_action(UiAction::ToggleBiliReportHistory);
+        assert!(!ui.settings.bili_report_history);
+        ui.execute_action(UiAction::SetPlayHistoryTab(PlayHistoryTab::TopAllTime));
+        assert_eq!(ui.active_history_tab, PlayHistoryTab::TopAllTime);
+        ui.execute_action(UiAction::ToggleHomeShelfExpand("sp_charts".to_string()));
+        assert!(ui.expanded_shelf_ids.contains("sp_charts"));
+
+        // 4. Cross-platform helper contracts
+        assert!(matches!(
+            parse_spotify_credential("Cookie: sp_dc=AQD0123456789abcdefghijklm; path=/"),
+            ParsedSpotifyCredential::Cookie(_)
+        ));
+        assert!(matches!(
+            parse_spotify_credential("Bearer BQAbCdEfGhIjKlMnOpQrStUvWxYz0123456"),
+            ParsedSpotifyCredential::BearerToken(_)
+        ));
+        assert!(matches!(
+            parse_spotify_credential("bad"),
+            ParsedSpotifyCredential::Invalid
+        ));
+        assert_eq!(
+            clean_bili_music_title("【4K】【Hi-Res】【官方】【MV】周杰伦 - 晴天"),
+            "周杰伦 - 晴天"
+        );
+        assert_eq!(strip_html_em_tags("<em>晴天</em> - 周杰伦"), "晴天 - 周杰伦");
+        let liked: std::collections::HashSet<String> = ["186016".to_string()].into_iter().collect();
+        assert!(is_song_id_liked(&liked, "ne:186016"));
+        assert!(!is_song_id_liked(&liked, "ne:999999"));
+
+        // 5. Phase 2C 5-locale i18n checks
+        for key in [
+            "Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放",
+            "网易云 · 我喜欢的音乐",
+            "QQ 音乐 · 我喜欢的音乐",
+            "稍后再看",
+            "观看历史",
+            "投稿合集与系列",
+            "Spotify 歌单",
+            "B 站字幕歌词",
+            "播放 P3",
+        ] {
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert_ne!(en.as_ref(), key, "missing EN translation for {key}");
+            assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        }
+
+        // Restore defaults for test isolation
+        ui.execute_action(UiAction::SetSpotifyQuality(SpotifyQuality::High256));
+        ui.execute_action(UiAction::SetBiliCdnPref(BilibiliCdnPref::Auto));
+        if ui.settings.bili_prefer_dolby {
+            ui.execute_action(UiAction::ToggleBiliPreferDolby);
+        }
+        ui.execute_action(UiAction::SetPlaybackBackend(
+            PlaybackBackend::AppleMusicNative,
+        ));
     }
 }

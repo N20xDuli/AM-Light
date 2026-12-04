@@ -256,6 +256,7 @@ fn sync_backend_runtime_globals(s: &AppSettings) {
     native_player::set_saved_volume(vol);
     web_am_player::set_saved_volume(vol);
     spotify_player::set_saved_volume(vol);
+    spotify_player::set_quality(s.spotify_quality);
     if s.follow_system_default_output || s.preferred_output_device_id.trim().is_empty() {
         audio_viz::set_preferred_output_device_id(None);
     } else {
@@ -1397,6 +1398,7 @@ pub enum AsyncMsg {
         req_kind: String,
         expected_id: String,
         res: Result<ContainerDetailData, String>,
+        extra_meta: Option<DetailExtraMeta>,
     },
     PlaylistBackgroundUpdated(ContainerDetailData),
     PeriodicPlaylistSyncDue,
@@ -1525,6 +1527,7 @@ pub enum AsyncMsg {
         seq: u64,
         backend: PlaybackBackend,
         detail: ContainerDetailData,
+        extra_meta: Option<DetailExtraMeta>,
     },
     SleepTimerCheckDue {
         gen: u64,
@@ -1630,6 +1633,39 @@ pub enum AsyncMsg {
         backend: PlaybackBackend,
         data: HomePageData,
     },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailExtraMeta {
+    pub creator: Option<(String, String, String)>, // (name, kind, id)
+    pub extra_tags: Vec<String>,
+    pub initial_track_index: Option<usize>,
+    pub is_subscribed: Option<bool>,
+}
+
+impl DetailExtraMeta {
+    fn from_platform_detail(det: &PlatformDetail) -> Self {
+        let creator = det
+            .creator_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| {
+                let kind = det.creator_kind.as_deref().unwrap_or("").trim();
+                let id = det.creator_id.as_deref().unwrap_or("").trim();
+                if !kind.is_empty() && !id.is_empty() {
+                    Some((name.to_string(), kind.to_string(), id.to_string()))
+                } else {
+                    None
+                }
+            });
+        Self {
+            creator,
+            extra_tags: det.extra_tags.clone(),
+            initial_track_index: det.initial_track_index,
+            is_subscribed: det.is_subscribed,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2326,6 +2362,7 @@ pub struct AppUi {
     pub loading_cmd_epoch: u64,
     pub last_agent_seq: u64,
     pub last_native_seq: u64,
+    pub last_spotify_seq: u64,
     last_smtc_event_seq: u64,
     smtc_event_pull_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     smtc_pub_thumb_key: String,
@@ -3395,6 +3432,7 @@ impl AppUi {
             loading_cmd_epoch: am_agent::current_play_cmd_epoch(),
             last_agent_seq: am_agent::state_seq(),
             last_native_seq: native_player::state_seq(),
+            last_spotify_seq: spotify_player::state_seq(),
             last_smtc_event_seq: smtc::smtc_event_seq(),
             smtc_event_pull_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -4437,7 +4475,7 @@ impl AppUi {
         if !self.settings.bili_cookie.is_empty() {
             self.verify_bili_account_async(self.settings.bili_cookie.clone());
         }
-        if !self.settings.spotify_token.trim().is_empty() {
+        if !self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session() {
             self.verify_spotify_account_async(self.settings.spotify_token.clone());
         }
         match self.settings.playback_backend {
@@ -5721,7 +5759,9 @@ impl AppUi {
             | PageRoute::LibPlaylists => {
                 let needs_tok = (be.is_apple_music() && self.settings.user_token.is_empty())
                     || (be == PlaybackBackend::Spotify
-                        && self.settings.spotify_token.trim().is_empty());
+                        && matches!(self.route, PageRoute::LibAlbums | PageRoute::LibArtists)
+                        && self.settings.spotify_token.trim().is_empty()
+                        && !spotify_api::has_saved_session());
                 if needs_tok {
                     return false;
                 }
@@ -6693,9 +6733,24 @@ impl AppUi {
             self.maybe_refill_netease_personal_fm();
         }
 
-        // Sync live Spotify Web engine status & passively captured Bearer tokens immediately
+        // Same-frame (<4ms) direct pull whenever Spotify audio micro-host emits playback events
+        let cur_spotify_seq = spotify_player::state_seq();
+        if cur_spotify_seq != self.last_spotify_seq {
+            self.last_spotify_seq = cur_spotify_seq;
+            if playing_be == PlaybackBackend::Spotify && spotify_player::is_active() {
+                let st = spotify_player::get_playback_state();
+                self.on_playback_state_changed(st);
+                changed = true;
+            }
+        }
+
+        // Sync live Spotify engine status & passively captured Bearer/DPAPI sessions immediately
         if let Some(st) = spotify_player::take_status_if_changed() {
+            let became_logged_in = st.logged_in && !self.spotify_status.logged_in;
             self.spotify_status = st;
+            if became_logged_in && self.wake_hwnd != 0 {
+                self.verify_spotify_account_async(self.settings.spotify_token.clone());
+            }
             changed = true;
         }
         if let Some(tok) = spotify_player::take_captured_bearer_token() {
@@ -7313,6 +7368,7 @@ impl AppUi {
                     seq,
                     backend,
                     detail,
+                    extra_meta,
                 } => {
                     if seq == self.search_req_seq && backend == self.settings.playback_backend {
                         self.search_loading = false;
@@ -7338,6 +7394,17 @@ impl AppUi {
                         self.abort_pending_detail_fetch();
                         self.detail_loading = false;
                         self.detail_data = Some(detail);
+                        if let Some(meta) = extra_meta {
+                            self.detail_creator = meta.creator;
+                            self.detail_extra_tags = meta.extra_tags;
+                            self.detail_initial_track_index = meta.initial_track_index;
+                            self.detail_is_subscribed = meta.is_subscribed;
+                        } else {
+                            self.detail_creator = None;
+                            self.detail_extra_tags.clear();
+                            self.detail_initial_track_index = None;
+                            self.detail_is_subscribed = None;
+                        }
                         self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
                     }
                 }
@@ -7365,9 +7432,21 @@ impl AppUi {
                 }
                 AsyncMsg::SpotifyAccountVerified(info) => {
                     if info.logged_in {
-                        self.settings.spotify_user_id = info.user_id.clone();
+                        let resolved_uid = if !info.user_id.trim().is_empty() {
+                            info.user_id.clone()
+                        } else {
+                            spotify_api::cached_account_user_id().unwrap_or_default()
+                        };
+                        self.settings.spotify_user_id = resolved_uid;
                         self.settings.spotify_display_name = info.display_name.clone();
                         self.settings.spotify_is_premium = info.is_premium;
+                        // Once sealed in Windows DPAPI vault, avoid retaining plaintext `sp_dc=` in settings.json
+                        if spotify_api::has_saved_session()
+                            && self.settings.spotify_token.trim().to_ascii_lowercase().starts_with("sp_dc=")
+                        {
+                            self.settings.spotify_token.clear();
+                            sync_backend_runtime_globals(&self.settings);
+                        }
                         self.save_settings();
                         if self.settings.playback_backend == PlaybackBackend::Spotify {
                             self.fetch_sidebar_playlists();
@@ -7481,6 +7560,7 @@ impl AppUi {
                     req_kind,
                     expected_id,
                     res,
+                    extra_meta,
                 } => {
                     if seq == self.detail_req_seq {
                         self.detail_task_abort = None;
@@ -7521,6 +7601,17 @@ impl AppUi {
                                 }
                                 if is_current {
                                     self.detail_loading = false;
+                                    if let Some(meta) = extra_meta {
+                                        self.detail_creator = meta.creator;
+                                        self.detail_extra_tags = meta.extra_tags;
+                                        self.detail_initial_track_index = meta.initial_track_index;
+                                        self.detail_is_subscribed = meta.is_subscribed;
+                                    } else {
+                                        self.detail_creator = None;
+                                        self.detail_extra_tags.clear();
+                                        self.detail_initial_track_index = None;
+                                        self.detail_is_subscribed = None;
+                                    }
                                     self.apply_loaded_container_detail(data);
                                 } else if data.kind.contains("playlist") {
                                     self.playlist_cache
@@ -8627,21 +8718,19 @@ impl AppUi {
                             .map(platform_card_to_media_card)
                             .collect();
                         if self.settings.page_cache_enabled {
+                            // Seed empty library slots for instant SWR visual, without marking them fresh
+                            // so visiting LibAlbums / LibForYou still fetches real subscribed/personalized items.
                             if !albums.is_empty()
                                 && self.lib_cards.get("albums").map(|v| v.is_empty()).unwrap_or(true)
                             {
                                 self.lib_cards.insert("albums".to_string(), albums.clone());
                                 self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                                self.lib_route_fetched_at
-                                    .insert(Self::lib_route_cache_key(backend, "albums"), now_ts);
                             }
                             if !playlists.is_empty()
                                 && self.lib_cards.get("foryou").map(|v| v.is_empty()).unwrap_or(true)
                             {
                                 self.lib_cards.insert("foryou".to_string(), playlists.clone());
                                 self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                                self.lib_route_fetched_at
-                                    .insert(Self::lib_route_cache_key(backend, "foryou"), now_ts);
                             }
                         }
                         self.home_shelves = data
@@ -10784,14 +10873,24 @@ impl AppUi {
     }
 
     pub fn verify_spotify_account_async(&self, token: String) {
-        let clean = Self::normalize_spotify_bearer_token(&token);
-        if clean.is_empty() {
-            return;
-        }
+        let parsed = spotify_api::parse_spotify_credential(&token);
+        let has_dpapi = spotify_api::has_saved_session();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            match spotify_api::verify_account(&clean).await {
+            let res = match parsed {
+                spotify_api::auth::ParsedSpotifyCredential::Cookie(raw_cookie) => {
+                    spotify_api::apply_user_cookie(&raw_cookie).await
+                }
+                spotify_api::auth::ParsedSpotifyCredential::BearerToken(clean) => {
+                    spotify_api::verify_account(&clean).await
+                }
+                spotify_api::auth::ParsedSpotifyCredential::Invalid if has_dpapi => {
+                    spotify_api::verify_account("").await
+                }
+                spotify_api::auth::ParsedSpotifyCredential::Invalid => return,
+            };
+            match res {
                 Ok(info) => {
                     let _ = tx.send(AsyncMsg::SpotifyAccountVerified(info));
                     Self::post_ui_wake(hwnd);
@@ -10975,47 +11074,16 @@ impl AppUi {
         match backend {
             PlaybackBackend::NetEase => {
                 let ck = non_empty_opt(&self.settings.netease_cookie);
+                let uid = self.settings.netease_uid;
                 let _g_home = InFlightGuard::acquire(&self.home_in_flight, hwnd);
                 let _g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
                 self.rt.spawn(async move {
                     let (_gh, _gb) = (_g_home, _g_browse);
-                    match netease_api::fetch_home_and_browse(ck.as_deref()).await {
+                    match netease_api::fetch_home_bundle(ck.as_deref(), uid).await {
                         Ok(bundle) => {
-                            let albums = bundle
-                                .albums
-                                .into_iter()
-                                .map(|c| MediaCardItem {
-                                    id: c.id,
-                                    kind: c.kind,
-                                    title: c.title,
-                                    subtitle: c.subtitle,
-                                    description: c.description,
-                                    artwork_url: c.artwork_url,
-                                    badge: c.badge,
-                                    track_input: c.track_input,
-                                })
-                                .collect();
-                            let playlists = bundle
-                                .playlists
-                                .into_iter()
-                                .map(|c| MediaCardItem {
-                                    id: c.id,
-                                    kind: c.kind,
-                                    title: c.title,
-                                    subtitle: c.subtitle,
-                                    description: c.description,
-                                    artwork_url: c.artwork_url,
-                                    badge: c.badge,
-                                    track_input: c.track_input,
-                                })
-                                .collect();
-                            let _ = tx.send(AsyncMsg::BackendHomeLoaded {
+                            let _ = tx.send(AsyncMsg::BackendHomeSectionsLoaded {
                                 backend,
-                                home_shelves: bundle.shelves,
-                                browse_shelves: bundle.browse_shelves,
-                                albums,
-                                playlists,
-                                songs: bundle.songs,
+                                data: bundle.home_data,
                             });
                             Self::post_ui_wake(hwnd);
                         }
@@ -11033,44 +11101,9 @@ impl AppUi {
                 let _g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
                 self.rt.spawn(async move {
                     let (_gh, _gb) = (_g_home, _g_browse);
-                    match qq_api::fetch_home_and_browse(ck.as_deref()).await {
-                        Ok(bundle) => {
-                            let albums = bundle
-                                .albums
-                                .into_iter()
-                                .map(|c| MediaCardItem {
-                                    id: c.id,
-                                    kind: c.kind,
-                                    title: c.title,
-                                    subtitle: c.subtitle,
-                                    description: c.description,
-                                    artwork_url: c.artwork_url,
-                                    badge: c.badge,
-                                    track_input: None,
-                                })
-                                .collect();
-                            let playlists = bundle
-                                .playlists
-                                .into_iter()
-                                .map(|c| MediaCardItem {
-                                    id: c.id,
-                                    kind: c.kind,
-                                    title: c.title,
-                                    subtitle: c.subtitle,
-                                    description: c.description,
-                                    artwork_url: c.artwork_url,
-                                    badge: c.badge,
-                                    track_input: None,
-                                })
-                                .collect();
-                            let _ = tx.send(AsyncMsg::BackendHomeLoaded {
-                                backend,
-                                home_shelves: bundle.shelves,
-                                browse_shelves: bundle.browse_shelves,
-                                albums,
-                                playlists,
-                                songs: bundle.songs,
-                            });
+                    match qq_api::fetch_home_page_data(ck.as_deref()).await {
+                        Ok(data) => {
+                            let _ = tx.send(AsyncMsg::BackendHomeSectionsLoaded { backend, data });
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
@@ -11102,29 +11135,47 @@ impl AppUi {
             }
             PlaybackBackend::Bilibili => {
                 let ck = non_empty_opt(&self.settings.bili_cookie);
+                let logged_in = ck.is_some();
                 let g_home = InFlightGuard::acquire(&self.home_in_flight, hwnd);
                 let g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
                 self.rt.spawn(async move {
                     let (_gh, _gb) = (g_home, g_browse);
                     match bilibili_api::fetch_home_bundle(ck.as_deref()).await {
                         Ok(bundle) => {
-                            let playlists: Vec<MediaCardItem> = bundle
-                                .fav_folders
-                                .into_iter()
-                                .map(bili_card_to_media_card)
-                                .collect();
-                            if !playlists.is_empty() {
-                                let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded(playlists.clone()));
+                            if logged_in {
+                                let mut sidebar_cards: Vec<MediaCardItem> = vec![
+                                    MediaCardItem {
+                                        id: "toview".to_string(),
+                                        kind: "bili-toview".to_string(),
+                                        title: "稍后再看".to_string(),
+                                        subtitle: "B 站稍后再看列表".to_string(),
+                                        description: String::new(),
+                                        artwork_url: None,
+                                        badge: Some("稍后再看".to_string()),
+                                        track_input: None,
+                                    },
+                                    MediaCardItem {
+                                        id: "history".to_string(),
+                                        kind: "bili-history".to_string(),
+                                        title: "观看历史".to_string(),
+                                        subtitle: "B 站云端历史记录".to_string(),
+                                        description: String::new(),
+                                        artwork_url: None,
+                                        badge: Some("历史".to_string()),
+                                        track_input: None,
+                                    },
+                                ];
+                                sidebar_cards.extend(
+                                    bundle
+                                        .fav_folders
+                                        .iter()
+                                        .cloned()
+                                        .map(bili_card_to_media_card),
+                                );
+                                let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded(sidebar_cards));
                             }
-                            let albums = extract_cards_from_shelves(&bundle.shelves, 16);
-                            let _ = tx.send(AsyncMsg::BackendHomeLoaded {
-                                backend,
-                                home_shelves: bundle.shelves,
-                                browse_shelves: bundle.browse_shelves,
-                                albums,
-                                playlists,
-                                songs: bundle.tracks,
-                            });
+                            let data = bundle.into_home_page_data();
+                            let _ = tx.send(AsyncMsg::BackendHomeSectionsLoaded { backend, data });
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
@@ -11136,36 +11187,28 @@ impl AppUi {
                 return;
             }
             PlaybackBackend::Spotify => {
+                // Spotify Pathfinder supports both authenticated sessions (Bearer / DPAPI sp_dc)
+                // AND unauthenticated Guest Browsing (Charts, Categories, Featured Playlists).
                 let tok = self.settings.spotify_token.trim().to_string();
-                if tok.is_empty() {
-                    return;
-                }
+                let has_auth = !tok.is_empty() || spotify_api::has_saved_session();
                 let g_home = InFlightGuard::acquire(&self.home_in_flight, hwnd);
                 let g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
                 self.rt.spawn(async move {
                     let (_gh, _gb) = (g_home, g_browse);
                     match spotify_api::fetch_home_bundle(&tok).await {
                         Ok(bundle) => {
-                            let playlists: Vec<MediaCardItem> = bundle
-                                .playlists
-                                .into_iter()
-                                .map(spotify_card_to_media_card)
-                                .collect();
-                            let albums: Vec<MediaCardItem> = bundle
-                                .albums
-                                .into_iter()
-                                .map(spotify_card_to_media_card)
-                                .collect();
-                            if !playlists.is_empty() {
-                                let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded(playlists.clone()));
+                            if has_auth && !bundle.playlists.is_empty() {
+                                let playlists: Vec<MediaCardItem> = bundle
+                                    .playlists
+                                    .iter()
+                                    .cloned()
+                                    .map(spotify_card_to_media_card)
+                                    .collect();
+                                let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded(playlists));
                             }
-                            let _ = tx.send(AsyncMsg::BackendHomeLoaded {
+                            let _ = tx.send(AsyncMsg::BackendHomeSectionsLoaded {
                                 backend,
-                                home_shelves: bundle.shelves,
-                                browse_shelves: bundle.browse_shelves,
-                                albums,
-                                playlists,
-                                songs: bundle.songs,
+                                data: bundle.home_page,
                             });
                             Self::post_ui_wake(hwnd);
                         }
@@ -11366,9 +11409,6 @@ impl AppUi {
             }
             PlaybackBackend::Spotify => {
                 let tok = self.settings.spotify_token.trim().to_string();
-                if tok.is_empty() {
-                    return;
-                }
                 let g_radio = InFlightGuard::acquire(&self.radio_in_flight, hwnd);
                 self.rt.spawn(async move {
                     let _guard = g_radio;
@@ -11777,11 +11817,14 @@ impl AppUi {
                     match bilibili_api::search(&q, ck.as_deref()).await {
                         Ok(sr) => {
                             if let Some(det) = sr.direct_detail {
-                                let detail = bili_detail_to_container(det);
+                                let pdet = det.into_platform_detail();
+                                let extra_meta = Some(DetailExtraMeta::from_platform_detail(&pdet));
+                                let detail = platform_detail_to_container(pdet);
                                 let _ = tx.send(AsyncMsg::BiliDirectDetailOpened {
                                     seq: req_seq,
                                     backend,
                                     detail,
+                                    extra_meta,
                                 });
                                 Self::post_ui_wake(hwnd);
                                 return;
@@ -11793,7 +11836,9 @@ impl AppUi {
                                 let mc = bili_card_to_media_card(c);
                                 match mc.kind.as_str() {
                                     "bili-up" => artists.push(mc),
-                                    "bili-fav" | "bili-season" | "bili-channel" => playlists.push(mc),
+                                    "bili-fav" | "bili-season" | "bili-series" | "bili-channel" => {
+                                        playlists.push(mc)
+                                    }
                                     _ => albums.push(mc),
                                 }
                             }
@@ -11826,19 +11871,9 @@ impl AppUi {
                 return;
             }
             PlaybackBackend::Spotify => {
+                // Pathfinder GraphQL supports both authenticated sessions and Guest Search.
                 let tok = self.settings.spotify_token.trim().to_string();
                 let handle = self.rt.spawn(async move {
-                    if tok.is_empty() {
-                        let _ = tx.send(AsyncMsg::SearchCompleted {
-                            seq: req_seq,
-                            backend,
-                            cache_key,
-                            query: q,
-                            res: Err("请先登录 Spotify（点击主页或设置中的「打开 Spotify 登录窗口」）后再搜索".to_string()),
-                        });
-                        Self::post_ui_wake(hwnd);
-                        return;
-                    }
                     match spotify_api::search(&q, &tok).await {
                         Ok(sr) => {
                             if let Some(det) = sr.direct_detail {
@@ -12069,18 +12104,39 @@ impl AppUi {
                     return;
                 }
                 self.rt.spawn(async move {
+                    let mut cards: Vec<MediaCardItem> = vec![
+                        MediaCardItem {
+                            id: "toview".to_string(),
+                            kind: "bili-toview".to_string(),
+                            title: "稍后再看".to_string(),
+                            subtitle: "B 站稍后再看列表".to_string(),
+                            description: String::new(),
+                            artwork_url: None,
+                            badge: Some("稍后再看".to_string()),
+                            track_input: None,
+                        },
+                        MediaCardItem {
+                            id: "history".to_string(),
+                            kind: "bili-history".to_string(),
+                            title: "观看历史".to_string(),
+                            subtitle: "B 站云端历史记录".to_string(),
+                            description: String::new(),
+                            artwork_url: None,
+                            badge: Some("历史".to_string()),
+                            track_input: None,
+                        },
+                    ];
                     if let Ok(favs) = bilibili_api::fetch_user_favorites(&ck).await {
-                        let cards: Vec<MediaCardItem> =
-                            favs.into_iter().map(bili_card_to_media_card).collect();
-                        let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded(cards));
-                        Self::post_ui_wake(hwnd);
+                        cards.extend(favs.into_iter().map(bili_card_to_media_card));
                     }
+                    let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded(cards));
+                    Self::post_ui_wake(hwnd);
                 });
                 return;
             }
             PlaybackBackend::Spotify => {
                 let tok = self.settings.spotify_token.trim().to_string();
-                if tok.is_empty() {
+                if tok.is_empty() && !spotify_api::has_saved_session() {
                     return;
                 }
                 self.rt.spawn(async move {
@@ -12146,92 +12202,202 @@ impl AppUi {
                 let r = route.clone();
                 self.rt.spawn(async move {
                     let _guard = lib_guard;
+                    let ck_opt = non_empty_opt(&ck);
                     match r {
+                        PageRoute::LibRecent => {
+                            if let Ok(bundle) =
+                                netease_api::fetch_play_history_bundle(ck_opt.as_deref(), uid).await
+                            {
+                                let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
+                                    backend: PlaybackBackend::NetEase,
+                                    bundle,
+                                });
+                            }
+                        }
                         PageRoute::LibSongs => {
-                            let songs = if !ck.is_empty() {
-                                netease_api::fetch_daily_songs(&ck).await.unwrap_or_default()
-                            } else {
-                                netease_api::fetch_container_detail("ne-playlist", "3778678", "热歌榜", None)
+                            let mut songs = Vec::new();
+                            if uid > 0 && !ck.trim().is_empty() {
+                                songs = netease_api::fetch_liked_songs(uid, &ck)
                                     .await
-                                    .map(|d| d.tracks)
-                                    .unwrap_or_default()
-                            };
+                                    .unwrap_or_default();
+                            }
+                            if songs.is_empty() && !ck.trim().is_empty() {
+                                songs = netease_api::fetch_daily_songs(&ck)
+                                    .await
+                                    .unwrap_or_default();
+                            }
+                            if songs.is_empty() {
+                                songs = netease_api::fetch_container_detail(
+                                    "ne-playlist",
+                                    "3778678",
+                                    "热歌榜",
+                                    ck_opt.as_deref(),
+                                )
+                                .await
+                                .map(|d| d.tracks)
+                                .unwrap_or_default();
+                            }
                             let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
                                 backend: PlaybackBackend::NetEase,
                                 songs,
                             });
                         }
-                        PageRoute::LibPlaylists | PageRoute::LibRecent | PageRoute::LibForYou => {
-                            let rkey = match r {
-                                PageRoute::LibPlaylists => "playlists",
-                                PageRoute::LibForYou => "foryou",
-                                _ => "recent",
-                            };
-                            let mut cards = Vec::new();
-                            if uid > 0 && !ck.is_empty() {
-                                if let Ok(pls) = netease_api::fetch_user_playlists(uid, &ck).await {
-                                    cards = pls
-                                        .into_iter()
-                                        .map(|c| MediaCardItem {
-                                            id: c.id,
-                                            kind: c.kind,
-                                            title: c.title,
-                                            subtitle: c.subtitle,
-                                            description: c.description,
-                                            artwork_url: c.artwork_url,
-                                            badge: c.badge,
-                                            track_input: c.track_input,
-                                        })
-                                        .collect();
+                        PageRoute::LibForYou => {
+                            let mut cards: Vec<MediaCardItem> = Vec::new();
+                            if !ck.trim().is_empty() {
+                                let (daily_songs, daily_pls) = tokio::join!(
+                                    netease_api::fetch_daily_songs_detailed(&ck),
+                                    netease_api::fetch_daily_recommended_playlists(&ck),
+                                );
+                                let daily_art = daily_songs
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|v| v.first())
+                                    .and_then(|s| s.track.artwork_url.clone());
+                                let daily_sub = daily_songs
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|v| v.first())
+                                    .and_then(|s| s.reason.clone())
+                                    .unwrap_or_else(|| "根据你的音乐口味每日更新".to_string());
+                                cards.push(MediaCardItem {
+                                    id: "daily".to_string(),
+                                    kind: "ne-daily".to_string(),
+                                    title: "每日推荐歌曲".to_string(),
+                                    subtitle: daily_sub,
+                                    description: String::new(),
+                                    artwork_url: daily_art,
+                                    badge: Some("每日推荐".to_string()),
+                                    track_input: None,
+                                });
+                                cards.push(MediaCardItem {
+                                    id: "latest".to_string(),
+                                    kind: "ne-daily-history".to_string(),
+                                    title: "历史日推".to_string(),
+                                    subtitle: "回顾往期每日推荐歌单".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("历史日推".to_string()),
+                                    track_input: None,
+                                });
+                                cards.push(MediaCardItem {
+                                    id: "week".to_string(),
+                                    kind: "ne-ranking-week".to_string(),
+                                    title: "听歌排行 · 周榜".to_string(),
+                                    subtitle: "近 7 天最常播放曲目".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("周榜".to_string()),
+                                    track_input: None,
+                                });
+                                if let Ok(pls) = daily_pls {
+                                    cards.extend(pls.into_iter().map(platform_card_to_media_card));
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(b) = netease_api::fetch_home_and_browse(non_empty_opt(&ck).as_deref()).await {
+                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
                                     cards = b
+                                        .home_data
                                         .playlists
                                         .into_iter()
-                                        .map(|c| MediaCardItem {
-                                            id: c.id,
-                                            kind: c.kind,
-                                            title: c.title,
-                                            subtitle: c.subtitle,
-                                            description: c.description,
-                                            artwork_url: c.artwork_url,
-                                            badge: c.badge,
-                                            track_input: c.track_input,
-                                        })
+                                        .map(platform_card_to_media_card)
                                         .collect();
                                 }
                             }
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend: PlaybackBackend::NetEase,
-                                route_key: rkey.to_string(),
+                                route_key: "foryou".to_string(),
                                 cards,
                             });
                         }
-                        PageRoute::LibAlbums | PageRoute::LibArtists => {
-                            let rkey = if matches!(r, PageRoute::LibAlbums) { "albums" } else { "artists" };
-                            if let Ok(b) = netease_api::fetch_home_and_browse(non_empty_opt(&ck).as_deref()).await {
-                                let cards = b
-                                    .albums
-                                    .into_iter()
-                                    .map(|c| MediaCardItem {
-                                        id: c.id,
-                                        kind: c.kind,
-                                        title: c.title,
-                                        subtitle: c.subtitle,
-                                        description: c.description,
-                                        artwork_url: c.artwork_url,
-                                        badge: c.badge,
-                                        track_input: c.track_input,
-                                    })
-                                    .collect();
-                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
-                                    backend: PlaybackBackend::NetEase,
-                                    route_key: rkey.to_string(),
-                                    cards,
-                                });
+                        PageRoute::LibPlaylists => {
+                            let mut cards: Vec<MediaCardItem> = Vec::new();
+                            if uid > 0 && !ck.trim().is_empty() {
+                                if let Ok(cat) =
+                                    netease_api::fetch_user_playlists_categorized(uid, &ck).await
+                                {
+                                    if let Some(liked) = cat.liked {
+                                        cards.push(platform_card_to_media_card(liked));
+                                    }
+                                    cards.extend(
+                                        cat.created.into_iter().map(platform_card_to_media_card),
+                                    );
+                                    cards.extend(
+                                        cat.subscribed.into_iter().map(platform_card_to_media_card),
+                                    );
+                                }
                             }
+                            if cards.is_empty() {
+                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
+                                    cards = b
+                                        .home_data
+                                        .playlists
+                                        .into_iter()
+                                        .map(platform_card_to_media_card)
+                                        .collect();
+                                }
+                            }
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend: PlaybackBackend::NetEase,
+                                route_key: "playlists".to_string(),
+                                cards,
+                            });
+                        }
+                        PageRoute::LibAlbums => {
+                            let mut cards: Vec<MediaCardItem> = Vec::new();
+                            if !ck.trim().is_empty() {
+                                if let Ok(albs) =
+                                    netease_api::fetch_subscribed_albums(&ck, 60, 0).await
+                                {
+                                    cards = albs.into_iter().map(platform_card_to_media_card).collect();
+                                }
+                            }
+                            if cards.is_empty() {
+                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
+                                    cards = b
+                                        .home_data
+                                        .albums
+                                        .into_iter()
+                                        .map(platform_card_to_media_card)
+                                        .collect();
+                                }
+                            }
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend: PlaybackBackend::NetEase,
+                                route_key: "albums".to_string(),
+                                cards,
+                            });
+                        }
+                        PageRoute::LibArtists => {
+                            let mut cards: Vec<MediaCardItem> = Vec::new();
+                            if !ck.trim().is_empty() {
+                                if let Ok(arts) =
+                                    netease_api::fetch_subscribed_artists(&ck, 60, 0).await
+                                {
+                                    cards = arts.into_iter().map(platform_card_to_media_card).collect();
+                                }
+                            }
+                            if cards.is_empty() {
+                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
+                                    for sec in b
+                                        .home_data
+                                        .home_sections
+                                        .into_iter()
+                                        .chain(b.home_data.browse_sections.into_iter())
+                                    {
+                                        for it in sec.items {
+                                            if it.kind == "ne-artist" {
+                                                cards.push(platform_card_to_media_card(it));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend: PlaybackBackend::NetEase,
+                                route_key: "artists".to_string(),
+                                cards,
+                            });
                         }
                         _ => {}
                     }
@@ -12246,90 +12412,126 @@ impl AppUi {
                 let r = route.clone();
                 self.rt.spawn(async move {
                     let _guard = lib_guard;
+                    let ck_opt = non_empty_opt(&ck);
                     match r {
-                        PageRoute::LibSongs => {
-                            if let Ok(det) = qq_api::fetch_container_detail(
-                                "qq-toplist",
-                                "26",
-                                "QQ 热歌榜",
-                                non_empty_opt(&ck).as_deref(),
-                            )
-                            .await
+                        PageRoute::LibRecent => {
+                            if let Ok(bundle) =
+                                qq_api::fetch_recent_plays(ck_opt.as_deref(), 50).await
                             {
-                                let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
+                                let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
                                     backend: PlaybackBackend::QQMusic,
-                                    songs: det.tracks,
+                                    bundle,
                                 });
                             }
                         }
-                        PageRoute::LibPlaylists | PageRoute::LibRecent | PageRoute::LibForYou => {
-                            let rkey = match r {
-                                PageRoute::LibPlaylists => "playlists",
-                                PageRoute::LibForYou => "foryou",
-                                _ => "recent",
-                            };
+                        PageRoute::LibSongs => {
+                            let mut songs = Vec::new();
+                            if !ck.trim().is_empty() {
+                                if let Ok(det) = qq_api::fetch_liked_songs(&ck).await {
+                                    songs = det.tracks;
+                                }
+                            }
+                            if songs.is_empty() {
+                                if let Ok(det) = qq_api::fetch_container_detail(
+                                    "qq-toplist",
+                                    "26",
+                                    "QQ 热歌榜",
+                                    ck_opt.as_deref(),
+                                )
+                                .await
+                                {
+                                    songs = det.tracks;
+                                }
+                            }
+                            let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
+                                backend: PlaybackBackend::QQMusic,
+                                songs,
+                            });
+                        }
+                        PageRoute::LibForYou => {
+                            let mut cards: Vec<MediaCardItem> = vec![
+                                MediaCardItem {
+                                    id: "daily".to_string(),
+                                    kind: "qq-daily".to_string(),
+                                    title: "每日 30 首".to_string(),
+                                    subtitle: "QQ 音乐每日个性推荐".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("每日推荐".to_string()),
+                                    track_input: None,
+                                },
+                                MediaCardItem {
+                                    id: "radar".to_string(),
+                                    kind: "qq-radar".to_string(),
+                                    title: "猜你喜欢雷达".to_string(),
+                                    subtitle: "个性算法随心听".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("雷达".to_string()),
+                                    track_input: None,
+                                },
+                            ];
+                            if let Ok(data) = qq_api::fetch_home_page_data(ck_opt.as_deref()).await {
+                                cards.extend(
+                                    data.playlists.into_iter().map(platform_card_to_media_card),
+                                );
+                            }
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend: PlaybackBackend::QQMusic,
+                                route_key: "foryou".to_string(),
+                                cards,
+                            });
+                        }
+                        PageRoute::LibPlaylists => {
                             let mut cards = Vec::new();
                             if !ck.trim().is_empty() {
                                 if let Ok(pls) = qq_api::fetch_user_playlists(&ck).await {
                                     cards = pls
                                         .into_iter()
-                                        .map(|c| MediaCardItem {
-                                            id: c.id,
-                                            kind: c.kind,
-                                            title: c.title,
-                                            subtitle: c.subtitle,
-                                            description: c.description,
-                                            artwork_url: c.artwork_url,
-                                            badge: c.badge,
-                                            track_input: None,
-                                        })
+                                        .map(|c| platform_card_to_media_card(c.into_platform_card()))
                                         .collect();
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(b) = qq_api::fetch_home_and_browse(non_empty_opt(&ck).as_deref()).await {
-                                    cards = b
+                                if let Ok(data) = qq_api::fetch_home_page_data(ck_opt.as_deref()).await {
+                                    cards = data
                                         .playlists
                                         .into_iter()
-                                        .map(|c| MediaCardItem {
-                                            id: c.id,
-                                            kind: c.kind,
-                                            title: c.title,
-                                            subtitle: c.subtitle,
-                                            description: c.description,
-                                            artwork_url: c.artwork_url,
-                                            badge: c.badge,
-                                            track_input: None,
-                                        })
+                                        .map(platform_card_to_media_card)
                                         .collect();
                                 }
                             }
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend: PlaybackBackend::QQMusic,
-                                route_key: rkey.to_string(),
+                                route_key: "playlists".to_string(),
                                 cards,
                             });
                         }
-                        PageRoute::LibAlbums | PageRoute::LibArtists => {
-                            let rkey = if matches!(r, PageRoute::LibAlbums) { "albums" } else { "artists" };
-                            if let Ok(b) = qq_api::fetch_home_and_browse(non_empty_opt(&ck).as_deref()).await {
-                                let cards = b
+                        PageRoute::LibAlbums => {
+                            if let Ok(data) = qq_api::fetch_home_page_data(ck_opt.as_deref()).await {
+                                let cards: Vec<MediaCardItem> = data
                                     .albums
                                     .into_iter()
-                                    .map(|c| MediaCardItem {
-                                        id: c.id,
-                                        kind: c.kind,
-                                        title: c.title,
-                                        subtitle: c.subtitle,
-                                        description: c.description,
-                                        artwork_url: c.artwork_url,
-                                        badge: c.badge,
-                                        track_input: None,
-                                    })
+                                    .map(platform_card_to_media_card)
                                     .collect();
                                 let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                     backend: PlaybackBackend::QQMusic,
-                                    route_key: rkey.to_string(),
+                                    route_key: "albums".to_string(),
+                                    cards,
+                                });
+                            }
+                        }
+                        PageRoute::LibArtists => {
+                            if let Ok(arts) =
+                                qq_api::fetch_popular_artists(ck_opt.as_deref(), -100, 48).await
+                            {
+                                let cards: Vec<MediaCardItem> = arts
+                                    .into_iter()
+                                    .map(|c| platform_card_to_media_card(c.into_platform_card()))
+                                    .collect();
+                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                    backend: PlaybackBackend::QQMusic,
+                                    route_key: "artists".to_string(),
                                     cards,
                                 });
                             }
@@ -12362,6 +12564,18 @@ impl AppUi {
                     let _guard = lib_guard;
                     let ck_opt = non_empty_opt(&ck);
                     match r {
+                        PageRoute::LibRecent => {
+                            if !ck.trim().is_empty() {
+                                if let Ok(bundle) =
+                                    bilibili_api::fetch_watch_history(&ck, 60).await
+                                {
+                                    let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
+                                        backend: PlaybackBackend::Bilibili,
+                                        bundle,
+                                    });
+                                }
+                            }
+                        }
                         PageRoute::LibSongs => {
                             let tracks = match bilibili_api::fetch_home_bundle(ck_opt.as_deref()).await {
                                 Ok(b) if !b.tracks.is_empty() => b.tracks,
@@ -12374,44 +12588,88 @@ impl AppUi {
                                 songs: tracks,
                             });
                         }
-                        PageRoute::LibPlaylists | PageRoute::LibRecent | PageRoute::LibForYou => {
-                            let rkey = match r {
-                                PageRoute::LibPlaylists => "playlists",
-                                PageRoute::LibForYou => "foryou",
-                                _ => "recent",
-                            };
+                        PageRoute::LibPlaylists => {
                             let mut cards = Vec::new();
-                            if !ck.trim().is_empty() && matches!(r, PageRoute::LibPlaylists | PageRoute::LibRecent) {
+                            if !ck.trim().is_empty() {
+                                cards.push(MediaCardItem {
+                                    id: "toview".to_string(),
+                                    kind: "bili-toview".to_string(),
+                                    title: "稍后再看".to_string(),
+                                    subtitle: "B 站稍后再看列表".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("稍后再看".to_string()),
+                                    track_input: None,
+                                });
+                                cards.push(MediaCardItem {
+                                    id: "history".to_string(),
+                                    kind: "bili-history".to_string(),
+                                    title: "观看历史".to_string(),
+                                    subtitle: "B 站云端历史记录".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("历史".to_string()),
+                                    track_input: None,
+                                });
+                                cards.push(MediaCardItem {
+                                    id: "dynamic".to_string(),
+                                    kind: "bili-dynamic".to_string(),
+                                    title: "关注 UP 主动态".to_string(),
+                                    subtitle: "已关注 UP 主最新投稿".to_string(),
+                                    description: String::new(),
+                                    artwork_url: None,
+                                    badge: Some("动态".to_string()),
+                                    track_input: None,
+                                });
                                 if let Ok(favs) = bilibili_api::fetch_user_favorites(&ck).await {
-                                    cards = favs.into_iter().map(bili_card_to_media_card).collect();
+                                    cards.extend(favs.into_iter().map(bili_card_to_media_card));
                                 }
                             }
                             if cards.is_empty() {
                                 if let Ok(b) = bilibili_api::fetch_home_bundle(ck_opt.as_deref()).await {
-                                    if matches!(r, PageRoute::LibPlaylists) && !b.fav_folders.is_empty() {
-                                        cards = b.fav_folders.into_iter().map(bili_card_to_media_card).collect();
-                                    } else {
-                                        cards = extract_cards_from_shelves(&b.shelves, 24);
-                                    }
+                                    cards = extract_cards_from_shelves(&b.shelves, 24);
                                 }
                             }
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend: PlaybackBackend::Bilibili,
-                                route_key: rkey.to_string(),
+                                route_key: "playlists".to_string(),
                                 cards,
                             });
                         }
-                        PageRoute::LibAlbums | PageRoute::LibArtists => {
-                            let rkey = if matches!(r, PageRoute::LibAlbums) { "albums" } else { "artists" };
+                        PageRoute::LibForYou => {
                             if let Ok(b) = bilibili_api::fetch_home_bundle(ck_opt.as_deref()).await {
-                                let cards = if matches!(r, PageRoute::LibArtists) {
-                                    extract_cards_from_shelves(&b.browse_shelves, 24)
-                                } else {
-                                    extract_cards_from_shelves(&b.shelves, 24)
-                                };
+                                let cards = extract_cards_from_shelves(&b.shelves, 24);
                                 let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                     backend: PlaybackBackend::Bilibili,
-                                    route_key: rkey.to_string(),
+                                    route_key: "foryou".to_string(),
+                                    cards,
+                                });
+                            }
+                        }
+                        PageRoute::LibArtists => {
+                            let mut cards: Vec<MediaCardItem> = Vec::new();
+                            if !ck.trim().is_empty() {
+                                if let Ok(ups) = bilibili_api::fetch_followed_ups(&ck, 1).await {
+                                    cards = ups.into_iter().map(bili_card_to_media_card).collect();
+                                }
+                            }
+                            if cards.is_empty() {
+                                if let Ok(b) = bilibili_api::fetch_home_bundle(ck_opt.as_deref()).await {
+                                    cards = extract_cards_from_shelves(&b.browse_shelves, 24);
+                                }
+                            }
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend: PlaybackBackend::Bilibili,
+                                route_key: "artists".to_string(),
+                                cards,
+                            });
+                        }
+                        PageRoute::LibAlbums => {
+                            if let Ok(b) = bilibili_api::fetch_home_bundle(ck_opt.as_deref()).await {
+                                let cards = extract_cards_from_shelves(&b.shelves, 24);
+                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                    backend: PlaybackBackend::Bilibili,
+                                    route_key: "albums".to_string(),
                                     cards,
                                 });
                             }
@@ -12426,25 +12684,89 @@ impl AppUi {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 let tok = self.settings.spotify_token.trim().to_string();
-                if tok.is_empty() {
-                    return;
-                }
+                let has_auth = !tok.is_empty() || spotify_api::has_saved_session();
                 let r = route.clone();
                 self.rt.spawn(async move {
                     let _guard = lib_guard;
                     match r {
-                        PageRoute::LibSongs => {
-                            if let Ok(songs) = spotify_api::fetch_user_saved_tracks(&tok).await {
-                                let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
-                                    backend: PlaybackBackend::Spotify,
-                                    songs,
-                                });
+                        PageRoute::LibRecent => {
+                            if has_auth {
+                                if let Ok(bundle) = spotify_api::fetch_recently_played(&tok).await {
+                                    let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
+                                        backend: PlaybackBackend::Spotify,
+                                        bundle,
+                                    });
+                                }
                             }
                         }
-                        PageRoute::LibPlaylists => {
-                            if let Ok(pls) = spotify_api::fetch_user_library_playlists(&tok).await {
-                                let cards: Vec<MediaCardItem> =
-                                    pls.into_iter().map(spotify_card_to_media_card).collect();
+                        PageRoute::LibSongs => {
+                            if has_auth {
+                                if let Ok(songs) = spotify_api::fetch_user_saved_tracks(&tok).await {
+                                    let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
+                                        backend: PlaybackBackend::Spotify,
+                                        songs,
+                                    });
+                                }
+                            }
+                        }
+                        PageRoute::LibPlaylists | PageRoute::LibAlbums | PageRoute::LibArtists => {
+                            if has_auth {
+                                if let Ok(snap) = spotify_api::fetch_user_library_full(&tok).await {
+                                    let mut all_pls: Vec<MediaCardItem> = snap
+                                        .made_playlists
+                                        .into_iter()
+                                        .chain(snap.saved_playlists.into_iter())
+                                        .map(spotify_card_to_media_card)
+                                        .collect();
+                                    if all_pls.is_empty() {
+                                        if let Ok(pls) =
+                                            spotify_api::fetch_user_library_playlists(&tok).await
+                                        {
+                                            all_pls = pls
+                                                .into_iter()
+                                                .map(spotify_card_to_media_card)
+                                                .collect();
+                                        }
+                                    }
+                                    let albs: Vec<MediaCardItem> = snap
+                                        .albums
+                                        .into_iter()
+                                        .map(spotify_card_to_media_card)
+                                        .collect();
+                                    let arts: Vec<MediaCardItem> = snap
+                                        .artists
+                                        .into_iter()
+                                        .map(spotify_card_to_media_card)
+                                        .collect();
+                                    let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                        backend: PlaybackBackend::Spotify,
+                                        route_key: "playlists".to_string(),
+                                        cards: all_pls,
+                                    });
+                                    let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                        backend: PlaybackBackend::Spotify,
+                                        route_key: "albums".to_string(),
+                                        cards: albs,
+                                    });
+                                    let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                        backend: PlaybackBackend::Spotify,
+                                        route_key: "artists".to_string(),
+                                        cards: arts,
+                                    });
+                                }
+                            } else if matches!(r, PageRoute::LibPlaylists) {
+                                // Guest fallback: Charts + Browse Categories
+                                let (charts, cats) = tokio::join!(
+                                    spotify_api::fetch_charts(&tok),
+                                    spotify_api::fetch_browse_categories(&tok),
+                                );
+                                let mut cards: Vec<MediaCardItem> = Vec::new();
+                                if let Ok(ch) = charts {
+                                    cards.extend(ch.into_iter().map(platform_card_to_media_card));
+                                }
+                                if let Ok(ct) = cats {
+                                    cards.extend(ct.into_iter().map(platform_card_to_media_card));
+                                }
                                 let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                     backend: PlaybackBackend::Spotify,
                                     route_key: "playlists".to_string(),
@@ -12452,54 +12774,19 @@ impl AppUi {
                                 });
                             }
                         }
-                        PageRoute::LibAlbums => {
-                            if let Ok(albs) = spotify_api::fetch_user_library_albums(&tok).await {
-                                let cards: Vec<MediaCardItem> =
-                                    albs.into_iter().map(spotify_card_to_media_card).collect();
-                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
-                                    backend: PlaybackBackend::Spotify,
-                                    route_key: "albums".to_string(),
-                                    cards,
-                                });
-                            }
-                        }
-                        PageRoute::LibArtists => {
-                            if let Ok(arts) = spotify_api::fetch_user_library_artists(&tok).await {
-                                let cards: Vec<MediaCardItem> =
-                                    arts.into_iter().map(spotify_card_to_media_card).collect();
-                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
-                                    backend: PlaybackBackend::Spotify,
-                                    route_key: "artists".to_string(),
-                                    cards,
-                                });
-                            }
-                        }
-                        PageRoute::LibRecent | PageRoute::LibForYou => {
-                            let rkey = if matches!(r, PageRoute::LibForYou) {
-                                "foryou"
-                            } else {
-                                "recent"
-                            };
+                        PageRoute::LibForYou => {
                             if let Ok(bundle) = spotify_api::fetch_home_bundle(&tok).await {
-                                let mut cards: Vec<MediaCardItem> = if matches!(r, PageRoute::LibForYou) {
-                                    bundle
-                                        .playlists
-                                        .into_iter()
-                                        .map(spotify_card_to_media_card)
-                                        .collect()
-                                } else {
-                                    bundle
-                                        .albums
-                                        .into_iter()
-                                        .map(spotify_card_to_media_card)
-                                        .collect()
-                                };
+                                let mut cards: Vec<MediaCardItem> = bundle
+                                    .playlists
+                                    .into_iter()
+                                    .map(spotify_card_to_media_card)
+                                    .collect();
                                 if cards.is_empty() {
                                     cards = extract_cards_from_shelves(&bundle.shelves, 24);
                                 }
                                 let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                     backend: PlaybackBackend::Spotify,
-                                    route_key: rkey.to_string(),
+                                    route_key: "foryou".to_string(),
                                     cards,
                                 });
                             }
@@ -12691,12 +12978,25 @@ impl AppUi {
         }
         match ev.backend {
             PlaybackBackend::NetEase if self.settings.netease_scrobble => {
-                // Phase 2C hook: netease_api::report_play_scrobble(&ev, cookie)
-                let _ = ev;
+                let ck = self.settings.netease_cookie.trim().to_string();
+                if !ck.is_empty() {
+                    self.rt.spawn(async move {
+                        let _ = netease_api::report_play_scrobble(&ev, &ck).await;
+                    });
+                }
             }
             PlaybackBackend::Bilibili if self.settings.bili_report_history => {
-                // Phase 2C hook: bilibili_api::report_playback_history(&ev, cookie)
-                let _ = ev;
+                let ck = self.settings.bili_cookie.trim().to_string();
+                if !ck.is_empty() {
+                    self.rt.spawn(async move {
+                        let _ = bilibili_api::report_playback_history(
+                            &ev.track.id,
+                            ev.played_sec,
+                            &ck,
+                        )
+                        .await;
+                    });
+                }
             }
             _ => {}
         }
@@ -13149,6 +13449,10 @@ impl AppUi {
             .map_or(true, |d| d.id != id || d.kind != kind)
         {
             self.artist_release_tab = 0;
+            self.detail_creator = None;
+            self.detail_extra_tags.clear();
+            self.detail_initial_track_index = None;
+            self.detail_is_subscribed = None;
         }
 
         // Pure local Apple Music virtual playlist: load instantaneously from local ledger with 0 network calls!
@@ -13246,13 +13550,18 @@ impl AppUi {
         let req_kind = kind.clone();
 
         let handle = self.rt.spawn(async move {
-            let res = Self::fetch_container_detail_api(sf, utok, kind, id, title_hint).await;
+            let (res, extra_meta) =
+                match Self::fetch_container_detail_with_meta(sf, utok, kind, id, title_hint).await {
+                    Ok((det, meta)) => (Ok(det), meta),
+                    Err(e) => (Err(e), None),
+                };
             let _ = tx.send(AsyncMsg::ContainerLoaded {
                 seq: req_seq,
                 backend,
                 req_kind,
                 expected_id,
                 res,
+                extra_meta,
             });
             Self::post_ui_wake(hwnd);
         });
@@ -13399,6 +13708,48 @@ impl AppUi {
         })
     }
 
+    async fn fetch_container_detail_with_meta(
+        sf: String,
+        utok: Option<String>,
+        kind: String,
+        id: String,
+        title_hint: String,
+    ) -> Result<(ContainerDetailData, Option<DetailExtraMeta>), String> {
+        if kind.starts_with("ne-") {
+            let ck = active_netease_cookie();
+            let det =
+                netease_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
+            let meta = DetailExtraMeta::from_platform_detail(&det);
+            return Ok((platform_detail_to_container(det), Some(meta)));
+        }
+        if kind.starts_with("qq-") {
+            let ck = active_qq_cookie();
+            let det =
+                qq_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
+            let meta = DetailExtraMeta::from_platform_detail(&det);
+            return Ok((platform_detail_to_container(det), Some(meta)));
+        }
+        if kind.starts_with("bili-") {
+            let ck = active_bili_cookie();
+            let det = bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref()).await?;
+            let meta = DetailExtraMeta::from_platform_detail(&det);
+            return Ok((platform_detail_to_container(det), Some(meta)));
+        }
+        if kind.starts_with("sp-") {
+            let tok = ACTIVE_SPOTIFY_TOKEN
+                .read()
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let det = spotify_api::fetch_platform_detail(&kind, &id, &tok).await?;
+            let meta = DetailExtraMeta::from_platform_detail(&det);
+            return Ok((platform_detail_to_container(det), Some(meta)));
+        }
+        Self::fetch_container_detail_api(sf, utok, kind, id, title_hint)
+            .await
+            .map(|d| (d, None))
+    }
+
     pub async fn fetch_container_detail_api(
         sf: String,
         utok: Option<String>,
@@ -13407,72 +13758,14 @@ impl AppUi {
         title_hint: String,
     ) -> Result<ContainerDetailData, String> {
                 if kind.starts_with("ne-") {
-                    let ck = ACTIVE_NE_COOKIE
-                        .read()
-                        .ok()
-                        .map(|s| s.clone())
-                        .filter(|s| !s.is_empty());
-                    let det = netease_api::fetch_container_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
-                    let related_albums = det
-                        .related_albums
-                        .into_iter()
-                        .map(|a| MediaCardItem {
-                            id: a.id,
-                            kind: a.kind,
-                            title: a.title,
-                            subtitle: a.subtitle,
-                            description: a.description,
-                            artwork_url: a.artwork_url,
-                            badge: a.badge,
-                            track_input: a.track_input,
-                        })
-                        .collect();
-                    return Ok(ContainerDetailData {
-                        id: det.id,
-                        kind: det.kind,
-                        title: det.title,
-                        subtitle: det.subtitle,
-                        description: det.description,
-                        artwork_url: det.artwork_url,
-                        motion_video_url: None,
-                        tracks: det.tracks,
-                        related_albums,
-                        release_sections: Vec::new(),
-                    });
+                    let ck = active_netease_cookie();
+                    let det = netease_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
+                    return Ok(platform_detail_to_container(det));
                 }
                 if kind.starts_with("qq-") {
-                    let ck = ACTIVE_QQ_COOKIE
-                        .read()
-                        .ok()
-                        .map(|s| s.clone())
-                        .filter(|s| !s.is_empty());
-                    let det = qq_api::fetch_container_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
-                    let related_albums = det
-                        .related_albums
-                        .into_iter()
-                        .map(|a| MediaCardItem {
-                            id: a.id,
-                            kind: a.kind,
-                            title: a.title,
-                            subtitle: a.subtitle,
-                            description: a.description,
-                            artwork_url: a.artwork_url,
-                            badge: a.badge,
-                            track_input: None,
-                        })
-                        .collect();
-                    return Ok(ContainerDetailData {
-                        id: det.id,
-                        kind: det.kind,
-                        title: det.title,
-                        subtitle: det.subtitle,
-                        description: det.description,
-                        artwork_url: det.artwork_url,
-                        motion_video_url: None,
-                        tracks: det.tracks,
-                        related_albums,
-                        release_sections: Vec::new(),
-                    });
+                    let ck = active_qq_cookie();
+                    let det = qq_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
+                    return Ok(platform_detail_to_container(det));
                 }
                 if kind.starts_with("local-")
                     || kind.starts_with("subsonic-")
@@ -13486,13 +13779,9 @@ impl AppUi {
                     return Ok(local_detail_to_container(det));
                 }
                 if kind.starts_with("bili-") {
-                    let ck = ACTIVE_BILI_COOKIE
-                        .read()
-                        .ok()
-                        .map(|s| s.clone())
-                        .filter(|s| !s.is_empty());
-                    let det = bilibili_api::fetch_detail(&kind, &id, ck.as_deref()).await?;
-                    return Ok(bili_detail_to_container(det));
+                    let ck = active_bili_cookie();
+                    let det = bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref()).await?;
+                    return Ok(platform_detail_to_container(det));
                 }
                 if kind.starts_with("sp-") {
                     let tok = ACTIVE_SPOTIFY_TOKEN
@@ -13500,11 +13789,8 @@ impl AppUi {
                         .ok()
                         .map(|s| s.trim().to_string())
                         .unwrap_or_default();
-                    if tok.is_empty() {
-                        return Err("请先登录 Spotify（点击「打开 Spotify 登录窗口」）后再查看详情".to_string());
-                    }
-                    let det = spotify_api::fetch_detail(&kind, &id, &tok).await?;
-                    return Ok(spotify_detail_to_container(det));
+                    let det = spotify_api::fetch_platform_detail(&kind, &id, &tok).await?;
+                    return Ok(platform_detail_to_container(det));
                 }
                 if kind == "library-artists" || kind == "artists" || kind == "artist" {
                     let am_locale = i18n::am_api_locale();
@@ -16029,7 +16315,7 @@ impl AppUi {
                         } else if kind == "ne-station" {
                             netease_api::fetch_station_tracks(&id, ck.as_deref()).await
                         } else {
-                            netease_api::fetch_container_detail(&kind, &id, "", ck.as_deref())
+                            netease_api::fetch_platform_detail(&kind, &id, "", ck.as_deref())
                                 .await
                                 .map(|d| d.tracks)
                         };
@@ -16124,17 +16410,20 @@ impl AppUi {
                     self.rt.spawn(async move {
                         let tracks_res = if kind == "qq-song" {
                             let mid = qq_api::strip_qq_id(&id);
-                            Ok(vec![AgentTrackInput {
-                                id: format!("qq:{mid}"),
-                                catalog_id: Some(mid),
-                                kind: Some("qq-song".to_string()),
-                                name: "QQ 音乐单曲".to_string(),
-                                ..Default::default()
-                            }])
+                            match qq_api::fetch_song_detail(&mid, ck.as_deref()).await {
+                                Ok(meta) => Ok(vec![meta.track]),
+                                Err(_) => Ok(vec![AgentTrackInput {
+                                    id: format!("qq:{mid}"),
+                                    catalog_id: Some(mid),
+                                    kind: Some("qq-song".to_string()),
+                                    name: "QQ 音乐单曲".to_string(),
+                                    ..Default::default()
+                                }]),
+                            }
                         } else if kind == "qq-radio" {
                             qq_api::fetch_radio_tracks(&id, ck.as_deref()).await
                         } else {
-                            qq_api::fetch_container_detail(&kind, &id, "", ck.as_deref())
+                            qq_api::fetch_platform_detail(&kind, &id, "", ck.as_deref())
                                 .await
                                 .map(|d| d.tracks)
                         };
@@ -16286,7 +16575,7 @@ impl AppUi {
                             let ch = (!id.is_empty()).then_some(id.as_str());
                             bilibili_api::fetch_radio_tracks(ck.as_deref(), ch).await
                         } else {
-                            bilibili_api::fetch_detail(&kind, &id, ck.as_deref())
+                            bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref())
                                 .await
                                 .map(|d| d.tracks)
                         };
@@ -16340,7 +16629,7 @@ impl AppUi {
                 {
                     let tok = self.settings.spotify_token.trim().to_string();
                     let is_direct_track = kind == "sp-song" || kind == "sp-track" || id.starts_with("sp:");
-                    if tok.is_empty() && !is_direct_track {
+                    if tok.is_empty() && !spotify_api::has_saved_session() && !is_direct_track {
                         self.set_banner(
                             "请先登录 Spotify（点击「打开 Spotify 登录窗口」）后再播放歌单或专辑".to_string(),
                             true,
@@ -16369,7 +16658,7 @@ impl AppUi {
                         } else if kind == "sp-radio" {
                             spotify_api::fetch_radio_tracks(&tok).await
                         } else {
-                            spotify_api::fetch_detail(&kind, &id, &tok)
+                            spotify_api::fetch_platform_detail(&kind, &id, &tok)
                                 .await
                                 .map(|d| d.tracks)
                         };
@@ -16672,7 +16961,9 @@ impl AppUi {
             }
             UiAction::ToggleRepeatMode => {
                 self.repeat_on = !self.repeat_on;
-                native_player::set_repeat(self.repeat_on && !self.hybrid_queue_active);
+                let rep = self.repeat_on && !self.hybrid_queue_active;
+                native_player::set_repeat(rep);
+                spotify_player::set_repeat_one(rep);
             }
             UiAction::ToggleLyricsOverlay => {
                 self.show_lyrics_overlay = !self.show_lyrics_overlay;
@@ -17050,7 +17341,7 @@ impl AppUi {
                 }
             }
             UiAction::VerifySpotifyAccount => {
-                if self.settings.spotify_token.trim().is_empty() {
+                if self.settings.spotify_token.trim().is_empty() && !spotify_api::has_saved_session() {
                     self.set_banner(
                         "尚未保存 Spotify 令牌，请先登录网页窗口或粘贴令牌".to_string(),
                         true,
@@ -17066,7 +17357,7 @@ impl AppUi {
                 self.set_banner("已关闭 Spotify 音频引擎进程".to_string(), false);
             }
             UiAction::LogoutSpotify => {
-                spotify_player::shutdown();
+                spotify_player::logout();
                 self.settings.spotify_token.clear();
                 self.settings.spotify_user_id.clear();
                 self.settings.spotify_display_name.clear();
@@ -17469,9 +17760,9 @@ impl AppUi {
                 self.save_settings();
                 self.set_banner(
                     if self.settings.bili_prefer_dolby {
-                        "已开启优先杜比全景声音轨（需系统安装杜比解码器）".to_string()
+                        "已开启优先杜比音轨（需系统安装杜比解码器）".to_string()
                     } else {
-                        "已关闭优先杜比全景声音轨（优先 FLAC / 192k AAC）".to_string()
+                        "已关闭优先杜比音轨（优先 FLAC / 192k AAC）".to_string()
                     },
                     false,
                 );
@@ -18879,6 +19170,9 @@ impl AppUi {
                 let sf = self.settings.storefront.clone();
                 let utok = non_empty_opt(&self.settings.user_token);
                 let ne_cookie = self.settings.netease_cookie.clone();
+                let qq_cookie = self.settings.qq_cookie.clone();
+                let bili_cookie = self.settings.bili_cookie.clone();
+                let sp_tok = self.settings.spotify_token.trim().to_string();
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.rt.spawn(async move {
@@ -18902,16 +19196,58 @@ impl AppUi {
                             .await
                         }
                         PlaybackBackend::QQMusic => {
-                            Err("QQ 音乐网页端暂不开放直接写入云端歌单，可使用「跨平台复制」同步至 Apple Music 或网易云".to_string())
+                            if qq_cookie.trim().is_empty() {
+                                Err("请先在设置中粘贴 QQ 音乐 Cookie 后再收藏至歌单".to_string())
+                            } else if playlist_id == "liked" || playlist_id == "201" {
+                                qq_api::like_or_unlike_song(&track.id, true, &qq_cookie)
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                let tid = playlist_id.trim().parse::<u64>().unwrap_or(0);
+                                if tid == 0 {
+                                    Err("无效的 QQ 音乐目标歌单 ID".to_string())
+                                } else {
+                                    qq_api::add_or_remove_playlist_tracks(
+                                        0,
+                                        tid,
+                                        &[track.id.clone()],
+                                        true,
+                                        &qq_cookie,
+                                    )
+                                    .await
+                                    .map(|_| ())
+                                }
+                            }
                         }
                         PlaybackBackend::Local => {
                             Err("本地与 NAS 音乐源暂不支持直接写入云端歌单".to_string())
                         }
                         PlaybackBackend::Bilibili => {
-                            Err("B 站音频暂不支持直接写入收藏夹，请在 B 站 App 或网页端收藏".to_string())
+                            if bili_cookie.trim().is_empty() {
+                                Err("请先在设置中登录 B 站账号后再收藏音频".to_string())
+                            } else {
+                                bilibili_api::deal_favorite_video(
+                                    &track.id,
+                                    &[playlist_id.clone()],
+                                    &[],
+                                    &bili_cookie,
+                                )
+                                .await
+                            }
                         }
                         PlaybackBackend::Spotify => {
-                            Err("Spotify 暂不支持直接写入云端歌单，请在 Spotify 网页窗口中收藏".to_string())
+                            if sp_tok.is_empty() && !spotify_api::has_saved_session() {
+                                Err("请先登录 Spotify 账号后再收藏至歌单".to_string())
+                            } else if playlist_id == "liked" || playlist_id == "sp-liked" {
+                                spotify_api::set_track_liked(&track.id, true, &sp_tok).await
+                            } else {
+                                spotify_api::add_to_playlist(
+                                    &playlist_id,
+                                    &[track.id.clone()],
+                                    &sp_tok,
+                                )
+                                .await
+                            }
                         }
                         PlaybackBackend::ExternalSmtc => {
                             Err("外置 SMTC 模式下请先切换至对应音乐平台后端".to_string())
@@ -18998,6 +19334,15 @@ impl AppUi {
                 let ne_ck = non_empty_opt(&self.settings.netease_cookie);
                 let qq_ck = non_empty_opt(&self.settings.qq_cookie);
                 let local_sources = self.settings.local_sources.clone();
+                let bili_ck = non_empty_opt(&self.settings.bili_cookie);
+                let current_bili_bvid = self
+                    .smtc
+                    .adam_id
+                    .as_deref()
+                    .and_then(|aid| aid.strip_prefix("bili:"))
+                    .map(|rest| rest.split(':').next().unwrap_or("").to_string())
+                    .filter(|bv| bv.starts_with("BV") || bv.starts_with("bv"));
+                let smtc_album_matches = self.smtc.album.trim().eq_ignore_ascii_case(&clean_alb);
                 let sp_tok = self.settings.spotify_token.trim().to_string();
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
@@ -19019,18 +19364,38 @@ impl AppUi {
                             .ok()
                             .and_then(|sr| sr.albums.into_iter().next())
                             .map(|a| (a.kind, a.id, a.title)),
-                        PlaybackBackend::Bilibili => None,
-                        PlaybackBackend::Spotify => {
-                            if sp_tok.is_empty() {
-                                None
+                        PlaybackBackend::Bilibili => {
+                            if smtc_album_matches {
+                                if let Some(bv) = current_bili_bvid {
+                                    Some(("bili-video".to_string(), bv, clean_alb.clone()))
+                                } else {
+                                    bilibili_api::search(&clean_alb, bili_ck.as_deref())
+                                        .await
+                                        .ok()
+                                        .and_then(|sr| {
+                                            sr.cards
+                                                .into_iter()
+                                                .find(|c| matches!(c.kind.as_str(), "bili-video" | "bili-season" | "bili-series"))
+                                        })
+                                        .map(|c| (c.kind, c.id, c.title))
+                                }
                             } else {
-                                spotify_api::search(&clean_alb, &sp_tok)
+                                bilibili_api::search(&clean_alb, bili_ck.as_deref())
                                     .await
                                     .ok()
-                                    .and_then(|sr| sr.albums.into_iter().next())
-                                    .map(|a| (a.kind, a.id, a.title))
+                                    .and_then(|sr| {
+                                        sr.cards
+                                            .into_iter()
+                                            .find(|c| matches!(c.kind.as_str(), "bili-video" | "bili-season" | "bili-series"))
+                                    })
+                                    .map(|c| (c.kind, c.id, c.title))
                             }
                         }
+                        PlaybackBackend::Spotify => spotify_api::search(&clean_alb, &sp_tok)
+                            .await
+                            .ok()
+                            .and_then(|sr| sr.albums.into_iter().next())
+                            .map(|a| (a.kind, a.id, a.title)),
                         _ => am_api::resolve_album_by_name(&clean_alb, &artist_name, &sf, utok)
                             .await
                             .map(|(id, nm)| ("albums".to_string(), id, nm)),
@@ -19246,6 +19611,8 @@ impl AppUi {
                 let ne_q = self.settings.netease_quality;
                 let qq_ck = std::sync::Arc::new(non_empty_opt(&self.settings.qq_cookie));
                 let qq_q = self.settings.qq_quality;
+                let sp_tok = std::sync::Arc::new(self.settings.spotify_token.trim().to_string());
+                let sp_has_auth = !sp_tok.is_empty() || spotify_api::has_saved_session();
                 let lib_hint = self.audio_prefs.library_location_url.clone();
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
@@ -19256,6 +19623,7 @@ impl AppUi {
                     let utok_m = std::sync::Arc::clone(&utok);
                     let ne_ck_m = std::sync::Arc::clone(&ne_ck);
                     let qq_ck_m = std::sync::Arc::clone(&qq_ck);
+                    let sp_tok_m = std::sync::Arc::clone(&sp_tok);
                     let mut prog_throttle =
                         PlaylistProgressThrottle::new(PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS);
 
@@ -19268,6 +19636,7 @@ impl AppUi {
                             let utok_i = std::sync::Arc::clone(&utok_m);
                             let ne_i = std::sync::Arc::clone(&ne_ck_m);
                             let qq_i = std::sync::Arc::clone(&qq_ck_m);
+                            let sp_i = std::sync::Arc::clone(&sp_tok_m);
                             async move {
                                 match target {
                                     PlaybackBackend::AppleMusicNative
@@ -19299,10 +19668,18 @@ impl AppUi {
                                         )
                                         .await
                                     }
+                                    PlaybackBackend::Spotify => {
+                                        spotify_api::search_best_song_match(
+                                            &src.name,
+                                            &src.artist_name,
+                                            src.duration_sec,
+                                            sp_i.as_str(),
+                                        )
+                                        .await
+                                    }
                                     PlaybackBackend::ExternalSmtc
                                     | PlaybackBackend::Local
-                                    | PlaybackBackend::Bilibili
-                                    | PlaybackBackend::Spotify => None,
+                                    | PlaybackBackend::Bilibili => None,
                                 }
                             }
                         },
@@ -19740,10 +20117,79 @@ impl AppUi {
                                 fallback_failed: 0,
                             });
                         }
+                        PlaybackBackend::Spotify => {
+                            let matched_n = matched_tracks.len();
+                            if sp_has_auth {
+                                match spotify_api::create_playlist(&pl_title, sp_tok.as_str()).await {
+                                    Ok(pl) => {
+                                        let ids: Vec<String> =
+                                            matched_tracks.iter().map(|t| t.id.clone()).collect();
+                                        match spotify_api::add_to_playlist(
+                                            &pl.id,
+                                            &ids,
+                                            sp_tok.as_str(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                                                    gen,
+                                                    ok: true,
+                                                    message: format!(
+                                                        "已复制至 Spotify 歌单「{pl_title}」：成功导入 {matched_n}/{total} 首"
+                                                    ),
+                                                    target_backend: target,
+                                                    created_playlist_id: Some(pl.id),
+                                                    matched_tracks,
+                                                    fallback_imported: 0,
+                                                    fallback_failed: 0,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                                                    gen,
+                                                    ok: false,
+                                                    message: format!("已建歌单但写入曲目失败：{e}"),
+                                                    target_backend: target,
+                                                    created_playlist_id: Some(pl.id),
+                                                    matched_tracks,
+                                                    fallback_imported: 0,
+                                                    fallback_failed: 0,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                                            gen,
+                                            ok: false,
+                                            message: e,
+                                            target_backend: target,
+                                            created_playlist_id: None,
+                                            matched_tracks,
+                                            fallback_imported: 0,
+                                            fallback_failed: 0,
+                                        });
+                                    }
+                                }
+                            } else {
+                                let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                                    gen,
+                                    ok: true,
+                                    message: format!(
+                                        "已在 Spotify 匹配成功 {matched_n}/{total} 首（登录后可自动写入云端歌单）"
+                                    ),
+                                    target_backend: target,
+                                    created_playlist_id: None,
+                                    matched_tracks,
+                                    fallback_imported: 0,
+                                    fallback_failed: 0,
+                                });
+                            }
+                        }
                         PlaybackBackend::ExternalSmtc
                         | PlaybackBackend::Local
-                        | PlaybackBackend::Bilibili
-                        | PlaybackBackend::Spotify => {}
+                        | PlaybackBackend::Bilibili => {}
                     }
                     Self::post_ui_wake(hwnd);
                 });
@@ -20177,22 +20623,16 @@ impl AppUi {
                     .ok()
                     .and_then(|sr| sr.artists.into_iter().next())
                     .map(|a| (a.kind, a.id, a.title)),
-                PlaybackBackend::Bilibili => bilibili_api::search(&clean, bili_ck.as_deref())
+                PlaybackBackend::Bilibili => bilibili_api::resolve_up_by_name(&clean, bili_ck.as_deref())
                     .await
                     .ok()
-                    .and_then(|sr| sr.cards.into_iter().find(|c| c.kind == "bili-up"))
-                    .map(|c| (c.kind, c.id, c.title)),
-                PlaybackBackend::Spotify => {
-                    if sp_tok.is_empty() {
-                        None
-                    } else {
-                        spotify_api::search(&clean, &sp_tok)
-                            .await
-                            .ok()
-                            .and_then(|sr| sr.artists.into_iter().next())
-                            .map(|a| (a.kind, a.id, a.title))
-                    }
-                }
+                    .flatten()
+                    .map(|(id, nm)| ("bili-up".to_string(), id, nm)),
+                PlaybackBackend::Spotify => spotify_api::search(&clean, &sp_tok)
+                    .await
+                    .ok()
+                    .and_then(|sr| sr.artists.into_iter().next())
+                    .map(|a| (a.kind, a.id, a.title)),
                 _ => am_api::resolve_artist_by_name(&clean, &sf, utok)
                     .await
                     .map(|(id, nm)| ("artists".to_string(), id, nm)),
@@ -27622,7 +28062,8 @@ impl AppUi {
         } else {
             Vec::new()
         };
-        let can_click_artist = !hero_artists.is_empty();
+        let hero_creator = self.detail_creator.clone();
+        let can_click_artist = hero_creator.is_some() || !hero_artists.is_empty();
         let sub_hov = can_click_artist
             && self.mouse_pos.1 >= TOP_BAR_GUARD_H
             && sub_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -27643,7 +28084,13 @@ impl AppUi {
             false,
         );
         if can_click_artist {
-            let act = if hero_artists.len() == 1 {
+            let act = if let Some((cname, ckind, cid)) = hero_creator {
+                UiAction::Navigate(PageRoute::ContainerDetail {
+                    kind: ckind,
+                    id: cid,
+                    title_hint: cname,
+                })
+            } else if hero_artists.len() == 1 {
                 UiAction::GoToArtistExact(hero_artists[0].clone())
             } else {
                 UiAction::OpenArtistPicker {
@@ -27657,10 +28104,42 @@ impl AppUi {
             });
         }
 
+        let mut desc_y = y + 96.0;
+        if !self.detail_extra_tags.is_empty() {
+            let mut tx_chip = rx;
+            let max_chip_x = rx + rw.min(560.0);
+            for tag in self.detail_extra_tags.iter().take(4) {
+                let t = tag.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let tw = (t.chars().count() as f32 * 8.2 + 16.0).clamp(44.0, 164.0);
+                if tx_chip + tw > max_chip_x && tx_chip > rx {
+                    break;
+                }
+                let cr = RectF::new(tx_chip, y + 90.0, tw, 20.0);
+                r.fill_rounded_rect(cr, 10.0, Color::rgba(255, 255, 255, 0.08));
+                r.stroke_rounded_rect(cr, 10.0, Color::rgba(255, 255, 255, 0.14), 1.0);
+                r.draw_text(
+                    t,
+                    cr.inset(6.0, 0.0),
+                    10.6,
+                    500,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                tx_chip += tw + 6.0;
+            }
+            desc_y = y + 116.0;
+        }
+
         if !detail.description.is_empty() {
+            let desc_h = (art_rect.bottom() - 50.0 - desc_y).clamp(24.0, 62.0);
             r.draw_text(
                 &detail.description,
-                RectF::new(rx, y + 100.0, rw.min(560.0), 62.0),
+                RectF::new(rx, desc_y, rw.min(560.0), desc_h),
                 13.5,
                 400,
                 Theme::TEXT_SECONDARY,
@@ -27693,7 +28172,17 @@ impl AppUi {
             },
         });
 
-        let play_pill = RectF::new(shuf_btn.right() + 12.0, btn_y, 138.0, 42.0);
+        let hero_start_idx = self
+            .detail_initial_track_index
+            .filter(|&i| i < detail.tracks.len())
+            .unwrap_or(0);
+        let play_lbl = if hero_start_idx > 0 {
+            format!("播放 P{}", hero_start_idx + 1)
+        } else {
+            "播放".to_string()
+        };
+        let play_pill_w = if hero_start_idx > 0 { 156.0 } else { 138.0 };
+        let play_pill = RectF::new(shuf_btn.right() + 12.0, btn_y, play_pill_w, 42.0);
         let play_hov = allow_page_hov && play_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             play_pill,
@@ -27725,12 +28214,12 @@ impl AppUi {
         } else {
             r.draw_icon(
                 SfIcon::Play,
-                RectF::new(play_pill.x + 36.0, play_pill.y + 13.0, 16.0, 16.0),
+                RectF::new(play_pill.x + 32.0, play_pill.y + 13.0, 16.0, 16.0),
                 Theme::HERO_PLAY_FG,
             );
             r.draw_text(
-                "播放",
-                RectF::new(play_pill.x + 56.0, play_pill.y, 60.0, play_pill.h),
+                &play_lbl,
+                RectF::new(play_pill.x + 52.0, play_pill.y, play_pill.w - 60.0, play_pill.h),
                 15.0,
                 700,
                 Theme::HERO_PLAY_FG,
@@ -27742,7 +28231,7 @@ impl AppUi {
         self.hit_regions.push(HitRegion {
             rect: play_pill,
             action: UiAction::PlayDetailTracks {
-                start_index: 0,
+                start_index: hero_start_idx,
                 shuffle: false,
             },
         });
@@ -27982,10 +28471,17 @@ impl AppUi {
 
         let mut out_y = self.draw_tracklist_rows(r, x0, y, w, &hybrid_tracks, TrackListSource::DetailTracks);
 
-        if is_artist && (!detail.release_sections.is_empty() || !detail.related_albums.is_empty()) {
+        if !detail.release_sections.is_empty() || !detail.related_albums.is_empty() {
             out_y += 28.0;
+            let rel_heading = if detail.kind == "bili-up" {
+                "投稿合集与系列"
+            } else if is_artist {
+                "专辑与单曲"
+            } else {
+                "相关内容"
+            };
             r.draw_text(
-                "专辑与单曲",
+                rel_heading,
                 RectF::new(x0, out_y, w, 28.0),
                 20.0,
                 700,
@@ -28775,6 +29271,58 @@ impl AppUi {
             self.draw_netease_heartbeat_header_pill(r, x0, y + 3.0, w);
         }
         y += 52.0;
+
+        // Non-blocking Guest Browsing CTA banner for unauthenticated Spotify users
+        let sp_guest_cta = self.settings.playback_backend == PlaybackBackend::Spotify
+            && matches!(self.route, PageRoute::Home | PageRoute::Browse)
+            && !self.spotify_account.as_ref().is_some_and(|a| a.logged_in)
+            && !self.spotify_status.logged_in
+            && self.settings.spotify_token.trim().is_empty()
+            && !spotify_api::has_saved_session();
+        if sp_guest_cta {
+            let cta_h = 52.0;
+            let cta_r = RectF::new(x0, y, w, cta_h);
+            let sp_acc = PlaybackBackend::Spotify.accent_color();
+            if cta_r.bottom() > 0.0 && cta_r.y < win_h {
+                r.fill_rounded_rect(cta_r, 12.0, Theme::BG_ELEVATED);
+                r.stroke_rounded_rect(cta_r, 12.0, sp_acc.with_alpha(0.32), 1.0);
+                let btn2_w = 122.0;
+                let btn1_w = 148.0;
+                let btns_total = btn1_w + btn2_w + 26.0;
+                let txt_w = (w - btns_total - 20.0).max(120.0);
+                r.draw_text(
+                    "Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放",
+                    RectF::new(cta_r.x + 16.0, cta_r.y, txt_w, cta_h),
+                    12.6,
+                    500,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                if w >= 520.0 {
+                    let b2_r = RectF::new(cta_r.right() - 12.0 - btn2_w, cta_r.y + 11.0, btn2_w, 30.0);
+                    let b1_r = RectF::new(b2_r.x - 8.0 - btn1_w, cta_r.y + 11.0, btn1_w, 30.0);
+                    self.draw_ipad_pill_btn(
+                        r,
+                        b1_r,
+                        "打开 Spotify 登录窗口",
+                        Some(sp_acc),
+                        false,
+                        Some(UiAction::StartSpotifyLogin),
+                    );
+                    self.draw_ipad_pill_btn(
+                        r,
+                        b2_r,
+                        "粘贴令牌 / sp_dc",
+                        None,
+                        false,
+                        Some(UiAction::PasteSpotifyToken),
+                    );
+                }
+            }
+            y += cta_h + 18.0;
+        }
 
         let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let motion_enabled = allow_motion && self.effective_home_motion_enabled();
@@ -30790,6 +31338,58 @@ impl AppUi {
         }
         y += 52.0;
 
+        // Non-blocking Guest Browsing CTA banner for unauthenticated Spotify users
+        let sp_guest_cta = self.settings.playback_backend == PlaybackBackend::Spotify
+            && matches!(self.route, PageRoute::Home | PageRoute::Browse)
+            && !self.spotify_account.as_ref().is_some_and(|a| a.logged_in)
+            && !self.spotify_status.logged_in
+            && self.settings.spotify_token.trim().is_empty()
+            && !spotify_api::has_saved_session();
+        if sp_guest_cta {
+            let cta_h = 52.0;
+            let cta_r = RectF::new(x0, y, w, cta_h);
+            let sp_acc = PlaybackBackend::Spotify.accent_color();
+            if cta_r.bottom() > 0.0 && cta_r.y < win_h {
+                r.fill_rounded_rect(cta_r, 12.0, Theme::BG_ELEVATED);
+                r.stroke_rounded_rect(cta_r, 12.0, sp_acc.with_alpha(0.32), 1.0);
+                let btn2_w = 122.0;
+                let btn1_w = 148.0;
+                let btns_total = btn1_w + btn2_w + 26.0;
+                let txt_w = (w - btns_total - 20.0).max(120.0);
+                r.draw_text(
+                    "Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放",
+                    RectF::new(cta_r.x + 16.0, cta_r.y, txt_w, cta_h),
+                    12.6,
+                    500,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                if w >= 520.0 {
+                    let b2_r = RectF::new(cta_r.right() - 12.0 - btn2_w, cta_r.y + 11.0, btn2_w, 30.0);
+                    let b1_r = RectF::new(b2_r.x - 8.0 - btn1_w, cta_r.y + 11.0, btn1_w, 30.0);
+                    self.draw_ipad_pill_btn(
+                        r,
+                        b1_r,
+                        "打开 Spotify 登录窗口",
+                        Some(sp_acc),
+                        false,
+                        Some(UiAction::StartSpotifyLogin),
+                    );
+                    self.draw_ipad_pill_btn(
+                        r,
+                        b2_r,
+                        "粘贴令牌 / sp_dc",
+                        None,
+                        false,
+                        Some(UiAction::PasteSpotifyToken),
+                    );
+                }
+            }
+            y += cta_h + 18.0;
+        }
+
         let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let motion_enabled = allow_motion && self.effective_home_motion_enabled();
 
@@ -32270,6 +32870,7 @@ impl AppUi {
             }
             if self.settings.playback_backend == PlaybackBackend::Spotify
                 && self.settings.spotify_token.trim().is_empty()
+                && !spotify_api::has_saved_session()
             {
                 return self.draw_spotify_empty_prompt(r, x0, y, w);
             }
@@ -32299,12 +32900,18 @@ impl AppUi {
         let songs_hdr = match self.settings.playback_backend {
             PlaybackBackend::NetEase => {
                 if self.netease_account.logged_in {
-                    "网易云 · 每日推荐歌曲"
+                    "网易云 · 我喜欢的音乐"
                 } else {
                     "网易云 · 热门单曲"
                 }
             }
-            PlaybackBackend::QQMusic => "QQ 音乐 · 巅峰热歌",
+            PlaybackBackend::QQMusic => {
+                if self.qq_account.logged_in {
+                    "QQ 音乐 · 我喜欢的音乐"
+                } else {
+                    "QQ 音乐 · 巅峰热歌"
+                }
+            }
             PlaybackBackend::Local => "本地与 NAS 歌曲",
             PlaybackBackend::Bilibili => "B 站音频列表",
             PlaybackBackend::Spotify => "Spotify · 已点赞的歌曲",
@@ -32464,6 +33071,7 @@ impl AppUi {
             }
             if self.settings.playback_backend == PlaybackBackend::Spotify
                 && self.settings.spotify_token.trim().is_empty()
+                && !spotify_api::has_saved_session()
             {
                 return self.draw_spotify_empty_prompt(r, x0, y, w);
             }
@@ -35241,7 +35849,7 @@ impl AppUi {
                         r,
                         RectF::new(cx, dolby_row_y, cw, 48.0),
                         502,
-                        "优先杜比全景声音轨",
+                        "优先杜比音轨 (Dolby)",
                         "",
                         self.settings.bili_prefer_dolby,
                         UiAction::ToggleBiliPreferDolby,
@@ -39824,9 +40432,10 @@ impl AppUi {
             (PlaybackBackend::AppleMusicNative, "Apple Music 云端歌单"),
             (PlaybackBackend::NetEase, "网易云云端歌单"),
             (PlaybackBackend::QQMusic, "QQ 音乐匹配队列"),
+            (PlaybackBackend::Spotify, "Spotify 歌单"),
         ];
         let gap = 8.0;
-        let bw = (pw - gap * 2.0) / 3.0;
+        let bw = (pw - gap * 3.0) / 4.0;
         let mut bx = px;
         for (be, lbl) in targets {
             let br = RectF::new(bx, modal.y + 108.0, bw, 34.0);
@@ -39848,7 +40457,7 @@ impl AppUi {
             r.draw_text(
                 lbl,
                 br.inset(4.0, 0.0),
-                11.8,
+                11.0,
                 if sel || hov { 600 } else { 500 },
                 Theme::TEXT_PRIMARY,
                 TextAlign::Center,
@@ -43503,7 +44112,12 @@ async fn resolve_and_start_native_track(
             .read()
             .map(|x| *x)
             .unwrap_or(BilibiliQuality::High192k);
-        let stream = bilibili_api::resolve_audio_stream(&track.id, ck.as_deref(), q).await?;
+        let opts = bilibili_api::BiliStreamResolveOpts {
+            quality: q,
+            cdn_pref: active_bili_cdn_pref(),
+            prefer_dolby: active_bili_prefer_dolby(),
+        };
+        let stream = bilibili_api::resolve_audio_stream_with_opts(&track.id, ck.as_deref(), opts).await?;
         if let Some(eg) = expected_gen {
             if native_player::current_session_gen() != eg {
                 return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
@@ -44260,25 +44874,6 @@ fn bili_card_to_media_card(c: bilibili_api::BiliCard) -> MediaCardItem {
     }
 }
 
-fn bili_detail_to_container(det: bilibili_api::BiliDetail) -> ContainerDetailData {
-    ContainerDetailData {
-        id: det.id,
-        kind: det.kind,
-        title: det.title,
-        subtitle: det.subtitle,
-        description: det.description,
-        artwork_url: det.artwork_url,
-        motion_video_url: None,
-        tracks: det.tracks,
-        related_albums: det
-            .related_cards
-            .into_iter()
-            .map(bili_card_to_media_card)
-            .collect(),
-        release_sections: Vec::new(),
-    }
-}
-
 fn spotify_card_to_media_card(c: spotify_api::SpotifyCard) -> MediaCardItem {
     MediaCardItem {
         id: c.id,
@@ -44307,7 +44902,15 @@ fn spotify_detail_to_container(det: spotify_api::SpotifyDetail) -> ContainerDeta
             .into_iter()
             .map(spotify_card_to_media_card)
             .collect(),
-        release_sections: Vec::new(),
+        release_sections: det
+            .release_sections
+            .into_iter()
+            .map(|s: PlatformReleaseSection| ArtistReleaseSection {
+                key: s.key,
+                title: s.title,
+                items: s.items.into_iter().map(platform_card_to_media_card).collect(),
+            })
+            .collect(),
     }
 }
 
