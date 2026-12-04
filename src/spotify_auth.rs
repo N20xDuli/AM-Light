@@ -85,7 +85,7 @@ pub enum ParsedSpotifyCredential {
 }
 
 /// Optional async fallback hook registered by `spotify_player` for refreshing
-/// cookies/token via brief headless Edge execution if Spotify rotates the TOTP
+/// cookies/token via brief zero-render Edge execution if Spotify rotates the TOTP
 /// scheme before bundle parsing updates.
 pub type EdgeRefreshFuture = Pin<Box<dyn Future<Output = Result<(SpotifyIdentity, Option<String>), String>> + Send>>;
 pub type EdgeRefreshHook = fn() -> EdgeRefreshFuture;
@@ -1031,7 +1031,7 @@ fn read_fresh_guest_identity(force_refresh: bool) -> Option<SpotifyIdentity> {
     None
 }
 
-/// Installs an identity captured via interactive/headless Edge login or cookie import.
+/// Installs an identity captured via interactive/zero-render Edge login or cookie import.
 pub fn install_captured_identity(
     mut id: SpotifyIdentity,
     cookies: Option<String>,
@@ -1117,7 +1117,7 @@ pub fn current_user_access_token_snapshot() -> Option<String> {
 /// 1. Cached fresh in-memory user identity (unless `force_refresh`).
 /// 2. Explicit `sp_dc` cookie passed by caller (auto-sealed into DPAPI vault).
 /// 3. Silent pure-Rust TOTP renewal using DPAPI-sealed `sp_dc` cookies.
-/// 4. Registered headless Edge cookie-refresh fallback (if Spotify rotated TOTP).
+/// 4. Registered zero-render Edge cookie-refresh fallback (if Spotify rotated TOTP).
 /// 5. Explicit legacy Bearer token (attached with cached `client-token`).
 pub async fn get_user_identity(
     force_refresh: bool,
@@ -1162,7 +1162,7 @@ pub async fn get_user_identity(
                 return Err(e);
             }
             Err(primary_err) => {
-                // Self-healing fallback: try headless Edge profile renewal if registered.
+                // Self-healing fallback: try zero-render Edge profile renewal if registered.
                 let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
                 if let Some(hook) = hook_opt {
                     if let Ok((fresh_id, fresh_cookies)) = hook().await {
@@ -1188,7 +1188,7 @@ pub async fn get_user_identity(
         }
     }
 
-    // Last resort: check if headless Edge profile already has an authenticated Spotify session.
+    // Last resort: check if zero-render Edge profile already has an authenticated Spotify session.
     let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
     if let Some(hook) = hook_opt {
         if let Ok((fresh_id, fresh_cookies)) = hook().await {
