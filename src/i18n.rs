@@ -2305,6 +2305,289 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "ローカル仮想プレイリスト (実験的・未ログイン)",
             "로컬 가상 플레이리스트 (실험적 · 오프라인)"
         ]),
+        // Phase 2B multi-platform overhaul UI strings
+        ("B 站音频 · 音乐与电台", [
+            "B 站音訊 · 音樂與電台",
+            "Bilibili Audio · Music & Radio",
+            "Bilibili 音声・音楽＆ラジオ",
+            "Bilibili 오디오 · 음악 및 라디오"
+        ]),
+        ("提取 Bilibili 视频纯音频流播放（支持音乐、电台、助眠、弹幕字幕歌词、CDN 优选与无损 FLAC）", [
+            "擷取 Bilibili 影片純音訊串流播放（支援音樂、電台、助眠、彈幕字幕歌詞、CDN 優選與無損 FLAC）",
+            "Stream pure audio from Bilibili videos (music, radio, sleep, CC subtitle lyrics, CDN preference & lossless FLAC)",
+            "Bilibili動画から音声ストリームのみを抽出再生（音楽・ラジオ・ASMR・字幕歌詞・CDN選択・ロスレスFLAC対応）",
+            "Bilibili 동영상에서 순수 오디오 스트림만 추출 재생 (음악, 라디오, 수면, 자막 가사, CDN 선택 및 무손실 FLAC 지원)"
+        ]),
+        ("支持 Spotify 令牌 / sp_dc 登录、个人资料库、每日歌单与完整曲库流式播放", [
+            "支援 Spotify 權杖 / sp_dc 登入、個人資料庫、每日歌單與完整曲庫串流播放",
+            "Supports Spotify token / sp_dc login, personal library, daily mixes & full-catalog streaming",
+            "Spotify トークン / sp_dc ログイン、マイライブラリ、デイリーミックス、フルカタログ再生に対応",
+            "Spotify 토큰 / sp_dc 로그인, 개인 보관함, 데일리 믹스 및 전체 카탈로그 스트리밍 지원"
+        ]),
+        ("标准 128k AAC", [
+            "標準 128k AAC",
+            "Standard 128k AAC",
+            "標準 128k AAC",
+            "표준 128k AAC"
+        ]),
+        ("高音质 256k AAC", [
+            "高音質 256k AAC",
+            "High 256k AAC",
+            "高音質 256k AAC",
+            "고음질 256k AAC"
+        ]),
+        ("自动优选", [
+            "自動優選",
+            "Auto",
+            "自動選択",
+            "자동 선택"
+        ]),
+        ("阿里云 UPOS", [
+            "阿里雲 UPOS",
+            "Aliyun UPOS",
+            "Aliyun UPOS",
+            "Aliyun UPOS"
+        ]),
+        ("腾讯云 UPOS", [
+            "騰訊雲 UPOS",
+            "Tencent UPOS",
+            "Tencent UPOS",
+            "Tencent UPOS"
+        ]),
+        ("华为云 UPOS", [
+            "華為雲 UPOS",
+            "Huawei UPOS",
+            "Huawei UPOS",
+            "Huawei UPOS"
+        ]),
+        ("海外 Akamai", [
+            "海外 Akamai",
+            "Akamai CDN",
+            "Akamai (海外)",
+            "해외 Akamai"
+        ]),
+        ("Spotify · 主页", [
+            "Spotify · 首頁",
+            "Spotify · Home",
+            "Spotify・ホーム",
+            "Spotify · 홈"
+        ]),
+        ("Spotify · 设置", [
+            "Spotify · 設定",
+            "Spotify · Settings",
+            "Spotify・設定",
+            "Spotify · 설정"
+        ]),
+        ("连接 Spotify 账号", [
+            "連接 Spotify 帳號",
+            "Connect Spotify Account",
+            "Spotify アカウントに接続",
+            "Spotify 계정 연결"
+        ]),
+        ("点击下方按钮打开内置 Edge Spotify 网页窗口并登录，或粘贴授权令牌 / sp_dc Cookie，即可同步你的歌单、收藏歌曲、听歌记录与完整曲库播放。", [
+            "點擊下方按鈕開啟內建 Edge Spotify 網頁視窗並登入，或貼上授權權杖 / sp_dc Cookie，即可同步你的歌單、收藏歌曲、聽歌紀錄與完整曲庫播放。",
+            "Open the built-in Edge Spotify window to sign in, or paste a Bearer token / sp_dc cookie to sync playlists, liked songs, listening history, and full-catalog playback.",
+            "下のボタンから内蔵 Edge Spotify ウィンドウでログインするか、トークン / sp_dc Cookie を貼り付けて、プレイリスト・お気に入り・再生履歴・フル再生を同期します。",
+            "아래 버튼으로 내장 Edge Spotify 창에서 로그인하거나 토큰 / sp_dc 쿠키를 붙여넣어 플레이리스트, 좋아요 곡, 재생 기록 및 전체 카탈로그 재생을 동기화하세요."
+        ]),
+        ("Spotify 账号与音频引擎", [
+            "Spotify 帳號與音訊引擎",
+            "Spotify Account & Audio Engine",
+            "Spotify アカウントとオーディオエンジン",
+            "Spotify 계정 및 오디오 엔진"
+        ]),
+        ("使用独立 Edge 配置文件运行 open.spotify.com（支持 Widevine 完整曲库播放），支持令牌 / sp_dc 自动续期与进度同步。", [
+            "使用獨立 Edge 設定檔執行 open.spotify.com（支援 Widevine 完整曲庫播放），支援權杖 / sp_dc 自動續期與進度同步。",
+            "Runs open.spotify.com in an isolated Edge profile with Widevine full-track playback, automatic token / sp_dc refresh, and progress sync.",
+            "独立した Edge プロファイルで open.spotify.com（Widevine フル再生対応）を実行し、トークン / sp_dc の自動更新と再生位置同期を行います。",
+            "독립된 Edge 프로필에서 open.spotify.com(Widevine 전체 곡 재생 지원)을 실행하며 토큰 / sp_dc 자동 갱신과 재생 위치 동기화를 지원합니다."
+        ]),
+        ("粘贴令牌 / sp_dc", [
+            "貼上權杖 / sp_dc",
+            "Paste Token / sp_dc",
+            "トークン / sp_dc を貼付",
+            "토큰 / sp_dc 붙여넣기"
+        ]),
+        ("已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库...", [
+            "已儲存 Spotify sp_dc 憑證，正在驗證帳號並同步曲庫...",
+            "Saved Spotify sp_dc credential, verifying account and syncing library...",
+            "Spotify sp_dc 認証情報を保存しました。アカウント確認とライブラリ同期中...",
+            "Spotify sp_dc 인증 정보를 저장했습니다. 계정 확인 및 보관함 동기화 중..."
+        ]),
+        ("已关闭 Spotify 音频引擎进程", [
+            "已關閉 Spotify 音訊引擎處理程序",
+            "Spotify audio engine process closed",
+            "Spotify オーディオエンジンを終了しました",
+            "Spotify 오디오 엔진 프로세스를 종료했습니다"
+        ]),
+        ("已退出 Spotify 账号", [
+            "已登出 Spotify 帳號",
+            "Signed out of Spotify account",
+            "Spotify アカウントからログアウトしました",
+            "Spotify 계정에서 로그아웃했습니다"
+        ]),
+        ("Spotify 暂不支持直接写入云端歌单，请在 Spotify 网页窗口中收藏", [
+            "Spotify 暫不支援直接寫入雲端歌單，請在 Spotify 網頁視窗中收藏",
+            "Direct cloud playlist writes are not yet supported on Spotify; save tracks in the Spotify web window",
+            "Spotify のクラウドプレイリスト直接書き込みは現在未対応です。Spotify ウェブウィンドウから追加してください",
+            "Spotify 클라우드 플레이리스트 직접 쓰기는 아직 지원되지 않습니다. Spotify 웹 창에서 저장해 주세요"
+        ]),
+        ("Spotify 音质", [
+            "Spotify 音質",
+            "Spotify Quality",
+            "Spotify 音質",
+            "Spotify 음질"
+        ]),
+        ("听歌记录上报 (Scrobble)", [
+            "聽歌紀錄回報 (Scrobble)",
+            "Playback Scrobbling",
+            "再生履歴を送信 (Scrobble)",
+            "재생 기록 전송 (Scrobble)"
+        ]),
+        ("已开启网易云听歌记录上报 (Scrobble)", [
+            "已開啟網易雲聽歌紀錄回報 (Scrobble)",
+            "NetEase playback scrobbling enabled",
+            "NetEase 再生履歴送信 (Scrobble) を有効にしました",
+            "NetEase 재생 기록 전송(Scrobble)을 켰습니다"
+        ]),
+        ("已关闭网易云听歌记录上报", [
+            "已關閉網易雲聽歌紀錄回報",
+            "NetEase playback scrobbling disabled",
+            "NetEase 再生履歴送信を無効にしました",
+            "NetEase 재생 기록 전송을 껐습니다"
+        ]),
+        ("CDN 节点优选", [
+            "CDN 節點優選",
+            "CDN Node Preference",
+            "CDN ノード優先設定",
+            "CDN 노드 우선 설정"
+        ]),
+        ("优先杜比全景声音轨", [
+            "優先杜比全景聲音軌",
+            "Prefer Dolby Atmos Audio",
+            "Dolby Atmos 音声を優先",
+            "Dolby Atmos 오디오 우선"
+        ]),
+        ("已开启优先杜比全景声音轨（需系统安装杜比解码器）", [
+            "已開啟優先杜比全景聲音軌（需系統安裝杜比解碼器）",
+            "Dolby Atmos audio preference enabled (requires system Dolby decoder)",
+            "Dolby Atmos 音声優先を有効にしました（システムに Dolby デコーダーが必要です）",
+            "Dolby Atmos 오디오 우선을 켰습니다 (시스템 Dolby 디코더 필요)"
+        ]),
+        ("已关闭优先杜比全景声音轨（优先 FLAC / 192k AAC）", [
+            "已關閉優先杜比全景聲音軌（優先 FLAC / 192k AAC）",
+            "Dolby Atmos preference disabled (preferring FLAC / 192k AAC)",
+            "Dolby Atmos 音声優先を無効にしました（FLAC / 192k AAC 優先）",
+            "Dolby Atmos 오디오 우선을 껐습니다 (FLAC / 192k AAC 우선)"
+        ]),
+        ("同步观看历史至 B 站", [
+            "同步觀看歷史至 B 站",
+            "Sync Watch History to Bilibili",
+            "再生履歴を Bilibili に同期",
+            "Bilibili 시청 기록 동기화"
+        ]),
+        ("已开启 B 站观看历史同步上报", [
+            "已開啟 B 站觀看歷史同步回報",
+            "Bilibili watch history sync enabled",
+            "Bilibili 再生履歴の同期を有効にしました",
+            "Bilibili 시청 기록 동기화를 켰습니다"
+        ]),
+        ("已关闭 B 站观看历史同步上报", [
+            "已關閉 B 站觀看歷史同步回報",
+            "Bilibili watch history sync disabled",
+            "Bilibili 再生履歴の同期を無効にしました",
+            "Bilibili 시청 기록 동기화를 껐습니다"
+        ]),
+        ("听歌记录", [
+            "聽歌紀錄",
+            "Listening History",
+            "再生履歴",
+            "재생 기록"
+        ]),
+        ("最近添加与听歌记录", [
+            "最近加入與聽歌紀錄",
+            "Recently Added & History",
+            "最近追加した項目と再生履歴",
+            "최근 추가 및 재생 기록"
+        ]),
+        ("最近播放", [
+            "最近播放",
+            "Recently Played",
+            "最近の再生",
+            "최근 재생"
+        ]),
+        ("听歌排行 · 周榜", [
+            "聽歌排行 · 週榜",
+            "Top Tracks · Weekly",
+            "再生ランキング・週間",
+            "재생 순위 · 주간"
+        ]),
+        ("听歌排行 · 总榜", [
+            "聽歌排行 · 總榜",
+            "Top Tracks · All Time",
+            "再生ランキング・累計",
+            "재생 순위 · 전체"
+        ]),
+        ("最近歌单与专辑", [
+            "最近歌單與專輯",
+            "Recent Playlists & Albums",
+            "最近のプレイリストとアルバム",
+            "최근 플레이리스트 및 앨범"
+        ]),
+        ("清空本地记录", [
+            "清除本機紀錄",
+            "Clear Local History",
+            "ローカル履歴を削除",
+            "로컬 기록 지우기"
+        ]),
+        ("已清空当前音源的本地听歌记录", [
+            "已清除目前音源的本機聽歌紀錄",
+            "Cleared local listening history for current source",
+            "現在の音源のローカル再生履歴を削除しました",
+            "현재 음원의 로컬 재생 기록을 지웠습니다"
+        ]),
+        ("暂无听歌记录", [
+            "暫無聽歌紀錄",
+            "No Listening History Yet",
+            "再生履歴はまだありません",
+            "재생 기록이 아직 없습니다"
+        ]),
+        ("播放歌曲后会自动记录到这里，登录后也将同步云端听歌记录。", [
+            "播放歌曲後會自動記錄到這裡，登入後也將同步雲端聽歌紀錄。",
+            "Played tracks will appear here automatically, and cloud listening history will sync once signed in.",
+            "再生した楽曲はここに自動記録され、ログインするとクラウド履歴も同期されます。",
+            "재생한 곡이 여기에 자동으로 기록되며, 로그인하면 클라우드 재생 기록도 동기화됩니다."
+        ]),
+        ("暂无听歌排行数据", [
+            "暫無聽歌排行資料",
+            "No Top Tracks Data Yet",
+            "再生ランキングデータがありません",
+            "재생 순위 데이터가 없습니다"
+        ]),
+        ("请先登录账号，或播放更多歌曲以生成听歌排行。", [
+            "請先登入帳號，或播放更多歌曲以產生聽歌排行。",
+            "Sign in or play more tracks to populate your top tracks ranking.",
+            "アカウントにログインするか、さらに楽曲を再生するとランキングが表示されます。",
+            "계정에 로그인하거나 곡을 더 재생하면 재생 순위가 표시됩니다."
+        ]),
+        ("暂无最近歌单与专辑", [
+            "暫無最近歌單與專輯",
+            "No Recent Playlists or Albums",
+            "最近のプレイリストやアルバムはありません",
+            "최근 플레이리스트 또는 앨범이 없습니다"
+        ]),
+        ("收起 ▴", [
+            "收起 ▴",
+            "Collapse ▴",
+            "折りたたむ ▴",
+            "접기 ▴"
+        ]),
+        ("刚刚", [
+            "剛剛",
+            "Just now",
+            "たった今",
+            "방금 전"
+        ]),
     ];
 
     let mut map = HashMap::with_capacity(entries.len() * 2);
@@ -2360,7 +2643,7 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检' | '发' | '版'
                 | '出' | '预' | '会' | '命' | '切' | 'P' | '查' | '专' | '单' | '现' | '合' | '参'
                 | '剩' | '定' | '本' | 'B' | '扫' | '获' | '验' | '推' | '同' | '被' | '虚' | '跟'
-                | '多' | 'S' | '设' | '未' | '后' | '网' | '连'
+                | '多' | 'S' | '设' | '未' | '后' | '网' | '连' | '看' | '0'..='9'
         )
     );
     if !may_match_prefix && !has_mid_dot {
@@ -2499,6 +2782,16 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     if let Some(rest) = input.strip_prefix("B 站音频音质已设为：") {
         let q = translate_ui_text_for(rest, lang);
         let p = pick(lang, ["B 站音訊音質已設為：", "Bilibili audio quality: ", "Bilibili 音質設定：", "Bilibili 오디오 음질: "]);
+        return Cow::Owned(format!("{p}{q}"));
+    }
+    if let Some(rest) = input.strip_prefix("B 站音频 CDN 偏好已设为：") {
+        let pref = translate_ui_text_for(rest, lang);
+        let p = pick(lang, ["B 站音訊 CDN 偏好已設為：", "Bilibili CDN preference: ", "Bilibili CDN 設定：", "Bilibili CDN 설정: "]);
+        return Cow::Owned(format!("{p}{pref}"));
+    }
+    if let Some(rest) = input.strip_prefix("Spotify 音质偏好已设为：") {
+        let q = translate_ui_text_for(rest, lang);
+        let p = pick(lang, ["Spotify 音質偏好已設為：", "Spotify audio quality: ", "Spotify 音質設定：", "Spotify 오디오 음질: "]);
         return Cow::Owned(format!("{p}{q}"));
     }
     if let Some(rest) = input.strip_prefix("已保存 B 站账号：") {
@@ -3127,6 +3420,9 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     if let Some(translated_pe) = translate_pe_static_segment(input, lang) {
         return Cow::Owned(translated_pe);
     }
+    if let Some(translated_hist) = translate_history_badge_segment(input, lang) {
+        return Cow::Owned(translated_hist);
+    }
     if input.contains(" · ") {
         // Translate known UI-only composite quality/channel/diagnostic badges
         // (e.g. "Hi-Res 无损 · 杜比全景声", "1.1792.39942.0 · 1.1792+ 标准分支 · PE 静态解析 (56 项)")
@@ -3141,6 +3437,9 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 } else if let Some(pe) = translate_pe_static_segment(p, lang) {
                     any_hit = true;
                     Cow::Owned(pe)
+                } else if let Some(hist) = translate_history_badge_segment(p, lang) {
+                    any_hit = true;
+                    Cow::Owned(hist)
                 } else if let Some(rest) = p.strip_prefix("已登录：") {
                     any_hit = true;
                     let pre = pick(lang, ["已登入：", "Signed in: ", "ログイン中：", "로그인됨: "]);
@@ -3160,6 +3459,67 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     }
 
     Cow::Borrowed(input)
+}
+
+fn translate_history_badge_segment(seg: &str, lang: ResolvedLang) -> Option<String> {
+    if let Some(rest) = seg.strip_prefix("播放 ") {
+        if let Some(cnt) = rest.strip_suffix(" 次") {
+            if !cnt.is_empty() && cnt.chars().all(|c| c.is_ascii_digit()) {
+                return Some(match lang {
+                    ResolvedLang::ZhTw => format!("播放 {cnt} 次"),
+                    ResolvedLang::En => format!("{cnt} plays"),
+                    ResolvedLang::Ja => format!("{cnt} 回再生"),
+                    ResolvedLang::Ko => format!("{cnt}회 재생"),
+                    ResolvedLang::ZhCn => seg.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(ts) = seg.strip_prefix("看到 ") {
+        if !ts.is_empty() && ts.chars().all(|c| c.is_ascii_digit() || c == ':') {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("看到 {ts}"),
+                ResolvedLang::En => format!("At {ts}"),
+                ResolvedLang::Ja => format!("{ts} まで再生"),
+                ResolvedLang::Ko => format!("{ts}까지 재생"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(n) = seg.strip_suffix(" 分钟前") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 分鐘前"),
+                ResolvedLang::En => format!("{n}m ago"),
+                ResolvedLang::Ja => format!("{n} 分前"),
+                ResolvedLang::Ko => format!("{n}분 전"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(n) = seg.strip_suffix(" 小时前") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 小時前"),
+                ResolvedLang::En => format!("{n}h ago"),
+                ResolvedLang::Ja => format!("{n} 時間前"),
+                ResolvedLang::Ko => format!("{n}시간 전"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(n) = seg.strip_suffix(" 天前") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 天前"),
+                ResolvedLang::En => format!("{n}d ago"),
+                ResolvedLang::Ja => format!("{n} 日前"),
+                ResolvedLang::Ko => format!("{n}일 전"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn translate_pe_static_segment(seg: &str, lang: ResolvedLang) -> Option<String> {
@@ -3750,6 +4110,82 @@ mod tests {
             assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
             for lang in [
                 ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn phase2b_multiplatform_ui_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "B 站音频 · 音乐与电台",
+            "标准 128k AAC",
+            "高音质 256k AAC",
+            "自动优选",
+            "阿里云 UPOS",
+            "腾讯云 UPOS",
+            "华为云 UPOS",
+            "海外 Akamai",
+            "Hi-Res 无损",
+            "Spotify · 主页",
+            "Spotify · 设置",
+            "连接 Spotify 账号",
+            "Spotify 账号与音频引擎",
+            "粘贴令牌 / sp_dc",
+            "Spotify 音质",
+            "听歌记录上报 (Scrobble)",
+            "CDN 节点优选",
+            "优先杜比全景声音轨",
+            "同步观看历史至 B 站",
+            "听歌记录",
+            "最近添加与听歌记录",
+            "最近播放",
+            "听歌排行 · 周榜",
+            "听歌排行 · 总榜",
+            "最近歌单与专辑",
+            "清空本地记录",
+            "暂无听歌记录",
+            "暂无听歌排行数据",
+            "暂无最近歌单与专辑",
+            "收起 ▴",
+            "刚刚",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "Spotify 音质偏好已设为：高音质 256k AAC",
+            "B 站音频 CDN 偏好已设为：阿里云 UPOS",
+            "播放 42 次",
+            "看到 03:15",
+            "12 分钟前",
+            "5 小时前",
+            "3 天前",
+            "Artist · 播放 7 次",
+            "Artist · 看到 01:02",
+            "查看全部 ›",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
                 ResolvedLang::En,
                 ResolvedLang::Ja,
                 ResolvedLang::Ko,

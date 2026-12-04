@@ -9,8 +9,11 @@ use crate::am_import;
 use crate::amp_compat::{self, AmpCompatReport, AmpProfileId, CommandResolutionSource};
 use crate::audio_viz::{self, AudioOutputDevice, LiveVisualizerSnapshot};
 use crate::backends::{
-    self, BilibiliQuality, LocalNasSource, LocalSourceKind, NetEaseQrState, NetEaseQuality,
-    PlaybackBackend, QQQuality, WebAmStatus,
+    self, merge_play_history_entries, BilibiliCdnPref, BilibiliQuality, HomePageData, HomeSection,
+    HomeSectionLayout, LibraryTabKind, LocalNasSource, LocalSourceKind, NetEaseQrState,
+    NetEaseQuality, PlayHistoryBundle, PlayHistoryEntry, PlayHistoryTab, PlayReportEvent,
+    PlaybackBackend, PlatformCard, PlatformDetail, PlatformReleaseSection, QQQuality,
+    ShelfMoreTarget, SpotifyQuality, WebAmStatus,
 };
 use crate::bilibili_api;
 use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
@@ -77,8 +80,56 @@ static ACTIVE_BILI_COOKIE: once_cell::sync::Lazy<std::sync::RwLock<String>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
 static ACTIVE_BILI_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<BilibiliQuality>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(BilibiliQuality::High192k));
+static ACTIVE_BILI_CDN_PREF: once_cell::sync::Lazy<std::sync::RwLock<BilibiliCdnPref>> =
+    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(BilibiliCdnPref::Auto));
+static ACTIVE_BILI_PREFER_DOLBY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static ACTIVE_SPOTIFY_TOKEN: once_cell::sync::Lazy<std::sync::RwLock<String>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
+static ACTIVE_SPOTIFY_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<SpotifyQuality>> =
+    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(SpotifyQuality::High256));
+
+pub fn active_netease_cookie() -> Option<String> {
+    ACTIVE_NE_COOKIE
+        .read()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn active_qq_cookie() -> Option<String> {
+    ACTIVE_QQ_COOKIE
+        .read()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn active_bili_cookie() -> Option<String> {
+    ACTIVE_BILI_COOKIE
+        .read()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn active_bili_cdn_pref() -> BilibiliCdnPref {
+    ACTIVE_BILI_CDN_PREF
+        .read()
+        .map(|g| *g)
+        .unwrap_or(BilibiliCdnPref::Auto)
+}
+
+pub fn active_bili_prefer_dolby() -> bool {
+    ACTIVE_BILI_PREFER_DOLBY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn active_spotify_quality() -> SpotifyQuality {
+    ACTIVE_SPOTIFY_QUALITY
+        .read()
+        .map(|g| *g)
+        .unwrap_or(SpotifyQuality::High256)
+}
 
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
     match b {
@@ -186,8 +237,15 @@ fn sync_backend_runtime_globals(s: &AppSettings) {
     if let Ok(mut g) = ACTIVE_BILI_QUALITY.write() {
         *g = s.bili_quality;
     }
+    if let Ok(mut g) = ACTIVE_BILI_CDN_PREF.write() {
+        *g = s.bili_cdn_pref;
+    }
+    ACTIVE_BILI_PREFER_DOLBY.store(s.bili_prefer_dolby, std::sync::atomic::Ordering::Release);
     if let Ok(mut g) = ACTIVE_SPOTIFY_TOKEN.write() {
         *g = s.spotify_token.clone();
+    }
+    if let Ok(mut g) = ACTIVE_SPOTIFY_QUALITY.write() {
+        *g = s.spotify_quality;
     }
     let vol = if s.playback_volume.is_finite() {
         s.playback_volume.clamp(0.0, 1.0)
@@ -464,6 +522,8 @@ pub struct AppSettings {
     pub netease_is_vip: bool,
     #[serde(default)]
     pub netease_quality: NetEaseQuality,
+    #[serde(default = "default_true")]
+    pub netease_scrobble: bool,
     #[serde(default)]
     pub qq_cookie: String,
     #[serde(default)]
@@ -483,11 +543,21 @@ pub struct AppSettings {
     #[serde(default)]
     pub bili_quality: BilibiliQuality,
     #[serde(default)]
+    pub bili_cdn_pref: BilibiliCdnPref,
+    #[serde(default)]
+    pub bili_prefer_dolby: bool,
+    #[serde(default = "default_true")]
+    pub bili_report_history: bool,
+    #[serde(default)]
     pub spotify_token: String,
+    #[serde(default)]
+    pub spotify_user_id: String,
     #[serde(default)]
     pub spotify_display_name: String,
     #[serde(default)]
     pub spotify_is_premium: bool,
+    #[serde(default)]
+    pub spotify_quality: SpotifyQuality,
     pub viz_fps_cap: FpsCap,
     #[serde(default = "default_custom_fps")]
     pub viz_custom_fps: u32,
@@ -591,6 +661,7 @@ impl Default for AppSettings {
             netease_vip_level: 0,
             netease_is_vip: false,
             netease_quality: NetEaseQuality::ExHigh,
+            netease_scrobble: true,
             qq_cookie: String::new(),
             qq_uin: String::new(),
             qq_nickname: String::new(),
@@ -600,9 +671,14 @@ impl Default for AppSettings {
             bili_nickname: String::new(),
             bili_uid: 0,
             bili_quality: BilibiliQuality::High192k,
+            bili_cdn_pref: BilibiliCdnPref::Auto,
+            bili_prefer_dolby: false,
+            bili_report_history: true,
             spotify_token: String::new(),
+            spotify_user_id: String::new(),
             spotify_display_name: String::new(),
             spotify_is_premium: false,
+            spotify_quality: SpotifyQuality::High256,
             viz_fps_cap: FpsCap::VSync,
             viz_custom_fps: 120,
             lyrics_fps_cap: FpsCap::VSync,
@@ -1545,6 +1621,15 @@ pub enum AsyncMsg {
         is_initial: bool,
         result: Result<Vec<AgentTrackInput>, String>,
     },
+    LocalPlayHistoryLoaded(PlayHistoryDiskStore),
+    PlayHistoryLoaded {
+        backend: PlaybackBackend,
+        bundle: PlayHistoryBundle,
+    },
+    BackendHomeSectionsLoaded {
+        backend: PlaybackBackend,
+        data: HomePageData,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1717,11 +1802,14 @@ pub enum UiAction {
     PasteSpotifyToken,
     VerifySpotifyAccount,
     ShutdownSpotify,
+    LogoutSpotify,
+    SetSpotifyQuality(SpotifyQuality),
     StartNetEaseQrLogin,
     CancelNetEaseQrLogin,
     PasteNetEaseCookie,
     ClearNetEaseAuth,
     SetNetEaseQuality(NetEaseQuality),
+    ToggleNetEaseScrobble,
     OpenWebNetEase,
     OpenWebQQMusic,
     PasteQQCookie,
@@ -1745,7 +1833,23 @@ pub enum UiAction {
     VerifyBiliAccount,
     ClearBiliAuth,
     SetBiliQuality(BilibiliQuality),
+    SetBiliCdnPref(BilibiliCdnPref),
+    ToggleBiliPreferDolby,
+    ToggleBiliReportHistory,
     OpenWebBilibili,
+    // Unified HomeSection & Listening History actions
+    ToggleHomeShelfExpand(String),
+    OpenShelfMore(ShelfMoreTarget),
+    PlayShelfTrack {
+        tracks: Vec<AgentTrackInput>,
+        index: usize,
+    },
+    SetPlayHistoryTab(PlayHistoryTab),
+    ClearLocalPlayHistory,
+    PlayHistoryTrackList {
+        tab: PlayHistoryTab,
+        index: usize,
+    },
     // Sleep timer (`0`=off, `15`/`30`/`45`/`60`=minutes, `999`=end of track)
     SetSleepTimer(u32),
     SetStorefront(String),
@@ -2076,6 +2180,22 @@ pub struct AppUi {
     pub home_shelves: Vec<EditorialShelf>,
     pub browse_shelves: Vec<EditorialShelf>,
     pub radio_shelves: Vec<EditorialShelf>,
+    pub home_sections: Vec<HomeSection>,
+    pub browse_sections: Vec<HomeSection>,
+    pub expanded_shelf_ids: HashSet<String>,
+    pub expanded_shelves_rev: u64,
+    pub recent_history_bundle: PlayHistoryBundle,
+    pub active_history_tab: PlayHistoryTab,
+    pub recent_history_rev: u64,
+    pub play_history_store: PlayHistoryDiskStore,
+    play_history_save_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    play_history_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending_play_history_disk: std::sync::Arc<std::sync::Mutex<Option<PlayHistoryDiskStore>>>,
+    active_play_session: Option<ActivePlaySession>,
+    pub detail_initial_track_index: Option<usize>,
+    pub detail_creator: Option<(String, String, String)>, // (name, kind, id)
+    pub detail_extra_tags: Vec<String>,
+    pub detail_is_subscribed: Option<bool>,
     pub search_artists: Vec<MediaCardItem>,
     pub search_albums: Vec<MediaCardItem>,
     pub search_playlists: Vec<MediaCardItem>,
@@ -2674,6 +2794,109 @@ impl PlaylistDiskCache {
     }
 }
 
+pub const PLAY_HISTORY_SCHEMA_VERSION: u32 = 1;
+pub const PLAY_HISTORY_MAX_PER_BACKEND: usize = 300;
+/// Minimum active playback seconds before recording/scrobbling a track into listening history.
+pub const PLAY_HISTORY_REPORT_MIN_SEC: f64 = 15.0;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayHistoryDiskStore {
+    pub schema_version: u32,
+    pub by_backend: HashMap<String, Vec<PlayHistoryEntry>>,
+}
+
+impl PlayHistoryDiskStore {
+    pub fn cache_path() -> Option<PathBuf> {
+        AppSettings::config_paths()
+            .into_iter()
+            .next()
+            .and_then(|p| p.parent().map(|dir| dir.join("play_history.json")))
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<Self>(&txt).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) {
+        if let Ok(txt) = serde_json::to_string(self) {
+            AppSettings::write_file_atomically(&path.to_path_buf(), &txt);
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::cache_path()
+            .map(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn entries_for(&self, backend: PlaybackBackend) -> &[PlayHistoryEntry] {
+        self.by_backend
+            .get(backend.mode_tag())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn record_play(
+        &mut self,
+        backend: PlaybackBackend,
+        track: AgentTrackInput,
+        now_unix: u64,
+        progress_sec: Option<f64>,
+    ) {
+        if track.name.trim().is_empty() && track.id.trim().is_empty() {
+            return;
+        }
+        let key = backend.mode_tag().to_string();
+        let list = self.by_backend.entry(key).or_default();
+        let incoming_id = track.id.trim().to_string();
+        let incoming_norm = (
+            backends::normalize_match_text(&track.name),
+            backends::normalize_match_text(&track.artist_name),
+        );
+        let existing_pos = list.iter().position(|e| {
+            if !incoming_id.is_empty() && !e.track.id.trim().is_empty() {
+                e.track.id.trim() == incoming_id
+            } else {
+                backends::normalize_match_text(&e.track.name) == incoming_norm.0
+                    && backends::normalize_match_text(&e.track.artist_name) == incoming_norm.1
+            }
+        });
+        let prev_count = existing_pos
+            .and_then(|idx| list.remove(idx).play_count)
+            .unwrap_or(0);
+        let mut entry = PlayHistoryEntry::from_track(track, now_unix);
+        entry.play_count = Some(prev_count.saturating_add(1));
+        entry.progress_sec = progress_sec;
+        list.insert(0, entry);
+        if list.len() > PLAY_HISTORY_MAX_PER_BACKEND {
+            list.truncate(PLAY_HISTORY_MAX_PER_BACKEND);
+        }
+        self.schema_version = PLAY_HISTORY_SCHEMA_VERSION;
+    }
+
+    pub fn clear_backend(&mut self, backend: PlaybackBackend) {
+        self.by_backend.remove(backend.mode_tag());
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActivePlaySession {
+    backend: PlaybackBackend,
+    track_key: String,
+    track: AgentTrackInput,
+    accumulated_sec: f64,
+    last_pos_sec: f64,
+    last_tick: Instant,
+    reported_local: bool,
+    reported_cloud: bool,
+    source_kind: Option<String>,
+    source_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaylistDiffKind {
     KeptOrMoved { old_idx: usize, new_idx: usize },
@@ -3037,6 +3260,22 @@ impl AppUi {
             home_shelves: Vec::new(),
             browse_shelves: Vec::new(),
             radio_shelves: Vec::new(),
+            home_sections: Vec::new(),
+            browse_sections: Vec::new(),
+            expanded_shelf_ids: HashSet::new(),
+            expanded_shelves_rev: 0,
+            recent_history_bundle: PlayHistoryBundle::default(),
+            active_history_tab: PlayHistoryTab::RecentTracks,
+            recent_history_rev: 0,
+            play_history_store: PlayHistoryDiskStore::default(),
+            play_history_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            play_history_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_play_history_disk: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            active_play_session: None,
+            detail_initial_track_index: None,
+            detail_creator: None,
+            detail_extra_tags: Vec::new(),
+            detail_is_subscribed: None,
             search_artists: Vec::new(),
             search_albums: Vec::new(),
             search_playlists: Vec::new(),
@@ -4126,12 +4365,35 @@ impl AppUi {
                 to_write.save_to_path(&path);
             }
         }
+        if self
+            .play_history_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(path) = PlayHistoryDiskStore::cache_path() {
+                let to_write = self
+                    .pending_play_history_disk
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .unwrap_or_else(|| self.play_history_store.clone());
+                to_write.save_to_path(&path);
+            }
+        }
     }
 
     pub fn fetch_initial_data(&mut self) {
         // Detect official Apple Music desktop account & legacy credentials asynchronously
         // off the UI thread so cold start never blocks on `%LOCALAPPDATA%\...\INetCache` walks!
         if self.wake_hwnd != 0 {
+            let tx_hist = self.tx.clone();
+            let hwnd_hist = self.wake_hwnd;
+            self.rt.spawn(async move {
+                let store = tokio::task::spawn_blocking(PlayHistoryDiskStore::load)
+                    .await
+                    .unwrap_or_default();
+                let _ = tx_hist.send(AsyncMsg::LocalPlayHistoryLoaded(store));
+                Self::post_ui_wake(hwnd_hist);
+            });
             let need_legacy = self.settings.user_token.is_empty() && !self.settings.token_cleared_by_user;
             let tx_off = self.tx.clone();
             let hwnd_off = self.wake_hwnd;
@@ -4807,7 +5069,11 @@ impl AppUi {
         let mut ch = DefaultHasher::new();
         match &self.route {
             PageRoute::Home => {
-                if !self.home_shelves.is_empty() {
+                self.expanded_shelves_rev.hash(&mut ch);
+                if !self.home_sections.is_empty() {
+                    self.home_shelves_rev.hash(&mut ch);
+                    self.home_sections.len().hash(&mut ch);
+                } else if !self.home_shelves.is_empty() {
                     Self::hash_shelves_o1(&self.home_shelves, self.home_shelves_rev, &mut ch);
                 } else {
                     Self::is_counter_active(&self.home_in_flight).hash(&mut ch);
@@ -4817,8 +5083,15 @@ impl AppUi {
                 }
             }
             PageRoute::Browse => {
-                if !self.browse_shelves.is_empty() {
+                self.expanded_shelves_rev.hash(&mut ch);
+                if !self.browse_sections.is_empty() {
+                    self.browse_shelves_rev.hash(&mut ch);
+                    self.browse_sections.len().hash(&mut ch);
+                } else if !self.browse_shelves.is_empty() {
                     Self::hash_shelves_o1(&self.browse_shelves, self.browse_shelves_rev, &mut ch);
+                } else if !self.home_sections.is_empty() {
+                    self.home_shelves_rev.hash(&mut ch);
+                    self.home_sections.len().hash(&mut ch);
                 } else if !self.home_shelves.is_empty() {
                     Self::hash_shelves_o1(&self.home_shelves, self.home_shelves_rev, &mut ch);
                 } else {
@@ -4907,8 +5180,19 @@ impl AppUi {
                     }
                 }
             }
-            PageRoute::LibRecent
-            | PageRoute::LibAlbums
+            PageRoute::LibRecent => {
+                self.settings.user_token.is_empty().hash(&mut ch);
+                self.active_history_tab.hash(&mut ch);
+                self.recent_history_rev.hash(&mut ch);
+                self.lib_in_flight
+                    .get("recent")
+                    .is_some_and(|c| Self::is_counter_active(c))
+                    .hash(&mut ch);
+                if let Some(cards) = self.lib_cards.get("recent") {
+                    Self::hash_cards_o1(cards, self.lib_cards_rev, scroll_y, win_h, &mut ch);
+                }
+            }
+            PageRoute::LibAlbums
             | PageRoute::LibArtists
             | PageRoute::LibPlaylists
             | PageRoute::LibForYou => {
@@ -5384,13 +5668,16 @@ impl AppUi {
         match &self.route {
             PageRoute::ContainerDetail { .. } => self.detail_loading,
             PageRoute::Home => {
-                self.home_shelves.is_empty()
+                self.home_sections.is_empty()
+                    && self.home_shelves.is_empty()
                     && self.home_albums.is_empty()
                     && self.home_playlists.is_empty()
                     && Self::is_counter_active(&self.home_in_flight)
             }
             PageRoute::Browse => {
-                self.browse_shelves.is_empty()
+                self.browse_sections.is_empty()
+                    && self.browse_shelves.is_empty()
+                    && self.home_sections.is_empty()
                     && self.home_shelves.is_empty()
                     && self.home_albums.is_empty()
                     && self.home_playlists.is_empty()
@@ -5411,8 +5698,24 @@ impl AppUi {
                         .get("songs")
                         .is_some_and(|c| Self::is_counter_active(c))
             }
-            PageRoute::LibRecent
-            | PageRoute::LibArtists
+            PageRoute::LibRecent => {
+                let has_local = !self.play_history_store.entries_for(be).is_empty();
+                let has_cloud = !self.recent_history_bundle.recent_tracks.is_empty()
+                    || !self.recent_history_bundle.recent_containers.is_empty()
+                    || !self.recent_history_bundle.top_week.is_empty()
+                    || !self.recent_history_bundle.top_all_time.is_empty();
+                let has_cards = self
+                    .lib_cards
+                    .get("recent")
+                    .is_some_and(|v| !v.is_empty());
+                if has_local || has_cloud || has_cards {
+                    return false;
+                }
+                self.lib_in_flight
+                    .get("recent")
+                    .is_some_and(|c| Self::is_counter_active(c))
+            }
+            PageRoute::LibArtists
             | PageRoute::LibAlbums
             | PageRoute::LibForYou
             | PageRoute::LibPlaylists => {
@@ -6507,6 +6810,11 @@ impl AppUi {
                 }
                 AsyncMsg::HomeShelvesLoaded(shelves) => {
                     if !self.settings.playback_backend.uses_native_stream_player() {
+                        self.home_sections = shelves
+                            .iter()
+                            .cloned()
+                            .map(HomeSection::from_editorial_shelf)
+                            .collect();
                         self.home_shelves = shelves;
                         self.home_shelves_rev = self.home_shelves_rev.wrapping_add(1);
                         self.lib_route_fetched_at.insert(
@@ -6517,6 +6825,11 @@ impl AppUi {
                 }
                 AsyncMsg::BrowseShelvesLoaded(shelves) => {
                     if !self.settings.playback_backend.uses_native_stream_player() {
+                        self.browse_sections = shelves
+                            .iter()
+                            .cloned()
+                            .map(HomeSection::from_editorial_shelf)
+                            .collect();
                         self.browse_shelves = shelves;
                         self.browse_shelves_rev = self.browse_shelves_rev.wrapping_add(1);
                         self.lib_route_fetched_at.insert(
@@ -6650,31 +6963,34 @@ impl AppUi {
                     if backend == self.settings.playback_backend {
                         let now_ts = Instant::now();
                         if self.settings.page_cache_enabled {
-                            if !albums.is_empty() {
-                                if self.lib_cards.get("albums").map(|v| v.is_empty()).unwrap_or(true) {
-                                    self.lib_cards.insert("albums".to_string(), albums.clone());
-                                    self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                                    self.lib_route_fetched_at
-                                        .insert(Self::lib_route_cache_key(backend, "albums"), now_ts);
-                                }
-                                if self.lib_cards.get("artists").map(|v| v.is_empty()).unwrap_or(true) {
-                                    self.lib_cards.insert("artists".to_string(), albums.clone());
-                                    self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                                    self.lib_route_fetched_at
-                                        .insert(Self::lib_route_cache_key(backend, "artists"), now_ts);
-                                }
+                            // Never clobber `lib_cards["artists"]` with albums or `lib_cards["recent"]` with playlists!
+                            if !albums.is_empty()
+                                && self.lib_cards.get("albums").map(|v| v.is_empty()).unwrap_or(true)
+                            {
+                                self.lib_cards.insert("albums".to_string(), albums.clone());
+                                self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                                self.lib_route_fetched_at
+                                    .insert(Self::lib_route_cache_key(backend, "albums"), now_ts);
                             }
-                            if !playlists.is_empty() {
-                                for rkey in ["foryou", "recent"] {
-                                    if self.lib_cards.get(rkey).map(|v| v.is_empty()).unwrap_or(true) {
-                                        self.lib_cards.insert(rkey.to_string(), playlists.clone());
-                                        self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                                        self.lib_route_fetched_at
-                                            .insert(Self::lib_route_cache_key(backend, rkey), now_ts);
-                                    }
-                                }
+                            if !playlists.is_empty()
+                                && self.lib_cards.get("foryou").map(|v| v.is_empty()).unwrap_or(true)
+                            {
+                                self.lib_cards.insert("foryou".to_string(), playlists.clone());
+                                self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                                self.lib_route_fetched_at
+                                    .insert(Self::lib_route_cache_key(backend, "foryou"), now_ts);
                             }
                         }
+                        self.home_sections = home_shelves
+                            .iter()
+                            .cloned()
+                            .map(HomeSection::from_editorial_shelf)
+                            .collect();
+                        self.browse_sections = browse_shelves
+                            .iter()
+                            .cloned()
+                            .map(HomeSection::from_editorial_shelf)
+                            .collect();
                         self.home_shelves = home_shelves;
                         self.browse_shelves = browse_shelves;
                         self.home_albums = albums;
@@ -6848,6 +7164,18 @@ impl AppUi {
                             }
                         }
 
+                        self.home_sections = bundle
+                            .shelves
+                            .iter()
+                            .cloned()
+                            .map(HomeSection::from_editorial_shelf)
+                            .collect();
+                        self.browse_sections = bundle
+                            .browse_shelves
+                            .iter()
+                            .cloned()
+                            .map(HomeSection::from_editorial_shelf)
+                            .collect();
                         self.home_shelves = bundle.shelves;
                         self.browse_shelves = bundle.browse_shelves;
                         self.home_albums = albums.clone();
@@ -7037,6 +7365,7 @@ impl AppUi {
                 }
                 AsyncMsg::SpotifyAccountVerified(info) => {
                     if info.logged_in {
+                        self.settings.spotify_user_id = info.user_id.clone();
                         self.settings.spotify_display_name = info.display_name.clone();
                         self.settings.spotify_is_premium = info.is_premium;
                         self.save_settings();
@@ -8257,6 +8586,88 @@ impl AppUi {
                 } => {
                     self.apply_personal_fm_batch_loaded(gen, is_initial, result);
                 }
+                AsyncMsg::LocalPlayHistoryLoaded(store) => {
+                    // Merge any entries already recorded in the current session ahead of disk entries
+                    for (tag, disk_entries) in store.by_backend {
+                        let cur = self.play_history_store.by_backend.entry(tag).or_default();
+                        if cur.is_empty() {
+                            *cur = disk_entries;
+                        } else {
+                            let existing = std::mem::take(cur);
+                            *cur = merge_play_history_entries(
+                                existing,
+                                &disk_entries,
+                                PLAY_HISTORY_MAX_PER_BACKEND,
+                            );
+                        }
+                    }
+                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                }
+                AsyncMsg::PlayHistoryLoaded { backend, bundle } => {
+                    if backend == self.settings.playback_backend {
+                        self.recent_history_bundle = bundle;
+                        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                        self.lib_route_fetched_at.insert(
+                            Self::lib_route_cache_key(backend, "recent"),
+                            Instant::now(),
+                        );
+                    }
+                }
+                AsyncMsg::BackendHomeSectionsLoaded { backend, data } => {
+                    if backend == self.settings.playback_backend {
+                        let now_ts = Instant::now();
+                        let albums: Vec<MediaCardItem> = data
+                            .albums
+                            .into_iter()
+                            .map(platform_card_to_media_card)
+                            .collect();
+                        let playlists: Vec<MediaCardItem> = data
+                            .playlists
+                            .into_iter()
+                            .map(platform_card_to_media_card)
+                            .collect();
+                        if self.settings.page_cache_enabled {
+                            if !albums.is_empty()
+                                && self.lib_cards.get("albums").map(|v| v.is_empty()).unwrap_or(true)
+                            {
+                                self.lib_cards.insert("albums".to_string(), albums.clone());
+                                self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                                self.lib_route_fetched_at
+                                    .insert(Self::lib_route_cache_key(backend, "albums"), now_ts);
+                            }
+                            if !playlists.is_empty()
+                                && self.lib_cards.get("foryou").map(|v| v.is_empty()).unwrap_or(true)
+                            {
+                                self.lib_cards.insert("foryou".to_string(), playlists.clone());
+                                self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                                self.lib_route_fetched_at
+                                    .insert(Self::lib_route_cache_key(backend, "foryou"), now_ts);
+                            }
+                        }
+                        self.home_shelves = data
+                            .home_sections
+                            .iter()
+                            .map(HomeSection::to_editorial_shelf)
+                            .collect();
+                        self.browse_shelves = data
+                            .browse_sections
+                            .iter()
+                            .map(HomeSection::to_editorial_shelf)
+                            .collect();
+                        self.home_sections = data.home_sections;
+                        self.browse_sections = data.browse_sections;
+                        self.home_albums = albums;
+                        self.home_playlists = playlists;
+                        self.home_songs = data.songs;
+                        self.home_shelves_rev = self.home_shelves_rev.wrapping_add(1);
+                        self.browse_shelves_rev = self.browse_shelves_rev.wrapping_add(1);
+                        self.home_fallback_rev = self.home_fallback_rev.wrapping_add(1);
+                        self.lib_route_fetched_at
+                            .insert(Self::lib_route_cache_key(backend, "home"), now_ts);
+                        self.lib_route_fetched_at
+                            .insert(Self::lib_route_cache_key(backend, "browse"), now_ts);
+                    }
+                }
             }
         }
 
@@ -9311,6 +9722,7 @@ impl AppUi {
         }
 
         self.smtc = st;
+        self.update_active_play_session(active_be);
         if self.smtc.title != self.last_tray_tooltip_title {
             self.last_tray_tooltip_title = self.smtc.title.clone();
             Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_UPDATE_TOOLTIP);
@@ -10123,6 +10535,17 @@ impl AppUi {
         self.home_shelves.clear();
         self.browse_shelves.clear();
         self.radio_shelves.clear();
+        self.home_sections.clear();
+        self.browse_sections.clear();
+        self.expanded_shelf_ids.clear();
+        self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
+        self.recent_history_bundle = PlayHistoryBundle::default();
+        self.active_history_tab = if next.is_apple_music() {
+            PlayHistoryTab::RecentContainers
+        } else {
+            PlayHistoryTab::RecentTracks
+        };
+        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
         self.home_albums.clear();
         self.home_playlists.clear();
         self.home_songs.clear();
@@ -10388,28 +10811,52 @@ impl AppUi {
         });
     }
 
-    pub fn apply_pasted_spotify_token(&mut self, raw: &str) -> bool {
-        let clean = Self::normalize_spotify_bearer_token(raw);
-        if clean.len() < 20 || clean.chars().any(char::is_whitespace) {
-            return false;
+    pub fn extract_spotify_sp_dc(raw: &str) -> Option<String> {
+        let lower = raw.to_ascii_lowercase();
+        let pos = lower.find("sp_dc=")?;
+        let after = &raw[pos + 6..];
+        let val = after
+            .split(|c: char| c == ';' || c.is_whitespace() || c == '"' || c == '\'')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if val.len() >= 20 {
+            Some(format!("sp_dc={val}"))
+        } else {
+            None
         }
+    }
+
+    pub fn apply_pasted_spotify_token(&mut self, raw: &str) -> bool {
+        let (clean, is_sp_dc) = if let Some(sp_dc) = Self::extract_spotify_sp_dc(raw) {
+            (sp_dc, true)
+        } else {
+            let tok = Self::normalize_spotify_bearer_token(raw);
+            if tok.len() < 20 || tok.chars().any(char::is_whitespace) {
+                return false;
+            }
+            (tok, false)
+        };
         self.settings.spotify_token = clean.clone();
         self.spotify_token_box_focused = false;
+        let msg = if is_sp_dc {
+            "已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库..."
+        } else {
+            "已保存 Spotify 令牌，正在验证账号并同步曲库..."
+        };
         self.spotify_account = Some(spotify_api::SpotifyAccountInfo {
             logged_in: false,
+            user_id: self.settings.spotify_user_id.clone(),
             display_name: self.settings.spotify_display_name.clone(),
             is_premium: self.settings.spotify_is_premium,
-            message: "已保存 Spotify 令牌，正在验证账号并同步曲库...".to_string(),
+            message: msg.to_string(),
             ..Default::default()
         });
         self.save_settings();
         if self.wake_hwnd != 0 {
             self.verify_spotify_account_async(clean);
         }
-        self.set_banner(
-            "已保存 Spotify 令牌，正在验证账号并同步曲库...".to_string(),
-            false,
-        );
+        self.set_banner(msg.to_string(), false);
         true
     }
 
@@ -12177,6 +12624,212 @@ impl AppUi {
                 });
             }
             _ => {}
+        }
+    }
+
+    pub fn save_play_history_async(&self) {
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let Some(path) = PlayHistoryDiskStore::cache_path() else {
+            return;
+        };
+        let gen = self
+            .play_history_save_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        if let Ok(mut guard) = self.pending_play_history_disk.lock() {
+            *guard = Some(self.play_history_store.clone());
+        }
+        self.play_history_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+        let gen_arc = std::sync::Arc::clone(&self.play_history_save_gen);
+        let dirty_arc = std::sync::Arc::clone(&self.play_history_dirty);
+        let snap_arc = std::sync::Arc::clone(&self.pending_play_history_disk);
+        self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            if gen_arc.load(std::sync::atomic::Ordering::Acquire) != gen {
+                return;
+            }
+            if !dirty_arc.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
+            if let Some(store) = to_write {
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.save_to_path(&path);
+                })
+                .await;
+            }
+        });
+    }
+
+    pub fn merged_recent_history_tracks(&self) -> Vec<PlayHistoryEntry> {
+        let be = self.settings.playback_backend;
+        merge_play_history_entries(
+            self.recent_history_bundle.recent_tracks.clone(),
+            self.play_history_store.entries_for(be),
+            PLAY_HISTORY_MAX_PER_BACKEND,
+        )
+    }
+
+    pub fn record_local_play_event(
+        &mut self,
+        backend: PlaybackBackend,
+        track: AgentTrackInput,
+        progress_sec: Option<f64>,
+    ) {
+        self.play_history_store
+            .record_play(backend, track, current_unix_sec(), progress_sec);
+        self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+        self.save_play_history_async();
+    }
+
+    fn dispatch_play_report(&self, ev: PlayReportEvent) {
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        match ev.backend {
+            PlaybackBackend::NetEase if self.settings.netease_scrobble => {
+                // Phase 2C hook: netease_api::report_play_scrobble(&ev, cookie)
+                let _ = ev;
+            }
+            PlaybackBackend::Bilibili if self.settings.bili_report_history => {
+                // Phase 2C hook: bilibili_api::report_playback_history(&ev, cookie)
+                let _ = ev;
+            }
+            _ => {}
+        }
+    }
+
+    fn update_active_play_session(&mut self, active_be: PlaybackBackend) {
+        let now = Instant::now();
+        let title = self.smtc.title.trim().to_string();
+        let cur_id = self
+            .smtc
+            .adam_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if title.is_empty() && cur_id.is_empty() {
+            return;
+        }
+        let cur_key = if !cur_id.is_empty() {
+            format!("{}:id:{cur_id}", active_be.mode_tag())
+        } else {
+            format!(
+                "{}:meta:{}",
+                active_be.mode_tag(),
+                smtc_meta_key(&title, &self.smtc.artist)
+            )
+        };
+        let is_playing = self.smtc.status == "Playing";
+        let pos_sec = self.smtc.position_sec.max(0.0);
+        let dur_sec = self.smtc.duration_sec.max(0.0);
+        let threshold_sec = if dur_sec > 4.0 && dur_sec < 30.0 {
+            (dur_sec * 0.5).max(5.0)
+        } else {
+            PLAY_HISTORY_REPORT_MIN_SEC
+        };
+
+        let same_session = self
+            .active_play_session
+            .as_ref()
+            .is_some_and(|s| s.track_key == cur_key);
+
+        if !same_session {
+            if let Some(prev) = self.active_play_session.take() {
+                if !prev.reported_cloud && prev.accumulated_sec >= PLAY_HISTORY_REPORT_MIN_SEC {
+                    let prev_dur = prev.track.duration_sec;
+                    let completed =
+                        prev_dur > 4.0 && prev.last_pos_sec >= prev_dur - 4.0;
+                    if !prev.reported_local {
+                        self.record_local_play_event(
+                            prev.backend,
+                            prev.track.clone(),
+                            Some(prev.last_pos_sec),
+                        );
+                    }
+                    self.dispatch_play_report(PlayReportEvent {
+                        backend: prev.backend,
+                        track: prev.track,
+                        played_sec: prev.accumulated_sec,
+                        duration_sec: prev_dur,
+                        source_kind: prev.source_kind,
+                        source_id: prev.source_id,
+                        completed,
+                    });
+                }
+            }
+            let track = AgentTrackInput {
+                id: cur_id,
+                catalog_id: None,
+                kind: None,
+                name: self.smtc.title.clone(),
+                artist_name: self.smtc.artist.clone(),
+                album_name: self.smtc.album.clone(),
+                duration_sec: dur_sec,
+                artwork_url: self.smtc.artwork_url.clone(),
+                audio_traits: Vec::new(),
+            };
+            self.active_play_session = Some(ActivePlaySession {
+                backend: active_be,
+                track_key: cur_key,
+                track,
+                accumulated_sec: 0.0,
+                last_pos_sec: pos_sec,
+                last_tick: now,
+                reported_local: false,
+                reported_cloud: false,
+                source_kind: None,
+                source_id: None,
+            });
+            return;
+        }
+
+        let mut report_local_payload: Option<(PlaybackBackend, AgentTrackInput, f64)> = None;
+        let mut report_cloud_payload: Option<PlayReportEvent> = None;
+
+        if let Some(ref mut sess) = self.active_play_session {
+            if is_playing {
+                let dt = now
+                    .saturating_duration_since(sess.last_tick)
+                    .as_secs_f64()
+                    .clamp(0.0, 5.0);
+                sess.accumulated_sec += dt;
+            }
+            sess.last_tick = now;
+            sess.last_pos_sec = pos_sec;
+            if sess.track.duration_sec <= 0.5 && dur_sec > 0.5 {
+                sess.track.duration_sec = dur_sec;
+            }
+            if sess.track.artwork_url.is_none() && self.smtc.artwork_url.is_some() {
+                sess.track.artwork_url = self.smtc.artwork_url.clone();
+            }
+            if !sess.reported_local && sess.accumulated_sec >= threshold_sec {
+                sess.reported_local = true;
+                report_local_payload = Some((sess.backend, sess.track.clone(), pos_sec));
+            }
+            let near_eof = dur_sec > 4.0 && pos_sec >= dur_sec - 3.5;
+            if !sess.reported_cloud && (sess.accumulated_sec >= threshold_sec || near_eof) {
+                sess.reported_cloud = true;
+                report_cloud_payload = Some(PlayReportEvent {
+                    backend: sess.backend,
+                    track: sess.track.clone(),
+                    played_sec: sess.accumulated_sec,
+                    duration_sec: dur_sec,
+                    source_kind: sess.source_kind.clone(),
+                    source_id: sess.source_id.clone(),
+                    completed: near_eof,
+                });
+            }
+        }
+        if let Some((be, tr, pos)) = report_local_payload {
+            self.record_local_play_event(be, tr, Some(pos));
+        }
+        if let Some(ev) = report_cloud_payload {
+            self.dispatch_play_report(ev);
         }
     }
 
@@ -15274,6 +15927,7 @@ impl AppUi {
                     || kind == "library-artists"
                     || kind == "ne-artist"
                     || kind == "qq-artist"
+                    || kind == "bili-up"
                     || kind == "sp-artist"
                 {
                     self.navigate_to(PageRoute::ContainerDetail {
@@ -16409,7 +17063,30 @@ impl AppUi {
             UiAction::ShutdownSpotify => {
                 spotify_player::shutdown();
                 self.spotify_status = spotify_player::get_status();
-                self.set_banner("已关闭 Spotify 网页引擎进程".to_string(), false);
+                self.set_banner("已关闭 Spotify 音频引擎进程".to_string(), false);
+            }
+            UiAction::LogoutSpotify => {
+                spotify_player::shutdown();
+                self.settings.spotify_token.clear();
+                self.settings.spotify_user_id.clear();
+                self.settings.spotify_display_name.clear();
+                self.settings.spotify_is_premium = false;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.spotify_status = spotify_player::get_status();
+                self.spotify_account = None;
+                if self.settings.playback_backend == PlaybackBackend::Spotify {
+                    self.sidebar_playlists.clear();
+                    self.recent_history_bundle = PlayHistoryBundle::default();
+                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                }
+                self.set_banner("已退出 Spotify 账号".to_string(), false);
+            }
+            UiAction::SetSpotifyQuality(q) => {
+                self.settings.spotify_quality = q;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(format!("Spotify 音质偏好已设为：{}", q.label()), false);
             }
             UiAction::StartNetEaseQrLogin => {
                 let tx = self.tx.clone();
@@ -16492,6 +17169,18 @@ impl AppUi {
                 self.settings.netease_quality = q;
                 self.save_settings();
                 self.set_banner(format!("网易云音质偏好已设为：{}", q.label()), false);
+            }
+            UiAction::ToggleNetEaseScrobble => {
+                self.settings.netease_scrobble = !self.settings.netease_scrobble;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.netease_scrobble {
+                        "已开启网易云听歌记录上报 (Scrobble)".to_string()
+                    } else {
+                        "已关闭网易云听歌记录上报".to_string()
+                    },
+                    false,
+                );
             }
             UiAction::OpenWebNetEase => {
                 open_external_browser("https://music.163.com/");
@@ -16767,6 +17456,112 @@ impl AppUi {
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
                 self.set_banner(format!("B 站音频音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetBiliCdnPref(pref) => {
+                self.settings.bili_cdn_pref = pref;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(format!("B 站音频 CDN 偏好已设为：{}", pref.label()), false);
+            }
+            UiAction::ToggleBiliPreferDolby => {
+                self.settings.bili_prefer_dolby = !self.settings.bili_prefer_dolby;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.bili_prefer_dolby {
+                        "已开启优先杜比全景声音轨（需系统安装杜比解码器）".to_string()
+                    } else {
+                        "已关闭优先杜比全景声音轨（优先 FLAC / 192k AAC）".to_string()
+                    },
+                    false,
+                );
+            }
+            UiAction::ToggleBiliReportHistory => {
+                self.settings.bili_report_history = !self.settings.bili_report_history;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.bili_report_history {
+                        "已开启 B 站观看历史同步上报".to_string()
+                    } else {
+                        "已关闭 B 站观看历史同步上报".to_string()
+                    },
+                    false,
+                );
+            }
+            UiAction::ToggleHomeShelfExpand(shelf_id) => {
+                if !self.expanded_shelf_ids.remove(&shelf_id) {
+                    self.expanded_shelf_ids.insert(shelf_id);
+                }
+                self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
+            }
+            UiAction::OpenShelfMore(target) => match target {
+                ShelfMoreTarget::None => {}
+                ShelfMoreTarget::ExpandInline => {}
+                ShelfMoreTarget::OpenContainer { kind, id, title } => {
+                    self.navigate_to(PageRoute::ContainerDetail {
+                        kind,
+                        id,
+                        title_hint: title,
+                    });
+                }
+                ShelfMoreTarget::OpenRoute(tab) => {
+                    let route = match tab {
+                        LibraryTabKind::RecentHistory => PageRoute::LibRecent,
+                        LibraryTabKind::Playlists => PageRoute::LibPlaylists,
+                        LibraryTabKind::Albums => PageRoute::LibAlbums,
+                        LibraryTabKind::Artists => PageRoute::LibArtists,
+                        LibraryTabKind::Songs => PageRoute::LibSongs,
+                        LibraryTabKind::ForYou => PageRoute::LibForYou,
+                    };
+                    self.navigate_to(route);
+                }
+            },
+            UiAction::PlayShelfTrack { tracks, index } => {
+                if !tracks.is_empty() {
+                    let mut list = tracks;
+                    let mut idx = index.min(list.len() - 1);
+                    if self.shuffle_on && list.len() > 2 {
+                        list.swap(0, idx);
+                        shuffle_slice_from(&mut list, 1);
+                        idx = 0;
+                    }
+                    self.play_tracklist_unified(list, idx, None);
+                }
+            }
+            UiAction::SetPlayHistoryTab(tab) => {
+                if self.active_history_tab != tab {
+                    self.active_history_tab = tab;
+                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::ClearLocalPlayHistory => {
+                let be = self.settings.playback_backend;
+                self.play_history_store.clear_backend(be);
+                self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                self.save_play_history_async();
+                self.set_banner("已清空当前音源的本地听歌记录".to_string(), false);
+            }
+            UiAction::PlayHistoryTrackList { tab, index } => {
+                let entries = match tab {
+                    PlayHistoryTab::RecentTracks => self.merged_recent_history_tracks(),
+                    PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week.clone(),
+                    PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time.clone(),
+                    PlayHistoryTab::RecentContainers => Vec::new(),
+                };
+                let mut list: Vec<AgentTrackInput> =
+                    entries.into_iter().map(|e| e.track).collect();
+                if !list.is_empty() {
+                    let mut idx = index.min(list.len() - 1);
+                    if self.shuffle_on && list.len() > 2 {
+                        list.swap(0, idx);
+                        shuffle_slice_from(&mut list, 1);
+                        idx = 0;
+                    }
+                    self.play_tracklist_unified(list, idx, None);
+                }
             }
             UiAction::OpenWebBilibili => {
                 open_external_browser("https://www.bilibili.com/");
@@ -18116,7 +18911,7 @@ impl AppUi {
                             Err("B 站音频暂不支持直接写入收藏夹，请在 B 站 App 或网页端收藏".to_string())
                         }
                         PlaybackBackend::Spotify => {
-                            Err("Spotify (实验性) 暂不支持直接写入云端歌单，请在 Spotify 网页窗口中收藏".to_string())
+                            Err("Spotify 暂不支持直接写入云端歌单，请在 Spotify 网页窗口中收藏".to_string())
                         }
                         PlaybackBackend::ExternalSmtc => {
                             Err("外置 SMTC 模式下请先切换至对应音乐平台后端".to_string())
@@ -23327,8 +24122,13 @@ impl AppUi {
                 PlaybackBackend::Spotify => "为你推荐",
                 _ => "专属推荐",
             };
+            let recent_lbl = if self.settings.playback_backend.is_apple_music() {
+                "最近添加"
+            } else {
+                "听歌记录"
+            };
             let lib_items = [
-                ("lib_recent", "最近添加", SfIcon::Clock, PageRoute::LibRecent),
+                ("lib_recent", recent_lbl, SfIcon::Clock, PageRoute::LibRecent),
                 ("lib_artists", "艺人", SfIcon::Mic, PageRoute::LibArtists),
                 ("lib_albums", "专辑", SfIcon::Albums, PageRoute::LibAlbums),
                 ("lib_songs", "歌曲", SfIcon::MusicNote, PageRoute::LibSongs),
@@ -23725,7 +24525,7 @@ impl AppUi {
                 if !self.settings.spotify_display_name.is_empty() {
                     format!("Spotify · {}", self.settings.spotify_display_name)
                 } else {
-                    "Spotify (实验性)".to_string()
+                    "Spotify · 设置".to_string()
                 }
             }
             PlaybackBackend::AppleMusicWeb => {
@@ -24338,8 +25138,13 @@ impl AppUi {
                 PlaybackBackend::Spotify => "为你推荐",
                 _ => "专属推荐",
             };
+            let recent_lbl = if self.settings.playback_backend.is_apple_music() {
+                "最近添加"
+            } else {
+                "听歌记录"
+            };
             let lib_items = [
-                ("lib_recent", "最近添加", SfIcon::Clock, PageRoute::LibRecent),
+                ("lib_recent", recent_lbl, SfIcon::Clock, PageRoute::LibRecent),
                 ("lib_artists", "艺人", SfIcon::Mic, PageRoute::LibArtists),
                 ("lib_albums", "专辑", SfIcon::Albums, PageRoute::LibAlbums),
                 ("lib_songs", "歌曲", SfIcon::MusicNote, PageRoute::LibSongs),
@@ -26026,7 +26831,20 @@ impl AppUi {
             PageRoute::Home => {
                 let heading = self.settings.playback_backend.home_heading();
                 let allow_motion = self.settings.playback_backend.supports_motion_artwork();
-                if !self.home_shelves.is_empty() {
+                if !self.home_sections.is_empty() {
+                    let sections = std::mem::take(&mut self.home_sections);
+                    let out_y = self.draw_home_sections_page(
+                        r,
+                        x0,
+                        start_y,
+                        inner_w,
+                        heading,
+                        &sections,
+                        allow_motion,
+                    );
+                    self.home_sections = sections;
+                    out_y
+                } else if !self.home_shelves.is_empty() {
                     let shelves = std::mem::take(&mut self.home_shelves);
                     let out_y = self.draw_editorial_shelves_page(
                         r,
@@ -26055,7 +26873,20 @@ impl AppUi {
                 self.prefetch_home_motion_targets.clear();
                 self.rendered_home_motion_urls.clear();
                 self.rendered_home_motion_cards.clear();
-                if !self.browse_shelves.is_empty() {
+                if !self.browse_sections.is_empty() {
+                    let sections = std::mem::take(&mut self.browse_sections);
+                    let out_y = self.draw_home_sections_page(
+                        r,
+                        x0,
+                        start_y,
+                        inner_w,
+                        heading,
+                        &sections,
+                        false,
+                    );
+                    self.browse_sections = sections;
+                    out_y
+                } else if !self.browse_shelves.is_empty() {
                     let shelves = std::mem::take(&mut self.browse_shelves);
                     let out_y = self.draw_editorial_shelves_page(
                         r,
@@ -26067,6 +26898,19 @@ impl AppUi {
                         false,
                     );
                     self.browse_shelves = shelves;
+                    out_y
+                } else if !self.home_sections.is_empty() {
+                    let sections = std::mem::take(&mut self.home_sections);
+                    let out_y = self.draw_home_sections_page(
+                        r,
+                        x0,
+                        start_y,
+                        inner_w,
+                        heading,
+                        &sections,
+                        false,
+                    );
+                    self.home_sections = sections;
                     out_y
                 } else if !self.home_shelves.is_empty() {
                     let shelves = std::mem::take(&mut self.home_shelves);
@@ -26118,14 +26962,7 @@ impl AppUi {
             PageRoute::Search => self.draw_search_page(r, x0, start_y, inner_w),
             PageRoute::LibSongs => self.draw_library_songs_page(r, x0, start_y, inner_w),
             PageRoute::LibDownloads => self.draw_downloads_page(r, x0, start_y, inner_w),
-            PageRoute::LibRecent => {
-                let c = self.lib_cards.remove("recent").unwrap_or_default();
-                let out_y = self.draw_cards_page(r, x0, start_y, inner_w, "最近添加", &c, true);
-                if !c.is_empty() {
-                    self.lib_cards.insert("recent".to_string(), c);
-                }
-                out_y
-            }
+            PageRoute::LibRecent => self.draw_recent_history_page(r, x0, start_y, inner_w),
             PageRoute::LibAlbums => {
                 let c = self.lib_cards.remove("albums").unwrap_or_default();
                 let out_y = if self.albums_cover_flow && !c.is_empty() {
@@ -26561,7 +27398,7 @@ impl AppUi {
         };
         let is_pending_artist = matches!(
             route_kind.as_str(),
-            "artists" | "library-artists" | "ne-artist" | "qq-artist" | "sp-artist"
+            "artists" | "library-artists" | "ne-artist" | "qq-artist" | "bili-up" | "sp-artist"
         );
         let pending_rad = if is_pending_artist { art_sz * 0.5 } else { 14.0 };
 
@@ -27861,6 +28698,2049 @@ impl AppUi {
     // ========================================================================
     // Home / Browse / Cards / Search / Library / Downloads / Settings Pages
     // ========================================================================
+    fn format_history_relative_time(now_unix: u64, played_unix: u64) -> String {
+        if played_unix == 0 || now_unix <= played_unix {
+            return "刚刚".to_string();
+        }
+        let diff = now_unix - played_unix;
+        if diff < 60 {
+            "刚刚".to_string()
+        } else if diff < 3600 {
+            format!("{} 分钟前", diff / 60)
+        } else if diff < 86400 {
+            format!("{} 小时前", diff / 3600)
+        } else {
+            format!("{} 天前", (diff / 86400).min(999))
+        }
+    }
+
+    fn format_history_progress_mmss(sec: f64) -> String {
+        let total = sec.max(0.0).round() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        if h > 0 {
+            format!("看到 {h}:{m:02}:{s:02}")
+        } else {
+            format!("看到 {m:02}:{s:02}")
+        }
+    }
+
+    fn draw_home_sections_page(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+        heading: &str,
+        sections: &[HomeSection],
+        allow_motion: bool,
+    ) -> f32 {
+        let win_h = r.logical_height();
+        let dpi_scale = r.dpi_scale.max(1.0);
+        let pre_top = -0.75 * win_h;
+        let pre_bot = win_h + 1.5 * win_h;
+        let vp_center_y = win_h * 0.5;
+        let mut visible_motion_candidates: Vec<(String, u32, f32)> = Vec::new();
+        let mut prefetch_motion_candidates: Vec<(String, u32, f32)> = Vec::new();
+
+        if allow_motion {
+            self.visible_home_motion_urls.clear();
+            self.visible_home_motion_targets.clear();
+            self.prefetch_home_motion_targets.clear();
+            self.rendered_home_motion_urls.clear();
+            self.rendered_home_motion_cards.clear();
+            self.drawn_home_motion_seqs.clear();
+            self.visited_motion_fade_urls.clear();
+        }
+
+        let show_ne_hb_entry = self.settings.playback_backend == PlaybackBackend::NetEase
+            && matches!(self.route, PageRoute::Home | PageRoute::Radio);
+        let head_w = if show_ne_hb_entry {
+            (w - 134.0).max(120.0)
+        } else {
+            w
+        };
+        r.draw_text(
+            heading,
+            RectF::new(x0, y, head_w, 40.0),
+            30.0,
+            700,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if show_ne_hb_entry {
+            self.draw_netease_heartbeat_header_pill(r, x0, y + 3.0, w);
+        }
+        y += 52.0;
+
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+        let motion_enabled = allow_motion && self.effective_home_motion_enabled();
+        let accent = self.settings.playback_backend.accent_color();
+
+        for (s_idx, sec) in sections.iter().enumerate() {
+            if sec.items.is_empty() && sec.tracks.is_empty() {
+                continue;
+            }
+            let sec_key = if !sec.id.is_empty() {
+                sec.id.as_str()
+            } else {
+                sec.title.as_str()
+            };
+            let is_expanded = self.expanded_shelf_ids.contains(sec_key);
+            let total_count = if !sec.tracks.is_empty()
+                && matches!(
+                    sec.layout,
+                    HomeSectionLayout::TrackGrid | HomeSectionLayout::RankedTracks
+                )
+            {
+                sec.tracks.len()
+            } else {
+                sec.items.len()
+            };
+
+            if !sec.title.is_empty() {
+                let has_more_action = !matches!(sec.more, ShelfMoreTarget::None);
+                let title_str = if has_more_action
+                    || matches!(
+                        sec.layout,
+                        HomeSectionLayout::SquareShelf
+                            | HomeSectionLayout::TrackGrid
+                            | HomeSectionLayout::CircularArtists
+                            | HomeSectionLayout::RankedTracks
+                    )
+                {
+                    format!("{} ›", sec.title)
+                } else {
+                    sec.title.clone()
+                };
+                let right_ctrl_w = if matches!(sec.more, ShelfMoreTarget::ExpandInline) {
+                    124.0f32
+                } else if has_more_action {
+                    92.0f32
+                } else {
+                    0.0f32
+                };
+                let hdr_rect = RectF::new(x0, y, (w - right_ctrl_w - 8.0).max(160.0), 28.0);
+                let hdr_hov = has_more_action
+                    && allow_hov
+                    && hdr_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+                r.draw_text(
+                    &title_str,
+                    hdr_rect,
+                    20.0,
+                    700,
+                    if hdr_hov { accent } else { Theme::TEXT_PRIMARY },
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                if has_more_action {
+                    let act = match &sec.more {
+                        ShelfMoreTarget::ExpandInline => {
+                            UiAction::ToggleHomeShelfExpand(sec_key.to_string())
+                        }
+                        other => UiAction::OpenShelfMore(other.clone()),
+                    };
+                    self.hit_regions.push(HitRegion {
+                        rect: hdr_rect,
+                        action: act.clone(),
+                    });
+                    if right_ctrl_w > 0.0 {
+                        let more_lbl = match &sec.more {
+                            ShelfMoreTarget::ExpandInline => {
+                                if is_expanded {
+                                    "收起 ▴".to_string()
+                                } else {
+                                    format!("查看全部 ({total_count}) ›")
+                                }
+                            }
+                            _ => "查看全部 ›".to_string(),
+                        };
+                        let more_r = RectF::new(x0 + w - right_ctrl_w, y + 3.0, right_ctrl_w, 22.0);
+                        let m_hov = allow_hov && more_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        r.draw_text(
+                            &more_lbl,
+                            more_r,
+                            12.4,
+                            500,
+                            if m_hov { Theme::TEXT_PRIMARY } else { accent },
+                            TextAlign::Right,
+                            true,
+                            false,
+                        );
+                        self.hit_regions.push(HitRegion {
+                            rect: more_r,
+                            action: act,
+                        });
+                    }
+                }
+                y += 28.0;
+                if !sec.subtitle.is_empty() {
+                    r.draw_text(
+                        &sec.subtitle,
+                        RectF::new(x0, y, w, 18.0),
+                        12.2,
+                        400,
+                        Theme::TEXT_SECONDARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    y += 22.0;
+                } else {
+                    y += 6.0;
+                }
+            }
+
+            let resolve_section_tracks = |s: &HomeSection| -> Vec<AgentTrackInput> {
+                if !s.tracks.is_empty() {
+                    return s.tracks.clone();
+                }
+                s.items
+                    .iter()
+                    .filter_map(|c| {
+                        c.track_input.clone().or_else(|| {
+                            matches!(
+                                c.kind.as_str(),
+                                "songs"
+                                    | "ne-song"
+                                    | "qq-song"
+                                    | "local-song"
+                                    | "bili-song"
+                                    | "sp-song"
+                                    | "sp-track"
+                            )
+                            .then(|| AgentTrackInput {
+                                id: c.id.clone(),
+                                catalog_id: None,
+                                kind: Some(c.kind.clone()),
+                                name: c.title.clone(),
+                                artist_name: c.subtitle.clone(),
+                                album_name: String::new(),
+                                duration_sec: 0.0,
+                                artwork_url: c.artwork_url.clone(),
+                                audio_traits: Vec::new(),
+                            })
+                        })
+                    })
+                    .collect()
+            };
+
+            match sec.layout {
+                HomeSectionLayout::HomeTopPicks => {
+                    let gap = 18.0;
+                    let cols = if w >= 1220.0 {
+                        4usize
+                    } else if w >= 720.0 {
+                        3usize
+                    } else {
+                        2usize
+                    };
+                    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let card_h = (card_w * 1.28).clamp(245.0, 415.0);
+                    let target_px =
+                        (card_w.max(card_h) * dpi_scale).round().clamp(128.0, 1024.0) as u32;
+                    let show_n = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(cols)
+                    };
+                    let row_in_prefetch = y + card_h >= pre_top && y <= pre_bot;
+                    for (idx, it) in sec.items.iter().take(show_n).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (card_w + gap);
+                        let cy = y + (row as f32) * (card_h + 16.0);
+                        let art_u = it.artwork_url.as_deref().unwrap_or("");
+                        let pick_vid_url = it
+                            .motion_tall_video_url
+                            .as_deref()
+                            .or(it.motion_video_url.as_deref());
+                        if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, true);
+                        }
+                        if motion_enabled {
+                            if let Some(u) = pick_vid_url {
+                                let dist = ((cy + card_h * 0.5) - vp_center_y).abs();
+                                if cy + card_h > 0.0 && cy < win_h {
+                                    visible_motion_candidates.push((u.to_string(), target_px, dist));
+                                    if !self.rendered_home_motion_urls.iter().any(|x| x == u) {
+                                        self.rendered_home_motion_urls.push(u.to_string());
+                                    }
+                                    self.rendered_home_motion_cards
+                                        .push((u.to_string(), RectF::new(cx, cy, card_w, card_h)));
+                                } else if cy + card_h >= pre_top && cy <= pre_bot {
+                                    prefetch_motion_candidates.push((u.to_string(), target_px, dist));
+                                }
+                            }
+                        }
+                        if cy + card_h <= 0.0 || cy >= win_h {
+                            continue;
+                        }
+                        let card_r = RectF::new(cx, cy, card_w, card_h);
+                        let is_hov = allow_hov && card_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_pick", &it.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        let pick_mf = if motion_enabled {
+                            pick_vid_url.and_then(|u| self.motion_art.latest_frame_for_url(u))
+                        } else {
+                            None
+                        };
+                        if let (Some(u), Some(ref mf)) = (pick_vid_url, &pick_mf) {
+                            self.drawn_home_motion_seqs.insert(u.to_string(), mf.frame_seq);
+                        }
+                        let fade_a = match (pick_vid_url, pick_mf.as_ref()) {
+                            (Some(u), Some(_)) => self.advance_motion_crossfade(u),
+                            _ => 0.0,
+                        };
+                        let mut drew = false;
+                        if fade_a < 0.995 && !art_u.is_empty() {
+                            drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
+                        }
+                        if let Some(ref mf) = pick_mf {
+                            if fade_a > 0.005 {
+                                if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
+                                    drew = true;
+                                } else if !drew && !art_u.is_empty() {
+                                    drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
+                                }
+                            }
+                        }
+                        if !drew {
+                            r.fill_rounded_rect(card_r, 16.0, Theme::BG_ELEVATED);
+                        }
+                        let scrim_y = cy + card_h * 0.48;
+                        r.fill_linear_gradient_rect(
+                            RectF::new(cx, scrim_y, card_w, card_h * 0.52),
+                            16.0,
+                            cx,
+                            scrim_y,
+                            cx,
+                            cy + card_h,
+                            Color::rgba(8, 8, 12, 0.0),
+                            Color::rgba(6, 6, 10, 0.86),
+                        );
+                        let text_w = (card_w - 32.0).max(60.0);
+                        let mut ty = cy + card_h - 24.0;
+                        if !it.subtitle.is_empty() {
+                            r.draw_text(
+                                &it.subtitle,
+                                RectF::new(cx + 16.0, ty, text_w, 18.0),
+                                12.6,
+                                400,
+                                Color::rgba(255, 255, 255, 0.80),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            ty -= 23.0;
+                        }
+                        r.draw_text(
+                            &it.title,
+                            RectF::new(cx + 16.0, ty, text_w, 22.0),
+                            16.2,
+                            700,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if let Some(ref badge) = it.badge {
+                            if !badge.is_empty() {
+                                r.draw_text(
+                                    badge,
+                                    RectF::new(cx + 16.0, ty - 18.0, text_w, 16.0),
+                                    11.0,
+                                    600,
+                                    Color::rgba(255, 255, 255, 0.72),
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                        r.stroke_rounded_rect(
+                            card_r,
+                            16.0,
+                            Color::rgba(255, 255, 255, 0.10 + 0.22 * hov_t),
+                            1.0,
+                        );
+                        if !it.id.is_empty() {
+                            let play_circle =
+                                RectF::new(card_r.right() - 48.0, card_r.y + 14.0, 34.0, 34.0);
+                            if hov_t > 0.04 {
+                                let pc_hov =
+                                    play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
+                                r.draw_liquid_glass_button(
+                                    play_circle,
+                                    17.0,
+                                    GlassBtnVariant::Regular,
+                                    pc_hov,
+                                    self.mouse_down,
+                                    self.mouse_pos,
+                                    self.glass_off(),
+                                );
+                                r.draw_icon(
+                                    SfIcon::Play,
+                                    play_circle.inset(9.0, 9.0),
+                                    Theme::TEXT_PRIMARY,
+                                );
+                            }
+                            let is_direct = matches!(
+                                it.kind.as_str(),
+                                "songs"
+                                    | "stations"
+                                    | "ne-song"
+                                    | "ne-station"
+                                    | "qq-song"
+                                    | "qq-radio"
+                                    | "local-song"
+                                    | "bili-song"
+                                    | "bili-radio"
+                                    | "sp-song"
+                                    | "sp-track"
+                                    | "sp-radio"
+                            );
+                            let act = if let Some(ref tr) = it.track_input {
+                                UiAction::PlaySingleTrack(tr.clone())
+                            } else if is_direct {
+                                UiAction::PlayContainer {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    shuffle: false,
+                                }
+                            } else {
+                                UiAction::OpenContainerFromCard {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    title_hint: it.title.clone(),
+                                    artwork_url: it.artwork_url.clone(),
+                                    motion_video_url: it
+                                        .motion_video_url
+                                        .clone()
+                                        .or_else(|| it.motion_tall_video_url.clone()),
+                                    card_rect: card_r,
+                                    card_radius: 16.0,
+                                }
+                            };
+                            self.hit_regions.push(HitRegion {
+                                rect: card_r,
+                                action: act,
+                            });
+                            if !is_direct {
+                                self.hit_regions.push(HitRegion {
+                                    rect: play_circle,
+                                    action: UiAction::PlayContainer {
+                                        kind: it.kind.clone(),
+                                        id: it.id.clone(),
+                                        shuffle: false,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    if motion_enabled && row_in_prefetch {
+                        let base_dist = ((y + card_h * 0.5) - vp_center_y).abs();
+                        for (extra_i, it) in sec.items.iter().skip(show_n).take(6).enumerate() {
+                            if let Some(u) = it
+                                .motion_tall_video_url
+                                .as_deref()
+                                .or(it.motion_video_url.as_deref())
+                            {
+                                prefetch_motion_candidates.push((
+                                    u.to_string(),
+                                    target_px,
+                                    base_dist + ((extra_i + 1) as f32) * 140.0,
+                                ));
+                            }
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    y += (rows as f32) * (card_h + 16.0) + 12.0;
+                }
+                HomeSectionLayout::NewFeatureHero => {
+                    let gap = 20.0;
+                    let cols = if w >= 1480.0 {
+                        3usize
+                    } else if w >= 660.0 {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let header_h = 62.0;
+                    let art_h = (card_w * 0.56).clamp(165.0, 290.0);
+                    let card_h = header_h + art_h;
+                    let show_n = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(cols * 2)
+                    };
+                    for (idx, it) in sec.items.iter().take(show_n).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (card_w + gap);
+                        let cy = y + (row as f32) * (card_h + 18.0);
+                        let art_u = it.artwork_url.as_deref().unwrap_or("");
+                        if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, true);
+                        }
+                        if cy + card_h < 0.0 || cy > win_h {
+                            continue;
+                        }
+                        let full_r = RectF::new(cx, cy, card_w, card_h);
+                        let art_r = RectF::new(cx, cy + header_h, card_w, art_h);
+                        let is_hov = allow_hov && full_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_nh", &it.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        let eyebrow = it
+                            .badge
+                            .as_deref()
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or(if it.kind.contains("playlist") {
+                                "更新歌单"
+                            } else {
+                                "新发行"
+                            });
+                        r.draw_text(
+                            eyebrow,
+                            RectF::new(cx, cy, card_w, 15.0),
+                            10.8,
+                            700,
+                            Theme::TEXT_SECONDARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_text(
+                            &it.title,
+                            RectF::new(cx, cy + 16.0, card_w, 22.0),
+                            17.0,
+                            700,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if !it.subtitle.is_empty() {
+                            r.draw_text(
+                                &it.subtitle,
+                                RectF::new(cx, cy + 39.0, card_w, 18.0),
+                                14.0,
+                                400,
+                                Theme::TEXT_SECONDARY,
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
+                        let drew =
+                            !art_u.is_empty() && r.draw_rounded_artwork(art_u, true, art_r, 12.0, 1.0);
+                        if !drew {
+                            r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED);
+                        }
+                        r.stroke_rounded_rect(
+                            art_r,
+                            12.0,
+                            Color::rgba(255, 255, 255, 0.09 + 0.18 * hov_t),
+                            1.0,
+                        );
+                        if !it.id.is_empty() {
+                            let play_circle =
+                                RectF::new(art_r.right() - 46.0, art_r.bottom() - 46.0, 34.0, 34.0);
+                            if hov_t > 0.04 {
+                                let pc_hov =
+                                    play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
+                                r.draw_liquid_glass_button(
+                                    play_circle,
+                                    17.0,
+                                    GlassBtnVariant::Regular,
+                                    pc_hov,
+                                    self.mouse_down,
+                                    self.mouse_pos,
+                                    self.glass_off(),
+                                );
+                                r.draw_icon(
+                                    SfIcon::Play,
+                                    play_circle.inset(9.0, 9.0),
+                                    Theme::TEXT_PRIMARY,
+                                );
+                            }
+                            let is_direct = matches!(
+                                it.kind.as_str(),
+                                "songs"
+                                    | "stations"
+                                    | "ne-song"
+                                    | "ne-station"
+                                    | "qq-song"
+                                    | "qq-radio"
+                                    | "local-song"
+                                    | "bili-song"
+                                    | "bili-radio"
+                                    | "sp-song"
+                                    | "sp-track"
+                                    | "sp-radio"
+                            );
+                            let act = if let Some(ref tr) = it.track_input {
+                                UiAction::PlaySingleTrack(tr.clone())
+                            } else if is_direct {
+                                UiAction::PlayContainer {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    shuffle: false,
+                                }
+                            } else {
+                                UiAction::OpenContainerFromCard {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    title_hint: it.title.clone(),
+                                    artwork_url: it.artwork_url.clone(),
+                                    motion_video_url: it.motion_video_url.clone(),
+                                    card_rect: art_r,
+                                    card_radius: 12.0,
+                                }
+                            };
+                            self.hit_regions.push(HitRegion {
+                                rect: full_r,
+                                action: act,
+                            });
+                            if !is_direct {
+                                self.hit_regions.push(HitRegion {
+                                    rect: play_circle,
+                                    action: UiAction::PlayContainer {
+                                        kind: it.kind.clone(),
+                                        id: it.id.clone(),
+                                        shuffle: false,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    y += (rows as f32) * (card_h + 18.0) + 14.0;
+                }
+                HomeSectionLayout::HeroFlowcase => {
+                    let gap = 18.0;
+                    let cols = if w >= 1180.0 {
+                        3usize
+                    } else if w >= 680.0 {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let card_h = (card_w * 0.62).clamp(180.0, 290.0);
+                    let target_px =
+                        (card_w.max(card_h) * dpi_scale).round().clamp(128.0, 1024.0) as u32;
+                    let show_n = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(6)
+                    };
+                    for (idx, it) in sec.items.iter().take(show_n).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (card_w + gap);
+                        let cy = y + (row as f32) * (card_h + 16.0);
+                        let art_u = it.artwork_url.as_deref().unwrap_or("");
+                        if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, true);
+                        }
+                        if motion_enabled {
+                            if let Some(u) = it.motion_video_url.as_deref() {
+                                let dist = ((cy + card_h * 0.5) - vp_center_y).abs();
+                                if cy + card_h > 0.0 && cy < win_h {
+                                    visible_motion_candidates.push((u.to_string(), target_px, dist));
+                                    if !self.rendered_home_motion_urls.iter().any(|x| x == u) {
+                                        self.rendered_home_motion_urls.push(u.to_string());
+                                    }
+                                    self.rendered_home_motion_cards
+                                        .push((u.to_string(), RectF::new(cx, cy, card_w, card_h)));
+                                } else if cy + card_h >= pre_top && cy <= pre_bot {
+                                    prefetch_motion_candidates.push((u.to_string(), target_px, dist));
+                                }
+                            }
+                        }
+                        if cy + card_h <= 0.0 || cy >= win_h {
+                            continue;
+                        }
+                        let card_r = RectF::new(cx, cy, card_w, card_h);
+                        let is_hov = allow_hov && card_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_hero", &it.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        let hero_mf = if motion_enabled {
+                            it.motion_video_url
+                                .as_deref()
+                                .and_then(|u| self.motion_art.latest_frame_for_url(u))
+                        } else {
+                            None
+                        };
+                        if let (Some(u), Some(ref mf)) = (it.motion_video_url.as_deref(), &hero_mf) {
+                            self.drawn_home_motion_seqs.insert(u.to_string(), mf.frame_seq);
+                        }
+                        let fade_a = match (it.motion_video_url.as_deref(), hero_mf.as_ref()) {
+                            (Some(u), Some(_)) => self.advance_motion_crossfade(u),
+                            _ => 0.0,
+                        };
+                        let mut drew = false;
+                        if fade_a < 0.995 && !art_u.is_empty() {
+                            drew = r.draw_rounded_artwork(art_u, true, card_r, 14.0, 1.0);
+                        }
+                        if let Some(ref mf) = hero_mf {
+                            if fade_a > 0.005 {
+                                if r.draw_motion_artwork(mf, card_r, 14.0, fade_a) {
+                                    drew = true;
+                                } else if !drew && !art_u.is_empty() {
+                                    drew = r.draw_rounded_artwork(art_u, true, card_r, 14.0, 1.0);
+                                }
+                            }
+                        }
+                        if !drew {
+                            r.fill_rounded_rect(card_r, 14.0, Theme::BG_ELEVATED);
+                        }
+                        let scrim_y = cy + card_h * 0.44;
+                        r.fill_linear_gradient_rect(
+                            RectF::new(cx, scrim_y, card_w, card_h * 0.56),
+                            14.0,
+                            cx,
+                            scrim_y,
+                            cx,
+                            cy + card_h,
+                            Color::rgba(8, 8, 12, 0.0),
+                            Color::rgba(6, 6, 10, 0.84),
+                        );
+                        if let Some(ref badge) = it.badge {
+                            if !badge.is_empty() {
+                                r.draw_text(
+                                    badge,
+                                    RectF::new(cx + 16.0, cy + card_h - 68.0, card_w - 32.0, 16.0),
+                                    10.8,
+                                    700,
+                                    Color::rgba(255, 255, 255, 0.82),
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                        r.draw_text(
+                            &it.title,
+                            RectF::new(cx + 16.0, cy + card_h - 49.0, card_w - 72.0, 24.0),
+                            17.0,
+                            700,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if !it.subtitle.is_empty() {
+                            r.draw_text(
+                                &it.subtitle,
+                                RectF::new(cx + 16.0, cy + card_h - 24.0, card_w - 72.0, 18.0),
+                                12.6,
+                                400,
+                                Color::rgba(255, 255, 255, 0.80),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
+                        r.stroke_rounded_rect(
+                            card_r,
+                            14.0,
+                            Color::rgba(255, 255, 255, 0.12 + 0.20 * hov_t),
+                            1.0,
+                        );
+                        if !it.id.is_empty() {
+                            let play_circle = RectF::new(
+                                card_r.right() - 48.0,
+                                card_r.bottom() - 48.0,
+                                34.0,
+                                34.0,
+                            );
+                            if hov_t > 0.05 {
+                                let pc_hov =
+                                    play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
+                                r.draw_liquid_glass_button(
+                                    play_circle,
+                                    17.0,
+                                    GlassBtnVariant::Regular,
+                                    pc_hov,
+                                    self.mouse_down,
+                                    self.mouse_pos,
+                                    self.glass_off(),
+                                );
+                                r.draw_icon(
+                                    SfIcon::Play,
+                                    play_circle.inset(9.0, 9.0),
+                                    Theme::TEXT_PRIMARY,
+                                );
+                            }
+                            let is_direct = matches!(
+                                it.kind.as_str(),
+                                "songs"
+                                    | "stations"
+                                    | "ne-song"
+                                    | "ne-station"
+                                    | "qq-song"
+                                    | "qq-radio"
+                                    | "local-song"
+                                    | "bili-song"
+                                    | "bili-radio"
+                                    | "sp-song"
+                                    | "sp-track"
+                                    | "sp-radio"
+                            );
+                            let act = if let Some(ref tr) = it.track_input {
+                                UiAction::PlaySingleTrack(tr.clone())
+                            } else if is_direct {
+                                UiAction::PlayContainer {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    shuffle: false,
+                                }
+                            } else {
+                                UiAction::OpenContainerFromCard {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    title_hint: it.title.clone(),
+                                    artwork_url: it.artwork_url.clone(),
+                                    motion_video_url: it
+                                        .motion_video_url
+                                        .clone()
+                                        .or_else(|| it.motion_tall_video_url.clone()),
+                                    card_rect: card_r,
+                                    card_radius: 14.0,
+                                }
+                            };
+                            self.hit_regions.push(HitRegion {
+                                rect: card_r,
+                                action: act,
+                            });
+                            if !is_direct {
+                                self.hit_regions.push(HitRegion {
+                                    rect: play_circle,
+                                    action: UiAction::PlayContainer {
+                                        kind: it.kind.clone(),
+                                        id: it.id.clone(),
+                                        shuffle: false,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    y += (rows as f32) * (card_h + 16.0) + 12.0;
+                }
+                HomeSectionLayout::TrackGrid => {
+                    let gap = 14.0;
+                    let cols = ((w + gap) / 320.0).floor().clamp(1.0, 3.0) as usize;
+                    let col_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let row_h = 58.0;
+                    let full_tracks = resolve_section_tracks(sec);
+                    let use_tracks = !full_tracks.is_empty();
+                    let total_n = if use_tracks {
+                        full_tracks.len()
+                    } else {
+                        sec.items.len()
+                    };
+                    let show_n = if is_expanded {
+                        total_n
+                    } else {
+                        total_n.min(cols * 4)
+                    };
+                    for idx in 0..show_n {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (col_w + gap);
+                        let cy = y + (row as f32) * (row_h + 4.0);
+                        let (item_id, title_s, sub_s, art_u) = if use_tracks {
+                            let tr = &full_tracks[idx];
+                            (
+                                tr.id.as_str(),
+                                tr.name.as_str(),
+                                tr.artist_name.as_str(),
+                                tr.artwork_url.as_deref().unwrap_or(""),
+                            )
+                        } else {
+                            let it = &sec.items[idx];
+                            (
+                                it.id.as_str(),
+                                it.title.as_str(),
+                                it.subtitle.as_str(),
+                                it.artwork_url.as_deref().unwrap_or(""),
+                            )
+                        };
+                        if cy + row_h >= -300.0 && cy <= win_h + 480.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, false);
+                        }
+                        if cy + row_h < 0.0 || cy > win_h {
+                            continue;
+                        }
+                        let row_r = RectF::new(cx, cy, col_w, row_h);
+                        let is_hov = allow_hov && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_tr", item_id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        if hov_t > 0.008 {
+                            r.fill_rounded_rect(
+                                row_r,
+                                9.0,
+                                Theme::ROW_HOVER.with_alpha(Theme::ROW_HOVER.a * hov_t),
+                            );
+                        }
+                        let art_r = RectF::new(cx + 6.0, cy + 5.0, 48.0, 48.0);
+                        let drew = !art_u.is_empty()
+                            && r.draw_rounded_artwork(art_u, false, art_r, 6.0, 1.0);
+                        if !drew {
+                            r.fill_rounded_rect(art_r, 6.0, Theme::BG_ELEVATED);
+                            r.draw_icon(
+                                SfIcon::MusicNote,
+                                art_r.inset(14.0, 14.0),
+                                Theme::TEXT_MUTED,
+                            );
+                        }
+                        if hov_t > 0.04 {
+                            r.fill_rounded_rect(art_r, 6.0, Color::rgba(0, 0, 0, 0.44 * hov_t));
+                            r.draw_icon(
+                                SfIcon::Play,
+                                art_r.inset(13.0, 13.0),
+                                Theme::TEXT_PRIMARY.with_alpha(hov_t),
+                            );
+                        }
+                        r.draw_text(
+                            title_s,
+                            RectF::new(art_r.right() + 12.0, cy + 9.0, (col_w - 74.0).max(40.0), 20.0),
+                            13.8,
+                            500,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_text(
+                            sub_s,
+                            RectF::new(art_r.right() + 12.0, cy + 31.0, (col_w - 74.0).max(40.0), 17.0),
+                            12.0,
+                            400,
+                            Theme::TEXT_SECONDARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_line(
+                            art_r.right() + 12.0,
+                            row_r.bottom(),
+                            row_r.right() - 8.0,
+                            row_r.bottom(),
+                            Theme::SEPARATOR,
+                            1.0,
+                        );
+                        if use_tracks {
+                            self.hit_regions.push(HitRegion {
+                                rect: row_r,
+                                action: UiAction::PlayShelfTrack {
+                                    tracks: full_tracks.clone(),
+                                    index: idx,
+                                },
+                            });
+                        } else if !item_id.is_empty() {
+                            let it = &sec.items[idx];
+                            self.hit_regions.push(HitRegion {
+                                rect: row_r,
+                                action: UiAction::PlayContainer {
+                                    kind: if it.kind.is_empty() {
+                                        "songs".to_string()
+                                    } else {
+                                        it.kind.clone()
+                                    },
+                                    id: it.id.clone(),
+                                    shuffle: false,
+                                },
+                            });
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    y += (rows as f32) * (row_h + 4.0) + 22.0;
+                }
+                HomeSectionLayout::RankedTracks => {
+                    let row_h = 54.0f32;
+                    let full_tracks = resolve_section_tracks(sec);
+                    let total_n = full_tracks.len();
+                    let show_n = if is_expanded {
+                        total_n
+                    } else {
+                        total_n.min(10)
+                    };
+                    for idx in 0..show_n {
+                        let ry = y + (idx as f32) * row_h;
+                        let tr = &full_tracks[idx];
+                        let art_u = tr.artwork_url.as_deref().unwrap_or("");
+                        if ry + row_h >= -280.0 && ry <= win_h + 420.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, false);
+                        }
+                        if ry + row_h < 0.0 || ry > win_h {
+                            continue;
+                        }
+                        let row_r = RectF::new(x0, ry, w, row_h);
+                        let is_hov = allow_hov && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_rk", &tr.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        if hov_t > 0.008 {
+                            r.fill_rounded_rect(
+                                row_r,
+                                9.0,
+                                Theme::ROW_HOVER.with_alpha(Theme::ROW_HOVER.a * hov_t),
+                            );
+                        }
+                        let rank_col = if idx < 3 {
+                            accent
+                        } else {
+                            Theme::TEXT_MUTED
+                        };
+                        r.draw_text(
+                            &format!("{}", idx + 1),
+                            RectF::new(x0 + 4.0, ry, 28.0, row_h),
+                            14.0,
+                            if idx < 3 { 700 } else { 500 },
+                            rank_col,
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                        let art_r = RectF::new(x0 + 38.0, ry + 6.0, 42.0, 42.0);
+                        let drew = !art_u.is_empty()
+                            && r.draw_rounded_artwork(art_u, false, art_r, 6.0, 1.0);
+                        if !drew {
+                            r.fill_rounded_rect(art_r, 6.0, Theme::BG_ELEVATED);
+                            r.draw_icon(
+                                SfIcon::MusicNote,
+                                art_r.inset(12.0, 12.0),
+                                Theme::TEXT_MUTED,
+                            );
+                        }
+                        let badge_txt = sec
+                            .items
+                            .get(idx)
+                            .and_then(|c| c.badge.as_deref())
+                            .unwrap_or("");
+                        let right_w = if !badge_txt.is_empty() { 130.0 } else { 56.0 };
+                        let mid_x = art_r.right() + 12.0;
+                        let mid_w = (x0 + w - right_w - mid_x - 8.0).max(80.0);
+                        r.draw_text(
+                            &tr.name,
+                            RectF::new(mid_x, ry + 7.0, mid_w, 20.0),
+                            13.8,
+                            500,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let sub = if !tr.album_name.is_empty() {
+                            format!("{} · {}", tr.artist_name, tr.album_name)
+                        } else {
+                            tr.artist_name.clone()
+                        };
+                        r.draw_text(
+                            &sub,
+                            RectF::new(mid_x, ry + 29.0, mid_w, 17.0),
+                            12.0,
+                            400,
+                            Theme::TEXT_SECONDARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if !badge_txt.is_empty() {
+                            r.draw_text(
+                                badge_txt,
+                                RectF::new(x0 + w - right_w, ry, right_w - 10.0, row_h),
+                                12.0,
+                                500,
+                                Theme::TEXT_SECONDARY,
+                                TextAlign::Right,
+                                true,
+                                false,
+                            );
+                        } else if tr.duration_sec > 0.5 {
+                            let ds = tr.duration_sec.round() as u64;
+                            r.draw_text(
+                                &format!("{}:{:02}", ds / 60, ds % 60),
+                                RectF::new(x0 + w - 56.0, ry, 46.0, row_h),
+                                12.0,
+                                400,
+                                Theme::TEXT_MUTED,
+                                TextAlign::Right,
+                                true,
+                                false,
+                            );
+                        }
+                        r.draw_line(
+                            mid_x,
+                            row_r.bottom(),
+                            row_r.right() - 8.0,
+                            row_r.bottom(),
+                            Theme::SEPARATOR,
+                            1.0,
+                        );
+                        self.hit_regions.push(HitRegion {
+                            rect: row_r,
+                            action: UiAction::PlayShelfTrack {
+                                tracks: full_tracks.clone(),
+                                index: idx,
+                            },
+                        });
+                    }
+                    y += (show_n as f32) * row_h + 22.0;
+                }
+                HomeSectionLayout::QuickActionGrid => {
+                    let gap = 14.0;
+                    let cols = if w >= 1180.0 {
+                        4usize
+                    } else if w >= 720.0 {
+                        3usize
+                    } else {
+                        2usize
+                    };
+                    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let card_h = 66.0f32;
+                    let show_n = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(cols * 2)
+                    };
+                    for (idx, it) in sec.items.iter().take(show_n).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (card_w + gap);
+                        let cy = y + (row as f32) * (card_h + 12.0);
+                        let art_u = it.artwork_url.as_deref().unwrap_or("");
+                        if cy + card_h >= -280.0 && cy <= win_h + 420.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, false);
+                        }
+                        if cy + card_h < 0.0 || cy > win_h {
+                            continue;
+                        }
+                        let card_r = RectF::new(cx, cy, card_w, card_h);
+                        let is_hov = allow_hov && card_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_qa", &it.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        r.fill_rounded_rect(
+                            card_r,
+                            12.0,
+                            Color::rgba(255, 255, 255, 0.055 + 0.055 * hov_t),
+                        );
+                        r.stroke_rounded_rect(
+                            card_r,
+                            12.0,
+                            Color::rgba(255, 255, 255, 0.08 + 0.14 * hov_t),
+                            1.0,
+                        );
+                        let art_r = RectF::new(cx + 9.0, cy + 9.0, 48.0, 48.0);
+                        let drew = !art_u.is_empty()
+                            && r.draw_rounded_artwork(art_u, false, art_r, 8.0, 1.0);
+                        if !drew {
+                            r.fill_rounded_rect(art_r, 8.0, accent.with_alpha(0.22));
+                            r.draw_icon(SfIcon::Sparkles, art_r.inset(12.0, 12.0), accent);
+                        }
+                        let tx = art_r.right() + 12.0;
+                        let tw = (card_r.right() - tx - 12.0).max(50.0);
+                        r.draw_text(
+                            &it.title,
+                            RectF::new(tx, cy + 13.0, tw, 20.0),
+                            14.0,
+                            600,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if !it.subtitle.is_empty() {
+                            r.draw_text(
+                                &it.subtitle,
+                                RectF::new(tx, cy + 35.0, tw, 17.0),
+                                11.8,
+                                400,
+                                Theme::TEXT_SECONDARY,
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
+                        if !it.id.is_empty() {
+                            let is_direct = matches!(
+                                it.kind.as_str(),
+                                "songs"
+                                    | "stations"
+                                    | "ne-song"
+                                    | "ne-station"
+                                    | "qq-song"
+                                    | "qq-radio"
+                                    | "local-song"
+                                    | "bili-song"
+                                    | "bili-radio"
+                                    | "sp-song"
+                                    | "sp-track"
+                                    | "sp-radio"
+                            );
+                            let act = if let Some(ref tr) = it.track_input {
+                                UiAction::PlaySingleTrack(tr.clone())
+                            } else if is_direct {
+                                UiAction::PlayContainer {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    shuffle: false,
+                                }
+                            } else {
+                                UiAction::OpenContainerFromCard {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    title_hint: it.title.clone(),
+                                    artwork_url: it.artwork_url.clone(),
+                                    motion_video_url: it.motion_video_url.clone(),
+                                    card_rect: art_r,
+                                    card_radius: 8.0,
+                                }
+                            };
+                            self.hit_regions.push(HitRegion {
+                                rect: card_r,
+                                action: act,
+                            });
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    y += (rows as f32) * (card_h + 12.0) + 18.0;
+                }
+                HomeSectionLayout::CircularArtists => {
+                    let gap = 18.0;
+                    let cols = ((w + gap) / 168.0).floor().clamp(3.0, 7.0) as usize;
+                    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let card_h = card_w + 48.0;
+                    let show_n = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(cols)
+                    };
+                    for (idx, it) in sec.items.iter().take(show_n).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (card_w + gap);
+                        let cy = y + (row as f32) * (card_h + 14.0);
+                        let art_u = it.artwork_url.as_deref().unwrap_or("");
+                        if cy + card_h >= -320.0 && cy <= win_h + 520.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, false);
+                        }
+                        if cy + card_h <= 0.0 || cy >= win_h {
+                            continue;
+                        }
+                        let art_r = RectF::new(cx, cy, card_w, card_w);
+                        let full_r = RectF::new(cx, cy, card_w, card_h);
+                        let is_hov = allow_hov && full_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_art", &it.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        if hov_t > 0.008 {
+                            r.fill_rounded_rect(
+                                full_r.inset(-6.0, -6.0),
+                                14.0,
+                                Color::rgba(255, 255, 255, 0.05 * hov_t),
+                            );
+                        }
+                        let rad = card_w * 0.5;
+                        let drew =
+                            !art_u.is_empty() && r.draw_rounded_artwork(art_u, false, art_r, rad, 1.0);
+                        if !drew {
+                            r.fill_rounded_rect(art_r, rad, Theme::BG_ELEVATED);
+                            r.draw_icon(
+                                SfIcon::PersonSquare,
+                                art_r.inset(card_w * 0.30, card_w * 0.30),
+                                Theme::TEXT_MUTED,
+                            );
+                        }
+                        r.stroke_rounded_rect(
+                            art_r,
+                            rad,
+                            Color::rgba(255, 255, 255, 0.10 + 0.20 * hov_t),
+                            1.0,
+                        );
+                        r.draw_text(
+                            &it.title,
+                            RectF::new(cx, art_r.bottom() + 8.0, card_w, 19.0),
+                            13.5,
+                            600,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                        if !it.subtitle.is_empty() {
+                            r.draw_text(
+                                &it.subtitle,
+                                RectF::new(cx, art_r.bottom() + 27.0, card_w, 17.0),
+                                11.8,
+                                400,
+                                Theme::TEXT_SECONDARY,
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                        }
+                        if !it.id.is_empty() {
+                            self.hit_regions.push(HitRegion {
+                                rect: full_r,
+                                action: UiAction::OpenContainerFromCard {
+                                    kind: it.kind.clone(),
+                                    id: it.id.clone(),
+                                    title_hint: it.title.clone(),
+                                    artwork_url: it.artwork_url.clone(),
+                                    motion_video_url: None,
+                                    card_rect: art_r,
+                                    card_radius: rad,
+                                },
+                            });
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    y += (rows as f32) * (card_h + 14.0) + 22.0;
+                }
+                HomeSectionLayout::SquareShelf | HomeSectionLayout::RadioStationRow => {
+                    let gap = 18.0;
+                    let cols = ((w + gap) / 188.0).floor().clamp(2.0, 6.0) as usize;
+                    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+                    let card_h = card_w + 48.0;
+                    let target_px = (card_w * dpi_scale).round().clamp(128.0, 1024.0) as u32;
+                    let max_rows = if sections.len() >= 4 { 1 } else { 2 };
+                    let show_n = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(cols * max_rows)
+                    };
+                    for (idx, it) in sec.items.iter().take(show_n).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = x0 + (col as f32) * (card_w + gap);
+                        let cy = y + (row as f32) * (card_h + 14.0);
+                        let art_u = it.artwork_url.as_deref().unwrap_or("");
+                        if cy + card_h >= -360.0 && cy <= win_h + 560.0 && !art_u.is_empty() {
+                            self.request_artwork(r, art_u, false);
+                        }
+                        if motion_enabled {
+                            if let Some(u) = it.motion_video_url.as_deref() {
+                                let dist = ((cy + card_h * 0.5) - vp_center_y).abs();
+                                if cy + card_h > 0.0 && cy < win_h {
+                                    visible_motion_candidates.push((u.to_string(), target_px, dist));
+                                    if !self.rendered_home_motion_urls.iter().any(|x| x == u) {
+                                        self.rendered_home_motion_urls.push(u.to_string());
+                                    }
+                                    self.rendered_home_motion_cards
+                                        .push((u.to_string(), RectF::new(cx, cy, card_w, card_w)));
+                                } else if cy + card_h >= pre_top && cy <= pre_bot {
+                                    prefetch_motion_candidates.push((u.to_string(), target_px, dist));
+                                }
+                            }
+                        }
+                        if cy + card_h <= 0.0 || cy >= win_h {
+                            continue;
+                        }
+                        let art_r = RectF::new(cx, cy, card_w, card_w);
+                        let full_r = RectF::new(cx, cy, card_w, card_h);
+                        let is_hov = allow_hov && full_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t = self.eval_hover_alpha(
+                            fnv1a_hover_key("hs_sq", &it.id)
+                                ^ ((s_idx as u64) << 16)
+                                ^ ((idx as u64) << 32),
+                            is_hov,
+                        );
+                        if hov_t > 0.008 {
+                            r.fill_rounded_rect(
+                                full_r.inset(-6.0, -6.0),
+                                14.0,
+                                Color::rgba(255, 255, 255, 0.052 * hov_t),
+                            );
+                        }
+                        let is_artist_card = is_artist_media_kind(&it.kind);
+                        let card_rad = if is_artist_card { card_w * 0.5 } else { 12.0 };
+                        let sq_mf = if motion_enabled && !is_artist_card {
+                            it.motion_video_url
+                                .as_deref()
+                                .and_then(|u| self.motion_art.latest_frame_for_url(u))
+                        } else {
+                            None
+                        };
+                        if let (Some(u), Some(ref mf)) = (it.motion_video_url.as_deref(), &sq_mf) {
+                            self.drawn_home_motion_seqs.insert(u.to_string(), mf.frame_seq);
+                        }
+                        let fade_a = match (it.motion_video_url.as_deref(), sq_mf.as_ref()) {
+                            (Some(u), Some(_)) => self.advance_motion_crossfade(u),
+                            _ => 0.0,
+                        };
+                        let mut drew = false;
+                        if fade_a < 0.995 && !art_u.is_empty() {
+                            drew = r.draw_rounded_artwork(art_u, false, art_r, card_rad, 1.0);
+                        }
+                        if let Some(ref mf) = sq_mf {
+                            if fade_a > 0.005 {
+                                if r.draw_motion_artwork(mf, art_r, card_rad, fade_a) {
+                                    drew = true;
+                                } else if !drew && !art_u.is_empty() {
+                                    drew =
+                                        r.draw_rounded_artwork(art_u, false, art_r, card_rad, 1.0);
+                                }
+                            }
+                        }
+                        if !drew {
+                            r.fill_rounded_rect(art_r, card_rad, Theme::BG_ELEVATED);
+                            r.draw_icon(
+                                if is_artist_card {
+                                    SfIcon::PersonSquare
+                                } else if it.kind == "station" || it.kind == "bili-channel" {
+                                    SfIcon::Radio
+                                } else {
+                                    SfIcon::Albums
+                                },
+                                art_r.inset(card_w * 0.34, card_w * 0.34),
+                                Theme::TEXT_MUTED,
+                            );
+                        }
+                        if let Some(ref b) = it.badge {
+                            if b == "LIVE" {
+                                let badge_r = RectF::new(cx + 8.0, cy + 8.0, 44.0, 19.0);
+                                r.fill_rounded_rect(badge_r, 9.5, Theme::ACCENT_RED);
+                                r.draw_text(
+                                    "LIVE",
+                                    badge_r,
+                                    9.5,
+                                    700,
+                                    Theme::TEXT_PRIMARY,
+                                    TextAlign::Center,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                        r.stroke_rounded_rect(
+                            art_r,
+                            card_rad,
+                            Color::rgba(255, 255, 255, 0.08 + 0.18 * hov_t),
+                            1.0,
+                        );
+                        let play_circle =
+                            RectF::new(art_r.right() - 40.0, art_r.bottom() - 40.0, 32.0, 32.0);
+                        if hov_t > 0.02 && !is_artist_card {
+                            let pc_hov =
+                                play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            r.draw_liquid_glass_button(
+                                play_circle,
+                                16.0,
+                                GlassBtnVariant::Regular,
+                                pc_hov,
+                                self.mouse_down,
+                                self.mouse_pos,
+                                self.glass_off(),
+                            );
+                            r.draw_icon(
+                                SfIcon::Play,
+                                play_circle.inset(8.0, 8.0),
+                                Theme::TEXT_PRIMARY,
+                            );
+                        }
+                        r.draw_text(
+                            &it.title,
+                            RectF::new(cx, art_r.bottom() + 8.0, card_w, 19.0),
+                            13.5,
+                            500,
+                            Theme::TEXT_PRIMARY,
+                            if is_artist_card {
+                                TextAlign::Center
+                            } else {
+                                TextAlign::Left
+                            },
+                            true,
+                            false,
+                        );
+                        r.draw_text(
+                            &it.subtitle,
+                            RectF::new(cx, art_r.bottom() + 27.0, card_w, 17.0),
+                            12.0,
+                            400,
+                            Theme::TEXT_SECONDARY,
+                            if is_artist_card {
+                                TextAlign::Center
+                            } else {
+                                TextAlign::Left
+                            },
+                            true,
+                            false,
+                        );
+                        if !it.id.is_empty() {
+                            let is_direct = matches!(
+                                it.kind.as_str(),
+                                "stations"
+                                    | "songs"
+                                    | "ne-song"
+                                    | "ne-station"
+                                    | "qq-song"
+                                    | "qq-radio"
+                                    | "local-song"
+                                    | "bili-song"
+                                    | "bili-radio"
+                                    | "sp-song"
+                                    | "sp-track"
+                                    | "sp-radio"
+                            );
+                            if is_direct {
+                                let act = if let Some(ref tr) = it.track_input {
+                                    UiAction::PlaySingleTrack(tr.clone())
+                                } else {
+                                    UiAction::PlayContainer {
+                                        kind: it.kind.clone(),
+                                        id: it.id.clone(),
+                                        shuffle: false,
+                                    }
+                                };
+                                self.hit_regions.push(HitRegion {
+                                    rect: full_r,
+                                    action: act,
+                                });
+                            } else {
+                                self.hit_regions.push(HitRegion {
+                                    rect: full_r,
+                                    action: UiAction::OpenContainerFromCard {
+                                        kind: it.kind.clone(),
+                                        id: it.id.clone(),
+                                        title_hint: it.title.clone(),
+                                        artwork_url: it.artwork_url.clone(),
+                                        motion_video_url: it.motion_video_url.clone(),
+                                        card_rect: art_r,
+                                        card_radius: card_rad,
+                                    },
+                                });
+                                if !is_artist_card {
+                                    self.hit_regions.push(HitRegion {
+                                        rect: play_circle,
+                                        action: UiAction::PlayContainer {
+                                            kind: it.kind.clone(),
+                                            id: it.id.clone(),
+                                            shuffle: false,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 14.0);
+                    if motion_enabled && y + shelf_h >= pre_top && y <= pre_bot {
+                        let base_dist = ((y + shelf_h * 0.5) - vp_center_y).abs();
+                        for (extra_i, it) in sec.items.iter().skip(show_n).take(6).enumerate() {
+                            if let Some(u) = it.motion_video_url.as_deref() {
+                                prefetch_motion_candidates.push((
+                                    u.to_string(),
+                                    target_px,
+                                    base_dist + ((extra_i + 1) as f32) * 140.0,
+                                ));
+                            }
+                        }
+                    }
+                    y += shelf_h + 22.0;
+                }
+            }
+        }
+
+        if allow_motion {
+            let home_slot_cap = self.effective_home_motion_slot_cap();
+            visible_motion_candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for (u, target_px, dist) in visible_motion_candidates {
+                if let Some(existing) = self
+                    .visible_home_motion_targets
+                    .iter_mut()
+                    .find(|(eu, _)| eu == &u)
+                {
+                    existing.1 = existing.1.max(target_px);
+                    continue;
+                }
+                if self.visible_home_motion_targets.len() < home_slot_cap {
+                    self.visible_home_motion_urls.push(u.clone());
+                    self.visible_home_motion_targets.push((u, target_px));
+                } else {
+                    prefetch_motion_candidates.push((u, target_px, dist));
+                }
+            }
+
+            prefetch_motion_candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for (u, target_px, _) in prefetch_motion_candidates {
+                if self.visible_home_motion_urls.iter().any(|vu| vu == &u) {
+                    continue;
+                }
+                if let Some(existing) = self
+                    .prefetch_home_motion_targets
+                    .iter_mut()
+                    .find(|(eu, _)| eu == &u)
+                {
+                    existing.1 = existing.1.max(target_px);
+                    continue;
+                }
+                if self.prefetch_home_motion_targets.len() >= 32 {
+                    break;
+                }
+                self.prefetch_home_motion_targets.push((u, target_px));
+            }
+
+            let visited = &self.visited_motion_fade_urls;
+            self.motion_fade_alphas.retain(|k, _| visited.contains(k));
+        }
+        y
+    }
+
+    fn draw_recent_history_page(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+    ) -> f32 {
+        let be = self.settings.playback_backend;
+        let caps = be.capabilities();
+        let accent = be.accent_color();
+        let heading = if be.is_apple_music() {
+            "最近添加与听歌记录"
+        } else {
+            "听歌记录"
+        };
+        let has_local = !self.play_history_store.entries_for(be).is_empty();
+        let head_w = if has_local {
+            (w - 134.0).max(140.0)
+        } else {
+            w
+        };
+        r.draw_text(
+            heading,
+            RectF::new(x0, y, head_w, 38.0),
+            28.0,
+            700,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if has_local {
+            let clr_r = RectF::new(x0 + w - 122.0, y + 4.0, 122.0, 30.0);
+            self.draw_ipad_pill_btn(
+                r,
+                clr_r,
+                "清空本地记录",
+                None,
+                true,
+                Some(UiAction::ClearLocalPlayHistory),
+            );
+        }
+        y += 46.0;
+
+        let has_containers = !self.recent_history_bundle.recent_containers.is_empty()
+            || self
+                .lib_cards
+                .get("recent")
+                .is_some_and(|v| !v.is_empty())
+            || be.is_apple_music();
+        let show_rank_tabs = caps.has_top_rank
+            || !self.recent_history_bundle.top_week.is_empty()
+            || !self.recent_history_bundle.top_all_time.is_empty();
+
+        let mut tabs: Vec<(PlayHistoryTab, &str)> = Vec::with_capacity(4);
+        if be.is_apple_music() && has_containers {
+            tabs.push((PlayHistoryTab::RecentContainers, "最近添加"));
+            tabs.push((PlayHistoryTab::RecentTracks, "最近播放"));
+        } else {
+            tabs.push((PlayHistoryTab::RecentTracks, "最近播放"));
+            if show_rank_tabs {
+                tabs.push((PlayHistoryTab::TopWeek, "听歌排行 · 周榜"));
+                tabs.push((PlayHistoryTab::TopAllTime, "听歌排行 · 总榜"));
+            }
+            if has_containers {
+                tabs.push((PlayHistoryTab::RecentContainers, "最近歌单与专辑"));
+            }
+        }
+        if !tabs.iter().any(|(t, _)| *t == self.active_history_tab) {
+            self.active_history_tab = tabs[0].0;
+        }
+
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+        let mut tx = x0;
+        for (tab, lbl) in &tabs {
+            let sel = self.active_history_tab == *tab;
+            let tr_lbl = i18n::translate_ui_text(lbl);
+            let mw = r.measure_single_line_text_width(tr_lbl.as_ref(), 12.8, if sel { 600 } else { 500 });
+            let pw = if mw > 1.0 {
+                (mw + 28.0).clamp(80.0, 200.0)
+            } else {
+                (tr_lbl.chars().count() as f32 * 9.5 + 30.0).clamp(80.0, 200.0)
+            };
+            if tx + pw > x0 + w && tx > x0 {
+                tx = x0;
+                y += 38.0;
+            }
+            let pill = RectF::new(tx, y, pw, 30.0);
+            let hov = allow_hov && pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(
+                fnv1a_hover_key("hist_tab", lbl),
+                hov,
+            );
+            r.fill_rounded_rect(
+                pill,
+                15.0,
+                if sel {
+                    accent
+                } else {
+                    Color::rgba(255, 255, 255, 0.065 + 0.055 * hov_t)
+                },
+            );
+            if !sel {
+                r.stroke_rounded_rect(
+                    pill,
+                    15.0,
+                    Color::rgba(255, 255, 255, 0.08 + 0.08 * hov_t),
+                    0.9,
+                );
+            }
+            r.draw_text(
+                lbl,
+                pill,
+                12.8,
+                if sel { 600 } else { 500 },
+                Theme::TEXT_PRIMARY,
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: pill,
+                action: UiAction::SetPlayHistoryTab(*tab),
+            });
+            tx += pw + 8.0;
+        }
+        y += 42.0;
+
+        if let Some(ref note) = self.recent_history_bundle.note {
+            if !note.trim().is_empty() {
+                r.draw_text(
+                    note,
+                    RectF::new(x0, y, w, 20.0),
+                    12.2,
+                    400,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                y += 26.0;
+            }
+        }
+
+        let active_tab = self.active_history_tab;
+        if active_tab == PlayHistoryTab::RecentContainers {
+            let mut cards: Vec<MediaCardItem> = self
+                .recent_history_bundle
+                .recent_containers
+                .iter()
+                .cloned()
+                .map(platform_card_to_media_card)
+                .collect();
+            if cards.is_empty() {
+                if let Some(c) = self.lib_cards.get("recent") {
+                    cards = c.clone();
+                }
+            }
+            if cards.is_empty() {
+                if be.is_apple_music() && self.settings.user_token.is_empty() {
+                    return self.draw_connect_account_prompt(r, x0, y, w);
+                }
+                if self.is_showing_loading_skeleton() {
+                    return self.draw_skeleton_card_grid(r, x0, y, w, 2);
+                }
+                r.draw_text(
+                    "暂无最近收听的歌单或专辑",
+                    RectF::new(x0, y + 16.0, w, 26.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                return y + 72.0;
+            }
+            return self.draw_media_card_grid(r, x0, y, w, &cards);
+        }
+
+        let entries: Vec<PlayHistoryEntry> = match active_tab {
+            PlayHistoryTab::RecentTracks => self.merged_recent_history_tracks(),
+            PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week.clone(),
+            PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time.clone(),
+            PlayHistoryTab::RecentContainers => Vec::new(),
+        };
+
+        if entries.is_empty() {
+            if self.is_showing_loading_skeleton() {
+                return self.draw_skeleton_track_rows(r, x0, y, w, 8);
+            }
+            let empty_msg = match active_tab {
+                PlayHistoryTab::TopWeek | PlayHistoryTab::TopAllTime => {
+                    "暂无听歌排行数据（登录后自动同步，或开始播放歌曲累计记录）"
+                }
+                _ => "暂无听歌记录，开始播放任意曲目后将自动记录在此",
+            };
+            r.draw_text(
+                empty_msg,
+                RectF::new(x0, y + 16.0, w, 26.0),
+                14.2,
+                400,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            return y + 72.0;
+        }
+
+        let win_h = r.logical_height();
+        let row_h = 56.0f32;
+        let is_rank_tab = matches!(
+            active_tab,
+            PlayHistoryTab::TopWeek | PlayHistoryTab::TopAllTime
+        );
+        let now_unix = current_unix_sec();
+        let cur_title = self.smtc.title.clone();
+        let cur_aid = self.smtc.adam_id.clone();
+
+        let total = entries.len();
+        let first_vis = (((-y - 120.0) / row_h).floor().max(0.0) as usize).min(total);
+        let last_vis =
+            ((((win_h - y + 120.0) / row_h).ceil().max(0.0) as usize) + 1).min(total);
+
+        for idx in first_vis..last_vis {
+            let entry = &entries[idx];
+            let tr = &entry.track;
+            let ry = y + (idx as f32) * row_h;
+            let row_r = RectF::new(x0, ry, w, row_h);
+            let art_u = tr.artwork_url.as_deref().unwrap_or("");
+            if !art_u.is_empty() {
+                self.request_artwork(r, art_u, false);
+            }
+            let is_playing_row = (!cur_title.is_empty() && tr.name == cur_title)
+                || cur_aid
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty() && tr.effective_adam_id_str() == a);
+            let is_hov = allow_hov && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(
+                fnv1a_hover_key("hist_row", &tr.id) ^ ((idx as u64) << 24),
+                is_hov,
+            );
+
+            if is_rank_tab {
+                if let Some(sc) = entry.score {
+                    let ratio = (sc / 100.0).clamp(0.0, 1.0);
+                    if ratio > 0.01 {
+                        r.fill_rounded_rect(
+                            RectF::new(x0, ry + 3.0, w * ratio, row_h - 6.0),
+                            8.0,
+                            accent.with_alpha(0.065),
+                        );
+                    }
+                }
+            }
+            if is_playing_row || hov_t > 0.008 {
+                let bg = if is_playing_row {
+                    accent.with_alpha(0.11 + 0.05 * hov_t)
+                } else {
+                    Theme::ROW_HOVER.with_alpha(Theme::ROW_HOVER.a * hov_t)
+                };
+                r.fill_rounded_rect(row_r, 9.0, bg);
+            }
+
+            let rank_col = if is_playing_row || (is_rank_tab && idx < 3) {
+                accent
+            } else {
+                Theme::TEXT_MUTED
+            };
+            r.draw_text(
+                &format!("{}", idx + 1),
+                RectF::new(x0 + 4.0, ry, 30.0, row_h),
+                13.5,
+                if is_rank_tab && idx < 3 { 700 } else { 500 },
+                rank_col,
+                TextAlign::Center,
+                true,
+                false,
+            );
+
+            let art_r = RectF::new(x0 + 38.0, ry + 6.0, 44.0, 44.0);
+            let drew = !art_u.is_empty() && r.draw_rounded_artwork(art_u, false, art_r, 6.0, 1.0);
+            if !drew {
+                r.fill_rounded_rect(art_r, 6.0, Theme::BG_ELEVATED);
+                r.draw_icon(
+                    SfIcon::MusicNote,
+                    art_r.inset(13.0, 13.0),
+                    Theme::TEXT_MUTED,
+                );
+            }
+            if hov_t > 0.04 {
+                r.fill_rounded_rect(art_r, 6.0, Color::rgba(0, 0, 0, 0.44 * hov_t));
+                r.draw_icon(
+                    SfIcon::Play,
+                    art_r.inset(12.0, 12.0),
+                    Theme::TEXT_PRIMARY.with_alpha(hov_t),
+                );
+            }
+
+            let badge_s = if let Some(ref b) = entry.subtitle_badge {
+                b.clone()
+            } else if is_rank_tab {
+                if let Some(cnt) = entry.play_count {
+                    format!("播放 {cnt} 次")
+                } else if let Some(sc) = entry.score {
+                    format!("{:.0}%", sc.clamp(0.0, 100.0))
+                } else {
+                    String::new()
+                }
+            } else if let Some(prog) = entry.progress_sec.filter(|&p| p >= 5.0) {
+                Self::format_history_progress_mmss(prog)
+            } else if let Some(cnt) = entry.play_count.filter(|&c| c > 1) {
+                let ts = entry.effective_played_at_ms() / 1000;
+                if ts > 0 {
+                    format!(
+                        "{} · {} 次",
+                        Self::format_history_relative_time(now_unix, ts as u64),
+                        cnt
+                    )
+                } else {
+                    format!("播放 {cnt} 次")
+                }
+            } else {
+                let ts = entry.effective_played_at_ms() / 1000;
+                if ts > 0 {
+                    Self::format_history_relative_time(now_unix, ts as u64)
+                } else {
+                    String::new()
+                }
+            };
+
+            let right_w = if !badge_s.is_empty() { 156.0 } else { 58.0 };
+            let mid_x = art_r.right() + 12.0;
+            let mid_w = (x0 + w - right_w - mid_x - 8.0).max(90.0);
+
+            r.draw_text(
+                &tr.name,
+                RectF::new(mid_x, ry + 8.0, mid_w, 20.0),
+                14.0,
+                if is_playing_row { 600 } else { 500 },
+                if is_playing_row {
+                    accent
+                } else {
+                    Theme::TEXT_PRIMARY
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let mut sub_parts: Vec<&str> = Vec::with_capacity(3);
+            if !tr.artist_name.is_empty() {
+                sub_parts.push(tr.artist_name.as_str());
+            }
+            if !tr.album_name.is_empty() {
+                sub_parts.push(tr.album_name.as_str());
+            }
+            if let Some(ref rsn) = entry.reason {
+                if !rsn.trim().is_empty() {
+                    sub_parts.push(rsn.trim());
+                }
+            }
+            let sub_line = sub_parts.join(" · ");
+            r.draw_text(
+                &sub_line,
+                RectF::new(mid_x, ry + 30.0, mid_w, 17.0),
+                12.0,
+                400,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+
+            if !badge_s.is_empty() {
+                r.draw_text(
+                    &badge_s,
+                    RectF::new(x0 + w - right_w, ry, right_w - 10.0, row_h),
+                    12.0,
+                    500,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Right,
+                    true,
+                    false,
+                );
+            } else if tr.duration_sec > 0.5 {
+                let ds = tr.duration_sec.round() as u64;
+                r.draw_text(
+                    &format!("{}:{:02}", ds / 60, ds % 60),
+                    RectF::new(x0 + w - 58.0, ry, 48.0, row_h),
+                    12.0,
+                    400,
+                    Theme::TEXT_MUTED,
+                    TextAlign::Right,
+                    true,
+                    false,
+                );
+            }
+
+            r.draw_line(
+                mid_x,
+                row_r.bottom(),
+                row_r.right() - 8.0,
+                row_r.bottom(),
+                Theme::SEPARATOR,
+                1.0,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: row_r,
+                action: UiAction::PlayHistoryTrackList {
+                    tab: active_tab,
+                    index: idx,
+                },
+            });
+        }
+
+        y + (total as f32) * row_h + 20.0
+    }
+
     fn draw_editorial_shelves_page(
         &mut self,
         r: &mut D2DRenderer,
@@ -29655,12 +32535,12 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card = RectF::new(x0, y + 12.0, w.min(640.0), 184.0);
+        let card = RectF::new(x0, y + 12.0, w.min(640.0), 150.0);
         let acc = PlaybackBackend::Spotify.accent_color();
         r.fill_rounded_rect(card, 16.0, Theme::BG_ELEVATED);
         r.stroke_rounded_rect(card, 16.0, acc.with_alpha(0.35), 1.0);
         r.draw_text(
-            "连接 Spotify 账号 (实验性)",
+            "连接 Spotify 账号",
             RectF::new(card.x + 22.0, card.y + 18.0, card.w - 44.0, 26.0),
             17.5,
             700,
@@ -29669,22 +32549,9 @@ impl AppUi {
             true,
             false,
         );
-        let warn_r = RectF::new(card.x + 22.0, card.y + 50.0, card.w - 44.0, 28.0);
-        r.fill_rounded_rect(warn_r, 8.0, Theme::SIGNAL_AMBER.with_alpha(0.14));
-        r.stroke_rounded_rect(warn_r, 8.0, Theme::SIGNAL_AMBER.with_alpha(0.38), 1.0);
         r.draw_text(
-            "实验性 / 测试功能：当前可能存在登录失效、限流或播控异常，欢迎反馈",
-            warn_r.inset(10.0, 0.0),
-            11.6,
-            500,
-            Color::rgb(255, 214, 130),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            "点击下方按钮打开内置 Edge Spotify 网页窗口并登录，登录后自动捕获令牌并同步你的歌单、收藏歌曲与完整曲库播放。",
-            RectF::new(card.x + 22.0, card.y + 86.0, card.w - 44.0, 38.0),
+            "点击下方按钮打开内置 Edge Spotify 网页窗口并登录，或粘贴授权令牌 / sp_dc Cookie，即可同步你的歌单、收藏歌曲、听歌记录与完整曲库播放。",
+            RectF::new(card.x + 22.0, card.y + 50.0, card.w - 44.0, 40.0),
             12.8,
             400,
             Theme::TEXT_SECONDARY,
@@ -29696,7 +32563,7 @@ impl AppUi {
         let by = card.bottom() - 46.0;
         for (lbl, bw, tint, act) in [
             ("打开 Spotify 登录窗口", 162.0f32, Some(acc), UiAction::StartSpotifyLogin),
-            ("粘贴令牌", 92.0, None, UiAction::PasteSpotifyToken),
+            ("粘贴令牌 / sp_dc", 122.0, None, UiAction::PasteSpotifyToken),
             ("前往设置", 92.0, None, UiAction::Navigate(PageRoute::Settings)),
         ] {
             let br = RectF::new(bx, by, bw, 32.0);
@@ -31509,7 +34376,7 @@ impl AppUi {
             }
             PlaybackBackend::NetEase => {
                 let has_qr = self.netease_qr.is_some();
-                let card_h = if has_qr { 326.0f32 } else { 158.0f32 };
+                let card_h = if has_qr { 374.0f32 } else { 206.0f32 };
                 let foot_h = 32.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -31726,6 +34593,17 @@ impl AppUi {
                         11.8,
                         false,
                     );
+                    let scrobble_y = q_row_y + 52.0;
+                    Self::draw_ipad_divider(r, cx, cw, scrobble_y);
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, scrobble_y, cw, 48.0),
+                        501,
+                        "听歌记录上报 (Scrobble)",
+                        "",
+                        self.settings.netease_scrobble,
+                        UiAction::ToggleNetEaseScrobble,
+                    );
 
                     Self::draw_ipad_section_footer(
                         r,
@@ -31795,7 +34673,7 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let qq_q_items: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
+                    let qq_q_items: [(&str, bool, UiAction); 5] = std::array::from_fn(|i| {
                         let q = QQQuality::ALL[i];
                         (
                             q.label(),
@@ -31803,12 +34681,12 @@ impl AppUi {
                             UiAction::SetQQQuality(q),
                         )
                     });
-                    let q_seg_w = (cw - 160.0).min(420.0).max(240.0);
+                    let q_seg_w = (cw - 146.0).min(476.0).max(280.0);
                     self.draw_ipad_segmented(
                         r,
                         RectF::new(cx + cw - 18.0 - q_seg_w, cy + 116.0, q_seg_w, 32.0),
                         qq_q_items,
-                        11.8,
+                        11.0,
                         false,
                     );
 
@@ -32119,7 +34997,7 @@ impl AppUi {
             }
             PlaybackBackend::Bilibili => {
                 let has_qr = self.bili_qr.is_some();
-                let card_h = if has_qr { 326.0f32 } else { 158.0f32 };
+                let card_h = if has_qr { 474.0f32 } else { 306.0f32 };
                 let foot_h = 34.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -32326,6 +35204,62 @@ impl AppUi {
                         false,
                     );
 
+                    // Row 4: CDN node preference 5-segment bar
+                    let cdn_row_y = q_row_y + 52.0;
+                    Self::draw_ipad_divider(r, cx, cw, cdn_row_y);
+                    r.draw_text(
+                        "CDN 节点优选",
+                        RectF::new(cx + 18.0, cdn_row_y, 120.0, 52.0),
+                        14.5,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let bili_cdn_items: [(&str, bool, UiAction); 5] = std::array::from_fn(|i| {
+                        let pref = BilibiliCdnPref::ALL[i];
+                        (
+                            pref.label(),
+                            self.settings.bili_cdn_pref == pref,
+                            UiAction::SetBiliCdnPref(pref),
+                        )
+                    });
+                    let cdn_seg_w = (cw - 146.0).min(476.0).max(280.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - cdn_seg_w, cdn_row_y + 10.0, cdn_seg_w, 32.0),
+                        bili_cdn_items,
+                        11.0,
+                        false,
+                    );
+
+                    // Row 5: Prefer Dolby Atmos audio stream toggle
+                    let dolby_row_y = cdn_row_y + 52.0;
+                    Self::draw_ipad_divider(r, cx, cw, dolby_row_y);
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, dolby_row_y, cw, 48.0),
+                        502,
+                        "优先杜比全景声音轨",
+                        "",
+                        self.settings.bili_prefer_dolby,
+                        UiAction::ToggleBiliPreferDolby,
+                    );
+
+                    // Row 6: Sync Bilibili watch history toggle
+                    let hist_row_y = dolby_row_y + 48.0;
+                    Self::draw_ipad_divider(r, cx, cw, hist_row_y);
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, hist_row_y, cw, 48.0),
+                        503,
+                        "同步观看历史至 B 站",
+                        "",
+                        self.settings.bili_report_history,
+                        UiAction::ToggleBiliReportHistory,
+                    );
+
                     Self::draw_ipad_section_footer(
                         r,
                         cx,
@@ -32338,7 +35272,7 @@ impl AppUi {
                 y += sec_h;
             }
             PlaybackBackend::Spotify => {
-                let card_h = 204.0f32;
+                let card_h = 202.0f32;
                 let foot_h = 34.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -32347,25 +35281,10 @@ impl AppUi {
                         cx,
                         y,
                         cw,
-                        "Spotify 网页播放引擎 (实验性)",
+                        "Spotify 账号与音频引擎",
                     );
                     let card = RectF::new(cx, cy, cw, card_h);
                     Self::draw_ipad_card_box(r, card, false);
-
-                    // Amber experimental warning strip
-                    let warn_r = RectF::new(cx + 18.0, cy + 12.0, cw - 36.0, 40.0);
-                    r.fill_rounded_rect(warn_r, 9.0, Theme::SIGNAL_AMBER.with_alpha(0.14));
-                    r.stroke_rounded_rect(warn_r, 9.0, Theme::SIGNAL_AMBER.with_alpha(0.42), 1.0);
-                    r.draw_text(
-                        "实验性 / 测试功能：基于内置 Edge 网页引擎与 Spotify Web API，当前可能存在登录失效、限流或播控异常，欢迎反馈",
-                        warn_r.inset(12.0, 4.0),
-                        11.6,
-                        500,
-                        Color::rgb(255, 214, 130),
-                        TextAlign::Left,
-                        false,
-                        true,
-                    );
 
                     // Row 1: Account tier badge + live account / device summary
                     let acct = self.spotify_account.as_ref();
@@ -32381,7 +35300,7 @@ impl AppUi {
                         "未登录"
                     };
                     let badge_w = (badge_lbl.chars().count() as f32 * 9.5 + 20.0).clamp(58.0, 94.0);
-                    let badge_r = RectF::new(cx + 18.0, cy + 62.0, badge_w, 20.0);
+                    let badge_r = RectF::new(cx + 18.0, cy + 12.0, badge_w, 20.0);
                     if logged_in && is_premium {
                         r.fill_rounded_rect(badge_r, 10.0, be_accent.with_alpha(0.24));
                         r.stroke_rounded_rect(badge_r, 10.0, be_accent.with_alpha(0.62), 1.0);
@@ -32423,8 +35342,16 @@ impl AppUi {
                     }
 
                     let mut summary_parts: Vec<String> = Vec::new();
-                    if !self.settings.spotify_display_name.trim().is_empty() {
-                        summary_parts.push(format!("已登录：{}", self.settings.spotify_display_name.trim()));
+                    let sp_name = self.settings.spotify_display_name.trim();
+                    let sp_uid = self.settings.spotify_user_id.trim();
+                    if !sp_name.is_empty() {
+                        if !sp_uid.is_empty() && sp_uid != sp_name {
+                            summary_parts.push(format!("已登录：{sp_name} ({sp_uid})"));
+                        } else {
+                            summary_parts.push(format!("已登录：{sp_name}"));
+                        }
+                    } else if !sp_uid.is_empty() {
+                        summary_parts.push(format!("已登录：{sp_uid}"));
                     } else if let Some(a) = acct {
                         if !a.message.trim().is_empty() {
                             summary_parts.push(a.message.trim().to_string());
@@ -32445,7 +35372,7 @@ impl AppUi {
                         &top_status,
                         RectF::new(
                             badge_r.right() + 10.0,
-                            cy + 61.0,
+                            cy + 11.0,
                             (cx + cw - 18.0 - (badge_r.right() + 10.0)).max(120.0),
                             22.0,
                         ),
@@ -32483,7 +35410,7 @@ impl AppUi {
                     };
                     r.draw_text(
                         &engine_line,
-                        RectF::new(cx + 18.0, cy + 87.0, cw - 36.0, 20.0),
+                        RectF::new(cx + 18.0, cy + 37.0, cw - 36.0, 20.0),
                         11.8,
                         400,
                         engine_col,
@@ -32492,9 +35419,9 @@ impl AppUi {
                         false,
                     );
 
-                    Self::draw_ipad_divider(r, cx, cw, cy + 114.0);
+                    Self::draw_ipad_divider(r, cx, cw, cy + 64.0);
 
-                    // Row 2A & 2B: 6 clean pill buttons mirroring AppleMusicWeb
+                    // Row 2A & 2B: Action pills
                     let vis_lbl = if self.spotify_status.window_visible {
                         "隐藏网页窗口"
                     } else {
@@ -32503,30 +35430,61 @@ impl AppUi {
                     let mut wx = cx + 18.0;
                     for (lbl, bw, acc, dest, act) in [
                         ("打开 Spotify 登录窗口", 156.0f32, Some(be_accent), false, UiAction::StartSpotifyLogin),
-                        (vis_lbl, 110.0, None, false, UiAction::ToggleSpotifyWindow),
-                        ("同步网页令牌", 104.0, None, false, UiAction::SyncSpotifyToken),
+                        (vis_lbl, 104.0, None, false, UiAction::ToggleSpotifyWindow),
+                        ("同步网页令牌", 100.0, None, false, UiAction::SyncSpotifyToken),
                     ] {
-                        let br = RectF::new(wx, cy + 124.0, bw, 28.0);
+                        let br = RectF::new(wx, cy + 74.0, bw, 28.0);
                         self.draw_ipad_pill_btn(r, br, lbl, acc, dest, Some(act));
                         wx += bw + 8.0;
                     }
                     let mut wx2 = cx + 18.0;
                     for (lbl, bw, acc, dest, act) in [
-                        ("粘贴令牌", 88.0f32, None, false, UiAction::PasteSpotifyToken),
-                        ("验证账号", 88.0, None, false, UiAction::VerifySpotifyAccount),
-                        ("关闭网页引擎", 108.0, None, true, UiAction::ShutdownSpotify),
+                        ("粘贴令牌 / sp_dc", 120.0f32, None, false, UiAction::PasteSpotifyToken),
+                        ("验证账号", 78.0, None, false, UiAction::VerifySpotifyAccount),
+                        ("退出登录", 78.0, None, true, UiAction::LogoutSpotify),
+                        ("关闭网页引擎", 98.0, None, true, UiAction::ShutdownSpotify),
                     ] {
-                        let br = RectF::new(wx2, cy + 162.0, bw, 28.0);
+                        let br = RectF::new(wx2, cy + 112.0, bw, 28.0);
                         self.draw_ipad_pill_btn(r, br, lbl, acc, dest, Some(act));
                         wx2 += bw + 8.0;
                     }
+
+                    // Row 3: Spotify audio quality 2-segment bar
+                    let sp_q_y = cy + 150.0;
+                    Self::draw_ipad_divider(r, cx, cw, sp_q_y);
+                    r.draw_text(
+                        "Spotify 音质",
+                        RectF::new(cx + 18.0, sp_q_y, 120.0, 52.0),
+                        14.5,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let sp_q_items: [(&str, bool, UiAction); 2] = std::array::from_fn(|i| {
+                        let q = SpotifyQuality::ALL[i];
+                        (
+                            q.label(),
+                            self.settings.spotify_quality == q,
+                            UiAction::SetSpotifyQuality(q),
+                        )
+                    });
+                    let sp_seg_w = (cw - 160.0).min(300.0).max(200.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - sp_seg_w, sp_q_y + 10.0, sp_seg_w, 32.0),
+                        sp_q_items,
+                        11.8,
+                        false,
+                    );
 
                     Self::draw_ipad_section_footer(
                         r,
                         cx,
                         cy + card_h,
                         cw,
-                        "使用独立 Edge 配置文件运行 open.spotify.com（支持 Widevine 完整曲库播放），登录后自动捕获令牌并同步进度。",
+                        "使用独立 Edge 配置文件运行 open.spotify.com（支持 Widevine 完整曲库播放），支持令牌 / sp_dc 自动续期与进度同步。",
                         foot_h,
                     );
                 }
@@ -41216,6 +44174,47 @@ fn infer_nas_source_name(kind: LocalSourceKind, path_or_url: &str) -> String {
     }
 }
 
+fn platform_card_to_media_card(c: PlatformCard) -> MediaCardItem {
+    MediaCardItem {
+        id: c.id,
+        kind: c.kind,
+        title: c.title,
+        subtitle: c.subtitle,
+        description: c.description,
+        artwork_url: c.artwork_url,
+        badge: c.badge,
+        track_input: c.track_input,
+    }
+}
+
+#[allow(dead_code)]
+fn platform_detail_to_container(det: PlatformDetail) -> ContainerDetailData {
+    ContainerDetailData {
+        id: det.id,
+        kind: det.kind,
+        title: det.title,
+        subtitle: det.subtitle,
+        description: det.description,
+        artwork_url: det.artwork_url,
+        motion_video_url: det.motion_video_url,
+        tracks: det.tracks,
+        related_albums: det
+            .related_cards
+            .into_iter()
+            .map(platform_card_to_media_card)
+            .collect(),
+        release_sections: det
+            .release_sections
+            .into_iter()
+            .map(|s: PlatformReleaseSection| ArtistReleaseSection {
+                key: s.key,
+                title: s.title,
+                items: s.items.into_iter().map(platform_card_to_media_card).collect(),
+            })
+            .collect(),
+    }
+}
+
 fn local_card_to_media_card(c: local_media::LocalCard) -> MediaCardItem {
     MediaCardItem {
         id: c.id,
@@ -43534,5 +46533,166 @@ mod tests {
         // Track change DOES bump `lyrics_queue_version`
         ui.on_playback_state_changed(tick("Track 2", "local:2", "Playing", 0.2));
         assert_ne!(ui.lyrics_queue_version, ver_after_pause);
+    }
+
+    #[test]
+    fn phase2b_history_store_settings_actions_and_home_cards_isolation() {
+        // 1. Legacy AppSettings JSON missing all Phase 2B fields deserializes cleanly with defaults
+        let legacy: AppSettings = serde_json::from_str(r#"{"volume": 0.75}"#)
+            .expect("legacy AppSettings JSON should deserialize cleanly");
+        assert!(legacy.netease_scrobble);
+        assert_eq!(legacy.bili_cdn_pref, BilibiliCdnPref::Auto);
+        assert!(!legacy.bili_prefer_dolby);
+        assert!(legacy.bili_report_history);
+        assert!(legacy.spotify_user_id.is_empty());
+        assert_eq!(legacy.spotify_quality, SpotifyQuality::High256);
+
+        // 2. PlayHistoryDiskStore record, dedup, disk round-trip, and clear_backend
+        let mut store = PlayHistoryDiskStore::default();
+        store.record_play(
+            PlaybackBackend::NetEase,
+            test_track("ne:101", "Song A", "Artist A"),
+            1000,
+            Some(30.0),
+        );
+        store.record_play(
+            PlaybackBackend::NetEase,
+            test_track("ne:102", "Song B", "Artist B"),
+            1010,
+            None,
+        );
+        store.record_play(
+            PlaybackBackend::NetEase,
+            test_track("ne:101", "Song A", "Artist A"),
+            1020,
+            Some(95.0),
+        );
+        let ne_entries = store.entries_for(PlaybackBackend::NetEase);
+        assert_eq!(ne_entries.len(), 2);
+        assert_eq!(ne_entries[0].track.id, "ne:101");
+        assert_eq!(ne_entries[0].play_count, Some(2));
+        assert_eq!(ne_entries[0].played_at_unix, Some(1020));
+        assert_eq!(ne_entries[0].progress_sec, Some(95.0));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "am_light_phase2b_hist_{}.json",
+            std::process::id()
+        ));
+        store.save_to_path(&tmp);
+        let loaded = PlayHistoryDiskStore::load_from_path(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.entries_for(PlaybackBackend::NetEase).len(), 2);
+        assert_eq!(
+            loaded.entries_for(PlaybackBackend::NetEase)[0].play_count,
+            Some(2)
+        );
+        store.clear_backend(PlaybackBackend::NetEase);
+        assert!(store.entries_for(PlaybackBackend::NetEase).is_empty());
+
+        // 3. extract_spotify_sp_dc & apply_pasted_spotify_token support both sp_dc and Bearer
+        assert_eq!(
+            AppUi::extract_spotify_sp_dc(
+                "Cookie: sp_t=abc; sp_dc=AQD0123456789abcdefghijklm; sp_key=xyz"
+            )
+            .as_deref(),
+            Some("sp_dc=AQD0123456789abcdefghijklm")
+        );
+        assert!(AppUi::extract_spotify_sp_dc("sp_dc=short").is_none());
+        assert!(AppUi::extract_spotify_sp_dc("Bearer BQAbCdEfGhIjKlMnOpQrStUvWx").is_none());
+
+        // 4. Phase 2B UiActions + runtime globals + O(1) revision bumps
+        let mut ui = AppUi::new(0);
+        ui.execute_action(UiAction::SetSpotifyQuality(SpotifyQuality::Standard128));
+        assert_eq!(ui.settings.spotify_quality, SpotifyQuality::Standard128);
+        assert_eq!(active_spotify_quality(), SpotifyQuality::Standard128);
+
+        ui.execute_action(UiAction::ToggleNetEaseScrobble);
+        assert!(!ui.settings.netease_scrobble);
+
+        ui.execute_action(UiAction::SetBiliCdnPref(BilibiliCdnPref::Ali));
+        assert_eq!(ui.settings.bili_cdn_pref, BilibiliCdnPref::Ali);
+        assert_eq!(active_bili_cdn_pref(), BilibiliCdnPref::Ali);
+
+        ui.execute_action(UiAction::ToggleBiliPreferDolby);
+        assert!(ui.settings.bili_prefer_dolby);
+        assert!(active_bili_prefer_dolby());
+
+        ui.execute_action(UiAction::ToggleBiliReportHistory);
+        assert!(!ui.settings.bili_report_history);
+
+        assert!(ui.apply_pasted_spotify_token(
+            "Cookie: sp_dc=AQD9876543210zyxwvutsrqpon; path=/"
+        ));
+        assert_eq!(
+            ui.settings.spotify_token,
+            "sp_dc=AQD9876543210zyxwvutsrqpon"
+        );
+        ui.settings.spotify_user_id = "user123".to_string();
+        ui.execute_action(UiAction::LogoutSpotify);
+        assert!(ui.settings.spotify_token.is_empty());
+        assert!(ui.settings.spotify_user_id.is_empty());
+
+        let rev_before = ui.expanded_shelves_rev;
+        ui.execute_action(UiAction::ToggleHomeShelfExpand("shelf_daily".to_string()));
+        assert!(ui.expanded_shelf_ids.contains("shelf_daily"));
+        assert_ne!(ui.expanded_shelves_rev, rev_before);
+
+        let h_rev_before = ui.recent_history_rev;
+        ui.execute_action(UiAction::SetPlayHistoryTab(PlayHistoryTab::TopWeek));
+        assert_eq!(ui.active_history_tab, PlayHistoryTab::TopWeek);
+        assert_ne!(ui.recent_history_rev, h_rev_before);
+
+        // 5. Local + cloud PlayHistory merge, ClearLocalPlayHistory, and PlatformDetail -> Container conversion
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+        ui.record_local_play_event(
+            PlaybackBackend::NetEase,
+            test_track("ne:555", "Local Track", "Artist L"),
+            Some(42.0),
+        );
+        ui.recent_history_bundle = PlayHistoryBundle {
+            recent_tracks: vec![PlayHistoryEntry {
+                track: test_track("ne:666", "Cloud Track", "Artist C"),
+                played_at_unix: Some(9_999_999_999),
+                play_count: Some(5),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let merged = ui.merged_recent_history_tracks();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].track.id, "ne:666");
+        assert_eq!(merged[1].track.id, "ne:555");
+
+        ui.execute_action(UiAction::ClearLocalPlayHistory);
+        assert!(ui.play_history_store.entries_for(PlaybackBackend::NetEase).is_empty());
+
+        let detail_dto = PlatformDetail {
+            kind: "bili-video".to_string(),
+            id: "BV1xx411c7mD".to_string(),
+            title: "Multi-Part Music".to_string(),
+            subtitle: "UP主".to_string(),
+            description: "desc".to_string(),
+            artwork_url: Some("https://example.com/cov.jpg".to_string()),
+            creator_name: Some("UP主".to_string()),
+            extra_tags: vec!["Hi-Res".to_string()],
+            tracks: vec![test_track("bili:BV1xx411c7mD:1", "Part 1", "UP主")],
+            initial_track_index: Some(0),
+            is_subscribed: Some(true),
+            ..Default::default()
+        };
+        let container = platform_detail_to_container(detail_dto);
+        assert_eq!(container.kind, "bili-video");
+        assert_eq!(container.title, "Multi-Part Music");
+        assert_eq!(container.tracks.len(), 1);
+
+        // Restore global runtime defaults for subsequent tests
+        ui.execute_action(UiAction::SetSpotifyQuality(SpotifyQuality::High256));
+        ui.execute_action(UiAction::SetBiliCdnPref(BilibiliCdnPref::Auto));
+        if ui.settings.bili_prefer_dolby {
+            ui.execute_action(UiAction::ToggleBiliPreferDolby);
+        }
+        ui.execute_action(UiAction::SetPlaybackBackend(
+            PlaybackBackend::AppleMusicNative,
+        ));
     }
 }
