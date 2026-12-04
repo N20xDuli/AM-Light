@@ -2878,6 +2878,7 @@ fn dash_candidate_to_stream(
         fallback_urls: cand.backup_urls.clone(),
         local_path: None,
         use_range_stream: true,
+        ..Default::default()
     }
 }
 

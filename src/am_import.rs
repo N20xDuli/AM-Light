@@ -1950,8 +1950,9 @@ pub async fn download_convert_and_import_track_to_am_library(
     let mut primary_fail: Option<(AmImportFailureKind, String)> = None;
 
     let try_qq_first = track.id.starts_with("qq:") && cfg.allow_other_streams;
-    // Prefer lossless FLAC -> ALAC when importing (fallback chain degrades FLAC -> 320k -> 128k -> M4A)
+    // Prefer lossless FLAC / Hi-Res -> ALAC when importing (fallback chain degrades smoothly)
     let qq_import_quality = match cfg.qq_quality {
+        QQQuality::HiRes => QQQuality::HiRes,
         QQQuality::M4a | QQQuality::Mp3_128 | QQQuality::Mp3_320 | QQQuality::Flac => {
             QQQuality::Flac
         }
