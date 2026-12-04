@@ -441,6 +441,9 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     if let Err(e) = ok {
         return Err(format!("Windows DPAPI 加密失败: {e}"));
     }
+    if out_blob.pbData.is_null() {
+        return Err("Windows DPAPI 加密返回空缓冲区".to_string());
+    }
     let sealed = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let v = slice.to_vec();
@@ -479,6 +482,12 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     };
     if let Err(e) = ok {
         return Err(format!("Windows DPAPI 解密失败: {e}"));
+    }
+    if out_blob.pbData.is_null() {
+        if out_blob.cbData == 0 {
+            return Ok(Vec::new());
+        }
+        return Err("Windows DPAPI 解密返回空缓冲区".to_string());
     }
     let plain = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);

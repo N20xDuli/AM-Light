@@ -960,7 +960,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
 
     const pump = async () => {
       if (!session.alive || !session.sb || session.fetching || session.endedStream) return;
-      if (ms.readyState !== 'open') return;
+      if (ms.readyState === 'closed') return;
       const tNow = audio.currentTime || 0;
       let bufEnd = tNow;
       for (let i = 0; i < audio.buffered.length; i++) {
@@ -987,9 +987,9 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
         const buf = await resp.arrayBuffer();
         if (!session.alive) return;
         await waitUpdateEnd(session.sb);
-        if (!session.alive || ms.readyState !== 'open') return;
+        if (!session.alive || ms.readyState === 'closed') return;
         // Evict far back-buffer (>35s behind playhead) to keep RAM tiny.
-        if (tNow > 40 && audio.buffered.length > 0 && audio.buffered.start(0) < tNow - 35) {
+        if (ms.readyState === 'open' && tNow > 40 && audio.buffered.length > 0 && audio.buffered.start(0) < tNow - 35) {
           try {
             session.sb.remove(0, tNow - 32);
             await waitUpdateEnd(session.sb);
@@ -1048,7 +1048,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           const nearEnd = dur > 0 && pos >= dur - 0.35;
           const moved = Math.abs(pos - session.lastPos) > 0.01;
           session.lastPos = pos;
-          if (session.wantPlay && !audio.paused && session.endedStream && nearEnd && !moved) {
+          if (session.wantPlay && !audio.paused && (session.endedStream || ms.readyState === 'ended') && nearEnd && !moved) {
             if (++session.stallTicks >= 8) sendEnded('tail_stall');
           } else {
             session.stallTicks = 0;
@@ -1073,12 +1073,15 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     try { cur.abort.abort(); } catch (_) {}
     cur.abort = new AbortController();
     cur.fetching = false;
-    if (cur.sb) {
+    if (cur.sb && cur.ms && cur.ms.readyState === 'open') {
       try { cur.sb.abort(); } catch (_) {}
     }
     cur.nextIdx = findSegmentIndex(cur.meta.segments, target);
     try { cur.audio.currentTime = target; } catch (_) {}
     if (cur.pump) cur.pump();
+    if (cur.wantPlay && cur.audio.paused && !cur.audio.ended) {
+      cur.audio.play().catch(() => {});
+    }
   }
 
   function handleCommand(cmd) {
@@ -1643,21 +1646,43 @@ fn hide_or_show_pid_windows(pid: u32, visible: bool) -> bool {
 // Localhost HTTP/1.1 Server for Zero-SPA Micro-Player
 // ============================================================================
 
-fn generate_auth_key_64() -> String {
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x517C_C1B7_2722_0A95)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut out = String::with_capacity(64);
-    for i in 0..8 {
-        seed ^= (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        out.push_str(&format!("{:08x}", (seed ^ (seed >> 32)) as u32));
+const MAX_LOCAL_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const LOCAL_HTTP_BODY_TIMEOUT_SECS: u64 = 15;
+
+fn generate_auth_key_64() -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let mut bytes = [0u8; 32];
+    unsafe {
+        BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            .ok()
+            .map_err(|e| format!("生成本地音频通信密钥失败 (BCryptGenRandom): {e}"))?;
     }
-    out
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+async fn write_http_response_with_conn(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &[u8],
+    close_conn: bool,
+) -> Result<(), std::io::Error> {
+    let conn = if close_conn { "close" } else { "keep-alive" };
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
 }
 
 async fn write_http_response(
@@ -1666,15 +1691,15 @@ async fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), std::io::Error> {
-    let header = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
+    write_http_response_with_conn(stream, status_line, content_type, body, false).await
+}
+
+async fn write_http_error_close(
+    stream: &mut TcpStream,
+    status_line: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    write_http_response_with_conn(stream, status_line, "text/plain", body, true).await
 }
 
 async fn handle_micro_http_connection(
@@ -1723,7 +1748,9 @@ async fn handle_micro_http_connection(
 
         let mut req_host = String::new();
         let mut req_key = String::new();
-        let mut content_len = 0usize;
+        let mut content_len: Option<usize> = None;
+        let mut bad_content_len = false;
+        let mut payload_too_large = false;
         let mut wants_close = false;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
@@ -1732,23 +1759,62 @@ async fn handle_micro_http_connection(
                 match kl.as_str() {
                     "host" => req_host = vv.to_string(),
                     "x-amlight-key" => req_key = vv.to_string(),
-                    "content-length" => content_len = vv.parse().unwrap_or(0).min(2 * 1024 * 1024),
+                    "content-length" => match vv.parse::<usize>() {
+                        Ok(n) if n > MAX_LOCAL_HTTP_BODY_BYTES => {
+                            payload_too_large = true;
+                        }
+                        Ok(n) => {
+                            if content_len.is_some_and(|prev| prev != n) {
+                                bad_content_len = true;
+                            } else {
+                                content_len = Some(n);
+                            }
+                        }
+                        Err(_) => {
+                            bad_content_len = true;
+                        }
+                    },
                     "connection" if vv.eq_ignore_ascii_case("close") => wants_close = true,
                     _ => {}
                 }
             }
         }
 
-        let mut req_body = vec![0u8; content_len];
-        if content_len > 0 && stream.read_exact(&mut req_body).await.is_err() {
+        if bad_content_len {
+            let _ = write_http_error_close(&mut stream, "400 Bad Request", b"bad content-length")
+                .await;
             break;
         }
 
         // Strict Host header validation prevents DNS rebinding attacks.
         if req_host != expected_host {
-            let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"forbidden")
-                .await;
+            let _ = write_http_error_close(&mut stream, "403 Forbidden", b"forbidden").await;
             break;
+        }
+
+        if payload_too_large {
+            let _ = write_http_error_close(
+                &mut stream,
+                "413 Payload Too Large",
+                b"payload too large",
+            )
+            .await;
+            break;
+        }
+
+        let content_len = content_len.unwrap_or(0);
+        let mut req_body = vec![0u8; content_len];
+        if content_len > 0 {
+            let body_ok = tokio::select! {
+                _ = stop_rx.changed() => false,
+                res = tokio::time::timeout(
+                    Duration::from_secs(LOCAL_HTTP_BODY_TIMEOUT_SECS),
+                    stream.read_exact(&mut req_body),
+                ) => matches!(res, Ok(Ok(_))),
+            };
+            if !body_ok {
+                break;
+            }
         }
 
         let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
@@ -1774,8 +1840,7 @@ async fn handle_micro_http_connection(
 
         // All API endpoints require the per-run secret key.
         if req_key != host.auth_key {
-            let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"forbidden")
-                .await;
+            let _ = write_http_error_close(&mut stream, "403 Forbidden", b"forbidden").await;
             break;
         }
 
@@ -2268,7 +2333,7 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             .local_addr()
             .map_err(|e| format!("读取本地音频代理端口失败: {e}"))?
             .port();
-        let auth_key = generate_auth_key_64();
+        let auth_key = generate_auth_key_64()?;
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let url = format!("http://127.0.0.1:{port}/#k={auth_key}");
@@ -2382,9 +2447,12 @@ fn teardown_micro_host_instance(host: Arc<MicroHostState>) {
     }
     host.cmd_notify.notify_waiters();
     if let Some(pid) = host.child_pid {
-        // Kill the specific Edge micro-audio process tree cleanly if still alive.
+        // Kill the specific Edge micro-audio process tree cleanly without flashing a console window.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -3767,5 +3835,78 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
         assert!(!p2.exists());
         assert!(p3.exists());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn csprng_auth_key_is_64_hex_and_unique() {
+        let k1 = generate_auth_key_64().expect("csprng key 1");
+        let k2 = generate_auth_key_64().expect("csprng key 2");
+        assert_eq!(k1.len(), 64);
+        assert_eq!(k2.len(), 64);
+        assert!(k1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(k2.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn micro_player_html_allows_seek_when_mediasource_ended() {
+        assert!(
+            !MICRO_PLAYER_HTML.contains("ms.readyState !== 'open'"),
+            "pump() must allow readyState === 'ended' so seeking back re-opens MediaSource"
+        );
+        assert!(MICRO_PLAYER_HTML.contains("ms.readyState === 'closed'"));
+        assert!(MICRO_PLAYER_HTML.contains("cur.sb && cur.ms && cur.ms.readyState === 'open'"));
+    }
+
+    #[test]
+    fn micro_http_server_rejects_oversized_body_with_413_and_closes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let auth_key = generate_auth_key_64().expect("key");
+            let host = Arc::new(MicroHostState {
+                server_port: port,
+                auth_key: auth_key.clone(),
+                child: Mutex::new(None),
+                child_pid: None,
+                launch_mode: SpotifyLaunchMode::HeadlessMicroAudio,
+                server_stop: Some(stop_tx.clone()),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(false),
+                eme_status: AtomicU8::new(0),
+                gens: Mutex::new(HashMap::new()),
+            });
+
+            let srv = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    handle_micro_http_connection(stream, host, stop_rx).await;
+                }
+            });
+
+            let mut client = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            let req = format!(
+                "POST /event HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-AMLight-Key: {auth_key}\r\nContent-Length: 3000000\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.expect("read");
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 413 Payload Too Large"),
+                "unexpected response: {resp_str}"
+            );
+            assert!(resp_str.contains("Connection: close"));
+            let _ = stop_tx.send(true);
+            let _ = srv.await;
+        });
     }
 }
