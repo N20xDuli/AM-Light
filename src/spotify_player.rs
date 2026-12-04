@@ -473,13 +473,25 @@ pub fn select_mp4_audio_candidate(
 
     let mut candidates = collect_from("file_ids_mp4");
     let dual_candidates = collect_from("file_ids_mp4_dual");
+    let std_pick_from = |primary: &[(u32, String)], dual: &[(u32, String)]| -> Option<(u32, String)> {
+        let pool = if primary.is_empty() {
+            dual
+        } else if !primary.iter().any(|(br, _)| *br > 0 && *br <= 128_000)
+            && dual.iter().any(|(br, _)| *br > 0 && *br <= 128_000)
+        {
+            dual
+        } else {
+            primary
+        };
+        pool.iter()
+            .rev()
+            .find(|(br, _)| *br > 0 && *br <= 128_000)
+            .or_else(|| pool.first())
+            .cloned()
+    };
+
     if candidates.is_empty() {
-        candidates = dual_candidates;
-    } else if !allow_high
-        && !candidates.iter().any(|(br, _)| *br > 0 && *br <= 128_000)
-        && dual_candidates.iter().any(|(br, _)| *br > 0 && *br <= 128_000)
-    {
-        candidates = dual_candidates;
+        candidates = dual_candidates.clone();
     }
     if candidates.is_empty() {
         return None;
@@ -487,18 +499,15 @@ pub fn select_mp4_audio_candidate(
 
     if allow_high {
         let (br, fid) = candidates.last()?.clone();
-        let has_lower_fallback = candidates
-            .iter()
-            .any(|(obr, ofid)| ofid != &fid && (*obr < br || (*obr == 0 && br == 0)));
+        // `has_lower_fallback` is true iff switching to `!allow_high` selects a strictly
+        // different file_id (covering both primary `file_ids_mp4` and `file_ids_mp4_dual`),
+        // guaranteeing a Free-tier 403 downgrade can never loop on the same stream.
+        let has_lower_fallback = std_pick_from(&candidates, &dual_candidates)
+            .is_some_and(|(_, lower_fid)| lower_fid != fid);
         Some((br, fid, has_lower_fallback))
     } else {
-        let chosen = candidates
-            .iter()
-            .rev()
-            .find(|(br, _)| *br > 0 && *br <= 128_000)
-            .or_else(|| candidates.first())
-            .cloned()?;
-        Some((chosen.0, chosen.1, false))
+        let (br, fid) = std_pick_from(&candidates, &dual_candidates)?;
+        Some((br, fid, false))
     }
 }
 
@@ -829,13 +838,13 @@ async fn fetch_segment_bytes(
         if let Some(r) = rh {
             req = req.header("Range", r);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
         let st = resp.status().as_u16();
         if st == 200 || st == 206 {
             resp.bytes()
                 .await
                 .map(|b| b.to_vec())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.without_url().to_string())
         } else {
             Err(format!("CDN HTTP {st}"))
         }
@@ -1113,9 +1122,12 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     try {
       await setupWidevine(session, meta.codec, meta.psshBase64 || '');
     } catch (err) {
-      postEvent({ gen, type: 'error', t: 0, code: 0, msg: 'widevine init failed: ' + err });
+      if (session.alive) {
+        postEvent({ gen, type: 'error', t: 0, code: 0, msg: 'widevine init failed: ' + err });
+      }
       return;
     }
+    if (!session.alive) return;
 
     const sendEnded = (reason) => {
       if (!session.alive || session.endedSent) return;
@@ -1199,6 +1211,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
             try {
               session.sb.remove(0, Math.max(0, tNow - 5));
               await waitUpdateEnd(session.sb);
+              if (!session.alive || session.abort !== myAbort || ms.readyState === 'closed') return;
               session.sb.appendBuffer(buf);
               await waitUpdateEnd(session.sb);
             } catch (retryErr) {
@@ -1626,83 +1639,142 @@ impl Drop for MicroHostJob {
     }
 }
 
-fn normalize_win_path_key(raw: &str) -> String {
-    raw.trim()
-        .trim_matches('"')
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
-}
-
 /// Strictly checks whether a Chromium/Edge command line targets the exact given
-/// `--user-data-dir=<profile_dir>` path (case-insensitive, slash-normalized, exact
-/// boundary match so sibling profiles like `spotify_edge_profile` never match).
+/// `--user-data-dir=<profile_dir>` path with quote-aware prefix and suffix boundaries
+/// (handling both value-quoted `--user-data-dir="C:\Users\John Doe\..."` and whole-arg
+/// quoted `"--user-data-dir=C:\Users\John Doe\..."` from Rust `Command::arg`), while
+/// rejecting sibling profiles, prefix collisions, and trailing non-whitespace suffixes.
 pub fn matches_profile_cmdline(cmdline: &str, profile_dir: &Path) -> bool {
-    let target = normalize_win_path_key(&profile_dir.to_string_lossy());
-    if target.is_empty() {
+    let norm_profile = profile_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let norm_profile = norm_profile.trim_end_matches('\\');
+    if norm_profile.is_empty() {
         return false;
     }
-    let lower = cmdline.to_ascii_lowercase();
-    let needle = "--user-data-dir=";
+
+    let norm_cmd = cmdline.replace('/', "\\").to_ascii_lowercase();
+    const FLAG: &str = "--user-data-dir=";
+
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find(needle) {
-        let val_start = search_from + rel + needle.len();
-        let rest = &cmdline[val_start..];
-        let extracted = if let Some(after_q) = rest.strip_prefix('"') {
-            match after_q.find('"') {
-                Some(end_q) => &after_q[..end_q],
-                None => after_q,
+    while let Some(rel_idx) = norm_cmd[search_from..].find(FLAG) {
+        let flag_start = search_from + rel_idx;
+        let prev_char = norm_cmd[..flag_start].chars().next_back();
+        let prev_quote = prev_char == Some('"');
+        let valid_prefix =
+            flag_start == 0 || prev_char.is_some_and(|c| c.is_whitespace() || c == '"');
+        let value_start = flag_start + FLAG.len();
+        if valid_prefix {
+            let after_eq = &norm_cmd[value_start..];
+            let is_quoted = prev_quote || after_eq.starts_with('"');
+            let after_quote = after_eq.strip_prefix('"').unwrap_or(after_eq);
+            if let Some(rest) = after_quote.strip_prefix(norm_profile) {
+                let rest = rest.trim_start_matches('\\');
+                let bounded = if is_quoted {
+                    rest.strip_prefix('"').is_some_and(|after_close| {
+                        after_close.is_empty()
+                            || after_close.chars().next().is_some_and(char::is_whitespace)
+                    })
+                } else {
+                    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
+                };
+                if bounded {
+                    return true;
+                }
             }
-        } else {
-            rest.split_whitespace().next().unwrap_or("")
-        };
-        if normalize_win_path_key(extracted) == target {
-            return true;
         }
-        search_from = val_start;
+        search_from = value_start;
     }
     false
 }
 
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+
 fn query_process_cmdline_by_pid(pid: u32) -> Option<String> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    struct CloseOnDrop(HANDLE);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = CloseOnDrop(h);
+
+    const INITIAL_BYTES: usize = 8192;
+    const MAX_BYTES: usize = 65_536;
+    let mut buf_bytes = INITIAL_BYTES;
+
+    loop {
+        let word_len = buf_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; word_len];
+        let actual_bytes = buf.len() * std::mem::size_of::<u64>();
         let mut ret_len = 0u32;
-        let _ = NtQueryInformationProcess(
-            h.0,
-            PROCESS_COMMAND_LINE_INFORMATION,
-            std::ptr::null_mut(),
-            0,
-            &mut ret_len,
-        );
-        if ret_len < std::mem::size_of::<WinUnicodeString>() as u32 || ret_len > 65_536 {
-            let _ = CloseHandle(h);
+
+        let st = unsafe {
+            NtQueryInformationProcess(
+                h.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                actual_bytes as u32,
+                &mut ret_len,
+            )
+        };
+
+        if st == STATUS_INFO_LENGTH_MISMATCH
+            || st == STATUS_BUFFER_TOO_SMALL
+            || st == STATUS_BUFFER_OVERFLOW
+        {
+            let requested = ret_len as usize;
+            if requested > MAX_BYTES || actual_bytes >= MAX_BYTES {
+                return None;
+            }
+            let next_bytes = requested.max(actual_bytes.saturating_mul(2)).min(MAX_BYTES);
+            if next_bytes <= actual_bytes {
+                return None;
+            }
+            buf_bytes = next_bytes;
+            continue;
+        }
+
+        if st < 0 || actual_bytes < std::mem::size_of::<WinUnicodeString>() {
             return None;
         }
-        let mut buf = vec![0u8; ret_len as usize];
-        let st = NtQueryInformationProcess(
-            h.0,
-            PROCESS_COMMAND_LINE_INFORMATION,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            buf.len() as u32,
-            &mut ret_len,
-        );
-        let _ = CloseHandle(h);
-        if st != 0 {
-            return None;
-        }
-        let us = &*(buf.as_ptr() as *const WinUnicodeString);
-        if us.buffer.is_null() || us.length == 0 || (us.length % 2) != 0 {
-            return None;
-        }
-        let base = buf.as_ptr() as usize;
-        let ptr_addr = us.buffer as usize;
+
+        let us = unsafe { std::ptr::read(buf.as_ptr() as *const WinUnicodeString) };
         let byte_len = us.length as usize;
-        if ptr_addr < base || ptr_addr.saturating_add(byte_len) > base.saturating_add(buf.len()) {
+        if byte_len == 0 {
+            return Some(String::new());
+        }
+        if us.buffer.is_null() || (byte_len & 1) != 0 {
             return None;
         }
-        let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
-        Some(String::from_utf16_lossy(slice))
+
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start.checked_add(actual_bytes)?;
+        let str_start = us.buffer as usize;
+        if str_start < buf_start
+            || str_start > buf_end
+            || (str_start % std::mem::align_of::<u16>()) != 0
+        {
+            return None;
+        }
+        let str_end = str_start.checked_add(byte_len)?;
+        if str_end > buf_end {
+            return None;
+        }
+
+        let offset = str_start - buf_start;
+        let u16_ptr = unsafe { (buf.as_ptr() as *const u8).add(offset) as *const u16 };
+        let slice = unsafe { std::slice::from_raw_parts(u16_ptr, byte_len / 2) };
+        return Some(String::from_utf16_lossy(slice));
     }
 }
 
@@ -1772,6 +1844,7 @@ struct ActiveGenMedia {
     track: AgentTrackInput,
     media: ResolvedSpotifyMedia,
     explicit_cred: Option<String>,
+    downgrade_triggered: AtomicBool,
 }
 
 struct ActivePollGuard {
@@ -2541,11 +2614,15 @@ async fn handle_micro_http_connection(
         let write_res = match (method.as_str(), path) {
             ("GET", "/commands") => {
                 let _poll_guard = ActivePollGuard::new(&host);
+                // Register Notify waiter BEFORE draining so a concurrent `push_command()`
+                // can never race past `notify_waiters()` and stall the poll for 20s.
+                let notified = host.cmd_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let mut cmds = host.drain_commands();
                 if cmds.is_empty() {
-                    let notified = host.cmd_notify.notified();
                     tokio::select! {
-                        _ = notified => { cmds = host.drain_commands(); }
+                        _ = &mut notified => { cmds = host.drain_commands(); }
                         _ = tokio::time::sleep(Duration::from_secs(20)) => {}
                         _ = stop_rx.changed() => {
                             let _ = write_http_response(&mut stream, "410 Gone", "application/json", b"[]").await;
@@ -2837,10 +2914,20 @@ async fn fetch_widevine_certificate() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn should_trigger_free_downgrade(
+    status: u16,
+    has_lower_fallback: bool,
+    downgrade_triggered: &AtomicBool,
+) -> bool {
+    status == 403 && has_lower_fallback && !downgrade_triggered.swap(true, Ordering::AcqRel)
+}
+
 fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_after: Option<&str>) {
-    let can_downgrade =
-        status == 403 && (gmedia.media.has_lower_fallback || gmedia.media.bitrate_bps > 128_000);
-    if can_downgrade {
+    if should_trigger_free_downgrade(
+        status,
+        gmedia.media.has_lower_fallback,
+        &gmedia.downgrade_triggered,
+    ) {
         // Free account cannot license 256k: latch downgrade to 128k and reload seamlessly on the live host!
         crate::logger::info(
             "spotify",
@@ -3090,10 +3177,11 @@ fn hide_host_windows(host: &MicroHostState, fallback_pid: u32) -> bool {
 async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
     ensure_auth_hook_registered();
 
-    {
+    let dead_host_pre = {
         let Ok(mut g) = RUNTIME.lock() else {
             return Err("Spotify 运行时锁异常".to_string());
         };
+        let mut dead = None;
         if let Some(ref host) = g.micro_host {
             if host.is_process_alive() {
                 return Ok(host.clone());
@@ -3107,25 +3195,32 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
                     host.job_active_processes()
                 ),
             );
-            if let Some(dead) = g.micro_host.take() {
-                teardown_micro_host_instance(dead);
-            }
+            dead = g.micro_host.take();
         }
         g.last_error = None;
+        dead
+    };
+    if let Some(dead) = dead_host_pre {
+        teardown_micro_host_instance(dead);
     }
 
     let _guard = LIFECYCLE_LOCK.lock().await;
     let expected_gen = LIFECYCLE_GEN.load(Ordering::Acquire);
 
-    if let Ok(mut g) = RUNTIME.lock() {
+    let dead_host_post = if let Ok(mut g) = RUNTIME.lock() {
         if let Some(ref host) = g.micro_host {
             if host.is_process_alive() {
                 return Ok(host.clone());
             }
-            if let Some(dead) = g.micro_host.take() {
-                teardown_micro_host_instance(dead);
-            }
+            g.micro_host.take()
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(dead) = dead_host_post {
+        teardown_micro_host_instance(dead);
     }
 
     let browser = find_chromium_browser().ok_or_else(|| {
@@ -3172,6 +3267,7 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
         let url = format!("http://127.0.0.1:{port}/#k={auth_key}");
         let args = build_edge_launch_args_for_mode(&profile, None, &url, attempt_mode);
 
+        let job = MicroHostJob::create_kill_on_close();
         let mut cmd = Command::new(&browser);
         cmd.env_remove("__COMPAT_LAYER");
         for a in args {
@@ -3183,7 +3279,6 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             .map_err(|e| format!("启动 Spotify Widevine 轻量音频引擎失败: {e}"))?;
         let pid = child.id();
 
-        let job = MicroHostJob::create_kill_on_close();
         let job_assigned = job
             .as_ref()
             .is_some_and(|j| j.assign_raw_process_handle(child.as_raw_handle()));
@@ -3553,6 +3648,7 @@ async fn load_and_play_single_track(
         track: track.clone(),
         media: media.clone(),
         explicit_cred: explicit_cred.map(str::to_string),
+        downgrade_triggered: AtomicBool::new(false),
     });
 
     if let Ok(mut gm) = host.gens.lock() {
@@ -4195,6 +4291,7 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
         "about:blank",
         SpotifyLaunchMode::ZeroRenderMicroAudio,
     );
+    let refresh_job = MicroHostJob::create_kill_on_close();
     let mut cmd = Command::new(&browser);
     cmd.env_remove("__COMPAT_LAYER");
     for a in args {
@@ -4204,7 +4301,6 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动静默令牌刷新进程失败: {e}"))?;
-    let refresh_job = MicroHostJob::create_kill_on_close();
     if let Some(ref j) = refresh_job {
         let _ = j.assign_raw_process_handle(child.as_raw_handle());
     }
@@ -4919,18 +5015,27 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
     #[test]
     fn matches_profile_cmdline_exact_match_and_rejects_sibling_profiles() {
         let audio_dir = PathBuf::from(r"C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile");
+        let space_dir = PathBuf::from(r"C:\Users\John Doe\AppData\Local\AMLight\spotify_audio_profile");
         let quoted = r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --headless=new --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile" --disable-gpu"#;
+        let whole_arg_quoted_spaces = r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" "--user-data-dir=C:\Users\John Doe\AppData\Local\AMLight\spotify_audio_profile" --disable-gpu"#;
+        let value_quoted_spaces = r#"msedge.exe --user-data-dir="C:\Users\John Doe\AppData\Local\AMLight\spotify_audio_profile" --disable-gpu"#;
         let unquoted = r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=crashpad-handler --user-data-dir=C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile /prefetch:4"#;
         let trailing_slash = r#"msedge.exe --user-data-dir="c:/users/test/appdata/local/amlight/spotify_audio_profile/""#;
         let sibling_login = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_edge_profile""#;
         let prefix_collision = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile_v2""#;
+        let quote_suffix_collision = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile"suffix"#;
+        let bad_flag_prefix = r#"msedge.exe foo--user-data-dir="C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile""#;
         let user_browser = r#"msedge.exe --user-data-dir="C:\Users\Test\AppData\Local\Microsoft\Edge\User Data""#;
 
         assert!(matches_profile_cmdline(quoted, &audio_dir));
+        assert!(matches_profile_cmdline(whole_arg_quoted_spaces, &space_dir));
+        assert!(matches_profile_cmdline(value_quoted_spaces, &space_dir));
         assert!(matches_profile_cmdline(unquoted, &audio_dir));
         assert!(matches_profile_cmdline(trailing_slash, &audio_dir));
         assert!(!matches_profile_cmdline(sibling_login, &audio_dir));
         assert!(!matches_profile_cmdline(prefix_collision, &audio_dir));
+        assert!(!matches_profile_cmdline(quote_suffix_collision, &audio_dir));
+        assert!(!matches_profile_cmdline(bad_flag_prefix, &audio_dir));
         assert!(!matches_profile_cmdline(user_browser, &audio_dir));
     }
 
@@ -4967,16 +5072,23 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
         let std2 = select_mp4_audio_candidate(kbps_manifest.as_object().unwrap(), false).unwrap();
         assert_eq!(std2.0, 128_000);
 
-        // Single candidate has no lower fallback.
-        let single_manifest = json!({
+        // Single 256k-only manifest MUST NOT advertise lower fallback (prevents infinite 403 reload loop!).
+        let single_high_only = json!({
             "file_ids_mp4": [
-                { "bitrate": 128000, "file_id": "cccccccccccccccccccccccccccccccc" }
+                { "bitrate": 256000, "file_id": "cccccccccccccccccccccccccccccccc" }
             ]
         });
-        let only = select_mp4_audio_candidate(single_manifest.as_object().unwrap(), true).unwrap();
-        assert!(!only.2);
+        let only_hi =
+            select_mp4_audio_candidate(single_high_only.as_object().unwrap(), true).unwrap();
+        assert_eq!(only_hi.0, 256_000);
+        assert!(!only_hi.2, "single 256k stream must report has_lower_fallback = false");
+        let only_std =
+            select_mp4_audio_candidate(single_high_only.as_object().unwrap(), false).unwrap();
+        assert_eq!(only_std.0, 256_000);
+        assert!(!only_std.2);
 
-        // Fallback to `file_ids_mp4_dual` when `!allow_high` and `file_ids_mp4` only offers 256k.
+        // Fallback to `file_ids_mp4_dual` when `file_ids_mp4` only offers 256k:
+        // both `allow_high = true` (detects fallback!) and `allow_high = false` (picks 128k dual!).
         let dual_fallback = json!({
             "file_ids_mp4": [
                 { "bitrate": 256000, "file_id": "dddddddddddddddddddddddddddddddd" }
@@ -4985,10 +5097,23 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
                 { "bitrate": 128000, "file_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
             ]
         });
+        let hi_dual =
+            select_mp4_audio_candidate(dual_fallback.as_object().unwrap(), true).unwrap();
+        assert_eq!(hi_dual.0, 256_000);
+        assert_eq!(hi_dual.1, "dddddddddddddddddddddddddddddddd");
+        assert!(hi_dual.2, "must detect lower 128k fallback available in file_ids_mp4_dual");
         let chosen_dual =
             select_mp4_audio_candidate(dual_fallback.as_object().unwrap(), false).unwrap();
         assert_eq!(chosen_dual.0, 128_000);
         assert_eq!(chosen_dual.1, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        assert!(!chosen_dual.2);
+
+        // Free downgrade trigger fires strictly once per generation and never when `has_lower_fallback` is false.
+        let flag = AtomicBool::new(false);
+        assert!(!should_trigger_free_downgrade(403, false, &flag));
+        assert!(!should_trigger_free_downgrade(401, true, &flag));
+        assert!(should_trigger_free_downgrade(403, true, &flag));
+        assert!(!should_trigger_free_downgrade(403, true, &flag), "duplicate 403 on same gen must not retrigger");
     }
 
     #[test]
@@ -5113,5 +5238,25 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
         assert_eq!(job.active_processes(), Some(0));
         assert!(job.process_ids().is_empty());
         job.terminate();
+    }
+
+    #[test]
+    fn win32_job_and_cmdline_abi_layouts_and_self_query_are_sound() {
+        assert_eq!(std::mem::size_of::<WinIoCounters>(), 48);
+        assert_eq!(std::mem::size_of::<WinJobBasicAccountingInfo>(), 48);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<WinJobBasicLimitInfo>(), 64);
+            assert_eq!(std::mem::size_of::<WinJobExtendedLimitInfo>(), 144);
+            assert_eq!(std::mem::size_of::<WinJobProcessIdList>(), 8 + 64 * 8);
+            assert_eq!(std::mem::size_of::<WinProcessEntry32W>(), 568);
+            assert_eq!(std::mem::size_of::<WinUnicodeString>(), 16);
+        }
+        let self_cmd = query_process_cmdline_by_pid(std::process::id())
+            .expect("query_process_cmdline_by_pid on current test process");
+        assert!(
+            !self_cmd.trim().is_empty(),
+            "current process command line must be non-empty"
+        );
     }
 }
