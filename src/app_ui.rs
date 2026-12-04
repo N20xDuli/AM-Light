@@ -403,7 +403,7 @@ pub const TOP_BAR_GUARD_H: f32 = 58.0;
 pub const AM_LIBRARY_ARTISTS_PATH: &str =
     "v1/me/library/artists?limit=100&include=catalog&l=zh-Hans-CN";
 
-fn is_artist_media_kind(kind: &str) -> bool {
+pub(crate) fn is_artist_media_kind(kind: &str) -> bool {
     matches!(
         kind,
         "artists"
@@ -416,6 +416,20 @@ fn is_artist_media_kind(kind: &str) -> bool {
             | "bili-up"
             | "sp-artist"
     )
+}
+
+pub(crate) fn compute_cover_launch_radius(
+    from_radius: f32,
+    target_size: f32,
+    is_artist: bool,
+    ease: f32,
+) -> f32 {
+    let target_rad = if is_artist {
+        target_size.max(0.0) * 0.5
+    } else {
+        14.0
+    };
+    from_radius + (target_rad - from_radius) * ease.clamp(0.0, 1.0)
 }
 
 /// Action taken when the user clicks the main window close (`×`) button or presses Alt+F4.
@@ -27115,11 +27129,26 @@ impl AppUi {
         let art_rect = RectF::new(x0, y, art_sz, art_sz);
         self.last_detail_hero_rect = Some(art_rect);
 
-        // Evaluate active Hero Album Cover Launch Zoom Animation (`clicked card -> detail hero`)
-        let route_id = match &self.route {
-            PageRoute::ContainerDetail { id, .. } => id.clone(),
-            _ => String::new(),
+        // Evaluate active Hero Album/Artist Cover Launch Zoom Animation (`clicked card -> detail hero`)
+        let (route_id, route_kind, route_hint) = match &self.route {
+            PageRoute::ContainerDetail {
+                id,
+                kind,
+                title_hint,
+            } => (id.clone(), kind.clone(), title_hint.clone()),
+            _ => (String::new(), String::new(), String::new()),
         };
+        let is_route_artist = is_artist_media_kind(&route_kind)
+            || self
+                .detail_data
+                .as_ref()
+                .is_some_and(|d| d.id == route_id && is_artist_media_kind(&d.kind))
+            || (route_kind.is_empty()
+                && self
+                    .detail_data
+                    .as_ref()
+                    .is_some_and(|d| is_artist_media_kind(&d.kind)));
+        let pending_rad = if is_route_artist { art_sz * 0.5 } else { 14.0 };
         let mut launch_anim_frame: Option<(RectF, f32, Option<String>, f32)> = None;
         if let Some(anim) = self.cover_launch_anim.clone() {
             if anim.target_id == route_id && !self.settings.reduce_motion {
@@ -27134,7 +27163,8 @@ impl AppUi {
                         anim.from_rect.w + (art_rect.w - anim.from_rect.w) * ease,
                         anim.from_rect.h + (art_rect.h - anim.from_rect.h) * ease,
                     );
-                    let cur_rad = anim.from_radius + (14.0 - anim.from_radius) * ease;
+                    let cur_rad =
+                        compute_cover_launch_radius(anim.from_radius, art_sz, is_route_artist, ease);
                     let behind_a = ((raw_t - 0.10) / 0.90).clamp(0.0, 1.0);
                     let behind_smooth = behind_a * behind_a * (3.0 - 2.0 * behind_a);
                     launch_anim_frame = Some((cur_r, cur_rad, anim.artwork_url, behind_smooth));
@@ -27149,11 +27179,25 @@ impl AppUi {
                                  cur_r: RectF,
                                  cur_rad: f32,
                                  art_opt: Option<&str>| {
-            r.fill_rounded_rect(
-                RectF::new(cur_r.x + 5.0, cur_r.y + 10.0, cur_r.w - 10.0, cur_r.h),
-                cur_rad,
-                Color::rgba(0, 0, 0, 0.48),
-            );
+            let (shadow_r, shadow_rad) = if is_route_artist {
+                let sw = (cur_r.w - 10.0).max(1.0);
+                let sh = (cur_r.h - 10.0).max(1.0);
+                (
+                    RectF::new(cur_r.x + 5.0, cur_r.y + 8.0, sw, sh),
+                    cur_rad.min(sw.min(sh) * 0.5),
+                )
+            } else {
+                (
+                    RectF::new(
+                        cur_r.x + 5.0,
+                        cur_r.y + 10.0,
+                        (cur_r.w - 10.0).max(1.0),
+                        cur_r.h,
+                    ),
+                    cur_rad,
+                )
+            };
+            r.fill_rounded_rect(shadow_r, shadow_rad, Color::rgba(0, 0, 0, 0.48));
             let mut drew_fly = false;
             if let Some(u) = art_opt {
                 if !u.is_empty() {
@@ -27165,7 +27209,11 @@ impl AppUi {
             if !drew_fly {
                 r.fill_rounded_rect(cur_r, cur_rad, Theme::BG_ELEVATED);
                 r.draw_icon(
-                    SfIcon::Albums,
+                    if is_route_artist {
+                        SfIcon::PersonSquare
+                    } else {
+                        SfIcon::Albums
+                    },
                     cur_r.inset(cur_r.w * 0.32, cur_r.h * 0.32),
                     Theme::TEXT_MUTED,
                 );
@@ -27174,17 +27222,6 @@ impl AppUi {
         };
 
         let motion_on = self.settings.motion_artwork_enabled && !self.settings.reduce_motion;
-        let (route_kind, route_hint) = match &self.route {
-            PageRoute::ContainerDetail {
-                kind, title_hint, ..
-            } => (kind.clone(), title_hint.clone()),
-            _ => (String::new(), String::new()),
-        };
-        let is_pending_artist = matches!(
-            route_kind.as_str(),
-            "artists" | "library-artists" | "ne-artist" | "qq-artist" | "sp-artist"
-        );
-        let pending_rad = if is_pending_artist { art_sz * 0.5 } else { 14.0 };
 
         if self.detail_loading {
             let rx = art_rect.right() + 28.0;
@@ -27216,7 +27253,7 @@ impl AppUi {
                     fly_art.as_deref().or(pending_art.as_deref()),
                 );
             } else {
-                let mf = if motion_on {
+                let mf = if motion_on && !is_route_artist {
                     pending_vid
                         .as_deref()
                         .and_then(|u| self.motion_art.latest_frame("detail_hero", Some(u)))
@@ -27228,11 +27265,16 @@ impl AppUi {
                     if smooth_a < 0.995 {
                         draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref());
                     } else {
-                        r.fill_rounded_rect(
-                            RectF::new(art_rect.x + 4.0, art_rect.y + 8.0, art_sz - 8.0, art_sz),
-                            pending_rad,
-                            Color::rgba(0, 0, 0, 0.45),
-                        );
+                        let (shadow_r, shadow_rad) = if is_route_artist {
+                            let s = (art_sz - 10.0).max(1.0);
+                            (RectF::new(art_rect.x + 5.0, art_rect.y + 8.0, s, s), s * 0.5)
+                        } else {
+                            (
+                                RectF::new(art_rect.x + 4.0, art_rect.y + 8.0, art_sz - 8.0, art_sz),
+                                pending_rad,
+                            )
+                        };
+                        r.fill_rounded_rect(shadow_r, shadow_rad, Color::rgba(0, 0, 0, 0.45));
                     }
                     if smooth_a > 0.005 {
                         let _ = r.draw_motion_artwork(frame, art_rect, pending_rad, smooth_a);
@@ -27326,11 +27368,16 @@ impl AppUi {
 
         // Hero Artwork Slot (supports animated editorialVideo motion covers on Albums & Playlists!)
         if !is_launching {
-            r.fill_rounded_rect(
-                RectF::new(art_rect.x + 4.0, art_rect.y + 8.0, art_sz - 8.0, art_sz),
-                hero_rad,
-                Color::rgba(0, 0, 0, 0.45),
-            );
+            let (shadow_r, shadow_rad) = if is_artist {
+                let s = (art_sz - 10.0).max(1.0);
+                (RectF::new(art_rect.x + 5.0, art_rect.y + 8.0, s, s), s * 0.5)
+            } else {
+                (
+                    RectF::new(art_rect.x + 4.0, art_rect.y + 8.0, art_sz - 8.0, art_sz),
+                    hero_rad,
+                )
+            };
+            r.fill_rounded_rect(shadow_r, shadow_rad, Color::rgba(0, 0, 0, 0.45));
 
             let detail_mf = if motion_on && !is_artist {
                 detail
@@ -29286,6 +29333,9 @@ impl AppUi {
                                 Color::rgba(255, 255, 255, 0.052 * hov_t),
                             );
                         }
+                        let is_artist =
+                            is_artist_media_kind(&it.play_kind) || is_artist_media_kind(&it.kind);
+                        let art_rad = if is_artist { card_w * 0.5 } else { 12.0 };
                         let sq_mf = if motion_enabled {
                             it.motion_video_url
                                 .as_deref()
@@ -29302,21 +29352,23 @@ impl AppUi {
                         };
                         let mut drew = false;
                         if fade_a < 0.995 && !it.artwork_url.is_empty() {
-                            drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, 12.0, 1.0);
+                            drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
                         }
                         if let Some(ref mf) = sq_mf {
                             if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, art_r, 12.0, fade_a) {
+                                if r.draw_motion_artwork(mf, art_r, art_rad, fade_a) {
                                     drew = true;
                                 } else if !drew && !it.artwork_url.is_empty() {
-                                    drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, 12.0, 1.0);
+                                    drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
                                 }
                             }
                         }
                         if !drew {
-                            r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED);
+                            r.fill_rounded_rect(art_r, art_rad, Theme::BG_ELEVATED);
                             r.draw_icon(
-                                if it.kind == "station" || it.kind == "bili-channel" {
+                                if is_artist {
+                                    SfIcon::PersonSquare
+                                } else if it.kind == "station" || it.kind == "bili-channel" {
                                     SfIcon::Radio
                                 } else {
                                     SfIcon::Albums
@@ -29341,7 +29393,7 @@ impl AppUi {
                         }
                         r.stroke_rounded_rect(
                             art_r,
-                            12.0,
+                            art_rad,
                             Color::rgba(255, 255, 255, 0.08 + 0.18 * hov_t),
                             1.0,
                         );
@@ -29365,7 +29417,11 @@ impl AppUi {
                             13.5,
                             500,
                             Theme::TEXT_PRIMARY,
-                            TextAlign::Left,
+                            if is_artist {
+                                TextAlign::Center
+                            } else {
+                                TextAlign::Left
+                            },
                             true,
                             false,
                         );
@@ -29375,7 +29431,11 @@ impl AppUi {
                             12.0,
                             400,
                             Theme::TEXT_SECONDARY,
-                            TextAlign::Left,
+                            if is_artist {
+                                TextAlign::Center
+                            } else {
+                                TextAlign::Left
+                            },
                             true,
                             false,
                         );
@@ -29432,7 +29492,7 @@ impl AppUi {
                                         artwork_url: (!it.artwork_url.is_empty()).then(|| it.artwork_url.clone()),
                                         motion_video_url: it.motion_video_url.clone(),
                                         card_rect: art_r,
-                                        card_radius: 12.0,
+                                        card_radius: art_rad,
                                     },
                                 });
                                 self.hit_regions.push(HitRegion {
@@ -44466,6 +44526,83 @@ mod tests {
 
         unsafe {
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn artist_cover_launch_animation_preserves_circle_radius_and_kinds() {
+        // 1. Artist launch transition stays a true circle (`cur_rad == cur_w * 0.5`) across the
+        //    entire interpolation from card width 160 (`from_radius = 80`) to hero size 220 (`110`).
+        let from_w = 160.0f32;
+        let from_radius = from_w * 0.5;
+        let target_size = 220.0f32;
+        for ease in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let cur_w = from_w + (target_size - from_w) * ease;
+            let cur_rad = compute_cover_launch_radius(from_radius, target_size, true, ease);
+            assert!(
+                (cur_rad - cur_w * 0.5).abs() < 1e-4,
+                "artist launch radius must stay circular at ease={ease}: got {cur_rad}, expected {}",
+                cur_w * 0.5
+            );
+        }
+        assert!(
+            (compute_cover_launch_radius(from_radius, target_size, true, 1.0) - 110.0).abs() < 1e-4
+        );
+        // Out-of-bounds ease values clamp cleanly to [0.0, 1.0]
+        assert!(
+            (compute_cover_launch_radius(from_radius, target_size, true, -0.5) - 80.0).abs() < 1e-4
+        );
+        assert!(
+            (compute_cover_launch_radius(from_radius, target_size, true, 1.5) - 110.0).abs() < 1e-4
+        );
+
+        // 2. Album / playlist launch transition smoothly interpolates from card radius 11.0 -> 14.0.
+        for (ease, expected) in [
+            (0.0f32, 11.0f32),
+            (0.25, 11.75),
+            (0.5, 12.5),
+            (0.75, 13.25),
+            (1.0, 14.0),
+        ] {
+            let cur_rad = compute_cover_launch_radius(11.0, target_size, false, ease);
+            assert!(
+                (cur_rad - expected).abs() < 1e-4,
+                "album launch radius mismatch at ease={ease}: got {cur_rad}, expected {expected}"
+            );
+        }
+
+        // 3. Canonical `is_artist_media_kind` covers all artist kinds across all backends.
+        for kind in [
+            "artists",
+            "artist",
+            "library-artists",
+            "ne-artist",
+            "qq-artist",
+            "local-artist",
+            "subsonic-artist",
+            "bili-up",
+            "sp-artist",
+        ] {
+            assert!(
+                is_artist_media_kind(kind),
+                "expected is_artist_media_kind({kind:?}) == true"
+            );
+        }
+        for kind in [
+            "albums",
+            "album",
+            "playlists",
+            "library-albums",
+            "ne-album",
+            "qq-playlist",
+            "local-album",
+            "sp-album",
+            "",
+        ] {
+            assert!(
+                !is_artist_media_kind(kind),
+                "expected is_artist_media_kind({kind:?}) == false"
+            );
         }
     }
 }
