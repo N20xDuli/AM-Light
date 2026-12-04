@@ -953,6 +953,38 @@ fn locate_ffmpeg_binary() -> Option<PathBuf> {
     None
 }
 
+const FFMPEG_CONVERT_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{label}超时（超过 {} 秒），已自动终止子进程",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 {label} 状态失败: {e}"));
+            }
+        }
+    }
+}
+
 fn convert_flac_to_alac_ffmpeg(flac_path: &Path, alac_m4a_path: &Path) -> Result<(), String> {
     let ffmpeg = locate_ffmpeg_binary()
         .ok_or_else(|| "未检测到 ffmpeg，且系统 MediaFoundation ALAC 转码失败".to_string())?;
@@ -960,16 +992,20 @@ fn convert_flac_to_alac_ffmpeg(flac_path: &Path, alac_m4a_path: &Path) -> Result
     cmd.args(["-y", "-v", "error", "-i"])
         .arg(flac_path)
         .args(["-vn", "-c:a", "alac"])
-        .arg(alac_m4a_path);
+        .arg(alac_m4a_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("调用 ffmpeg 失败: {e}"))?;
+    let status = wait_child_with_timeout(&mut child, FFMPEG_CONVERT_TIMEOUT, "ffmpeg 转码 ALAC")?;
     if !status.success() {
         return Err(format!("ffmpeg 转码 ALAC 返回错误码: {status}"));
     }
@@ -4508,5 +4544,44 @@ mod tests {
         assert!(remove_pending_entry_from_playlist(&mut ledger_cleanup, &am_cat.id, vp_id));
         assert_eq!(ledger_cleanup.len(), 2);
         save_pending_sync_entries(&[]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wait_child_with_timeout_completes_and_kills_stalled_process() {
+        assert_eq!(FFMPEG_CONVERT_TIMEOUT, Duration::from_secs(120));
+
+        // 1. Fast exiting child completes cleanly
+        let mut fast = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fast cmd");
+        let st = wait_child_with_timeout(&mut fast, Duration::from_secs(3), "ffmpeg 转码 ALAC")
+            .expect("fast child should succeed");
+        assert!(st.success());
+
+        // 2. Stalled child exceeds short timeout -> killed and returns clear Chinese timeout error
+        let mut slow = std::process::Command::new("ping.exe")
+            .args(["-n", "10", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn slow ping");
+        let started = std::time::Instant::now();
+        let err = wait_child_with_timeout(&mut slow, Duration::from_millis(160), "ffmpeg 转码 ALAC")
+            .expect_err("slow child must time out");
+        assert!(err.contains("超时"), "expected Chinese timeout error, got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout kill should return promptly"
+        );
+        assert!(
+            slow.try_wait().ok().flatten().is_some(),
+            "killed child must already be reaped"
+        );
     }
 }

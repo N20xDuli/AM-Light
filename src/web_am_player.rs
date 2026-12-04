@@ -4,6 +4,7 @@ use crate::am_agent::{format_artwork_template, AgentTrackInput};
 use crate::audio_viz::WM_APP_AUDIO_WAKE;
 use crate::backends::WebAmStatus;
 use crate::smtc::SmtcState;
+use crate::sync_guard::{LockFault, TrackedMutex};
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
@@ -22,9 +23,10 @@ use tokio::net::TcpStream;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER,
+    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    WM_GETTEXTLENGTH, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 static WEB_AM_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
@@ -52,6 +54,9 @@ static LIFECYCLE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::
 static LIFECYCLE_GEN: AtomicU64 = AtomicU64::new(1);
 
 const ENGINE_SHUTDOWN_ERR: &str = "网页 Apple Music 引擎已关闭";
+const RUNTIME_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const CDP_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const CDP_WRITE_TIMEOUT_ERR: &str = "Edge CDP 写入超时";
 
 #[inline]
 pub fn current_lifecycle_gen() -> u64 {
@@ -1005,7 +1010,59 @@ impl Default for WebAmRuntime {
     }
 }
 
-static RUNTIME: Lazy<Mutex<WebAmRuntime>> = Lazy::new(|| Mutex::new(WebAmRuntime::default()));
+static RUNTIME: Lazy<TrackedMutex<WebAmRuntime>> =
+    Lazy::new(|| TrackedMutex::new("web_am_player::RUNTIME", WebAmRuntime::default()));
+static CACHED_PLAYBACK_STATE: Lazy<Mutex<SmtcState>> =
+    Lazy::new(|| Mutex::new(SmtcState::default()));
+static CACHED_STATUS: Lazy<Mutex<WebAmStatus>> = Lazy::new(|| Mutex::new(WebAmStatus::default()));
+static CACHED_QUEUE: Lazy<Mutex<Vec<AgentTrackInput>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static CACHED_PENDING_AUTO_HIDE: AtomicBool = AtomicBool::new(false);
+static RUNTIME_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
+
+fn update_cached_state(st: &SmtcState) {
+    if let Ok(mut c) = CACHED_PLAYBACK_STATE.try_lock() {
+        *c = st.clone();
+    }
+}
+
+fn read_cached_state() -> SmtcState {
+    CACHED_PLAYBACK_STATE
+        .try_lock()
+        .map(|c| c.clone())
+        .unwrap_or_default()
+}
+
+fn update_cached_status(st: &WebAmStatus) {
+    if let Ok(mut c) = CACHED_STATUS.try_lock() {
+        *c = st.clone();
+    }
+}
+
+fn read_cached_status() -> WebAmStatus {
+    CACHED_STATUS
+        .try_lock()
+        .map(|c| c.clone())
+        .unwrap_or_default()
+}
+
+fn update_cached_queue(q: &[AgentTrackInput]) {
+    if let Ok(mut c) = CACHED_QUEUE.try_lock() {
+        *c = q.to_vec();
+    }
+}
+
+fn read_cached_queue() -> Vec<AgentTrackInput> {
+    CACHED_QUEUE
+        .try_lock()
+        .map(|c| c.clone())
+        .unwrap_or_default()
+}
+
+fn note_runtime_try_lock_fault(fault: LockFault) {
+    if matches!(fault, LockFault::Poisoned { .. }) {
+        RUNTIME_POISON_REPORTED.store(true, Ordering::Release);
+    }
+}
 
 pub fn set_wake_hwnd(hwnd: usize) {
     WAKE_HWND.store(hwnd, Ordering::Release);
@@ -1024,31 +1081,62 @@ pub fn state_seq() -> u64 {
 /// Stores an optional `media-user-token` from settings to seed `web_am_profile` during
 /// zero-render bootstrap ONLY when no `media-user-token` cookie already exists.
 pub fn set_seed_user_token(token: &str) {
-    if let Ok(mut g) = SEED_USER_TOKEN.lock() {
-        let trimmed = token.trim();
-        *g = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-    }
+    let mut g = match SEED_USER_TOKEN.lock() {
+        Ok(g) => g,
+        Err(p) => {
+            let msg = crate::sync_guard::format_poison_recovered_banner(
+                "web_am_player::SEED_USER_TOKEN",
+                "set_seed_user_token",
+            );
+            crate::logger::error("web_am_player", &msg);
+            crate::sync_guard::push_lock_fault_banner(msg);
+            p.into_inner()
+        }
+    };
+    let trimmed = token.trim();
+    *g = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
 }
 
 fn get_seed_user_token() -> Option<String> {
-    SEED_USER_TOKEN.lock().ok().and_then(|g| g.clone())
+    match SEED_USER_TOKEN.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => {
+            let msg = crate::sync_guard::format_poison_recovered_banner(
+                "web_am_player::SEED_USER_TOKEN",
+                "get_seed_user_token",
+            );
+            crate::logger::error("web_am_player", &msg);
+            crate::sync_guard::push_lock_fault_banner(msg);
+            p.into_inner().clone()
+        }
+    }
 }
 
 /// Returns `true` when an interactive login window is currently open with auto-hide armed,
 /// so the UI background monitor keeps polling login status even while browsing other backends.
 pub fn has_pending_login_auto_hide() -> bool {
-    RUNTIME
-        .lock()
-        .map(|g| {
-            g.cdp_port != 0
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
+        return CACHED_PENDING_AUTO_HIDE.load(Ordering::Acquire);
+    }
+    match RUNTIME.try_lock_tracked("web_am_player::has_pending_login_auto_hide") {
+        Ok(Some(g)) => {
+            let pending = g.cdp_port != 0
                 && g.launch_mode == WebAmLaunchMode::InteractiveWindow
-                && g.auto_hide_on_auth
-        })
-        .unwrap_or(false)
+                && g.auto_hide_on_auth;
+            drop(g);
+            CACHED_PENDING_AUTO_HIDE.store(pending, Ordering::Release);
+            pending
+        }
+        Ok(None) => CACHED_PENDING_AUTO_HIDE.load(Ordering::Acquire),
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            CACHED_PENDING_AUTO_HIDE.load(Ordering::Acquire)
+        }
+    }
 }
 
 fn wake_ui() {
@@ -1067,28 +1155,69 @@ fn wake_ui() {
 }
 
 pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
-    RUNTIME.lock().map(|g| g.queue.clone()).unwrap_or_default()
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
+        return read_cached_queue();
+    }
+    match RUNTIME.try_lock_tracked("web_am_player::get_queue_tracks") {
+        Ok(Some(g)) => {
+            let q = g.queue.clone();
+            drop(g);
+            update_cached_queue(&q);
+            q
+        }
+        Ok(None) => read_cached_queue(),
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            read_cached_queue()
+        }
+    }
 }
 
 pub fn get_playback_state() -> SmtcState {
-    RUNTIME
-        .lock()
-        .map(|g| g.last_state.clone())
-        .unwrap_or_default()
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
+        return read_cached_state();
+    }
+    match RUNTIME.try_lock_tracked("web_am_player::get_playback_state") {
+        Ok(Some(g)) => {
+            let st = g.last_state.clone();
+            drop(g);
+            update_cached_state(&st);
+            st
+        }
+        Ok(None) => read_cached_state(),
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            read_cached_state()
+        }
+    }
 }
 
 pub fn take_captured_user_token() -> Option<String> {
-    RUNTIME
-        .lock()
-        .ok()
-        .and_then(|mut g| g.captured_user_token.take())
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
+        return None;
+    }
+    match RUNTIME.try_lock_tracked("web_am_player::take_captured_user_token") {
+        Ok(Some(mut g)) => g.captured_user_token.take(),
+        Ok(None) => None,
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            None
+        }
+    }
 }
 
 pub fn take_auto_hidden_notice() -> Option<String> {
-    RUNTIME
-        .lock()
-        .ok()
-        .and_then(|mut g| g.auto_hidden_notice.take())
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
+        return None;
+    }
+    match RUNTIME.try_lock_tracked("web_am_player::take_auto_hidden_notice") {
+        Ok(Some(mut g)) => g.auto_hidden_notice.take(),
+        Ok(None) => None,
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            None
+        }
+    }
 }
 
 fn build_status_from_runtime(g: &WebAmRuntime) -> WebAmStatus {
@@ -1163,25 +1292,50 @@ pub fn status_eq(a: &WebAmStatus, b: &WebAmStatus) -> bool {
 }
 
 pub fn get_status() -> WebAmStatus {
-    let Ok(g) = RUNTIME.lock() else {
-        return WebAmStatus::default();
-    };
-    build_status_from_runtime(&g)
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
+        return read_cached_status();
+    }
+    match RUNTIME.try_lock_tracked("web_am_player::get_status") {
+        Ok(Some(g)) => {
+            let st = build_status_from_runtime(&g);
+            drop(g);
+            update_cached_status(&st);
+            st
+        }
+        Ok(None) => read_cached_status(),
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            read_cached_status()
+        }
+    }
 }
 
 /// Returns `Some(WebAmStatus)` ONLY when at least one status field changed since the last
 /// emitted snapshot, eliminating redundant `AsyncMsg::WebAmStatusUpdated` spam every 360ms.
 pub fn take_status_if_changed() -> Option<WebAmStatus> {
-    let Ok(mut g) = RUNTIME.lock() else {
-        return None;
-    };
-    let st = build_status_from_runtime(&g);
-    let fp = status_fingerprint(&st);
-    if g.last_emitted_status_fp.as_ref() == Some(&fp) {
+    if RUNTIME_POISON_REPORTED.load(Ordering::Acquire) {
         return None;
     }
-    g.last_emitted_status_fp = Some(fp);
-    Some(st)
+    match RUNTIME.try_lock_tracked("web_am_player::take_status_if_changed") {
+        Ok(Some(mut g)) => {
+            let st = build_status_from_runtime(&g);
+            let fp = status_fingerprint(&st);
+            let changed = if g.last_emitted_status_fp.as_ref() == Some(&fp) {
+                None
+            } else {
+                g.last_emitted_status_fp = Some(fp);
+                Some(st.clone())
+            };
+            drop(g);
+            update_cached_status(&st);
+            changed
+        }
+        Ok(None) => None,
+        Err(fault) => {
+            note_runtime_try_lock_fault(fault);
+            None
+        }
+    }
 }
 
 fn find_chromium_browser() -> Option<PathBuf> {
@@ -1264,7 +1418,7 @@ struct StartingGuard;
 
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = RUNTIME.lock() {
+        if let Ok(mut g) = RUNTIME.recover_poisoned_and_log("web_am_player::StartingGuard::drop") {
             g.starting_in_progress = false;
         }
     }
@@ -1341,8 +1495,8 @@ async fn stop_running_locked() {
         let mut sess_guard = CDP_SESSION.lock().await;
         *sess_guard = None;
     }
-    let (port, last_ws, child_opt, root_pid) = {
-        let Ok(mut g) = RUNTIME.lock() else {
+    let (port, last_ws, child_opt, root_pid, st_snap) = {
+        let Ok(mut g) = RUNTIME.recover_poisoned_and_log("web_am_player::stop_running_locked") else {
             return;
         };
         let p = g.cdp_port;
@@ -1354,8 +1508,11 @@ async fn stop_running_locked() {
         g.authorized_since = None;
         g.last_error = None;
         WEB_AM_ACTIVE.store(false, Ordering::Release);
-        (p, ws, g.child.take(), pid)
+        CACHED_PENDING_AUTO_HIDE.store(false, Ordering::Release);
+        let st_snap = build_status_from_runtime(&g);
+        (p, ws, g.child.take(), pid, st_snap)
     };
+    update_cached_status(&st_snap);
     if port != 0 || child_opt.is_some() || root_pid.is_some() {
         let _ = tokio::task::spawn_blocking(move || {
             close_child_gracefully_blocking(port, last_ws, child_opt, root_pid);
@@ -1447,7 +1604,10 @@ async fn refresh_relaunched_browser_pid_if_needed(
 ) -> Result<(), String> {
     let mut needs_lookup = force_lookup;
     if !needs_lookup {
-        if let Ok(mut g) = RUNTIME.lock() {
+        if let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::refresh_relaunched_browser_pid_if_needed.check",
+        ) {
             if g.cdp_port == port {
                 if let Some(ref mut ch) = g.child {
                     if ch.try_wait().ok().flatten().is_some() {
@@ -1479,7 +1639,10 @@ async fn refresh_relaunched_browser_pid_if_needed(
     if let Some(real_pid) = live_pid {
         assign_pid_to_job_object(real_pid);
     }
-    if let Ok(mut g) = RUNTIME.lock() {
+    if let Ok(mut g) = RUNTIME.lock_timeout(
+        RUNTIME_LOCK_TIMEOUT,
+        "web_am_player::refresh_relaunched_browser_pid_if_needed.store",
+    ) {
         if g.cdp_port == port {
             g.child = None;
             g.child_pid = live_pid;
@@ -1542,10 +1705,12 @@ async fn start_mode_locked(
 
         let is_visible = current_mode == WebAmLaunchMode::InteractiveWindow;
         let mut child_slot = Some(child);
-        let starting_guard = {
-            let mut g = RUNTIME.lock().map_err(|_| "mutex".to_string())?;
+        let (starting_guard, st_snap) = {
+            let mut g = RUNTIME
+                .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::start_mode_locked.install")
+                .map_err(|e| e.to_string())?;
             if lifecycle_cancelled(my_gen) {
-                None
+                (None, None)
             } else {
                 g.child = child_slot.take();
                 g.child_pid = Some(pid);
@@ -1561,9 +1726,13 @@ async fn start_mode_locked(
                 g.starting_in_progress = true;
                 g.last_error = None;
                 WEB_AM_ACTIVE.store(true, Ordering::Release);
-                Some(StartingGuard)
+                CACHED_PENDING_AUTO_HIDE.store(g.auto_hide_on_auth, Ordering::Release);
+                (Some(StartingGuard), Some(build_status_from_runtime(&g)))
             }
         };
+        if let Some(st) = st_snap {
+            update_cached_status(&st);
+        }
         let Some(_starting_guard) = starting_guard else {
             if let Some(local_child) = child_slot {
                 terminate_uninstalled_child(local_child, pid, profile.clone()).await;
@@ -1591,7 +1760,10 @@ async fn start_mode_locked(
                 return Err(ENGINE_SHUTDOWN_ERR.to_string());
             }
             if child_exited_at.is_none() {
-                if let Ok(mut g) = RUNTIME.lock() {
+                if let Ok(mut g) = RUNTIME.lock_timeout(
+                    RUNTIME_LOCK_TIMEOUT,
+                    "web_am_player::start_mode_locked.try_wait",
+                ) {
                     if let Some(ref mut ch) = g.child {
                         if ch.try_wait().ok().flatten().is_some() {
                             g.child = None;
@@ -1624,7 +1796,7 @@ async fn start_mode_locked(
         }
 
         if current_mode == WebAmLaunchMode::FallbackHiddenWindow {
-            let _ = apply_win32_window_visibility(false);
+            let _ = apply_win32_window_visibility_async(false).await;
         }
 
         if !tab_ready {
@@ -1659,10 +1831,19 @@ async fn start_mode_locked(
                 return Err(ENGINE_SHUTDOWN_ERR.to_string());
             }
             if let Err(e) = boot_res {
-                if let Ok(mut g) = RUNTIME.lock() {
-                    if g.cdp_port == port {
-                        g.last_error = Some(e);
-                    }
+                let st_snap = RUNTIME
+                    .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::start_mode_locked.boot_err")
+                    .ok()
+                    .and_then(|mut g| {
+                        if g.cdp_port == port {
+                            g.last_error = Some(e);
+                            Some(build_status_from_runtime(&g))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(st) = st_snap {
+                    update_cached_status(&st);
                 }
             }
         }
@@ -1680,7 +1861,7 @@ async fn start_mode_locked(
                 return Err(ENGINE_SHUTDOWN_ERR.to_string());
             }
             if current_mode == WebAmLaunchMode::FallbackHiddenWindow && step % 4 == 0 {
-                let _ = apply_win32_window_visibility(false);
+                let _ = apply_win32_window_visibility_async(false).await;
             }
             let eval_res = cdp_eval_on_port(
                 port,
@@ -1737,7 +1918,10 @@ async fn start_mode_locked(
                         my_gen,
                         current_lifecycle_gen(),
                     ) {
-                        if let Ok(mut g) = RUNTIME.lock() {
+                        if let Ok(mut g) = RUNTIME.lock_timeout(
+                            RUNTIME_LOCK_TIMEOUT,
+                            "web_am_player::start_mode_locked.widevine_latch",
+                        ) {
                             if !lifecycle_cancelled(my_gen) {
                                 g.bg_widevine_failed = true;
                             }
@@ -1759,7 +1943,7 @@ async fn start_mode_locked(
             }
 
             if current_mode == WebAmLaunchMode::FallbackHiddenWindow {
-                let _ = apply_win32_window_visibility(false);
+                let _ = apply_win32_window_visibility_async(false).await;
             }
         }
 
@@ -1769,11 +1953,20 @@ async fn start_mode_locked(
         }
 
         if musickit_ready {
-            if let Ok(mut g) = RUNTIME.lock() {
-                if g.cdp_port == port {
-                    g.ready = true;
-                    g.last_error = None;
-                }
+            let st_snap = RUNTIME
+                .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::start_mode_locked.ready")
+                .ok()
+                .and_then(|mut g| {
+                    if g.cdp_port == port {
+                        g.ready = true;
+                        g.last_error = None;
+                        Some(build_status_from_runtime(&g))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(st) = st_snap {
+                update_cached_status(&st);
             }
         }
 
@@ -1799,7 +1992,13 @@ async fn resume_playback_snapshot_on_port(
     let (ids, target_idx, clear_stale_queue) =
         build_resume_queue_plan(&snap.queue, snap.queue_index, target_adam);
 
-    if let Ok(mut g) = RUNTIME.lock() {
+    let updated_queue = {
+        let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::resume_playback_snapshot_on_port",
+        ) else {
+            return;
+        };
         if g.cdp_port != port || lifecycle_cancelled(expected_gen) {
             return;
         }
@@ -1810,7 +2009,9 @@ async fn resume_playback_snapshot_on_port(
             g.queue = snap.queue;
             g.queue_index = target_idx;
         }
-    }
+        g.queue.clone()
+    };
+    update_cached_queue(&updated_queue);
 
     if !snap.was_playing || ids.is_empty() {
         return;
@@ -1855,7 +2056,9 @@ pub async fn ensure_started(storefront: &str, show_window: bool) -> Result<u16, 
     let sf = normalize_storefront(storefront);
 
     let (existing_port, current_mode, fallback_latched) = {
-        let mut g = RUNTIME.lock().map_err(|_| "mutex".to_string())?;
+        let mut g = RUNTIME
+            .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::ensure_started")
+            .map_err(|e| e.to_string())?;
         reap_exited_child_in_runtime(&mut g);
         (g.cdp_port, g.launch_mode, g.bg_widevine_failed)
     };
@@ -1869,7 +2072,7 @@ pub async fn ensure_started(storefront: &str, show_window: bool) -> Result<u16, 
             return start_mode_locked(&sf, WebAmLaunchMode::InteractiveWindow, false, my_gen).await;
         }
         if show_window {
-            let _ = apply_win32_window_visibility(true);
+            let _ = apply_win32_window_visibility_async(true).await;
         }
         return Ok(existing_port);
     }
@@ -1904,7 +2107,9 @@ pub async fn start_interactive_login(
     let sf = normalize_storefront(storefront);
 
     let (existing_port, current_mode) = {
-        let mut g = RUNTIME.lock().map_err(|_| "mutex".to_string())?;
+        let mut g = RUNTIME
+            .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::start_interactive_login")
+            .map_err(|e| e.to_string())?;
         reap_exited_child_in_runtime(&mut g);
         (g.cdp_port, g.launch_mode)
     };
@@ -1916,11 +2121,15 @@ pub async fn start_interactive_login(
         if lifecycle_cancelled(my_gen) {
             return Err(ENGINE_SHUTDOWN_ERR.to_string());
         }
-        if let Ok(mut g) = RUNTIME.lock() {
+        if let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::start_interactive_login.arm",
+        ) {
             g.auto_hide_on_auth = auto_hide_on_auth;
             g.authorized_since = None;
+            CACHED_PENDING_AUTO_HIDE.store(auto_hide_on_auth, Ordering::Release);
         }
-        let _ = apply_win32_window_visibility(true);
+        let _ = apply_win32_window_visibility_async(true).await;
         let _ = poll_playback_state_core(false).await;
         wake_ui();
         return Ok(existing_port);
@@ -1955,10 +2164,15 @@ pub async fn set_window_visible_async(visible: bool) -> Result<(), String> {
     let my_gen = current_lifecycle_gen();
 
     let (mode, sf, fallback_latched, snapshot) = {
-        let mut g = RUNTIME.lock().map_err(|_| "mutex".to_string())?;
+        let mut g = RUNTIME
+            .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::set_window_visible_async")
+            .map_err(|e| e.to_string())?;
         reap_exited_child_in_runtime(&mut g);
         if g.cdp_port == 0 {
             g.window_visible = visible;
+            let st_snap = build_status_from_runtime(&g);
+            drop(g);
+            update_cached_status(&st_snap);
             wake_ui();
             return Ok(());
         }
@@ -1988,19 +2202,33 @@ pub async fn set_window_visible_async(visible: bool) -> Result<(), String> {
 
     match mode {
         WebAmLaunchMode::BackgroundZeroRender => {
-            if let Ok(mut g) = RUNTIME.lock() {
-                g.window_visible = false;
+            let st_snap = RUNTIME
+                .lock_timeout(
+                    RUNTIME_LOCK_TIMEOUT,
+                    "web_am_player::set_window_visible_async.bg",
+                )
+                .ok()
+                .map(|mut g| {
+                    g.window_visible = false;
+                    build_status_from_runtime(&g)
+                });
+            if let Some(st) = st_snap {
+                update_cached_status(&st);
             }
             wake_ui();
             Ok(())
         }
         WebAmLaunchMode::InteractiveWindow => {
             if visible {
-                if let Ok(mut g) = RUNTIME.lock() {
+                if let Ok(mut g) = RUNTIME.lock_timeout(
+                    RUNTIME_LOCK_TIMEOUT,
+                    "web_am_player::set_window_visible_async.show",
+                ) {
                     g.auto_hide_on_auth = false;
                     g.authorized_since = None;
+                    CACHED_PENDING_AUTO_HIDE.store(false, Ordering::Release);
                 }
-                let _ = apply_win32_window_visibility(true);
+                let _ = apply_win32_window_visibility_async(true).await;
                 return Ok(());
             }
             stop_running_locked().await;
@@ -2015,7 +2243,7 @@ pub async fn set_window_visible_async(visible: bool) -> Result<(), String> {
             Ok(())
         }
         WebAmLaunchMode::FallbackHiddenWindow => {
-            let _ = apply_win32_window_visibility(false);
+            let _ = apply_win32_window_visibility_async(false).await;
             Ok(())
         }
     }
@@ -2026,7 +2254,10 @@ async fn switch_to_background_zero_render_after_login_locked(my_gen: u64) {
         return;
     }
     let (sf, fallback_latched, should_proceed) = {
-        let mut g = match RUNTIME.lock() {
+        let mut g = match RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::switch_to_background_zero_render_after_login_locked.check",
+        ) {
             Ok(g) => g,
             Err(_) => return,
         };
@@ -2049,7 +2280,10 @@ async fn switch_to_background_zero_render_after_login_locked(my_gen: u64) {
     };
     if start_mode_locked(&sf, bg_mode, false, my_gen).await.is_ok() && !lifecycle_cancelled(my_gen)
     {
-        if let Ok(mut g) = RUNTIME.lock() {
+        if let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::switch_to_background_zero_render_after_login_locked.notice",
+        ) {
             g.auto_hidden_notice = Some(
                 "已检测到 Apple ID 登录成功，已自动切换至后台无窗零渲染音频引擎".to_string(),
             );
@@ -2062,14 +2296,21 @@ async fn switch_to_background_zero_render_after_login_locked(my_gen: u64) {
 /// Uses `CreateToolhelp32Snapshot` process-tree PIDs + `Chrome_WidgetWin_1` (NOT page title,
 /// which changes to song titles during playback), ignores IME overlays (`UAC_InputIndicator*`),
 /// and strips `WS_EX_APPWINDOW` / adds `WS_EX_TOOLWINDOW` when hiding so the taskbar stays clean.
+/// Uses strictly non-blocking cross-process Win32 calls (`SendMessageTimeoutW` with
+/// `SMTO_ABORTIFHUNG`, `ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`) so a hung Edge UI thread can
+/// never freeze AM-Light.
 fn apply_win32_window_visibility(visible: bool) -> bool {
-    let target_pid = {
-        let Ok(mut g) = RUNTIME.lock() else {
+    let (target_pid, st_snap) = {
+        let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::apply_win32_window_visibility",
+        ) else {
             return false;
         };
         g.window_visible = visible;
-        g.child_pid
+        (g.child_pid, build_status_from_runtime(&g))
     };
+    update_cached_status(&st_snap);
     let Some(root_pid) = target_pid else {
         wake_ui();
         return false;
@@ -2108,13 +2349,23 @@ fn apply_win32_window_visibility(visible: bool) -> bool {
             return windows::core::BOOL(1);
         }
 
-        // Skip owned helper popups and zero-title hidden message-only windows.
+        // Skip owned helper popups and zero-title / hung windows without blocking cross-process.
         if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
             if !owner.0.is_null() {
                 return windows::core::BOOL(1);
             }
         }
-        if GetWindowTextLengthW(hwnd) <= 0 {
+        let mut title_len: usize = 0;
+        let smt_ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXTLENGTH,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            150,
+            Some(&mut title_len),
+        );
+        if smt_ok.0 == 0 || title_len == 0 {
             return windows::core::BOOL(1);
         }
 
@@ -2135,17 +2386,17 @@ fn apply_win32_window_visibility(visible: bool) -> bool {
                     80,
                     980,
                     700,
-                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                    SWP_NOZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
                 );
             }
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         } else {
             let next_ex =
                 (ex_style | (WS_EX_TOOLWINDOW.0 as isize)) & !(WS_EX_APPWINDOW.0 as isize);
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
             if IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
             }
         }
         windows::core::BOOL(1)
@@ -2158,6 +2409,12 @@ fn apply_win32_window_visibility(visible: bool) -> bool {
     ctx.matched
 }
 
+async fn apply_win32_window_visibility_async(visible: bool) -> bool {
+    tokio::task::spawn_blocking(move || apply_win32_window_visibility(visible))
+        .await
+        .unwrap_or(false)
+}
+
 /// Shows or hides the spawned Edge Apple Music window synchronously (used for Win32 fallback windows
 /// and non-async callers).
 pub fn set_window_visible(visible: bool) {
@@ -2165,30 +2422,41 @@ pub fn set_window_visible(visible: bool) {
 }
 
 fn reset_runtime_for_shutdown() -> (u16, Option<String>, Option<Child>, Option<u32>) {
-    let Ok(mut g) = RUNTIME.lock() else {
+    let (p, ws, ch, pid, st_snap) = {
+        let Ok(mut g) =
+            RUNTIME.recover_poisoned_and_log("web_am_player::reset_runtime_for_shutdown")
+        else {
+            WEB_AM_ACTIVE.store(false, Ordering::Release);
+            CACHED_PENDING_AUTO_HIDE.store(false, Ordering::Release);
+            return (0, None, None, None);
+        };
+        g.ready = false;
+        g.starting_in_progress = false;
+        g.authorized = false;
+        g.window_visible = false;
+        g.launch_mode = WebAmLaunchMode::BackgroundZeroRender;
+        g.bg_widevine_failed = false;
+        g.auto_hide_on_auth = false;
+        g.authorized_since = None;
+        g.auto_hidden_notice = None;
+        g.last_state = SmtcState::default();
+        g.last_emitted_status_fp = None;
+        g.last_error = None;
+        g.queue.clear();
+        g.queue_index = 0;
+        let p = g.cdp_port;
+        let ws = g.last_ws_url.take();
+        let pid = g.child_pid.take();
+        g.cdp_port = 0;
         WEB_AM_ACTIVE.store(false, Ordering::Release);
-        return (0, None, None, None);
+        CACHED_PENDING_AUTO_HIDE.store(false, Ordering::Release);
+        let st_snap = build_status_from_runtime(&g);
+        (p, ws, g.child.take(), pid, st_snap)
     };
-    g.ready = false;
-    g.starting_in_progress = false;
-    g.authorized = false;
-    g.window_visible = false;
-    g.launch_mode = WebAmLaunchMode::BackgroundZeroRender;
-    g.bg_widevine_failed = false;
-    g.auto_hide_on_auth = false;
-    g.authorized_since = None;
-    g.auto_hidden_notice = None;
-    g.last_state = SmtcState::default();
-    g.last_emitted_status_fp = None;
-    g.last_error = None;
-    g.queue.clear();
-    g.queue_index = 0;
-    let p = g.cdp_port;
-    let ws = g.last_ws_url.take();
-    let pid = g.child_pid.take();
-    g.cdp_port = 0;
-    WEB_AM_ACTIVE.store(false, Ordering::Release);
-    (p, ws, g.child.take(), pid)
+    update_cached_state(&SmtcState::default());
+    update_cached_status(&st_snap);
+    update_cached_queue(&[]);
+    (p, ws, ch, pid)
 }
 
 /// Synchronous shutdown for `WM_DESTROY` exit path.
@@ -2317,7 +2585,8 @@ pub async fn play_tracks(
         return Err("网页版 MusicKit 仍在加载中，请稍候 2 秒重试".to_string());
     }
 
-    if let Ok(mut g) = RUNTIME.lock() {
+    update_cached_queue(&tracks);
+    if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::play_tracks") {
         g.queue = tracks;
         g.queue_index = idx;
     }
@@ -2376,7 +2645,8 @@ pub async fn play_container(
     if res.as_str() == Some("NO_MK") {
         return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
     }
-    if let Ok(mut g) = RUNTIME.lock() {
+    update_cached_queue(&[]);
+    if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::play_container") {
         g.queue.clear();
         g.queue_index = 0;
     }
@@ -2384,33 +2654,52 @@ pub async fn play_container(
     poll_playback_state_core(false).await.map(|(st, _)| st)
 }
 
+pub(crate) fn build_control_js(act: &str, value: Option<f64>) -> Result<String, String> {
+    if matches!(act, "seek" | "volume") && value.is_some_and(|v| !v.is_finite()) {
+        return Err("无效的数值参数".to_string());
+    }
+    let js = match act {
+        "play" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.play(); return 'ok'; })()".to_string(),
+        "pause" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (mk.playbackState === 2) await mk.pause(); return 'ok'; })()".to_string(),
+        "toggle" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (mk.playbackState === 2) { await mk.pause(); } else { if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.play(); } return 'ok'; })()".to_string(),
+        "next" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.skipToNextItem(); return 'ok'; })()".to_string(),
+        "prev" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.skipToPreviousItem(); return 'ok'; })()".to_string(),
+        "seek" => {
+            let s = value.unwrap_or(0.0).max(0.0);
+            format!("(async () => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.seekToTime({s:.3}); return 'ok'; }})()")
+        }
+        "volume" => {
+            let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
+            format!("(() => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; mk.volume = {v:.3}; return 'ok'; }})()")
+        }
+        _ => "(() => 'ok')()".to_string(),
+    };
+    Ok(js)
+}
+
 pub async fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
+    let act = action.trim().to_ascii_lowercase();
+    if matches!(act.as_str(), "seek" | "volume") && value.is_some_and(|v| !v.is_finite()) {
+        return Err("无效的数值参数".to_string());
+    }
     let port = {
-        let g = RUNTIME.lock().map_err(|_| "mutex".to_string())?;
+        let g = RUNTIME
+            .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::control")
+            .map_err(|e| e.to_string())?;
         g.cdp_port
     };
     if port == 0 {
         return Err("网页 Apple Music 引擎尚未启动".to_string());
     }
-    let act = action.trim().to_ascii_lowercase();
-    let js = match act.as_str() {
-        "play" => "(async () => { const mk = MusicKit.getInstance(); await mk.play(); return 'ok'; })()".to_string(),
-        "pause" => "(async () => { const mk = MusicKit.getInstance(); await mk.pause(); return 'ok'; })()".to_string(),
-        "toggle" => "(async () => { const mk = MusicKit.getInstance(); if (mk.playbackState === 2) await mk.pause(); else await mk.play(); return 'ok'; })()".to_string(),
-        "next" => "(async () => { const mk = MusicKit.getInstance(); await mk.skipToNextItem(); return 'ok'; })()".to_string(),
-        "prev" => "(async () => { const mk = MusicKit.getInstance(); await mk.skipToPreviousItem(); return 'ok'; })()".to_string(),
-        "seek" => {
-            let s = value.unwrap_or(0.0).max(0.0);
-            format!("(async () => {{ const mk = MusicKit.getInstance(); await mk.seekToTime({s:.3}); return 'ok'; }})()")
-        }
-        "volume" => {
-            let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
-            set_saved_volume(v);
-            format!("(() => {{ const mk = MusicKit.getInstance(); mk.volume = {v:.3}; return 'ok'; }})()")
-        }
-        _ => "(() => 'ok')()".to_string(),
-    };
-    let _ = cdp_eval_on_port(port, &js, act != "volume").await?;
+    if act == "volume" {
+        let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
+        set_saved_volume(v);
+    }
+    let js = build_control_js(&act, value)?;
+    let res = cdp_eval_on_port(port, &js, act != "volume").await?;
+    if res.as_str() == Some("NO_MK") {
+        return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
+    }
     poll_playback_state_core(false).await.map(|(st, _)| st)
 }
 
@@ -2422,7 +2711,10 @@ pub async fn poll_playback_state() -> Result<SmtcState, String> {
     let (st, trigger_auto_switch) = poll_playback_state_core(true).await?;
     if trigger_auto_switch && !lifecycle_cancelled(my_gen) {
         let should_switch = {
-            let Ok(mut g) = RUNTIME.lock() else {
+            let Ok(mut g) = RUNTIME.lock_timeout(
+                RUNTIME_LOCK_TIMEOUT,
+                "web_am_player::poll_playback_state.auto_switch",
+            ) else {
                 return Ok(st);
             };
             reap_exited_child_in_runtime(&mut g);
@@ -2434,6 +2726,7 @@ pub async fn poll_playback_state() -> Result<SmtcState, String> {
             {
                 g.auto_hide_on_auth = false;
                 g.authorized_since = None;
+                CACHED_PENDING_AUTO_HIDE.store(false, Ordering::Release);
                 true
             } else {
                 false
@@ -2448,8 +2741,11 @@ pub async fn poll_playback_state() -> Result<SmtcState, String> {
 
 async fn poll_playback_state_core(allow_auto_hide: bool) -> Result<(SmtcState, bool), String> {
     let port = {
-        let Ok(mut g) = RUNTIME.lock() else {
-            return Ok((SmtcState::default(), false));
+        let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::poll_playback_state_core.port",
+        ) else {
+            return Ok((read_cached_state(), false));
         };
         reap_exited_child_in_runtime(&mut g);
         g.cdp_port
@@ -2485,10 +2781,22 @@ async fn poll_playback_state_core(allow_auto_hide: bool) -> Result<(SmtcState, b
     let val = match cdp_eval_on_port(port, js, false).await {
         Ok(v) => v,
         Err(e) => {
-            if let Ok(mut g) = RUNTIME.lock() {
-                if g.cdp_port == port {
-                    g.last_error = Some(e.clone());
-                }
+            let st_snap = RUNTIME
+                .lock_timeout(
+                    RUNTIME_LOCK_TIMEOUT,
+                    "web_am_player::poll_playback_state_core.err",
+                )
+                .ok()
+                .and_then(|mut g| {
+                    if g.cdp_port == port {
+                        g.last_error = Some(e.clone());
+                        Some(build_status_from_runtime(&g))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(st) = st_snap {
+                update_cached_status(&st);
             }
             return Err(e);
         }
@@ -2596,39 +2904,51 @@ async fn poll_playback_state_core(allow_auto_hide: bool) -> Result<(SmtcState, b
     };
 
     let mut trigger_auto_switch = false;
-    if let Ok(mut g) = RUNTIME.lock() {
-        if g.cdp_port != port {
-            return Ok((st, false));
-        }
-        g.ready = true;
-        g.authorized = authorized;
-        if !sf.is_empty() {
-            g.storefront = sf;
-        }
-        if !utok.is_empty() && utok.len() > 40 {
-            g.captured_user_token = Some(utok);
-        }
-        if g.launch_mode == WebAmLaunchMode::InteractiveWindow && authorized {
-            if g.authorized_since.is_none() {
-                g.authorized_since = Some(Instant::now());
+    let st_snap = {
+        if let Ok(mut g) = RUNTIME.lock_timeout(
+            RUNTIME_LOCK_TIMEOUT,
+            "web_am_player::poll_playback_state_core.update",
+        ) {
+            if g.cdp_port != port {
+                return Ok((st, false));
             }
+            g.ready = true;
+            g.authorized = authorized;
+            if !sf.is_empty() {
+                g.storefront = sf;
+            }
+            if !utok.is_empty() && utok.len() > 40 {
+                g.captured_user_token = Some(utok);
+            }
+            if g.launch_mode == WebAmLaunchMode::InteractiveWindow && authorized {
+                if g.authorized_since.is_none() {
+                    g.authorized_since = Some(Instant::now());
+                }
+            } else {
+                g.authorized_since = None;
+            }
+            if allow_auto_hide
+                && should_auto_switch_after_login(
+                    g.launch_mode,
+                    g.auto_hide_on_auth,
+                    authorized,
+                    g.authorized_since.map(|t| t.elapsed()),
+                    state_num == 2,
+                )
+            {
+                trigger_auto_switch = true;
+            }
+            g.last_state = st.clone();
+            g.last_error = None;
+            g.last_poll = Instant::now();
+            Some(build_status_from_runtime(&g))
         } else {
-            g.authorized_since = None;
+            None
         }
-        if allow_auto_hide
-            && should_auto_switch_after_login(
-                g.launch_mode,
-                g.auto_hide_on_auth,
-                authorized,
-                g.authorized_since.map(|t| t.elapsed()),
-                state_num == 2,
-            )
-        {
-            trigger_auto_switch = true;
-        }
-        g.last_state = st.clone();
-        g.last_error = None;
-        g.last_poll = Instant::now();
+    };
+    update_cached_state(&st);
+    if let Some(status_snap) = st_snap {
+        update_cached_status(&status_snap);
     }
 
     Ok((st, trigger_auto_switch))
@@ -2668,9 +2988,9 @@ impl CdpSession {
         let req = format!(
             "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
-        stream
-            .write_all(req.as_bytes())
+        tokio::time::timeout(CDP_WRITE_TIMEOUT, stream.write_all(req.as_bytes()))
             .await
+            .map_err(|_| CDP_WRITE_TIMEOUT_ERR.to_string())?
             .map_err(|e| format!("CDP 握手发送失败: {e}"))?;
 
         let (read_half, writer) = stream.into_split();
@@ -2722,7 +3042,12 @@ impl CdpSession {
         })
         .to_string();
 
-        ws_write_frame(&mut self.writer, 0x81, msg.as_bytes()).await?;
+        tokio::time::timeout(
+            CDP_WRITE_TIMEOUT,
+            ws_write_frame(&mut self.writer, 0x81, msg.as_bytes()),
+        )
+        .await
+        .map_err(|_| CDP_WRITE_TIMEOUT_ERR.to_string())??;
 
         let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
         loop {
@@ -2788,8 +3113,11 @@ async fn cdp_call_on_port(
             match sess.call_method(method, params.clone(), timeout_sec).await {
                 Ok(v) => return Ok(v),
                 Err(e) if e.starts_with("CDP 方法错误(") => return Err(e),
-                Err(_) => {
+                Err(e) => {
                     *guard = None;
+                    if e == CDP_WRITE_TIMEOUT_ERR {
+                        return Err(e);
+                    }
                 }
             }
         } else {
@@ -2798,7 +3126,8 @@ async fn cdp_call_on_port(
     }
 
     let ws_url = find_am_tab_ws_url(port).await?;
-    if let Ok(mut g) = RUNTIME.lock() {
+    if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::cdp_call_on_port")
+    {
         g.last_ws_url = Some(ws_url.clone());
     }
     let mut sess = CdpSession::connect(port, ws_url).await?;
@@ -2810,6 +3139,8 @@ async fn cdp_call_on_port(
         Err(e) => {
             if e.starts_with("CDP 方法错误(") {
                 *guard = Some(sess);
+            } else {
+                *guard = None;
             }
             Err(e)
         }
@@ -2829,8 +3160,11 @@ async fn cdp_eval_on_port(
             match sess.eval(expression, await_promise).await {
                 Ok(v) => return Ok(v),
                 Err(e) if e.starts_with("MusicKit 异常:") => return Err(e),
-                Err(_) => {
+                Err(e) => {
                     *guard = None;
+                    if e == CDP_WRITE_TIMEOUT_ERR {
+                        return Err(e);
+                    }
                 }
             }
         } else {
@@ -2839,7 +3173,8 @@ async fn cdp_eval_on_port(
     }
 
     let ws_url = find_am_tab_ws_url(port).await?;
-    if let Ok(mut g) = RUNTIME.lock() {
+    if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::cdp_eval_on_port")
+    {
         g.last_ws_url = Some(ws_url.clone());
     }
     let mut sess = CdpSession::connect(port, ws_url).await?;
@@ -2851,6 +3186,8 @@ async fn cdp_eval_on_port(
         Err(e) => {
             if e.starts_with("MusicKit 异常:") {
                 *guard = Some(sess);
+            } else {
+                *guard = None;
             }
             Err(e)
         }
@@ -2870,8 +3207,11 @@ pub async fn cdp_eval_reused_url(
             match sess.eval(expression, await_promise).await {
                 Ok(v) => return Ok(v),
                 Err(e) if e.starts_with("MusicKit 异常:") => return Err(e),
-                Err(_) => {
+                Err(e) => {
                     *guard = None;
+                    if e == CDP_WRITE_TIMEOUT_ERR {
+                        return Err(e);
+                    }
                 }
             }
         } else {
@@ -2888,6 +3228,8 @@ pub async fn cdp_eval_reused_url(
         Err(e) => {
             if e.starts_with("MusicKit 异常:") {
                 *guard = Some(sess);
+            } else {
+                *guard = None;
             }
             Err(e)
         }
@@ -2915,16 +3257,25 @@ fn build_masked_ws_frame(first_byte: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+async fn ws_write_frame_with_timeout<W: AsyncWriteExt + Unpin>(
+    stream: &mut W,
+    first_byte: u8,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    let frame = build_masked_ws_frame(first_byte, payload);
+    tokio::time::timeout(timeout, stream.write_all(&frame))
+        .await
+        .map_err(|_| CDP_WRITE_TIMEOUT_ERR.to_string())?
+        .map_err(|e| format!("CDP 发送失败: {e}"))
+}
+
 async fn ws_write_frame<W: AsyncWriteExt + Unpin>(
     stream: &mut W,
     first_byte: u8,
     payload: &[u8],
 ) -> Result<(), String> {
-    let frame = build_masked_ws_frame(first_byte, payload);
-    stream
-        .write_all(&frame)
-        .await
-        .map_err(|e| format!("CDP 发送失败: {e}"))
+    ws_write_frame_with_timeout(stream, first_byte, payload, CDP_WRITE_TIMEOUT).await
 }
 
 async fn ws_read_text_with_pong<R, W>(reader: &mut R, writer: &mut W) -> Result<String, String>
@@ -2981,7 +3332,7 @@ where
             0x8 => return Err("CDP 连接已关闭".to_string()),
             0x9 => {
                 // RFC 6455 Ping -> reply with Pong so persistent connections stay alive
-                let _ = ws_write_frame(writer, 0x8A, &buf).await;
+                ws_write_frame(writer, 0x8A, &buf).await?;
                 continue;
             }
             0xA => continue, // Pong
@@ -3713,12 +4064,19 @@ mod tests {
         // Verify StartingGuard RAII drop always resets RUNTIME.starting_in_progress.
         {
             let _guard = {
-                let mut g = RUNTIME.lock().unwrap();
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::starting_guard.set")
+                    .unwrap();
                 g.starting_in_progress = true;
                 StartingGuard
             };
         }
-        assert!(!RUNTIME.lock().unwrap().starting_in_progress);
+        assert!(
+            !RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::starting_guard.check")
+                .unwrap()
+                .starting_in_progress
+        );
 
         WEB_AM_ACTIVE.store(prev_active, Ordering::Release);
     }
@@ -3776,7 +4134,9 @@ mod tests {
         rt.block_on(async {
             let guard = LIFECYCLE_LOCK.lock().await;
             {
-                let mut g = RUNTIME.lock().unwrap();
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::poll_skip.setup")
+                    .unwrap();
                 g.cdp_port = 1; // intentionally invalid unbound port: must NOT be probed!
                 g.launch_mode = WebAmLaunchMode::InteractiveWindow;
                 g.auto_hide_on_auth = true;
@@ -3792,7 +4152,9 @@ mod tests {
             let res = poll_playback_state().await.expect("must not hit unbound port");
             assert_eq!(res.title, "Cached Track");
             {
-                let mut g = RUNTIME.lock().unwrap();
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::poll_skip.verify")
+                    .unwrap();
                 assert!(
                     g.auto_hide_on_auth,
                     "auto_hide_on_auth must remain armed when LIFECYCLE_LOCK is busy"
@@ -3808,6 +4170,158 @@ mod tests {
                 g.last_state = SmtcState::default();
             }
             drop(guard);
+        });
+    }
+
+    #[test]
+    fn control_js_guards_null_musickit_and_empty_queue() {
+        for act in ["play", "pause", "toggle", "next", "prev", "seek", "volume"] {
+            let js = build_control_js(act, Some(0.5)).expect("valid finite control js");
+            assert!(
+                js.contains("window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance()"),
+                "action '{act}' must safely null-check MusicKit.getInstance()"
+            );
+            assert!(
+                js.contains("return 'NO_MK'"),
+                "action '{act}' must return 'NO_MK' when MusicKit is unavailable"
+            );
+        }
+        for queue_act in ["play", "next", "prev", "toggle", "seek"] {
+            let js = build_control_js(queue_act, Some(12.0)).expect("valid queue control js");
+            assert!(
+                js.contains("if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'"),
+                "action '{queue_act}' must guard empty MusicKit queue to avoid 8s promise hangs"
+            );
+        }
+    }
+
+    #[test]
+    fn control_rejects_non_finite_seek_and_volume_without_mutating_saved_volume() {
+        let prev_vol = get_saved_volume();
+        set_saved_volume(0.42);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        for act in ["seek", "volume"] {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let js_err = build_control_js(act, Some(bad))
+                    .expect_err("build_control_js must reject non-finite values");
+                assert_eq!(js_err, "无效的数值参数");
+
+                let ctrl_err = rt
+                    .block_on(control(act, Some(bad)))
+                    .expect_err("control must reject non-finite values");
+                assert_eq!(ctrl_err, "无效的数值参数");
+            }
+        }
+        assert!(
+            (get_saved_volume() - 0.42).abs() < 1e-5,
+            "saved volume must not be mutated when non-finite value is rejected"
+        );
+        set_saved_volume(prev_vol);
+    }
+
+    #[test]
+    fn hot_ui_reads_use_try_lock_with_cached_fallback_without_blocking() {
+        let seeded_state = SmtcState {
+            title: "Fallback Song".to_string(),
+            status: "Playing".to_string(),
+            ..SmtcState::default()
+        };
+        let seeded_track = make_test_track("1440857781", None);
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::hot_reads.seed")
+                .unwrap();
+            g.last_state = seeded_state.clone();
+            g.queue = vec![seeded_track.clone()];
+            g.cdp_port = 9222;
+            g.ready = true;
+            g.launch_mode = WebAmLaunchMode::InteractiveWindow;
+            g.auto_hide_on_auth = true;
+        }
+        // Populate snapshot caches via uncontended hot reads
+        assert_eq!(get_playback_state().title, "Fallback Song");
+        assert_eq!(get_queue_tracks().len(), 1);
+        assert!(get_status().running);
+        assert!(has_pending_login_auto_hide());
+
+        // Hold RUNTIME on another thread and verify hot UI reads return immediately from cache!
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let holder = std::thread::spawn(move || {
+            let _g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::hot_reads.holder")
+                .unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        assert_eq!(get_playback_state().title, "Fallback Song");
+        assert_eq!(get_queue_tracks().len(), 1);
+        assert!(get_status().running);
+        assert!(take_status_if_changed().is_none());
+        assert!(has_pending_login_auto_hide());
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "UI hot reads must never block while RUNTIME is contended"
+        );
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        // Clean up test state
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::hot_reads.cleanup")
+                .unwrap();
+            *g = WebAmRuntime::default();
+        }
+        update_cached_state(&SmtcState::default());
+        update_cached_status(&WebAmStatus::default());
+        update_cached_queue(&[]);
+        CACHED_PENDING_AUTO_HIDE.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn ws_write_frame_times_out_on_stalled_writer() {
+        struct PendingWriter;
+        impl tokio::io::AsyncWrite for PendingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let mut w = PendingWriter;
+            let err = ws_write_frame_with_timeout(&mut w, 0x81, b"ping", Duration::from_millis(60))
+                .await
+                .expect_err("stalled writer must time out");
+            assert_eq!(err, CDP_WRITE_TIMEOUT_ERR);
         });
     }
 }

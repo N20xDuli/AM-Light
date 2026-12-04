@@ -269,13 +269,82 @@ pub fn crash_log_path() -> Option<PathBuf> {
     Some(log_dir()?.join("crash_latest.log"))
 }
 
+pub fn hang_log_path() -> Option<PathBuf> {
+    Some(log_dir()?.join("hang_latest.log"))
+}
+
 pub fn refresh_crash_log_cache() -> bool {
-    let exists = crash_log_path()
+    let has_crash = crash_log_path()
         .and_then(|p| fs::metadata(p).ok())
         .is_some_and(|m| m.len() > 0);
+    let has_hang = hang_log_path()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.len() > 0);
+    let exists = has_crash || has_hang;
     HAS_CRASH_LOG_CACHE.store(exists, Ordering::Release);
     CRASH_LOG_CHECKED.store(true, Ordering::Release);
     exists
+}
+
+fn inspect_report_file(path: PathBuf, is_hang: bool) -> Option<(PathBuf, std::time::SystemTime, u64, bool)> {
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let mtime_secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((path, modified, mtime_secs, is_hang))
+}
+
+/// Inspects `dir` for `crash_latest.log` and `hang_latest.log`, returning
+/// `(path, unix_mtime_secs, is_hang)` for the newest non-empty report.
+pub fn latest_crash_or_hang_report_in(dir: &Path) -> Option<(PathBuf, u64, bool)> {
+    let crash = inspect_report_file(dir.join("crash_latest.log"), false);
+    let hang = inspect_report_file(dir.join("hang_latest.log"), true);
+    let chosen = match (crash, hang) {
+        (None, None) => return None,
+        (Some(c), None) => c,
+        (None, Some(h)) => h,
+        (Some(c), Some(h)) => {
+            if h.1 >= c.1 {
+                h
+            } else {
+                c
+            }
+        }
+    };
+    Some((chosen.0, chosen.2, chosen.3))
+}
+
+/// Returns `(path, unix_mtime_secs, is_hang)` for the newest non-empty crash or hang report
+/// in the active log directory.
+pub fn latest_crash_or_hang_report() -> Option<(PathBuf, u64, bool)> {
+    let dir = log_dir()?;
+    latest_crash_or_hang_report_in(&dir)
+}
+
+/// Returns `Some((path, unix_mtime_secs, is_hang))` when `dir` contains a crash or hang report
+/// newer than `last_seen_mtime_secs`.
+pub fn has_unseen_crash_or_hang_log_in(
+    dir: &Path,
+    last_seen_mtime_secs: u64,
+) -> Option<(PathBuf, u64, bool)> {
+    let (path, mtime, is_hang) = latest_crash_or_hang_report_in(dir)?;
+    if mtime > last_seen_mtime_secs {
+        Some((path, mtime, is_hang))
+    } else {
+        None
+    }
+}
+
+/// Returns `Some((path, unix_mtime_secs, is_hang))` when the active log directory contains a
+/// crash or hang report newer than `last_seen_mtime_secs`.
+pub fn has_unseen_crash_or_hang_log(last_seen_mtime_secs: u64) -> Option<(PathBuf, u64, bool)> {
+    let dir = log_dir()?;
+    has_unseen_crash_or_hang_log_in(&dir, last_seen_mtime_secs)
 }
 
 pub fn has_recent_crash_log() -> bool {
@@ -286,7 +355,7 @@ pub fn has_recent_crash_log() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn format_local_timestamp() -> String {
+pub(crate) fn format_local_timestamp() -> String {
     unsafe {
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let st = GetLocalTime();
@@ -298,7 +367,7 @@ fn format_local_timestamp() -> String {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn format_local_timestamp() -> String {
+pub(crate) fn format_local_timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -389,6 +458,71 @@ fn write_crash_report(report: &str) {
     }
 }
 
+/// Lock-free / `try_lock`-only hang report writer targeting `dir/hang_latest.log` (with `sync_all()`)
+/// and best-effort appending to `dir/amlight.log`. NEVER blocks on `LOG_SINK`.
+pub fn write_hang_report_to_dir(dir: &Path, report: &str) -> Option<PathBuf> {
+    let _ = fs::create_dir_all(dir);
+    let hang_p = dir.join("hang_latest.log");
+    let mut wrote_hang = false;
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&hang_p)
+    {
+        if f.write_all(report.as_bytes()).is_ok() {
+            let _ = f.flush();
+            let _ = f.sync_all();
+            wrote_hang = true;
+        }
+    }
+
+    let is_active_dir = log_dir().as_deref() == Some(dir);
+    if wrote_hang && is_active_dir {
+        HAS_CRASH_LOG_CACHE.store(true, Ordering::Release);
+        CRASH_LOG_CHECKED.store(true, Ordering::Release);
+    }
+
+    let log_p = dir.join("amlight.log");
+    if is_active_dir {
+        match LOG_SINK.try_lock() {
+            Ok(mut sink) => {
+                sink.write_bytes(&log_p, report.as_bytes(), true, true);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut sink = poisoned.into_inner();
+                sink.write_bytes(&log_p, report.as_bytes(), true, true);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Hung thread may be holding `LOG_SINK`; append directly without blocking.
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_p) {
+                    let _ = f.write_all(report.as_bytes());
+                    let _ = f.flush();
+                    let _ = f.sync_all();
+                }
+            }
+        }
+    } else if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_p) {
+        let _ = f.write_all(report.as_bytes());
+        let _ = f.flush();
+        let _ = f.sync_all();
+    }
+
+    if wrote_hang {
+        Some(hang_p)
+    } else {
+        None
+    }
+}
+
+/// Writes `%APPDATA%\AMLight\logs\hang_latest.log` (or the test sandbox equivalent) with `sync_all()`
+/// and best-effort appends to `amlight.log` via `LOG_SINK.try_lock()` so it NEVER blocks on a hung
+/// UI thread holding `LOG_SINK`.
+pub fn write_hang_report(report: &str) -> Option<PathBuf> {
+    let dir = log_dir()?;
+    write_hang_report_to_dir(&dir, report)
+}
+
 pub fn info(tag: &str, msg: &str) {
     let flush_on_lifecycle = matches!(tag, "boot" | "window" | "exit");
     append_line("INFO", tag, msg, flush_on_lifecycle, false);
@@ -399,13 +533,22 @@ pub fn warn(tag: &str, msg: &str) {
 }
 
 pub fn error(tag: &str, msg: &str) {
-    append_line("ERROR", tag, msg, true, true);
+    // Flush immediately for durability, but avoid `File::sync_all()` on non-crash errors
+    // so slow disks never stall `LOG_SINK` across UI/worker threads.
+    append_line("ERROR", tag, msg, true, false);
 }
 
 /// Flushes any buffered log lines held in the persistent `BufWriter<File>`.
 pub fn flush() {
     if let Ok(mut sink) = LOG_SINK.lock() {
         sink.flush_now(false);
+    }
+}
+
+/// Best-effort non-blocking flush for watchdog abort paths: NEVER blocks if `LOG_SINK` is held.
+pub fn try_flush_nonblocking(sync_disk: bool) {
+    if let Ok(mut sink) = LOG_SINK.try_lock() {
+        sink.flush_now(sync_disk);
     }
 }
 
@@ -579,4 +722,111 @@ pub fn open_logs_folder() -> Result<(), String> {
         let _ = ShellExecuteW(None, &op, &target, None, None, SW_SHOWNORMAL);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn make_temp_log_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "am_light_logger_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn write_hang_report_to_dir_writes_hang_and_appends_log_without_blocking() {
+        let dir = make_temp_log_dir("hang_write");
+        let sample = "=== AM LIGHT HANG REPORT ===\r\nStage: Render\r\n";
+
+        // Hold `LOG_SINK` across the call to verify `write_hang_report_to_dir` never blocks on it.
+        let _held_sink = LOG_SINK.lock().expect("lock LOG_SINK for non-blocking test");
+        let written = write_hang_report_to_dir(&dir, sample).expect("hang report path");
+        drop(_held_sink);
+
+        assert_eq!(written, dir.join("hang_latest.log"));
+        let hang_text = fs::read_to_string(&written).expect("read hang_latest.log");
+        assert_eq!(hang_text, sample);
+
+        let main_log = fs::read_to_string(dir.join("amlight.log")).expect("read amlight.log");
+        assert!(main_log.contains("Stage: Render"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_crash_or_hang_report_selects_newest_non_empty_file() {
+        let dir = make_temp_log_dir("latest_report");
+        assert!(latest_crash_or_hang_report_in(&dir).is_none());
+
+        // Empty files must be ignored.
+        fs::write(dir.join("crash_latest.log"), b"").expect("empty crash");
+        fs::write(dir.join("hang_latest.log"), b"").expect("empty hang");
+        assert!(latest_crash_or_hang_report_in(&dir).is_none());
+
+        let t_old = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let t_new = UNIX_EPOCH + Duration::from_secs(1_700_000_200);
+
+        let crash_p = dir.join("crash_latest.log");
+        let hang_p = dir.join("hang_latest.log");
+
+        // Crash only
+        {
+            let mut f = File::create(&crash_p).expect("create crash");
+            f.write_all(b"crash report").expect("write crash");
+            f.set_modified(t_old).expect("set crash mtime");
+        }
+        let (p, mtime, is_hang) =
+            latest_crash_or_hang_report_in(&dir).expect("crash report detected");
+        assert_eq!(p, crash_p);
+        assert_eq!(mtime, 1_700_000_100);
+        assert!(!is_hang);
+
+        // Newer hang beats older crash
+        {
+            let mut f = File::create(&hang_p).expect("create hang");
+            f.write_all(b"hang report").expect("write hang");
+            f.set_modified(t_new).expect("set hang mtime");
+        }
+        let (p, mtime, is_hang) =
+            latest_crash_or_hang_report_in(&dir).expect("newer hang detected");
+        assert_eq!(p, hang_p);
+        assert_eq!(mtime, 1_700_000_200);
+        assert!(is_hang);
+
+        // Unseen threshold gating
+        assert!(has_unseen_crash_or_hang_log_in(&dir, 1_700_000_199).is_some());
+        assert!(has_unseen_crash_or_hang_log_in(&dir, 1_700_000_200).is_none());
+        assert!(has_unseen_crash_or_hang_log_in(&dir, 1_700_000_250).is_none());
+
+        // Newer crash beats older hang
+        let t_newest = UNIX_EPOCH + Duration::from_secs(1_700_000_300);
+        {
+            let f = OpenOptions::new().write(true).open(&crash_p).expect("open crash");
+            f.set_modified(t_newest).expect("set newest crash mtime");
+        }
+        let (p, mtime, is_hang) =
+            latest_crash_or_hang_report_in(&dir).expect("newest crash detected");
+        assert_eq!(p, crash_p);
+        assert_eq!(mtime, 1_700_000_300);
+        assert!(!is_hang);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_blocking_try_flush_does_not_deadlock_when_log_sink_is_held() {
+        let _guard = LOG_SINK.lock().expect("lock LOG_SINK");
+        // Must return immediately without blocking.
+        try_flush_nonblocking(false);
+    }
 }

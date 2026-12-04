@@ -4,6 +4,7 @@ use crate::am_agent::AgentTrackInput;
 use crate::audio_viz::{self, StreamAudioSpecs, WM_APP_AUDIO_WAKE};
 use crate::backends::ResolvedAudioStream;
 use crate::smtc::SmtcState;
+use crate::sync_guard::{LockFault, TrackedMutex};
 use once_cell::sync::Lazy;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
@@ -167,34 +168,168 @@ fn stop_range_proxy_locked(g: &mut PlayerShared) -> Option<JoinHandle<()>> {
     g.proxy_join.take()
 }
 
-static PLAYER: Lazy<Mutex<PlayerShared>> = Lazy::new(|| Mutex::new(PlayerShared::default()));
+const PLAYER_LOCK_TIMEOUT: Duration = Duration::from_secs(4);
+const PLAYER_STOP_TIMEOUT: Duration = Duration::from_millis(400);
+const PLAYER_QUICK_LOCK_TIMEOUT: Duration = Duration::from_millis(150);
+
+struct UiPlaybackCache {
+    rev: u64,
+    state: SmtcState,
+}
+
+struct UiQueueCache {
+    rev: u64,
+    active: bool,
+    queue: Vec<AgentTrackInput>,
+    queue_index: usize,
+}
+
+static PLAYER: Lazy<TrackedMutex<PlayerShared>> =
+    Lazy::new(|| TrackedMutex::new("native_player::PLAYER", PlayerShared::default()));
 static PLAYER_WAKE: Lazy<(Mutex<(u64, usize)>, Condvar)> =
     Lazy::new(|| (Mutex::new((0, 0)), Condvar::new()));
+static PLAYER_WAKE_POISON_LOGGED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DOWNLOAD_ABORT: Lazy<Mutex<Option<(u64, tokio::task::AbortHandle)>>> =
     Lazy::new(|| Mutex::new(None));
 static ACTIVE_DOWNLOAD_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_ERROR: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+static SAVED_VOLUME_BITS: AtomicU64 = AtomicU64::new(0.85_f64.to_bits());
+static SNAPSHOT_REV: AtomicU64 = AtomicU64::new(0);
+static QUEUE_REV: AtomicU64 = AtomicU64::new(0);
+static LAST_UI_SNAPSHOT: Lazy<RwLock<UiPlaybackCache>> = Lazy::new(|| {
+    RwLock::new(UiPlaybackCache {
+        rev: 0,
+        state: SmtcState::default(),
+    })
+});
+static LAST_UI_QUEUE: Lazy<RwLock<UiQueueCache>> = Lazy::new(|| {
+    RwLock::new(UiQueueCache {
+        rev: 0,
+        active: false,
+        queue: Vec::new(),
+        queue_index: 0,
+    })
+});
+
+#[inline]
+fn next_snapshot_rev() -> u64 {
+    SNAPSHOT_REV.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+#[inline]
+fn next_queue_rev() -> u64 {
+    QUEUE_REV.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+fn snapshot_locked(g: &PlayerShared) -> SmtcState {
+    if !g.active || g.queue.is_empty() {
+        return SmtcState::default();
+    }
+    let idx = g.queue_index.min(g.queue.len() - 1);
+    let tr = &g.queue[idx];
+    let dur = if g.duration_sec > 0.5 {
+        g.duration_sec
+    } else {
+        tr.duration_sec
+    };
+    let pos = if g.switching_track {
+        0.0
+    } else if dur > 0.0 {
+        g.position_sec.clamp(0.0, dur)
+    } else {
+        g.position_sec.max(0.0)
+    };
+    SmtcState {
+        active: true,
+        app_id: format!("AMLight.{}", g.backend_tag),
+        title: tr.name.clone(),
+        artist: tr.artist_name.clone(),
+        album: tr.album_name.clone(),
+        status: if g.paused || g.switching_track {
+            "Paused".to_string()
+        } else {
+            "Playing".to_string()
+        },
+        position_sec: pos,
+        duration_sec: dur,
+        thumbnail_base64: None,
+        artwork_url: tr.artwork_url.clone(),
+        backend_mode: g.backend_tag.clone(),
+        audio_quality: g.audio_quality.clone(),
+        volume: Some(g.volume),
+        agent_pid: None,
+        adam_id: Some(tr.id.clone()),
+        stream_specs: g.stream_specs.clone(),
+        sampled_at: Some(g.last_updated),
+        timeline_updated_univ: 0,
+        position_is_calibrated: !g.switching_track,
+    }
+}
+
+fn snapshot_queue_locked(g: &PlayerShared) -> (bool, Vec<AgentTrackInput>, usize) {
+    (g.active, g.queue.clone(), g.queue_index)
+}
+
+fn publish_ui_snapshot(rev: u64, st: &SmtcState) {
+    let mut cache = LAST_UI_SNAPSHOT
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if rev >= cache.rev {
+        cache.rev = rev;
+        cache.state = st.clone();
+    }
+}
+
+fn publish_ui_queue(rev: u64, active: bool, queue: Vec<AgentTrackInput>, queue_index: usize) {
+    let mut cache = LAST_UI_QUEUE.write().unwrap_or_else(|e| e.into_inner());
+    if rev >= cache.rev {
+        cache.rev = rev;
+        cache.active = active;
+        cache.queue = queue;
+        cache.queue_index = queue_index;
+    }
+}
+
+fn read_cached_ui_snapshot() -> SmtcState {
+    LAST_UI_SNAPSHOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .state
+        .clone()
+}
+
+fn lock_player_wake() -> std::sync::MutexGuard<'static, (u64, usize)> {
+    PLAYER_WAKE.0.lock().unwrap_or_else(|e| {
+        if !PLAYER_WAKE_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+            crate::logger::error(
+                "native_player",
+                "PLAYER_WAKE mutex poisoned; recovering to avoid wakeup drop or busy spin",
+            );
+        }
+        e.into_inner()
+    })
+}
 
 fn notify_player_worker() {
-    let (lock, cvar) = &*PLAYER_WAKE;
-    if let Ok(mut g) = lock.lock() {
-        g.0 = g.0.wrapping_add(1);
-        let evt = g.1;
-        if evt != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(evt as *mut std::ffi::c_void));
-            }
+    let (_, cvar) = &*PLAYER_WAKE;
+    let mut g = lock_player_wake();
+    g.0 = g.0.wrapping_add(1);
+    let evt = g.1;
+    if evt != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(evt as *mut std::ffi::c_void));
         }
-        cvar.notify_all();
     }
+    cvar.notify_all();
 }
 
 fn cancel_active_stream_download_inner() -> u64 {
     let next_gen = ACTIVE_DOWNLOAD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut slot) = ACTIVE_DOWNLOAD_ABORT.lock() {
-        if let Some((_, handle)) = slot.take() {
-            handle.abort();
-        }
+    let mut slot = ACTIVE_DOWNLOAD_ABORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, handle)) = slot.take() {
+        handle.abort();
     }
     next_gen
 }
@@ -243,13 +378,27 @@ pub fn set_saved_volume(vol: f64) {
     } else {
         0.75
     };
-    if let Ok(mut g) = PLAYER.lock() {
+    SAVED_VOLUME_BITS.store(v.to_bits(), Ordering::Release);
+    let snap_update = if let Ok(mut g) =
+        PLAYER.lock_timeout(PLAYER_QUICK_LOCK_TIMEOUT, "native_player::set_saved_volume")
+    {
         g.volume = v;
+        Some((next_snapshot_rev(), snapshot_locked(&g)))
+    } else {
+        None
+    };
+    if let Some((rev, st)) = snap_update {
+        publish_ui_snapshot(rev, &st);
     }
 }
 
 pub fn get_saved_volume() -> f64 {
-    PLAYER.lock().map(|g| g.volume).unwrap_or(0.75)
+    if let Ok(Some(g)) = PLAYER.try_lock_tracked("native_player::get_saved_volume") {
+        let v = g.volume;
+        SAVED_VOLUME_BITS.store(v.to_bits(), Ordering::Release);
+        return v;
+    }
+    f64::from_bits(SAVED_VOLUME_BITS.load(Ordering::Acquire))
 }
 
 fn wake_ui() {
@@ -268,7 +417,7 @@ fn wake_ui() {
 }
 
 pub fn set_repeat(repeat: bool) {
-    if let Ok(mut g) = PLAYER.lock() {
+    if let Ok(mut g) = PLAYER.lock_timeout(PLAYER_QUICK_LOCK_TIMEOUT, "native_player::set_repeat") {
         g.repeat = repeat;
     }
 }
@@ -276,28 +425,41 @@ pub fn set_repeat(repeat: bool) {
 /// Arms or disarms "stop after current track" (Sleep Timer `EndOfTrack` mode) so natural EOF
 /// pauses cleanly at track end without firing `auto_advance_cb` into the next queued track.
 pub fn set_stop_after_current(enable: bool) {
-    if let Ok(mut g) = PLAYER.lock() {
+    if let Ok(mut g) = PLAYER.lock_timeout(
+        PLAYER_QUICK_LOCK_TIMEOUT,
+        "native_player::set_stop_after_current",
+    ) {
         g.stop_after_current = enable;
     }
 }
 
 pub fn set_auto_advance_callback(cb: AutoAdvanceCb) {
-    if let Ok(mut g) = PLAYER.lock() {
+    if let Ok(mut g) = PLAYER.lock_timeout(
+        PLAYER_QUICK_LOCK_TIMEOUT,
+        "native_player::set_auto_advance_callback",
+    ) {
         g.auto_advance_cb = Some(cb);
     }
 }
 
 pub fn set_auto_advance_gen_callback(cb: AutoAdvanceGenCb) {
-    if let Ok(mut g) = PLAYER.lock() {
+    if let Ok(mut g) = PLAYER.lock_timeout(
+        PLAYER_QUICK_LOCK_TIMEOUT,
+        "native_player::set_auto_advance_gen_callback",
+    ) {
         g.auto_advance_gen_cb = Some(cb);
     }
 }
 
 pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
-    PLAYER
-        .lock()
-        .map(|g| g.queue.clone())
-        .unwrap_or_default()
+    if let Ok(Some(g)) = PLAYER.try_lock_tracked("native_player::get_queue_tracks") {
+        return g.queue.clone();
+    }
+    LAST_UI_QUEUE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .clone()
 }
 
 fn queue_track_dedup_key(tr: &AgentTrackInput) -> Option<String> {
@@ -348,12 +510,25 @@ pub fn append_queue_tracks(new_tracks: Vec<AgentTrackInput>) -> usize {
     if new_tracks.is_empty() {
         return 0;
     }
-    let appended = {
-        let Ok(mut g) = PLAYER.lock() else {
+    let (appended, q_update) = {
+        let Ok(mut g) = PLAYER.lock_timeout(
+            PLAYER_QUICK_LOCK_TIMEOUT,
+            "native_player::append_queue_tracks",
+        ) else {
             return 0;
         };
-        append_queue_tracks_locked(&mut g, new_tracks)
+        let n = append_queue_tracks_locked(&mut g, new_tracks);
+        let q = if n > 0 {
+            let (active, tracks, idx) = snapshot_queue_locked(&g);
+            Some((next_queue_rev(), active, tracks, idx))
+        } else {
+            None
+        };
+        (n, q)
     };
+    if let Some((qrev, active, tracks, idx)) = q_update {
+        publish_ui_queue(qrev, active, tracks, idx);
+    }
     if appended > 0 {
         wake_ui();
     }
@@ -361,16 +536,23 @@ pub fn append_queue_tracks(new_tracks: Vec<AgentTrackInput>) -> usize {
 }
 
 /// Returns `(current_index, queue_len, track_ids)` for the active `native_player` queue.
+/// Never blocks the Win32 UI thread: uses `try_lock_tracked` with cached fallback.
 pub fn get_queue_progress() -> (usize, usize, Vec<String>) {
-    let Ok(g) = PLAYER.lock() else {
-        return (0, 0, Vec::new());
-    };
-    if !g.active || g.queue.is_empty() {
+    if let Ok(Some(g)) = PLAYER.try_lock_tracked("native_player::get_queue_progress") {
+        if !g.active || g.queue.is_empty() {
+            return (0, 0, Vec::new());
+        }
+        let idx = g.queue_index.min(g.queue.len().saturating_sub(1));
+        let ids = g.queue.iter().map(|t| t.id.clone()).collect();
+        return (idx, g.queue.len(), ids);
+    }
+    let cache = LAST_UI_QUEUE.read().unwrap_or_else(|e| e.into_inner());
+    if !cache.active || cache.queue.is_empty() {
         return (0, 0, Vec::new());
     }
-    let idx = g.queue_index.min(g.queue.len().saturating_sub(1));
-    let ids = g.queue.iter().map(|t| t.id.clone()).collect();
-    (idx, g.queue.len(), ids)
+    let idx = cache.queue_index.min(cache.queue.len().saturating_sub(1));
+    let ids = cache.queue.iter().map(|t| t.id.clone()).collect();
+    (idx, cache.queue.len(), ids)
 }
 
 /// Wakes any active native playback thread so it immediately observes `audio_viz` output-device changes.
@@ -381,42 +563,78 @@ pub fn notify_output_device_changed() {
 /// Inserts a track immediately after the currently playing track in the native playback queue
 /// ("下一首播放"). Returns `true` if inserted into an active queue; `false` if queue was empty.
 pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
-    let Ok(mut g) = PLAYER.lock() else {
-        return false;
+    let (inserted, did_modify, q_update) = {
+        let Ok(mut g) = PLAYER.lock_timeout(
+            PLAYER_QUICK_LOCK_TIMEOUT,
+            "native_player::insert_next_in_queue",
+        ) else {
+            return false;
+        };
+        if g.queue.is_empty() {
+            return false;
+        }
+        let insert_pos = (g.queue_index + 1).min(g.queue.len());
+        if g.queue
+            .get(insert_pos)
+            .is_some_and(|t| t.id == track.id && !t.id.is_empty())
+        {
+            (true, false, None)
+        } else {
+            g.queue.insert(insert_pos, track);
+            let (active, tracks, idx) = snapshot_queue_locked(&g);
+            (true, true, Some((next_queue_rev(), active, tracks, idx)))
+        }
     };
-    if g.queue.is_empty() {
-        return false;
+    if let Some((qrev, active, tracks, idx)) = q_update {
+        publish_ui_queue(qrev, active, tracks, idx);
     }
-    let insert_pos = (g.queue_index + 1).min(g.queue.len());
-    if g.queue.get(insert_pos).is_some_and(|t| t.id == track.id && !t.id.is_empty()) {
-        return true;
+    if did_modify {
+        wake_ui();
     }
-    g.queue.insert(insert_pos, track);
-    wake_ui();
-    true
+    inserted
 }
 
 /// Immediately silences any outgoing track, bumps `PLAY_SESSION_GEN`, and freezes playhead at `0.0s`
 /// while the incoming NetEase / QQ / Local / Bilibili track resolves & downloads, returning the new
 /// transition generation token for `start_playback_*_for_gen(..., Some(gen))`.
+/// Strictly non-blocking for the Win32 UI thread (`try_lock_tracked` only; the bumped
+/// `PLAY_SESSION_GEN` immediately stops any outgoing worker even if `PLAYER` is momentarily busy).
 pub fn begin_track_transition_gen() -> u64 {
     cancel_active_stream_download();
-    let (next_gen, prev_join, proxy_join) = if let Ok(mut g) = PLAYER.lock() {
-        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(flag) = g.worker_stop.take() {
-            flag.store(true, Ordering::Release);
-        }
-        let wj = g.worker_join.take();
-        let pj = stop_range_proxy_locked(&mut g);
-        g.switching_track = true;
-        g.paused = true;
-        g.position_sec = 0.0;
-        g.pending_seek_sec = None;
-        g.last_updated = Instant::now();
-        (gen, wj, pj)
+    let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let (prev_join, proxy_join, snap_update) =
+        if let Ok(Some(mut g)) = PLAYER.try_lock_tracked("native_player::begin_track_transition_gen")
+        {
+            if let Some(flag) = g.worker_stop.take() {
+                flag.store(true, Ordering::Release);
+            }
+            let wj = g.worker_join.take();
+            let pj = stop_range_proxy_locked(&mut g);
+            g.switching_track = true;
+            g.paused = true;
+            g.position_sec = 0.0;
+            g.pending_seek_sec = None;
+            g.last_updated = Instant::now();
+            let rev = next_snapshot_rev();
+            let st = snapshot_locked(&g);
+            (wj, pj, Some((rev, st)))
+        } else {
+            (None, None, None)
+        };
+    if let Some((rev, st)) = snap_update {
+        publish_ui_snapshot(rev, &st);
     } else {
-        (PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1, None, None)
-    };
+        let mut cache = LAST_UI_SNAPSHOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.state.active {
+            cache.rev = next_snapshot_rev();
+            cache.state.status = "Paused".to_string();
+            cache.state.position_sec = 0.0;
+            cache.state.position_is_calibrated = false;
+            cache.state.sampled_at = Some(Instant::now());
+        }
+    }
     retire_worker_join_async(prev_join);
     retire_worker_join_async(proxy_join);
     notify_player_worker();
@@ -431,32 +649,43 @@ pub fn begin_track_transition() {
 }
 
 pub fn get_queue_index() -> usize {
-    PLAYER.lock().map(|g| g.queue_index).unwrap_or(0)
+    if let Ok(Some(g)) = PLAYER.try_lock_tracked("native_player::get_queue_index") {
+        return g.queue_index;
+    }
+    LAST_UI_QUEUE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue_index
 }
 
 pub fn last_error() -> Option<String> {
-    LAST_ERROR.read().ok().and_then(|g| g.clone())
+    LAST_ERROR.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn take_last_error() -> Option<String> {
-    LAST_ERROR.write().ok().and_then(|mut g| g.take())
+    LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 fn record_playback_worker_error(gen: u64, err: String) {
-    let mut matched_current = false;
-    if let Ok(mut g) = PLAYER.lock() {
+    let snap_update = if let Ok(mut g) = PLAYER.recover_poisoned_timeout(
+        PLAYER_LOCK_TIMEOUT,
+        "native_player::record_playback_worker_error",
+    ) {
         if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
             g.paused = true;
             g.switching_track = false;
             g.pending_seek_sec = None;
             g.last_updated = Instant::now();
-            if let Ok(mut e) = LAST_ERROR.write() {
-                *e = Some(err);
-            }
-            matched_current = true;
+            *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            Some((next_snapshot_rev(), snapshot_locked(&g)))
+        } else {
+            None
         }
-    }
-    if matched_current {
+    } else {
+        None
+    };
+    if let Some((rev, st)) = snap_update {
+        publish_ui_snapshot(rev, &st);
         wake_ui();
     }
 }
@@ -520,51 +749,29 @@ fn format_mf_decode_error(
     format!("{prefix}: {err_display}")
 }
 
+/// Non-blocking snapshot probe of `PLAYER`: returns `Some(state)` when uncontended (updating
+/// `LAST_UI_SNAPSHOT`), or `None` when another thread momentarily holds `PLAYER`.
+pub fn try_get_playback_state() -> Option<SmtcState> {
+    let (rev, st) = match PLAYER.try_lock_tracked("native_player::try_get_playback_state") {
+        Ok(Some(g)) => (next_snapshot_rev(), snapshot_locked(&g)),
+        Ok(None) | Err(_) => return None,
+    };
+    publish_ui_snapshot(rev, &st);
+    Some(st)
+}
+
+/// Returns the latest playback state without ever blocking the Win32 UI thread:
+/// uses `try_lock_tracked` and falls back to the cached `LAST_UI_SNAPSHOT` on contention or fault.
 pub fn get_playback_state() -> SmtcState {
-    let Ok(g) = PLAYER.lock() else {
-        return SmtcState::default();
+    let snap_opt = match PLAYER.try_lock_tracked("native_player::get_playback_state") {
+        Ok(Some(g)) => Some((next_snapshot_rev(), snapshot_locked(&g))),
+        Ok(None) | Err(_) => None,
     };
-    if !g.active || g.queue.is_empty() {
-        return SmtcState::default();
-    }
-    let idx = g.queue_index.min(g.queue.len() - 1);
-    let tr = &g.queue[idx];
-    let dur = if g.duration_sec > 0.5 {
-        g.duration_sec
+    if let Some((rev, st)) = snap_opt {
+        publish_ui_snapshot(rev, &st);
+        st
     } else {
-        tr.duration_sec
-    };
-    let pos = if g.switching_track {
-        0.0
-    } else if dur > 0.0 {
-        g.position_sec.clamp(0.0, dur)
-    } else {
-        g.position_sec.max(0.0)
-    };
-    SmtcState {
-        active: true,
-        app_id: format!("AMLight.{}", g.backend_tag),
-        title: tr.name.clone(),
-        artist: tr.artist_name.clone(),
-        album: tr.album_name.clone(),
-        status: if g.paused || g.switching_track {
-            "Paused".to_string()
-        } else {
-            "Playing".to_string()
-        },
-        position_sec: pos,
-        duration_sec: dur,
-        thumbnail_base64: None,
-        artwork_url: tr.artwork_url.clone(),
-        backend_mode: g.backend_tag.clone(),
-        audio_quality: g.audio_quality.clone(),
-        volume: Some(g.volume),
-        agent_pid: None,
-        adam_id: Some(tr.id.clone()),
-        stream_specs: g.stream_specs.clone(),
-        sampled_at: Some(g.last_updated),
-        timeline_updated_univ: 0,
-        position_is_calibrated: !g.switching_track,
+        read_cached_ui_snapshot()
     }
 }
 
@@ -976,7 +1183,10 @@ async fn download_stream_to_cache_with_key(
     });
 
     let abort_handle = join_handle.abort_handle();
-    if let Ok(mut slot) = ACTIVE_DOWNLOAD_ABORT.lock() {
+    {
+        let mut slot = ACTIVE_DOWNLOAD_ABORT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if ACTIVE_DOWNLOAD_GEN.load(Ordering::Acquire) == my_gen {
             *slot = Some((my_gen, abort_handle));
         } else {
@@ -990,7 +1200,10 @@ async fn download_stream_to_cache_with_key(
         Err(e) => Err(format!("音频流下载任务异常: {e}")),
     };
 
-    if let Ok(mut slot) = ACTIVE_DOWNLOAD_ABORT.lock() {
+    {
+        let mut slot = ACTIVE_DOWNLOAD_ABORT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|(g, _)| *g == my_gen) {
             *slot = None;
         }
@@ -1668,12 +1881,32 @@ async fn send_upstream_with_failover(
     Err(last_err)
 }
 
-async fn write_http_error(socket: &mut tokio::net::TcpStream, code: u16) {
+async fn write_all_bounded(
+    socket: &mut tokio::net::TcpStream,
+    buf: &[u8],
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), ()> {
+    tokio::select! {
+        _ = shutdown_rx.wait_for(|&v| v) => Err(()),
+        res = tokio::time::timeout(Duration::from_secs(5), socket.write_all(buf)) => {
+            match res {
+                Ok(Ok(())) => Ok(()),
+                _ => Err(()),
+            }
+        }
+    }
+}
+
+async fn write_http_error(
+    socket: &mut tokio::net::TcpStream,
+    code: u16,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
     let reason = http_status_reason(code);
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = write_all_bounded(socket, resp.as_bytes(), shutdown_rx).await;
 }
 
 async fn handle_range_proxy_conn(
@@ -1708,7 +1941,7 @@ async fn handle_range_proxy_conn(
     let header_text = String::from_utf8_lossy(&req_buf[..header_end]);
     let mut lines = header_text.lines();
     let Some(req_line) = lines.next() else {
-        write_http_error(&mut socket, 400).await;
+        write_http_error(&mut socket, 400, &mut shutdown_rx).await;
         return;
     };
     let mut parts = req_line.split_whitespace();
@@ -1738,7 +1971,7 @@ async fn handle_range_proxy_conn(
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
             );
-            let _ = socket.write_all(hdr.as_bytes()).await;
+            let _ = write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx).await;
             return;
         }
 
@@ -1815,8 +2048,12 @@ async fn handle_range_proxy_conn(
                 }
                 Err((code, _)) => {
                     if resolved_ct.is_none() {
-                        write_http_error(&mut socket, if code != 0 { code } else { last_err_code })
-                            .await;
+                        write_http_error(
+                            &mut socket,
+                            if code != 0 { code } else { last_err_code },
+                            &mut shutdown_rx,
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -1837,12 +2074,12 @@ async fn handle_range_proxy_conn(
             hdr.push_str(&format!("Content-Length: {cl}\r\n"));
         }
         hdr.push_str("Connection: close\r\n\r\n");
-        let _ = socket.write_all(hdr.as_bytes()).await;
+        let _ = write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx).await;
         return;
     }
 
     if !method_str.eq_ignore_ascii_case("GET") {
-        write_http_error(&mut socket, 405).await;
+        write_http_error(&mut socket, 405, &mut shutdown_rx).await;
         return;
     }
 
@@ -1858,7 +2095,7 @@ async fn handle_range_proxy_conn(
     {
         Ok(r) => r,
         Err((code, _)) => {
-            write_http_error(&mut socket, code).await;
+            write_http_error(&mut socket, code, &mut shutdown_rx).await;
             return;
         }
     };
@@ -1912,7 +2149,7 @@ async fn handle_range_proxy_conn(
                         let resp_416 = format!(
                             "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         );
-                        let _ = socket.write_all(resp_416.as_bytes()).await;
+                        let _ = write_all_bounded(&mut socket, resp_416.as_bytes(), &mut shutdown_rx).await;
                         return;
                     }
                     let actual_end = req_end_opt.map(|e| e.min(total - 1)).unwrap_or(total - 1);
@@ -1921,7 +2158,10 @@ async fn handle_range_proxy_conn(
                         let hdr = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {req_start}-{actual_end}/{total}\r\nContent-Length: {slice_len}\r\nConnection: close\r\n\r\n"
                         );
-                        if socket.write_all(hdr.as_bytes()).await.is_err() {
+                        if write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                         let mut stream_pos = 0u64;
@@ -1946,11 +2186,14 @@ async fn handle_range_proxy_conn(
                                     if want_start < want_end {
                                         let lo = (want_start - c_start) as usize;
                                         let hi = (want_end - c_start) as usize;
-                                        let wres = tokio::select! {
-                                            _ = shutdown_rx.wait_for(|&v| v) => break,
-                                            res = socket.write_all(&chunk[lo..hi]) => res,
-                                        };
-                                        if wres.is_err() {
+                                        if write_all_bounded(
+                                            &mut socket,
+                                            &chunk[lo..hi],
+                                            &mut shutdown_rx,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
                                             break;
                                         }
                                         sent = sent.saturating_add((hi - lo) as u64);
@@ -1989,7 +2232,10 @@ async fn handle_range_proxy_conn(
         hdr.push_str(&format!("Content-Length: {cl}\r\n"));
     }
     hdr.push_str("Connection: close\r\n\r\n");
-    if socket.write_all(hdr.as_bytes()).await.is_err() {
+    if write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx)
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -2024,11 +2270,10 @@ async fn handle_range_proxy_conn(
                         }
                     }
                 }
-                let write_res = tokio::select! {
-                    _ = shutdown_rx.wait_for(|&v| v) => break,
-                    res = socket.write_all(&chunk) => res,
-                };
-                if write_res.is_err() {
+                if write_all_bounded(&mut socket, &chunk, &mut shutdown_rx)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -2044,34 +2289,68 @@ async fn handle_range_proxy_conn(
     }
 }
 
-pub fn stop_and_clear() {
-    cancel_active_stream_download();
-    let (join_handle, proxy_join) = {
-        let Ok(mut g) = PLAYER.lock() else {
-            PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
-            return;
-        };
-        PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
-        if let Some(flag) = g.worker_stop.take() {
+struct ProxyExitGuard(Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>);
+impl Drop for ProxyExitGuard {
+    fn drop(&mut self) {
+        if let Some((flag, tx)) = self.0.take() {
             flag.store(true, Ordering::Release);
+            let _ = tx.send(true);
         }
-        let pj = stop_range_proxy_locked(&mut g);
-        g.active = false;
-        g.paused = false;
-        g.switching_track = false;
-        g.stop_after_current = false;
-        g.position_sec = 0.0;
-        g.duration_sec = 0.0;
-        g.pending_seek_sec = None;
-        g.audio_quality = None;
-        g.stream_specs = None;
-        NATIVE_ACTIVE.store(false, Ordering::Release);
-        (g.worker_join.take(), pj)
-    };
+    }
+}
+
+fn clear_player_fields_locked(
+    g: &mut PlayerShared,
+) -> (Option<JoinHandle<()>>, Option<JoinHandle<()>>, u64, u64) {
+    if let Some(flag) = g.worker_stop.take() {
+        flag.store(true, Ordering::Release);
+    }
+    let pj = stop_range_proxy_locked(g);
+    g.active = false;
+    g.paused = false;
+    g.switching_track = false;
+    g.stop_after_current = false;
+    g.queue.clear();
+    g.queue_index = 0;
+    g.position_sec = 0.0;
+    g.duration_sec = 0.0;
+    g.pending_seek_sec = None;
+    g.audio_quality = None;
+    g.stream_specs = None;
+    g.last_updated = Instant::now();
+    NATIVE_ACTIVE.store(false, Ordering::Release);
+    (
+        g.worker_join.take(),
+        pj,
+        next_snapshot_rev(),
+        next_queue_rev(),
+    )
+}
+
+/// Bounded-timeout stop & clear for UI / `WM_DESTROY` callers so exit can NEVER hang indefinitely.
+pub fn stop_and_clear_timed(timeout: Duration) -> Result<(), LockFault> {
+    cancel_active_stream_download();
+    PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+    NATIVE_ACTIVE.store(false, Ordering::Release);
+    let (join_handle, proxy_join, snap_rev, q_rev, fault_res) =
+        match PLAYER.recover_poisoned_timeout(timeout, "native_player::stop_and_clear") {
+            Ok(mut g) => {
+                let (wj, pj, sr, qr) = clear_player_fields_locked(&mut g);
+                (wj, pj, sr, qr, Ok(()))
+            }
+            Err(fault) => (None, None, next_snapshot_rev(), next_queue_rev(), Err(fault)),
+        };
+    publish_ui_snapshot(snap_rev, &SmtcState::default());
+    publish_ui_queue(q_rev, false, Vec::new(), 0);
     notify_player_worker();
     retire_worker_join_async(join_handle);
     retire_worker_join_async(proxy_join);
     wake_ui();
+    fault_res
+}
+
+pub fn stop_and_clear() {
+    let _ = stop_and_clear_timed(PLAYER_STOP_TIMEOUT);
 }
 
 pub fn start_playback_file(
@@ -2111,7 +2390,10 @@ pub fn start_playback_file_for_gen(
         q.get(idx.min(q.len().saturating_sub(1)))
             .map(|t| t.duration_sec)
             .unwrap_or(0.0)
-    } else if let Ok(g) = PLAYER.lock() {
+    } else if let Ok(g) = PLAYER.lock_timeout(
+        PLAYER_LOCK_TIMEOUT,
+        "native_player::start_playback_file_preview_dur",
+    ) {
         let idx = jump_index
             .map(|i| i.min(g.queue.len().saturating_sub(1)))
             .unwrap_or(g.queue_index);
@@ -2131,12 +2413,18 @@ pub fn start_playback_file_for_gen(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
+    let stop_fallback = Arc::clone(&stop_flag);
     let source_str = local_file_path.to_string_lossy().into_owned();
     let stream_clone = stream.clone();
     let tag_owned = backend_tag.to_string();
 
-    let (gen, prev_join, prev_proxy) = {
-        let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
+    let (gen, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap) = {
+        let mut g = PLAYER
+            .lock_timeout(
+                PLAYER_LOCK_TIMEOUT,
+                "native_player::start_playback_file_for_gen",
+            )
+            .map_err(|e| e.to_string())?;
         if let Some(eg) = expected_gen {
             if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
@@ -2175,12 +2463,16 @@ pub fn start_playback_file_for_gen(
         g.last_updated = Instant::now();
         g.worker_stop = Some(stop_flag);
         NATIVE_ACTIVE.store(true, Ordering::Release);
-        if let Ok(mut e) = LAST_ERROR.write() {
-            *e = None;
-        }
-        (gen, prev_j, prev_p)
+        *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let sr = next_snapshot_rev();
+        let st = snapshot_locked(&g);
+        let qr = next_queue_rev();
+        let qs = snapshot_queue_locked(&g);
+        (gen, prev_j, prev_p, sr, st, qr, qs)
     };
 
+    publish_ui_snapshot(snap_rev, &snap);
+    publish_ui_queue(q_rev, q_snap.0, q_snap.1, q_snap.2);
     notify_player_worker();
     retire_worker_join_async(prev_join);
     retire_worker_join_async(prev_proxy);
@@ -2209,18 +2501,26 @@ pub fn start_playback_file_for_gen(
     };
 
     let mut stale_join = None;
-    if let Ok(mut g) = PLAYER.lock() {
+    if let Ok(mut g) = PLAYER.lock_timeout(
+        PLAYER_LOCK_TIMEOUT,
+        "native_player::start_playback_file_store_join",
+    ) {
         if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
             g.worker_join = Some(join);
         } else {
+            stop_fallback.store(true, Ordering::Release);
             stale_join = Some(join);
         }
     } else {
+        stop_fallback.store(true, Ordering::Release);
         stale_join = Some(join);
+    }
+    if stale_join.is_some() {
+        notify_player_worker();
     }
     retire_worker_join_async(stale_join);
     wake_ui();
-    Ok(get_playback_state())
+    Ok(snap)
 }
 
 /// Starts instant zero-buffer HTTP Range streaming playback through an ephemeral localhost proxy
@@ -2258,7 +2558,10 @@ pub fn start_playback_range_stream_for_gen(
         q.get(idx.min(q.len().saturating_sub(1)))
             .map(|t| t.duration_sec)
             .unwrap_or(0.0)
-    } else if let Ok(g) = PLAYER.lock() {
+    } else if let Ok(g) = PLAYER.lock_timeout(
+        PLAYER_LOCK_TIMEOUT,
+        "native_player::start_playback_range_preview_dur",
+    ) {
         let idx = jump_index
             .map(|i| i.min(g.queue.len().saturating_sub(1)))
             .unwrap_or(g.queue_index);
@@ -2277,11 +2580,17 @@ pub fn start_playback_range_stream_for_gen(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
+    let stop_fallback = Arc::clone(&stop_flag);
     let stream_clone = stream.clone();
     let tag_owned = backend_tag.to_string();
 
-    let (gen, prev_join, prev_proxy, local_url, observed, proxy_worker_drop) = {
-        let mut g = PLAYER.lock().map_err(|_| "player mutex poisoned".to_string())?;
+    let (gen, prev_join, prev_proxy, local_url, observed, proxy_exit_guard, snap_rev, snap, q_rev, q_snap) = {
+        let mut g = PLAYER
+            .lock_timeout(
+                PLAYER_LOCK_TIMEOUT,
+                "native_player::start_playback_range_stream_for_gen",
+            )
+            .map_err(|e| e.to_string())?;
         if let Some(eg) = expected_gen {
             if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
@@ -2290,7 +2599,7 @@ pub fn start_playback_range_stream_for_gen(
         let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
             proxy.disarm_and_take_parts();
         let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
-        let proxy_worker_drop = (proxy_stop_flag, proxy_shutdown_tx);
+        let proxy_exit_guard = ProxyExitGuard(Some((proxy_stop_flag, proxy_shutdown_tx)));
 
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
@@ -2327,12 +2636,16 @@ pub fn start_playback_range_stream_for_gen(
         g.proxy_stop = Some(proxy_stop_pair);
         g.proxy_join = proxy_join;
         NATIVE_ACTIVE.store(true, Ordering::Release);
-        if let Ok(mut e) = LAST_ERROR.write() {
-            *e = None;
-        }
-        (gen, prev_j, prev_p, local_url, observed, proxy_worker_drop)
+        *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let sr = next_snapshot_rev();
+        let st = snapshot_locked(&g);
+        let qr = next_queue_rev();
+        let qs = snapshot_queue_locked(&g);
+        (gen, prev_j, prev_p, local_url, observed, proxy_exit_guard, sr, st, qr, qs)
     };
 
+    publish_ui_snapshot(snap_rev, &snap);
+    publish_ui_queue(q_rev, q_snap.0, q_snap.1, q_snap.2);
     notify_player_worker();
     retire_worker_join_async(prev_join);
     retire_worker_join_async(prev_proxy);
@@ -2345,7 +2658,7 @@ pub fn start_playback_range_stream_for_gen(
                 &stream_clone,
                 (0, Vec::new(), 0),
                 Some(observed),
-                Some(proxy_worker_drop),
+                Some(proxy_exit_guard),
                 gen,
                 &stop_clone,
             ) {
@@ -2355,95 +2668,213 @@ pub fn start_playback_range_stream_for_gen(
         Ok(j) => j,
         Err(e) => {
             let err = format!("启动流媒体播放线程失败: {e}");
+            let leaked_proxy_join = if let Ok(mut g) = PLAYER.recover_poisoned_timeout(
+                PLAYER_LOCK_TIMEOUT,
+                "native_player::start_playback_range_spawn_err_cleanup",
+            ) {
+                if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+                    if let Some(flag) = g.worker_stop.take() {
+                        flag.store(true, Ordering::Release);
+                    }
+                    stop_range_proxy_locked(&mut g)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            retire_worker_join_async(leaked_proxy_join);
             record_playback_worker_error(gen, err.clone());
             return Err(err);
         }
     };
 
     let mut stale_join = None;
-    if let Ok(mut g) = PLAYER.lock() {
+    if let Ok(mut g) = PLAYER.lock_timeout(
+        PLAYER_LOCK_TIMEOUT,
+        "native_player::start_playback_range_store_join",
+    ) {
         if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
             g.worker_join = Some(join);
         } else {
+            stop_fallback.store(true, Ordering::Release);
             stale_join = Some(join);
         }
     } else {
+        stop_fallback.store(true, Ordering::Release);
         stale_join = Some(join);
+    }
+    if stale_join.is_some() {
+        notify_player_worker();
     }
     retire_worker_join_async(stale_join);
     wake_ui();
-    Ok(get_playback_state())
+    Ok(snap)
 }
 
 pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
     let act = action.trim().to_ascii_lowercase();
     match act.as_str() {
         "play" => {
-            if let Ok(mut g) = PLAYER.lock() {
-                g.paused = false;
-                g.last_updated = Instant::now();
+            let mut g = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(play)")
+                .map_err(|e| e.to_string())?;
+            if !g.active || g.queue.is_empty() {
+                drop(g);
+                return Ok(SmtcState::default());
             }
+            g.paused = false;
+            g.last_updated = Instant::now();
+            let rev = next_snapshot_rev();
+            let snap = snapshot_locked(&g);
+            drop(g);
+            publish_ui_snapshot(rev, &snap);
             notify_player_worker();
             wake_ui();
-            Ok(get_playback_state())
+            Ok(snap)
         }
         "pause" => {
-            if let Ok(mut g) = PLAYER.lock() {
-                freeze_playhead_on_pause_locked(&mut g);
+            let mut g = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(pause)")
+                .map_err(|e| e.to_string())?;
+            if !g.active || g.queue.is_empty() {
+                drop(g);
+                return Ok(SmtcState::default());
             }
+            freeze_playhead_on_pause_locked(&mut g);
+            let rev = next_snapshot_rev();
+            let snap = snapshot_locked(&g);
+            drop(g);
+            publish_ui_snapshot(rev, &snap);
             notify_player_worker();
             wake_ui();
-            Ok(get_playback_state())
+            Ok(snap)
         }
         "toggle" => {
-            if let Ok(mut g) = PLAYER.lock() {
-                if g.paused {
-                    g.paused = false;
-                    g.last_updated = Instant::now();
-                } else {
-                    freeze_playhead_on_pause_locked(&mut g);
-                }
+            let mut g = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(toggle)")
+                .map_err(|e| e.to_string())?;
+            if !g.active || g.queue.is_empty() {
+                drop(g);
+                return Ok(SmtcState::default());
             }
+            if g.paused {
+                g.paused = false;
+                g.last_updated = Instant::now();
+            } else {
+                freeze_playhead_on_pause_locked(&mut g);
+            }
+            let rev = next_snapshot_rev();
+            let snap = snapshot_locked(&g);
+            drop(g);
+            publish_ui_snapshot(rev, &snap);
             notify_player_worker();
             wake_ui();
-            Ok(get_playback_state())
+            Ok(snap)
         }
         "seek" => {
             if let Some(sec) = value {
-                let target = sec.max(0.0);
-                if let Ok(mut g) = PLAYER.lock() {
-                    let max_d = if g.duration_sec > 0.5 { g.duration_sec } else { target };
-                    let clamped = target.min(max_d);
-                    g.position_sec = clamped;
-                    g.pending_seek_sec = Some(clamped);
-                    g.last_updated = Instant::now();
+                if !sec.is_finite() {
+                    return Err("无效的跳转进度值".to_string());
                 }
+            }
+            let mut g = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(seek)")
+                .map_err(|e| e.to_string())?;
+            if !g.active || g.queue.is_empty() {
+                drop(g);
+                return Ok(SmtcState::default());
+            }
+            let mut did_seek = false;
+            if let Some(sec) = value {
+                let target = sec.max(0.0);
+                let max_d = if g.duration_sec > 0.5 && g.duration_sec.is_finite() {
+                    g.duration_sec
+                } else {
+                    target
+                };
+                let clamped = target.min(max_d);
+                g.position_sec = clamped;
+                g.pending_seek_sec = Some(clamped);
+                g.last_updated = Instant::now();
+                did_seek = true;
+            }
+            let rev = next_snapshot_rev();
+            let snap = snapshot_locked(&g);
+            drop(g);
+            publish_ui_snapshot(rev, &snap);
+            if did_seek {
                 notify_player_worker();
                 wake_ui();
             }
-            Ok(get_playback_state())
+            Ok(snap)
         }
         "volume" => {
             if let Some(v) = value {
-                if let Ok(mut g) = PLAYER.lock() {
-                    g.volume = v.clamp(0.0, 1.0);
+                if !v.is_finite() {
+                    return Err("无效的音量数值".to_string());
                 }
             }
-            Ok(get_playback_state())
+            let mut g = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(volume)")
+                .map_err(|e| e.to_string())?;
+            if let Some(v) = value {
+                let clamped = v.clamp(0.0, 1.0);
+                g.volume = clamped;
+                SAVED_VOLUME_BITS.store(clamped.to_bits(), Ordering::Release);
+            }
+            let rev = next_snapshot_rev();
+            let snap = snapshot_locked(&g);
+            drop(g);
+            publish_ui_snapshot(rev, &snap);
+            Ok(snap)
         }
         "stop" => {
-            stop_and_clear();
-            Ok(SmtcState::default())
+            cancel_active_stream_download();
+            PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+            NATIVE_ACTIVE.store(false, Ordering::Release);
+            match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(stop)") {
+                Ok(mut g) => {
+                    let (wj, pj, sr, qr) = clear_player_fields_locked(&mut g);
+                    drop(g);
+                    publish_ui_snapshot(sr, &SmtcState::default());
+                    publish_ui_queue(qr, false, Vec::new(), 0);
+                    notify_player_worker();
+                    retire_worker_join_async(wj);
+                    retire_worker_join_async(pj);
+                    wake_ui();
+                    Ok(SmtcState::default())
+                }
+                Err(fault) => {
+                    // Best-effort cleanup on poison so audio stops even while surfacing LockFault.
+                    if matches!(fault, LockFault::Poisoned { .. }) {
+                        let _ = stop_and_clear_timed(PLAYER_STOP_TIMEOUT);
+                    } else {
+                        publish_ui_snapshot(next_snapshot_rev(), &SmtcState::default());
+                        publish_ui_queue(next_queue_rev(), false, Vec::new(), 0);
+                        notify_player_worker();
+                        wake_ui();
+                    }
+                    Err(fault.to_string())
+                }
+            }
         }
         "next" | "prev" => {
-            let (next_req, prev_join, prev_proxy): (
+            let (next_req, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap): (
                 Option<AutoAdvanceDispatch>,
                 Option<JoinHandle<()>>,
                 Option<JoinHandle<()>>,
+                u64,
+                SmtcState,
+                u64,
+                (bool, Vec<AgentTrackInput>, usize),
             ) = {
-                let mut g = PLAYER.lock().map_err(|_| "mutex".to_string())?;
-                if g.queue.is_empty() {
-                    return Ok(get_playback_state());
+                let mut g = PLAYER
+                    .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(next_prev)")
+                    .map_err(|e| e.to_string())?;
+                if !g.active || g.queue.is_empty() {
+                    drop(g);
+                    return Ok(SmtcState::default());
                 }
                 let len = g.queue.len();
                 let next_idx = if act == "next" {
@@ -2453,10 +2884,13 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                     g.position_sec = 0.0;
                     g.pending_seek_sec = Some(0.0);
                     g.last_updated = Instant::now();
+                    let sr = next_snapshot_rev();
+                    let st = snapshot_locked(&g);
                     drop(g);
+                    publish_ui_snapshot(sr, &st);
                     notify_player_worker();
                     wake_ui();
-                    return Ok(get_playback_state());
+                    return Ok(st);
                 } else if g.queue_index == 0 {
                     len - 1
                 } else {
@@ -2480,8 +2914,14 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
                 let req = build_auto_advance_dispatch_locked(&g, tag, next_idx, tr, next_gen);
-                (req, wj, pj)
+                let sr = next_snapshot_rev();
+                let st = snapshot_locked(&g);
+                let qr = next_queue_rev();
+                let qs = snapshot_queue_locked(&g);
+                (req, wj, pj, sr, st, qr, qs)
             };
+            publish_ui_snapshot(snap_rev, &snap);
+            publish_ui_queue(q_rev, q_snap.0, q_snap.1, q_snap.2);
             retire_worker_join_async(prev_join);
             retire_worker_join_async(prev_proxy);
             cancel_active_stream_download();
@@ -2490,9 +2930,18 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
             if let Some(req) = next_req {
                 req.invoke();
             }
-            Ok(get_playback_state())
+            Ok(snap)
         }
-        _ => Ok(get_playback_state()),
+        _ => {
+            let g = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(unknown)")
+                .map_err(|e| e.to_string())?;
+            let rev = next_snapshot_rev();
+            let snap = snapshot_locked(&g);
+            drop(g);
+            publish_ui_snapshot(rev, &snap);
+            Ok(snap)
+        }
     }
 }
 
@@ -2570,11 +3019,11 @@ struct EventHandleGuard {
 }
 impl Drop for EventHandleGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = PLAYER_WAKE.0.lock() {
-            if g.1 == self.handle.0 as usize {
-                g.1 = 0;
-            }
+        let mut g = lock_player_wake();
+        if g.1 == self.handle.0 as usize {
+            g.1 = 0;
         }
+        drop(g);
         unsafe {
             let _ = CloseHandle(self.handle);
         }
@@ -2682,9 +3131,8 @@ unsafe fn open_wasapi_render_session(
             .is_ok()
             && client.SetEventHandle(eg.handle).is_ok()
         {
-            if let Ok(mut g) = PLAYER_WAKE.0.lock() {
-                g.1 = eg.handle.0 as usize;
-            }
+            let mut g = lock_player_wake();
+            g.1 = eg.handle.0 as usize;
             use_event_callback = true;
         }
     }
@@ -2721,20 +3169,11 @@ fn render_audio_source_loop(
     stream: &ResolvedAudioStream,
     cached_header: (u64, Vec<u8>, usize),
     proxy_observed: Option<Arc<Mutex<RangeProxyObserved>>>,
-    proxy_exit_signal: Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>,
+    proxy_exit_guard: Option<ProxyExitGuard>,
     gen: u64,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    struct ProxyExitGuard(Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>);
-    impl Drop for ProxyExitGuard {
-        fn drop(&mut self) {
-            if let Some((flag, tx)) = self.0.take() {
-                flag.store(true, Ordering::Release);
-                let _ = tx.send(true);
-            }
-        }
-    }
-    let _proxy_guard = ProxyExitGuard(proxy_exit_signal);
+    let _proxy_guard = proxy_exit_guard;
 
     if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
         return Ok(());
@@ -2840,14 +3279,17 @@ fn render_audio_source_loop(
             let fallback_dur = if file_dur_sec > 0.5 {
                 file_dur_sec
             } else {
-                PLAYER.lock().map(|g| g.duration_sec).unwrap_or(0.0)
+                PLAYER
+                    .lock_timeout(
+                        PLAYER_LOCK_TIMEOUT,
+                        "native_player::render_fallback_duration",
+                    )
+                    .map(|g| g.duration_sec)
+                    .unwrap_or(0.0)
             };
             let (eff_len, eff_head): (u64, Vec<u8>) = if let Some(ref obs) = proxy_observed {
-                if let Ok(g) = obs.lock() {
-                    (g.content_length.unwrap_or(0), g.head_buf.clone())
-                } else {
-                    (0, Vec::new())
-                }
+                let g = obs.lock().unwrap_or_else(|e| e.into_inner());
+                (g.content_length.unwrap_or(0), g.head_buf.clone())
             } else {
                 let (file_len, ref head_buf, head_len) = cached_header;
                 (file_len, head_buf[..head_len.min(head_buf.len())].to_vec())
@@ -2867,8 +3309,10 @@ fn render_audio_source_loop(
                 native_bps,
                 fallback_dur,
             );
-            let mut updated_specs = false;
-            if let Ok(mut g) = PLAYER.lock() {
+            let snap_update = if let Ok(mut g) = PLAYER.lock_timeout(
+                PLAYER_LOCK_TIMEOUT,
+                "native_player::render_update_specs",
+            ) {
                 if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
                     if file_dur_sec > 0.5 {
                         g.duration_sec = file_dur_sec;
@@ -2878,10 +3322,15 @@ fn render_audio_source_loop(
                         specs.tier_label, specs.bitrate_kbps
                     ));
                     g.stream_specs = Some(specs);
-                    updated_specs = true;
+                    Some((next_snapshot_rev(), snapshot_locked(&g)))
+                } else {
+                    None
                 }
-            }
-            if updated_specs {
+            } else {
+                None
+            };
+            if let Some((rev, st)) = snap_update {
+                publish_ui_snapshot(rev, &st);
                 wake_ui();
             }
         }
@@ -2917,7 +3366,11 @@ fn render_audio_source_loop(
         while !stop.load(Ordering::Acquire) && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
             // 1. Check pause, volume, and pending seek
             let (paused, vol, seek_req) = {
-                let Ok(mut g) = PLAYER.lock() else { break };
+                let Ok(mut g) =
+                    PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_tick")
+                else {
+                    break;
+                };
                 let sk = g.pending_seek_sec.take();
                 (g.paused, g.volume as f32, sk)
             };
@@ -2946,7 +3399,9 @@ fn render_audio_source_loop(
                 }
             }
 
-            // Zero-wakeup pause: stop IAudioClient and park on Condvar (0 wakeups/s instead of 83 Hz silence pumping!)
+            // Zero-wakeup pause: stop IAudioClient and park on Condvar (0 wakeups/s instead of 83 Hz silence pumping!).
+            // Never nest `PLAYER` inside `PLAYER_WAKE`: read wake seq first, check `PLAYER` unlocked from `PLAYER_WAKE`,
+            // then wait on `PLAYER_WAKE` only if wake seq did not advance (zero missed wakeups, leaf `PLAYER_WAKE`).
             if paused {
                 if client_running {
                     if let Some(ref s) = wasapi {
@@ -2954,26 +3409,44 @@ fn render_audio_source_loop(
                     }
                     client_running = false;
                 }
-                let (lock, cvar) = &*PLAYER_WAKE;
-                if let Ok(mut wg) = lock.lock() {
-                    loop {
-                        if stop.load(Ordering::Acquire)
-                            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
-                        {
-                            break;
-                        }
-                        let still_paused = PLAYER
-                            .lock()
-                            .map(|pg| pg.paused && pg.pending_seek_sec.is_none())
-                            .unwrap_or(false);
-                        if !still_paused {
-                            break;
-                        }
-                        wg = match cvar.wait(wg) {
-                            Ok(g) => g,
-                            Err(e) => e.into_inner(),
-                        };
+                let (_, cvar) = &*PLAYER_WAKE;
+                loop {
+                    if stop.load(Ordering::Acquire)
+                        || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                    {
+                        break;
                     }
+                    let seen_seq = {
+                        let wg = lock_player_wake();
+                        wg.0
+                    };
+                    let still_paused = match PLAYER
+                        .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_pause_check")
+                    {
+                        Ok(pg) => pg.paused && pg.pending_seek_sec.is_none(),
+                        Err(_) => false,
+                    };
+                    if !still_paused {
+                        break;
+                    }
+                    let wg = lock_player_wake();
+                    if stop.load(Ordering::Acquire)
+                        || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                    {
+                        break;
+                    }
+                    if wg.0 != seen_seq {
+                        continue;
+                    }
+                    let _wg_after = cvar.wait(wg).unwrap_or_else(|e| {
+                        if !PLAYER_WAKE_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+                            crate::logger::error(
+                                "native_player",
+                                "PLAYER_WAKE poisoned across cvar.wait; recovering",
+                            );
+                        }
+                        e.into_inner()
+                    });
                 }
                 continue;
             }
@@ -3049,7 +3522,12 @@ fn render_audio_source_loop(
             }
 
             // 2. Refill decoded PCM ring buffer if below ~0.25s
+            const MAX_CONSECUTIVE_EMPTY_READS: usize = 32;
+            let mut empty_reads = 0usize;
             while !eof && pcm_stereo.len() < (src_sr as usize / 4) {
+                if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
+                    break;
+                }
                 let mut flags = 0u32;
                 let mut sample_opt = None;
                 if reader
@@ -3066,14 +3544,28 @@ fn render_audio_source_loop(
                     eof = true;
                     break;
                 }
+                // MF_SOURCE_READERF_ERROR (0x00000001)
+                if (flags & 1) != 0 {
+                    return Err("音频流解码出错（MF_SOURCE_READERF_ERROR）".to_string());
+                }
+                // MF_SOURCE_READERF_ENDOFSTREAM (0x00000002)
                 if (flags & 2) != 0 {
                     eof = true;
                     break;
                 }
+                let before_len = pcm_stereo.len();
                 let Some(sample) = sample_opt else {
+                    empty_reads += 1;
+                    if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
+                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string());
+                    }
                     continue;
                 };
                 let Ok(buf) = sample.ConvertToContiguousBuffer() else {
+                    empty_reads += 1;
+                    if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
+                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string());
+                    }
                     continue;
                 };
                 let mut ptr: *mut u8 = std::ptr::null_mut();
@@ -3091,6 +3583,14 @@ fn render_audio_source_loop(
                         ]);
                     }
                     let _ = buf.Unlock();
+                }
+                if pcm_stereo.len() > before_len {
+                    empty_reads = 0;
+                } else {
+                    empty_reads += 1;
+                    if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
+                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string());
+                    }
                 }
             }
 
@@ -3175,14 +3675,24 @@ fn render_audio_source_loop(
                     step_src_per_out,
                     src_sr,
                 );
-                if let Ok(mut g) = PLAYER.lock() {
+                let snap_update = if let Ok(Some(mut g)) =
+                    PLAYER.try_lock_tracked("native_player::render_playhead_sync")
+                {
                     if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen
                         && !g.paused
                         && g.pending_seek_sec.is_none()
                     {
                         g.position_sec = pos_sec;
                         g.last_updated = Instant::now();
+                        Some((next_snapshot_rev(), snapshot_locked(&g)))
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some((rev, st)) = snap_update {
+                    publish_ui_snapshot(rev, &st);
                 }
             }
 
@@ -3199,27 +3709,47 @@ fn render_audio_source_loop(
         }
 
         // Trigger seamless auto-advance or repeat on natural track completion
-        // (check `PLAY_SESSION_GEN == gen` INSIDE `PLAYER.lock()` to eliminate EOF TOCTOU race!)
+        // (check `PLAY_SESSION_GEN == gen` INSIDE `PLAYER` lock to eliminate EOF TOCTOU race!)
         if natural_finished && !stop.load(Ordering::Acquire) {
-            let (did_resolve, next_req, prev_proxy): (
+            let (did_resolve, next_req, prev_proxy, snap_update, q_update): (
                 bool,
                 Option<AutoAdvanceDispatch>,
                 Option<JoinHandle<()>>,
+                Option<(u64, SmtcState)>,
+                Option<(u64, bool, Vec<AgentTrackInput>, usize)>,
             ) = {
-                if let Ok(mut g) = PLAYER.lock() {
+                if let Ok(mut g) =
+                    PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_natural_eof")
+                {
                     if PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
                         || stop.load(Ordering::Acquire)
                     {
-                        (false, None, None)
+                        (false, None, None, None, None)
                     } else {
                         let pj = stop_range_proxy_locked(&mut g);
                         let req = resolve_natural_eof_locked(&mut g);
-                        (true, req, pj)
+                        let sr = next_snapshot_rev();
+                        let st = snapshot_locked(&g);
+                        let qr = next_queue_rev();
+                        let qs = snapshot_queue_locked(&g);
+                        (
+                            true,
+                            req,
+                            pj,
+                            Some((sr, st)),
+                            Some((qr, qs.0, qs.1, qs.2)),
+                        )
                     }
                 } else {
-                    (false, None, None)
+                    (false, None, None, None, None)
                 }
             };
+            if let Some((rev, st)) = snap_update {
+                publish_ui_snapshot(rev, &st);
+            }
+            if let Some((qrev, active, tracks, idx)) = q_update {
+                publish_ui_queue(qrev, active, tracks, idx);
+            }
             retire_worker_join_async(prev_proxy);
             if did_resolve {
                 wake_ui();
@@ -3673,7 +4203,7 @@ mod tests {
         struct PlayerResetGuard;
         impl Drop for PlayerResetGuard {
             fn drop(&mut self) {
-                if let Ok(mut g) = PLAYER.lock() {
+                if let Ok(mut g) = PLAYER.recover_poisoned_and_log("test::append_reset") {
                     g.active = false;
                     g.paused = false;
                     g.queue.clear();
@@ -3687,7 +4217,9 @@ mod tests {
 
         // Inactive player: append returns 0 and get_queue_progress returns empty
         {
-            let mut g = PLAYER.lock().unwrap();
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::append_inactive")
+                .unwrap();
             g.active = false;
             g.queue = vec![mk_ne("ne:1", Some("ne-song"))];
             g.queue_index = 0;
@@ -3699,7 +4231,9 @@ mod tests {
 
         // Active player at index 1 with 3 tracks
         {
-            let mut g = PLAYER.lock().unwrap();
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::append_active")
+                .unwrap();
             g.active = true;
             g.paused = false;
             g.position_sec = 42.5;
@@ -3745,7 +4279,9 @@ mod tests {
             vec!["ne:100", "ne:200", "ne:300", "ne:400", "ne:500"]
         );
         {
-            let g = PLAYER.lock().unwrap();
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::append_verify")
+                .unwrap();
             assert!(g.active);
             assert!(!g.paused);
             assert!((g.position_sec - 42.5).abs() < 1e-6);
@@ -3821,7 +4357,7 @@ mod tests {
             fn drop(&mut self) {
                 stop_and_clear();
                 let _ = take_last_error();
-                if let Ok(mut g) = PLAYER.lock() {
+                if let Ok(mut g) = PLAYER.recover_poisoned_and_log("test::start_for_gen_clean") {
                     g.queue.clear();
                     g.queue_index = 0;
                     g.auto_advance_cb = None;
@@ -3904,7 +4440,9 @@ mod tests {
         );
 
         {
-            let mut g = PLAYER.lock().unwrap();
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::start_for_gen_seed")
+                .unwrap();
             g.active = true;
             g.paused = false;
             g.switching_track = false;
@@ -3932,7 +4470,9 @@ mod tests {
 
         // 3. Monotonic playhead freeze on Playing -> Paused (zero 45-70ms drop, clamped to <=0.12s & duration)
         {
-            let mut g = PLAYER.lock().unwrap();
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_seed")
+                .unwrap();
             g.paused = false;
             g.switching_track = false;
             g.duration_sec = 200.0;
@@ -3956,7 +4496,9 @@ mod tests {
 
         // Large elapsed (>0.12s) is clamped to +0.12s and to duration_sec
         {
-            let mut g = PLAYER.lock().unwrap();
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_clamp_seed")
+                .unwrap();
             g.paused = false;
             g.duration_sec = 50.08;
             g.position_sec = 50.0;
@@ -3994,7 +4536,7 @@ mod tests {
         impl Drop for CleanGuard {
             fn drop(&mut self) {
                 stop_and_clear();
-                if let Ok(mut g) = PLAYER.lock() {
+                if let Ok(mut g) = PLAYER.recover_poisoned_and_log("test::prev_restart_clean") {
                     g.queue.clear();
                     g.queue_index = 0;
                     g.auto_advance_cb = None;
@@ -4017,7 +4559,9 @@ mod tests {
         };
 
         {
-            let mut g = PLAYER.lock().unwrap();
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::prev_restart_seed")
+                .unwrap();
             g.active = true;
             g.paused = false;
             g.switching_track = false;
@@ -4038,10 +4582,240 @@ mod tests {
         );
         assert_eq!(st.position_sec, 0.0);
         {
-            let g = PLAYER.lock().unwrap();
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::prev_restart_verify")
+                .unwrap();
             assert_eq!(g.queue_index, 1, "restart branch must stay on current track");
             assert_eq!(g.position_sec, 0.0);
             assert_eq!(g.pending_seek_sec, Some(0.0));
         }
+    }
+
+    #[test]
+    fn control_next_and_prev_on_empty_queue_never_deadlock_and_return_idle() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                stop_and_clear();
+                if let Ok(mut g) = PLAYER.recover_poisoned_and_log("test::empty_nav_clean") {
+                    g.auto_advance_cb = None;
+                    g.auto_advance_gen_cb = None;
+                }
+            }
+        }
+        let _guard = CleanGuard;
+
+        stop_and_clear();
+        let started = Instant::now();
+        let st_next = control("next", None).expect("control('next') on empty queue must not deadlock");
+        let st_prev = control("prev", None).expect("control('prev') on empty queue must not deadlock");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "empty queue next/prev should return immediately"
+        );
+        assert!(!st_next.active);
+        assert!(!st_prev.active);
+        assert!(st_next.title.is_empty());
+        assert!(st_prev.title.is_empty());
+
+        // Subsequent UI reads and track transition must NOT hang on PLAYER lock
+        let snap = get_playback_state();
+        assert!(!snap.active);
+        let gen_before = current_session_gen();
+        let gen_after = begin_track_transition_gen();
+        assert!(gen_after > gen_before);
+    }
+
+    #[test]
+    fn control_rejects_non_finite_volume_and_seek_and_gates_inactive_queue() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                stop_and_clear();
+                if let Ok(mut g) = PLAYER.recover_poisoned_and_log("test::validation_clean") {
+                    g.volume = 0.85;
+                    g.auto_advance_cb = None;
+                    g.auto_advance_gen_cb = None;
+                }
+                SAVED_VOLUME_BITS.store(0.85_f64.to_bits(), Ordering::Release);
+            }
+        }
+        let _guard = CleanGuard;
+
+        stop_and_clear();
+        set_saved_volume(0.65);
+
+        // Non-finite volume values must return Err and leave saved volume untouched
+        assert!(control("volume", Some(f64::NAN)).is_err());
+        assert!(control("volume", Some(f64::INFINITY)).is_err());
+        assert!(control("volume", Some(f64::NEG_INFINITY)).is_err());
+        assert!((get_saved_volume() - 0.65).abs() < 1e-6);
+
+        // Non-finite seek values must return Err
+        assert!(control("seek", Some(f64::NAN)).is_err());
+        assert!(control("seek", Some(f64::INFINITY)).is_err());
+        assert!(control("seek", Some(f64::NEG_INFINITY)).is_err());
+
+        // Inactive player with residual queue items: play/pause/toggle/seek/next/prev must all be no-ops
+        let cb_fired = Arc::new(AtomicBool::new(false));
+        let cb_clone = Arc::clone(&cb_fired);
+        set_auto_advance_gen_callback(Arc::new(move |_, _, _, _| {
+            cb_clone.store(true, Ordering::Release);
+        }));
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::inactive_gate_seed")
+                .unwrap();
+            g.active = false;
+            g.paused = true;
+            g.position_sec = 0.0;
+            g.pending_seek_sec = None;
+            g.queue = vec![AgentTrackInput {
+                id: "local:inactive-1".to_string(),
+                catalog_id: None,
+                kind: None,
+                name: "Inactive 1".to_string(),
+                artist_name: "Artist".to_string(),
+                album_name: "Album".to_string(),
+                duration_sec: 180.0,
+                artwork_url: None,
+                audio_traits: Vec::new(),
+            }];
+            g.queue_index = 0;
+        }
+
+        for act in ["play", "pause", "toggle", "next", "prev"] {
+            let st = control(act, None).expect("gated inactive control ok");
+            assert!(!st.active, "{act} on inactive player must return idle state");
+        }
+        let seek_st = control("seek", Some(30.0)).expect("gated inactive seek ok");
+        assert!(!seek_st.active);
+        assert!(!cb_fired.load(Ordering::Acquire), "inactive next/prev must not fire callback");
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::inactive_gate_verify")
+                .unwrap();
+            assert!(!g.active);
+            assert!(g.paused, "play/toggle must not unpause inactive player");
+            assert_eq!(g.position_sec, 0.0, "seek must not mutate inactive position");
+            assert_eq!(g.pending_seek_sec, None, "seek must not arm pending_seek_sec while inactive");
+        }
+    }
+
+    #[test]
+    fn stop_and_clear_clears_queue_so_next_does_not_restart_playback() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                stop_and_clear();
+                if let Ok(mut g) = PLAYER.recover_poisoned_and_log("test::stop_clear_clean") {
+                    g.auto_advance_cb = None;
+                    g.auto_advance_gen_cb = None;
+                }
+            }
+        }
+        let _guard = CleanGuard;
+
+        let cb_fired = Arc::new(AtomicBool::new(false));
+        let cb_clone = Arc::clone(&cb_fired);
+        set_auto_advance_gen_callback(Arc::new(move |_, _, _, _| {
+            cb_clone.store(true, Ordering::Release);
+        }));
+
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::stop_clear_seed")
+                .unwrap();
+            g.active = true;
+            g.paused = false;
+            g.queue = vec![
+                AgentTrackInput {
+                    id: "local:a".to_string(),
+                    catalog_id: None,
+                    kind: None,
+                    name: "Track A".to_string(),
+                    artist_name: "Artist".to_string(),
+                    album_name: "Album".to_string(),
+                    duration_sec: 180.0,
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                },
+                AgentTrackInput {
+                    id: "local:b".to_string(),
+                    catalog_id: None,
+                    kind: None,
+                    name: "Track B".to_string(),
+                    artist_name: "Artist".to_string(),
+                    album_name: "Album".to_string(),
+                    duration_sec: 200.0,
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                },
+            ];
+            g.queue_index = 0;
+            NATIVE_ACTIVE.store(true, Ordering::Release);
+        }
+
+        stop_and_clear();
+        assert!(!is_active());
+        assert!(get_queue_tracks().is_empty(), "stop_and_clear must clear g.queue");
+        assert_eq!(get_queue_index(), 0);
+        assert_eq!(get_queue_progress(), (0, 0, Vec::new()));
+
+        let st_next = control("next", None).expect("next after stop must succeed as idle no-op");
+        let st_prev = control("prev", None).expect("prev after stop must succeed as idle no-op");
+        assert!(!st_next.active);
+        assert!(!st_prev.active);
+        assert!(
+            !cb_fired.load(Ordering::Acquire),
+            "next/prev after stop_and_clear must NOT restart playback via auto_advance_gen_cb"
+        );
+    }
+
+    #[test]
+    fn ui_reads_and_track_transition_never_block_while_player_lock_is_held() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                stop_and_clear();
+            }
+        }
+        let _guard = CleanGuard;
+
+        stop_and_clear();
+        // Hold PLAYER on a background thread for 250ms while verifying UI-thread reads & transition
+        // return in <50ms without blocking!
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let holder = thread::spawn(move || {
+            let _g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::contend_holder")
+                .expect("acquire PLAYER on holder thread");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("holder acquired PLAYER");
+
+        let t0 = Instant::now();
+        let _ = get_playback_state();
+        let _ = try_get_playback_state();
+        let _ = get_queue_tracks();
+        let _ = get_queue_progress();
+        let _ = get_queue_index();
+        let _ = get_saved_volume();
+        let g1 = begin_track_transition_gen();
+        let elapsed = t0.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = holder.join();
+
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "UI reads + begin_track_transition_gen must never block on PLAYER; took {:?}",
+            elapsed
+        );
+        assert!(g1 > 0);
     }
 }

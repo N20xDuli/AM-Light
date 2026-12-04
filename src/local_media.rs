@@ -4494,6 +4494,18 @@ pub async fn fetch_detail(
     }
 }
 
+const LOCAL_PATH_EXISTS_TIMEOUT: Duration = Duration::from_secs(4);
+const LOCAL_PATH_EXISTS_TIMEOUT_ERR: &str = "访问本地/NAS 音频文件超时（请检查网络共享连接）";
+
+async fn check_path_exists_with_timeout(path: PathBuf, timeout: Duration) -> Result<bool, String> {
+    let handle = tokio::task::spawn_blocking(move || path.exists());
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(Ok(exists)) => Ok(exists),
+        Ok(Err(e)) => Err(format!("检查本地/NAS 音频文件失败: {e}")),
+        Err(_) => Err(LOCAL_PATH_EXISTS_TIMEOUT_ERR.to_string()),
+    }
+}
+
 pub async fn resolve_track_stream(
     sources: &[LocalNasSource],
     track_id: &str,
@@ -4505,7 +4517,7 @@ pub async fn resolve_track_stream(
             path_opt = find_local_track_path(track_id);
         }
         let path = path_opt.ok_or_else(|| "找不到该本地音频文件路径，请尝试重新扫描曲库".to_string())?;
-        if !path.exists() {
+        if !check_path_exists_with_timeout(path.clone(), LOCAL_PATH_EXISTS_TIMEOUT).await? {
             return Err(format!("音频文件不存在或共享已断开: {}", path.display()));
         }
 
@@ -5478,5 +5490,25 @@ mod tests {
         assert!(sub_stream.url.contains("/rest/stream.view?"));
         assert!(sub_stream.url.contains("id=track-7"));
         assert!(sub_stream.url.contains("u=u1"));
+    }
+
+    #[tokio::test]
+    async fn test_check_path_exists_with_timeout_offloads_off_async_worker() {
+        let missing = std::env::temp_dir().join("amlight_definitely_missing_smb_check_file_xyz.flac");
+        let exists = check_path_exists_with_timeout(missing, LOCAL_PATH_EXISTS_TIMEOUT)
+            .await
+            .expect("missing local path should resolve quickly");
+        assert!(!exists);
+
+        let cur = std::env::current_dir().expect("cwd");
+        let cur_exists = check_path_exists_with_timeout(cur, LOCAL_PATH_EXISTS_TIMEOUT)
+            .await
+            .expect("existing dir should resolve quickly");
+        assert!(cur_exists);
+        assert_eq!(LOCAL_PATH_EXISTS_TIMEOUT, Duration::from_secs(4));
+        assert_eq!(
+            LOCAL_PATH_EXISTS_TIMEOUT_ERR,
+            "访问本地/NAS 音频文件超时（请检查网络共享连接）"
+        );
     }
 }

@@ -1209,7 +1209,7 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 精简播放准备期加载态（移除封面转圈遮罩，仅保留播放控件加载动画）；重构返回导航并支持滚动位置恢复、鼠标侧键与 Alt+←\n\
              • Apple Music 原生「下一首播放」支持即时插入待播清单；多艺人曲目支持自由选择前往任意一位艺人主页；杜比全景声标注搁置说明"
         ),
-        "0.2.16" | _ => format!(
+        "0.2.16" => format!(
             "AM Light v{ver} 更新概要 / What's New:\n\
              【已修复 Bug】\n\
              • 修复本地音乐含中文及 # 路径（如 MC#）播放时切片崩溃卡死、点击「下一首」偶发无声与 .ogg 缺解码器错误提示\n\
@@ -1224,6 +1224,19 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • Apple Music 网页版升级为静默后台零渲染引擎，支持登录后自动隐藏窗口与 Edge 配置文件锁残留自愈（不推荐，优先建议原生无损后端）\n\
              【实验性 / 说明】\n\
              • 「多源上传资料库 / 虚拟歌单」与「Spotify 网页引擎」仍为实验性功能；「Apple Music 网页版」因音质上限为 AAC 256kbps 且依赖本机 Edge 进程，已标注为不推荐，建议优先使用 Apple Music 原生无损后端"
+        ),
+        "0.2.17" | _ => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【新增内容】\n\
+             • 新增界面无响应诊断与报错弹窗，异常卡顿时自动保存卡死日志并支持重试或退出\n\
+             • 新增播放控制与切歌超时保护，超时自动恢复界面并显示错误提示\n\
+             • 启动时检测到上次异常崩溃或卡死日志，自动弹出横幅提醒查看\n\
+             【Bug 修复】\n\
+             • 修复未播放歌曲时点击下一首或上一首，随后点歌导致程序卡死的问题\n\
+             • 修复未播放或到达队列边界时点击切歌，播放按钮持续转圈加载的问题\n\
+             • 修复系统文件选择框、打开外部链接及本地/NAS 离线文件导致的界面假死\n\
+             • 修复多播放后端切换、空间音频与动态封面释放及系统媒体控制偶发卡顿\n\
+             • 修复关闭程序时后台引擎清理耗时过长导致退出卡住的问题"
         ),
     }
 }
@@ -1374,5 +1387,22 @@ mod tests {
         assert!(s16.contains("不推荐"));
         assert!(s16.contains("AAC 256kbps"));
         assert!(s16.contains("Spotify"));
+    }
+
+    #[test]
+    fn embedded_changelog_summary_v0217_covers_key_features() {
+        let s17 = embedded_changelog_summary("v0.2.17");
+        assert!(s17.contains("v0.2.17"));
+        assert!(s17.contains("新增内容"));
+        assert!(s17.contains("Bug 修复"));
+        assert!(s17.contains("界面无响应诊断"));
+        assert!(s17.contains("卡死日志"));
+        assert!(s17.contains("超时保护"));
+        assert!(s17.contains("横幅提醒"));
+        assert!(s17.contains("未播放歌曲时点击下一首或上一首"));
+        assert!(s17.contains("持续转圈加载"));
+        assert!(s17.contains("本地/NAS 离线文件"));
+        assert!(s17.contains("动态封面释放"));
+        assert!(s17.contains("退出卡住"));
     }
 }

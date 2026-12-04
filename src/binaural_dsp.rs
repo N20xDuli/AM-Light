@@ -1,8 +1,9 @@
+use crate::sync_guard::TrackedMutex;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -639,11 +640,39 @@ static SHARED_STATUS: Lazy<RwLock<BinauralStatus>> = Lazy::new(|| {
     })
 });
 static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+static BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static BINAURAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BINAURAL_BYPASS: AtomicBool = AtomicBool::new(false);
 static BINAURAL_LATENCY_US: AtomicU32 = AtomicU32::new(0);
 static CACHED_CAN_ENABLE: AtomicBool = AtomicBool::new(true);
+static BINAURAL_LOCK_POISON_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn log_binaural_poison_once(lock_name: &str) {
+    if !BINAURAL_LOCK_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+        crate::logger::error(
+            "binaural_dsp",
+            &format!("{lock_name} poisoned; recovering to preserve audio routing safety"),
+        );
+    }
+}
+
+#[inline]
+fn rw_read_recover<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockReadGuard<'a, T> {
+    lock.read().unwrap_or_else(|e| {
+        log_binaural_poison_once(name);
+        e.into_inner()
+    })
+}
+
+#[inline]
+fn rw_write_recover<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockWriteGuard<'a, T> {
+    lock.write().unwrap_or_else(|e| {
+        log_binaural_poison_once(name);
+        e.into_inner()
+    })
+}
 
 /// Lock-free, zero-COM per-frame query for Binaural bridge acoustic latency in seconds.
 /// Returns `0.0` when inactive or bypassed, or the measured ring + WASAPI render latency (~0.034s) when active.
@@ -666,9 +695,8 @@ pub fn refresh_binaural_can_enable() -> bool {
         .map(|d| d.len() >= 2)
         .unwrap_or(false);
     CACHED_CAN_ENABLE.store(can_enable, Ordering::Release);
-    if let Ok(mut st) = SHARED_STATUS.write() {
-        st.can_enable = can_enable;
-    }
+    let mut st = rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
+    st.can_enable = can_enable;
     can_enable
 }
 
@@ -1263,7 +1291,12 @@ mod win {
             })
         }
 
-        unsafe fn drain_stereo(&self, ring: &mut VecDeque<[f32; 2]>, max_ring: usize) -> bool {
+        unsafe fn drain_stereo(
+            &self,
+            ring: &mut VecDeque<[f32; 2]>,
+            max_ring: usize,
+            stop_flag: &AtomicBool,
+        ) -> bool {
             let cap_vtbl = *(self.capture_client as *const *const *const c_void);
             let get_next_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
                 std::mem::transmute(*(cap_vtbl.add(5)));
@@ -1282,7 +1315,13 @@ mod win {
             if get_next_size(self.capture_client, &mut pkt_frames) < 0 {
                 return false;
             }
-            while pkt_frames > 0 {
+            const MAX_BINAURAL_DRAIN_PACKETS: usize = 64;
+            let mut drained_packets: usize = 0;
+            while pkt_frames > 0 && drained_packets < MAX_BINAURAL_DRAIN_PACKETS {
+                if stop_flag.load(Ordering::Acquire) || BRIDGE_STOP_FLAG.load(Ordering::Acquire) {
+                    break;
+                }
+                drained_packets += 1;
                 let mut data_ptr: *mut u8 = null_mut();
                 let mut num_frames: u32 = 0;
                 let mut flags: u32 = 0;
@@ -1298,6 +1337,10 @@ mod win {
                 ) < 0
                 {
                     return false;
+                }
+                if num_frames == 0 {
+                    let _ = rel_buf(self.capture_client, 0);
+                    break;
                 }
                 let silent = (flags & 0x2) != 0 || data_ptr.is_null();
                 let stride = self.fmt.block_align.max(2);
@@ -1591,22 +1634,98 @@ mod win {
         }
     }
 
-    struct ActiveBridge {
-        original_default_id: String,
-        target_id: String,
-        capture_id: String,
-        join_handle: Option<JoinHandle<()>>,
+    pub(super) struct ActiveBridge {
+        pub(super) original_default_id: String,
+        pub(super) target_id: String,
+        pub(super) capture_id: String,
+        pub(super) stop_flag: Arc<AtomicBool>,
+        pub(super) exited: Arc<(Mutex<bool>, Condvar)>,
+        pub(super) join_handle: Option<JoinHandle<()>>,
     }
 
-    static ACTIVE_BRIDGE: Lazy<Mutex<Option<ActiveBridge>>> = Lazy::new(|| Mutex::new(None));
+    pub(super) struct BridgeSlot {
+        pub(super) active: Option<ActiveBridge>,
+        pub(super) pending_orig_default_id: Option<String>,
+    }
 
-    fn stop_active_bridge_locked(guard: &mut Option<ActiveBridge>, restore_default: bool) {
+    pub(super) static ACTIVE_BRIDGE: Lazy<TrackedMutex<BridgeSlot>> = Lazy::new(|| {
+        TrackedMutex::new(
+            "binaural_dsp::ACTIVE_BRIDGE",
+            BridgeSlot {
+                active: None,
+                pending_orig_default_id: None,
+            },
+        )
+    });
+    static BRIDGE_APPLY_LOCK: Lazy<TrackedMutex<()>> =
+        Lazy::new(|| TrackedMutex::new("binaural_dsp::BRIDGE_APPLY_LOCK", ()));
+
+    const ACTIVE_BRIDGE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+    const BRIDGE_APPLY_LOCK_TIMEOUT: Duration = Duration::from_secs(6);
+    const BRIDGE_SHUTDOWN_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+
+    pub(super) fn retire_bridge_join_async(join_handle: Option<JoinHandle<()>>) {
+        if let Some(j) = join_handle {
+            let _ = std::thread::Builder::new()
+                .name("am-binaural-reap".to_string())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let _ = j.join();
+                });
+        }
+    }
+
+    /// Waits up to `timeout` for a renderer thread to signal exit before joining it synchronously;
+    /// if a hung WASAPI driver exceeds `timeout`, detaches the handle onto a background reaper
+    /// thread so neither `apply_binaural_config` nor `shutdown_binaural_cleanly` ever freezes.
+    pub(super) fn join_bridge_bounded(
+        jh: JoinHandle<()>,
+        exited: Arc<(Mutex<bool>, Condvar)>,
+        timeout: Duration,
+    ) -> bool {
+        let (lock, cvar) = &*exited;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next_done, _) = cvar
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = next_done;
+        }
+        let finished = *done;
+        drop(done);
+        if finished {
+            let _ = jh.join();
+            true
+        } else {
+            crate::logger::warn(
+                "binaural_dsp",
+                "binaural renderer thread did not exit within timeout; detaching to background reaper",
+            );
+            retire_bridge_join_async(Some(jh));
+            false
+        }
+    }
+
+    fn rollback_audio_routing_unlocked(orig_default_id: &str) {
+        crate::audio_viz::set_viz_target_override(None);
+        if !orig_default_id.is_empty() {
+            let _ = crate::audio_viz::set_output_device(orig_default_id);
+        }
+        clear_restore_marker();
+    }
+
+    fn stop_active_bridge_unlocked(br_opt: Option<ActiveBridge>, restore_default: bool) {
         BINAURAL_ACTIVE.store(false, Ordering::Release);
         BINAURAL_LATENCY_US.store(0, Ordering::Release);
-        if let Some(mut br) = guard.take() {
-            BRIDGE_STOP_FLAG.store(true, Ordering::Release);
+        if let Some(mut br) = br_opt {
+            br.stop_flag.store(true, Ordering::Release);
             if let Some(jh) = br.join_handle.take() {
-                let _ = jh.join();
+                let _ = join_bridge_bounded(jh, Arc::clone(&br.exited), Duration::from_millis(600));
             }
             crate::audio_viz::set_viz_target_override(None);
             if restore_default && !br.original_default_id.is_empty() {
@@ -1614,17 +1733,39 @@ mod win {
             }
             clear_restore_marker();
         }
-        if let Ok(mut st) = SHARED_STATUS.write() {
-            st.active = false;
-            st.latency_ms = 0.0;
+        let mut st = rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
+        st.active = false;
+        st.latency_ms = 0.0;
+    }
+
+    fn clear_pending_restore_short() {
+        if let Ok(mut slot) = ACTIVE_BRIDGE.recover_poisoned_timeout(
+            ACTIVE_BRIDGE_LOCK_TIMEOUT,
+            "binaural_dsp::clear_pending_restore",
+        ) {
+            slot.pending_orig_default_id = None;
+        }
+    }
+
+    struct BridgeThreadExitGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for BridgeThreadExitGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
         }
     }
 
     pub fn apply_binaural_config(req: BinauralConfig) -> Result<BinauralStatus, String> {
         let mut cfg = req.sanitized();
-        let mut bridge_guard = ACTIVE_BRIDGE
-            .lock()
-            .map_err(|_| "双耳渲染引擎锁异常".to_string())?;
+        // Serialize concurrent config transitions without holding `ACTIVE_BRIDGE` across COM/I/O/join.
+        let _apply_guard = BRIDGE_APPLY_LOCK
+            .lock_timeout(
+                BRIDGE_APPLY_LOCK_TIMEOUT,
+                "binaural_dsp::apply_binaural_config",
+            )
+            .map_err(|e| e.to_string())?;
 
         let devices = crate::audio_viz::list_output_devices()?;
         let can_enable = devices.len() >= 2;
@@ -1632,8 +1773,26 @@ mod win {
 
         if !cfg.enabled {
             BINAURAL_BYPASS.store(cfg.bypass, Ordering::Release);
-            stop_active_bridge_locked(&mut bridge_guard, true);
-            if let Ok(mut sc) = SHARED_CONFIG.write() {
+            BRIDGE_GENERATION.fetch_add(1, Ordering::AcqRel);
+            let (old_br, pending_restore) = {
+                let mut slot = ACTIVE_BRIDGE
+                    .lock_timeout(
+                        ACTIVE_BRIDGE_LOCK_TIMEOUT,
+                        "binaural_dsp::apply_disable_take",
+                    )
+                    .map_err(|e| e.to_string())?;
+                (slot.active.take(), slot.pending_orig_default_id.take())
+            };
+            if old_br.is_some() {
+                stop_active_bridge_unlocked(old_br, true);
+            } else {
+                stop_active_bridge_unlocked(None, false);
+                if let Some(orig_id) = pending_restore {
+                    rollback_audio_routing_unlocked(&orig_id);
+                }
+            }
+            {
+                let mut sc = rw_write_recover(&SHARED_CONFIG, "binaural_dsp::SHARED_CONFIG");
                 *sc = cfg.clone();
             }
             let st = BinauralStatus {
@@ -1649,7 +1808,8 @@ mod win {
                 can_enable,
                 message: Some("本地双耳空间渲染器已关闭，已恢复原物理设备直出".to_string()),
             };
-            if let Ok(mut ss) = SHARED_STATUS.write() {
+            {
+                let mut ss = rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
                 *ss = st.clone();
             }
             return Ok(st);
@@ -1670,10 +1830,26 @@ mod win {
             .map(|d| d.id.clone())
             .unwrap_or_else(|| devices[0].id.clone());
 
-        let orig_default_id = bridge_guard
-            .as_ref()
-            .map(|b| b.original_default_id.clone())
-            .unwrap_or_else(|| current_default_id.clone());
+        let (existing_orig_default_id, existing_endpoints) = {
+            let slot = ACTIVE_BRIDGE
+                .lock_timeout(
+                    ACTIVE_BRIDGE_LOCK_TIMEOUT,
+                    "binaural_dsp::apply_inspect_existing",
+                )
+                .map_err(|e| e.to_string())?;
+            let orig = slot
+                .active
+                .as_ref()
+                .map(|b| b.original_default_id.clone())
+                .or_else(|| slot.pending_orig_default_id.clone());
+            let eps = slot
+                .active
+                .as_ref()
+                .map(|b| (b.target_id.clone(), b.capture_id.clone()));
+            (orig, eps)
+        };
+
+        let orig_default_id = existing_orig_default_id.unwrap_or_else(|| current_default_id.clone());
 
         // Auto-select target physical headphone/speaker if unset or missing
         if cfg.target_device_id.is_empty() || !devices.iter().any(|d| d.id == cfg.target_device_id)
@@ -1721,39 +1897,66 @@ mod win {
             .unwrap_or_default();
 
         // Hot-update DSP parameters in-place with ZERO gap if routing endpoints haven't changed!
-        let same_endpoints = bridge_guard
+        let same_endpoints = existing_endpoints
             .as_ref()
-            .map(|b| b.target_id == cfg.target_device_id && b.capture_id == cfg.capture_bus_id)
-            .unwrap_or(false);
+            .is_some_and(|(t, c)| *t == cfg.target_device_id && *c == cfg.capture_bus_id);
 
-        if let Ok(mut sc) = SHARED_CONFIG.write() {
+        {
+            let mut sc = rw_write_recover(&SHARED_CONFIG, "binaural_dsp::SHARED_CONFIG");
             *sc = cfg.clone();
         }
         CONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
 
         if same_endpoints {
             BINAURAL_BYPASS.store(cfg.bypass, Ordering::Release);
-            if let Ok(mut ss) = SHARED_STATUS.write() {
-                ss.bypass = cfg.bypass;
-                ss.config = cfg.clone();
-                ss.message = Some(if cfg.bypass {
-                    "已切入原声直通对比 (A/B Bypass)，0ms 无缝监听干声".to_string()
-                } else {
-                    format!("Apple 级双耳空间渲染实时生效中 → {target_name}")
-                });
-                return Ok(ss.clone());
-            }
+            let mut ss = rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
+            ss.bypass = cfg.bypass;
+            ss.config = cfg.clone();
+            ss.message = Some(if cfg.bypass {
+                "已切入原声直通对比 (A/B Bypass)，0ms 无缝监听干声".to_string()
+            } else {
+                format!("Apple 级双耳空间渲染实时生效中 → {target_name}")
+            });
+            return Ok(ss.clone());
         }
 
-        // Restart bridge if endpoints changed or bridge wasn't active yet
-        stop_active_bridge_locked(&mut bridge_guard, false);
+        // Take out any previous bridge under a short lock and stop it completely UNLOCKED.
+        let old_br = {
+            let mut slot = ACTIVE_BRIDGE
+                .lock_timeout(
+                    ACTIVE_BRIDGE_LOCK_TIMEOUT,
+                    "binaural_dsp::apply_take_old_bridge",
+                )
+                .map_err(|e| e.to_string())?;
+            slot.active.take()
+        };
+        stop_active_bridge_unlocked(old_br, false);
+
+        let my_gen = BRIDGE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut slot = ACTIVE_BRIDGE
+                .lock_timeout(
+                    ACTIVE_BRIDGE_LOCK_TIMEOUT,
+                    "binaural_dsp::apply_mark_pending",
+                )
+                .map_err(|e| e.to_string())?;
+            slot.pending_orig_default_id = Some(orig_default_id.clone());
+        }
 
         // Save crash-recovery marker BEFORE switching Windows default endpoint to the auxiliary capture bus
         save_restore_marker(&orig_default_id);
-        crate::audio_viz::set_output_device(&cfg.capture_bus_id)?;
+        if let Err(e) = crate::audio_viz::set_output_device(&cfg.capture_bus_id) {
+            clear_pending_restore_short();
+            clear_restore_marker();
+            return Err(e);
+        }
         crate::audio_viz::set_viz_target_override(Some(cfg.target_device_id.clone()));
 
         BRIDGE_STOP_FLAG.store(false, Ordering::Release);
+        let bridge_stop = Arc::new(AtomicBool::new(false));
+        let bridge_stop_thread = Arc::clone(&bridge_stop);
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_thread = Arc::clone(&exited);
         let cap_id_thread = cfg.capture_bus_id.clone();
         let dst_id_thread = cfg.target_device_id.clone();
         let tgt_name_thread = target_name.clone();
@@ -1762,128 +1965,133 @@ mod win {
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
 
-        let jh = std::thread::Builder::new()
+        let jh = match std::thread::Builder::new()
             .name("am-binaural-renderer".to_string())
-            .spawn(move || unsafe {
-                let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
-                let _ = crate::am_agent::init_process_com_security();
-                let keeper = SilentClockKeeper::open(&cap_id_thread);
-                let cap = match WasapiCaptureEndpoint::open_loopback(&cap_id_thread) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(k) = keeper {
-                            k.close();
+            .spawn(move || {
+                let _exit_guard = BridgeThreadExitGuard(exited_thread);
+                unsafe {
+                    let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
+                    let _ = crate::am_agent::init_process_com_security();
+                    let keeper = SilentClockKeeper::open(&cap_id_thread);
+                    let cap = match WasapiCaptureEndpoint::open_loopback(&cap_id_thread) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if let Some(k) = keeper {
+                                k.close();
+                            }
+                            let _ = ready_tx.send(Err(e));
+                            return;
                         }
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let ren = match WasapiRenderEndpoint::open_render(&dst_id_thread) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        cap.close();
-                        if let Some(k) = keeper {
-                            k.close();
-                        }
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-
-                let dst_sr = ren.sample_rate.max(8_000);
-                let src_sr = cap.sample_rate.max(8_000);
-                BINAURAL_BYPASS.store(init_cfg.bypass, Ordering::Release);
-                BINAURAL_LATENCY_US.store(34_000, Ordering::Release);
-                BINAURAL_ACTIVE.store(true, Ordering::Release);
-                let _ = ready_tx.send(Ok(dst_sr));
-
-                let mut engine = BinauralEngine::new(dst_sr, init_cfg);
-                let mut seen_gen = CONFIG_GENERATION.load(Ordering::Acquire);
-
-                let target_ring_frames = ((src_sr as usize) * 18) / 1000; // ~18ms jitter buffer
-                let max_ring_frames = ((src_sr as usize) * 120) / 1000;
-                let mut ring: VecDeque<[f32; 2]> = VecDeque::with_capacity(max_ring_frames + 512);
-                let mut phase: f64 = 0.0;
-                let base_ratio = (src_sr as f64) / (dst_sr as f64);
-                let mut work_buf: Vec<[f32; 2]> = Vec::with_capacity(2048);
-                let mut last_stat_update = Instant::now();
-
-                while !BRIDGE_STOP_FLAG.load(Ordering::Acquire) {
-                    let g = CONFIG_GENERATION.load(Ordering::Acquire);
-                    if g != seen_gen {
-                        seen_gen = g;
-                        if let Ok(latest) = SHARED_CONFIG.read() {
-                            BINAURAL_BYPASS.store(latest.bypass, Ordering::Release);
-                            engine.update_config(latest.clone());
-                        }
-                    }
-
-                    if let Some(ref k) = keeper {
-                        k.tick_silence();
-                    }
-
-                    if !cap.drain_stereo(&mut ring, max_ring_frames) {
-                        break;
-                    }
-
-                    let Some(avail_out) = ren.available_frames() else {
-                        break;
                     };
-                    let max_chunk = (dst_sr / 50).max(128); // max 20ms per write
-                    let to_write = avail_out.min(max_chunk) as usize;
-
-                    if to_write >= 32 {
-                        work_buf.clear();
-                        if ring.len() >= 8 {
-                            let err_frames = (ring.len() as f64) - (target_ring_frames as f64);
-                            let drift = (err_frames * 0.000_004).clamp(-0.0015, 0.0015);
-                            let step = base_ratio * (1.0 + drift);
-
-                            for _ in 0..to_write {
-                                let idx = phase.floor() as usize;
-                                if idx + 3 >= ring.len() {
-                                    work_buf.push([0.0, 0.0]);
-                                } else {
-                                    let t = (phase - (idx as f64)) as f32;
-                                    let p0 = ring[idx];
-                                    let p1 = ring[idx + 1];
-                                    let p2 = ring[idx + 2];
-                                    let p3 = ring[idx + 3];
-                                    let l = hermite_interp(p0[0], p1[0], p2[0], p3[0], t);
-                                    let r = hermite_interp(p0[1], p1[1], p2[1], p3[1], t);
-                                    work_buf.push([l, r]);
-                                    phase += step;
-                                }
+                    let ren = match WasapiRenderEndpoint::open_render(&dst_id_thread) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            cap.close();
+                            if let Some(k) = keeper {
+                                k.close();
                             }
-                            let consumed = phase.floor() as usize;
-                            if consumed > 0 {
-                                let drop_n = consumed.min(ring.len().saturating_sub(4));
-                                ring.drain(..drop_n);
-                                phase -= drop_n as f64;
-                            }
-                        } else {
-                            work_buf.resize(to_write, [0.0, 0.0]);
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    let dst_sr = ren.sample_rate.max(8_000);
+                    let src_sr = cap.sample_rate.max(8_000);
+                    BINAURAL_BYPASS.store(init_cfg.bypass, Ordering::Release);
+                    BINAURAL_LATENCY_US.store(34_000, Ordering::Release);
+                    BINAURAL_ACTIVE.store(true, Ordering::Release);
+                    let _ = ready_tx.send(Ok(dst_sr));
+
+                    let mut engine = BinauralEngine::new(dst_sr, init_cfg);
+                    let mut seen_gen = CONFIG_GENERATION.load(Ordering::Acquire);
+
+                    let target_ring_frames = ((src_sr as usize) * 18) / 1000; // ~18ms jitter buffer
+                    let max_ring_frames = ((src_sr as usize) * 120) / 1000;
+                    let mut ring: VecDeque<[f32; 2]> = VecDeque::with_capacity(max_ring_frames + 512);
+                    let mut phase: f64 = 0.0;
+                    let base_ratio = (src_sr as f64) / (dst_sr as f64);
+                    let mut work_buf: Vec<[f32; 2]> = Vec::with_capacity(2048);
+                    let mut last_stat_update = Instant::now();
+
+                    while !bridge_stop_thread.load(Ordering::Acquire)
+                        && !BRIDGE_STOP_FLAG.load(Ordering::Acquire)
+                    {
+                        let g = CONFIG_GENERATION.load(Ordering::Acquire);
+                        if g != seen_gen {
+                            seen_gen = g;
+                            let latest = rw_read_recover(&SHARED_CONFIG, "binaural_dsp::SHARED_CONFIG")
+                                .clone();
+                            BINAURAL_BYPASS.store(latest.bypass, Ordering::Release);
+                            engine.update_config(latest);
                         }
 
-                        let (corr, width_pct) = engine.process_stereo_block(&mut work_buf);
-                        if !ren.write_stereo(&work_buf) {
+                        if let Some(ref k) = keeper {
+                            k.tick_silence();
+                        }
+
+                        if !cap.drain_stereo(&mut ring, max_ring_frames, &bridge_stop_thread) {
                             break;
                         }
 
-                        if last_stat_update.elapsed() >= Duration::from_millis(120) {
-                            last_stat_update = Instant::now();
-                            let ren_pad_frames =
-                                ren.buffer_frames.saturating_sub(avail_out) as usize + to_write;
-                            let total_lat_sec = ((ring.len() as f32) / (src_sr as f32)
-                                + (ren_pad_frames as f32) / (dst_sr as f32))
-                                .clamp(0.012, 0.160);
-                            let lat_ms = total_lat_sec * 1000.0;
-                            BINAURAL_LATENCY_US.store(
-                                (total_lat_sec * 1_000_000.0).round() as u32,
-                                Ordering::Release,
-                            );
-                            BINAURAL_ACTIVE.store(true, Ordering::Release);
-                            if let Ok(mut ss) = SHARED_STATUS.write() {
+                        let Some(avail_out) = ren.available_frames() else {
+                            break;
+                        };
+                        let max_chunk = (dst_sr / 50).max(128); // max 20ms per write
+                        let to_write = avail_out.min(max_chunk) as usize;
+
+                        if to_write >= 32 {
+                            work_buf.clear();
+                            if ring.len() >= 8 {
+                                let err_frames = (ring.len() as f64) - (target_ring_frames as f64);
+                                let drift = (err_frames * 0.000_004).clamp(-0.0015, 0.0015);
+                                let step = base_ratio * (1.0 + drift);
+
+                                for _ in 0..to_write {
+                                    let idx = phase.floor() as usize;
+                                    if idx + 3 >= ring.len() {
+                                        work_buf.push([0.0, 0.0]);
+                                    } else {
+                                        let t = (phase - (idx as f64)) as f32;
+                                        let p0 = ring[idx];
+                                        let p1 = ring[idx + 1];
+                                        let p2 = ring[idx + 2];
+                                        let p3 = ring[idx + 3];
+                                        let l = hermite_interp(p0[0], p1[0], p2[0], p3[0], t);
+                                        let r = hermite_interp(p0[1], p1[1], p2[1], p3[1], t);
+                                        work_buf.push([l, r]);
+                                        phase += step;
+                                    }
+                                }
+                                let consumed = phase.floor() as usize;
+                                if consumed > 0 {
+                                    let drop_n = consumed.min(ring.len().saturating_sub(4));
+                                    ring.drain(..drop_n);
+                                    phase -= drop_n as f64;
+                                }
+                            } else {
+                                work_buf.resize(to_write, [0.0, 0.0]);
+                            }
+
+                            let (corr, width_pct) = engine.process_stereo_block(&mut work_buf);
+                            if !ren.write_stereo(&work_buf) {
+                                break;
+                            }
+
+                            if last_stat_update.elapsed() >= Duration::from_millis(120) {
+                                last_stat_update = Instant::now();
+                                let ren_pad_frames =
+                                    ren.buffer_frames.saturating_sub(avail_out) as usize + to_write;
+                                let total_lat_sec = ((ring.len() as f32) / (src_sr as f32)
+                                    + (ren_pad_frames as f32) / (dst_sr as f32))
+                                    .clamp(0.012, 0.160);
+                                let lat_ms = total_lat_sec * 1000.0;
+                                BINAURAL_LATENCY_US.store(
+                                    (total_lat_sec * 1_000_000.0).round() as u32,
+                                    Ordering::Release,
+                                );
+                                BINAURAL_ACTIVE.store(true, Ordering::Release);
+                                let mut ss =
+                                    rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
                                 ss.active = true;
                                 ss.sample_rate = dst_sr;
                                 ss.latency_ms = (lat_ms * 10.0).round() / 10.0;
@@ -1893,33 +2101,78 @@ mod win {
                                 ss.capture_bus_name = cap_name_thread.clone();
                             }
                         }
+
+                        std::thread::sleep(Duration::from_millis(5));
                     }
 
-                    std::thread::sleep(Duration::from_millis(5));
+                    BINAURAL_ACTIVE.store(false, Ordering::Release);
+                    BINAURAL_LATENCY_US.store(0, Ordering::Release);
+                    {
+                        let mut ss =
+                            rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
+                        ss.active = false;
+                        ss.latency_ms = 0.0;
+                    }
+                    ren.close();
+                    cap.close();
+                    if let Some(k) = keeper {
+                        k.close();
+                    }
                 }
-
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                // Immediately restore the user's physical default audio device on spawn failure!
+                clear_pending_restore_short();
                 BINAURAL_ACTIVE.store(false, Ordering::Release);
                 BINAURAL_LATENCY_US.store(0, Ordering::Release);
-                if let Ok(mut ss) = SHARED_STATUS.write() {
+                rollback_audio_routing_unlocked(&orig_default_id);
+                {
+                    let mut ss = rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
                     ss.active = false;
                     ss.latency_ms = 0.0;
                 }
-                ren.close();
-                cap.close();
-                if let Some(k) = keeper {
-                    k.close();
-                }
-            })
-            .map_err(|e| format!("启动双耳渲染实时音频线程失败: {e}"))?;
+                return Err(format!("启动双耳渲染实时音频线程失败: {e}"));
+            }
+        };
 
         match ready_rx.recv_timeout(Duration::from_secs(4)) {
             Ok(Ok(sr)) => {
-                *bridge_guard = Some(ActiveBridge {
-                    original_default_id: orig_default_id.clone(),
-                    target_id: cfg.target_device_id.clone(),
-                    capture_id: cfg.capture_bus_id.clone(),
-                    join_handle: Some(jh),
-                });
+                let mut pending_jh = Some(jh);
+                let install_res: Result<(), (Option<String>, String)> =
+                    match ACTIVE_BRIDGE.lock_timeout(
+                        ACTIVE_BRIDGE_LOCK_TIMEOUT,
+                        "binaural_dsp::apply_install_bridge",
+                    ) {
+                        Ok(mut slot) => {
+                            if BRIDGE_GENERATION.load(Ordering::Acquire) != my_gen {
+                                let restore_needed = slot.pending_orig_default_id.take();
+                                Err((restore_needed, "双耳渲染初始化已被中断".to_string()))
+                            } else {
+                                slot.pending_orig_default_id = None;
+                                slot.active = Some(ActiveBridge {
+                                    original_default_id: orig_default_id.clone(),
+                                    target_id: cfg.target_device_id.clone(),
+                                    capture_id: cfg.capture_bus_id.clone(),
+                                    stop_flag: Arc::clone(&bridge_stop),
+                                    exited,
+                                    join_handle: pending_jh.take(),
+                                });
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err((Some(orig_default_id.clone()), e.to_string())),
+                    };
+                if let Err((restore_needed, err_msg)) = install_res {
+                    bridge_stop.store(true, Ordering::Release);
+                    BINAURAL_ACTIVE.store(false, Ordering::Release);
+                    BINAURAL_LATENCY_US.store(0, Ordering::Release);
+                    retire_bridge_join_async(pending_jh);
+                    if let Some(restore_id) = restore_needed {
+                        rollback_audio_routing_unlocked(&restore_id);
+                    }
+                    return Err(err_msg);
+                }
                 let st = BinauralStatus {
                     active: true,
                     bypass: cfg.bypass,
@@ -1935,28 +2188,30 @@ mod win {
                         "Apple 级本地双耳渲染已激活：{capture_name} (捕获) → HRTF 空间引擎 → {target_name}"
                     )),
                 };
-                if let Ok(mut ss) = SHARED_STATUS.write() {
+                {
+                    let mut ss = rw_write_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS");
                     *ss = st.clone();
                 }
                 Ok(st)
             }
             Ok(Err(e)) => {
+                clear_pending_restore_short();
+                bridge_stop.store(true, Ordering::Release);
                 BINAURAL_ACTIVE.store(false, Ordering::Release);
                 BINAURAL_LATENCY_US.store(0, Ordering::Release);
-                let _ = jh.join();
-                crate::audio_viz::set_viz_target_override(None);
-                let _ = crate::audio_viz::set_output_device(&orig_default_id);
-                clear_restore_marker();
+                let _ = join_bridge_bounded(jh, exited, Duration::from_millis(500));
+                rollback_audio_routing_unlocked(&orig_default_id);
                 Err(e)
             }
             Err(_) => {
-                BRIDGE_STOP_FLAG.store(true, Ordering::Release);
+                // On 4s readiness timeout, NEVER block forever on `jh.join()`: detach/reap on a
+                // background thread and immediately roll back Windows default output device!
+                clear_pending_restore_short();
+                bridge_stop.store(true, Ordering::Release);
                 BINAURAL_ACTIVE.store(false, Ordering::Release);
                 BINAURAL_LATENCY_US.store(0, Ordering::Release);
-                let _ = jh.join();
-                crate::audio_viz::set_viz_target_override(None);
-                let _ = crate::audio_viz::set_output_device(&orig_default_id);
-                clear_restore_marker();
+                retire_bridge_join_async(Some(jh));
+                rollback_audio_routing_unlocked(&orig_default_id);
                 Err("初始化双耳空间渲染管线超时".to_string())
             }
         }
@@ -1964,21 +2219,43 @@ mod win {
 
     pub fn get_binaural_status() -> BinauralStatus {
         let can_enable = CACHED_CAN_ENABLE.load(Ordering::Relaxed);
-        if let Ok(st) = SHARED_STATUS.read() {
-            let mut out = st.clone();
-            out.can_enable = can_enable;
-            if let Ok(cfg) = SHARED_CONFIG.read() {
-                out.config = cfg.clone();
-                out.bypass = cfg.bypass;
-            }
-            return out;
-        }
-        BinauralStatus::default()
+        let mut out = rw_read_recover(&SHARED_STATUS, "binaural_dsp::SHARED_STATUS").clone();
+        out.can_enable = can_enable;
+        let cfg = rw_read_recover(&SHARED_CONFIG, "binaural_dsp::SHARED_CONFIG").clone();
+        out.config = cfg.clone();
+        out.bypass = cfg.bypass;
+        out
     }
 
     pub fn shutdown_binaural_cleanly() {
-        if let Ok(mut guard) = ACTIVE_BRIDGE.lock() {
-            stop_active_bridge_locked(&mut guard, true);
+        BRIDGE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        BRIDGE_STOP_FLAG.store(true, Ordering::Release);
+        BINAURAL_ACTIVE.store(false, Ordering::Release);
+        BINAURAL_LATENCY_US.store(0, Ordering::Release);
+        let taken = match ACTIVE_BRIDGE.recover_poisoned_timeout(
+            BRIDGE_SHUTDOWN_LOCK_TIMEOUT,
+            "binaural_dsp::shutdown_binaural_cleanly",
+        ) {
+            Ok(mut slot) => Some((slot.active.take(), slot.pending_orig_default_id.take())),
+            Err(_) => None,
+        };
+        match taken {
+            Some((Some(br), _)) => {
+                stop_active_bridge_unlocked(Some(br), true);
+            }
+            Some((None, Some(orig_id))) => {
+                stop_active_bridge_unlocked(None, false);
+                rollback_audio_routing_unlocked(&orig_id);
+            }
+            Some((None, None)) => {
+                stop_active_bridge_unlocked(None, false);
+            }
+            None => {
+                // Last-resort restore from crash-recovery marker if ACTIVE_BRIDGE ever timed out.
+                crate::audio_viz::set_viz_target_override(None);
+                restore_stale_routing_on_startup();
+                stop_active_bridge_unlocked(None, false);
+            }
         }
     }
 }
@@ -1996,3 +2273,81 @@ mod win {
 }
 
 pub use win::{apply_binaural_config, get_binaural_status, shutdown_binaural_cleanly};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn join_bridge_bounded_detaches_hung_thread_without_blocking_forever() {
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_bg = Arc::clone(&exited);
+        let jh = std::thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let (lock, cvar) = &*exited_bg;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
+        });
+
+        let started = Instant::now();
+        let joined_sync = win::join_bridge_bounded(jh, exited, Duration::from_millis(60));
+        let elapsed = started.elapsed();
+
+        assert!(
+            !joined_sync,
+            "hung thread must time out and detach to background reaper"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "bounded join must return near timeout; took {:?}",
+            elapsed
+        );
+        // Unblock the detached worker so the background reaper finishes cleanly.
+        let _ = release_tx.send(());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shutdown_binaural_cleanly_recovers_active_bridge_and_clears_active_flag() {
+        BINAURAL_ACTIVE.store(true, Ordering::Release);
+        {
+            let mut st = rw_write_recover(&SHARED_STATUS, "test::SHARED_STATUS");
+            st.active = true;
+            st.latency_ms = 34.0;
+        }
+        shutdown_binaural_cleanly();
+        assert!(!BINAURAL_ACTIVE.load(Ordering::Acquire));
+        let st = get_binaural_status();
+        assert!(!st.active);
+        assert_eq!(st.latency_ms, 0.0);
+    }
+
+    #[test]
+    fn binaural_config_sanitized_clamps_ranges() {
+        let cfg = BinauralConfig {
+            enabled: true,
+            bypass: false,
+            preset: "  ".to_string(),
+            spatial_width: 5.0,
+            room_ambience: -1.0,
+            crossfeed: 2.0,
+            center_focus: 0.1,
+            bass_warmth_db: 99.0,
+            target_device_id: " dev-1 ".to_string(),
+            capture_bus_id: " bus-2 ".to_string(),
+        }
+        .sanitized();
+        assert_eq!(cfg.preset, "apple_spatial");
+        assert_eq!(cfg.spatial_width, 1.6);
+        assert_eq!(cfg.room_ambience, 0.0);
+        assert_eq!(cfg.crossfeed, 0.8);
+        assert_eq!(cfg.center_focus, 0.45);
+        assert_eq!(cfg.bass_warmth_db, 6.0);
+        assert_eq!(cfg.target_device_id, "dev-1");
+        assert_eq!(cfg.capture_bus_id, "bus-2");
+    }
+}

@@ -20,8 +20,10 @@ pub mod perf_policy;
 pub mod qq_api;
 pub mod smtc;
 pub mod spotify_api;
+pub mod sync_guard;
 pub mod theme;
 pub mod updater;
+pub mod watchdog;
 
 #[cfg(target_os = "windows")]
 pub mod app_ui;
@@ -275,6 +277,7 @@ mod win_app {
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
     use crate::binaural_dsp;
     use crate::d2d_renderer::D2DRenderer;
+    use crate::watchdog::{self, UiStage};
 
     use std::cell::RefCell;
     use std::ffi::c_void;
@@ -324,8 +327,9 @@ mod win_app {
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
         SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE,
-        WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
+        WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
         WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING,
@@ -575,16 +579,19 @@ mod win_app {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
-            hmenu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize;
+        let chosen = {
+            let _modal = watchdog::enter_modal_pause();
+            TrackPopupMenu(
+                hmenu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                Some(0),
+                hwnd,
+                None,
+            )
+            .0 as usize
+        };
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
 
@@ -955,6 +962,7 @@ mod win_app {
             }
 
             WM_ENTERSIZEMOVE => {
+                watchdog::set_modal_sizemove(true);
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
@@ -968,6 +976,7 @@ mod win_app {
             }
 
             WM_EXITSIZEMOVE => {
+                watchdog::set_modal_sizemove(false);
                 let _ = KillTimer(Some(hwnd), SIZEMOVE_TIMER_ID);
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -982,6 +991,21 @@ mod win_app {
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
+            }
+
+            WM_ENTERMENULOOP => {
+                watchdog::set_modal_menu(true);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_EXITMENULOOP => {
+                watchdog::set_modal_menu(false);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_CANCELMODE => {
+                watchdog::clear_stuck_modal_flags_on_cancel_mode();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
             WM_SIZING => {
@@ -1005,7 +1029,10 @@ mod win_app {
                             if let Some(ctx) = borrow.as_mut() {
                                 if ctx.in_sizemove {
                                     let _ = sync_window_geometry_if_needed(hwnd, ctx);
-                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+                                        let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    }
                                     if (ctx.dirty || ctx.ui.needs_continuous_animation())
                                         && ctx.last_modal_render.elapsed()
                                             >= std::time::Duration::from_millis(12)
@@ -1016,7 +1043,11 @@ mod win_app {
                                             .as_secs_f32()
                                             .clamp(0.002, 0.05);
                                         ctx.last_modal_render = Instant::now();
-                                        ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                        {
+                                            let _busy =
+                                                watchdog::begin_ui_busy(UiStage::Render, msg);
+                                            ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                        }
                                         ctx.dirty = false;
                                     }
                                 }
@@ -1060,8 +1091,14 @@ mod win_app {
                                     .as_secs_f32()
                                     .clamp(0.001, 0.033);
                                 ctx.last_modal_render = Instant::now();
-                                let _ = ctx.ui.drain_messages(&mut ctx.renderer);
-                                ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                }
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
+                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                }
                                 ctx.dirty = false;
                             }
                         }
@@ -1207,8 +1244,14 @@ mod win_app {
                                         .as_secs_f32()
                                         .clamp(0.001, 0.033);
                                     ctx.last_modal_render = Instant::now();
-                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
-                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+                                        let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    }
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
+                                        ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                    }
                                     ctx.dirty = false;
                                 } else {
                                     ctx.dirty = true;
@@ -1793,6 +1836,8 @@ mod win_app {
 
             WM_DESTROY => {
                 crate::logger::info("window", "WM_DESTROY received, shutting down");
+                watchdog::stop_ui_watchdog();
+                let _ = ShowWindow(hwnd, SW_HIDE);
                 remove_tray_icon(hwnd);
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -1804,9 +1849,28 @@ mod win_app {
                     }
                 });
                 crate::smtc::shutdown_publisher();
-                crate::native_player::stop_and_clear();
-                crate::web_am_player::shutdown();
-                crate::spotify_player::shutdown();
+                let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                let _ = std::thread::Builder::new()
+                    .name("am-shutdown-cleanup".to_string())
+                    .spawn(move || {
+                        if let Err(fault) = crate::native_player::stop_and_clear_timed(
+                            Duration::from_millis(400),
+                        ) {
+                            crate::logger::warn(
+                                "exit",
+                                &format!("native_player shutdown timed out: {fault}"),
+                            );
+                        }
+                        crate::web_am_player::shutdown();
+                        crate::spotify_player::shutdown();
+                        let _ = done_tx.send(());
+                    });
+                if done_rx.recv_timeout(Duration::from_millis(1500)).is_err() {
+                    crate::logger::warn(
+                        "exit",
+                        "Backend shutdown exceeded 1.5s budget; proceeding with PostQuitMessage",
+                    );
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -2018,10 +2082,15 @@ mod win_app {
             ) {
                 Ok(h) => h,
                 Err(e) => {
+                    let _modal = watchdog::enter_modal_pause();
                     am_agent::show_fatal_error_dialog(&format!("创建窗口失败: {e}"));
                     return;
                 }
             };
+
+            if hwnd.0 as isize != 0 {
+                watchdog::start_ui_watchdog(hwnd.0 as isize, crate::sync_guard::current_tid());
+            }
 
             // Disable OS window rounding & OS rectangular border so DirectComposition renders our
             // exact adjustable rounded-rectangle Liquid Glass window border (0..28 px)!
@@ -2057,6 +2126,8 @@ mod win_app {
             let renderer = match D2DRenderer::new(hwnd, w_px, h_px, scale) {
                 Ok(r) => r,
                 Err(e) => {
+                    watchdog::stop_ui_watchdog();
+                    let _modal = watchdog::enter_modal_pause();
                     am_agent::show_fatal_error_dialog(&format!("初始化 Direct2D 渲染器失败: {e}"));
                     return;
                 }
@@ -2195,7 +2266,11 @@ mod win_app {
                             } else if ctx.ui.is_window_minimized {
                                 ctx.ui.resume_from_minimize();
                             }
-                            if ctx.ui.drain_messages(&mut ctx.renderer) {
+                            let drained = {
+                                let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
+                                ctx.ui.drain_messages(&mut ctx.renderer)
+                            };
+                            if drained {
                                 ctx.dirty = true;
                             }
                             animating = !is_minimized && ctx.ui.needs_continuous_animation();
@@ -2216,7 +2291,10 @@ mod win_app {
                             break;
                         }
                         let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                        {
+                            let _busy = watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                            DispatchMessageW(&msg);
+                        }
                     }
                     if !running {
                         break;
@@ -2235,8 +2313,14 @@ mod win_app {
                                 ctx.ui.current_monitor_hz = ctx.monitor_hz;
                                 ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
                                 ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
-                                let _ = ctx.ui.drain_messages(&mut ctx.renderer);
-                                ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
+                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                }
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
+                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
+                                }
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
                             }
@@ -2306,9 +2390,11 @@ mod win_app {
                         (false, 60u32)
                     } else {
                         WIN_CTX.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|c| (c.dirty, c.monitor_hz.clamp(30, 240)))
+                            cell.try_borrow()
+                                .ok()
+                                .and_then(|b| {
+                                    b.as_ref().map(|c| (c.dirty, c.monitor_hz.clamp(30, 240)))
+                                })
                                 .unwrap_or((false, 60))
                         })
                     };
@@ -2331,7 +2417,11 @@ mod win_app {
                                     break;
                                 }
                                 let _ = TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
+                                {
+                                    let _busy =
+                                        watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                                    DispatchMessageW(&msg);
+                                }
                             }
                             if !running {
                                 break;
@@ -2346,8 +2436,14 @@ mod win_app {
                                     ctx.ui.current_monitor_hz = ctx.monitor_hz;
                                     ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
                                     ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
-                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
-                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
+                                        let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    }
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
+                                        ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                    }
                                     ctx.dirty = false;
                                 }
                             } else {
@@ -2395,7 +2491,10 @@ mod win_app {
                         break;
                     }
                     let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    {
+                        let _busy = watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                        DispatchMessageW(&msg);
+                    }
 
                     // Drain any coalesced messages in the queue before rendering
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -2404,12 +2503,16 @@ mod win_app {
                             break;
                         }
                         let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                        {
+                            let _busy = watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                            DispatchMessageW(&msg);
+                        }
                     }
                     last_frame = Instant::now() - std::time::Duration::from_millis(16);
                 }
             }
 
+            watchdog::stop_ui_watchdog();
             eco_qos_guard.apply(true, false);
             if let Some(th) = hr_timer {
                 let _ = windows::Win32::Foundation::CloseHandle(th);

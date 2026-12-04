@@ -15732,25 +15732,25 @@ avc_1080.m3u8
     }
 
     #[test]
-    fn test_v0216_release_metadata_tray_tooltip_and_app_defaults() {
+    fn test_v0217_release_metadata_tray_tooltip_and_app_defaults() {
         use am_light_lib::app_ui::{AppSettings, CloseWindowAction, APP_VERSION};
         use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
         use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-        assert_eq!(APP_VERSION, "0.2.16");
-        assert!(is_newer_version("0.2.15", "v0.2.16"));
-        assert!(!is_newer_version("0.2.16", "v0.2.16"));
+        assert_eq!(APP_VERSION, "0.2.17");
+        assert!(is_newer_version("0.2.16", "v0.2.17"));
+        assert!(!is_newer_version("0.2.17", "v0.2.17"));
 
-        let notes = embedded_changelog_summary("0.2.16");
-        assert!(notes.contains("已修复 Bug"));
-        assert!(notes.contains("新增与优化"));
-        assert!(notes.contains("实验性 / 说明"));
-        assert!(notes.contains("清晰度三档设置"));
-        assert!(notes.contains("下一首播放"));
-        assert!(notes.contains("系统托盘"));
-        assert!(notes.contains("后台零渲染引擎"));
-        assert!(notes.contains("不推荐"));
-        assert!(notes.contains("AAC 256kbps"));
+        let notes = embedded_changelog_summary("0.2.17");
+        assert!(notes.contains("新增内容"));
+        assert!(notes.contains("Bug 修复"));
+        assert!(notes.contains("界面无响应诊断"));
+        assert!(notes.contains("超时保护"));
+        assert!(notes.contains("横幅提醒"));
+        assert!(notes.contains("未播放歌曲时点击下一首或上一首"));
+        assert!(notes.contains("持续转圈加载"));
+        assert!(notes.contains("本地/NAS 离线文件"));
+        assert!(notes.contains("退出卡住"));
 
         assert_eq!(format_tray_tooltip(""), "AM Light");
         assert_eq!(format_tray_tooltip("夜曲"), "AM Light - 夜曲");

@@ -79,6 +79,19 @@ static ACTIVE_BILI_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<BilibiliQual
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(BilibiliQuality::High192k));
 static ACTIVE_SPOTIFY_TOKEN: once_cell::sync::Lazy<std::sync::RwLock<String>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
+static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(4));
+static PENDING_SYNC_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_SYNC_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_SYNC_DISK_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
+static VIRTUAL_PL_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIRTUAL_PL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VIRTUAL_PL_DISK_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
+static FILE_DIALOG_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
     match b {
@@ -571,6 +584,9 @@ pub struct AppSettings {
     /// Pinned WASAPI output device ID when `follow_system_default_output == false`.
     #[serde(default)]
     pub preferred_output_device_id: String,
+    /// Last surfaced crash or hang diagnostic log mtime (Unix seconds) so startup banners fire once per incident.
+    #[serde(default)]
+    pub last_seen_diag_log_mtime: u64,
 }
 
 impl Default for AppSettings {
@@ -646,6 +662,7 @@ impl Default for AppSettings {
             close_window_action: CloseWindowAction::Ask,
             follow_system_default_output: true,
             preferred_output_device_id: String::new(),
+            last_seen_diag_log_mtime: 0,
         }
     }
 }
@@ -1437,6 +1454,21 @@ pub enum AsyncMsg {
     },
     LocalFolderPicked(PathBuf),
     LocalAudioFilesPicked(Vec<PathBuf>),
+    LocalAudioTracksResolved {
+        tracks: Vec<AgentTrackInput>,
+        from_drop: bool,
+    },
+    LocalLyricsFilePicked(PathBuf),
+    LocalLyricsFileParsed(Result<ParsedLyrics, String>),
+    AmUploadAudioFilesPicked {
+        target_playlist_id: Option<String>,
+        paths: Vec<PathBuf>,
+    },
+    UnseenDiagLogDetected {
+        mtime: u64,
+        is_hang: bool,
+    },
+    ClearPlaybackLoading,
     BiliAccountVerified(bilibili_api::BiliAccountInfo),
     BiliQrStarted(NetEaseQrState),
     BiliQrPolled {
@@ -2834,12 +2866,12 @@ impl AppUi {
         };
         // Avoid auto-connecting AMPLibraryAgent on External SMTC lookups unless built-in playback is active/loading
         lyrics::set_builtin_agent_lyrics_enabled(false);
-        // 2-worker + max-16 blocking pool with 2 MB virtual stacks (Windows lazily commits stack pages
+        // 4-worker + max-32 blocking pool with 2 MB virtual stacks (Windows lazily commits stack pages
         // on demand -> zero extra RAM unless needed, while preventing WIC/SMTC/COM/TLS pool starvation!)
         let rt = ManagedRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(16)
+                .worker_threads(4)
+                .max_blocking_threads(32)
                 .thread_stack_size(2 * 1024 * 1024)
                 .enable_all()
                 .build()
@@ -3362,26 +3394,43 @@ impl AppUi {
                         if get_active_playing_backend() != expected_be {
                             return;
                         }
-                        let res = resolve_and_start_native_track(
-                            &tag,
-                            None,
-                            Some(idx),
-                            &track,
-                            Some(expected_gen),
+                        let res = tokio::time::timeout(
+                            std::time::Duration::from_secs(25),
+                            resolve_and_start_native_track(
+                                &tag,
+                                None,
+                                Some(idx),
+                                &track,
+                                Some(expected_gen),
+                            ),
                         )
                         .await;
                         if get_active_playing_backend() != expected_be {
-                            native_player::stop_and_clear();
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = native_player::stop_and_clear_timed(
+                                    std::time::Duration::from_millis(400),
+                                );
+                            })
+                            .await;
                             return;
                         }
                         match res {
-                            Ok(st) => {
+                            Ok(Ok(st)) => {
                                 let _ = tx_i.send(AsyncMsg::PlaybackUpdated(st));
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 if !native_player::is_download_cancelled_err(&e) {
                                     let _ = tx_i.send(AsyncMsg::BannerError(e));
                                 }
+                            }
+                            Err(_) => {
+                                crate::logger::error(
+                                    "playback",
+                                    "auto_advance_gen_cb timed out after 25s",
+                                );
+                                let _ = tx_i.send(AsyncMsg::BannerError(
+                                    "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                                ));
                             }
                         }
                         Self::post_ui_wake(hwnd_i);
@@ -3443,6 +3492,20 @@ impl AppUi {
         if self.perf_telemetry_monitor.is_none() {
             self.perf_telemetry_monitor = Some(PerfTelemetryMonitor::start());
         }
+
+        let last_seen_diag = self.settings.last_seen_diag_log_mtime;
+        let tx_diag = self.tx.clone();
+        let hwnd_diag = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(Some((_path, mtime, is_hang))) = tokio::task::spawn_blocking(move || {
+                crate::logger::has_unseen_crash_or_hang_log(last_seen_diag)
+            })
+            .await
+            {
+                let _ = tx_diag.send(AsyncMsg::UnseenDiagLogDetected { mtime, is_hang });
+                Self::post_ui_wake(hwnd_diag);
+            }
+        });
     }
 
     /// Cancels all active background playlist transfer & update download tasks on window exit.
@@ -4125,6 +4188,20 @@ impl AppUi {
                     .unwrap_or_else(|| self.playlist_cache.clone());
                 to_write.save_to_path(&path);
             }
+        }
+        if PENDING_SYNC_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            PENDING_SYNC_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _guard = PENDING_SYNC_DISK_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            am_import::save_pending_sync_entries(&self.am_pending_sync);
+        }
+        if VIRTUAL_PL_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            VIRTUAL_PL_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _guard = VIRTUAL_PL_DISK_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            am_import::save_virtual_playlists(&self.am_virtual_playlists);
         }
     }
 
@@ -6464,13 +6541,11 @@ impl AppUi {
                         self.control_player("prev", None);
                     }
                     smtc::SmtcPublishedCommand::SeekSec(sec) => {
-                        let clamped = if self.smtc.duration_sec > 0.5 {
-                            sec.clamp(0.0, self.smtc.duration_sec)
-                        } else {
-                            sec.max(0.0)
-                        };
-                        self.smtc.position_sec = clamped;
-                        self.control_player("seek", Some(clamped));
+                        if sec.is_finite() && self.smtc.duration_sec > 0.5 {
+                            let clamped = sec.clamp(0.0, self.smtc.duration_sec);
+                            self.smtc.position_sec = clamped;
+                            self.control_player("seek", Some(clamped));
+                        }
                     }
                 }
             }
@@ -6920,17 +6995,105 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::LocalAudioFilesPicked(paths) => {
-                    let tracks = local_media::tracks_from_local_file_paths(&paths);
+                    if !paths.is_empty() {
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.rt.spawn(async move {
+                            let tracks = tokio::task::spawn_blocking(move || {
+                                local_media::tracks_from_local_file_paths(&paths)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let _ = tx.send(AsyncMsg::LocalAudioTracksResolved {
+                                tracks,
+                                from_drop: false,
+                            });
+                            Self::post_ui_wake(hwnd);
+                        });
+                    }
+                }
+                AsyncMsg::LocalAudioTracksResolved { tracks, from_drop } => {
                     if tracks.is_empty() {
-                        self.set_banner("所选文件中未包含支持的音频格式".to_string(), true);
+                        if from_drop {
+                            self.set_banner(
+                                "请切换至「Apple Music」后端后再拖入 .ncm 文件进行转码上传"
+                                    .to_string(),
+                                true,
+                            );
+                        } else {
+                            self.set_banner("所选文件中未包含支持的音频格式".to_string(), true);
+                        }
                     } else {
-                        if self.settings.playback_backend != PlaybackBackend::Local {
+                        if !from_drop && self.settings.playback_backend != PlaybackBackend::Local {
                             self.switch_playback_backend(PlaybackBackend::Local);
                         }
                         let n = tracks.len();
-                        self.play_tracks_async(tracks, 0);
+                        if from_drop {
+                            self.play_tracks_async_for_backend(
+                                tracks,
+                                0,
+                                None,
+                                Some(PlaybackBackend::Local),
+                            );
+                        } else {
+                            self.play_tracks_async(tracks, 0);
+                        }
                         self.set_banner(format!("正在播放所选的 {n} 首本地音频"), false);
                     }
+                }
+                AsyncMsg::LocalLyricsFilePicked(path) => {
+                    let _ = self.import_lyrics_from_path(&path);
+                }
+                AsyncMsg::LocalLyricsFileParsed(res) => match res {
+                    Ok(parsed) => {
+                        let key = if self.current_lyrics_key.is_empty() {
+                            "manual:imported".to_string()
+                        } else {
+                            self.current_lyrics_key.clone()
+                        };
+                        self.current_lyrics_key = key.clone();
+                        self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
+                        lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
+                        self.current_lyrics = Some(parsed);
+                        self.lyrics_view.invalidate_layout_cache();
+                        self.lyrics_loading = false;
+                        self.show_lyrics_overlay = true;
+                        self.update_viz_subscription();
+                        self.set_banner("已载入本地同步歌词文件".to_string(), false);
+                    }
+                    Err(err_msg) => {
+                        self.set_banner(err_msg, true);
+                    }
+                },
+                AsyncMsg::AmUploadAudioFilesPicked {
+                    target_playlist_id: _,
+                    paths,
+                } => {
+                    if !paths.is_empty() {
+                        self.upload_local_audio_files_to_am_library(paths);
+                    }
+                }
+                AsyncMsg::UnseenDiagLogDetected { mtime, is_hang } => {
+                    if mtime > self.settings.last_seen_diag_log_mtime {
+                        self.settings.last_seen_diag_log_mtime = mtime;
+                        self.save_settings();
+                        let msg = if is_hang {
+                            "检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看"
+                        } else {
+                            "检测到上次运行出现异常崩溃，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看"
+                        };
+                        self.set_banner_with_duration(
+                            msg.to_string(),
+                            true,
+                            BANNER_MISMATCH_DURATION_MS,
+                        );
+                    }
+                }
+                AsyncMsg::ClearPlaybackLoading => {
+                    self.playback_loading = false;
+                    self.playback_loading_started = None;
+                    self.playback_loading_track_id = None;
+                    self.playback_loading_container_id = None;
                 }
                 AsyncMsg::BiliAccountVerified(info) => {
                     if info.logged_in {
@@ -8111,8 +8274,16 @@ impl AppUi {
                                 .target_playlists
                                 .iter()
                                 .any(|(p, _)| am_import::is_virtual_playlist_id(p));
-                            if !has_virtual_targets {
-                                let _ = am_import::remove_staging_file_if_owned(&ent.staged_path);
+                            if !has_virtual_targets && !ent.staged_path.trim().is_empty() {
+                                let staged_to_remove = ent.staged_path.clone();
+                                self.rt.spawn(async move {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = am_import::remove_staging_file_if_owned(
+                                            &staged_to_remove,
+                                        );
+                                    })
+                                    .await;
+                                });
                             }
                         }
                     }
@@ -8319,6 +8490,18 @@ impl AppUi {
                 self.banner_text = None;
                 changed = true;
             }
+        }
+
+        // Surface any re-entrant lock, lock timeout, or poisoned lock fault immediately as a red banner
+        while let Some(fault_msg) = crate::sync_guard::take_lock_fault_banner() {
+            if self.playback_loading {
+                self.playback_loading = false;
+                self.playback_loading_started = None;
+                self.playback_loading_track_id = None;
+                self.playback_loading_container_id = None;
+            }
+            self.set_banner(fault_msg, true);
+            changed = true;
         }
 
         changed
@@ -9818,6 +10001,13 @@ impl AppUi {
                         let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
                         return;
                     }
+                    // Gate WIC image decodes with a bounded semaphore so bursty scrolling never
+                    // starves playback-control `spawn_blocking` threads!
+                    let _wic_permit = WIC_DECODE_SEM.acquire().await.ok();
+                    if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
+                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        return;
+                    }
                     // Decode & scale WIC pixels off the UI thread so fast scrolling never stalls D2D!
                     let decoded_opt = tokio::task::spawn_blocking(move || {
                         D2DRenderer::decode_artwork_pixels_cpu(&bytes, max_dim)
@@ -9825,6 +10015,7 @@ impl AppUi {
                     .await
                     .ok()
                     .flatten();
+                    drop(_wic_permit);
                     if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
                         let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
                         return;
@@ -9863,12 +10054,10 @@ impl AppUi {
 
     #[inline]
     pub fn has_active_playback(&self) -> bool {
-        !self.smtc.title.trim().is_empty()
-            || self.playback_loading
-            || am_agent::is_agent_active()
-            || native_player::is_active()
-            || web_am_player::is_active()
-            || spotify_player::is_active()
+        self.smtc.active
+            || !self.smtc.title.trim().is_empty()
+            || self.smtc.duration_sec > 0.5
+            || !self.play_next_queue.is_empty()
     }
 
     /// Strict single-song mutual exclusion across ALL 8 backends: stops/pauses every audio engine
@@ -9876,7 +10065,15 @@ impl AppUi {
     /// NetEase, QQ Music, Local/NAS, Bilibili, Spotify, or External SMTC.
     fn stop_other_playback_engines(&mut self, keep: PlaybackBackend) {
         if !keep.uses_native_stream_player() && native_player::is_active() {
-            native_player::stop_and_clear();
+            let _ = native_player::begin_track_transition_gen();
+            self.rt.spawn(async {
+                let _ = tokio::task::spawn_blocking(|| {
+                    let _ = native_player::stop_and_clear_timed(
+                        std::time::Duration::from_millis(400),
+                    );
+                })
+                .await;
+            });
         }
         if keep != PlaybackBackend::NetEase && self.listen_together.in_room {
             self.stop_listen_together_poller();
@@ -10037,7 +10234,12 @@ impl AppUi {
         // Seamless source switching: if a track is loaded or playing, NEVER interrupt audio,
         // lyrics, progress bar, or the existing playlist queue — keep `playing_backend` pinned
         // to the active engine until the user clicks Play in the newly selected music source!
-        let keep_playing = self.has_active_playback();
+        let keep_playing = self.has_active_playback()
+            || self.playback_loading
+            || am_agent::is_agent_active()
+            || native_player::is_active()
+            || web_am_player::is_active()
+            || spotify_player::is_active();
         let prev_playing = self.effective_playing_backend();
 
         let saved_vol = self.settings.playback_volume.clamp(0.0, 1.0);
@@ -14148,9 +14350,18 @@ impl AppUi {
         }
         if self.show_lyrics_overlay {
             let trimmed = pasted.trim().trim_matches('"');
-            let p = std::path::Path::new(trimmed);
-            if !trimmed.is_empty() && p.is_file() {
-                return self.import_lyrics_from_path(p);
+            let looks_like_lyrics_path = !trimmed.is_empty()
+                && !trimmed.contains('\n')
+                && !trimmed.contains('\r')
+                && (trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':'))
+                && std::path::Path::new(trimmed)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        matches!(e.to_ascii_lowercase().as_str(), "ttml" | "lrc" | "yrc" | "txt")
+                    });
+            if looks_like_lyrics_path {
+                return self.import_lyrics_from_path(std::path::Path::new(trimmed));
             }
             if let Some(parsed) = lyrics::parse_any_lyrics_file(pasted) {
                 let key = if self.current_lyrics_key.is_empty() {
@@ -14820,9 +15031,7 @@ impl AppUi {
                 self.execute_action(UiAction::OpenListenTogetherModal);
             }
             LyricsHitAction::ImportLocalLyrics => {
-                if let Some(path) = pick_local_lyrics_file_dialog(self.wake_hwnd) {
-                    let _ = self.import_lyrics_from_path(&path);
-                }
+                self.spawn_pick_local_lyrics_dialog();
             }
             LyricsHitAction::ToggleLyricsVisible => {
                 self.lyrics_view.show_lyrics = !self.lyrics_view.show_lyrics;
@@ -14874,31 +15083,76 @@ impl AppUi {
         }
     }
 
-    pub fn import_lyrics_from_path(&mut self, path: &std::path::Path) -> bool {
-        let Ok(txt) = fs::read_to_string(path) else {
-            self.set_banner("读取本地歌词文件失败".to_string(), true);
-            return false;
-        };
-        if let Some(parsed) = lyrics::parse_any_lyrics_file(&txt) {
-            let key = if self.current_lyrics_key.is_empty() {
-                "manual:imported".to_string()
-            } else {
-                self.current_lyrics_key.clone()
-            };
-            self.current_lyrics_key = key.clone();
-            self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
-            lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
-            self.current_lyrics = Some(parsed);
-            self.lyrics_view.invalidate_layout_cache();
-            self.lyrics_loading = false;
-            self.show_lyrics_overlay = true;
-            self.update_viz_subscription();
-            self.set_banner("已载入本地同步歌词文件".to_string(), false);
-            true
-        } else {
-            self.set_banner("无法解析该歌词文件格式".to_string(), true);
-            false
+    fn spawn_sta_file_dialog<F>(&self, task: F)
+    where
+        F: FnOnce(mpsc::Sender<AsyncMsg>, usize) + Send + 'static,
+    {
+        if self.wake_hwnd == 0 {
+            return;
         }
+        if FILE_DIALOG_OPEN
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        let spawn_res = std::thread::Builder::new()
+            .name("am-file-dialog".to_string())
+            .spawn(move || {
+                struct DialogOpenGuard;
+                impl Drop for DialogOpenGuard {
+                    fn drop(&mut self) {
+                        FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _open_guard = DialogOpenGuard;
+                let _com = StaComGuard::init();
+                let _modal = crate::watchdog::enter_modal_pause();
+                task(tx, hwnd);
+                restore_foreground_window_best_effort(hwnd);
+                Self::post_ui_wake(hwnd);
+            });
+        if let Err(e) = spawn_res {
+            FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+            crate::logger::error("ui", &format!("Failed to spawn STA file dialog thread: {e}"));
+        }
+    }
+
+    fn spawn_pick_local_lyrics_dialog(&self) {
+        self.spawn_sta_file_dialog(|tx, _hwnd| {
+            if let Some(path) = pick_local_lyrics_file_dialog() {
+                let _ = tx.send(AsyncMsg::LocalLyricsFilePicked(path));
+            }
+        });
+    }
+
+    pub fn import_lyrics_from_path(&mut self, path: &std::path::Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let path_owned = path.to_path_buf();
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let txt = fs::read_to_string(&path_owned)
+                    .map_err(|_| "读取本地歌词文件失败".to_string())?;
+                lyrics::parse_any_lyrics_file(&txt)
+                    .ok_or_else(|| "无法解析该歌词文件格式".to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("读取本地歌词文件失败".to_string()));
+            let _ = tx.send(AsyncMsg::LocalLyricsFileParsed(res));
+            Self::post_ui_wake(hwnd);
+        });
+        true
     }
 
     fn handle_viz_action(&mut self, act: VizHitAction) {
@@ -14951,6 +15205,8 @@ impl AppUi {
     }
 
     pub fn execute_action(&mut self, act: UiAction) {
+        crate::watchdog::record_ui_action(ui_action_label(&act));
+        let _busy_action = crate::watchdog::begin_ui_busy(crate::watchdog::UiStage::Action, 0);
         match act {
             UiAction::SwallowClick => {}
             UiAction::WindowMinimize => {
@@ -15393,18 +15649,26 @@ impl AppUi {
                                     None
                                 };
                                 let first = tracks[0].clone();
-                                match resolve_and_start_native_track(
-                                    "netease",
-                                    Some((tracks, 0)),
-                                    None,
-                                    &first,
-                                    Some(transition_gen),
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(25),
+                                    resolve_and_start_native_track(
+                                        "netease",
+                                        Some((tracks, 0)),
+                                        None,
+                                        &first,
+                                        Some(transition_gen),
+                                    ),
                                 )
                                 .await
                                 {
-                                    Ok(st) => {
+                                    Ok(Ok(st)) => {
                                         if get_active_playing_backend() != PlaybackBackend::NetEase {
-                                            native_player::stop_and_clear();
+                                            let _ = tokio::task::spawn_blocking(|| {
+                                                let _ = native_player::stop_and_clear_timed(
+                                                    std::time::Duration::from_millis(400),
+                                                );
+                                            })
+                                            .await;
                                             return;
                                         }
                                         if let Some(init_tracks) = fm_initial_tracks {
@@ -15416,7 +15680,7 @@ impl AppUi {
                                         }
                                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         if !native_player::is_download_cancelled_err(&e) {
                                             if is_personal_fm {
                                                 let _ = tx.send(AsyncMsg::NetEasePersonalFmBatchLoaded {
@@ -15427,6 +15691,22 @@ impl AppUi {
                                             } else {
                                                 let _ = tx.send(AsyncMsg::BannerError(e));
                                             }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        crate::logger::error(
+                                            "playback",
+                                            "NetEase container playback start timed out after 25s",
+                                        );
+                                        let msg = "播放启动超时，已自动恢复界面，请在设置查看日志".to_string();
+                                        if is_personal_fm {
+                                            let _ = tx.send(AsyncMsg::NetEasePersonalFmBatchLoaded {
+                                                gen: fm_gen,
+                                                is_initial: true,
+                                                result: Err(msg),
+                                            });
+                                        } else {
+                                            let _ = tx.send(AsyncMsg::BannerError(msg));
                                         }
                                     }
                                 }
@@ -15493,26 +15773,43 @@ impl AppUi {
                                     shuffle_slice_from(&mut tracks, 0);
                                 }
                                 let first = tracks[0].clone();
-                                match resolve_and_start_native_track(
-                                    "qqmusic",
-                                    Some((tracks, 0)),
-                                    None,
-                                    &first,
-                                    Some(transition_gen),
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(25),
+                                    resolve_and_start_native_track(
+                                        "qqmusic",
+                                        Some((tracks, 0)),
+                                        None,
+                                        &first,
+                                        Some(transition_gen),
+                                    ),
                                 )
                                 .await
                                 {
-                                    Ok(st) => {
+                                    Ok(Ok(st)) => {
                                         if get_active_playing_backend() != PlaybackBackend::QQMusic {
-                                            native_player::stop_and_clear();
+                                            let _ = tokio::task::spawn_blocking(|| {
+                                                let _ = native_player::stop_and_clear_timed(
+                                                    std::time::Duration::from_millis(400),
+                                                );
+                                            })
+                                            .await;
                                             return;
                                         }
                                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         if !native_player::is_download_cancelled_err(&e) {
                                             let _ = tx.send(AsyncMsg::BannerError(e));
                                         }
+                                    }
+                                    Err(_) => {
+                                        crate::logger::error(
+                                            "playback",
+                                            "QQMusic container playback start timed out after 25s",
+                                        );
+                                        let _ = tx.send(AsyncMsg::BannerError(
+                                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                                        ));
                                     }
                                 }
                             }
@@ -15573,26 +15870,43 @@ impl AppUi {
                                     shuffle_slice_from(&mut tracks, 0);
                                 }
                                 let first = tracks[0].clone();
-                                match resolve_and_start_native_track(
-                                    "local",
-                                    Some((tracks, 0)),
-                                    None,
-                                    &first,
-                                    Some(transition_gen),
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(25),
+                                    resolve_and_start_native_track(
+                                        "local",
+                                        Some((tracks, 0)),
+                                        None,
+                                        &first,
+                                        Some(transition_gen),
+                                    ),
                                 )
                                 .await
                                 {
-                                    Ok(st) => {
+                                    Ok(Ok(st)) => {
                                         if get_active_playing_backend() != PlaybackBackend::Local {
-                                            native_player::stop_and_clear();
+                                            let _ = tokio::task::spawn_blocking(|| {
+                                                let _ = native_player::stop_and_clear_timed(
+                                                    std::time::Duration::from_millis(400),
+                                                );
+                                            })
+                                            .await;
                                             return;
                                         }
                                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         if !native_player::is_download_cancelled_err(&e) {
                                             let _ = tx.send(AsyncMsg::BannerError(e));
                                         }
+                                    }
+                                    Err(_) => {
+                                        crate::logger::error(
+                                            "playback",
+                                            "Local container playback start timed out after 25s",
+                                        );
+                                        let _ = tx.send(AsyncMsg::BannerError(
+                                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                                        ));
                                     }
                                 }
                             }
@@ -15645,26 +15959,43 @@ impl AppUi {
                                     shuffle_slice_from(&mut tracks, 0);
                                 }
                                 let first = tracks[0].clone();
-                                match resolve_and_start_native_track(
-                                    "bilibili",
-                                    Some((tracks, 0)),
-                                    None,
-                                    &first,
-                                    Some(transition_gen),
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(25),
+                                    resolve_and_start_native_track(
+                                        "bilibili",
+                                        Some((tracks, 0)),
+                                        None,
+                                        &first,
+                                        Some(transition_gen),
+                                    ),
                                 )
                                 .await
                                 {
-                                    Ok(st) => {
+                                    Ok(Ok(st)) => {
                                         if get_active_playing_backend() != PlaybackBackend::Bilibili {
-                                            native_player::stop_and_clear();
+                                            let _ = tokio::task::spawn_blocking(|| {
+                                                let _ = native_player::stop_and_clear_timed(
+                                                    std::time::Duration::from_millis(400),
+                                                );
+                                            })
+                                            .await;
                                             return;
                                         }
                                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         if !native_player::is_download_cancelled_err(&e) {
                                             let _ = tx.send(AsyncMsg::BannerError(e));
                                         }
+                                    }
+                                    Err(_) => {
+                                        crate::logger::error(
+                                            "playback",
+                                            "Bilibili container playback start timed out after 25s",
+                                        );
+                                        let _ = tx.send(AsyncMsg::BannerError(
+                                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                                        ));
                                     }
                                 }
                             }
@@ -15728,8 +16059,13 @@ impl AppUi {
                                 if shuffle && tracks.len() > 1 {
                                     shuffle_slice_from(&mut tracks, 0);
                                 }
-                                match spotify_player::play_tracks(tracks, 0, tok_opt).await {
-                                    Ok(st) => {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(25),
+                                    spotify_player::play_tracks(tracks, 0, tok_opt),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(st)) => {
                                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                                             spotify_player::get_status(),
                                         ));
@@ -15739,11 +16075,23 @@ impl AppUi {
                                         }
                                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                                             spotify_player::get_status(),
                                         ));
                                         let _ = tx.send(AsyncMsg::BannerError(e));
+                                    }
+                                    Err(_) => {
+                                        crate::logger::error(
+                                            "playback",
+                                            "Spotify container playback start timed out after 25s",
+                                        );
+                                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                                            spotify_player::get_status(),
+                                        ));
+                                        let _ = tx.send(AsyncMsg::BannerError(
+                                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                                        ));
                                     }
                                 }
                             }
@@ -15770,28 +16118,43 @@ impl AppUi {
                     self.activate_playing_backend(PlaybackBackend::AppleMusicWeb);
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
-                        let res = if kind == "songs" {
-                            let tr = AgentTrackInput {
-                                id: id.clone(),
-                                catalog_id: Some(id.clone()),
-                                kind: Some("songs".to_string()),
-                                ..Default::default()
-                            };
-                            web_am_player::play_tracks(vec![tr], 0, &sf, hide_w).await
-                        } else {
-                            web_am_player::play_container(&kind, &id, &sf, hide_w).await
-                        };
+                        let res = tokio::time::timeout(
+                            std::time::Duration::from_secs(25),
+                            async {
+                                if kind == "songs" {
+                                    let tr = AgentTrackInput {
+                                        id: id.clone(),
+                                        catalog_id: Some(id.clone()),
+                                        kind: Some("songs".to_string()),
+                                        ..Default::default()
+                                    };
+                                    web_am_player::play_tracks(vec![tr], 0, &sf, hide_w).await
+                                } else {
+                                    web_am_player::play_container(&kind, &id, &sf, hide_w).await
+                                }
+                            },
+                        )
+                        .await;
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                         if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
                             let _ = web_am_player::control("pause", None).await;
                             return;
                         }
                         match res {
-                            Ok(st) => {
+                            Ok(Ok(st)) => {
                                 let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 let _ = tx.send(AsyncMsg::BannerError(e));
+                            }
+                            Err(_) => {
+                                crate::logger::error(
+                                    "playback",
+                                    "Web AM container playback start timed out after 25s",
+                                );
+                                let _ = tx.send(AsyncMsg::BannerError(
+                                    "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                                ));
                             }
                         }
                         Self::post_ui_wake(hwnd);
@@ -15815,7 +16178,20 @@ impl AppUi {
                         "album"
                     };
                     let uri = format!("https://music.apple.com/{sf}/{uri_kind}/{id}");
-                    let _ = am_api::launch_official_apple_music_uri(&uri);
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            am_api::launch_official_apple_music_uri(&uri)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                        if let Err(e) = res {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                            Self::post_ui_wake(hwnd);
+                        }
+                    });
                     return;
                 }
                 let utok = non_empty_opt(&self.settings.user_token);
@@ -15825,16 +16201,30 @@ impl AppUi {
                 self.activate_playing_backend(PlaybackBackend::AppleMusicNative);
                 self.begin_optimistic_playback_loading(None, Some(id.clone()));
                 self.rt.spawn(async move {
-                    match am_agent::play_container_by_api(kind, id, utok, Some(sf)).await {
-                        Ok(st) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(25),
+                        am_agent::play_container_by_api(kind, id, utok, Some(sf)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(st)) => {
                             if get_active_playing_backend() != PlaybackBackend::AppleMusicNative {
                                 let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
                                 return;
                             }
                             let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                        Err(_) => {
+                            crate::logger::error(
+                                "playback",
+                                "AM Native container playback start timed out after 25s",
+                            );
+                            let _ = tx.send(AsyncMsg::BannerError(
+                                "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                            ));
                         }
                     }
                     Self::post_ui_wake(hwnd);
@@ -16181,9 +16571,18 @@ impl AppUi {
                 });
             }
             UiAction::OpenLogsFolder => {
-                if let Err(e) = crate::logger::open_logs_folder() {
-                    self.set_banner(e, true);
-                }
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(crate::logger::open_logs_folder)
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    if let Err(e) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
             }
             UiAction::TogglePauseDownloads(pause) => {
                 self.downloads_paused = pause;
@@ -16198,7 +16597,18 @@ impl AppUi {
                 });
             }
             UiAction::RevealDownload(p) => {
-                let _ = downloads::reveal_in_explorer(&p);
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || downloads::reveal_in_explorer(&p))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    if let Err(e) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
             }
             UiAction::DeleteDownload(p) => {
                 let tx = self.tx.clone();
@@ -16255,8 +16665,16 @@ impl AppUi {
                 self.save_settings();
                 let running = self.web_am_status.running || web_am_player::is_active();
                 if !running {
-                    web_am_player::set_window_visible(next_vis);
-                    self.web_am_status = web_am_player::get_status();
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            web_am_player::set_window_visible(next_vis);
+                        })
+                        .await;
+                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                        Self::post_ui_wake(hwnd);
+                    });
                 } else {
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
@@ -16335,23 +16753,32 @@ impl AppUi {
                     Self::post_ui_wake(hwnd);
                 });
             }
-            UiAction::ToggleSpotifyWindow => match spotify_player::toggle_window_visibility() {
-                Ok(vis) => {
-                    self.spotify_status = spotify_player::get_status();
-                    self.set_banner(
-                        if vis {
-                            "已显示 Spotify 网页窗口".to_string()
-                        } else {
-                            "已隐藏 Spotify 网页窗口（继续后台播放）".to_string()
-                        },
-                        false,
-                    );
-                }
-                Err(e) => {
-                    self.spotify_status = spotify_player::get_status();
-                    self.set_banner(e, true);
-                }
-            },
+            UiAction::ToggleSpotifyWindow => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    match spotify_player::toggle_window_visibility_async().await {
+                        Ok(vis) => {
+                            let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                                spotify_player::get_status(),
+                            ));
+                            let msg = if vis {
+                                "已显示 Spotify 网页窗口"
+                            } else {
+                                "已隐藏 Spotify 网页窗口（继续后台播放）"
+                            };
+                            let _ = tx.send(AsyncMsg::BannerNotice(msg.to_string()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                                spotify_player::get_status(),
+                            ));
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
             UiAction::SyncSpotifyToken => {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
@@ -16407,9 +16834,19 @@ impl AppUi {
                 }
             }
             UiAction::ShutdownSpotify => {
-                spotify_player::shutdown();
-                self.spotify_status = spotify_player::get_status();
-                self.set_banner("已关闭 Spotify 网页引擎进程".to_string(), false);
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner("正在关闭 Spotify 网页引擎...".to_string(), false);
+                self.rt.spawn(async move {
+                    spotify_player::shutdown_async().await;
+                    let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                        spotify_player::get_status(),
+                    ));
+                    let _ = tx.send(AsyncMsg::BannerNotice(
+                        "已关闭 Spotify 网页引擎进程".to_string(),
+                    ));
+                    Self::post_ui_wake(hwnd);
+                });
             }
             UiAction::StartNetEaseQrLogin => {
                 let tx = self.tx.clone();
@@ -16529,29 +16966,17 @@ impl AppUi {
                 self.set_banner(format!("QQ 音乐音质偏好已设为：{}", q.label()), false);
             }
             UiAction::PickLocalFolder => {
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                self.rt.spawn(async move {
-                    if let Ok(Some(folder)) =
-                        tokio::task::spawn_blocking(move || pick_local_folder_dialog(hwnd)).await
-                    {
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    if let Some(folder) = pick_local_folder_dialog() {
                         let _ = tx.send(AsyncMsg::LocalFolderPicked(folder));
-                        Self::post_ui_wake(hwnd);
                     }
                 });
             }
             UiAction::PickLocalAudioFiles => {
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                self.rt.spawn(async move {
-                    if let Ok(paths) =
-                        tokio::task::spawn_blocking(move || pick_local_audio_files_dialog(hwnd))
-                            .await
-                    {
-                        if !paths.is_empty() {
-                            let _ = tx.send(AsyncMsg::LocalAudioFilesPicked(paths));
-                            Self::post_ui_wake(hwnd);
-                        }
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    let paths = pick_local_audio_files_dialog();
+                    if !paths.is_empty() {
+                        let _ = tx.send(AsyncMsg::LocalAudioFilesPicked(paths));
                     }
                 });
             }
@@ -17280,7 +17705,12 @@ impl AppUi {
                                             if get_active_playing_backend()
                                                 != PlaybackBackend::NetEase
                                             {
-                                                native_player::stop_and_clear();
+                                                let _ = tokio::task::spawn_blocking(|| {
+                                                    let _ = native_player::stop_and_clear_timed(
+                                                        std::time::Duration::from_millis(400),
+                                                    );
+                                                })
+                                                .await;
                                                 return;
                                             }
                                             let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
@@ -18321,21 +18751,30 @@ impl AppUi {
                 }
             }
             UiAction::OpenAmAutoAddFolder => {
-                let dir = am_import::resolve_am_auto_add_dir(
-                    self.audio_prefs.library_location_url.as_deref(),
-                );
-                let _ = fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                let hint = self.audio_prefs.library_location_url.clone();
+                self.rt.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let dir = am_import::resolve_am_auto_add_dir(hint.as_deref());
+                        let _ = fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    })
+                    .await;
+                });
             }
             UiAction::UploadLocalFilesToAmLibrary => {
                 if self.local_am_upload_running {
                     self.set_banner("正在转换并上传本地音频，请稍候...".to_string(), false);
                     return;
                 }
-                let picked = pick_am_upload_audio_files_dialog(self.wake_hwnd);
-                if !picked.is_empty() {
-                    self.upload_local_audio_files_to_am_library(picked);
-                }
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    let paths = pick_am_upload_audio_files_dialog();
+                    if !paths.is_empty() {
+                        let _ = tx.send(AsyncMsg::AmUploadAudioFilesPicked {
+                            target_playlist_id: None,
+                            paths,
+                        });
+                    }
+                });
             }
             UiAction::SyncStagedFilesToAppleMusic => {
                 self.sync_am_library_and_verify_async(None);
@@ -19242,9 +19681,7 @@ impl AppUi {
             }
             UiAction::ImportLocalLyricsFromMenu => {
                 self.context_menu = None;
-                if let Some(path) = pick_local_lyrics_file_dialog(self.wake_hwnd) {
-                    let _ = self.import_lyrics_from_path(&path);
-                }
+                self.spawn_pick_local_lyrics_dialog();
             }
             UiAction::ToggleReduceMotion => {
                 self.settings.reduce_motion = !self.settings.reduce_motion;
@@ -19500,18 +19937,26 @@ impl AppUi {
             let hwnd = self.wake_hwnd;
             let track_title_notice = target_track.name.clone();
             self.rt.spawn(async move {
-                match resolve_and_start_native_track(
-                    &tag,
-                    Some((tracks, clamped_idx)),
-                    None,
-                    &target_track,
-                    Some(transition_gen),
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    resolve_and_start_native_track(
+                        &tag,
+                        Some((tracks, clamped_idx)),
+                        None,
+                        &target_track,
+                        Some(transition_gen),
+                    ),
                 )
                 .await
                 {
-                    Ok(st) => {
+                    Ok(Ok(st)) => {
                         if get_active_playing_backend() != target_be {
-                            native_player::stop_and_clear();
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = native_player::stop_and_clear_timed(
+                                    std::time::Duration::from_millis(400),
+                                );
+                            })
+                            .await;
                             return;
                         }
                         if is_ne
@@ -19526,10 +19971,19 @@ impl AppUi {
                         }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         if !native_player::is_download_cancelled_err(&e) {
                             let _ = tx.send(AsyncMsg::BannerError(e));
                         }
+                    }
+                    Err(_) => {
+                        crate::logger::error(
+                            "playback",
+                            &format!("Native track start timed out after 25s (backend={:?})", target_be),
+                        );
+                        let _ = tx.send(AsyncMsg::BannerError(
+                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        ));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -19545,8 +19999,13 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             self.rt.spawn(async move {
-                match web_am_player::play_tracks(tracks, clamped_idx, &sf, hide_w).await {
-                    Ok(st) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    web_am_player::play_tracks(tracks, clamped_idx, &sf, hide_w),
+                )
+                .await
+                {
+                    Ok(Ok(st)) => {
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                         if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
                             let _ = web_am_player::control("pause", None).await;
@@ -19554,9 +20013,16 @@ impl AppUi {
                         }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                         let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                    Err(_) => {
+                        crate::logger::error("playback", "Web AM track start timed out after 25s");
+                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                        let _ = tx.send(AsyncMsg::BannerError(
+                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        ));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -19571,8 +20037,13 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             self.rt.spawn(async move {
-                match spotify_player::play_tracks(tracks, clamped_idx, tok.as_deref()).await {
-                    Ok(st) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    spotify_player::play_tracks(tracks, clamped_idx, tok.as_deref()),
+                )
+                .await
+                {
+                    Ok(Ok(st)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
@@ -19582,11 +20053,20 @@ impl AppUi {
                         }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
                         let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                    Err(_) => {
+                        crate::logger::error("playback", "Spotify track start timed out after 25s");
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        let _ = tx.send(AsyncMsg::BannerError(
+                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        ));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -19609,7 +20089,20 @@ impl AppUi {
                 "https://music.apple.com/{}/song/{aid}",
                 self.settings.storefront
             );
-            let _ = am_api::launch_official_apple_music_uri(&uri);
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    am_api::launch_official_apple_music_uri(&uri)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                if let Err(e) = res {
+                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    Self::post_ui_wake(hwnd);
+                }
+            });
             return;
         }
         self.activate_playing_backend_ex(PlaybackBackend::AppleMusicNative, preserve_hybrid_queue);
@@ -19617,21 +20110,30 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            match tokio::task::spawn_blocking(move || am_agent::play_tracks(tracks, clamped_idx))
-                .await
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                tokio::task::spawn_blocking(move || am_agent::play_tracks(tracks, clamped_idx)),
+            )
+            .await
             {
-                Ok(Ok(st)) => {
+                Ok(Ok(Ok(st))) => {
                     if get_active_playing_backend() != PlaybackBackend::AppleMusicNative {
                         let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
                         return;
                     }
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
-                Ok(Err(e)) => {
+                Ok(Ok(Err(e))) => {
                     let _ = tx.send(AsyncMsg::BannerError(e));
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                }
+                Err(_) => {
+                    crate::logger::error("playback", "AM Native track start timed out after 25s");
+                    let _ = tx.send(AsyncMsg::BannerError(
+                        "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                    ));
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -19652,7 +20154,16 @@ impl AppUi {
         } else {
             action
         };
-        if effective_act.eq_ignore_ascii_case("next") {
+        if let Some(sec) = seek_sec {
+            if !sec.is_finite() {
+                return;
+            }
+        }
+
+        let is_next = effective_act.eq_ignore_ascii_case("next");
+        let is_prev = effective_act.eq_ignore_ascii_case("prev");
+
+        if is_next {
             if !self.play_next_queue.is_empty() {
                 if let Some(next_tr) = self.play_next_queue.pop_front() {
                     self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
@@ -19668,15 +20179,48 @@ impl AppUi {
                     return;
                 }
             }
-            if self.hybrid_queue_active && self.advance_hybrid_queue(1) {
-                return;
-            }
-        } else if effective_act.eq_ignore_ascii_case("prev") && self.hybrid_queue_active {
-            let should_restart_only = self.smtc.position_sec > 4.0 && !self.playback_loading;
-            if !should_restart_only && self.advance_hybrid_queue(-1) {
-                return;
-            }
         }
+
+        if is_next || is_prev {
+            if backend != PlaybackBackend::ExternalSmtc
+                && !self.has_active_playback()
+                && !self.hybrid_queue_active
+            {
+                self.set_banner("当前没有正在播放的歌曲".to_string(), false);
+                return;
+            }
+            if self.hybrid_queue_active {
+                if is_next {
+                    if self.advance_hybrid_queue(1) {
+                        return;
+                    }
+                    self.set_banner("已到达播放队列末尾".to_string(), false);
+                    return;
+                } else {
+                    let should_restart_only =
+                        self.smtc.position_sec > 4.0 && !self.playback_loading;
+                    if !should_restart_only {
+                        if self.advance_hybrid_queue(-1) {
+                            return;
+                        }
+                        self.set_banner("已在队列第一首".to_string(), false);
+                        return;
+                    }
+                }
+            }
+        } else if (effective_act.eq_ignore_ascii_case("play")
+            || effective_act.eq_ignore_ascii_case("pause")
+            || effective_act.eq_ignore_ascii_case("stop")
+            || effective_act.eq_ignore_ascii_case("seek"))
+            && backend != PlaybackBackend::ExternalSmtc
+            && !self.has_active_playback()
+        {
+            if effective_act.eq_ignore_ascii_case("play") {
+                self.set_banner("请先选择一首歌曲开始播放".to_string(), false);
+            }
+            return;
+        }
+
         if effective_act.eq_ignore_ascii_case("seek") {
             self.optimistic_pause_until = None;
             if let Some(sec) = seek_sec {
@@ -19694,23 +20238,48 @@ impl AppUi {
                 self.lyrics_view.animator.reset_word_clamps();
                 self.sync_smtc_publisher(true);
             }
-        } else if effective_act.eq_ignore_ascii_case("next")
-            || effective_act.eq_ignore_ascii_case("prev")
-        {
+        } else if is_next || is_prev {
             self.optimistic_pause_until = None;
             self.seek_antibounce_lock = None;
             self.smtc_optimistic_seek = None;
-            // On native streaming backends, immediately freeze playhead at 0:00
-            // and enter buffering state so Track 2's lyrics NEVER jump to Track 1's 40s timestamp!
+            // On native streaming backends, check queue occupancy BEFORE entering buffering state
+            // so idle/empty or single-track non-repeating queues never stick the loading spinner!
             if backend.uses_native_stream_player() {
-                let should_restart_only = effective_act.eq_ignore_ascii_case("prev")
-                    && self.smtc.position_sec > 4.0
-                    && !self.playback_loading;
+                let should_restart_only =
+                    is_prev && self.smtc.position_sec > 4.0 && !self.playback_loading;
+                let enforce_native_queue = self.wake_hwnd != 0
+                    || (native_player::is_active()
+                        && !self.smtc.title.is_empty()
+                        && native_player::get_playback_state().title == self.smtc.title);
+                let q_len = native_player::get_queue_tracks().len();
+                if enforce_native_queue && q_len == 0 {
+                    self.playback_loading = false;
+                    self.playback_loading_started = None;
+                    self.playback_loading_track_id = None;
+                    self.playback_loading_container_id = None;
+                    self.set_banner("当前没有正在播放的歌曲".to_string(), false);
+                    return;
+                }
+                if enforce_native_queue && !should_restart_only && q_len == 1 && !self.repeat_on {
+                    self.playback_loading = false;
+                    self.playback_loading_started = None;
+                    self.playback_loading_track_id = None;
+                    self.playback_loading_container_id = None;
+                    let msg = if is_next {
+                        "已到达播放队列末尾"
+                    } else {
+                        "已在队列第一首"
+                    };
+                    self.set_banner(msg.to_string(), false);
+                    return;
+                }
                 self.smtc.position_sec = 0.0;
                 self.playhead_anchor_sec = 0.0;
                 self.playhead_anchor_inst = Instant::now();
                 self.lyrics_view.animator.reset_word_clamps();
-                if !should_restart_only {
+                let will_switch_track =
+                    !should_restart_only && (!enforce_native_queue || q_len > 1 || self.repeat_on);
+                if will_switch_track {
                     self.playback_loading = true;
                     self.playback_loading_started = Some(Instant::now());
                     self.playback_loading_track_id = None;
@@ -19793,9 +20362,7 @@ impl AppUi {
                 .unwrap_or_default()
                 .starts_with(am_import::AM_PENDING_ID_PREFIX)
         {
-            if effective_act.eq_ignore_ascii_case("next")
-                || effective_act.eq_ignore_ascii_case("prev")
-            {
+            if is_next || is_prev {
                 // Defer broadcast until `native_player` transitions so we send the REAL new songId via `GOTO`!
                 self.listen_together.pending_local_track_broadcast = true;
                 self.listen_together.last_local_cmd_at = Instant::now();
@@ -19812,63 +20379,81 @@ impl AppUi {
             return;
         }
         let act = effective_act.to_string();
-        let suppress_native_nav_snapshot = backend.uses_native_stream_player()
-            && (act.eq_ignore_ascii_case("next") || act.eq_ignore_ascii_case("prev"));
+        let suppress_native_nav_snapshot = backend.uses_native_stream_player() && (is_next || is_prev);
         let builtin = self.settings.use_builtin_service;
         let sp_tok = non_empty_opt(&self.settings.spotify_token);
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            let res = match backend {
-                PlaybackBackend::NetEase
-                | PlaybackBackend::QQMusic
-                | PlaybackBackend::Local
-                | PlaybackBackend::Bilibili => {
-                    tokio::task::spawn_blocking(move || native_player::control(&act, seek_sec))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r)
-                }
-                PlaybackBackend::AppleMusicWeb => web_am_player::control(&act, seek_sec).await,
-                PlaybackBackend::Spotify => {
-                    let r = spotify_player::control(&act, seek_sec, sp_tok.as_deref()).await;
-                    let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
-                        spotify_player::get_status(),
-                    ));
-                    r
-                }
-                PlaybackBackend::ExternalSmtc => tokio::task::spawn_blocking(move || {
-                    smtc::control_playback(&act, seek_sec)?;
-                    Ok(unified_playback_snapshot())
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r),
-                PlaybackBackend::AppleMusicNative => tokio::task::spawn_blocking(move || {
-                    if am_agent::is_agent_active()
-                        || am_agent::is_agent_connected()
-                        || (builtin && !am_agent::get_queue_tracks().is_empty())
-                    {
-                        am_agent::control(&act, seek_sec)
-                    } else {
+            let act_for_log = act.clone();
+            let tx_inner = tx.clone();
+            let timed = tokio::time::timeout(std::time::Duration::from_secs(12), async move {
+                match backend {
+                    PlaybackBackend::NetEase
+                    | PlaybackBackend::QQMusic
+                    | PlaybackBackend::Local
+                    | PlaybackBackend::Bilibili => {
+                        tokio::task::spawn_blocking(move || native_player::control(&act, seek_sec))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                    }
+                    PlaybackBackend::AppleMusicWeb => web_am_player::control(&act, seek_sec).await,
+                    PlaybackBackend::Spotify => {
+                        let r = spotify_player::control(&act, seek_sec, sp_tok.as_deref()).await;
+                        let _ = tx_inner.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        r
+                    }
+                    PlaybackBackend::ExternalSmtc => tokio::task::spawn_blocking(move || {
                         smtc::control_playback(&act, seek_sec)?;
                         Ok(unified_playback_snapshot())
-                    }
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r),
-            };
-            match res {
-                Ok(_) if suppress_native_nav_snapshot => {
-                    // `native_player::control("next"|"prev")` returns an intermediate `"Paused"`
-                    // snapshot while `auto_advance_gen_cb` resolves Track 2 and bumps `NATIVE_STATE_SEQ`.
-                    // Rely on `post_ui_wake` -> `drain_messages()` pulling the live authoritative state.
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
+                    PlaybackBackend::AppleMusicNative => tokio::task::spawn_blocking(move || {
+                        if am_agent::is_agent_active()
+                            || am_agent::is_agent_connected()
+                            || (builtin && !am_agent::get_queue_tracks().is_empty())
+                        {
+                            am_agent::control(&act, seek_sec)
+                        } else {
+                            smtc::control_playback(&act, seek_sec)?;
+                            Ok(unified_playback_snapshot())
+                        }
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
                 }
-                Ok(st) => {
+            })
+            .await;
+            match timed {
+                Err(_elapsed) => {
+                    crate::logger::error(
+                        "playback",
+                        &format!(
+                            "control_player timed out after 12s (backend={:?}, action={})",
+                            backend, act_for_log
+                        ),
+                    );
+                    let _ = tx.send(AsyncMsg::BannerError(
+                        "播放控制超时，已自动恢复界面，请在设置查看日志".to_string(),
+                    ));
+                }
+                Ok(Ok(st)) if suppress_native_nav_snapshot => {
+                    // If backend returned idle/inactive state, clear `playback_loading` immediately
+                    // so the buffering spinner NEVER sticks for 14s!
+                    if !st.active && st.title.trim().is_empty() {
+                        let _ = tx.send(AsyncMsg::ClearPlaybackLoading);
+                    }
+                }
+                Ok(Ok(st)) => {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let _ = tx.send(AsyncMsg::BannerError(e));
                 }
             }
@@ -19961,17 +20546,20 @@ impl AppUi {
             self.upload_local_audio_files_to_am_library(paths);
             return;
         }
-        let tracks = local_media::tracks_from_local_file_paths(&paths);
-        if tracks.is_empty() {
-            self.set_banner(
-                "请切换至「Apple Music」后端后再拖入 .ncm 文件进行转码上传".to_string(),
-                true,
-            );
-        } else {
-            let n = tracks.len();
-            self.play_tracks_async_for_backend(tracks, 0, None, Some(PlaybackBackend::Local));
-            self.set_banner(format!("正在播放所选的 {n} 首本地音频"), false);
-        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let tracks = tokio::task::spawn_blocking(move || {
+                local_media::tracks_from_local_file_paths(&paths)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(AsyncMsg::LocalAudioTracksResolved {
+                tracks,
+                from_drop: true,
+            });
+            Self::post_ui_wake(hwnd);
+        });
     }
 
     pub fn find_pending_entry_key_for_track(&self, track: &AgentTrackInput) -> Option<String> {
@@ -20208,13 +20796,46 @@ impl AppUi {
 
     fn save_pending_sync_if_live(&self) {
         if self.wake_hwnd != 0 {
-            am_import::save_pending_sync_entries(&self.am_pending_sync);
+            PENDING_SYNC_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+            let gen =
+                PENDING_SYNC_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            let entries = self.am_pending_sync.clone();
+            self.rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = PENDING_SYNC_DISK_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if PENDING_SYNC_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                        am_import::save_pending_sync_entries(&entries);
+                        if PENDING_SYNC_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                            PENDING_SYNC_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                })
+                .await;
+            });
         }
     }
 
     fn save_virtual_playlists_if_live(&self) {
         if self.wake_hwnd != 0 {
-            am_import::save_virtual_playlists(&self.am_virtual_playlists);
+            VIRTUAL_PL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+            let gen = VIRTUAL_PL_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            let pls = self.am_virtual_playlists.clone();
+            self.rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = VIRTUAL_PL_DISK_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if VIRTUAL_PL_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                        am_import::save_virtual_playlists(&pls);
+                        if VIRTUAL_PL_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                            VIRTUAL_PL_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                })
+                .await;
+            });
         }
     }
 
@@ -38578,6 +39199,10 @@ impl AppUi {
                 None
             };
             let Some((q, idx)) = resolved_queue else {
+                let _ = tx.send(AsyncMsg::BannerError(
+                    "无法解析一起听房间曲目信息，请稍后重试".to_string(),
+                ));
+                Self::post_ui_wake(hwnd);
                 return;
             };
             let target = q[idx].clone();
@@ -40389,30 +41014,39 @@ async fn resolve_and_start_native_track(
         }
     }
     if let Some(entry_id) = track.id.strip_prefix(am_import::AM_PENDING_ID_PREFIX) {
-        let mut staged_opt = ACTIVE_AM_PENDING_PATHS
+        let cached_opt = ACTIVE_AM_PENDING_PATHS
             .read()
             .ok()
             .and_then(|m| m.get(entry_id).cloned());
-        let mut fallback_source_id: Option<String> = None;
-        if staged_opt.as_ref().map(|p| !p.is_file()).unwrap_or(true) {
-            if let Some(entry) = am_import::load_pending_sync_entries()
-                .into_iter()
-                .find(|e| e.id == entry_id)
-            {
-                if !entry.staged_path.trim().is_empty() {
-                    let p = PathBuf::from(&entry.staged_path);
-                    if p.is_file() {
-                        staged_opt = Some(p);
+        let entry_id_owned = entry_id.to_string();
+        let (staged_opt, fallback_source_id) = tokio::task::spawn_blocking(move || {
+            let mut staged = cached_opt.filter(|p| p.is_file());
+            let mut fallback: Option<String> = None;
+            if staged.is_none() {
+                if let Some(entry) = am_import::load_pending_sync_entries()
+                    .into_iter()
+                    .find(|e| e.id == entry_id_owned)
+                {
+                    if !entry.staged_path.trim().is_empty() {
+                        let p = PathBuf::from(&entry.staged_path);
+                        if p.is_file() {
+                            staged = Some(p);
+                        }
+                    }
+                    if !entry.source_track_id.trim().is_empty()
+                        && !entry
+                            .source_track_id
+                            .starts_with(am_import::AM_PENDING_ID_PREFIX)
+                    {
+                        fallback = Some(entry.source_track_id);
                     }
                 }
-                if !entry.source_track_id.trim().is_empty()
-                    && !entry.source_track_id.starts_with(am_import::AM_PENDING_ID_PREFIX)
-                {
-                    fallback_source_id = Some(entry.source_track_id);
-                }
             }
-        }
-        if let Some(local_path) = staged_opt.filter(|p| p.is_file()) {
+            (staged, fallback)
+        })
+        .await
+        .unwrap_or((None, None));
+        if let Some(local_path) = staged_opt {
             let ext = local_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -40992,17 +41626,138 @@ fn write_clipboard_unicode_text(text: &str) -> bool {
 }
 
 fn open_external_browser(url: &str) {
-    unsafe {
-        use windows::core::HSTRING;
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let op = HSTRING::from("open");
-        let target = HSTRING::from(url);
-        let _ = ShellExecuteW(None, &op, &target, None, None, SW_SHOWNORMAL);
+    let target_url = url.to_string();
+    if let Err(err) = std::thread::Builder::new()
+        .name("am-open-url".to_string())
+        .spawn(move || {
+            let _com = StaComGuard::init();
+            unsafe {
+                use windows::core::HSTRING;
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                let op = HSTRING::from("open");
+                let target = HSTRING::from(target_url);
+                let _ = ShellExecuteW(None, &op, &target, None, None, SW_SHOWNORMAL);
+            }
+        })
+    {
+        crate::logger::warn(
+            "ui",
+            &format!("failed to spawn am-open-url thread: {err}"),
+        );
     }
 }
 
-fn pick_local_lyrics_file_dialog(hwnd_val: usize) -> Option<PathBuf> {
+struct StaComGuard {
+    initialized: bool,
+}
+
+impl StaComGuard {
+    fn init() -> Self {
+        let initialized = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+            .is_ok()
+        };
+        Self { initialized }
+    }
+}
+
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn restore_foreground_window_best_effort(hwnd_val: usize) {
+    if hwnd_val != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void),
+            );
+        }
+    }
+}
+
+fn ui_action_label(act: &UiAction) -> &'static str {
+    match act {
+        UiAction::SwallowClick => "SwallowClick",
+        UiAction::WindowMinimize => "WindowMinimize",
+        UiAction::WindowToggleMaximize => "WindowToggleMaximize",
+        UiAction::WindowClose => "WindowClose",
+        UiAction::ToggleMinimalMode => "ToggleMinimalMode",
+        UiAction::ExitMinimalModeAndOpenLyrics => "ExitMinimalModeAndOpenLyrics",
+        UiAction::Navigate(_) => "Navigate",
+        UiAction::OpenContainerFromCard { .. } => "OpenContainerFromCard",
+        UiAction::NavigateBack => "NavigateBack",
+        UiAction::FocusSearch | UiAction::ClearSearch | UiAction::RunSearchQuery(_) => "Search",
+        UiAction::PlayContainer { .. } => "PlayContainer",
+        UiAction::PlayDetailTracks { .. } => "PlayDetailTracks",
+        UiAction::PlayTrackList { .. } => "PlayTrackList",
+        UiAction::PlaySingleTrack(_) => "PlaySingleTrack",
+        UiAction::TogglePlayPause => "TogglePlayPause",
+        UiAction::PrevTrack => "PrevTrack",
+        UiAction::NextTrack => "NextTrack",
+        UiAction::SeekRatio(_) | UiAction::ScrubMiniPlayerSeek(_) => "Seek",
+        UiAction::SetVolumeRatio(_) | UiAction::ScrubPopoverVolume(_) => "SetVolume",
+        UiAction::ToggleShuffleMode => "ToggleShuffleMode",
+        UiAction::ToggleRepeatMode => "ToggleRepeatMode",
+        UiAction::ToggleLyricsOverlay => "ToggleLyricsOverlay",
+        UiAction::ToggleQueuePopover => "ToggleQueuePopover",
+        UiAction::ToggleMorePopover => "ToggleMorePopover",
+        UiAction::JumpQueueIndex(_) => "JumpQueueIndex",
+        UiAction::RefreshCurrentView => "RefreshCurrentView",
+        UiAction::OpenDownloadsFolder => "OpenDownloadsFolder",
+        UiAction::OpenLogsFolder => "OpenLogsFolder",
+        UiAction::RevealDownload(_) => "RevealDownload",
+        UiAction::DeleteDownload(_) => "DeleteDownload",
+        UiAction::SetAppLanguage(_) => "SetAppLanguage",
+        UiAction::SetPlaybackBackend(_) => "SetPlaybackBackend",
+        UiAction::StartWebAmLogin => "StartWebAmLogin",
+        UiAction::ToggleWebAmWindow => "ToggleWebAmWindow",
+        UiAction::SyncWebAmToken => "SyncWebAmToken",
+        UiAction::ShutdownWebAm => "ShutdownWebAm",
+        UiAction::StartSpotifyLogin => "StartSpotifyLogin",
+        UiAction::ToggleSpotifyWindow => "ToggleSpotifyWindow",
+        UiAction::SyncSpotifyToken => "SyncSpotifyToken",
+        UiAction::ShutdownSpotify => "ShutdownSpotify",
+        UiAction::PickLocalFolder => "PickLocalFolder",
+        UiAction::PickLocalAudioFiles => "PickLocalAudioFiles",
+        UiAction::RescanLocalLibrary => "RescanLocalLibrary",
+        UiAction::SelectOutputDevice(_) | UiAction::SelectFollowSystemDefaultOutput => {
+            "SelectOutputDevice"
+        }
+        UiAction::ToggleOutputDevicePopover | UiAction::CloseOutputDevicePopover => {
+            "OutputDevicePopover"
+        }
+        UiAction::StartNetEaseHeartbeatMode { .. } => "StartNetEaseHeartbeatMode",
+        UiAction::PlayNextTrack(_) => "PlayNextTrack",
+        UiAction::AddTrackToPlaylist { .. } => "AddTrackToPlaylist",
+        UiAction::OpenAmAutoAddFolder => "OpenAmAutoAddFolder",
+        UiAction::UploadLocalFilesToAmLibrary => "UploadLocalFilesToAmLibrary",
+        UiAction::SyncStagedFilesToAppleMusic | UiAction::SyncAmLibraryAndVerify { .. } => {
+            "SyncAmLibrary"
+        }
+        UiAction::CancelAmLibrarySync => "CancelAmLibrarySync",
+        UiAction::StartPlaylistTransfer => "StartPlaylistTransfer",
+        UiAction::ImportTrackToAmLibrary { .. } => "ImportTrackToAmLibrary",
+        UiAction::ImportLocalLyricsFromMenu => "ImportLocalLyricsFromMenu",
+        UiAction::ToggleBinauralEnabled
+        | UiAction::ToggleBinauralBypass
+        | UiAction::SetBinauralPreset(_) => "BinauralConfig",
+        UiAction::CheckForUpdates | UiAction::StartAutoUpdateNow => "Updater",
+        UiAction::DismissBanner => "DismissBanner",
+        _ => "UiAction",
+    }
+}
+
+fn pick_local_lyrics_file_dialog() -> Option<PathBuf> {
     unsafe {
         use windows::core::PWSTR;
         use windows::Win32::Foundation::HWND;
@@ -41017,7 +41772,7 @@ fn pick_local_lyrics_file_dialog(hwnd_val: usize) -> Option<PathBuf> {
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: HWND(hwnd_val as *mut std::ffi::c_void),
+            hwndOwner: HWND::default(),
             lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
             lpstrFile: PWSTR(file_buf.as_mut_ptr()),
             nMaxFile: file_buf.len() as u32,
@@ -41035,46 +41790,31 @@ fn pick_local_lyrics_file_dialog(hwnd_val: usize) -> Option<PathBuf> {
     }
 }
 
-fn pick_local_folder_dialog(hwnd_val: usize) -> Option<PathBuf> {
+fn pick_local_folder_dialog() -> Option<PathBuf> {
     unsafe {
-        use windows::Win32::Foundation::HWND;
         use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+            CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER,
         };
         use windows::Win32::UI::Shell::{
             FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
             FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
         };
 
-        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let did_init = hr_init.is_ok();
-        let result = (|| -> Option<PathBuf> {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let mut opts = dialog.GetOptions().ok()?;
-            opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-            dialog.SetOptions(opts).ok()?;
-            let owner = if hwnd_val != 0 {
-                Some(HWND(hwnd_val as *mut std::ffi::c_void))
-            } else {
-                None
-            };
-            dialog.Show(owner).ok()?;
-            let item = dialog.GetResult().ok()?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = pwstr.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
-            path
-        })();
-        if did_init {
-            CoUninitialize();
-        }
-        result
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut opts = dialog.GetOptions().ok()?;
+        opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        dialog.SetOptions(opts).ok()?;
+        dialog.Show(None).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = pwstr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+        path
     }
 }
 
-fn pick_local_audio_files_dialog(hwnd_val: usize) -> Vec<PathBuf> {
+fn pick_local_audio_files_dialog() -> Vec<PathBuf> {
     unsafe {
         use windows::core::PWSTR;
         use windows::Win32::Foundation::HWND;
@@ -41091,7 +41831,7 @@ fn pick_local_audio_files_dialog(hwnd_val: usize) -> Vec<PathBuf> {
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: HWND(hwnd_val as *mut std::ffi::c_void),
+            hwndOwner: HWND::default(),
             lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
             lpstrFile: PWSTR(file_buf.as_mut_ptr()),
             nMaxFile: file_buf.len() as u32,
@@ -41131,10 +41871,7 @@ fn pick_local_audio_files_dialog(hwnd_val: usize) -> Vec<PathBuf> {
     }
 }
 
-fn pick_am_upload_audio_files_dialog(hwnd_val: usize) -> Vec<PathBuf> {
-    if hwnd_val == 0 {
-        return Vec::new();
-    }
+fn pick_am_upload_audio_files_dialog() -> Vec<PathBuf> {
     unsafe {
         use windows::core::PWSTR;
         use windows::Win32::Foundation::HWND;
@@ -41151,7 +41888,7 @@ fn pick_am_upload_audio_files_dialog(hwnd_val: usize) -> Vec<PathBuf> {
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: HWND(hwnd_val as *mut std::ffi::c_void),
+            hwndOwner: HWND::default(),
             lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
             lpstrFile: PWSTR(file_buf.as_mut_ptr()),
             nMaxFile: file_buf.len() as u32,
@@ -43534,5 +44271,201 @@ mod tests {
         // Track change DOES bump `lyrics_queue_version`
         ui.on_playback_state_changed(tick("Track 2", "local:2", "Playing", 0.2));
         assert_ne!(ui.lyrics_queue_version, ver_after_pause);
+    }
+
+    #[test]
+    fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
+        native_player::stop_and_clear();
+        while crate::sync_guard::take_lock_fault_banner().is_some() {}
+
+        for backend in [
+            PlaybackBackend::Local,
+            PlaybackBackend::NetEase,
+            PlaybackBackend::AppleMusicNative,
+        ] {
+            let mut ui = AppUi::new(0);
+            ui.settings.playback_backend = backend;
+            ui.playing_backend = Some(backend);
+            ui.smtc = SmtcState::default();
+            ui.playback_loading = false;
+            ui.play_next_queue.clear();
+            ui.hybrid_queue_active = false;
+            assert!(
+                !ui.has_active_playback(),
+                "fresh idle AppUi on {backend:?} must report has_active_playback() == false"
+            );
+
+            ui.banner_text = None;
+            ui.execute_action(UiAction::NextTrack);
+            assert!(
+                !ui.playback_loading,
+                "idle NextTrack on {backend:?} must never stick playback_loading"
+            );
+            assert_eq!(crate::watchdog::last_ui_action(), "NextTrack");
+            let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Next banner");
+            assert_eq!(msg, "当前没有正在播放的歌曲");
+            assert!(!is_err);
+
+            ui.banner_text = None;
+            ui.execute_action(UiAction::PrevTrack);
+            assert!(
+                !ui.playback_loading,
+                "idle PrevTrack on {backend:?} must never stick playback_loading"
+            );
+            assert_eq!(crate::watchdog::last_ui_action(), "PrevTrack");
+            let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Prev banner");
+            assert_eq!(msg, "当前没有正在播放的歌曲");
+            assert!(!is_err);
+
+            ui.banner_text = None;
+            ui.execute_action(UiAction::TogglePlayPause);
+            assert!(
+                !ui.playback_loading,
+                "idle TogglePlayPause on {backend:?} must never stick playback_loading"
+            );
+            assert_eq!(crate::watchdog::last_ui_action(), "TogglePlayPause");
+            let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Play banner");
+            assert_eq!(msg, "请先选择一首歌曲开始播放");
+            assert!(!is_err);
+        }
+
+        // Hybrid queue boundaries with repeat_on == false must NOT fall through or stick playback_loading
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.repeat_on = false;
+        ui.hybrid_queue_active = true;
+        ui.hybrid_queue = vec![
+            AgentTrackInput {
+                id: "local:a".to_string(),
+                name: "Track A".to_string(),
+                ..Default::default()
+            },
+            AgentTrackInput {
+                id: "local:b".to_string(),
+                name: "Track B".to_string(),
+                ..Default::default()
+            },
+        ];
+        ui.smtc = SmtcState {
+            active: true,
+            title: "Track B".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 1.0,
+            duration_sec: 180.0,
+            ..Default::default()
+        };
+        ui.hybrid_queue_index = 1;
+        ui.playback_loading = false;
+        ui.banner_text = None;
+        ui.execute_action(UiAction::NextTrack);
+        assert!(!ui.playback_loading);
+        assert_eq!(
+            ui.banner_text.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
+            Some(("已到达播放队列末尾", false))
+        );
+
+        ui.hybrid_queue_index = 0;
+        ui.smtc.title = "Track A".to_string();
+        ui.smtc.position_sec = 1.0;
+        ui.playback_loading = false;
+        ui.banner_text = None;
+        ui.execute_action(UiAction::PrevTrack);
+        assert!(!ui.playback_loading);
+        assert_eq!(
+            ui.banner_text.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
+            Some(("已在队列第一首", false))
+        );
+    }
+
+    #[test]
+    fn drain_messages_surfaces_lock_fault_banner_and_unseen_diag_log() {
+        use windows::core::w;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        while crate::sync_guard::take_lock_fault_banner().is_some() {}
+
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("AMLightLockFaultBannerTest"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        {
+            let mut renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+            let mut ui = AppUi::new(0);
+            ui.playback_loading = true;
+
+            let fault_msg =
+                "等待锁超时 [native_player::PLAYER]（持锁线程 7 @ test，已持有 3500ms，等待 3500ms，请求点: control），已自动报错兜底"
+                    .to_string();
+            crate::sync_guard::push_lock_fault_banner(fault_msg.clone());
+
+            let changed = ui.drain_messages(&mut renderer);
+            assert!(changed, "draining a lock fault banner must report changed == true");
+            assert!(
+                !ui.playback_loading,
+                "lock fault banner must clear any in-flight playback_loading spinner"
+            );
+            let (msg, is_err, _) = ui
+                .banner_text
+                .as_ref()
+                .expect("lock fault banner must be populated");
+            assert_eq!(msg, &fault_msg);
+            assert!(*is_err, "lock fault banner must be an error banner (is_error == true)");
+
+            // Unseen hang diagnostic log surfaces once and persists last_seen_diag_log_mtime
+            ui.banner_text = None;
+            let _ = ui.tx.send(AsyncMsg::UnseenDiagLogDetected {
+                mtime: 1_700_000_123,
+                is_hang: true,
+            });
+            assert!(ui.drain_messages(&mut renderer));
+            assert_eq!(ui.settings.last_seen_diag_log_mtime, 1_700_000_123);
+            let (diag_msg, diag_err, _) = ui
+                .banner_text
+                .as_ref()
+                .expect("unseen hang log banner must be populated");
+            assert_eq!(
+                diag_msg,
+                "检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看"
+            );
+            assert!(*diag_err);
+
+            // Re-sending same mtime must not re-fire the banner
+            ui.banner_text = None;
+            let _ = ui.tx.send(AsyncMsg::UnseenDiagLogDetected {
+                mtime: 1_700_000_123,
+                is_hang: true,
+            });
+            let _ = ui.drain_messages(&mut renderer);
+            assert!(ui.banner_text.is_none());
+
+            // ClearPlaybackLoading clears loading state cleanly
+            ui.playback_loading = true;
+            let _ = ui.tx.send(AsyncMsg::ClearPlaybackLoading);
+            assert!(ui.drain_messages(&mut renderer));
+            assert!(!ui.playback_loading);
+        }
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

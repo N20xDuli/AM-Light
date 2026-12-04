@@ -286,16 +286,28 @@ impl WorkerSharedState {
         self.warm_lru_tick
     }
 
-    fn demote_to_warm(&mut self, slot_key: String, req: SlotRequest, last_frame: Option<MotionFrameSnapshot>) {
+    fn demote_to_warm(
+        &mut self,
+        slot_key: String,
+        req: SlotRequest,
+        last_frame: Option<MotionFrameSnapshot>,
+        dropped_frames: &mut Vec<MotionFrameSnapshot>,
+        dropped_warm: &mut Vec<WarmPausedEntry>,
+    ) {
         if req.url.is_empty() {
+            if let Some(frame) = last_frame {
+                dropped_frames.push(frame);
+            }
             return;
         }
         let tick = self.next_warm_tick();
         if let Some(existing) = self.warm_slots.get_mut(&slot_key) {
             existing.url = req.url;
             existing.target_dim = req.target_dim;
-            if last_frame.is_some() {
-                existing.last_frame = last_frame;
+            if let Some(new_frame) = last_frame {
+                if let Some(old_frame) = existing.last_frame.replace(new_frame) {
+                    dropped_frames.push(old_frame);
+                }
             }
             existing.last_used_tick = tick;
         } else {
@@ -316,7 +328,9 @@ impl WorkerSharedState {
                 .min_by_key(|(_, entry)| entry.last_used_tick)
                 .map(|(k, _)| k.clone());
             if let Some(evict_k) = oldest {
-                self.warm_slots.remove(&evict_k);
+                if let Some(evicted) = self.warm_slots.remove(&evict_k) {
+                    dropped_warm.push(evicted);
+                }
             } else {
                 break;
             }
@@ -358,10 +372,21 @@ impl Default for WorkerTelemetryCounters {
 
 type InflightDownloadMap = Arc<Mutex<HashMap<String, (u64, tokio::task::AbortHandle)>>>;
 
+static MOTION_STATE_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
+
+fn report_motion_state_poison_once(site: &'static str) {
+    if !MOTION_STATE_POISON_REPORTED.swap(true, Ordering::AcqRel) {
+        let msg = crate::sync_guard::format_poison_recovered_banner("motion_art::STATE", site);
+        crate::logger::error("motion_art", &msg);
+        crate::sync_guard::push_lock_fault_banner(msg);
+    }
+}
+
 pub struct MotionArtManager {
     state: Arc<(Mutex<WorkerSharedState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
-    worker_started: AtomicBool,
+    worker_started: Arc<AtomicBool>,
+    worker_spawn_gate: Mutex<()>,
     ready_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     negative_disk_cache: Arc<Mutex<HashMap<String, Instant>>>,
     inflight_downloads: InflightDownloadMap,
@@ -386,7 +411,8 @@ impl MotionArtManager {
                 Condvar::new(),
             )),
             wake_hwnd: Arc::new(AtomicUsize::new(0)),
-            worker_started: AtomicBool::new(false),
+            worker_started: Arc::new(AtomicBool::new(false)),
+            worker_spawn_gate: Mutex::new(()),
             ready_paths: Arc::new(Mutex::new(HashMap::new())),
             negative_disk_cache: Arc::new(Mutex::new(HashMap::new())),
             inflight_downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -406,63 +432,124 @@ impl MotionArtManager {
         mgr: Option<IMFDXGIDeviceManager>,
         d3d_dev: Option<ID3D11Device>,
     ) {
-        if let Ok(mut guard) = self.state.0.lock() {
-            guard.dxva_generation = guard.dxva_generation.wrapping_add(1);
-            let generation = guard.dxva_generation;
-            // Drop any old-device DXGI textures cached in active frames or warm-paused LRU
-            guard.frames.retain(|_, snap| snap.dxgi_texture.is_none());
-            for warm in guard.warm_slots.values_mut() {
-                if warm
-                    .last_frame
-                    .as_ref()
-                    .map(|s| s.dxgi_texture.is_some())
-                    .unwrap_or(false)
-                {
-                    warm.last_frame = None;
+        let prepared_dxva = if let (Some(m), Some(d)) = (mgr, d3d_dev) {
+            if let Ok(mt) = d.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
                 }
             }
-            if let (Some(m), Some(d)) = (mgr, d3d_dev) {
-                if let Ok(mt) = d.cast::<ID3D11Multithread>() {
-                    unsafe {
-                        let _ = mt.SetMultithreadProtected(true);
+            Some((SendDxgiDeviceManager(m), d))
+        } else {
+            None
+        };
+
+        // Never drop old DXGI textures or `DxvaDeviceBundle` while holding `self.state.0`
+        // (avoids D3D11/DXGI multithread lock AB/BA deadlock with UI render frames).
+        let mut dropped_frames: Vec<MotionFrameSnapshot> = Vec::new();
+        let mut old_dxva: Option<DxvaDeviceBundle> = None;
+        match self.state.0.lock() {
+            Ok(mut guard) => {
+                guard.dxva_generation = guard.dxva_generation.wrapping_add(1);
+                let generation = guard.dxva_generation;
+                let dxgi_keys: Vec<String> = guard
+                    .frames
+                    .iter()
+                    .filter(|(_, snap)| snap.dxgi_texture.is_some())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in dxgi_keys {
+                    if let Some(snap) = guard.frames.remove(&k) {
+                        dropped_frames.push(snap);
                     }
                 }
-                guard.dxva = Some(DxvaDeviceBundle {
-                    mgr: SendDxgiDeviceManager(m),
-                    d3d_dev: d,
+                for warm in guard.warm_slots.values_mut() {
+                    if warm
+                        .last_frame
+                        .as_ref()
+                        .is_some_and(|s| s.dxgi_texture.is_some())
+                    {
+                        if let Some(snap) = warm.last_frame.take() {
+                            dropped_frames.push(snap);
+                        }
+                    }
+                }
+                let next_dxva = prepared_dxva.map(|(mgr, d3d_dev)| DxvaDeviceBundle {
+                    mgr,
+                    d3d_dev,
                     generation,
                 });
-            } else {
-                guard.dxva = None;
+                old_dxva = std::mem::replace(&mut guard.dxva, next_dxva);
+                self.state.1.notify_all();
             }
-            self.state.1.notify_all();
+            Err(_) => {
+                report_motion_state_poison_once("set_dxgi_device_manager");
+                drop(prepared_dxva);
+            }
         }
+        drop(dropped_frames);
+        drop(old_dxva);
     }
 
     fn ensure_worker_started(&self) {
-        if self
-            .worker_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let shared = Arc::clone(&self.state);
-            let wake_hwnd = Arc::clone(&self.wake_hwnd);
-            let ready_paths = Arc::clone(&self.ready_paths);
-            let negative_disk_cache = Arc::clone(&self.negative_disk_cache);
-            let inflight_downloads = Arc::clone(&self.inflight_downloads);
-            let counters = Arc::clone(&self.counters);
-            let _ = std::thread::Builder::new()
-                .name("am-motion-art".to_string())
-                .spawn(move || {
-                    motion_worker_loop(
-                        shared,
-                        wake_hwnd,
-                        ready_paths,
-                        negative_disk_cache,
-                        inflight_downloads,
-                        counters,
-                    )
-                });
+        if self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        let _spawn_gate = self
+            .worker_spawn_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        match self.state.0.lock() {
+            Ok(mut guard) => {
+                if guard.shutdown {
+                    return;
+                }
+                guard.worker_exited = false;
+            }
+            Err(_) => {
+                report_motion_state_poison_once("ensure_worker_started");
+                return;
+            }
+        }
+
+        let shared = Arc::clone(&self.state);
+        let wake_hwnd = Arc::clone(&self.wake_hwnd);
+        let worker_started = Arc::clone(&self.worker_started);
+        let ready_paths = Arc::clone(&self.ready_paths);
+        let negative_disk_cache = Arc::clone(&self.negative_disk_cache);
+        let inflight_downloads = Arc::clone(&self.inflight_downloads);
+        let counters = Arc::clone(&self.counters);
+        match std::thread::Builder::new()
+            .name("am-motion-art".to_string())
+            .spawn(move || {
+                motion_worker_loop(
+                    shared,
+                    wake_hwnd,
+                    worker_started,
+                    ready_paths,
+                    negative_disk_cache,
+                    inflight_downloads,
+                    counters,
+                )
+            }) {
+            Ok(_handle) => {
+                let guard = self
+                    .state
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !guard.worker_exited {
+                    self.worker_started.store(true, Ordering::Release);
+                }
+            }
+            Err(e) => {
+                crate::logger::error(
+                    "motion_art",
+                    &format!("启动动效封面解码线程失败: {e}"),
+                );
+            }
         }
     }
 
@@ -563,27 +650,34 @@ impl MotionArtManager {
 
     pub fn set_global_enabled(&self, enabled: bool) {
         let mut should_abort_all = false;
-        if let Ok(mut guard) = self.state.0.lock() {
-            if guard.global_enabled != enabled {
-                guard.global_enabled = enabled;
-                guard.last_visible_enabled = false;
-                guard.slots_version = guard.slots_version.wrapping_add(1);
-                if !enabled {
-                    for req in guard.slots.values_mut() {
-                        req.active = false;
+        let mut dropped_frames: HashMap<String, MotionFrameSnapshot> = HashMap::new();
+        let mut dropped_warm: HashMap<String, WarmPausedEntry> = HashMap::new();
+        match self.state.0.lock() {
+            Ok(mut guard) => {
+                if guard.global_enabled != enabled {
+                    guard.global_enabled = enabled;
+                    guard.last_visible_enabled = false;
+                    guard.slots_version = guard.slots_version.wrapping_add(1);
+                    if !enabled {
+                        for req in guard.slots.values_mut() {
+                            req.active = false;
+                        }
+                        std::mem::swap(&mut guard.frames, &mut dropped_frames);
+                        std::mem::swap(&mut guard.warm_slots, &mut dropped_warm);
+                        guard.prefetch_queue.clear();
+                        guard.prefetch_seen.clear();
+                        guard.current_prefetch_window.clear();
+                        guard.last_prefetch_input.clear();
+                        guard.last_visible_input.clear();
+                        should_abort_all = true;
                     }
-                    guard.frames.clear();
-                    guard.warm_slots.clear();
-                    guard.prefetch_queue.clear();
-                    guard.prefetch_seen.clear();
-                    guard.current_prefetch_window.clear();
-                    guard.last_prefetch_input.clear();
-                    guard.last_visible_input.clear();
-                    should_abort_all = true;
+                    self.state.1.notify_all();
                 }
-                self.state.1.notify_all();
             }
+            Err(_) => report_motion_state_poison_once("set_global_enabled"),
         }
+        drop(dropped_frames);
+        drop(dropped_warm);
         if should_abort_all {
             self.abort_all_inflight_downloads();
         }
@@ -607,22 +701,39 @@ impl MotionArtManager {
     /// Immediately evicts all warm-paused LRU motion cover snapshots (and any inactive cached
     /// frame textures) to reclaim RAM/VRAM when triggered by aggressive memory trim / Rule B.
     pub fn trim_warm_slots(&self) {
-        if let Ok(mut guard) = self.state.0.lock() {
-            let had_warm = !guard.warm_slots.is_empty();
-            guard.warm_slots.clear();
-            let active_keys: HashSet<String> = guard
-                .slots
-                .iter()
-                .filter(|(_, r)| r.active && !r.url.is_empty())
-                .map(|(k, _)| k.clone())
-                .collect();
-            let before_frames = guard.frames.len();
-            guard.frames.retain(|k, _| active_keys.contains(k));
-            if had_warm || guard.frames.len() != before_frames {
-                guard.slots_version = guard.slots_version.wrapping_add(1);
-                self.state.1.notify_all();
+        let mut dropped_warm: HashMap<String, WarmPausedEntry> = HashMap::new();
+        let mut dropped_frames: Vec<MotionFrameSnapshot> = Vec::new();
+        match self.state.0.lock() {
+            Ok(mut guard) => {
+                let had_warm = !guard.warm_slots.is_empty();
+                std::mem::swap(&mut guard.warm_slots, &mut dropped_warm);
+                let active_keys: HashSet<String> = guard
+                    .slots
+                    .iter()
+                    .filter(|(_, r)| r.active && !r.url.is_empty())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let stale_frame_keys: Vec<String> = guard
+                    .frames
+                    .keys()
+                    .filter(|k| !active_keys.contains(*k))
+                    .cloned()
+                    .collect();
+                let removed_frames = !stale_frame_keys.is_empty();
+                for k in stale_frame_keys {
+                    if let Some(frame) = guard.frames.remove(&k) {
+                        dropped_frames.push(frame);
+                    }
+                }
+                if had_warm || removed_frames {
+                    guard.slots_version = guard.slots_version.wrapping_add(1);
+                    self.state.1.notify_all();
+                }
             }
+            Err(_) => report_motion_state_poison_once("trim_warm_slots"),
         }
+        drop(dropped_warm);
+        drop(dropped_frames);
     }
 
     pub fn slot_key_for_url(url: &str) -> String {
@@ -649,135 +760,159 @@ impl MotionArtManager {
     pub fn sync_visible_urls_with_targets(&self, visible: &[(String, u32)]) {
         let mut need_worker = false;
         let mut stale_handles: Vec<tokio::task::AbortHandle> = Vec::new();
-        if let Ok(mut guard) = self.state.0.lock() {
-            let effective_active = guard.global_enabled;
-            let slot_cap = guard.effective_viewport_slot_cap();
-            // Zero-allocation fast path when visible target list matches last deduplicated input
-            let same_input = guard.last_visible_enabled == effective_active && {
-                let mut input_it = visible.iter().filter_map(|(raw, target_px)| {
-                    let clean = raw.trim();
-                    if clean.is_empty() {
-                        None
-                    } else {
-                        Some((clean, bucket_card_target_dim(*target_px)))
-                    }
-                });
-                let mut prev_it = guard.last_visible_input.iter();
-                let mut eq = true;
-                let mut seen_count = 0usize;
-                for (cu, cd) in input_it.by_ref() {
-                    if seen_count >= slot_cap {
-                        break;
-                    }
-                    match prev_it.next() {
-                        Some((pu, pd)) if pu.as_str() == cu && *pd == cd => {
-                            seen_count += 1;
+        let mut dropped_frames: Vec<MotionFrameSnapshot> = Vec::new();
+        let mut dropped_warm: Vec<WarmPausedEntry> = Vec::new();
+        match self.state.0.lock() {
+            Ok(mut guard) => {
+                let effective_active = guard.global_enabled;
+                let slot_cap = guard.effective_viewport_slot_cap();
+                // Zero-allocation fast path when visible target list matches last deduplicated input
+                let same_input = guard.last_visible_enabled == effective_active && {
+                    let mut input_it = visible.iter().filter_map(|(raw, target_px)| {
+                        let clean = raw.trim();
+                        if clean.is_empty() {
+                            None
+                        } else {
+                            Some((clean, bucket_card_target_dim(*target_px)))
                         }
-                        _ => {
-                            eq = false;
+                    });
+                    let mut prev_it = guard.last_visible_input.iter();
+                    let mut eq = true;
+                    let mut seen_count = 0usize;
+                    for (cu, cd) in input_it.by_ref() {
+                        if seen_count >= slot_cap {
                             break;
                         }
-                    }
-                }
-                eq && prev_it.next().is_none()
-            };
-
-            if same_input {
-                if effective_active && !guard.last_visible_input.is_empty() {
-                    need_worker = true;
-                }
-            } else {
-                let mut desired: Vec<(String, String, u32)> =
-                    Vec::with_capacity(visible.len().min(slot_cap));
-                let mut desired_keys: HashSet<String> =
-                    HashSet::with_capacity(visible.len().min(slot_cap));
-                let mut next_visible_input: Vec<(String, u32)> =
-                    Vec::with_capacity(visible.len().min(slot_cap));
-                for (raw, target_px) in visible {
-                    let clean = raw.trim();
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    let key = Self::slot_key_for_url(clean);
-                    if desired_keys.insert(key.clone()) {
-                        let bucket = bucket_card_target_dim(*target_px);
-                        desired.push((key, clean.to_string(), bucket));
-                        next_visible_input.push((clean.to_string(), bucket));
-                        if desired.len() >= slot_cap {
-                            break;
+                        match prev_it.next() {
+                            Some((pu, pd)) if pu.as_str() == cu && *pd == cd => {
+                                seen_count += 1;
+                            }
+                            _ => {
+                                eq = false;
+                                break;
+                            }
                         }
                     }
-                }
+                    eq && prev_it.next().is_none()
+                };
 
-                let mut changed = false;
-                let stale_keys: Vec<String> = guard
-                    .slots
-                    .keys()
-                    .filter(|k| k.starts_with("u_") && !desired_keys.contains(*k))
-                    .cloned()
-                    .collect();
-                for sk in stale_keys {
-                    let prev_req = guard.slots.remove(&sk);
-                    let prev_frame = guard.frames.remove(&sk);
-                    if let Some(req) = prev_req {
-                        if guard.global_enabled {
-                            guard.demote_to_warm(sk, req, prev_frame);
-                        }
+                if same_input {
+                    if effective_active && !guard.last_visible_input.is_empty() {
+                        need_worker = true;
                     }
-                    changed = true;
-                }
-
-                for (idx, (k, url, target_dim)) in desired.into_iter().enumerate() {
-                    // Promote from warm-paused LRU immediately if returning to viewport!
-                    let mut promoted_from_warm = false;
-                    if effective_active {
-                        let warm_match = guard
-                            .warm_slots
-                            .get(&k)
-                            .map(|w| w.url == url)
-                            .unwrap_or(false);
-                        if warm_match {
-                            if let Some(warm) = guard.warm_slots.remove(&k) {
-                                guard.warm_cache_hits = guard.warm_cache_hits.saturating_add(1);
-                                if let Some(snap) = warm.last_frame {
-                                    guard.frames.entry(k.clone()).or_insert(snap);
-                                    promoted_from_warm = true;
-                                }
+                } else {
+                    let mut desired: Vec<(String, String, u32)> =
+                        Vec::with_capacity(visible.len().min(slot_cap));
+                    let mut desired_keys: HashSet<String> =
+                        HashSet::with_capacity(visible.len().min(slot_cap));
+                    let mut next_visible_input: Vec<(String, u32)> =
+                        Vec::with_capacity(visible.len().min(slot_cap));
+                    for (raw, target_px) in visible {
+                        let clean = raw.trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let key = Self::slot_key_for_url(clean);
+                        if desired_keys.insert(key.clone()) {
+                            let bucket = bucket_card_target_dim(*target_px);
+                            desired.push((key, clean.to_string(), bucket));
+                            next_visible_input.push((clean.to_string(), bucket));
+                            if desired.len() >= slot_cap {
+                                break;
                             }
                         }
                     }
 
-                    let next_req = SlotRequest {
-                        url,
-                        active: effective_active,
-                        target_dim,
-                        priority_rank: idx,
-                    };
-                    let prev = guard.slots.get(&k);
-                    if prev != Some(&next_req) {
-                        if !promoted_from_warm && prev.map(|p| &p.url) != Some(&next_req.url) {
-                            guard.frames.remove(&k);
+                    let mut changed = false;
+                    let stale_keys: Vec<String> = guard
+                        .slots
+                        .keys()
+                        .filter(|k| k.starts_with("u_") && !desired_keys.contains(*k))
+                        .cloned()
+                        .collect();
+                    for sk in stale_keys {
+                        let prev_req = guard.slots.remove(&sk);
+                        let prev_frame = guard.frames.remove(&sk);
+                        if let Some(req) = prev_req {
+                            if guard.global_enabled {
+                                guard.demote_to_warm(
+                                    sk,
+                                    req,
+                                    prev_frame,
+                                    &mut dropped_frames,
+                                    &mut dropped_warm,
+                                );
+                            } else if let Some(frame) = prev_frame {
+                                dropped_frames.push(frame);
+                            }
+                        } else if let Some(frame) = prev_frame {
+                            dropped_frames.push(frame);
                         }
-                        guard.slots.insert(k, next_req);
                         changed = true;
                     }
-                    if effective_active {
-                        need_worker = true;
-                    }
-                }
 
-                guard.last_visible_input = next_visible_input;
-                guard.last_visible_enabled = effective_active;
+                    for (idx, (k, url, target_dim)) in desired.into_iter().enumerate() {
+                        // Promote from warm-paused LRU immediately if returning to viewport!
+                        let mut promoted_from_warm = false;
+                        if effective_active {
+                            let warm_match = guard
+                                .warm_slots
+                                .get(&k)
+                                .map(|w| w.url == url)
+                                .unwrap_or(false);
+                            if warm_match {
+                                if let Some(mut warm) = guard.warm_slots.remove(&k) {
+                                    guard.warm_cache_hits = guard.warm_cache_hits.saturating_add(1);
+                                    if let Some(snap) = warm.last_frame.take() {
+                                        if guard.frames.contains_key(&k) {
+                                            dropped_frames.push(snap);
+                                        } else {
+                                            guard.frames.insert(k.clone(), snap);
+                                            promoted_from_warm = true;
+                                        }
+                                    }
+                                    dropped_warm.push(warm);
+                                }
+                            }
+                        }
 
-                if changed {
-                    guard.slots_version = guard.slots_version.wrapping_add(1);
-                    if guard.current_prefetch_window.is_empty() {
-                        stale_handles = self.collect_stale_download_handles(&guard);
+                        let next_req = SlotRequest {
+                            url,
+                            active: effective_active,
+                            target_dim,
+                            priority_rank: idx,
+                        };
+                        let prev = guard.slots.get(&k);
+                        if prev != Some(&next_req) {
+                            if !promoted_from_warm && prev.map(|p| &p.url) != Some(&next_req.url) {
+                                if let Some(old_frame) = guard.frames.remove(&k) {
+                                    dropped_frames.push(old_frame);
+                                }
+                            }
+                            guard.slots.insert(k, next_req);
+                            changed = true;
+                        }
+                        if effective_active {
+                            need_worker = true;
+                        }
                     }
-                    self.state.1.notify_all();
+
+                    guard.last_visible_input = next_visible_input;
+                    guard.last_visible_enabled = effective_active;
+
+                    if changed {
+                        guard.slots_version = guard.slots_version.wrapping_add(1);
+                        if guard.current_prefetch_window.is_empty() {
+                            stale_handles = self.collect_stale_download_handles(&guard);
+                        }
+                        self.state.1.notify_all();
+                    }
                 }
             }
+            Err(_) => report_motion_state_poison_once("sync_visible_urls_with_targets"),
         }
+        drop(dropped_frames);
+        drop(dropped_warm);
         self.finish_abort_handles(stale_handles);
         if need_worker {
             self.ensure_worker_started();
@@ -1074,48 +1209,61 @@ impl MotionArtManager {
             self.ensure_worker_started();
         }
         let mut stale_handles: Vec<tokio::task::AbortHandle> = Vec::new();
-        if let Ok(mut guard) = self.state.0.lock() {
-            if clean_url.is_empty() {
-                let changed = guard.slots.remove(slot_key).is_some()
-                    || guard.frames.remove(slot_key).is_some();
-                if changed {
-                    if slot_key.starts_with("u_") {
-                        guard.last_visible_input.clear();
-                        guard.last_visible_enabled = false;
+        let mut dropped_frames: Vec<MotionFrameSnapshot> = Vec::new();
+        match self.state.0.lock() {
+            Ok(mut guard) => {
+                if clean_url.is_empty() {
+                    let removed_slot = guard.slots.remove(slot_key).is_some();
+                    let removed_frame = if let Some(f) = guard.frames.remove(slot_key) {
+                        dropped_frames.push(f);
+                        true
+                    } else {
+                        false
+                    };
+                    let changed = removed_slot || removed_frame;
+                    if changed {
+                        if slot_key.starts_with("u_") {
+                            guard.last_visible_input.clear();
+                            guard.last_visible_enabled = false;
+                        }
+                        guard.slots_version = guard.slots_version.wrapping_add(1);
+                        stale_handles = self.collect_stale_download_handles(&guard);
+                        self.state.1.notify_all();
                     }
-                    guard.slots_version = guard.slots_version.wrapping_add(1);
-                    stale_handles = self.collect_stale_download_handles(&guard);
-                    self.state.1.notify_all();
-                }
-            } else {
-                let effective_active = active && guard.global_enabled;
-                let bucket = if slot_key.starts_with("u_") {
-                    bucket_card_target_dim(target_px)
                 } else {
-                    bucket_target_dim(target_px)
-                };
-                let next_req = SlotRequest {
-                    url: clean_url,
-                    active: effective_active,
-                    target_dim: bucket,
-                    priority_rank: 0,
-                };
-                let prev = guard.slots.get(slot_key).cloned();
-                if prev.as_ref() != Some(&next_req) {
-                    if prev.as_ref().map(|p| &p.url) != Some(&next_req.url) {
-                        guard.frames.remove(slot_key);
+                    let effective_active = active && guard.global_enabled;
+                    let bucket = if slot_key.starts_with("u_") {
+                        bucket_card_target_dim(target_px)
+                    } else {
+                        bucket_target_dim(target_px)
+                    };
+                    let next_req = SlotRequest {
+                        url: clean_url,
+                        active: effective_active,
+                        target_dim: bucket,
+                        priority_rank: 0,
+                    };
+                    let prev = guard.slots.get(slot_key).cloned();
+                    if prev.as_ref() != Some(&next_req) {
+                        if prev.as_ref().map(|p| &p.url) != Some(&next_req.url) {
+                            if let Some(old_frame) = guard.frames.remove(slot_key) {
+                                dropped_frames.push(old_frame);
+                            }
+                        }
+                        guard.slots.insert(slot_key.to_string(), next_req);
+                        if slot_key.starts_with("u_") {
+                            guard.last_visible_input.clear();
+                            guard.last_visible_enabled = false;
+                        }
+                        guard.slots_version = guard.slots_version.wrapping_add(1);
+                        stale_handles = self.collect_stale_download_handles(&guard);
+                        self.state.1.notify_all();
                     }
-                    guard.slots.insert(slot_key.to_string(), next_req);
-                    if slot_key.starts_with("u_") {
-                        guard.last_visible_input.clear();
-                        guard.last_visible_enabled = false;
-                    }
-                    guard.slots_version = guard.slots_version.wrapping_add(1);
-                    stale_handles = self.collect_stale_download_handles(&guard);
-                    self.state.1.notify_all();
                 }
             }
+            Err(_) => report_motion_state_poison_once("set_slot_with_target"),
         }
+        drop(dropped_frames);
         self.finish_abort_handles(stale_handles);
     }
 
@@ -1219,7 +1367,14 @@ impl Drop for MotionArtManager {
     fn drop(&mut self) {
         self.abort_all_inflight_downloads();
         let started = self.worker_started.load(Ordering::Acquire);
-        if let Ok(mut guard) = self.state.0.lock() {
+        let (dropped_frames, dropped_warm, dropped_dxva) = {
+            let mut guard = match self.state.0.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    report_motion_state_poison_once("MotionArtManager::drop");
+                    poisoned.into_inner()
+                }
+            };
             guard.shutdown = true;
             self.state.1.notify_all();
             if started {
@@ -1231,14 +1386,23 @@ impl Drop for MotionArtManager {
                     }
                     match self.state.1.wait_timeout(guard, rem) {
                         Ok((next_g, _)) => guard = next_g,
-                        Err(_) => return,
+                        Err(poisoned) => {
+                            report_motion_state_poison_once("MotionArtManager::drop::wait");
+                            guard = poisoned.into_inner().0;
+                            break;
+                        }
                     }
                 }
             }
-            guard.frames.clear();
-            guard.warm_slots.clear();
-            guard.dxva = None;
-        }
+            let frames = std::mem::take(&mut guard.frames);
+            let warm_slots = std::mem::take(&mut guard.warm_slots);
+            let dxva = guard.dxva.take();
+            (frames, warm_slots, dxva)
+        };
+        // Drop DXGI textures & D3D11/DXVA handles strictly OUTSIDE `self.state.0.lock()`.
+        drop(dropped_frames);
+        drop(dropped_warm);
+        drop(dropped_dxva);
     }
 }
 
@@ -3990,10 +4154,54 @@ struct ActiveDecoderSlot {
     next_due: Instant,
 }
 
-fn mark_worker_exited(shared: &Arc<(Mutex<WorkerSharedState>, Condvar)>) {
-    if let Ok(mut guard) = shared.0.lock() {
-        guard.worker_exited = true;
-        shared.1.notify_all();
+fn mark_worker_exited(
+    shared: &Arc<(Mutex<WorkerSharedState>, Condvar)>,
+    worker_started: &AtomicBool,
+) {
+    let mut guard = match shared.0.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            report_motion_state_poison_once("mark_worker_exited");
+            poisoned.into_inner()
+        }
+    };
+    guard.worker_exited = true;
+    worker_started.store(false, Ordering::Release);
+    shared.1.notify_all();
+}
+
+struct MotionComInitGuard {
+    should_uninit: bool,
+}
+
+impl Drop for MotionComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct MotionWorkerExitGuard {
+    shared: Arc<(Mutex<WorkerSharedState>, Condvar)>,
+    worker_started: Arc<AtomicBool>,
+}
+
+impl Drop for MotionWorkerExitGuard {
+    fn drop(&mut self) {
+        mark_worker_exited(&self.shared, &self.worker_started);
+    }
+}
+
+struct MotionRuntimeBgGuard(Option<tokio::runtime::Runtime>);
+
+impl Drop for MotionRuntimeBgGuard {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
     }
 }
 
@@ -4091,29 +4299,34 @@ fn spawn_hls_download(
 fn motion_worker_loop(
     shared: Arc<(Mutex<WorkerSharedState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
+    worker_started: Arc<AtomicBool>,
     ready_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     negative_disk_cache: Arc<Mutex<HashMap<String, Instant>>>,
     inflight_downloads: InflightDownloadMap,
     counters: Arc<WorkerTelemetryCounters>,
 ) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    // LIFO drop order guarantees `decoders` -> `mf` -> `rt` clean up strictly OUTSIDE
+    // `shared.0.lock()`, then `_exit_guard` marks `worker_exited = true` & `worker_started = false`,
+    // and finally `_com_guard` calls `CoUninitialize()` even on early return or panic.
+    let _com_guard = MotionComInitGuard {
+        should_uninit: unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() },
+    };
+    let _exit_guard = MotionWorkerExitGuard {
+        shared: Arc::clone(&shared),
+        worker_started,
+    };
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt_guard = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("am-motion-dl")
         .enable_all()
         .build()
     {
-        Ok(r) => r,
-        Err(_) => {
-            mark_worker_exited(&shared);
-            unsafe {
-                CoUninitialize();
-            }
-            return;
-        }
+        Ok(r) => MotionRuntimeBgGuard(Some(r)),
+        Err(_) => return,
+    };
+    let Some(rt) = rt_guard.0.as_ref() else {
+        return;
     };
     let http = match reqwest::Client::builder()
         .timeout(Duration::from_secs(18))
@@ -4122,14 +4335,7 @@ fn motion_worker_loop(
         .build()
     {
         Ok(c) => c,
-        Err(_) => {
-            rt.shutdown_background();
-            mark_worker_exited(&shared);
-            unsafe {
-                CoUninitialize();
-            }
-            return;
-        }
+        Err(_) => return,
     };
 
     let mut mf: Option<MfRuntime> = None;
@@ -4140,7 +4346,7 @@ fn motion_worker_loop(
     let mut global_tick_due = Instant::now();
     let mut decode_tick_seq: u64 = 0;
 
-    loop {
+    'worker: loop {
         let (
             active_reqs,
             prefetch_reqs,
@@ -4156,20 +4362,17 @@ fn motion_worker_loop(
             u64,
             u64,
         ) = {
-            let Ok(mut guard) = shared.0.lock() else {
-                break;
+            let mut guard = match shared.0.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    report_motion_state_poison_once("motion_worker_loop::lock");
+                    break 'worker;
+                }
             };
             loop {
                 if guard.shutdown {
                     drop(guard);
-                    decoders.clear();
-                    drop(mf);
-                    rt.shutdown_background();
-                    mark_worker_exited(&shared);
-                    unsafe {
-                        CoUninitialize();
-                    }
-                    return;
+                    break 'worker;
                 }
                 let now = Instant::now();
                 let expired_failed: Vec<String> = guard
@@ -4216,9 +4419,20 @@ fn motion_worker_loop(
                         );
                     }
                 }
-                // Release decoders when completely idle to minimize RAM/handles/DXVA sessions
+                // Release hardware DXVA / MF decoders strictly OUTSIDE `shared.0.lock()` to
+                // prevent AB/BA deadlocks with D3D11/DXGI multithread locks!
                 if !decoders.is_empty() {
-                    decoders.clear();
+                    let stale_decoders = std::mem::take(&mut decoders);
+                    drop(guard);
+                    drop(stale_decoders);
+                    guard = match shared.0.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            report_motion_state_poison_once("motion_worker_loop::relock");
+                            break 'worker;
+                        }
+                    };
+                    continue;
                 }
 
                 // Pure Condvar::wait (0 idle wakeups/s!) unless an active slot is waiting on a
@@ -4251,14 +4465,8 @@ fn motion_worker_loop(
                 if let Some(next_g) = wait_res {
                     guard = next_g;
                 } else {
-                    decoders.clear();
-                    drop(mf);
-                    rt.shutdown_background();
-                    mark_worker_exited(&shared);
-                    unsafe {
-                        CoUninitialize();
-                    }
-                    return;
+                    report_motion_state_poison_once("motion_worker_loop::wait");
+                    break 'worker;
                 }
             }
         };
@@ -4535,6 +4743,7 @@ fn motion_worker_loop(
                     Ok((Some(snap), _wait)) => {
                         slot_dec.next_due = next_shared_due;
                         slot_frame_seqs.insert(slot_key.clone(), snap.frame_seq);
+                        let mut deferred_frame: Option<MotionFrameSnapshot> = Some(snap);
                         if let Ok(mut guard) = shared.0.lock() {
                             let cur_hw = guard.dxva.is_some();
                             if guard
@@ -4548,11 +4757,16 @@ fn motion_worker_loop(
                                 })
                                 .unwrap_or(false)
                             {
-                                guard.frames.insert(slot_key.clone(), snap);
+                                if let Some(next_frame) = deferred_frame.take() {
+                                    deferred_frame =
+                                        guard.frames.insert(slot_key.clone(), next_frame);
+                                }
                                 counters.global_frame_seq.fetch_add(1, Ordering::AcqRel);
                                 any_frame_updated = true;
                             }
                         }
+                        // Drop replaced/unused DXGI texture strictly outside `shared.0.lock()`.
+                        drop(deferred_frame);
                     }
                     Ok((None, _wait)) => {
                         slot_dec.next_due = next_shared_due;
@@ -4625,15 +4839,12 @@ fn motion_worker_loop(
                 }
             }
         }
+        drop(dxva_bundle);
     }
 
     decoders.clear();
     drop(mf);
-    rt.shutdown_background();
-    mark_worker_exited(&shared);
-    unsafe {
-        CoUninitialize();
-    }
+    drop(rt_guard);
 }
 
 #[cfg(test)]
@@ -4798,5 +5009,118 @@ mod tests {
         assert_eq!(effective_decode_dim(512, false), 512);
         assert_eq!(effective_decode_dim(384, false), 384);
         assert_eq!(effective_decode_dim(256, false), 256);
+    }
+
+    #[test]
+    fn motion_worker_exit_recovers_poisoned_state_and_resets_started_flag() {
+        let shared = Arc::new((Mutex::new(WorkerSharedState::default()), Condvar::new()));
+        let worker_started = Arc::new(AtomicBool::new(true));
+
+        // Intentionally poison `shared.0` from a helper thread.
+        let shared_poison = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared_poison.0.lock().unwrap();
+            panic!("intentional motion state poison test");
+        })
+        .join();
+        assert!(shared.0.is_poisoned(), "precondition: mutex must be poisoned");
+
+        {
+            let _exit_guard = MotionWorkerExitGuard {
+                shared: Arc::clone(&shared),
+                worker_started: Arc::clone(&worker_started),
+            };
+        }
+
+        assert!(
+            !worker_started.load(Ordering::Acquire),
+            "RAII exit guard must reset worker_started to false even when state mutex is poisoned"
+        );
+        let recovered = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            recovered.worker_exited,
+            "mark_worker_exited must recover poisoned state and mark worker_exited = true"
+        );
+        assert!(MOTION_STATE_POISON_REPORTED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn motion_manager_drop_fast_when_worker_not_started_and_demote_defers_drops() {
+        let t0 = Instant::now();
+        {
+            let mgr = MotionArtManager::new();
+            assert!(!mgr.worker_started.load(Ordering::Acquire));
+            mgr.set_slot_with_target(
+                "hero",
+                Some("https://mvod.itunes.apple.com/motion/inactive_drop_test.m3u8"),
+                false,
+                512,
+            );
+            assert!(!mgr.worker_started.load(Ordering::Acquire));
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "Drop must not stall 350ms when worker was never started"
+        );
+
+        // Verify demote_to_warm moves displaced & evicted frames into caller drop buffers
+        // instead of dropping them inside the state lock.
+        let mut st = WorkerSharedState::default();
+        let mut dropped_frames = Vec::new();
+        let mut dropped_warm = Vec::new();
+        for i in 0..=(MAX_WARM_PAUSED_SLOTS + 2) {
+            let key = format!("u_{i}");
+            let req = SlotRequest {
+                url: format!("https://example.com/{i}.m3u8"),
+                active: false,
+                target_dim: 384,
+                priority_rank: i,
+            };
+            let snap = MotionFrameSnapshot {
+                key: key.clone(),
+                width: 4,
+                height: 4,
+                frame_seq: i as u64,
+                bgra: Arc::new(vec![0u8; 64]),
+                dxgi_texture: None,
+                target_dim: 384,
+            };
+            st.demote_to_warm(key, req, Some(snap), &mut dropped_frames, &mut dropped_warm);
+        }
+        assert_eq!(st.warm_slots.len(), MAX_WARM_PAUSED_SLOTS);
+        assert_eq!(
+            dropped_warm.len(),
+            3,
+            "evicted warm entries must be returned for outside-lock drop"
+        );
+        // Replacing an existing warm entry's frame returns the displaced frame in `dropped_frames`.
+        let replace_req = SlotRequest {
+            url: "https://example.com/replaced.m3u8".to_string(),
+            active: false,
+            target_dim: 384,
+            priority_rank: 0,
+        };
+        let existing_key = st.warm_slots.keys().next().unwrap().clone();
+        let new_snap = MotionFrameSnapshot {
+            key: existing_key.clone(),
+            width: 4,
+            height: 4,
+            frame_seq: 999,
+            bgra: Arc::new(vec![1u8; 64]),
+            dxgi_texture: None,
+            target_dim: 384,
+        };
+        st.demote_to_warm(
+            existing_key,
+            replace_req,
+            Some(new_snap),
+            &mut dropped_frames,
+            &mut dropped_warm,
+        );
+        assert_eq!(
+            dropped_frames.len(),
+            1,
+            "replaced warm frame must be returned for outside-lock drop"
+        );
     }
 }

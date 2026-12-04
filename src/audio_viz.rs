@@ -2541,8 +2541,45 @@ static FORCE_REBIND_CAPTURE: AtomicBool = AtomicBool::new(false);
 static CAPTURE_TARGET_OVERRIDE: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
 static PREFERRED_OUTPUT_DEVICE_ID: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
 static OUTPUT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
+static SPATIAL_READY_CACHE: AtomicBool = AtomicBool::new(false);
 static WAKE_COND: Lazy<(Mutex<bool>, Condvar)> = Lazy::new(|| (Mutex::new(false), Condvar::new()));
+static WAKE_COND_POISON_LOGGED: AtomicBool = AtomicBool::new(false);
+static VIZ_LOCK_POISON_LOGGED: AtomicBool = AtomicBool::new(false);
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn log_viz_poison_once(lock_name: &str) {
+    if !VIZ_LOCK_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+        crate::logger::error(
+            "audio_viz",
+            &format!("{lock_name} poisoned; recovering to preserve visualizer & routing liveness"),
+        );
+    }
+}
+
+#[inline]
+fn rw_read_recover<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockReadGuard<'a, T> {
+    lock.read().unwrap_or_else(|e| {
+        log_viz_poison_once(name);
+        e.into_inner()
+    })
+}
+
+#[inline]
+fn rw_write_recover<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockWriteGuard<'a, T> {
+    lock.write().unwrap_or_else(|e| {
+        log_viz_poison_once(name);
+        e.into_inner()
+    })
+}
+
+#[inline]
+fn mutex_recover<'a, T>(lock: &'a Mutex<T>, name: &str) -> std::sync::MutexGuard<'a, T> {
+    lock.lock().unwrap_or_else(|e| {
+        log_viz_poison_once(name);
+        e.into_inner()
+    })
+}
 
 /// Sentinel output device ID representing "Follow Windows system default audio output device".
 pub const FOLLOW_SYSTEM_DEFAULT_DEVICE_ID: &str = "__system_default__";
@@ -2569,15 +2606,14 @@ pub fn set_preferred_output_device_id(device_id: Option<String>) {
             Some(t.to_string())
         }
     });
-    let changed = if let Ok(mut g) = PREFERRED_OUTPUT_DEVICE_ID.write() {
+    let changed = {
+        let mut g = rw_write_recover(&PREFERRED_OUTPUT_DEVICE_ID, "PREFERRED_OUTPUT_DEVICE_ID");
         if *g != normalized {
             *g = normalized;
             true
         } else {
             false
         }
-    } else {
-        false
     };
     if changed {
         OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -2589,10 +2625,7 @@ pub fn set_preferred_output_device_id(device_id: Option<String>) {
 
 /// Returns the currently pinned output device ID, or `None` when in "Follow System Default" mode.
 pub fn get_preferred_output_device_id() -> Option<String> {
-    PREFERRED_OUTPUT_DEVICE_ID
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
+    rw_read_recover(&PREFERRED_OUTPUT_DEVICE_ID, "PREFERRED_OUTPUT_DEVICE_ID").clone()
 }
 
 /// Returns `true` when AM-Light is currently in "Follow System Default" output mode.
@@ -2610,10 +2643,12 @@ pub fn output_device_epoch() -> u64 {
 /// audio endpoint. Clears any preferred output pin and capture override, forces WASAPI loopback
 /// and native render rebind to the current Windows OS default endpoint, and returns the fresh device list.
 pub fn apply_follow_system_default_output() -> Result<Vec<AudioOutputDevice>, String> {
-    if let Ok(mut g) = PREFERRED_OUTPUT_DEVICE_ID.write() {
+    {
+        let mut g = rw_write_recover(&PREFERRED_OUTPUT_DEVICE_ID, "PREFERRED_OUTPUT_DEVICE_ID");
         *g = None;
     }
-    if let Ok(mut g) = CAPTURE_TARGET_OVERRIDE.write() {
+    {
+        let mut g = rw_write_recover(&CAPTURE_TARGET_OVERRIDE, "CAPTURE_TARGET_OVERRIDE");
         *g = None;
     }
     OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -2625,27 +2660,36 @@ pub fn apply_follow_system_default_output() -> Result<Vec<AudioOutputDevice>, St
 
 #[cfg(target_os = "windows")]
 fn effective_capture_target_id() -> Option<String> {
-    CAPTURE_TARGET_OVERRIDE
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .or_else(get_preferred_output_device_id)
+    let ovr = rw_read_recover(&CAPTURE_TARGET_OVERRIDE, "CAPTURE_TARGET_OVERRIDE").clone();
+    ovr.or_else(get_preferred_output_device_id)
 }
 
 pub fn register_wake_hwnd(hwnd_val: usize) {
     WAKE_HWND.store(hwnd_val, Ordering::Release);
 }
 
+fn lock_wake_cond() -> std::sync::MutexGuard<'static, bool> {
+    WAKE_COND.0.lock().unwrap_or_else(|e| {
+        if !WAKE_COND_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+            crate::logger::error(
+                "audio_viz",
+                "WAKE_COND mutex poisoned; recovering to avoid busy spin or missed wakeup",
+            );
+        }
+        e.into_inner()
+    })
+}
+
 fn notify_worker_wake() {
-    let (lock, cvar) = &*WAKE_COND;
-    if let Ok(mut g) = lock.lock() {
-        *g = true;
-        cvar.notify_all();
-    }
+    let (_, cvar) = &*WAKE_COND;
+    let mut g = lock_wake_cond();
+    *g = true;
+    cvar.notify_all();
 }
 
 pub fn set_viz_target_override(device_id: Option<String>) {
-    if let Ok(mut g) = CAPTURE_TARGET_OVERRIDE.write() {
+    {
+        let mut g = rw_write_recover(&CAPTURE_TARGET_OVERRIDE, "CAPTURE_TARGET_OVERRIDE");
         *g = device_id.filter(|s| !s.trim().is_empty());
     }
     INSPECTOR_RESET.store(true, Ordering::Release);
@@ -2669,13 +2713,13 @@ pub fn trigger_tempo_reset() {
 pub fn set_inspector_paused(paused: bool) {
     if paused && !INSPECTOR_PAUSED.load(Ordering::Acquire) {
         let snap = sample_live_visualizer(1.0 / 60.0);
-        if let Ok(mut sm) = RENDER_SMOOTHER.lock() {
-            sm.frozen_snapshot = Some(snap);
-        }
+        let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
+        sm.frozen_snapshot = Some(snap);
     }
     INSPECTOR_PAUSED.store(paused, Ordering::Release);
     if !paused {
-        if let Ok(mut sm) = RENDER_SMOOTHER.lock() {
+        {
+            let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
             sm.frozen_snapshot = None;
         }
         notify_worker_wake();
@@ -2749,7 +2793,7 @@ pub fn has_amp_agent_audio_onset_since(min_epoch: u64) -> bool {
 }
 
 pub fn is_audio_currently_active() -> bool {
-    RING_STATE.read().map(|r| r.active_signal).unwrap_or(false)
+    rw_read_recover(&RING_STATE, "RING_STATE").active_signal
 }
 
 /// Returns `true` specifically when `AMPLibraryAgent.exe` is actively emitting non-silent WASAPI audio.
@@ -2766,7 +2810,7 @@ pub fn is_amp_agent_audio_active() -> bool {
 
 pub fn get_latest_viz_frame() -> AudioVizFrame {
     ensure_loopback_worker();
-    LATEST_VIZ.read().map(|f| f.clone()).unwrap_or_default()
+    rw_read_recover(&LATEST_VIZ, "LATEST_VIZ").clone()
 }
 
 /// Ultra-lightweight zero-FFT UI rhythm sampler (<0.005ms CPU) for non-Visualizer pages
@@ -2775,15 +2819,11 @@ pub fn get_latest_viz_frame() -> AudioVizFrame {
 pub fn sample_rhythm_levels_fast(dt_sec: f32) -> (bool, f32, f32, f32, f32, [f32; 32]) {
     ensure_loopback_worker();
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
-    let Ok(mut sm) = RENDER_SMOOTHER.lock() else {
-        return (false, 0.0, 0.0, 0.0, 0.0, [0.0; 32]);
-    };
+    let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
 
     let (active_signal, sr, shared_spec) = {
-        let Ok(ring) = RING_STATE.read() else {
-            return (false, 0.0, 0.0, 0.0, 0.0, sm.spec_32);
-        };
-        let sp = SHARED_SPECTRUM.read().map(|s| *s).unwrap_or_default();
+        let ring = rw_read_recover(&RING_STATE, "RING_STATE");
+        let sp = *rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
         if ring.active_signal && sp.seq == 0 {
             let wp = ring.write_pos;
             let start = (wp + RING_LEN - 512) & RING_MASK;
@@ -2852,9 +2892,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     let paused = INSPECTOR_PAUSED.load(Ordering::Acquire);
     let inspector_active = INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire);
 
-    let Ok(mut sm) = RENDER_SMOOTHER.lock() else {
-        return LiveVisualizerSnapshot::default();
-    };
+    let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
 
     if paused {
         if let Some(ref frozen) = sm.frozen_snapshot {
@@ -2864,7 +2902,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         }
     }
 
-    let shared_spec = SHARED_SPECTRUM.read().map(|s| *s).unwrap_or_default();
+    let shared_spec = *rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
     let need_fallback_fft = shared_spec.seq == 0;
 
     let (
@@ -2885,9 +2923,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         wave_r,
         stage_lr,
     ) = {
-        let Ok(ring) = RING_STATE.read() else {
-            return LiveVisualizerSnapshot::default();
-        };
+        let ring = rw_read_recover(&RING_STATE, "RING_STATE");
         let wpos = ring.write_pos;
         if ring.active_signal && need_fallback_fft {
             let start = (wpos + RING_LEN - 2048) & RING_MASK;
@@ -3052,10 +3088,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     };
 
     let forensic = if inspector_active {
-        FORENSIC_SUMMARY
-            .read()
-            .map(|f| f.clone())
-            .unwrap_or_default()
+        rw_read_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY").clone()
     } else {
         SharedForensicSummary {
             inst_spectrum_db: Vec::new(),
@@ -3459,7 +3492,9 @@ mod win {
         ok
     }
 
-    pub fn is_default_endpoint_spatial_ready() -> bool {
+    /// Probes the default Windows render endpoint for spatial audio (Dolby Atmos / multi-channel)
+    /// support via COM/WASAPI. Must ONLY be invoked off-lock on a background worker thread.
+    pub fn probe_default_endpoint_spatial_ready_com() -> bool {
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
             let _ = crate::am_agent::init_process_com_security();
@@ -3492,6 +3527,20 @@ mod win {
             release_com(enumerator);
             ready
         }
+    }
+
+    /// Refreshes the lock-free `SPATIAL_READY_CACHE` via COM off-lock and returns the latest value.
+    pub fn refresh_default_endpoint_spatial_ready_cache() -> bool {
+        let ready = probe_default_endpoint_spatial_ready_com();
+        SPATIAL_READY_CACHE.store(ready, Ordering::Release);
+        ready
+    }
+
+    /// Lock-free, zero-COM read of cached default-endpoint spatial readiness so callers holding
+    /// `am_agent::SHARED.write()` or running on the UI thread NEVER perform out-of-proc COM RPC.
+    #[inline]
+    pub fn is_default_endpoint_spatial_ready() -> bool {
+        SPATIAL_READY_CACHE.load(Ordering::Acquire)
     }
 
     unsafe fn read_system_default_device_id_on_enumerator(
@@ -3574,6 +3623,7 @@ mod win {
             let name = read_device_friendly_name(def_dev);
             let (sr, bits, ch, is_float) = read_device_mix_format(def_dev);
             let spatial_audio_active = read_device_spatial_support(def_dev, ch);
+            SPATIAL_READY_CACHE.store(spatial_audio_active, Ordering::Release);
             release_com(def_dev);
             release_com(enumerator);
             if id.is_empty() && name.is_empty() {
@@ -3647,6 +3697,9 @@ mod win {
                     let (sr, bits, ch, is_float) = read_device_mix_format(dev);
                     let spatial_audio_active = read_device_spatial_support(dev, ch);
                     let is_default = !id.is_empty() && id == default_id;
+                    if is_default {
+                        SPATIAL_READY_CACHE.store(spatial_audio_active, Ordering::Release);
+                    }
                     devices.push(AudioOutputDevice {
                         id,
                         name,
@@ -4201,21 +4254,43 @@ mod win {
 
     static WORKER_STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 
+    struct LoopbackWorkerExitGuard;
+    impl Drop for LoopbackWorkerExitGuard {
+        fn drop(&mut self) {
+            let mut started = WORKER_STARTED.lock().unwrap_or_else(|e| {
+                crate::logger::error(
+                    "audio_viz",
+                    "WORKER_STARTED mutex poisoned during am-wasapi-viz exit; recovering",
+                );
+                e.into_inner()
+            });
+            *started = false;
+        }
+    }
+
     pub fn ensure_loopback_worker() {
-        let Ok(mut started) = WORKER_STARTED.lock() else {
-            return;
-        };
+        let mut started = WORKER_STARTED.lock().unwrap_or_else(|e| {
+            crate::logger::error(
+                "audio_viz",
+                "WORKER_STARTED mutex poisoned in ensure_loopback_worker; recovering",
+            );
+            e.into_inner()
+        });
         if *started {
             return;
         }
-        *started = true;
 
-        let _ = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("am-wasapi-viz".to_string())
             .stack_size(512 * 1024)
-            .spawn(move || unsafe {
+            .spawn(move || {
+                let _exit_guard = LoopbackWorkerExitGuard;
+                unsafe {
                 let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
                 let _ = crate::am_agent::init_process_com_security();
+                // Populate lock-free spatial readiness cache off-lock at worker startup.
+                let mut last_spatial_epoch = OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire);
+                let _ = refresh_default_endpoint_spatial_ready_cache();
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
                 let mut tempo = TempoTracker::new(48_000);
@@ -4239,6 +4314,12 @@ mod win {
                 let mut last_onset_meter_poll = Instant::now() - Duration::from_secs(1);
 
                 loop {
+                    let cur_spatial_epoch = OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire);
+                    if cur_spatial_epoch != last_spatial_epoch {
+                        last_spatial_epoch = cur_spatial_epoch;
+                        let _ = refresh_default_endpoint_spatial_ready_cache();
+                    }
+
                     let mut awaiting_onset = AMP_AWAITING_ONSET.load(Ordering::Acquire);
                     let sub_mode = viz_sub_mode();
                     let viz_sub = sub_mode != VizSubMode::Off;
@@ -4249,25 +4330,37 @@ mod win {
                         if let Some(old) = cap.take() {
                             old.close();
                         }
-                        if let Ok(mut rs) = RING_STATE.write() {
+                        {
+                            let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
                             rs.active_signal = false;
                         }
-                        if let Ok(mut sp) = SHARED_SPECTRUM.write() {
+                        {
+                            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.raw_32 = [0.0; 32];
                             sp.raw_64 = [0.0; 64];
                             sp.raw_120 = [0.0; 120];
                         }
                         was_live_prev = false;
-                        let (lock, cvar) = &*WAKE_COND;
-                        if let Ok(mut g) = lock.lock() {
-                            while !is_viz_subscribed()
-                                && !AMP_AWAITING_ONSET.load(Ordering::Acquire)
-                            {
-                                let res = cvar.wait_timeout(g, Duration::from_secs(5)).unwrap();
-                                g = res.0;
-                            }
-                            *g = false;
+                        let (_, cvar) = &*WAKE_COND;
+                        let mut g = lock_wake_cond();
+                        while !is_viz_subscribed()
+                            && !AMP_AWAITING_ONSET.load(Ordering::Acquire)
+                            && OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire) == last_spatial_epoch
+                        {
+                            let (next_g, _) = cvar
+                                .wait_timeout(g, Duration::from_secs(5))
+                                .unwrap_or_else(|e| {
+                                    if !WAKE_COND_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+                                        crate::logger::error(
+                                            "audio_viz",
+                                            "WAKE_COND poisoned across wait_timeout in am-wasapi-viz; recovering",
+                                        );
+                                    }
+                                    e.into_inner()
+                                });
+                            g = next_g;
                         }
+                        *g = false;
                         continue;
                     }
 
@@ -4385,7 +4478,12 @@ mod win {
                         if get_next_size(c.capture_client, &mut packet_frames) < 0 {
                             broken = true;
                         } else {
-                            while packet_frames > 0 {
+                            const MAX_LOOPBACK_PACKETS_PER_TICK: usize = 64;
+                            let mut drained_packets: usize = 0;
+                            while packet_frames > 0
+                                && drained_packets < MAX_LOOPBACK_PACKETS_PER_TICK
+                            {
+                                drained_packets += 1;
                                 let mut data_ptr: *mut u8 = null_mut();
                                 let mut num_frames: u32 = 0;
                                 let mut flags: u32 = 0;
@@ -4401,6 +4499,10 @@ mod win {
                                 ) < 0
                                 {
                                     broken = true;
+                                    break;
+                                }
+                                if num_frames == 0 {
+                                    let _ = rel_buf(c.capture_client, 0);
                                     break;
                                 }
 
@@ -4470,7 +4572,8 @@ mod win {
                                 accum.observe_pcm_samples(&pcm_scratch);
                             }
                             tempo.observe_stereo_pcm(&pcm_scratch);
-                            if let Ok(mut ts) = SHARED_TEMPO.write() {
+                            {
+                                let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
                                 ts.bpm = tempo.locked_bpm;
                                 ts.beat_phase = tempo.beat_phase;
                                 ts.beat_seq = tempo.beat_seq;
@@ -4486,7 +4589,8 @@ mod win {
                         // Commit new stereo samples into the shared high-speed ring buffer
                         let mut mono_tail_for_fft = false;
                         let mut shared_fft_kind: u8 = 0; // 0=none, 1=mini512 (~30Hz), 2=full2048 (~60Hz)
-                        if let Ok(mut rs) = RING_STATE.write() {
+                        {
+                            let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
                             rs.active_signal = is_live;
                             rs.device_id = c.dev_id.clone();
                             rs.device_name = c.dev_name.clone();
@@ -4574,26 +4678,23 @@ mod win {
                             last_shared_fft = Instant::now();
                             let (r32, r64, r120) =
                                 spec_analyzer.compute_raw_bands(&spec_buf_2048, c.sample_rate);
-                            if let Ok(mut sp) = SHARED_SPECTRUM.write() {
-                                sp.seq = sp.seq.wrapping_add(1).max(1);
-                                sp.raw_32 = r32;
-                                sp.raw_64 = r64;
-                                sp.raw_120 = r120;
-                            }
+                            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+                            sp.seq = sp.seq.wrapping_add(1).max(1);
+                            sp.raw_32 = r32;
+                            sp.raw_64 = r64;
+                            sp.raw_120 = r120;
                         } else if shared_fft_kind == 1 {
                             last_shared_fft = Instant::now();
                             let r32 = spec_analyzer
                                 .compute_raw_32_fast(&spec_buf_2048[..512], c.sample_rate);
-                            if let Ok(mut sp) = SHARED_SPECTRUM.write() {
-                                sp.seq = sp.seq.wrapping_add(1).max(1);
-                                sp.raw_32 = r32;
-                            }
+                            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+                            sp.seq = sp.seq.wrapping_add(1).max(1);
+                            sp.raw_32 = r32;
                         } else if !is_live && was_live_prev {
-                            if let Ok(mut sp) = SHARED_SPECTRUM.write() {
-                                sp.raw_32 = [0.0; 32];
-                                sp.raw_64 = [0.0; 64];
-                                sp.raw_120 = [0.0; 120];
-                            }
+                            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+                            sp.raw_32 = [0.0; 32];
+                            sp.raw_64 = [0.0; 64];
+                            sp.raw_120 = [0.0; 120];
                         }
 
                         // Wake idle UI window immediately when audio transitions from silence -> active
@@ -4643,7 +4744,8 @@ mod win {
                                 has_brickwall_cut,
                             ) = accum.evaluate_verdict();
 
-                            if let Ok(mut fs) = FORENSIC_SUMMARY.write() {
+                            {
+                                let mut fs = rw_write_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY");
                                 fs.inst_spectrum_db = inst_spec;
                                 fs.peak_envelope_db = accum.peak_env_db.clone();
                                 fs.inst_spectrum_low24_db = accum.smooth_inst_low24_db.clone();
@@ -4666,25 +4768,26 @@ mod win {
                             }
 
                             // Keep lightweight LATEST_VIZ device metadata fresh WITHOUT burning dead 32x512 Goertzel!
-                            if let Ok(mut lv) = LATEST_VIZ.write() {
+                            {
+                                let mut lv = rw_write_recover(&LATEST_VIZ, "LATEST_VIZ");
                                 lv.active_signal = is_live;
                                 lv.device_id = c.dev_id.clone();
                                 lv.device_name = c.dev_name.clone();
                                 lv.device_sample_rate = c.sample_rate;
                                 lv.device_bit_depth = c.bit_depth;
                                 lv.device_channels = c.channels;
-                                if let Ok(rs) = RING_STATE.read() {
-                                    lv.peak_db_l = rs.peak_db_l;
-                                    lv.peak_db_r = rs.peak_db_r;
-                                    lv.rms_db = rs.rms_db;
-                                    lv.crest_db = rs.dynamic_range_db;
-                                    lv.phase_correlation = rs.phase_correlation;
-                                    lv.stereo_width_pct = rs.stereo_width_pct;
-                                }
+                                let rs = rw_read_recover(&RING_STATE, "RING_STATE");
+                                lv.peak_db_l = rs.peak_db_l;
+                                lv.peak_db_r = rs.peak_db_r;
+                                lv.rms_db = rs.rms_db;
+                                lv.crest_db = rs.dynamic_range_db;
+                                lv.phase_correlation = rs.phase_correlation;
+                                lv.stereo_width_pct = rs.stereo_width_pct;
                             }
                         } else if full_viz && !is_live {
                             // During silence on Visualizer page, decay spectrum once and sleep deeply (~60ms) so CPU < 0.1%
-                            if let Ok(mut fs) = FORENSIC_SUMMARY.write() {
+                            {
+                                let mut fs = rw_write_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY");
                                 let mut any_above = false;
                                 for v in &mut fs.inst_spectrum_db {
                                     if *v > -109.5 {
@@ -4716,7 +4819,18 @@ mod win {
                         std::thread::sleep(Duration::from_millis(55));
                     }
                 }
-            });
+                }
+            }) {
+            Ok(_) => {
+                *started = true;
+            }
+            Err(e) => {
+                crate::logger::error(
+                    "audio_viz",
+                    &format!("启动 am-wasapi-viz 工作线程失败: {e}"),
+                );
+            }
+        }
     }
 
     pub fn wake_registered_ui_window() {
@@ -4732,8 +4846,15 @@ mod win {
 #[cfg(not(target_os = "windows"))]
 mod win {
     use super::*;
-    pub fn is_default_endpoint_spatial_ready() -> bool {
+    pub fn probe_default_endpoint_spatial_ready_com() -> bool {
         true
+    }
+    pub fn refresh_default_endpoint_spatial_ready_cache() -> bool {
+        SPATIAL_READY_CACHE.store(true, Ordering::Release);
+        true
+    }
+    pub fn is_default_endpoint_spatial_ready() -> bool {
+        SPATIAL_READY_CACHE.load(Ordering::Acquire)
     }
     pub fn get_system_default_audio_device() -> Option<AudioOutputDevice> {
         None
@@ -4756,7 +4877,8 @@ mod win {
 
 pub use win::{
     ensure_loopback_worker, get_system_default_audio_device, is_default_endpoint_spatial_ready,
-    list_output_devices, set_output_device, wake_registered_ui_window,
+    list_output_devices, probe_default_endpoint_spatial_ready_com,
+    refresh_default_endpoint_spatial_ready_cache, set_output_device, wake_registered_ui_window,
 };
 
 #[doc(hidden)]
@@ -4905,5 +5027,15 @@ mod tests {
         assert!(is_following_system_default_output());
         assert_eq!(get_preferred_output_device_id(), None);
         assert!(output_device_epoch() > ep1);
+    }
+
+    #[test]
+    fn spatial_ready_cache_is_lock_free_and_reflects_atomic_updates() {
+        let prev = SPATIAL_READY_CACHE.load(Ordering::Acquire);
+        SPATIAL_READY_CACHE.store(false, Ordering::Release);
+        assert!(!is_default_endpoint_spatial_ready());
+        SPATIAL_READY_CACHE.store(true, Ordering::Release);
+        assert!(is_default_endpoint_spatial_ready());
+        SPATIAL_READY_CACHE.store(prev, Ordering::Release);
     }
 }

@@ -71,13 +71,21 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 8 Playback Ba
 
 ## Key Features
 
-### What's New in v0.2.16 — Silent Zero-Render Web AM Engine (Not Recommended), Local & Pause Clock Fixes, HD Lyrics Covers & Navigation Overhaul
+### What's New in v0.2.17 — Freeze Diagnostics, Playback Timeout Protection & Stability Fixes
 
-- **Apple Music Web Upgraded to Silent Zero-Render Background Engine (⚠️ Not Recommended)**: Upgrades the Apple Music Web backend to a default windowless silent zero-render background audio engine with post-login auto-hide and stale Edge profile lock self-healing; because web playback is capped at **AAC 256kbps** and depends on local Edge browser processes, it is now marked **Not Recommended** — prefer the **Apple Music Native** lossless backend whenever available.
-- **Local Playback & Universal Pause Clock Fixes**: Fixes crashes/freezes when playing local paths containing CJK characters or `#` (e.g., `MC#`), sporadic silence after clicking Next, and clearer diagnostics when `.ogg` codecs are missing; eliminates progress bar rewind and lyric jitter upon pausing across all backends and lyric clocks; streamlines buffering visuals by removing the cover spinner overlay and keeping only the playback control spinner.
-- **HD Lyrics Covers, Upgraded Transitions & Interaction Fixes**: Adds a 3-tier Lyrics Cover / Motion Art quality setting (*Auto / Compressed / Uncompressed*) that automatically enables HD static and motion covers on 2K/4K displays; upgrades lyrics loading with a breathing 3-dot animation and soft blur-fade reveal on match, plus an auto-hiding iPadOS-style bottom home indicator; fixes multi-vocal (`x-bg`) lyric blur glitches, spring oscillation on the top-left Edit button after fullscreen/lyrics transitions, and accidental seeks from clicking clipped top-right lyrics.
-- **Rebuilt Back Navigation, Up Next & Tray Fixes**: Overhauls back navigation with scroll-position restoration, mouse side-button and `Alt+←` shortcuts, fixing chained-back detail page data mismatches and missing Apple Music artist avatars; fixes window close not minimizing to the system tray as configured; enables instant Up Next insertion for Apple Music Native "Play Next", adds a multi-artist picker to visit any featured artist's page, and notes Dolby Atmos support status.
-- **⚠️ Experimental & Not Recommended Features Notice**: **Multi-Source Library Upload / Virtual Playlists** and the **Spotify Web Engine Backend (Built-in Edge Widevine)** remain **Experimental / Testing** and may contain bugs, API rate limits, matching errors, or instability; **Apple Music Web** is marked **Not Recommended** — please open an Issue or join QQ Group `1124966703` to share feedback.
+#### New Features
+- Add UI freeze diagnostics and an error dialog that automatically saves hang logs and lets you retry or exit
+- Add timeout protection for playback controls and track switching, restoring the UI with an error notice on timeout
+- Show a startup banner notification when a crash or freeze log from the previous session is detected
+
+#### Bug Fixes
+- Fix an application freeze when clicking Next or Previous before any track is playing and then selecting a track
+- Fix the play button spinner remaining stuck when skipping with nothing playing or at queue boundaries
+- Fix UI freezes caused by system file dialogs, opening external links, or offline local/NAS files
+- Fix occasional stutters during backend switching, spatial audio and motion cover teardown, and system media controls
+- Fix exit hangs caused by slow background playback engine cleanup when closing the app
+
+> **Experimental & Not Recommended Notice**: **Multi-Source Library Upload / Virtual Playlists** and the **Spotify Web Engine Backend (Built-in Edge Widevine)** remain **Experimental** and may exhibit bugs, rate limits, or sync issues; **Apple Music Web** is marked **Not Recommended** (capped at AAC 256kbps and dependent on local Edge processes — prefer **Apple Music Native**). Please open a GitHub Issue or join QQ Group `1124966703` to report feedback.
 
 ### Multi-Backend Playback & Cross-Platform Playlist Transfer
 
@@ -150,8 +158,8 @@ If third-party iOS signing tools (e.g., Sideloadly) or broken folder ACLs cause 
 
 ### Step 2: Download & Install
 
-1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.16-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
-   - Silent install: `AM-Light-Setup-v0.2.16-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.17-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
+   - Silent install: `AM-Light-Setup-v0.2.17-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - Uninstall via Windows **Installed Apps** or `Uninstall-AM-Light.exe` inside the install folder.
 2. Launch AM Light and configure your preferred playback backend and UI language under **Settings**.
 
@@ -183,7 +191,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # Build main executable (Release)
 cargo build --release --bin AM-Light
 
-# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.16-x64.exe)
+# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.17-x64.exe)
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```

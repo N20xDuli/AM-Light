@@ -36,6 +36,11 @@ static ARTWORK_SEM: Lazy<tokio::sync::Semaphore> =
 static ART_DISK_READ_SEM: Lazy<tokio::sync::Semaphore> =
     Lazy::new(|| tokio::sync::Semaphore::new(8));
 
+/// Bounded concurrency semaphore for fire-and-forget `art_cache` disk writes so bursty artwork
+/// caching never starves playback-control `spawn_blocking` threads.
+static ART_WRITE_SEM: Lazy<tokio::sync::Semaphore> =
+    Lazy::new(|| tokio::sync::Semaphore::new(4));
+
 pub const ART_CACHE_MAX_FILES: usize = 640;
 pub const ART_CACHE_TARGET_FILES: usize = 440;
 pub const ART_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -616,13 +621,16 @@ pub async fn fetch_artwork_bytes_if_current(
                     .map_err(|e| format!("读取封面字节失败: {e}"))?;
                 if bytes.len() >= 16 {
                     if let Some(p) = disk_path.clone() {
-                        let wb = bytes.clone();
-                        let dir_opt = ART_DISK_DIR.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _ = write_artwork_cache_file_atomic(&p, &wb);
-                        });
-                        if let Some(d) = dir_opt {
-                            maybe_trigger_runtime_art_cache_prune(d);
+                        if let Ok(write_permit) = Lazy::force(&ART_WRITE_SEM).try_acquire() {
+                            let wb = bytes.clone();
+                            let dir_opt = ART_DISK_DIR.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _write_permit = write_permit;
+                                let _ = write_artwork_cache_file_atomic(&p, &wb);
+                            });
+                            if let Some(d) = dir_opt {
+                                maybe_trigger_runtime_art_cache_prune(d);
+                            }
                         }
                     }
                     if is_stale() {
@@ -3603,18 +3611,59 @@ pub fn convert_to_musics_uri(uri: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
+const OFFICIAL_AM_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "windows")]
+enum WinrtLaunchOutcome {
+    Launched,
+    NotInstalled,
+    TimedOut,
+    Failed(String),
+}
+
+#[cfg(target_os = "windows")]
+fn run_with_bounded_thread<T: Send + 'static>(
+    name: &str,
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let res = f();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("创建拉起 Apple Music 工作线程失败: {e}"))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Ok(val),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "拉起官方 Apple Music 超时（{} 秒内未响应）",
+            timeout.as_secs().max(1)
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("拉起官方 Apple Music 工作线程异常中断".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn launch_official_apple_music_uri(uri: &str) -> Result<(), String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Foundation::Uri;
     use windows::System::{Launcher, LauncherOptions};
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        COINIT_MULTITHREADED,
+    };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let musics_uri = convert_to_musics_uri(uri)?;
 
-    struct WinrtComGuard(bool);
-    impl Drop for WinrtComGuard {
+    struct ComApartmentGuard(bool);
+    impl Drop for ComApartmentGuard {
         fn drop(&mut self) {
             if self.0 {
                 unsafe {
@@ -3624,51 +3673,111 @@ pub fn launch_official_apple_music_uri(uri: &str) -> Result<(), String> {
         }
     }
 
-    let winrt_attempt = (|| -> Result<bool, String> {
+    // Run WinRT Launcher on a dedicated fresh MTA thread so it NEVER hits `RPC_E_CHANGED_MODE`
+    // when invoked from an STA thread (or mixed `spawn_blocking` thread) and ALWAYS bounds both
+    // RPC dispatch and `IAsyncOperation` completion within `OFFICIAL_AM_LAUNCH_TIMEOUT` (5s).
+    let winrt_uri = musics_uri.clone();
+    let timeout = OFFICIAL_AM_LAUNCH_TIMEOUT;
+    let winrt_outcome = match run_with_bounded_thread("am-uri-winrt", timeout, move || {
         let _com_guard = unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = crate::am_agent::init_process_com_security();
-            WinrtComGuard(hr.0 == 0 || hr.0 == 1)
+            ComApartmentGuard(hr.is_ok())
         };
-        let target = Uri::CreateUri(&HSTRING::from(&musics_uri))
-            .map_err(|e| format!("构造 URI 失败: {e}"))?;
-        let options = LauncherOptions::new().map_err(|e| format!("创建 LauncherOptions 失败: {e}"))?;
-        options
-            .SetTargetApplicationPackageFamilyName(&HSTRING::from(OFFICIAL_AM_PFN))
-            .map_err(|e| format!("设置目标 Apple Music 包名失败: {e}"))?;
-        let launched = Launcher::LaunchUriWithOptionsAsync(&target, &options)
-            .map_err(|e| format!("调用 Launcher 失败: {e}"))?
-            .join()
-            .map_err(|e| format!("等待 Launcher 返回失败: {e}"))?;
-        Ok(launched)
-    })();
+        let target = match Uri::CreateUri(&HSTRING::from(&winrt_uri)) {
+            Ok(u) => u,
+            Err(e) => return WinrtLaunchOutcome::Failed(format!("构造 URI 失败: {e}")),
+        };
+        let options = match LauncherOptions::new() {
+            Ok(o) => o,
+            Err(e) => return WinrtLaunchOutcome::Failed(format!("创建 LauncherOptions 失败: {e}")),
+        };
+        if let Err(e) = options.SetTargetApplicationPackageFamilyName(&HSTRING::from(OFFICIAL_AM_PFN)) {
+            return WinrtLaunchOutcome::Failed(format!("设置目标 Apple Music 包名失败: {e}"));
+        }
+        let op = match Launcher::LaunchUriWithOptionsAsync(&target, &options) {
+            Ok(op) => op,
+            Err(e) => return WinrtLaunchOutcome::Failed(format!("调用 Launcher 失败: {e}")),
+        };
 
-    if matches!(winrt_attempt, Ok(true)) {
-        return Ok(());
-    }
-
-    // Fallback to ShellExecuteW if the Store Apple Music package is not registered under that PFN
-    let wide_uri: Vec<u16> = musics_uri.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide_open: Vec<u16> = "open\0".encode_utf16().collect();
-    let hinst = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(wide_open.as_ptr()),
-            PCWSTR(wide_uri.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+        // Poll `IAsyncInfo::Status` up to `timeout` instead of unbounded `.join()`.
+        // Windows `AsyncStatus`: 0 = Started, 1 = Completed, 2 = Canceled, 3 = Error.
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match op.Status() {
+                Ok(st) if st.0 == 0 => {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        let _ = op.Cancel();
+                        return WinrtLaunchOutcome::TimedOut;
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(25)));
+                }
+                Ok(st) if st.0 == 1 => match op.GetResults() {
+                    Ok(true) => return WinrtLaunchOutcome::Launched,
+                    Ok(false) => return WinrtLaunchOutcome::NotInstalled,
+                    Err(e) => {
+                        return WinrtLaunchOutcome::Failed(format!("读取 Launcher 返回失败: {e}"));
+                    }
+                },
+                Ok(st) if st.0 == 2 => {
+                    return WinrtLaunchOutcome::Failed("Launcher 请求已取消".to_string());
+                }
+                Ok(_) => match op.GetResults() {
+                    Ok(true) => return WinrtLaunchOutcome::Launched,
+                    Ok(false) => return WinrtLaunchOutcome::NotInstalled,
+                    Err(e) => {
+                        return WinrtLaunchOutcome::Failed(format!("等待 Launcher 返回失败: {e}"));
+                    }
+                },
+                Err(e) => {
+                    return WinrtLaunchOutcome::Failed(format!("查询 Launcher 状态失败: {e}"));
+                }
+            }
+        }
+    }) {
+        Ok(outcome) => outcome,
+        Err(timeout_err) => return Err(timeout_err),
     };
-    if (hinst.0 as isize) <= 32 {
-        let winrt_msg = match winrt_attempt {
-            Err(e) => format!("（定向拉起失败: {e}）"),
-            Ok(false) => "（未检测到官方 Apple Music UWP 包）".to_string(),
-            Ok(true) => String::new(),
+
+    let winrt_msg = match winrt_outcome {
+        WinrtLaunchOutcome::Launched => return Ok(()),
+        WinrtLaunchOutcome::TimedOut => {
+            return Err(format!(
+                "拉起官方 Apple Music 超时（{} 秒内未响应）",
+                OFFICIAL_AM_LAUNCH_TIMEOUT.as_secs()
+            ));
+        }
+        WinrtLaunchOutcome::NotInstalled => "（未检测到官方 Apple Music UWP 包）".to_string(),
+        WinrtLaunchOutcome::Failed(e) => format!("（定向拉起失败: {e}）"),
+    };
+
+    // Fallback to ShellExecuteW on a dedicated fresh STA thread with a bounded 5s timeout if the
+    // Store Apple Music package is not registered under that PFN.
+    let shell_uri = musics_uri;
+    let shell_code = run_with_bounded_thread("am-uri-shell", timeout, move || {
+        let _sta_guard = unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ComApartmentGuard(hr.is_ok())
         };
+        let wide_uri: Vec<u16> = shell_uri.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_open: Vec<u16> = "open\0".encode_utf16().collect();
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(wide_open.as_ptr()),
+                PCWSTR(wide_uri.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        hinst.0 as isize
+    })?;
+
+    if shell_code <= 32 {
         return Err(format!(
-            "拉起 Apple Music 失败（ShellExecuteW={}）{winrt_msg}",
-            hinst.0 as isize
+            "拉起 Apple Music 失败（ShellExecuteW={shell_code}）{winrt_msg}"
         ));
     }
     Ok(())
@@ -6508,5 +6617,36 @@ mod tests {
             normalize_user_token("COOKIE: media-user-token=TokenVal456=="),
             "TokenVal456=="
         );
+    }
+
+    #[test]
+    fn art_write_semaphore_caps_concurrent_writes_at_four() {
+        let sem = Lazy::force(&ART_WRITE_SEM);
+        let p1 = sem.try_acquire().expect("permit 1");
+        let p2 = sem.try_acquire().expect("permit 2");
+        let p3 = sem.try_acquire().expect("permit 3");
+        let p4 = sem.try_acquire().expect("permit 4");
+        assert!(
+            sem.try_acquire().is_err(),
+            "5th concurrent artwork disk write must be shed instead of starving spawn_blocking"
+        );
+        drop((p1, p2, p3, p4));
+        assert!(sem.try_acquire().is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bounded_uri_launch_thread_enforces_timeout() {
+        assert_eq!(OFFICIAL_AM_LAUNCH_TIMEOUT, Duration::from_secs(5));
+        let ok = run_with_bounded_thread("test-ok", Duration::from_secs(1), || 42u32)
+            .expect("fast closure");
+        assert_eq!(ok, 42);
+
+        let err = run_with_bounded_thread("test-timeout", Duration::from_millis(80), || {
+            std::thread::sleep(Duration::from_millis(400));
+            1u32
+        })
+        .expect_err("slow closure must time out");
+        assert!(err.contains("超时"), "expected timeout error, got: {err}");
     }
 }

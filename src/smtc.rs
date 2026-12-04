@@ -305,8 +305,11 @@ mod win {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::sync::{Mutex, OnceLock};
-    use windows::core::{Interface, BOOL, HSTRING, PWSTR};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+    use std::task::{Context, Poll, Wake, Waker};
+    use windows::core::{Error as WinError, Interface, BOOL, HRESULT, HSTRING, PCWSTR, PWSTR};
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
@@ -323,11 +326,13 @@ mod win {
     use windows::Storage::Streams::{
         DataReader, DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
-    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -337,6 +342,166 @@ mod win {
     const TICKS_PER_SEC: i64 = 10_000_000;
     /// Sub-second WinRT/SMTC event IPC lag compensation (`LyricsBlossom` `0x40210c`: `now - 295ms`).
     const ROLLOVER_IPC_COMP_SEC: f64 = 0.295;
+    /// Bounded WinRT wait budget for metadata/session/thumbnail operations (ms).
+    const SMTC_METADATA_TIMEOUT_MS: u32 = 2_500;
+    /// Bounded WinRT wait budget for playback transport control operations (ms).
+    const SMTC_CONTROL_TIMEOUT_MS: u32 = 4_000;
+    /// `HRESULT_FROM_WIN32(ERROR_TIMEOUT)` (`0x800705B4`).
+    const HRESULT_ERROR_TIMEOUT: HRESULT = HRESULT(0x8007_05B4u32 as i32);
+
+    /// Ref-counted Win32 Event handle closed only when the final `Arc` drops.
+    /// Sharing `Arc<OwnedWin32Event>` between the waiter and WinRT `CompletedHandler` waker
+    /// guarantees zero handle-UAF even if WinRT fires a late completion callback after timeout.
+    struct OwnedWin32Event(HANDLE);
+
+    unsafe impl Send for OwnedWin32Event {}
+    unsafe impl Sync for OwnedWin32Event {}
+
+    impl OwnedWin32Event {
+        fn new_auto_reset() -> windows::core::Result<Arc<Self>> {
+            let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }?;
+            Ok(Arc::new(Self(handle)))
+        }
+
+        #[inline]
+        fn signal(&self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = SetEvent(self.0);
+                }
+            }
+        }
+
+        #[inline]
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Wake for OwnedWin32Event {
+        fn wake(self: Arc<Self>) {
+            self.signal();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.signal();
+        }
+    }
+
+    impl Drop for OwnedWin32Event {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Drives a WinRT async future (or test future) using a Win32 auto-reset event with a strict
+    /// wall-clock timeout. Invokes `on_timeout` (e.g. `IAsyncInfo::Cancel()`) if the deadline expires.
+    pub(super) fn await_future_with_win32_event<F, T>(
+        mut fut: F,
+        timeout: Duration,
+        label: &'static str,
+        on_timeout: impl FnOnce(),
+    ) -> windows::core::Result<T>
+    where
+        F: Future<Output = windows::core::Result<T>> + Unpin,
+    {
+        let evt = OwnedWin32Event::new_auto_reset()?;
+        let waker = Waker::from(Arc::clone(&evt));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) {
+                return res;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                on_timeout();
+                crate::logger::warn(
+                    "smtc",
+                    &format!(
+                        "WinRT async op '{label}' timed out after {}ms; canceled",
+                        timeout.as_millis()
+                    ),
+                );
+                return Err(WinError::new(
+                    HRESULT_ERROR_TIMEOUT,
+                    format!(
+                        "SMTC WinRT operation '{label}' timed out after {}ms",
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            let wait_ms = (remaining.as_millis().min(u32::MAX as u128) as u32).max(1);
+            let wait_rc = unsafe { WaitForSingleObject(evt.raw(), wait_ms) };
+            if wait_rc == WAIT_OBJECT_0 {
+                continue;
+            }
+            if wait_rc == WAIT_TIMEOUT {
+                // One final non-blocking poll in case completion raced right at the timeout boundary.
+                if let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) {
+                    return res;
+                }
+                on_timeout();
+                crate::logger::warn(
+                    "smtc",
+                    &format!(
+                        "WinRT async op '{label}' timed out after {}ms; canceled",
+                        timeout.as_millis()
+                    ),
+                );
+                return Err(WinError::new(
+                    HRESULT_ERROR_TIMEOUT,
+                    format!(
+                        "SMTC WinRT operation '{label}' timed out after {}ms",
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            on_timeout();
+            return Err(WinError::from_thread());
+        }
+    }
+
+    /// Bounded WinRT `IAsyncOperation` waiter: fast-paths already-completed operations with zero
+    /// kernel event allocation, and otherwise waits on a Win32 event up to `$timeout_ms` before
+    /// calling `IAsyncInfo::Cancel()` and returning a timeout error.
+    macro_rules! await_winrt_op_timeout {
+        ($op:expr, $timeout_ms:expr, $label:expr) => {{
+            let __op = $op;
+            match __op.Status() {
+                // `AsyncStatus::Started == 0`; any other status (Completed=1, Canceled=2, Error=3)
+                // can retrieve its final result/error immediately without allocating a Win32 event.
+                Ok(__st) if __st.0 != 0 => __op.GetResults(),
+                Ok(_) => {
+                    let __op_cancel = __op.clone();
+                    await_future_with_win32_event(
+                        ::std::future::IntoFuture::into_future(__op),
+                        Duration::from_millis($timeout_ms as u64),
+                        $label,
+                        move || {
+                            let _ = __op_cancel.Cancel();
+                        },
+                    )
+                }
+                Err(__e) => Err(__e),
+            }
+        }};
+    }
+
+    static SMTC_LOCK_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
+
+    fn report_smtc_poison_once(site: &'static str) {
+        if !SMTC_LOCK_POISON_REPORTED.swap(true, Ordering::AcqRel) {
+            let msg = crate::sync_guard::format_poison_recovered_banner("smtc::STATE", site);
+            crate::logger::error("smtc", &msg);
+            crate::sync_guard::push_lock_fault_banner(msg);
+        }
+    }
 
     struct SmtcComGuard {
         should_uninit: bool,
@@ -462,6 +627,38 @@ mod win {
         SMTC_TRACKER.get_or_init(|| Mutex::new(SmtcTracker::default()))
     }
 
+    fn lock_tracker(site: &'static str) -> MutexGuard<'static, SmtcTracker> {
+        tracker_mtx().lock().unwrap_or_else(|poisoned| {
+            report_smtc_poison_once(site);
+            poisoned.into_inner()
+        })
+    }
+
+    fn lock_thumb_cache(site: &'static str) -> MutexGuard<'static, SmtcThumbCacheState> {
+        thumb_cache_mtx().lock().unwrap_or_else(|poisoned| {
+            report_smtc_poison_once(site);
+            poisoned.into_inner()
+        })
+    }
+
+    fn unsubscribe_session_events(
+        sess: GlobalSystemMediaTransportControlsSession,
+        tl_t: Option<i64>,
+        pb_t: Option<i64>,
+        mp_t: Option<i64>,
+    ) {
+        if let Some(t) = tl_t {
+            let _ = sess.RemoveTimelinePropertiesChanged(t);
+        }
+        if let Some(t) = pb_t {
+            let _ = sess.RemovePlaybackInfoChanged(t);
+        }
+        if let Some(t) = mp_t {
+            let _ = sess.RemoveMediaPropertiesChanged(t);
+        }
+        drop(sess);
+    }
+
     fn handle_timeline_event(sess: &GlobalSystemMediaTransportControlsSession) {
         let now_inst = Instant::now();
         let is_playing = sess
@@ -478,7 +675,8 @@ mod win {
         let raw_ticks = (pos - start).max(0);
         let is_whole_second = (raw_ticks % TICKS_PER_SEC) == 0;
 
-        if let Ok(mut tr_guard) = tracker_mtx().lock() {
+        {
+            let mut tr_guard = lock_tracker("handle_timeline_event");
             let tr = &mut *tr_guard;
             if is_whole_second {
                 if is_playing
@@ -574,7 +772,8 @@ mod win {
             .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
             .unwrap_or(false);
 
-        if let Ok(mut tr) = tracker_mtx().lock() {
+        {
+            let mut tr = lock_tracker("handle_playback_info_event");
             if !is_playing && tr.was_playing {
                 if tr.has_cal {
                     if let Some(t0) = tr.cal_anchor_inst {
@@ -634,16 +833,18 @@ mod win {
         ensure_com();
 
         // 1. Obtain cached SessionManager (creating & subscribing once outside lock)
-        let mut manager_opt = tracker_mtx()
-            .lock()
-            .ok()
-            .and_then(|tr| tr.manager.clone());
+        let mut manager_opt = lock_tracker("find_apple_music_session::read_mgr")
+            .manager
+            .clone();
 
         if manager_opt.is_none() {
-            let fresh_mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .ok()?
-                .join()
-                .ok()?;
+            let req_op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
+            let fresh_mgr = await_winrt_op_timeout!(
+                req_op,
+                SMTC_METADATA_TIMEOUT_MS,
+                "SessionManager::RequestAsync"
+            )
+            .ok()?;
             let sessions_tok = fresh_mgr
                 .SessionsChanged(&TypedEventHandler::<
                     GlobalSystemMediaTransportControlsSessionManager,
@@ -655,30 +856,64 @@ mod win {
                     Ok(())
                 }))
                 .ok();
-            if let Ok(mut tr) = tracker_mtx().lock() {
-                tr.manager = Some(fresh_mgr.clone());
-                tr.sessions_token = sessions_tok;
+            let mut duplicate_mgr: Option<(
+                GlobalSystemMediaTransportControlsSessionManager,
+                Option<i64>,
+            )> = None;
+            let chosen_mgr = {
+                let mut tr = lock_tracker("find_apple_music_session::store_mgr");
+                if let Some(existing) = tr.manager.clone() {
+                    duplicate_mgr = Some((fresh_mgr, sessions_tok));
+                    existing
+                } else {
+                    tr.manager = Some(fresh_mgr.clone());
+                    tr.sessions_token = sessions_tok;
+                    fresh_mgr
+                }
+            };
+            // Drop/unsubscribe any beaten concurrent manager strictly OUTSIDE `SMTC_TRACKER`.
+            if let Some((dup_mgr, dup_tok)) = duplicate_mgr {
+                if let Some(tok) = dup_tok {
+                    let _ = dup_mgr.RemoveSessionsChanged(tok);
+                }
+                drop(dup_mgr);
             }
-            manager_opt = Some(fresh_mgr);
+            manager_opt = Some(chosen_mgr);
         }
 
         let manager = manager_opt?;
         let sess_opt = match manager.GetSessions() {
             Ok(_) => pick_apple_session(&manager),
             Err(_) => {
-                // Manager RPC invalidated (e.g. Explorer/SMTC service restarted): drop cached manager
-                if let Ok(mut tr) = tracker_mtx().lock() {
-                    tr.manager = None;
-                    tr.sessions_token = None;
-                    tr.bound_session = None;
+                // Manager RPC invalidated (e.g. Explorer/SMTC service restarted): swap cached COM
+                // proxies out under lock and release/unsubscribe strictly OUTSIDE `SMTC_TRACKER`.
+                let (old_mgr, old_mgr_tok, old_unbind) = {
+                    let mut tr = lock_tracker("find_apple_music_session::invalidate_mgr");
+                    let m = tr.manager.take();
+                    let mt = tr.sessions_token.take();
+                    let old_s = tr.bound_session.take();
+                    let tl_t = tr.tl_token.take();
+                    let pb_t = tr.pb_token.take();
+                    let mp_t = tr.mp_token.take();
                     tr.bound_raw_ptr = 0;
+                    (m, mt, old_s.map(|s| (s, tl_t, pb_t, mp_t)))
+                };
+                if let Some((old_s, tl_t, pb_t, mp_t)) = old_unbind {
+                    unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
+                }
+                if let Some(m) = old_mgr {
+                    if let Some(tok) = old_mgr_tok {
+                        let _ = m.RemoveSessionsChanged(tok);
+                    }
+                    drop(m);
                 }
                 return None;
             }
         };
 
         let Some(sess) = sess_opt else {
-            let prev_unbind = tracker_mtx().lock().ok().and_then(|mut tr| {
+            let prev_unbind = {
+                let mut tr = lock_tracker("find_apple_music_session::clear_missing");
                 tr.bound_raw_ptr = 0;
                 tr.has_cal = false;
                 tr.cal_trusted = false;
@@ -687,58 +922,41 @@ mod win {
                 tr.cached_album.clear();
                 tr.cached_thumb = None;
                 tr.last_media_fetch = None;
-                let old_s = tr.bound_session.take()?;
-                Some((
-                    old_s,
-                    tr.tl_token.take(),
-                    tr.pb_token.take(),
-                    tr.mp_token.take(),
-                ))
-            });
-            if let Ok(mut tc) = thumb_cache_mtx().lock() {
-                tc.clear();
-            }
+                let old_s = tr.bound_session.take();
+                let tl_t = tr.tl_token.take();
+                let pb_t = tr.pb_token.take();
+                let mp_t = tr.mp_token.take();
+                old_s.map(|s| (s, tl_t, pb_t, mp_t))
+            };
+            lock_thumb_cache("find_apple_music_session::clear_thumb").clear();
             if let Some((old_s, tl_t, pb_t, mp_t)) = prev_unbind {
-                if let Some(t) = tl_t {
-                    let _ = old_s.RemoveTimelinePropertiesChanged(t);
-                }
-                if let Some(t) = pb_t {
-                    let _ = old_s.RemovePlaybackInfoChanged(t);
-                }
-                if let Some(t) = mp_t {
-                    let _ = old_s.RemoveMediaPropertiesChanged(t);
-                }
+                unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
             }
             return None;
         };
 
         // 2. Subscribe WinRT timeline/playback/media listeners if session instance changed
         let raw_ptr = sess.as_raw() as usize;
-        let already_bound = tracker_mtx()
-            .lock()
-            .map(|tr| tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some())
-            .unwrap_or(false);
+        let already_bound = {
+            let tr = lock_tracker("find_apple_music_session::check_bound");
+            tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some()
+        };
 
         if !already_bound {
-            let old_unbind = tracker_mtx().lock().ok().and_then(|mut tr| {
-                let old_s = tr.bound_session.take()?;
-                Some((
-                    old_s,
-                    tr.tl_token.take(),
-                    tr.pb_token.take(),
-                    tr.mp_token.take(),
-                ))
-            });
+            let old_unbind = {
+                let mut tr = lock_tracker("find_apple_music_session::take_old");
+                if tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some() {
+                    return Some(sess);
+                }
+                let old_s = tr.bound_session.take();
+                let tl_t = tr.tl_token.take();
+                let pb_t = tr.pb_token.take();
+                let mp_t = tr.mp_token.take();
+                tr.bound_raw_ptr = 0;
+                old_s.map(|s| (s, tl_t, pb_t, mp_t))
+            };
             if let Some((old_s, tl_t, pb_t, mp_t)) = old_unbind {
-                if let Some(t) = tl_t {
-                    let _ = old_s.RemoveTimelinePropertiesChanged(t);
-                }
-                if let Some(t) = pb_t {
-                    let _ = old_s.RemovePlaybackInfoChanged(t);
-                }
-                if let Some(t) = mp_t {
-                    let _ = old_s.RemoveMediaPropertiesChanged(t);
-                }
+                unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
             }
 
             let tl_tok = sess
@@ -775,26 +993,51 @@ mod win {
                 }))
                 .ok();
 
-            SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-            if let Ok(mut tr) = tracker_mtx().lock() {
-                tr.bound_session = Some(sess.clone());
-                tr.bound_raw_ptr = raw_ptr;
-                tr.tl_token = tl_tok;
-                tr.pb_token = pb_tok;
-                tr.mp_token = mp_tok;
-                tr.cached_title.clear();
-                tr.cached_artist.clear();
-                tr.cached_album.clear();
-                tr.cached_thumb = None;
-                tr.last_media_fetch = None;
-                tr.prev_raw_ticks = -1;
-                tr.has_cal = false;
-                tr.cal_trusted = false;
-                tr.cal_anchor_inst = None;
-                tr.paused_pos_sec = None;
+            let mut duplicate_tokens: Option<(Option<i64>, Option<i64>, Option<i64>)> = None;
+            let mut displaced_unbind: Option<(
+                GlobalSystemMediaTransportControlsSession,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+            )> = None;
+            let mut installed = false;
+            {
+                let mut tr = lock_tracker("find_apple_music_session::store_bound");
+                if tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some() {
+                    // Concurrent caller already bound this exact session: release our duplicate
+                    // tokens cleanly outside the lock so we never leak event subscriptions.
+                    duplicate_tokens = Some((tl_tok, pb_tok, mp_tok));
+                } else {
+                    let prev_s = tr.bound_session.replace(sess.clone());
+                    let prev_tl = std::mem::replace(&mut tr.tl_token, tl_tok);
+                    let prev_pb = std::mem::replace(&mut tr.pb_token, pb_tok);
+                    let prev_mp = std::mem::replace(&mut tr.mp_token, mp_tok);
+                    if let Some(ps) = prev_s {
+                        displaced_unbind = Some((ps, prev_tl, prev_pb, prev_mp));
+                    }
+                    tr.bound_raw_ptr = raw_ptr;
+                    tr.cached_title.clear();
+                    tr.cached_artist.clear();
+                    tr.cached_album.clear();
+                    tr.cached_thumb = None;
+                    tr.last_media_fetch = None;
+                    tr.prev_raw_ticks = -1;
+                    tr.has_cal = false;
+                    tr.cal_trusted = false;
+                    tr.cal_anchor_inst = None;
+                    tr.paused_pos_sec = None;
+                    installed = true;
+                }
             }
-            if let Ok(mut tc) = thumb_cache_mtx().lock() {
-                tc.clear();
+            if let Some((dup_tl, dup_pb, dup_mp)) = duplicate_tokens {
+                unsubscribe_session_events(sess.clone(), dup_tl, dup_pb, dup_mp);
+            }
+            if let Some((old_s, old_tl, old_pb, old_mp)) = displaced_unbind {
+                unsubscribe_session_events(old_s, old_tl, old_pb, old_mp);
+            }
+            if installed {
+                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
+                lock_thumb_cache("find_apple_music_session::reset_thumb").clear();
             }
         }
 
@@ -805,14 +1048,26 @@ mod win {
         session_props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
     ) -> Option<String> {
         let thumb_ref = session_props.Thumbnail().ok()?;
-        let stream = thumb_ref.OpenReadAsync().ok()?.join().ok()?;
+        let open_op = thumb_ref.OpenReadAsync().ok()?;
+        let stream = await_winrt_op_timeout!(
+            open_op,
+            SMTC_METADATA_TIMEOUT_MS,
+            "Thumbnail::OpenReadAsync"
+        )
+        .ok()?;
         let size = stream.Size().ok()?;
         if size == 0 || size > 4 * 1024 * 1024 {
             return None;
         }
         let size_u32 = size as u32;
         let reader = DataReader::CreateDataReader(&stream).ok()?;
-        let loaded = reader.LoadAsync(size_u32).ok()?.join().ok()?;
+        let load_op = reader.LoadAsync(size_u32).ok()?;
+        let loaded = await_winrt_op_timeout!(
+            load_op,
+            SMTC_METADATA_TIMEOUT_MS,
+            "DataReader::LoadAsync"
+        )
+        .ok()?;
         if loaded == 0 {
             return None;
         }
@@ -849,28 +1104,25 @@ mod win {
         // Refresh MediaProperties immediately on `MediaPropertiesChanged`, empty cache,
         // 250ms retry while awaiting a delayed fresh thumbnail, or 2.0s watchdog (`#7` `0x404ca5`).
         let media_dirty = SMTC_MEDIA_DIRTY.swap(false, Ordering::AcqRel);
-        let awaiting_thumb = thumb_cache_mtx()
-            .lock()
-            .map(|g| g.is_awaiting_fresh_thumb())
-            .unwrap_or(false);
+        let awaiting_thumb = lock_thumb_cache("get_smtc_state::awaiting_thumb").is_awaiting_fresh_thumb();
         let watchdog_ms = if awaiting_thumb { 250u64 } else { 2000u64 };
-        let need_media_fetch = media_dirty
-            || tracker_mtx()
-                .lock()
-                .map(|tr| {
-                    tr.cached_title.is_empty()
-                        || tr
-                            .last_media_fetch
-                            .is_none_or(|t0| t0.elapsed() >= Duration::from_millis(watchdog_ms))
-                })
-                .unwrap_or(true);
+        let need_media_fetch = media_dirty || {
+            let tr = lock_tracker("get_smtc_state::need_media_fetch");
+            tr.cached_title.is_empty()
+                || tr
+                    .last_media_fetch
+                    .is_none_or(|t0| t0.elapsed() >= Duration::from_millis(watchdog_ms))
+        };
 
         let (title, artist, album, thumbnail_base64) = if need_media_fetch {
-            match session
-                .TryGetMediaPropertiesAsync()
+            match session.TryGetMediaPropertiesAsync().ok().and_then(|op| {
+                await_winrt_op_timeout!(
+                    op,
+                    SMTC_METADATA_TIMEOUT_MS,
+                    "Session::TryGetMediaPropertiesAsync"
+                )
                 .ok()
-                .and_then(|op| op.join().ok())
-            {
+            }) {
                 Some(props) => {
                     let t = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
                     let ar = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
@@ -880,29 +1132,22 @@ mod win {
                         .unwrap_or_default();
                     let thumb_key = format!("{t}\x1f{ar}\x1f{al}");
                     let thumb = if !t.is_empty() {
-                        let should_read = thumb_cache_mtx()
-                            .lock()
-                            .map(|g| g.should_read_thumbnail(&thumb_key, media_dirty))
-                            .unwrap_or(true);
+                        let should_read = lock_thumb_cache("get_smtc_state::should_read")
+                            .should_read_thumbnail(&thumb_key, media_dirty);
                         if should_read {
                             let fresh = read_thumbnail_b64(&props);
                             let now_ms = smtc_now_ms();
-                            thumb_cache_mtx()
-                                .lock()
-                                .map(|mut g| {
-                                    g.commit_read_thumbnail(&thumb_key, &t, &ar, &al, fresh, now_ms)
-                                })
-                                .unwrap_or(None)
+                            lock_thumb_cache("get_smtc_state::commit_thumb")
+                                .commit_read_thumbnail(&thumb_key, &t, &ar, &al, fresh, now_ms)
                         } else {
-                            thumb_cache_mtx()
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.cached_thumbnail(&thumb_key))
+                            lock_thumb_cache("get_smtc_state::cached_thumb")
+                                .cached_thumbnail(&thumb_key)
                         }
                     } else {
                         None
                     };
-                    if let Ok(mut tr) = tracker_mtx().lock() {
+                    {
+                        let mut tr = lock_tracker("get_smtc_state::cache_media");
                         tr.cached_title = t.clone();
                         tr.cached_artist = ar.clone();
                         tr.cached_album = al.clone();
@@ -911,30 +1156,24 @@ mod win {
                     }
                     (t, ar, al, thumb)
                 }
-                None => tracker_mtx()
-                    .lock()
-                    .map(|tr| {
-                        (
-                            tr.cached_title.clone(),
-                            tr.cached_artist.clone(),
-                            tr.cached_album.clone(),
-                            tr.cached_thumb.clone(),
-                        )
-                    })
-                    .unwrap_or_else(|_| (String::new(), String::new(), String::new(), None)),
-            }
-        } else {
-            tracker_mtx()
-                .lock()
-                .map(|tr| {
+                None => {
+                    let tr = lock_tracker("get_smtc_state::fallback_media");
                     (
                         tr.cached_title.clone(),
                         tr.cached_artist.clone(),
                         tr.cached_album.clone(),
                         tr.cached_thumb.clone(),
                     )
-                })
-                .unwrap_or_else(|_| (String::new(), String::new(), String::new(), None))
+                }
+            }
+        } else {
+            let tr = lock_tracker("get_smtc_state::cached_media");
+            (
+                tr.cached_title.clone(),
+                tr.cached_artist.clone(),
+                tr.cached_album.clone(),
+                tr.cached_thumb.clone(),
+            )
         };
 
         let sampled_now = Instant::now();
@@ -951,10 +1190,11 @@ mod win {
                     let is_playing = status == "Playing";
 
                     let mut out_pos = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
-                    let mut out_univ = tl_univ;
-                    let mut out_cal = !is_whole_second;
+                    let out_univ;
+                    let out_cal;
 
-                    if let Ok(mut tr_guard) = tracker_mtx().lock() {
+                    {
+                        let mut tr_guard = lock_tracker("get_smtc_state::timeline");
                         let tr = &mut *tr_guard;
                         let new_tkey = format!("{title}\x1f{artist}\x1f{album}");
                         if !title.is_empty() && tr.track_key != new_tkey {
@@ -1059,18 +1299,6 @@ mod win {
                             tr.was_playing = is_playing;
                             tr.prev_raw_ticks = raw_ticks;
                         }
-                    } else if is_playing && tl_univ > 100_000_000_000_000_000 {
-                        let unix_100ns = (std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                            / 100) as i64;
-                        let now_univ = unix_100ns + 116_444_736_000_000_000i64;
-                        let elapsed_sec =
-                            ((now_univ - tl_univ).max(0) as f64) / (TICKS_PER_SEC as f64);
-                        if elapsed_sec < 1800.0 {
-                            out_pos += elapsed_sec;
-                        }
                     }
 
                     if dur > 0.0 && out_pos > dur {
@@ -1106,51 +1334,59 @@ mod win {
     }
 
     pub fn control_playback(action: &str, seek_sec: Option<f64>) -> Result<(), String> {
+        if action == "seek" {
+            if let Some(v) = seek_sec {
+                if !v.is_finite() {
+                    return Err(format!("无效的跳转进度值: {v}"));
+                }
+            }
+        }
         let session = find_apple_music_session()
             .ok_or_else(|| "当前没有运行中的官方 Apple Music 媒体会话".to_string())?;
 
         match action {
             "toggle" => {
-                session
+                let op = session
                     .TryTogglePlayPauseAsync()
-                    .map_err(|e| format!("切换播放失败: {e}"))?
-                    .join()
+                    .map_err(|e| format!("切换播放失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryTogglePlayPauseAsync")
                     .map_err(|e| format!("切换播放失败: {e}"))?;
             }
             "play" => {
-                session
+                let op = session
                     .TryPlayAsync()
-                    .map_err(|e| format!("播放失败: {e}"))?
-                    .join()
+                    .map_err(|e| format!("播放失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryPlayAsync")
                     .map_err(|e| format!("播放失败: {e}"))?;
             }
             "pause" => {
-                session
+                let op = session
                     .TryPauseAsync()
-                    .map_err(|e| format!("暂停失败: {e}"))?
-                    .join()
+                    .map_err(|e| format!("暂停失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryPauseAsync")
                     .map_err(|e| format!("暂停失败: {e}"))?;
             }
             "next" => {
                 SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-                session
+                let op = session
                     .TrySkipNextAsync()
-                    .map_err(|e| format!("下一曲失败: {e}"))?
-                    .join()
+                    .map_err(|e| format!("下一曲失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TrySkipNextAsync")
                     .map_err(|e| format!("下一曲失败: {e}"))?;
             }
             "prev" => {
                 SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-                session
+                let op = session
                     .TrySkipPreviousAsync()
-                    .map_err(|e| format!("上一曲失败: {e}"))?
-                    .join()
+                    .map_err(|e| format!("上一曲失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TrySkipPreviousAsync")
                     .map_err(|e| format!("上一曲失败: {e}"))?;
             }
             "seek" => {
                 let secs = seek_sec.unwrap_or(0.0).max(0.0);
                 let ticks = (secs * (TICKS_PER_SEC as f64)) as i64;
-                if let Ok(mut tr) = tracker_mtx().lock() {
+                {
+                    let mut tr = lock_tracker("control_playback::seek");
                     tr.cal_base_sec = secs;
                     tr.cal_anchor_inst = Some(Instant::now());
                     tr.has_cal = true;
@@ -1158,11 +1394,15 @@ mod win {
                     tr.paused_pos_sec = (!tr.was_playing).then_some(secs);
                     tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
                 }
-                session
+                let op = session
                     .TryChangePlaybackPositionAsync(ticks)
-                    .map_err(|e| format!("跳转进度失败: {e}"))?
-                    .join()
                     .map_err(|e| format!("跳转进度失败: {e}"))?;
+                await_winrt_op_timeout!(
+                    op,
+                    SMTC_CONTROL_TIMEOUT_MS,
+                    "TryChangePlaybackPositionAsync"
+                )
+                .map_err(|e| format!("跳转进度失败: {e}"))?;
             }
             other => return Err(format!("未知播放控制指令: {other}")),
         }
@@ -1244,6 +1484,7 @@ mod win {
         last_meta_key: String,
         last_track_key: String,
         last_thumb_key: String,
+        pending_thumb_key: String,
         last_tl_pos: f64,
         last_tl_dur: f64,
         last_tl_at: Option<Instant>,
@@ -1256,13 +1497,179 @@ mod win {
         static SMTC_PUBLISHER: RefCell<Option<SmtcPublisher>> = const { RefCell::new(None) };
     }
     static PUBLISHED_CMD_QUEUE: OnceLock<Mutex<VecDeque<SmtcPublishedCommand>>> = OnceLock::new();
+    /// Background MTA thumbnail builder channel (bounded `sync_channel` so UI-thread
+    /// `set_publisher_thumbnail_bytes` is 100% non-blocking and never runs `StoreAsync`/`FlushAsync`
+    /// on the STA UI thread).
+    static PUB_THUMB_TX: OnceLock<Mutex<Option<(u64, mpsc::SyncSender<(String, Vec<u8>)>)>>> =
+        OnceLock::new();
+    static PUB_THUMB_WORKER_GEN: AtomicU64 = AtomicU64::new(0);
+    static READY_PUB_THUMB: OnceLock<Mutex<Option<(String, RandomAccessStreamReference)>>> =
+        OnceLock::new();
 
     fn cmd_queue_mtx() -> &'static Mutex<VecDeque<SmtcPublishedCommand>> {
         PUBLISHED_CMD_QUEUE.get_or_init(|| Mutex::new(VecDeque::with_capacity(16)))
     }
 
+    fn pub_thumb_tx_mtx() -> &'static Mutex<Option<(u64, mpsc::SyncSender<(String, Vec<u8>)>)>> {
+        PUB_THUMB_TX.get_or_init(|| Mutex::new(None))
+    }
+
+    fn ready_pub_thumb_mtx() -> &'static Mutex<Option<(String, RandomAccessStreamReference)>> {
+        READY_PUB_THUMB.get_or_init(|| Mutex::new(None))
+    }
+
+    struct PubThumbWorkerExitGuard {
+        worker_gen: u64,
+    }
+
+    impl Drop for PubThumbWorkerExitGuard {
+        fn drop(&mut self) {
+            let mut slot = pub_thumb_tx_mtx()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref().is_some_and(|(g, _)| *g == self.worker_gen) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn build_thumbnail_stream_ref_mta(bytes: &[u8]) -> Option<RandomAccessStreamReference> {
+        let stream = InMemoryRandomAccessStream::new().ok()?;
+        let writer = DataWriter::CreateDataWriter(&stream).ok()?;
+        if writer.WriteBytes(bytes).is_err() {
+            let _ = writer.DetachStream();
+            return None;
+        }
+        let store_ok = writer
+            .StoreAsync()
+            .ok()
+            .and_then(|op| {
+                await_winrt_op_timeout!(op, SMTC_METADATA_TIMEOUT_MS, "DataWriter::StoreAsync").ok()
+            })
+            .is_some();
+        let flush_ok = if store_ok {
+            writer
+                .FlushAsync()
+                .ok()
+                .and_then(|op| {
+                    await_winrt_op_timeout!(op, SMTC_METADATA_TIMEOUT_MS, "DataWriter::FlushAsync")
+                        .ok()
+                })
+                .is_some()
+        } else {
+            false
+        };
+        // Detach before dropping `DataWriter` so `InMemoryRandomAccessStream` stays open for SMTC!
+        let _ = writer.DetachStream();
+        if !store_ok || !flush_ok || stream.Seek(0).is_err() {
+            return None;
+        }
+        RandomAccessStreamReference::CreateFromStream(&stream).ok()
+    }
+
+    fn spawn_pub_thumb_worker() -> Option<(u64, mpsc::SyncSender<(String, Vec<u8>)>)> {
+        let (tx, rx) = mpsc::sync_channel::<(String, Vec<u8>)>(4);
+        let worker_gen = PUB_THUMB_WORKER_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let spawn_res = std::thread::Builder::new()
+            .name("am-smtc-thumb".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let _exit_guard = PubThumbWorkerExitGuard { worker_gen };
+                ensure_com();
+                while let Ok(mut job) = rx.recv() {
+                    // Coalesce rapid track switches so only the latest artwork is encoded.
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let (track_key, bytes) = job;
+                    if let Some(stream_ref) = build_thumbnail_stream_ref_mta(&bytes) {
+                        let displaced = {
+                            let mut slot = ready_pub_thumb_mtx().lock().unwrap_or_else(|p| {
+                                report_smtc_poison_once("pub_thumb_worker::ready_store");
+                                p.into_inner()
+                            });
+                            slot.replace((track_key, stream_ref))
+                        };
+                        drop(displaced);
+                        crate::audio_viz::wake_registered_ui_window();
+                    }
+                }
+            });
+        match spawn_res {
+            Ok(_) => Some((worker_gen, tx)),
+            Err(e) => {
+                crate::logger::warn("smtc", &format!("启动 SMTC 封面编码线程失败: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Non-blocking UI-thread enqueue onto the background MTA thumbnail builder.
+    fn try_enqueue_pub_thumb_job(track_key: String, bytes: Vec<u8>) -> bool {
+        let mut slot = match pub_thumb_tx_mtx().try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(p)) => {
+                report_smtc_poison_once("try_enqueue_pub_thumb_job");
+                p.into_inner()
+            }
+        };
+        if slot.is_none() {
+            *slot = spawn_pub_thumb_worker();
+        }
+        let Some((cur_gen, tx)) = slot.as_ref().map(|(g, tx)| (*g, tx.clone())) else {
+            return false;
+        };
+        match tx.try_send((track_key, bytes)) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => false,
+            Err(mpsc::TrySendError::Disconnected((tk, data))) => {
+                if slot.as_ref().is_some_and(|(g, _)| *g == cur_gen) {
+                    *slot = spawn_pub_thumb_worker();
+                }
+                if let Some((_, tx2)) = slot.as_ref() {
+                    tx2.try_send((tk, data)).is_ok()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Applies any background-built `RandomAccessStreamReference` onto the STA UI `DisplayUpdater`
+    /// without ever blocking (`try_lock` only).
+    fn apply_ready_publisher_thumbnail_nonblocking(p: &mut SmtcPublisher) -> bool {
+        let ready = match ready_pub_thumb_mtx().try_lock() {
+            Ok(mut slot) => slot.take(),
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(pe)) => {
+                report_smtc_poison_once("apply_ready_publisher_thumbnail");
+                pe.into_inner().take()
+            }
+        };
+        let Some((ready_key, stream_ref)) = ready else {
+            return false;
+        };
+        let mut applied = false;
+        if p.enabled && p.last_track_key == ready_key && p.last_thumb_key != ready_key {
+            if let Ok(updater) = p.controls.DisplayUpdater() {
+                let _ = updater.SetThumbnail(&stream_ref);
+                let _ = updater.Update();
+                p.last_thumb_key = ready_key;
+                p.pending_thumb_key.clear();
+                applied = true;
+            }
+        }
+        drop(stream_ref);
+        applied
+    }
+
     pub fn enqueue_published_command(cmd: SmtcPublishedCommand) {
-        if let Ok(mut q) = cmd_queue_mtx().lock() {
+        {
+            let mut q = cmd_queue_mtx().lock().unwrap_or_else(|poisoned| {
+                report_smtc_poison_once("enqueue_published_command");
+                poisoned.into_inner()
+            });
             if q.len() >= 32 {
                 q.pop_front();
             }
@@ -1272,8 +1679,13 @@ mod win {
     }
 
     pub fn drain_published_commands() -> Vec<SmtcPublishedCommand> {
-        let Ok(mut q) = cmd_queue_mtx().lock() else {
-            return Vec::new();
+        let mut q = match cmd_queue_mtx().try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+            Err(TryLockError::Poisoned(p)) => {
+                report_smtc_poison_once("drain_published_commands");
+                p.into_inner()
+            }
         };
         q.drain(..).collect()
     }
@@ -1377,6 +1789,7 @@ mod win {
                     last_meta_key: String::new(),
                     last_track_key: String::new(),
                     last_thumb_key: String::new(),
+                    pending_thumb_key: String::new(),
                     last_tl_pos: 0.0,
                     last_tl_dur: 0.0,
                     last_tl_at: None,
@@ -1433,8 +1846,10 @@ mod win {
                 }
                 p.last_meta_key = meta_key;
                 p.last_thumb_key.clear();
+                p.pending_thumb_key.clear();
             }
             p.last_track_key = payload.track_key.clone();
+            let _ = apply_ready_publisher_thumbnail_nonblocking(p);
 
             let dur_s = payload.duration_sec.max(0.0);
             let pos_s = if dur_s > 0.0 {
@@ -1479,67 +1894,61 @@ mod win {
                 }
             }
 
-            p.last_thumb_key != payload.track_key
+            p.last_thumb_key != payload.track_key && p.pending_thumb_key != payload.track_key
         })
     }
 
-    /// Uploads album artwork bytes into Windows SMTC strictly on the STA UI thread via an
-    /// in-memory WinRT stream (sub-millisecond RAM copy; zero cross-apartment COM marshaling!).
+    /// Uploads album artwork bytes into Windows SMTC without ever blocking the STA UI thread:
+    /// offloads WinRT `InMemoryRandomAccessStream` + `DataWriter::{StoreAsync,FlushAsync}` onto a
+    /// dedicated background MTA worker via a bounded non-blocking `try_send` channel, then applies
+    /// the ready agile `RandomAccessStreamReference` on the STA UI thread.
     pub fn set_publisher_thumbnail_bytes(track_key: &str, bytes: &[u8]) -> bool {
         if bytes.len() < 16 || bytes.len() > 8 * 1024 * 1024 {
             return false;
         }
-        SMTC_PUBLISHER.with(|cell| {
+        let should_enqueue = SMTC_PUBLISHER.with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else {
                 return false;
             };
             let Some(p) = guard.as_mut() else {
                 return false;
             };
+            let _ = apply_ready_publisher_thumbnail_nonblocking(p);
             if !p.enabled || p.last_track_key != track_key || p.last_thumb_key == track_key {
                 return false;
             }
-            let Ok(stream) = InMemoryRandomAccessStream::new() else {
-                return false;
-            };
-            let Ok(writer) = DataWriter::CreateDataWriter(&stream) else {
-                return false;
-            };
-            if writer.WriteBytes(bytes).is_err() {
-                let _ = writer.DetachStream();
-                return false;
-            }
-            let store_ok = writer
-                .StoreAsync()
-                .ok()
-                .and_then(|op| op.join().ok())
-                .is_some();
-            let flush_ok = writer
-                .FlushAsync()
-                .ok()
-                .and_then(|op| op.join().ok())
-                .is_some();
-            // Detach before dropping `DataWriter` so `InMemoryRandomAccessStream` stays open for SMTC!
-            let _ = writer.DetachStream();
-            if !store_ok || !flush_ok || stream.Seek(0).is_err() {
-                return false;
-            }
-            let Ok(stream_ref) = RandomAccessStreamReference::CreateFromStream(&stream) else {
-                return false;
-            };
-            if let Ok(updater) = p.controls.DisplayUpdater() {
-                let _ = updater.SetThumbnail(&stream_ref);
-                let _ = updater.Update();
-                p.last_thumb_key = track_key.to_string();
-                return true;
-            }
-            false
-        })
+            p.pending_thumb_key != track_key
+        });
+        if !should_enqueue {
+            return false;
+        }
+        let queued = try_enqueue_pub_thumb_job(track_key.to_string(), bytes.to_vec());
+        if queued {
+            SMTC_PUBLISHER.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(p) = guard.as_mut() {
+                        if p.enabled && p.last_track_key == track_key {
+                            p.pending_thumb_key = track_key.to_string();
+                        }
+                    }
+                }
+            });
+        }
+        queued
     }
 
     /// Disables AM-Light's SMTC provider and clears the Windows media card (e.g. ExternalSmtc or toggle OFF).
     pub fn disable_publisher() {
         SMTC_PUB_ENABLED.store(false, Ordering::Release);
+        let stale_thumb = match ready_pub_thumb_mtx().try_lock() {
+            Ok(mut slot) => slot.take(),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(p)) => {
+                report_smtc_poison_once("disable_publisher::ready_thumb");
+                p.into_inner().take()
+            }
+        };
+        drop(stale_thumb);
         SMTC_PUBLISHER.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(p) = guard.as_mut() {
@@ -1556,11 +1965,12 @@ mod win {
                     p.last_meta_key.clear();
                     p.last_track_key.clear();
                     p.last_thumb_key.clear();
+                    p.pending_thumb_key.clear();
                     p.last_tl_at = None;
                 }
             }
         });
-        if let Ok(mut q) = cmd_queue_mtx().lock() {
+        if let Ok(mut q) = cmd_queue_mtx().try_lock() {
             q.clear();
         }
     }
@@ -1576,6 +1986,9 @@ mod win {
             if let Some(tok) = p.pos_token {
                 let _ = p.controls.RemovePlaybackPositionChangeRequested(tok);
             }
+        }
+        if let Ok(mut tx_slot) = pub_thumb_tx_mtx().try_lock() {
+            *tx_slot = None;
         }
     }
 }
@@ -1700,5 +2113,131 @@ mod tests {
         assert!(jumped3);
         assert!(!has_cal);
         assert!(cal_anchor_inst.is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bounded_winrt_waiter_completes_and_times_out_with_cancel() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        use std::task::{Context, Poll, Waker};
+
+        struct ReadyFut(Option<windows::core::Result<u32>>);
+        impl Future for ReadyFut {
+            type Output = windows::core::Result<u32>;
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Ready(self.0.take().expect("polled once"))
+            }
+        }
+
+        // 1. Immediate completion never cancels and returns immediately.
+        let canceled1 = Arc::new(AtomicBool::new(false));
+        let c1 = Arc::clone(&canceled1);
+        let t0 = Instant::now();
+        let r1 = win::await_future_with_win32_event(
+            ReadyFut(Some(Ok(42))),
+            Duration::from_millis(200),
+            "test_ready",
+            move || c1.store(true, Ordering::Release),
+        )
+        .expect("ready future must succeed");
+        assert_eq!(r1, 42);
+        assert!(!canceled1.load(Ordering::Acquire));
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        // 2. Async completion from a background thread wakes via Win32 event.
+        struct DelayedFut {
+            state: Arc<Mutex<(Option<windows::core::Result<u32>>, Option<Waker>)>>,
+        }
+        impl Future for DelayedFut {
+            type Output = windows::core::Result<u32>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let mut g = self.state.lock().unwrap();
+                if let Some(res) = g.0.take() {
+                    return Poll::Ready(res);
+                }
+                g.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+
+        let shared_ok = Arc::new(Mutex::new((None, None::<Waker>)));
+        let shared_ok_bg = Arc::clone(&shared_ok);
+        let jh_ok = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let waker = {
+                let mut g = shared_ok_bg.lock().unwrap();
+                g.0 = Some(Ok(99));
+                g.1.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        let canceled2 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::clone(&canceled2);
+        let r2 = win::await_future_with_win32_event(
+            DelayedFut { state: shared_ok },
+            Duration::from_millis(500),
+            "test_delayed_ok",
+            move || c2.store(true, Ordering::Release),
+        )
+        .expect("delayed future must complete before timeout");
+        let _ = jh_ok.join();
+        assert_eq!(r2, 99);
+        assert!(!canceled2.load(Ordering::Acquire));
+
+        // 3. Stalled future times out within budget, invokes Cancel callback, and safely survives
+        //    a late completion wake AFTER timeout (verifying ref-counted Win32 Event lifetime).
+        let stalled_state = Arc::new(Mutex::new((None::<windows::core::Result<u32>>, None::<Waker>)));
+        let stalled_bg = Arc::clone(&stalled_state);
+        let canceled3 = Arc::new(AtomicBool::new(false));
+        let c3 = Arc::clone(&canceled3);
+        let t_timeout = Instant::now();
+        let r3 = win::await_future_with_win32_event(
+            DelayedFut {
+                state: stalled_state,
+            },
+            Duration::from_millis(60),
+            "test_timeout_cancel",
+            move || c3.store(true, Ordering::Release),
+        );
+        let elapsed = t_timeout.elapsed();
+        assert!(r3.is_err(), "stalled future must return timeout Err");
+        assert!(
+            canceled3.load(Ordering::Acquire),
+            "timeout must invoke cancellation callback"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(1000),
+            "timeout elapsed unexpectedly: {elapsed:?}"
+        );
+        // Simulate a late WinRT callback firing AFTER timeout & waiter return.
+        let late_waker = stalled_bg.lock().unwrap().1.take();
+        if let Some(w) = late_waker {
+            w.wake();
+        }
+    }
+
+    #[test]
+    fn smtc_control_rejects_non_finite_seek_and_publisher_guards_nonblocking() {
+        assert!(control_playback("seek", Some(f64::NAN)).is_err());
+        assert!(control_playback("seek", Some(f64::INFINITY)).is_err());
+        assert!(control_playback("seek", Some(f64::NEG_INFINITY)).is_err());
+
+        // Publisher thumbnail upload rejects invalid sizes and returns non-blocking when disabled.
+        disable_publisher();
+        assert!(!set_publisher_thumbnail_bytes("trk-1", &[0u8; 4]));
+        assert!(!set_publisher_thumbnail_bytes("trk-1", &[1u8; 64]));
+
+        // Command queue round-trip works and never blocks UI drain.
+        let _ = drain_published_commands();
+        enqueue_published_command(SmtcPublishedCommand::Next);
+        let drained = drain_published_commands();
+        assert!(drained.contains(&SmtcPublishedCommand::Next));
     }
 }

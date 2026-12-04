@@ -14,6 +14,24 @@ const SPOTIFY_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const SPOTIFY_CONNECT_MAX_URIS: usize = 100;
 const SPOTIFY_DETAIL_MAX_TRACKS: usize = 300;
 const SPOTIFY_SAVED_MAX_TRACKS: usize = 100;
+const MAX_ALBUM_PAGES: usize = 40;
+
+fn next_paginated_cursor(
+    tracks_len: usize,
+    pages_fetched: usize,
+    max_pages: usize,
+    next_url: Option<String>,
+    seen_urls: &mut HashSet<String>,
+) -> Option<String> {
+    if tracks_len >= SPOTIFY_DETAIL_MAX_TRACKS || pages_fetched >= max_pages {
+        return None;
+    }
+    let next = next_url.filter(|u| u.starts_with("https://"))?;
+    if !seen_urls.insert(next.clone()) {
+        return None;
+    }
+    Some(next)
+}
 
 const RFC3986_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -1385,11 +1403,17 @@ pub async fn fetch_detail(
                 .and_then(|t| t.get("next"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let mut pages_fetched = 0usize;
+            let mut seen_next = HashSet::new();
 
-            while tracks.len() < SPOTIFY_DETAIL_MAX_TRACKS {
-                let Some(next) = next_url.take().filter(|u| u.starts_with("https://")) else {
-                    break;
-                };
+            while let Some(next) = next_paginated_cursor(
+                tracks.len(),
+                pages_fetched,
+                MAX_ALBUM_PAGES,
+                next_url.take(),
+                &mut seen_next,
+            ) {
+                pages_fetched += 1;
                 match spotify_get_json(&next, &clean_tok).await {
                     Ok(page) => {
                         let batch = parse_wrapped_tracks(&page, &["track", "item"]);
@@ -1467,10 +1491,16 @@ pub async fn fetch_detail(
                 .and_then(|t| t.get("next"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            while tracks.len() < SPOTIFY_DETAIL_MAX_TRACKS {
-                let Some(next) = next_url.take().filter(|u| u.starts_with("https://")) else {
-                    break;
-                };
+            let mut pages_fetched = 0usize;
+            let mut seen_next = HashSet::new();
+            while let Some(next) = next_paginated_cursor(
+                tracks.len(),
+                pages_fetched,
+                MAX_ALBUM_PAGES,
+                next_url.take(),
+                &mut seen_next,
+            ) {
+                pages_fetched += 1;
                 match spotify_get_json(&next, &clean_tok).await {
                     Ok(page) => {
                         let Some(items) = page.get("items").and_then(Value::as_array) else {
@@ -1935,5 +1965,42 @@ mod tests {
 
         let e429 = map_spotify_http_error(429, "", Some("5"));
         assert!(e429.contains("429") && e429.contains("5"));
+    }
+
+    #[test]
+    fn album_pagination_caps_at_max_pages_and_breaks_self_referencing_cursor() {
+        assert_eq!(MAX_ALBUM_PAGES, 40);
+
+        // 1. Self-referencing `next` cursor stops immediately on the second iteration
+        let mut seen = HashSet::new();
+        let cyclic = "https://api.spotify.com/v1/albums/abc/tracks?offset=50";
+        let first = next_paginated_cursor(0, 0, MAX_ALBUM_PAGES, Some(cyclic.to_string()), &mut seen);
+        assert_eq!(first.as_deref(), Some(cyclic));
+        let second = next_paginated_cursor(0, 1, MAX_ALBUM_PAGES, Some(cyclic.to_string()), &mut seen);
+        assert!(second.is_none(), "self-referencing cursor must break immediately");
+
+        // 2. Distinct cursors stop strictly at MAX_ALBUM_PAGES (40) even if tracks_len stays 0
+        let mut seen_many = HashSet::new();
+        let mut count = 0usize;
+        for page in 0..100 {
+            let url = format!("https://api.spotify.com/v1/albums/abc/tracks?offset={page}");
+            if next_paginated_cursor(0, count, MAX_ALBUM_PAGES, Some(url), &mut seen_many).is_none()
+            {
+                break;
+            }
+            count += 1;
+        }
+        assert_eq!(count, MAX_ALBUM_PAGES);
+
+        // 3. Non-HTTPS cursors are rejected
+        let mut seen_http = HashSet::new();
+        assert!(next_paginated_cursor(
+            0,
+            0,
+            MAX_ALBUM_PAGES,
+            Some("http://api.spotify.com/v1/albums/abc/tracks?offset=50".to_string()),
+            &mut seen_http
+        )
+        .is_none());
     }
 }

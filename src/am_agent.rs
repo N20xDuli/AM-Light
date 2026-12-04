@@ -3,10 +3,11 @@ use crate::smtc::SmtcState;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 static PLAY_CMD_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -14,6 +15,72 @@ static AGENT_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PLAY_CMD_IN_FLIGHT_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROCESS_BOOT_INSTANT: Lazy<Instant> = Lazy::new(Instant::now);
 static LAST_PLAY_INTENT_MS: AtomicU64 = AtomicU64::new(0);
+static SHARED_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
+static LAST_KNOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_KNOWN_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+fn report_shared_poison_once(site: &'static str) {
+    if !SHARED_POISON_REPORTED.swap(true, Ordering::AcqRel) {
+        let msg = crate::sync_guard::format_poison_recovered_banner("am_agent::SHARED", site);
+        crate::logger::error("AMAgent", &msg);
+        crate::sync_guard::push_lock_fault_banner(msg);
+    }
+}
+
+thread_local! {
+    static TL_PLAYBACK_STATE_CACHE: RefCell<SmtcState> = RefCell::new(SmtcState::default());
+    static TL_PLAYHEAD_EXT_CACHE: RefCell<Option<(Option<String>, String, f64, f64, u64)>> =
+        const { RefCell::new(None) };
+    static TL_QUEUE_TRACKS_CACHE: RefCell<Vec<AgentTrackInput>> = const { RefCell::new(Vec::new()) };
+    static TL_AGENT_STATUS_SNAP: RefCell<(bool, Option<u32>, u32, i32, f64)> =
+        const { RefCell::new((false, None, 0, 0, 0.75)) };
+}
+
+/// Validates numeric playback control inputs (`volume` / `seek`), rejecting `NaN` and `±Inf`.
+pub(crate) fn validate_control_value(action: &str, value: Option<f64>) -> Result<(), String> {
+    if matches!(action, "volume" | "seek") {
+        if let Some(v) = value {
+            if !v.is_finite() {
+                return Err(format!("无效的播放控制参数: {action}={v}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleControlDecision {
+    Proceed,
+    NoOpReturnState,
+    UpdateLocalVolumeOnly,
+}
+
+/// Pure decision helper governing idle & disconnected playback controls so idle clicks never
+/// spawn `AMPLibraryAgent` / kill `AppleMusic.exe`, arm a 10s onset watch, or fabricate a ghost
+/// `active = true, status = "Playing"` state.
+pub(crate) fn decide_idle_control(
+    action: &str,
+    session_connected: bool,
+    snap_active: bool,
+    has_queue: bool,
+) -> IdleControlDecision {
+    if !session_connected {
+        if action == "volume" {
+            return IdleControlDecision::UpdateLocalVolumeOnly;
+        }
+        if !snap_active && matches!(action, "pause" | "stop" | "seek" | "next" | "prev") {
+            return IdleControlDecision::NoOpReturnState;
+        }
+        if !snap_active && !has_queue && matches!(action, "play" | "toggle") {
+            return IdleControlDecision::NoOpReturnState;
+        }
+        return IdleControlDecision::Proceed;
+    }
+    if !snap_active && !has_queue && matches!(action, "next" | "prev" | "play" | "toggle") {
+        return IdleControlDecision::NoOpReturnState;
+    }
+    IdleControlDecision::Proceed
+}
 
 #[inline]
 fn mono_ms_now() -> u64 {
@@ -27,7 +94,14 @@ pub fn current_play_cmd_epoch() -> u64 {
 
 #[inline]
 pub fn resolved_play_cmd_epoch() -> u64 {
-    SHARED.read().map(|s| s.resolved_epoch).unwrap_or(0)
+    match SHARED.try_read() {
+        Ok(s) => s.resolved_epoch,
+        Err(TryLockError::WouldBlock) => 0,
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("resolved_play_cmd_epoch");
+            p.into_inner().resolved_epoch
+        }
+    }
 }
 
 /// Arms optimistic play-start state on the UI thread before `spawn_blocking(play_tracks)` runs,
@@ -36,9 +110,18 @@ pub fn resolved_play_cmd_epoch() -> u64 {
 /// (`current_play_cmd_epoch() + 1`).
 pub fn prepare_optimistic_play_epoch() -> u64 {
     LAST_PLAY_INTENT_MS.store(mono_ms_now(), Ordering::Release);
-    if let Ok(mut snap) = SHARED.write() {
-        snap.resolved_epoch = 0;
-        snap.optimistic_pause_until = None;
+    match SHARED.try_write() {
+        Ok(mut snap) => {
+            snap.resolved_epoch = 0;
+            snap.optimistic_pause_until = None;
+        }
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("prepare_optimistic_play_epoch");
+            let mut snap = p.into_inner();
+            snap.resolved_epoch = 0;
+            snap.optimistic_pause_until = None;
+        }
     }
     PLAY_CMD_EPOCH.load(Ordering::Acquire) + 1
 }
@@ -2823,17 +2906,25 @@ pub fn get_compat_report() -> crate::amp_compat::AmpCompatReport {
 }
 
 pub fn take_pending_playback_mismatches() -> Vec<PlaybackMismatchEvent> {
-    SHARED
-        .write()
-        .map(|mut s| s.pending_mismatches.drain(..).collect())
-        .unwrap_or_default()
+    match SHARED.try_write() {
+        Ok(mut s) => s.pending_mismatches.drain(..).collect(),
+        Err(TryLockError::WouldBlock) => Vec::new(),
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("take_pending_playback_mismatches");
+            p.into_inner().pending_mismatches.drain(..).collect()
+        }
+    }
 }
 
 pub fn recent_playback_mismatches() -> Vec<PlaybackMismatchEvent> {
-    SHARED
-        .read()
-        .map(|s| s.recent_mismatches.iter().cloned().collect())
-        .unwrap_or_default()
+    match SHARED.try_read() {
+        Ok(s) => s.recent_mismatches.iter().cloned().collect(),
+        Err(TryLockError::WouldBlock) => Vec::new(),
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("recent_playback_mismatches");
+            p.into_inner().recent_mismatches.iter().cloned().collect()
+        }
+    }
 }
 
 pub fn clear_playback_mismatches() {
@@ -2851,7 +2942,7 @@ mod win {
     use std::fs;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicI32, AtomicPtr};
+    use std::sync::atomic::AtomicI32;
     use std::sync::Once;
 
     const AMP_PROXY_DLL_BYTES: &[u8] = include_bytes!("../c_proxy/amp_proxy.dll");
@@ -3311,7 +3402,38 @@ mod win {
 
     unsafe impl Sync for PlaybackCbDelegateObj {}
 
-    static ACTIVE_LIB_PTR: AtomicPtr<IAMPLibrary> = AtomicPtr::new(null_mut());
+    /// Synchronized holder for the active `IAMPLibrary` COM proxy raw address.
+    /// `pbcb_invoke` calls `AddRef` while holding this short mutex and releases strictly outside,
+    /// while `AgentSession::shutdown` / `Drop` clears this mutex BEFORE calling `release(self.lib)`,
+    /// eliminating any use-after-free race between out-of-proc COM callbacks and teardown.
+    static ACTIVE_LIB_LOCK: Lazy<Mutex<usize>> = Lazy::new(|| Mutex::new(0));
+
+    fn set_active_lib_ptr(lib: *mut IAMPLibrary) {
+        let mut g = ACTIVE_LIB_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *g = lib as usize;
+    }
+
+    fn clear_active_lib_ptr_if_matches(lib: *mut IAMPLibrary) {
+        let mut g = ACTIVE_LIB_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lib.is_null() || *g == (lib as usize) {
+            *g = 0;
+        }
+    }
+
+    unsafe fn acquire_active_lib_ref() -> *mut IAMPLibrary {
+        let g = ACTIVE_LIB_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let raw = *g as *mut IAMPLibrary;
+        if !raw.is_null() {
+            let _ = ((*(*raw).lp_vtbl).add_ref)(raw);
+        }
+        raw
+    }
 
     unsafe extern "system" fn pbcb_qi(
         this: *mut PlaybackCbDelegateObj,
@@ -3351,12 +3473,13 @@ mod win {
         if let Ok(plist) = decode_bplist_hex(&hex) {
             handle_incoming_playback_event(&plist);
         }
-        let lib = ACTIVE_LIB_PTR.load(Ordering::Acquire);
+        let lib = acquire_active_lib_ref();
         if !lib.is_null() {
             if let Ok(h_empty) = rust_to_hstring(&empty_dict_hex()) {
                 let _ = ((*(*lib).lp_vtbl).playback_event_response)(lib, event_id, h_empty);
                 let _ = WindowsDeleteString(h_empty);
             }
+            let _ = ((*(*lib).lp_vtbl).release)(lib);
         }
         0
     }
@@ -4689,15 +4812,59 @@ mod win {
                 ));
             }
             let lib = raw_lib as *mut IAMPLibrary;
-            ACTIVE_LIB_PTR.store(lib, Ordering::Release);
+            set_active_lib_ptr(lib);
+
+            struct ConnectLibGuard {
+                lib: *mut IAMPLibrary,
+                pb_tok: EventRegistrationToken,
+                pbcb_tok: EventRegistrationToken,
+            }
+
+            impl ConnectLibGuard {
+                fn disarm(&mut self) {
+                    self.lib = null_mut();
+                    self.pb_tok.value = 0;
+                    self.pbcb_tok.value = 0;
+                }
+            }
+
+            impl Drop for ConnectLibGuard {
+                fn drop(&mut self) {
+                    if self.lib.is_null() {
+                        return;
+                    }
+                    unsafe {
+                        if self.pbcb_tok.value != 0 {
+                            let _ = ((*(*self.lib).lp_vtbl)
+                                .remove_playback_event_with_callback_handler)(
+                                self.lib,
+                                self.pbcb_tok,
+                            );
+                        }
+                        if self.pb_tok.value != 0 {
+                            let _ = ((*(*self.lib).lp_vtbl).remove_playback_event_handler)(
+                                self.lib,
+                                self.pb_tok,
+                            );
+                        }
+                        clear_active_lib_ptr_if_matches(self.lib);
+                        let _ = ((*(*self.lib).lp_vtbl).release)(self.lib);
+                    }
+                    self.lib = null_mut();
+                }
+            }
+
+            let mut connect_guard = ConnectLibGuard {
+                lib,
+                pb_tok: EventRegistrationToken::default(),
+                pbcb_tok: EventRegistrationToken::default(),
+            };
 
             let my_pid = GetCurrentProcessId();
             let mut agent_pid: u32 = 0;
             let mut setup_res: i32 = 0;
             let hr_setup = ((*(*lib).lp_vtbl).setup)(lib, my_pid, &mut agent_pid, &mut setup_res);
             if hr_setup < 0 {
-                let _ = ((*(*lib).lp_vtbl).release)(lib);
-                ACTIVE_LIB_PTR.store(null_mut(), Ordering::Release);
                 if (hr_setup as u32) == 0x80070005 {
                     return Err(
                         "AMPLibrary.Setup 被系统权限拦截 (0x80070005：当前 exe 处于 Windows 低完整性级别)。请打开正常权限目录下的 AM-Light.exe，或执行 icacls \"程序目录\" /setintegritylevel Medium /T".to_string(),
@@ -4713,11 +4880,13 @@ mod win {
                 (&raw mut PB_DELEGATE) as *mut c_void,
                 &mut pb_tok,
             );
+            connect_guard.pb_tok = pb_tok;
             let hr_pbcb = ((*(*lib).lp_vtbl).add_playback_event_with_callback_handler)(
                 lib,
                 (&raw mut PBCB_DELEGATE) as *mut c_void,
                 &mut pbcb_tok,
             );
+            connect_guard.pbcb_tok = pbcb_tok;
             LAST_PB_REG_HRS.store(((hr_pb as u32 as u64) << 32) | (hr_pbcb as u32 as u64), Ordering::Release);
             LAST_PB_REG_TOKS.store(((pb_tok.value as u64) << 32) | (pbcb_tok.value as u32 as u64), Ordering::Release);
 
@@ -4727,8 +4896,6 @@ mod win {
                 let _ = WindowsDeleteString(h_start_res);
             }
             if hr_start < 0 {
-                let _ = ((*(*lib).lp_vtbl).release)(lib);
-                ACTIVE_LIB_PTR.store(null_mut(), Ordering::Release);
                 return Err(format!(
                     "AMPLibrary.MediaAppStarting 失败: 0x{:08X}",
                     hr_start as u32
@@ -4738,8 +4905,6 @@ mod win {
             let mut open_op: *mut c_void = null_mut();
             let hr_open = ((*(*lib).lp_vtbl).media_app_open_library_async)(lib, &mut open_op);
             if hr_open < 0 {
-                let _ = ((*(*lib).lp_vtbl).release)(lib);
-                ACTIVE_LIB_PTR.store(null_mut(), Ordering::Release);
                 return Err(format!(
                     "AMPLibrary.MediaAppOpenLibraryAsync 失败: 0x{:08X}",
                     hr_open as u32
@@ -4820,6 +4985,7 @@ mod win {
                 crate::amp_compat::resolve_compat_report_for_pid(resolved_agent_pid);
 
             let initial_vol = SHARED.read().map(|s| s.volume).unwrap_or(0.75);
+            LAST_KNOWN_CONNECTED.store(true, Ordering::Release);
             if let Ok(mut snap) = SHARED.write() {
                 snap.connected = true;
                 snap.agent_pid = resolved_agent_pid;
@@ -4831,6 +4997,7 @@ mod win {
                 }
             }
 
+            connect_guard.disarm();
             let mut sess = Self {
                 lib,
                 my_pid,
@@ -5062,6 +5229,15 @@ mod win {
             cloud_id: &str,
             kind: Option<&str>,
         ) -> Result<String, LibraryResolveError> {
+            self.resolve_cloud_library_item_id_with_timeout(cloud_id, kind, 12_000)
+        }
+
+        unsafe fn resolve_cloud_library_item_id_with_timeout(
+            &mut self,
+            cloud_id: &str,
+            kind: Option<&str>,
+            timeout_ms: u64,
+        ) -> Result<String, LibraryResolveError> {
             let cid = cloud_id.trim();
             if cid.is_empty() {
                 return Err(LibraryResolveError::NotSynced(
@@ -5115,8 +5291,8 @@ mod win {
                 fid,
             };
 
-            let out_hex =
-                await_async_hstring(op, 12_000).map_err(LibraryResolveError::Transport)?;
+            let out_hex = await_async_hstring(op, timeout_ms.max(250))
+                .map_err(LibraryResolveError::Transport)?;
             let resp = decode_bplist_hex(&out_hex).map_err(LibraryResolveError::Transport)?;
             if let Some(echoed_fid) = resp
                 .get("fid")
@@ -5236,19 +5412,41 @@ mod win {
         }
 
         /// Resolves a list of `(cloud_id, kind)` pairs deterministically 1-by-1 (backed by
-        /// `self.cloud_lib_id_cache`) so an unsynced track in the middle never shifts indices
-        /// for other tracks.
+        /// `self.cloud_lib_id_cache`) within a bounded 20s wall-clock budget so a huge library
+        /// query can never head-of-line block queued `control()` commands indefinitely.
         unsafe fn resolve_cloud_library_item_ids(
             &mut self,
             items: &[(&str, Option<&str>)],
         ) -> HashMap<String, String> {
+            const CLOUD_LIBRARY_BATCH_RESOLVE_BUDGET: Duration = Duration::from_secs(20);
+            let deadline = Instant::now() + CLOUD_LIBRARY_BATCH_RESOLVE_BUDGET;
             let mut out = HashMap::new();
-            for &(cloud_id, kind) in items {
+            for (idx, &(cloud_id, kind)) in items.iter().enumerate() {
                 let cid = cloud_id.trim();
                 if cid.is_empty() || out.contains_key(cid) {
                     continue;
                 }
-                match self.resolve_cloud_library_item_id(cid, kind) {
+                if let Some(cached) = self.cloud_lib_id_cache.get(cid) {
+                    out.insert(cid.to_string(), cached.clone());
+                    continue;
+                }
+                let remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if remaining_ms < 250 {
+                    crate::logger::warn(
+                        "AMAgent",
+                        &format!(
+                            "批量解析上传曲目达到 {}s 总耗时预算，已解析 {} 首，剩余 {} 首延后以避免阻塞控制指令",
+                            CLOUD_LIBRARY_BATCH_RESOLVE_BUDGET.as_secs(),
+                            out.len(),
+                            items.len().saturating_sub(idx),
+                        ),
+                    );
+                    break;
+                }
+                let per_item_timeout = remaining_ms.min(12_000);
+                match self.resolve_cloud_library_item_id_with_timeout(cid, kind, per_item_timeout) {
                     Ok(lib_id) => {
                         out.insert(cid.to_string(), lib_id);
                     }
@@ -6349,6 +6547,7 @@ mod win {
 
             let mut mismatch_to_log: Option<MismatchLogRecord> = None;
             let mut should_wake = false;
+            let mut need_onset_reset = false;
             let mut observed_queue_pos: Option<usize> = None;
             let mut live_snapshot: Option<LiveQueueSnapshot> = None;
             {
@@ -6571,8 +6770,8 @@ mod win {
                         snap.track_started_at = Some(Instant::now());
                         snap.play_btn_shows_pause = keep_playing;
                         snap.status = if keep_playing {
-                            snap.audio_onset_watch_epoch =
-                                crate::audio_viz::reset_amp_agent_audio_onset();
+                            need_onset_reset = true;
+                            snap.audio_onset_watch_epoch = 0;
                             "Playing".to_string()
                         } else {
                             snap.audio_onset_watch_epoch = 0;
@@ -6730,6 +6929,18 @@ mod win {
             }
             }
 
+            if need_onset_reset {
+                let onset_ep = crate::audio_viz::reset_amp_agent_audio_onset();
+                if let Ok(mut snap) = SHARED.write() {
+                    if snap.awaiting_audio_onset
+                        && snap.desired_playing
+                        && snap.audio_onset_watch_epoch == 0
+                    {
+                        snap.audio_onset_watch_epoch = onset_ep;
+                    }
+                }
+            }
+
             if let Some(pos) = observed_queue_pos {
                 self.last_queue_pos = pos;
             }
@@ -6811,36 +7022,54 @@ mod win {
             Ok(resp)
         }
 
-        unsafe fn shutdown(mut self) {
+        unsafe fn release_com_resources(&mut self, full_shutdown: bool) {
             self.cancel_pending_queue_later();
-            let _ = self.cancel_pending_user_queue_next_with_rollback();
-            let _ = self.exec_playback_cmd(self.cmds.stop, None);
+            if full_shutdown {
+                let _ = self.cancel_pending_user_queue_next_with_rollback();
+            } else {
+                self.cancel_pending_user_queue_next();
+            }
+            if self.lib.is_null() {
+                return;
+            }
+            let lib = self.lib;
+            if full_shutdown {
+                let _ = self.exec_playback_cmd(self.cmds.stop, None);
+            }
             if self.pbcb_tok.value != 0 {
-                let _ = ((*(*self.lib).lp_vtbl).remove_playback_event_with_callback_handler)(
-                    self.lib,
-                    self.pbcb_tok,
-                );
+                let tok = self.pbcb_tok;
+                self.pbcb_tok.value = 0;
+                let _ = ((*(*lib).lp_vtbl).remove_playback_event_with_callback_handler)(lib, tok);
             }
             if self.pb_tok.value != 0 {
-                let _ = ((*(*self.lib).lp_vtbl).remove_playback_event_handler)(
-                    self.lib,
-                    self.pb_tok,
-                );
+                let tok = self.pb_tok;
+                self.pb_tok.value = 0;
+                let _ = ((*(*lib).lp_vtbl).remove_playback_event_handler)(lib, tok);
             }
-            let mut dummy: i32 = 0;
-            if self.client_id != 0 {
-                let _ = ((*(*self.lib).lp_vtbl).close_domains_for_client_id)(
-                    self.lib,
-                    self.client_id,
-                    &mut dummy,
-                );
+            if full_shutdown {
+                let mut dummy: i32 = 0;
+                if self.client_id != 0 {
+                    let _ = ((*(*lib).lp_vtbl).close_domains_for_client_id)(
+                        lib,
+                        self.client_id,
+                        &mut dummy,
+                    );
+                }
+                let _ = ((*(*lib).lp_vtbl).media_app_quitting)(lib, &mut dummy);
+                let _ = ((*(*lib).lp_vtbl).cleanup)(lib, self.my_pid, &mut dummy);
             }
-            let _ = ((*(*self.lib).lp_vtbl).media_app_quitting)(self.lib, &mut dummy);
-            let _ = ((*(*self.lib).lp_vtbl).cleanup)(self.lib, self.my_pid, &mut dummy);
-            ACTIVE_LIB_PTR.store(null_mut(), Ordering::Release);
-            let _ = ((*(*self.lib).lp_vtbl).release)(self.lib);
+            // Clear `ACTIVE_LIB_LOCK` BEFORE `release(lib)` so `pbcb_invoke` can never observe a
+            // dangling proxy pointer.
+            clear_active_lib_ptr_if_matches(lib);
             self.lib = null_mut();
+            let _ = ((*(*lib).lp_vtbl).release)(lib);
+        }
 
+        unsafe fn shutdown(mut self) {
+            self.release_com_resources(true);
+
+            LAST_KNOWN_CONNECTED.store(false, Ordering::Release);
+            LAST_KNOWN_ACTIVE.store(false, Ordering::Release);
             if let Ok(mut snap) = SHARED.write() {
                 snap.connected = false;
                 snap.active = false;
@@ -6856,6 +7085,14 @@ mod win {
                 snap.pending_expectation = None;
             }
             crate::audio_viz::clear_amp_agent_audio_onset_watch();
+        }
+    }
+
+    impl Drop for AgentSession {
+        fn drop(&mut self) {
+            unsafe {
+                self.release_com_resources(false);
+            }
         }
     }
 
@@ -6898,7 +7135,37 @@ mod win {
         promoted
     }
 
-    static WORKER_TX: Lazy<Mutex<Option<Sender<WorkerCmd>>>> = Lazy::new(|| Mutex::new(None));
+    static WORKER_TX: Lazy<Mutex<Option<(u64, Sender<WorkerCmd>)>>> = Lazy::new(|| Mutex::new(None));
+    static WORKER_GEN: AtomicU64 = AtomicU64::new(0);
+    static WORKER_TX_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
+
+    fn report_worker_tx_poison_once(site: &'static str) {
+        if !WORKER_TX_POISON_REPORTED.swap(true, Ordering::AcqRel) {
+            let msg = crate::sync_guard::format_poison_recovered_banner("am_agent::WORKER_TX", site);
+            crate::logger::error("AMAgent", &msg);
+            crate::sync_guard::push_lock_fault_banner(msg);
+        }
+    }
+
+    fn clear_worker_tx_if_gen(worker_gen: u64) {
+        let mut guard = WORKER_TX.lock().unwrap_or_else(|poisoned| {
+            report_worker_tx_poison_once("clear_worker_tx_if_gen");
+            poisoned.into_inner()
+        });
+        if guard.as_ref().is_some_and(|(g, _)| *g == worker_gen) {
+            *guard = None;
+        }
+    }
+
+    struct WorkerTxResetGuard {
+        worker_gen: u64,
+    }
+
+    impl Drop for WorkerTxResetGuard {
+        fn drop(&mut self) {
+            clear_worker_tx_if_gen(self.worker_gen);
+        }
+    }
 
     unsafe fn execute_worker_play_tracks(
         session: &mut Option<AgentSession>,
@@ -7424,19 +7691,25 @@ mod win {
         Ok(state)
     }
 
-    fn get_worker_sender() -> Result<Sender<WorkerCmd>, String> {
-        let mut guard = WORKER_TX
-            .lock()
-            .map_err(|_| "Agent 线程锁异常".to_string())?;
-        if let Some(tx) = guard.as_ref() {
-            return Ok(tx.clone());
+    fn get_worker_sender_with_gen() -> Result<(u64, Sender<WorkerCmd>), String> {
+        let mut guard = WORKER_TX.lock().unwrap_or_else(|poisoned| {
+            report_worker_tx_poison_once("get_worker_sender");
+            poisoned.into_inner()
+        });
+        if let Some((gen_id, tx)) = guard.as_ref() {
+            return Ok((*gen_id, tx.clone()));
         }
 
+        let worker_gen = WORKER_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
         std::thread::Builder::new()
             .name("am-playback-service".to_string())
             .stack_size(512 * 1024)
             .spawn(move || unsafe {
+                // LIFO drop order guarantees `session` unregisters delegates & releases COM proxy
+                // before `_com_guard` calls `CoUninitialize`, and `_tx_reset_guard` clears
+                // `WORKER_TX` even if the worker exits unexpectedly or panics.
+                let _tx_reset_guard = WorkerTxResetGuard { worker_gen };
                 let _com_guard = init_com_and_security();
                 let mut session: Option<AgentSession> = None;
                 let mut last_queue_sync = Instant::now();
@@ -7563,7 +7836,12 @@ mod win {
                             value,
                             reply,
                         }) => {
+                            if let Err(err) = validate_control_value(&action, value) {
+                                let _ = reply.send(Err(err));
+                                continue;
+                            }
                             let (
+                                prev_active,
                                 prev_status,
                                 prev_aid,
                                 prev_req_id,
@@ -7579,6 +7857,7 @@ mod win {
                                     .ok()
                                     .map(|s| {
                                         (
+                                            s.active,
                                             s.status.clone(),
                                             s.adam_id.clone(),
                                             s.requested_track_id.clone(),
@@ -7591,6 +7870,7 @@ mod win {
                                     })
                                     .unwrap_or_else(|| {
                                         (
+                                            false,
                                             "Stopped".to_string(),
                                             None,
                                             None,
@@ -7613,10 +7893,35 @@ mod win {
                                     snap_ctx.4,
                                     snap_ctx.5,
                                     snap_ctx.6,
-                                    q,
                                     snap_ctx.7,
+                                    q,
+                                    snap_ctx.8,
                                 )
                             };
+
+                            let has_any_queue =
+                                !last_queue_backup.is_empty() || !shared_queue_backup.is_empty();
+                            match decide_idle_control(
+                                &action,
+                                session.is_some(),
+                                prev_active,
+                                has_any_queue,
+                            ) {
+                                IdleControlDecision::NoOpReturnState => {
+                                    let _ = reply.send(Ok(get_playback_state()));
+                                    continue;
+                                }
+                                IdleControlDecision::UpdateLocalVolumeOnly => {
+                                    let vol = value.unwrap_or(0.75).clamp(0.0, 1.0);
+                                    if let Ok(mut snap) = SHARED.write() {
+                                        snap.volume = vol;
+                                    }
+                                    bump_state_seq();
+                                    let _ = reply.send(Ok(get_playback_state()));
+                                    continue;
+                                }
+                                IdleControlDecision::Proceed => {}
+                            }
 
                             let mut just_connected = false;
                             if session.is_none() {
@@ -8054,8 +8359,9 @@ mod win {
                                     "play" | "pause" | "stop" | "prev" | "next" | "seek" | "volume"
                                 )
                             {
+                                // Drop old `AgentSession` cleanly via `Drop` (unregisters delegates,
+                                // clears `ACTIVE_LIB_LOCK`, and releases COM proxy).
                                 session = None;
-                                ACTIVE_LIB_PTR.store(null_mut(), Ordering::Release);
                                 if let Ok(mut fresh) = AgentSession::connect() {
                                     fresh.last_queue = last_queue_backup;
                                     reconnected_fresh = true;
@@ -8197,30 +8503,37 @@ mod win {
                                     if let Ok(mut snap) = SHARED.write() {
                                         match effective_action {
                                             "play" => {
-                                                snap.desired_playing = true;
-                                                snap.play_btn_shows_pause = true;
-                                                snap.status = "Playing".to_string();
-                                                snap.active = true;
-                                                snap.optimistic_pause_until = None;
-                                                if reconnected_fresh
-                                                    || snap.anchor_pos_sec > 0.02
-                                                    || snap.can_be_positioned
-                                                {
-                                                    snap.awaiting_audio_onset = false;
-                                                    snap.scrubber_indeterminate = false;
-                                                    if snap.resolved_epoch == 0 {
-                                                        snap.resolved_epoch = snap
-                                                            .cmd_epoch
-                                                            .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
-                                                            .max(1);
+                                                let has_playable_context = prev_active
+                                                    || has_any_queue
+                                                    || snap.active
+                                                    || !snap.title.trim().is_empty()
+                                                    || snap.pqi_id.is_some();
+                                                if has_playable_context {
+                                                    snap.desired_playing = true;
+                                                    snap.play_btn_shows_pause = true;
+                                                    snap.status = "Playing".to_string();
+                                                    snap.active = true;
+                                                    snap.optimistic_pause_until = None;
+                                                    if reconnected_fresh
+                                                        || snap.anchor_pos_sec > 0.02
+                                                        || snap.can_be_positioned
+                                                    {
+                                                        snap.awaiting_audio_onset = false;
+                                                        snap.scrubber_indeterminate = false;
+                                                        if snap.resolved_epoch == 0 {
+                                                            snap.resolved_epoch = snap
+                                                                .cmd_epoch
+                                                                .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
+                                                                .max(1);
+                                                        }
                                                     }
-                                                }
-                                                if snap.anchor_instant.is_none()
-                                                    && !snap.awaiting_audio_onset
-                                                    && !snap.scrubber_indeterminate
-                                                    && snap.seeking_in_flight == 0
-                                                {
-                                                    snap.anchor_instant = Some(Instant::now());
+                                                    if snap.anchor_instant.is_none()
+                                                        && !snap.awaiting_audio_onset
+                                                        && !snap.scrubber_indeterminate
+                                                        && snap.seeking_in_flight == 0
+                                                    {
+                                                        snap.anchor_instant = Some(Instant::now());
+                                                    }
                                                 }
                                             }
                                             "pause" => {
@@ -8742,7 +9055,8 @@ mod win {
                                 if let Some(sess) = session.as_mut() {
                                     if sess.sync_queue_state().is_err() {
                                         session = None;
-                                        ACTIVE_LIB_PTR.store(null_mut(), Ordering::Release);
+                                        LAST_KNOWN_CONNECTED.store(false, Ordering::Release);
+                                        LAST_KNOWN_ACTIVE.store(false, Ordering::Release);
                                         if let Ok(mut snap) = SHARED.write() {
                                             snap.connected = false;
                                             snap.active = false;
@@ -8781,52 +9095,142 @@ mod win {
             })
             .map_err(|e| format!("启动播放服务工作线程失败: {e}"))?;
 
-        *guard = Some(tx.clone());
-        Ok(tx)
+        *guard = Some((worker_gen, tx.clone()));
+        Ok((worker_gen, tx))
+    }
+
+    fn send_to_worker(cmd: WorkerCmd) -> Result<(), String> {
+        let (gen1, tx1) = get_worker_sender_with_gen()?;
+        match tx1.send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(cmd_back)) => {
+                crate::logger::warn(
+                    "AMAgent",
+                    "播放服务工作线程通道已失效，正在自动清理并重建工作线程",
+                );
+                clear_worker_tx_if_gen(gen1);
+                let (_gen2, tx2) = get_worker_sender_with_gen()?;
+                tx2.send(cmd_back)
+                    .map_err(|_| "播放服务工作线程已停止".to_string())
+            }
+        }
     }
 
     pub fn is_agent_active() -> bool {
-        SHARED.read().map(|s| s.active).unwrap_or(false)
+        match SHARED.try_read() {
+            Ok(s) => {
+                LAST_KNOWN_ACTIVE.store(s.active, Ordering::Release);
+                s.active
+            }
+            Err(TryLockError::WouldBlock) => LAST_KNOWN_ACTIVE.load(Ordering::Acquire),
+            Err(TryLockError::Poisoned(p)) => {
+                report_shared_poison_once("is_agent_active");
+                let active = p.into_inner().active;
+                LAST_KNOWN_ACTIVE.store(active, Ordering::Release);
+                active
+            }
+        }
     }
 
     pub fn is_agent_connected() -> bool {
-        SHARED.read().map(|s| s.connected).unwrap_or(false)
+        match SHARED.try_read() {
+            Ok(s) => {
+                LAST_KNOWN_CONNECTED.store(s.connected, Ordering::Release);
+                s.connected
+            }
+            Err(TryLockError::WouldBlock) => LAST_KNOWN_CONNECTED.load(Ordering::Acquire),
+            Err(TryLockError::Poisoned(p)) => {
+                report_shared_poison_once("is_agent_connected");
+                let connected = p.into_inner().connected;
+                LAST_KNOWN_CONNECTED.store(connected, Ordering::Release);
+                connected
+            }
+        }
     }
 
     pub fn get_playback_state() -> SmtcState {
-        SHARED
-            .read()
-            .map(|s| s.to_smtc_state())
-            .unwrap_or_default()
+        match SHARED.try_read() {
+            Ok(s) => {
+                LAST_KNOWN_ACTIVE.store(s.active, Ordering::Release);
+                LAST_KNOWN_CONNECTED.store(s.connected, Ordering::Release);
+                let state = s.to_smtc_state();
+                TL_PLAYBACK_STATE_CACHE.with(|c| *c.borrow_mut() = state.clone());
+                state
+            }
+            Err(TryLockError::WouldBlock) => {
+                TL_PLAYBACK_STATE_CACHE.with(|c| c.borrow().clone())
+            }
+            Err(TryLockError::Poisoned(p)) => {
+                report_shared_poison_once("get_playback_state");
+                let s = p.into_inner();
+                let state = s.to_smtc_state();
+                TL_PLAYBACK_STATE_CACHE.with(|c| *c.borrow_mut() = state.clone());
+                state
+            }
+        }
     }
 
     pub fn get_agent_status() -> AgentStatus {
         let apple_music_ui_running = !list_matching_pids("AppleMusic.exe").is_empty();
         let live_agent_pid = list_matching_pids("AMPLibraryAgent.exe").into_iter().next();
-        if let Ok(snap) = SHARED.read() {
-            AgentStatus {
-                connected: snap.connected,
-                agent_pid: snap.agent_pid.or(live_agent_pid),
-                apple_music_ui_running,
-                client_id: snap.client_id,
-                state_code: snap.state_code,
-                volume: snap.volume,
+        match SHARED.try_read() {
+            Ok(snap) => {
+                LAST_KNOWN_CONNECTED.store(snap.connected, Ordering::Release);
+                let cached = (
+                    snap.connected,
+                    snap.agent_pid,
+                    snap.client_id,
+                    snap.state_code,
+                    snap.volume,
+                );
+                TL_AGENT_STATUS_SNAP.with(|c| *c.borrow_mut() = cached);
+                AgentStatus {
+                    connected: snap.connected,
+                    agent_pid: snap.agent_pid.or(live_agent_pid),
+                    apple_music_ui_running,
+                    client_id: snap.client_id,
+                    state_code: snap.state_code,
+                    volume: snap.volume,
+                }
             }
-        } else {
-            AgentStatus {
-                apple_music_ui_running,
-                agent_pid: live_agent_pid,
-                volume: 0.75,
-                ..AgentStatus::default()
+            Err(TryLockError::WouldBlock) => {
+                let (connected, agent_pid, client_id, state_code, volume) =
+                    TL_AGENT_STATUS_SNAP.with(|c| *c.borrow());
+                AgentStatus {
+                    connected,
+                    agent_pid: agent_pid.or(live_agent_pid),
+                    apple_music_ui_running,
+                    client_id,
+                    state_code,
+                    volume,
+                }
+            }
+            Err(TryLockError::Poisoned(p)) => {
+                report_shared_poison_once("get_agent_status");
+                let snap = p.into_inner();
+                let cached = (
+                    snap.connected,
+                    snap.agent_pid,
+                    snap.client_id,
+                    snap.state_code,
+                    snap.volume,
+                );
+                TL_AGENT_STATUS_SNAP.with(|c| *c.borrow_mut() = cached);
+                AgentStatus {
+                    connected: snap.connected,
+                    agent_pid: snap.agent_pid.or(live_agent_pid),
+                    apple_music_ui_running,
+                    client_id: snap.client_id,
+                    state_code: snap.state_code,
+                    volume: snap.volume,
+                }
             }
         }
     }
 
     pub fn ensure_agent_connected() -> Result<AgentStatus, String> {
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::EnsureConnected { reply: r_tx })
-            .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        send_to_worker(WorkerCmd::EnsureConnected { reply: r_tx })?;
         r_rx.recv_timeout(Duration::from_secs(25))
             .map_err(|_| "初始化 AMPLibraryAgent 超时".to_string())?
     }
@@ -8835,34 +9239,28 @@ mod win {
         if !connect_if_needed && !is_agent_connected() {
             return Ok(SHARED.read().map(|s| s.prefs.clone()).unwrap_or_default());
         }
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::GetPrefs { reply: r_tx })
-            .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        send_to_worker(WorkerCmd::GetPrefs { reply: r_tx })?;
         r_rx.recv_timeout(Duration::from_secs(20))
             .map_err(|_| "读取音质配置超时".to_string())?
     }
 
     pub fn set_audio_prefs(prefs: AudioPrefs) -> Result<AudioPrefs, String> {
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::SetPrefs {
+        send_to_worker(WorkerCmd::SetPrefs {
             prefs,
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(20))
             .map_err(|_| "保存音质配置超时".to_string())?
     }
 
     pub fn control_downloads_queue(pause: bool) -> Result<(), String> {
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::DownloadQueueAction {
+        send_to_worker(WorkerCmd::DownloadQueueAction {
             pause,
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(15))
             .map_err(|_| "控制离线下载队列超时".to_string())?
     }
@@ -8872,37 +9270,62 @@ mod win {
         start_index: usize,
     ) -> Result<SmtcState, String> {
         let _guard = enter_play_cmd_in_flight();
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::PlayTracks {
+        send_to_worker(WorkerCmd::PlayTracks {
             tracks,
             start_index,
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(25))
             .map_err(|_| "发送播放指令超时".to_string())?
     }
 
     pub fn queue_next_track(track: AgentTrackInput) -> Result<SmtcState, String> {
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::QueueNext { track, reply: r_tx })
-            .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        send_to_worker(WorkerCmd::QueueNext { track, reply: r_tx })?;
         r_rx.recv_timeout(Duration::from_secs(25))
             .map_err(|_| "发送下一首播放指令超时".to_string())?
     }
 
     pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
+        validate_control_value(action, value)?;
+        // Fast-path disconnected/idle checks so idle clicks never wake/spawn `AMPLibraryAgent`
+        // or kill `AppleMusic.exe`.
+        let (connected, active, has_queue) = match SHARED.read() {
+            Ok(s) => (s.connected, s.active, !s.queue_tracks.is_empty()),
+            Err(p) => {
+                report_shared_poison_once("control::preflight");
+                let s = p.into_inner();
+                (s.connected, s.active, !s.queue_tracks.is_empty())
+            }
+        };
+        if !connected {
+            match decide_idle_control(action, false, active, has_queue) {
+                IdleControlDecision::NoOpReturnState => {
+                    return Ok(get_playback_state());
+                }
+                IdleControlDecision::UpdateLocalVolumeOnly => {
+                    let vol = value.unwrap_or(0.75).clamp(0.0, 1.0);
+                    match SHARED.write() {
+                        Ok(mut snap) => snap.volume = vol,
+                        Err(p) => {
+                            report_shared_poison_once("control::local_volume");
+                            p.into_inner().volume = vol;
+                        }
+                    }
+                    bump_state_seq();
+                    return Ok(get_playback_state());
+                }
+                IdleControlDecision::Proceed => {}
+            }
+        }
         let _guard = matches!(action, "next" | "prev").then(enter_play_cmd_in_flight);
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::Control {
+        send_to_worker(WorkerCmd::Control {
             action: action.to_string(),
             value,
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(15))
             .map_err(|_| "执行播放控制指令超时".to_string())?
     }
@@ -8913,16 +9336,33 @@ mod win {
     /// the ~550ms async pause IPC window.
     pub fn notify_optimistic_pause() {
         let mut bumped = false;
-        if let Ok(mut snap) = SHARED.write() {
-            if snap.active && snap.status == "Playing" {
-                let frozen = snap.current_position_sec();
-                snap.anchor_pos_sec = frozen;
-                snap.anchor_instant = None;
-                snap.status = "Paused".to_string();
-                snap.desired_playing = false;
-                snap.play_btn_shows_pause = false;
-                snap.optimistic_pause_until = Some(Instant::now() + Duration::from_millis(550));
-                bumped = true;
+        match SHARED.try_write() {
+            Ok(mut snap) => {
+                if snap.active && snap.status == "Playing" {
+                    let frozen = snap.current_position_sec();
+                    snap.anchor_pos_sec = frozen;
+                    snap.anchor_instant = None;
+                    snap.status = "Paused".to_string();
+                    snap.desired_playing = false;
+                    snap.play_btn_shows_pause = false;
+                    snap.optimistic_pause_until = Some(Instant::now() + Duration::from_millis(550));
+                    bumped = true;
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(p)) => {
+                report_shared_poison_once("notify_optimistic_pause");
+                let mut snap = p.into_inner();
+                if snap.active && snap.status == "Playing" {
+                    let frozen = snap.current_position_sec();
+                    snap.anchor_pos_sec = frozen;
+                    snap.anchor_instant = None;
+                    snap.status = "Paused".to_string();
+                    snap.desired_playing = false;
+                    snap.play_btn_shows_pause = false;
+                    snap.optimistic_pause_until = Some(Instant::now() + Duration::from_millis(550));
+                    bumped = true;
+                }
             }
         }
         if bumped {
@@ -8931,20 +9371,25 @@ mod win {
     }
 
     pub fn clear_optimistic_pause() {
-        if let Ok(mut snap) = SHARED.write() {
-            snap.optimistic_pause_until = None;
+        match SHARED.try_write() {
+            Ok(mut snap) => {
+                snap.optimistic_pause_until = None;
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(p)) => {
+                report_shared_poison_once("clear_optimistic_pause");
+                p.into_inner().optimistic_pause_until = None;
+            }
         }
     }
 
     pub fn save_agent_log(folder: &str, filename: &str) -> Result<String, String> {
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::SaveAgentLog {
+        send_to_worker(WorkerCmd::SaveAgentLog {
             folder: folder.to_string(),
             filename: filename.to_string(),
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(12))
             .map_err(|_| "导出诊断日志超时".to_string())?
     }
@@ -9026,14 +9471,12 @@ mod win {
         if !connect_if_needed && !is_agent_connected() {
             return Ok(None);
         }
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::GetLyrics {
+        send_to_worker(WorkerCmd::GetLyrics {
             adam_id: clean_id.to_string(),
             connect_if_needed,
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(9))
             .map_err(|_| "获取 Apple Music 歌词超时".to_string())?
     }
@@ -9050,25 +9493,31 @@ mod win {
             AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
             return Ok(report);
         }
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::InspectCommandTable {
+        send_to_worker(WorkerCmd::InspectCommandTable {
             connect_if_needed,
             reply: r_tx,
-        })
-        .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        })?;
         r_rx.recv_timeout(Duration::from_secs(25))
             .map_err(|_| "检测 AMPLibraryAgent 命令表超时".to_string())?
     }
 
     pub fn disconnect_agent() -> Result<(), String> {
-        let maybe_tx = WORKER_TX.lock().ok().and_then(|g| g.clone());
-        let Some(tx) = maybe_tx else {
+        let maybe_tx = {
+            let guard = WORKER_TX.lock().unwrap_or_else(|poisoned| {
+                report_worker_tx_poison_once("disconnect_agent");
+                poisoned.into_inner()
+            });
+            guard.clone()
+        };
+        let Some((worker_gen, tx)) = maybe_tx else {
             return Ok(());
         };
         let (r_tx, r_rx) = mpsc::sync_channel(1);
         if tx.send(WorkerCmd::Disconnect { reply: r_tx }).is_ok() {
             let _ = r_rx.recv_timeout(Duration::from_secs(5));
+        } else {
+            clear_worker_tx_if_gen(worker_gen);
         }
         Ok(())
     }
@@ -9076,10 +9525,8 @@ mod win {
     #[cfg(test)]
     pub(super) fn test_query_live_queue_sections(
     ) -> Result<(Option<LiveQueueItemSnapshot>, Vec<LiveQueueItemSnapshot>), String> {
-        let tx = get_worker_sender()?;
         let (r_tx, r_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerCmd::QueryLiveQueueSections { reply: r_tx })
-            .map_err(|_| "播放服务工作线程已停止".to_string())?;
+        send_to_worker(WorkerCmd::QueryLiveQueueSections { reply: r_tx })?;
         r_rx.recv_timeout(Duration::from_secs(10))
             .map_err(|_| "查询实时播放队列超时".to_string())?
     }
@@ -9490,20 +9937,39 @@ pub fn has_cached_artwork(adam_id: &str) -> bool {
         .is_some()
 }
 
-/// Extended lock-free / sub-microsecond read of the authoritative built-in playback clock
+/// Extended non-blocking read of the authoritative built-in playback clock
 /// returning `(adam_id, status, position_sec, duration_sec, resolved_cmd_epoch)`.
+/// Uses `SHARED.try_read()` with a thread-local fallback so 60-240Hz UI frames never hang.
 pub fn get_live_agent_playhead_ext() -> Option<(Option<String>, String, f64, f64, u64)> {
-    let s = SHARED.read().ok()?;
-    if !s.active {
-        return None;
+    let build = |s: &SharedSnapshot| {
+        if !s.active {
+            None
+        } else {
+            Some((
+                s.adam_id.clone(),
+                s.status.clone(),
+                s.current_position_sec(),
+                s.duration_sec,
+                s.resolved_epoch,
+            ))
+        }
+    };
+    match SHARED.try_read() {
+        Ok(s) => {
+            LAST_KNOWN_ACTIVE.store(s.active, Ordering::Release);
+            let res = build(&s);
+            TL_PLAYHEAD_EXT_CACHE.with(|c| *c.borrow_mut() = res.clone());
+            res
+        }
+        Err(TryLockError::WouldBlock) => TL_PLAYHEAD_EXT_CACHE.with(|c| c.borrow().clone()),
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("get_live_agent_playhead_ext");
+            let s = p.into_inner();
+            let res = build(&s);
+            TL_PLAYHEAD_EXT_CACHE.with(|c| *c.borrow_mut() = res.clone());
+            res
+        }
     }
-    Some((
-        s.adam_id.clone(),
-        s.status.clone(),
-        s.current_position_sec(),
-        s.duration_sec,
-        s.resolved_epoch,
-    ))
 }
 
 /// Lock-free / sub-microsecond read of the authoritative built-in playback clock for zero-drift 240Hz lyrics sync.
@@ -9513,11 +9979,20 @@ pub fn get_live_agent_playhead() -> Option<(Option<String>, String, f64, f64)> {
 }
 
 pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
-    SHARED
-        .read()
-        .ok()
-        .map(|s| s.queue_tracks.clone())
-        .unwrap_or_default()
+    match SHARED.try_read() {
+        Ok(s) => {
+            let tracks = s.queue_tracks.clone();
+            TL_QUEUE_TRACKS_CACHE.with(|c| *c.borrow_mut() = tracks.clone());
+            tracks
+        }
+        Err(TryLockError::WouldBlock) => TL_QUEUE_TRACKS_CACHE.with(|c| c.borrow().clone()),
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("get_queue_tracks");
+            let tracks = p.into_inner().queue_tracks.clone();
+            TL_QUEUE_TRACKS_CACHE.with(|c| *c.borrow_mut() = tracks.clone());
+            tracks
+        }
+    }
 }
 
 pub async fn play_container_by_api(
@@ -9862,15 +10337,32 @@ pub async fn play_container_by_api(
 /// preventing 120Hz `get_live_agent_playhead` frames from rubber-banding back to the pre-seek
 /// position while the out-of-proc COM seek RPC (`5011` / `5010`) is in flight.
 pub fn notify_optimistic_seek(pos_sec: f64) {
+    if !pos_sec.is_finite() {
+        return;
+    }
     let clamped = pos_sec.max(0.0);
     let now = Instant::now();
-    if let Ok(mut snap) = SHARED.write() {
-        if snap.active {
-            snap.anchor_pos_sec = clamped;
-            snap.anchor_instant = None;
-            snap.optimistic_pause_until = None;
-            snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
-            AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+    match SHARED.try_write() {
+        Ok(mut snap) => {
+            if snap.active {
+                snap.anchor_pos_sec = clamped;
+                snap.anchor_instant = None;
+                snap.optimistic_pause_until = None;
+                snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
+                AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+            }
+        }
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Poisoned(p)) => {
+            report_shared_poison_once("notify_optimistic_seek");
+            let mut snap = p.into_inner();
+            if snap.active {
+                snap.anchor_pos_sec = clamped;
+                snap.anchor_instant = None;
+                snap.optimistic_pause_until = None;
+                snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
+                AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+            }
         }
     }
 }
@@ -13007,6 +13499,169 @@ mod tests {
         assert!(SHARED.read().expect("read").optimistic_pause_until.is_none());
 
         // Clean up shared snapshot for subsequent tests
+        if let Ok(mut snap) = SHARED.write() {
+            *snap = SharedSnapshot::default();
+        }
+    }
+
+    #[test]
+    fn idle_disconnected_control_noop_local_volume_and_nan_rejection() {
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            *snap = SharedSnapshot::default();
+            snap.volume = 0.75;
+        }
+
+        // 1. Non-finite volume / seek values are always rejected without side effects.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                control("volume", Some(bad)).is_err(),
+                "non-finite volume {bad} must be rejected"
+            );
+            assert!(
+                control("seek", Some(bad)).is_err(),
+                "non-finite seek {bad} must be rejected"
+            );
+        }
+        assert!((get_saved_volume() - 0.75).abs() < 1e-9);
+        assert!(!is_agent_connected());
+
+        // 2. Disconnected & inactive transport actions short-circuit without spawning AMPLibraryAgent.
+        for action in ["pause", "stop", "seek", "next", "prev", "play", "toggle"] {
+            let val = (action == "seek").then_some(15.0);
+            let st = control(action, val)
+                .unwrap_or_else(|e| panic!("disconnected idle control({action}) failed: {e}"));
+            assert!(!st.active, "idle control({action}) must not set ghost active");
+            assert!(
+                !is_agent_connected(),
+                "idle control({action}) must not connect to AMPLibraryAgent"
+            );
+        }
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(!snap.awaiting_audio_onset);
+            assert!(!snap.scrubber_indeterminate);
+            assert!(!snap.desired_playing);
+            assert_ne!(snap.status, "Playing");
+        }
+
+        // 3. Disconnected volume updates SHARED.volume locally without connecting.
+        let vol_state = control("volume", Some(0.42)).expect("local volume update must succeed");
+        assert!(!is_agent_connected());
+        assert!((vol_state.volume.unwrap_or(-1.0) - 0.42).abs() < 1e-6);
+        assert!((get_saved_volume() - 0.42).abs() < 1e-6);
+
+        let clamped_hi = control("volume", Some(2.5)).expect("volume clamp hi");
+        assert!((clamped_hi.volume.unwrap_or(-1.0) - 1.0).abs() < 1e-6);
+        let clamped_lo = control("volume", Some(-1.0)).expect("volume clamp lo");
+        assert!(clamped_lo.volume.unwrap_or(-1.0).abs() < 1e-6);
+
+        // 4. Pure decision matrix covers connected empty-queue idle no-op (no ghost Playing / 10s onset).
+        for action in ["next", "prev", "play", "toggle"] {
+            assert_eq!(
+                decide_idle_control(action, true, false, false),
+                IdleControlDecision::NoOpReturnState,
+                "connected empty-queue inactive {action} must be NoOpReturnState"
+            );
+            assert_eq!(
+                decide_idle_control(action, true, true, false),
+                IdleControlDecision::Proceed,
+                "connected active {action} must proceed"
+            );
+            assert_eq!(
+                decide_idle_control(action, true, false, true),
+                IdleControlDecision::Proceed,
+                "connected queued {action} must proceed"
+            );
+        }
+        assert_eq!(
+            decide_idle_control("volume", false, false, false),
+            IdleControlDecision::UpdateLocalVolumeOnly
+        );
+        assert_eq!(
+            decide_idle_control("play", false, false, true),
+            IdleControlDecision::Proceed
+        );
+
+        // 5. notify_optimistic_seek ignores non-finite values.
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            snap.active = true;
+            snap.anchor_pos_sec = 33.0;
+        }
+        notify_optimistic_seek(f64::NAN);
+        notify_optimistic_seek(f64::INFINITY);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!((snap.anchor_pos_sec - 33.0).abs() < 1e-9);
+        }
+
+        if let Ok(mut snap) = SHARED.write() {
+            *snap = SharedSnapshot::default();
+        }
+    }
+
+    #[test]
+    fn ui_hot_reads_use_try_read_fallback_and_never_block_on_writer() {
+        let track = sample_track("1440857781", Some("1440857781"), "Cached Song", "Cached Artist");
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            *snap = SharedSnapshot::default();
+            snap.connected = true;
+            snap.active = true;
+            snap.status = "Paused".to_string();
+            snap.title = "Cached Song".to_string();
+            snap.adam_id = Some("1440857781".to_string());
+            snap.anchor_pos_sec = 45.0;
+            snap.duration_sec = 210.0;
+            snap.resolved_epoch = 7;
+            snap.volume = 0.65;
+            snap.queue_tracks = vec![track.clone()];
+        }
+
+        // Warm thread-local UI read caches while uncontended.
+        let warm_state = get_playback_state();
+        assert!(warm_state.active);
+        assert_eq!(warm_state.title, "Cached Song");
+        let warm_ph = get_live_agent_playhead_ext().expect("playhead cached");
+        assert_eq!(warm_ph.0.as_deref(), Some("1440857781"));
+        assert_eq!(get_queue_tracks().len(), 1);
+        assert!(is_agent_active());
+        assert!(is_agent_connected());
+
+        // Hold `SHARED.write()` on a background thread for 140ms and verify UI hot reads
+        // return immediately (< 60ms) with cached fallback values!
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _guard = SHARED.write().expect("writer acquires SHARED.write");
+            let _ = locked_tx.send(());
+            std::thread::sleep(Duration::from_millis(140));
+        });
+        locked_rx.recv().expect("writer acquired write lock");
+
+        let t0 = Instant::now();
+        let fb_state = get_playback_state();
+        let fb_ph = get_live_agent_playhead_ext();
+        let fb_queue = get_queue_tracks();
+        let fb_active = is_agent_active();
+        let fb_connected = is_agent_connected();
+        let fb_mismatches = take_pending_playback_mismatches();
+        let elapsed = t0.elapsed();
+
+        let _ = writer.join();
+
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "UI hot reads blocked on SHARED.write() for {elapsed:?}"
+        );
+        assert!(fb_state.active);
+        assert_eq!(fb_state.title, "Cached Song");
+        assert_eq!(fb_ph.as_ref().and_then(|p| p.0.as_deref()), Some("1440857781"));
+        assert_eq!(fb_queue.len(), 1);
+        assert!(fb_active);
+        assert!(fb_connected);
+        assert!(fb_mismatches.is_empty());
+
         if let Ok(mut snap) = SHARED.write() {
             *snap = SharedSnapshot::default();
         }

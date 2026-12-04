@@ -2305,6 +2305,91 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "ローカル仮想プレイリスト (実験的・未ログイン)",
             "로컬 가상 플레이리스트 (실험적 · 오프라인)"
         ]),
+        // --- Idle Playback Guards, Timeouts, Lock Faults & Crash/Hang Startup Banners ---
+        ("当前没有正在播放的歌曲", [
+            "目前沒有正在播放的歌曲",
+            "No song is currently playing",
+            "現在再生中の曲はありません",
+            "현재 재생 중인 곡이 없습니다"
+        ]),
+        ("已到达播放队列末尾", [
+            "已到達播放佇列末尾",
+            "Reached the end of the playback queue",
+            "再生キューの末尾に達しました",
+            "재생 대기열의 끝에 도달했습니다"
+        ]),
+        ("已在队列第一首", [
+            "已在佇列第一首",
+            "Already at the first track in the queue",
+            "すでに再生キューの先頭の曲です",
+            "이미 대기열의 첫 번째 곡입니다"
+        ]),
+        ("请先选择一首歌曲开始播放", [
+            "請先選擇一首歌曲開始播放",
+            "Select a song first to start playback",
+            "先に再生する曲を選択してください",
+            "먼저 재생할 곡을 선택해 주세요"
+        ]),
+        ("播放控制超时，已自动恢复界面，请在设置查看日志", [
+            "播放控制逾時，已自動恢復介面，請在設定檢視日誌",
+            "Playback control timed out; UI recovered automatically. Check logs in Settings.",
+            "再生操作がタイムアウトしたため UI を自動復帰しました。設定からログをご確認ください",
+            "재생 제어 시간이 초과되어 UI를 자동 복구했습니다. 설정에서 로그를 확인해 주세요."
+        ]),
+        ("播放启动超时，已自动恢复界面，请在设置查看日志", [
+            "播放啟動逾時，已自動恢復介面，請在設定檢視日誌",
+            "Playback startup timed out; UI recovered automatically. Check logs in Settings.",
+            "再生の開始がタイムアウトしたため UI を自動復帰しました。設定からログをご確認ください",
+            "재생 시작 시간이 초과되어 UI를 자동 복구했습니다. 설정에서 로그를 확인해 주세요."
+        ]),
+        ("检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看", [
+            "偵測到上次執行出現異常卡死，已產生診斷日誌，可在「設定 → 執行與當機日誌」檢視",
+            "Detected a UI freeze in the previous run. A diagnostic log is available in Settings -> Runtime & Crash Logs.",
+            "前回の実行時に応答停止を検出しました。診断ログは「設定 → 実行・クラッシュログ」で確認できます",
+            "이전 실행에서 응답 없음이 감지되었습니다. 진단 로그는 '설정 → 실행 및 충돌 로그'에서 확인할 수 있습니다."
+        ]),
+        ("检测到上次运行出现异常崩溃，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看", [
+            "偵測到上次執行出現異常當機，已產生診斷日誌，可在「設定 → 執行與當機日誌」檢視",
+            "Detected a crash in the previous run. A diagnostic log is available in Settings -> Runtime & Crash Logs.",
+            "前回の実行時に異常終了を検出しました。診断ログは「設定 → 実行・クラッシュログ」で確認できます",
+            "이전 실행에서 비정상 종료가 감지되었습니다. 진단 로그는 '설정 → 실행 및 충돌 로그'에서 확인할 수 있습니다."
+        ]),
+        ("正在关闭 Spotify 网页引擎...", [
+            "正在關閉 Spotify 網頁引擎...",
+            "Shutting down Spotify Web engine...",
+            "Spotify Web エンジンを終了しています...",
+            "Spotify 웹 엔진을 종료하는 중..."
+        ]),
+        ("无法解析一起听房间曲目信息，请稍后重试", [
+            "無法解析一起聽房間曲目資訊，請稍後重試",
+            "Unable to resolve Listen Together room track info. Please try again later.",
+            "一緒に聴くルームの曲情報を取得できませんでした。しばらくしてから再試行してください",
+            "함께 듣기 방의 곡 정보를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요."
+        ]),
+        ("访问本地/NAS 音频文件超时（请检查网络共享连接）", [
+            "存取本機/NAS 音訊檔案逾時（請檢查網路共用連線）",
+            "Timed out accessing local/NAS audio file (check network share connection)",
+            "ローカル/NAS 音声ファイルへのアクセスがタイムアウトしました（ネットワーク共有接続をご確認ください）",
+            "로컬/NAS 오디오 파일 접근 시간이 초과되었습니다 (네트워크 공유 연결을 확인해 주세요)"
+        ]),
+        ("音频流解码出错（MF_SOURCE_READERF_ERROR）", [
+            "音訊串流解碼出錯（MF_SOURCE_READERF_ERROR）",
+            "Audio stream decoding error (MF_SOURCE_READERF_ERROR)",
+            "音声ストリームのデコードエラー（MF_SOURCE_READERF_ERROR）",
+            "오디오 스트림 디코딩 오류 (MF_SOURCE_READERF_ERROR)"
+        ]),
+        ("Edge CDP 写入超时", [
+            "Edge CDP 寫入逾時",
+            "Edge CDP write timed out",
+            "Edge CDP への書き込みがタイムアウトしました",
+            "Edge CDP 쓰기 시간이 초과되었습니다"
+        ]),
+        ("无效的数值参数", [
+            "無效的數值參數",
+            "Invalid numeric parameter",
+            "無効な数値パラメータです",
+            "유효하지 않은 숫자 매개변수입니다"
+        ]),
     ];
 
     let mut map = HashMap::with_capacity(entries.len() * 2);
@@ -2360,7 +2445,7 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检' | '发' | '版'
                 | '出' | '预' | '会' | '命' | '切' | 'P' | '查' | '专' | '单' | '现' | '合' | '参'
                 | '剩' | '定' | '本' | 'B' | '扫' | '获' | '验' | '推' | '同' | '被' | '虚' | '跟'
-                | '多' | 'S' | '设' | '未' | '后' | '网' | '连'
+                | '多' | 'S' | '设' | '未' | '后' | '网' | '连' | '等' | '锁'
         )
     );
     if !may_match_prefix && !has_mid_dot {
@@ -3103,6 +3188,100 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
         let p = pick(lang, ["連線異常：", "Connection error: ", "接続エラー：", "연결 오류: "]);
         return Cow::Owned(format!("{p}{rest}"));
     }
+    if let Some(rest) = input.strip_prefix("检测到锁重入死锁保护 [") {
+        if let Some((lock, tail)) = rest.split_once("]（持有点: ") {
+            if let Some((held_at, tail2)) = tail.split_once(" -> 重入点: ") {
+                if let Some(attempted_at) = tail2.strip_suffix("），已自动拦截避免卡死") {
+                    return Cow::Owned(match lang {
+                        ResolvedLang::ZhTw => format!(
+                            "偵測到鎖重入死鎖保護 [{lock}]（持有點: {held_at} -> 重入點: {attempted_at}），已自動攔截避免卡死"
+                        ),
+                        ResolvedLang::En => format!(
+                            "Reentrant lock guard triggered [{lock}] (held at: {held_at} -> re-entered at: {attempted_at}); blocked automatically to prevent freeze"
+                        ),
+                        ResolvedLang::Ja => format!(
+                            "ロック再入デッドロック保護を検出 [{lock}]（保持箇所: {held_at} -> 再入箇所: {attempted_at}）。フリーズ防止のため自動遮断しました"
+                        ),
+                        ResolvedLang::Ko => format!(
+                            "재진입 잠금 데드락 보호 감지 [{lock}] (보유 위치: {held_at} -> 재진입 위치: {attempted_at}). 응답 없음 방지를 위해 자동 차단했습니다"
+                        ),
+                        ResolvedLang::ZhCn => input.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("等待锁超时 [") {
+        if let Some((lock, tail)) = rest.split_once("]（持锁线程 ") {
+            if let Some((holder_tid, tail2)) = tail.split_once(" @ ") {
+                if let Some((held_at, tail3)) = tail2.split_once("，已持有 ") {
+                    if let Some((held_ms, tail4)) = tail3.split_once("ms，等待 ") {
+                        if let Some((waited_ms, tail5)) = tail4.split_once("ms，请求点: ") {
+                            if let Some(attempted_at) = tail5.strip_suffix("），已自动报错兜底") {
+                                return Cow::Owned(match lang {
+                                    ResolvedLang::ZhTw => format!(
+                                        "等待鎖逾時 [{lock}]（持鎖執行緒 {holder_tid} @ {held_at}，已持有 {held_ms}ms，等待 {waited_ms}ms，請求點: {attempted_at}），已自動報錯兜底"
+                                    ),
+                                    ResolvedLang::En => format!(
+                                        "Lock wait timed out [{lock}] (holder thread {holder_tid} @ {held_at}, held {held_ms}ms, waited {waited_ms}ms, site: {attempted_at}); recovered safely"
+                                    ),
+                                    ResolvedLang::Ja => format!(
+                                        "ロック待機がタイムアウトしました [{lock}]（保持スレッド {holder_tid} @ {held_at}、保持 {held_ms}ms、待機 {waited_ms}ms、要求箇所: {attempted_at}）。安全に復帰しました"
+                                    ),
+                                    ResolvedLang::Ko => format!(
+                                        "잠금 대기 시간 초과 [{lock}] (보유 스레드 {holder_tid} @ {held_at}, 보유 {held_ms}ms, 대기 {waited_ms}ms, 요청 위치: {attempted_at}). 안전하게 복구했습니다"
+                                    ),
+                                    ResolvedLang::ZhCn => input.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("锁状态已损坏并自动恢复 [") {
+        if let Some((lock, tail)) = rest.split_once("]（请求点: ") {
+            if let Some(site) = tail.strip_suffix("），已执行兜底清理") {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!(
+                        "鎖狀態已損毀並自動恢復 [{lock}]（請求點: {site}），已執行兜底清理"
+                    ),
+                    ResolvedLang::En => format!(
+                        "Poisoned lock recovered [{lock}] (site: {site}); fallback cleanup completed"
+                    ),
+                    ResolvedLang::Ja => format!(
+                        "破損したロック状態を自動回復しました [{lock}]（要求箇所: {site}）。フォールバック整理を完了しました"
+                    ),
+                    ResolvedLang::Ko => format!(
+                        "손상된 잠금 상태를 자동 복구했습니다 [{lock}] (요청 위치: {site}). 안전 정리를 완료했습니다"
+                    ),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("锁状态已损坏 [") {
+        if let Some((lock, tail)) = rest.split_once("]（请求点: ") {
+            if let Some(site) = tail.strip_suffix("），已自动拦截避免卡死") {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!(
+                        "鎖狀態已損毀 [{lock}]（請求點: {site}），已自動攔截避免卡死"
+                    ),
+                    ResolvedLang::En => format!(
+                        "Lock state poisoned [{lock}] (site: {site}); blocked automatically to prevent freeze"
+                    ),
+                    ResolvedLang::Ja => format!(
+                        "ロック状態が破損しています [{lock}]（要求箇所: {site}）。フリーズ防止のため自動遮断しました"
+                    ),
+                    ResolvedLang::Ko => format!(
+                        "잠금 상태가 손상되었습니다 [{lock}] (요청 위치: {site}). 응답 없음 방지를 위해 자동 차단했습니다"
+                    ),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
     if let Some(rest) = input.strip_prefix("多源上传资料库 (实验性) · 待同步 ") {
         if let Some(cnt) = rest.strip_suffix(" 首") {
             return Cow::Owned(match lang {
@@ -3759,6 +3938,72 @@ mod tests {
             }
             let en = translate_ui_text_for(sample, ResolvedLang::En);
             assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn freeze_guard_idle_timeout_and_diag_banners_translate_in_all_five_locales() {
+        let exact_keys = [
+            "当前没有正在播放的歌曲",
+            "已到达播放队列末尾",
+            "已在队列第一首",
+            "请先选择一首歌曲开始播放",
+            "播放控制超时，已自动恢复界面，请在设置查看日志",
+            "播放启动超时，已自动恢复界面，请在设置查看日志",
+            "检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看",
+            "检测到上次运行出现异常崩溃，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看",
+            "正在关闭 Spotify 网页引擎...",
+            "无法解析一起听房间曲目信息，请稍后重试",
+            "访问本地/NAS 音频文件超时（请检查网络共享连接）",
+            "音频流解码出错（MF_SOURCE_READERF_ERROR）",
+            "Edge CDP 写入超时",
+            "无效的数值参数",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "检测到锁重入死锁保护 [native_player::PLAYER]（持有点: control -> 重入点: get_playback_state），已自动拦截避免卡死",
+            "等待锁超时 [native_player::PLAYER]（持锁线程 42 @ render_loop，已持有 3500ms，等待 3500ms，请求点: control），已自动报错兜底",
+            "锁状态已损坏 [web_am_player::RUNTIME]（请求点: control），已自动拦截避免卡死",
+            "锁状态已损坏并自动恢复 [spotify_player::RUNTIME]（请求点: shutdown），已执行兜底清理",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "missing lock-fault template for '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(
+                !contains_cjk(&en),
+                "English lock-fault template contains CJK: {en}"
+            );
         }
     }
 }
