@@ -2898,8 +2898,10 @@ async fn fetch_legacy_radio_tracks(
 ) -> Result<Vec<AgentTrackInput>, String> {
     let trimmed = label_id.trim();
     let lid = if trimmed == "99" { "199" } else { trimmed };
+    let encoded_lid =
+        percent_encoding::utf8_percent_encode(lid, percent_encoding::NON_ALPHANUMERIC).to_string();
     let url = format!(
-        "https://c.y.qq.com/v8/fcg-bin/fcg_v8_radiosonglist.fcg?labelid={lid}&format=json"
+        "https://c.y.qq.com/v8/fcg-bin/fcg_v8_radiosonglist.fcg?labelid={encoded_lid}&format=json"
     );
     let mut req = QQ_HTTP.get(&url).header("Referer", QQ_REFERER);
     if let Some(ck) = cookie.map(str::trim).filter(|s| !s.is_empty()) {
@@ -4855,9 +4857,12 @@ pub fn parse_qq_vkey_batch_response(
         })
     };
 
+    let mut best_trial: Option<ResolvedAudioStream> = None;
+
     // Match entries in requested quality priority order (by filename prefix first, then positional
     // ONLY when the entry's filename is absent or matches the expected prefix — preventing mislabeling
-    // when upstream omits unavailable quality slots).
+    // when upstream omits unavailable quality slots). Always prefer any full non-trial stream over a
+    // trial/preview clip already present in the same batch (0 extra RTT).
     for (idx, &(prefix, ext, qlabel, kbps)) in chain.iter().enumerate() {
         let by_prefix = midurlinfo.iter().find(|item| {
             item.get("filename")
@@ -4880,7 +4885,12 @@ pub fn parse_qq_vkey_batch_response(
         });
         if let Some(entry) = candidate {
             if let Some(stream) = make_stream(entry, ext, qlabel, kbps) {
-                return Some(stream);
+                if !stream.is_trial {
+                    return Some(stream);
+                }
+                if best_trial.is_none() {
+                    best_trial = Some(stream);
+                }
             }
         }
     }
@@ -4905,11 +4915,16 @@ pub fn parse_qq_vkey_batch_response(
             ("m4a", "M4A 标准", 96)
         };
         if let Some(stream) = make_stream(entry, ext, qlabel, kbps) {
-            return Some(stream);
+            if !stream.is_trial {
+                return Some(stream);
+            }
+            if best_trial.is_none() {
+                best_trial = Some(stream);
+            }
         }
     }
 
-    None
+    best_trial
 }
 
 async fn request_vkey_batch(
@@ -5200,9 +5215,17 @@ pub async fn fetch_lyrics_by_mid(raw_song_mid: &str, cookie: Option<&str>) -> Op
         }
     }
 
-    // 2. Fallback: legacy `fcg_query_lyric_new.fcg`
+    // 2. Fallback: legacy `fcg_query_lyric_new.fcg` (validate & percent-encode `mid` cleanly)
+    if !mid
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let encoded_mid =
+        percent_encoding::utf8_percent_encode(&mid, percent_encoding::NON_ALPHANUMERIC).to_string();
     let url = format!(
-        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={mid}&format=json&nobase64=1"
+        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={encoded_mid}&format=json&nobase64=1"
     );
     let mut req = QQ_HTTP.get(&url).header("Referer", QQ_REFERER);
     if let Some(ck) = cookie.map(str::trim).filter(|s| !s.is_empty()) {
@@ -5563,5 +5586,71 @@ mod tests {
         assert_eq!(tr.album_name, "十一月的萧邦");
         assert!(tr.audio_traits.iter().any(|t| t == "hi-res-lossless"));
         assert!(tr.audio_traits.iter().any(|t| t == "vip"));
+    }
+
+    #[test]
+    fn test_vkey_batch_prefers_full_lower_tier_over_higher_tier_trial() {
+        let resp = json!({
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                    "midurlinfo": [
+                        {
+                            "filename": "F000002Test.flac",
+                            "purl": "F000002Test.flac?vkey=TRIAL",
+                            "result": 0,
+                            "trybegin": 0,
+                            "tryend": 30000
+                        },
+                        {
+                            "filename": "M500002Test.mp3",
+                            "purl": "M500002Test.mp3?vkey=FULL128",
+                            "result": 0
+                        }
+                    ]
+                }
+            }
+        });
+        let stream = parse_qq_vkey_batch_response(
+            &resp,
+            QQQuality::Flac.fallback_chain(),
+            None,
+            1_700_000_000,
+        )
+        .expect("full M500 must beat trial F000 in same batch");
+        assert!(!stream.is_trial);
+        assert_eq!(stream.file_ext, "mp3");
+        assert_eq!(stream.nominal_bitrate_kbps, 128);
+        assert!(stream.url.contains("vkey=FULL128"));
+
+        // When only a trial stream exists across the batch, return `best_trial`
+        let trial_only = json!({
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                    "midurlinfo": [
+                        {
+                            "filename": "F000002Test.flac",
+                            "purl": "F000002Test.flac?vkey=TRIAL_ONLY",
+                            "result": 0,
+                            "trybegin": 1000,
+                            "tryend": 31000
+                        }
+                    ]
+                }
+            }
+        });
+        let fallback_trial = parse_qq_vkey_batch_response(
+            &trial_only,
+            QQQuality::Flac.fallback_chain(),
+            None,
+            1_700_000_000,
+        )
+        .expect("should return best_trial when no full tier exists");
+        assert!(fallback_trial.is_trial);
+        assert_eq!(fallback_trial.file_ext, "flac");
+        assert_eq!(fallback_trial.trial_end_ms, Some(31000));
     }
 }
