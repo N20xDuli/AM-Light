@@ -71,24 +71,32 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 8 Playback Ba
 
 ## Key Features
 
-### What's New in v0.3.0 — Multi-Platform Overhaul, Standalone Local Music, QQ QR Login & Sync Fixes
+### What's New in v0.3.0 — Multi-Platform Overhaul, Liquid Glass & Custom Backgrounds, Local Cover/Lyrics Upgrade & Playback Fixes
 
 #### New Features
-- Upgrade Home, Play History, Details, and Lyrics across NetEase Cloud, QQ Music, Bilibili Audio, and Spotify
-- Add an always-visible "Local Music" sidebar entry across all sources with startup lyrics library auto-recognition and live folder updates
-- Support embedded audio lyrics, external lyrics library folders, and GBK-encoded `.lrc` files
-- Add QQ Music QR code sign-in (supports both QQ and WeChat QR codes)
-- Add an "Auto-hide translation for Traditional Chinese lyrics" toggle in Settings and the lyrics menu (enabled by default, with per-track quick toggle)
+- Upgrade Home, Play History, Details, and Lyrics across NetEase Cloud, QQ Music, Bilibili Audio, and Spotify, and add the Bilibili Hi-Res Zone
+- Add an always-visible "Local Music" sidebar entry across all sources with startup lyrics library auto-recognition, live folder updates, and embedded/external/GBK lyrics support
+- Overhaul local cover and lyrics matching with single-image folder fallback, concurrent online lookup, viewport on-demand cover loading, QQ Music lyrics source, persistent online lyrics cache, and manual rematch actions (read-only on user audio files and folders)
+- Add QQ Music QR code sign-in (supports both QQ and WeChat QR codes) and universal playlist JSON export
+- Rebuild Liquid Glass optics with style, refraction, and dispersion controls and unified button/popover appearance
+- Add a custom background engine supporting solid colors, static images, animated GIF/WebP, static/animated SVG, and looping videos with blur and dim controls
+- Add lyrics typography customization (scale, weight presets, italic, and `.ttf`/`.otf`/`.ttc` custom font import)
+- Add an "Auto-hide translation for Traditional Chinese lyrics" toggle (enabled by default, with per-track quick toggle) and album/playlist cover return transition animations
 
 #### Bug Fixes
+- Fix ultrasonic spectral mirror copies around 32 kHz / 64 kHz on high-sample-rate outputs for NetEase Cloud and QQ Music streams via polyphase windowed-sinc resampling
+- Fix External SMTC mode failing to control external players such as QQ Music
+- Fix audio/lyrics desync when clicking a lyric line to seek after playing a QQ Music track for a while
 - Fix intermittent silence after seeking with the progress bar or clicking Previous/Next
 - Fix progress bar and lyrics lagging behind or running ahead after pausing and resuming playback
 - Fix QQ Music plaintext tracks reporting no copyright even with a configured Cookie, and clarify failure diagnostics
-- Fix the artist page transition animation snapping briefly from square back to circle at completion
+- Fix artist transition circle snap, cover-launch backdrop clipping by the sidebar, dark backing under Liquid Glass popovers, and popover close anchor drift
 
 #### Other Changes
-- Adjust UI freeze diagnostic timing and cooldowns to reduce false popups during startup
-- Improve lyrics aurora background precision with spatial dithering to reduce dark gradient banding
+- Optimize 10k–20k track list scrolling, album page transitions, cold local library scanning, and rapid-scroll cover loading, and refine UI freeze diagnostic timing to reduce startup false alarms
+- Improve lyrics aurora background precision with spatial dithering to reduce dark gradient banding (with a lightweight Legacy mode toggle in Settings)
+- Known performance notice: the high-precision lyrics aurora background and rebuilt Liquid Glass renderer carry significant GPU overhead and may use roughly 2× the GPU load of previous versions (measured single high-precision aurora bake GPU completion rose ~36% vs `v0.2.17`, from `1.01 ms` to `1.37 ms`), and will be optimized in future releases; on integrated/low-power GPUs, disable Liquid Glass or switch Lyrics Aurora to Legacy mode (`0.92 ms`) in Settings
+- Maintenance notice: the codebase is currently undergoing engineering modularization and refactoring (a single source file is approaching 60,000 lines, increasing maintenance overhead), so the next release may take longer than usual
 
 > **Experimental & Not Recommended Notice**: **Multi-Source Library Upload / Virtual Playlists** remains **Experimental** and may exhibit bugs, rate limits, or sync issues; the **Spotify** backend has been upgraded to the pure-Rust Pathfinder/spclient catalog + lightweight Widevine audio engine; **Apple Music Web** is marked **Not Recommended** (capped at AAC 256kbps and dependent on local Edge processes — prefer **Apple Music Native**). Please open a GitHub Issue or join QQ Group `1124966703` to report feedback.
 
