@@ -31,10 +31,13 @@ fn strip_inline_test_module(full: &str) -> &str {
         if full[line_start..abs].trim().is_empty() {
             let after = full[abs + "#[cfg(test)]".len()..].trim_start();
             if let Some(rest) = after.strip_prefix("mod ") {
-                if let Some(mod_name) = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() {
-                    if mod_name.contains("test") {
-                        return &full[..line_start];
-                    }
+                let mod_name = rest
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                let tail = rest[mod_name.len()..].trim_start();
+                if mod_name.contains("test") && tail.starts_with('{') {
+                    return &full[..line_start];
                 }
             }
         }

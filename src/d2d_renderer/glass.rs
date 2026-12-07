@@ -1,0 +1,3397 @@
+use super::*;
+
+impl D2DRenderer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_liquid_glass_button(
+        &self,
+        rect: RectF,
+        radius: f32,
+        variant: GlassBtnVariant,
+        hovered: bool,
+        pressed: bool,
+        mouse_pos: (f32, f32),
+        reduce_transparency: bool,
+    ) {
+        self.draw_liquid_glass_button_impl(
+            rect,
+            radius,
+            variant,
+            hovered,
+            pressed,
+            mouse_pos,
+            reduce_transparency,
+            true,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::d2d_renderer) fn draw_liquid_glass_button_impl(
+        &self,
+        rect: RectF,
+        radius: f32,
+        variant: GlassBtnVariant,
+        hovered: bool,
+        pressed: bool,
+        mouse_pos: (f32, f32),
+        reduce_transparency: bool,
+        draw_shadow: bool,
+        pre_sampled_anim: Option<(f32, f32, f32, (f32, f32))>,
+    ) {
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let (scale, hover_t, press_t, caustic_pt) = if reduce_transparency {
+            let sc = if pressed && hovered {
+                0.96
+            } else if hovered {
+                1.015
+            } else {
+                1.0
+            };
+            (sc, if hovered { 1.0 } else { 0.0 }, if pressed && hovered { 1.0 } else { 0.0 }, mouse_pos)
+        } else {
+            pre_sampled_anim.unwrap_or_else(|| self.sample_glass_anim(rect, hovered, pressed, mouse_pos))
+        };
+        let dx = rect.w * (scale - 1.0) * 0.5;
+        let dy = rect.h * (scale - 1.0) * 0.5;
+        let r = RectF::new(
+            rect.x - dx,
+            rect.y - dy,
+            (rect.w + dx * 2.0).max(2.0),
+            (rect.h + dy * 2.0).max(2.0),
+        );
+        let rad = (radius * scale).min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+
+        if reduce_transparency {
+            let is_down = pressed && hovered;
+            let (flat, rim_a) = match variant {
+                GlassBtnVariant::ProminentLight => (
+                    if is_down {
+                        Color::rgb(224, 226, 234)
+                    } else if hovered {
+                        Color::rgb(252, 252, 255)
+                    } else {
+                        Color::rgb(242, 242, 247)
+                    },
+                    if hovered { 0.24 } else { 0.12 },
+                ),
+                GlassBtnVariant::Tinted(t) => (
+                    if is_down {
+                        t.lerp(Color::rgb(0, 0, 0), 0.14).with_alpha(0.95)
+                    } else if hovered {
+                        t.lerp(Color::rgb(255, 255, 255), 0.14).with_alpha(0.96)
+                    } else {
+                        t.with_alpha(0.92)
+                    },
+                    if hovered { 0.24 } else { 0.14 },
+                ),
+                GlassBtnVariant::Regular => (
+                    if is_down {
+                        Color::rgb(32, 32, 38)
+                    } else if hovered {
+                        Color::rgb(54, 54, 64)
+                    } else {
+                        Color::rgb(40, 40, 47)
+                    },
+                    if hovered { 0.18 } else { 0.09 },
+                ),
+                GlassBtnVariant::Subtle => (
+                    if is_down {
+                        Color::rgb(28, 28, 34)
+                    } else if hovered {
+                        Color::rgb(46, 46, 56)
+                    } else {
+                        Color::rgb(33, 33, 40)
+                    },
+                    if hovered { 0.15 } else { 0.06 },
+                ),
+            };
+            self.fill_rounded_rect(r, rad, flat);
+            self.stroke_rounded_rect(r, rad, Color::rgba(255, 255, 255, rim_a), 1.0);
+            return;
+        }
+
+        // 1. Exterior-only contact + ambient shadow (strictly clipped OUTSIDE `r` so shadow pixels
+        //    NEVER bleed black tint behind translucent Liquid Glass buttons!)
+        if draw_shadow {
+            let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
+            if sh_s > 0.01 {
+                let sh_close = (0.14 + hover_t * 0.08 - press_t * 0.05).clamp(0.06, 0.24) * sh_s;
+                let sh_far = (0.06 + hover_t * 0.04 - press_t * 0.02).clamp(0.02, 0.12) * sh_s;
+                let sh_dy = (1.5 + hover_t * 0.9 - press_t * 0.5) * (0.45 + 0.55 * sh_s);
+                self.draw_exterior_glass_shadow(r, rad, sh_close, sh_far, sh_dy);
+            }
+        }
+
+        // 2. Crystal-Clear iPadOS 26 Translucent Optical Body (neutral luminous crystal sheen —
+        //    zero dark/black base fill — unified across sidebar, detail actions, and floating controls;
+        //    smoothly intensifies into frosted body when `glass_refraction_blend < 1.0`!)
+        let frost_t = (1.0 - self.glass_refraction_blend).clamp(0.0, 1.0);
+        let (c_top, c_bot, rim_op, dark_sep) = match variant {
+            GlassBtnVariant::ProminentLight => {
+                let boost = hover_t * 0.04;
+                (
+                    Color::rgba(255, 255, 255, (0.94 + boost).min(0.99)),
+                    Color::rgba(238, 240, 246, (0.89 + boost).min(0.96)),
+                    1.25,
+                    0.18,
+                )
+            }
+            GlassBtnVariant::Tinted(tint) => {
+                let h_add = hover_t * 0.10 + frost_t * 0.14;
+                let top_c = tint
+                    .lerp(Color::rgb(255, 255, 255), 0.10 + hover_t * 0.10)
+                    .with_alpha((0.58 + h_add).min(0.88));
+                let bot_c = tint
+                    .lerp(Color::rgb(10, 10, 14), 0.10)
+                    .with_alpha((0.66 + h_add).min(0.92));
+                (top_c, bot_c, 1.05, 0.24)
+            }
+            GlassBtnVariant::Regular => {
+                let clear_top = Color::rgba(255, 255, 255, (0.14 + hover_t * 0.09).min(0.32));
+                let clear_bot = Color::rgba(255, 255, 255, (0.07 + hover_t * 0.07).min(0.24));
+                if frost_t > 0.005 {
+                    let frost_top = Color::rgba(56, 58, 68, (0.58 + hover_t * 0.10).min(0.80));
+                    let frost_bot = Color::rgba(40, 42, 50, (0.64 + hover_t * 0.10).min(0.84));
+                    (
+                        clear_top.lerp(frost_top, frost_t),
+                        clear_bot.lerp(frost_bot, frost_t),
+                        1.04,
+                        0.12 + frost_t * 0.12,
+                    )
+                } else {
+                    (clear_top, clear_bot, 1.04, 0.12)
+                }
+            }
+            GlassBtnVariant::Subtle => {
+                let clear_top = Color::rgba(255, 255, 255, (0.08 + hover_t * 0.09).min(0.24));
+                let clear_bot = Color::rgba(255, 255, 255, (0.035 + hover_t * 0.065).min(0.18));
+                if frost_t > 0.005 {
+                    let frost_top = Color::rgba(50, 52, 62, (0.50 + hover_t * 0.10).min(0.74));
+                    let frost_bot = Color::rgba(36, 38, 46, (0.56 + hover_t * 0.10).min(0.78));
+                    (
+                        clear_top.lerp(frost_top, frost_t),
+                        clear_bot.lerp(frost_bot, frost_t),
+                        0.80 + hover_t * 0.24,
+                        0.10 + frost_t * 0.12,
+                    )
+                } else {
+                    (clear_top, clear_bot, 0.80 + hover_t * 0.24, 0.10)
+                }
+            }
+        };
+
+        self.fill_linear_gradient_rect(r, rad, r.x, r.y, r.x, r.bottom(), c_top, c_bot);
+
+        // 3. Smooth Cursor-Tracking Luminous Optical Caustic Glow (cached unit-alpha brush!)
+        let near_box = r.inset(-40.0, -28.0);
+        if near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02 {
+            let caustic_a = (0.055 + hover_t * 0.16 + press_t * 0.06).clamp(0.0, 0.28);
+            if caustic_a > 0.01 {
+                if let Some(ref cb) = self.glass_caustic_brush {
+                    let rad_glow = r.w.max(r.h) * 1.05 + 12.0;
+                    unsafe {
+                        cb.SetCenter(pt2(caustic_pt.0, caustic_pt.1));
+                        cb.SetRadiusX(rad_glow);
+                        cb.SetRadiusY(rad_glow);
+                        cb.SetOpacity(caustic_a);
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(r),
+                            radiusX: rad,
+                            radiusY: rad,
+                        };
+                        self.dc.FillRoundedRectangle(&rr, cb);
+                    }
+                }
+            }
+        }
+
+        // 4. Strictly VERTICAL Top & Bottom iPadOS 26 Specular Rim Highlights (cached brushes!)
+        self.draw_vertical_glass_rim(r, rad, hover_t, rim_op, dark_sep);
+    }
+
+    /// Standalone Floating Liquid Glass Button (Top Bar controls & Lyrics controls):
+    /// renders via the single-pass native D3D11 HLSL Liquid Glass engine (SDF softMax normals,
+    /// one-sided edge capture, RGB chromatic dispersion, press-squash lens, real-backdrop rim
+    /// reflection, dual-arc specular highlights, adaptive contrast hairline, hover caustic &
+    /// exterior drop shadow), falling back transparently to the D2D displacement pipeline if
+    /// D3D11 shader compilation is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_liquid_glass_floating_button(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        variant: GlassBtnVariant,
+        hovered: bool,
+        pressed: bool,
+        mouse_pos: (f32, f32),
+        reduce_transparency: bool,
+    ) {
+        let mut used_live_backdrop = false;
+        let mut anim_sample = None;
+        if !reduce_transparency && self.glass_refraction_blend > 0.01 && rect.w > 2.0 && rect.h > 2.0
+        {
+            let anim = self.sample_glass_anim(rect, hovered, pressed, mouse_pos);
+            let (scale, hover_t, press_t, caustic_pt) = anim;
+            anim_sample = Some(anim);
+            let dx = rect.w * (scale - 1.0) * 0.5;
+            let dy = rect.h * (scale - 1.0) * 0.5;
+            let r = RectF::new(
+                rect.x - dx,
+                rect.y - dy,
+                (rect.w + dx * 2.0).max(2.0),
+                (rect.h + dy * 2.0).max(2.0),
+            );
+            let rad = (radius * scale).min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+
+            if self.liquid_glass_gpu.is_some() {
+                let s = self.dpi_scale.max(1.0);
+                let (tint, rim_mul, is_prominent) = match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        Color::rgba(248, 249, 253, (0.93 + hover_t * 0.04).min(0.98)),
+                        1.15,
+                        true,
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        t.lerp(Color::rgb(255, 255, 255), 0.06 + hover_t * 0.08)
+                            .with_alpha((0.58 + hover_t * 0.10).min(0.84)),
+                        1.08,
+                        false,
+                    ),
+                    GlassBtnVariant::Regular => (
+                        Color::rgba(18, 20, 26, (0.20 + hover_t * 0.07).min(0.45)),
+                        1.05,
+                        false,
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        Color::rgba(18, 20, 26, (0.15 + hover_t * 0.06).min(0.38)),
+                        0.92,
+                        false,
+                    ),
+                };
+                let near_box = r.inset(-40.0, -28.0);
+                let caustic_strength = if near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02
+                {
+                    (0.055 + hover_t * 0.16 + press_t * 0.07).clamp(0.0, 0.30)
+                } else {
+                    0.0
+                };
+                let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
+                let params = GlassSurfaceParams {
+                    rect_px: RectF::new(r.x * s, r.y * s, (r.w * s).max(2.0), (r.h * s).max(2.0)),
+                    radius_px: rad * s,
+                    dpr: s,
+                    sigma_dip: 14.0,
+                    tint,
+                    rim_mul,
+                    refraction_blend: self.glass_refraction_blend.clamp(0.0, 1.0),
+                    hover_t,
+                    press_t,
+                    caustic_px: (caustic_pt.0 * s, caustic_pt.1 * s),
+                    caustic_strength,
+                    shadow_close_a: (0.20 + hover_t * 0.08 - press_t * 0.06).clamp(0.10, 0.30)
+                        * sh_s,
+                    shadow_far_a: (0.10 + hover_t * 0.04 - press_t * 0.03).clamp(0.05, 0.16) * sh_s,
+                    shadow_dy_dip: ((1.7 + hover_t * 0.8 - press_t * 0.5) * (0.45 + 0.55 * sh_s))
+                        .max(0.3),
+                    is_button: true,
+                    is_prominent_light: is_prominent,
+                    solid_bg: None,
+                    blur_boost: 0.0,
+                    tuning: self.glass_tuning,
+                };
+                if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
+                    if !is_prominent {
+                        self.record_live_glass_rect(r);
+                    }
+                    return;
+                }
+            }
+
+            used_live_backdrop = self.draw_liquid_glass_backdrop_only(r, rad, 14.0, 1.0, false);
+            if used_live_backdrop {
+                let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
+                let sc = (0.18 + hover_t * 0.08 - press_t * 0.06).clamp(0.10, 0.28) * sh_s;
+                let sf = (0.09 + hover_t * 0.04 - press_t * 0.03).clamp(0.05, 0.14) * sh_s;
+                let sh_dy = (1.6 + hover_t * 0.8 - press_t * 0.5) * (0.45 + 0.55 * sh_s);
+                self.draw_exterior_glass_shadow(r, rad, sc, sf, sh_dy);
+                if !matches!(variant, GlassBtnVariant::ProminentLight) {
+                    self.record_live_glass_rect(r);
+                }
+            }
+        }
+        self.draw_liquid_glass_button_impl(
+            rect,
+            radius,
+            variant,
+            hovered,
+            pressed,
+            mouse_pos,
+            reduce_transparency,
+            !used_live_backdrop,
+            anim_sample,
+        );
+    }
+
+    /// Apple / Liquid Glass 10-spoke progressive luminance spinner + subtle sweeping orbital arc
+    /// for track/album covers and bottom MiniPlayer buffering state!
+    pub fn draw_loading_spinner(&self, cx: f32, cy: f32, radius: f32, phase: f32, tint: Color) {
+        if radius <= 2.0 {
+            return;
+        }
+        // Subtle outer orbital ring + sweeping arc
+        self.stroke_circle(cx, cy, radius, tint.with_alpha(0.14), (radius * 0.14).clamp(1.1, 2.2));
+
+        let spokes = 10usize;
+        let r_in = radius * 0.44;
+        let r_out = radius * 0.88;
+        let sw = (radius * 0.17).clamp(1.4, 2.6);
+        let head = phase.rem_euclid(1.0) * (spokes as f32);
+
+        for i in 0..spokes {
+            let dist = (head - (i as f32)).rem_euclid(spokes as f32);
+            let trail = (1.0 - dist / (spokes as f32)).powf(1.85);
+            let alpha = (0.14 + 0.86 * trail) * tint.a;
+            let ang = -PI * 0.5 + (i as f32 / spokes as f32) * 2.0 * PI;
+            let (sa, ca) = ang.sin_cos();
+            self.draw_line(
+                cx + r_in * ca,
+                cy + r_in * sa,
+                cx + r_out * ca,
+                cy + r_out * sa,
+                tint.with_alpha(alpha),
+                sw,
+            );
+        }
+    }
+
+    pub fn set_glass_snapshot_x_rois(
+        &mut self,
+        top_spans_dip: [(f32, f32); 2],
+        top_span_count: u8,
+        bot_span_dip: Option<(f32, f32)>,
+    ) {
+        let s = self.dpi_scale.max(1.0);
+        let merge_gap_px = (32.0 * s).ceil() as u32;
+        let to_px_span = |a: f32, b: f32| -> Option<(u32, u32)> {
+            let l = ((a * s).floor() as i32).clamp(0, self.width_px as i32) as u32;
+            let r = ((b * s).ceil() as i32).clamp(0, self.width_px as i32) as u32;
+            if r > l + 1 {
+                Some((l, r))
+            } else {
+                None
+            }
+        };
+
+        let mut spans = [(0u32, 0u32); 2];
+        let mut cnt = 0u8;
+        let max_in = (top_span_count as usize).min(2);
+        for &(a, b) in &top_spans_dip[..max_in] {
+            if let Some(sp) = to_px_span(a, b) {
+                spans[cnt as usize] = sp;
+                cnt += 1;
+            }
+        }
+        if cnt == 2 {
+            if spans[0].0 > spans[1].0 {
+                spans.swap(0, 1);
+            }
+            if spans[0].1.saturating_add(merge_gap_px) >= spans[1].0 {
+                spans[0] = (spans[0].0, spans[0].1.max(spans[1].1));
+                spans[1] = (0, 0);
+                cnt = 1;
+            }
+        }
+        self.glass_top_x_spans_px = spans;
+        self.glass_top_x_span_count = cnt;
+        self.glass_bot_x_span_px = bot_span_dip.and_then(|(a, b)| to_px_span(a, b));
+    }
+
+    pub(in crate::d2d_renderer) fn ensure_glass_batch_bounded_top(&mut self, force_reattach: bool) {
+        let (Some(ref blurred_top), Some(ref bg_scale)) =
+            (&self.glass_top_blurred, &self.glass_bg_scale_effect)
+        else {
+            return;
+        };
+        if self.glass_top_half_w == 0 || self.glass_top_half_h == 0 || self.glass_top_snap_h == 0 {
+            return;
+        }
+        let cur_key = (
+            blurred_top.as_raw() as usize,
+            self.width_px,
+            self.glass_top_snap_h,
+            self.glass_top_half_w,
+            self.glass_top_half_h,
+        );
+        if !force_reattach
+            && self.glass_batch_top_key == Some(cur_key)
+            && self.glass_batch_bounded_top.is_some()
+        {
+            return;
+        }
+        unsafe {
+            if self.glass_batch_top_key == Some(cur_key) && self.glass_batch_bounded_top.is_some() {
+                bg_scale.SetInput(0, blurred_top, true);
+                if let (Some(ref brd), Ok(scaled_img)) =
+                    (&self.glass_border_effect, bg_scale.GetOutput())
+                {
+                    brd.SetInput(0, &scaled_img, true);
+                }
+                return;
+            }
+            let sx = (self.width_px as f32) / (self.glass_top_half_w as f32);
+            let sy = (self.glass_top_snap_h as f32) / (self.glass_top_half_h as f32);
+            let up_xf = Matrix3x2 {
+                M11: sx,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sy,
+                M31: 0.0,
+                M32: 0.0,
+            };
+            bg_scale.SetInput(0, blurred_top, true);
+            let xf_b = mat3x2_bytes(up_xf);
+            let _ = bg_scale.SetValue(
+                D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                &xf_b,
+            );
+            self.bump_stat(|st| st.glass_effect_rebinds += 1);
+            let Ok(scaled_img) = bg_scale.GetOutput() else {
+                self.glass_batch_bounded_top = None;
+                self.glass_batch_top_key = None;
+                return;
+            };
+            let bounded: ID2D1Image = if let Some(ref brd) = self.glass_border_effect {
+                brd.SetInput(0, &scaled_img, true);
+                self.bump_stat(|st| st.glass_effect_rebinds += 1);
+                brd.GetOutput().unwrap_or(scaled_img)
+            } else {
+                scaled_img
+            };
+            self.glass_batch_bounded_top = Some(bounded);
+            self.glass_batch_top_key = Some(cur_key);
+        }
+    }
+
+    pub(in crate::d2d_renderer) fn ensure_glass_batch_bounded_bot(&mut self, force_reattach: bool) {
+        let (Some(ref blurred_bot), Some(ref bg_scale)) =
+            (&self.glass_bot_blurred, &self.glass_bot_bg_scale_effect)
+        else {
+            return;
+        };
+        if self.glass_bot_half_w == 0 || self.glass_bot_half_h == 0 || self.glass_bot_snap_h == 0 {
+            return;
+        }
+        let cur_key = (
+            blurred_bot.as_raw() as usize,
+            self.width_px,
+            self.glass_bot_snap_h,
+            self.glass_copy_bot_px,
+            self.glass_bot_half_w,
+            self.glass_bot_half_h,
+        );
+        if !force_reattach
+            && self.glass_batch_bot_key == Some(cur_key)
+            && self.glass_batch_bounded_bot.is_some()
+        {
+            return;
+        }
+        unsafe {
+            if self.glass_batch_bot_key == Some(cur_key) && self.glass_batch_bounded_bot.is_some() {
+                bg_scale.SetInput(0, blurred_bot, true);
+                if let (Some(ref brd), Ok(scaled_img)) =
+                    (&self.glass_bot_border_effect, bg_scale.GetOutput())
+                {
+                    brd.SetInput(0, &scaled_img, true);
+                }
+                return;
+            }
+            let sx = (self.width_px as f32) / (self.glass_bot_half_w as f32);
+            let sy = (self.glass_bot_snap_h as f32) / (self.glass_bot_half_h as f32);
+            // Maps strip-local [0..half_w, 0..half_bot_h] directly into exact screen pixels
+            // [0..width_px, copy_bot_px..height_px] before CLAMP border so displacement coords match 1:1!
+            let up_xf = Matrix3x2 {
+                M11: sx,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sy,
+                M31: 0.0,
+                M32: self.glass_copy_bot_px as f32,
+            };
+            bg_scale.SetInput(0, blurred_bot, true);
+            let xf_b = mat3x2_bytes(up_xf);
+            let _ = bg_scale.SetValue(
+                D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                &xf_b,
+            );
+            self.bump_stat(|st| st.glass_effect_rebinds += 1);
+            let Ok(scaled_img) = bg_scale.GetOutput() else {
+                self.glass_batch_bounded_bot = None;
+                self.glass_batch_bot_key = None;
+                return;
+            };
+            let bounded: ID2D1Image = if let Some(ref brd) = self.glass_bot_border_effect {
+                brd.SetInput(0, &scaled_img, true);
+                self.bump_stat(|st| st.glass_effect_rebinds += 1);
+                brd.GetOutput().unwrap_or(scaled_img)
+            } else {
+                scaled_img
+            };
+            self.glass_batch_bounded_bot = Some(bounded);
+            self.glass_batch_bot_key = Some(cur_key);
+        }
+    }
+
+    pub(in crate::d2d_renderer) fn ensure_glass_batch_bounded_bg(&mut self, force_reattach: bool) {
+        let (Some(ref blurred_snap), Some(ref bg_scale)) =
+            (&self.glass_blurred_snapshot, &self.glass_bg_scale_effect)
+        else {
+            return;
+        };
+        if self.glass_half_w == 0 || self.glass_half_h == 0 {
+            return;
+        }
+        let cur_key = (
+            blurred_snap.as_raw() as usize,
+            self.width_px,
+            self.height_px,
+            self.glass_half_w,
+            self.glass_half_h,
+        );
+        if !force_reattach
+            && self.glass_batch_bg_key == Some(cur_key)
+            && self.glass_batch_bounded_bg.is_some()
+        {
+            return;
+        }
+        unsafe {
+            if self.glass_batch_bg_key == Some(cur_key) && self.glass_batch_bounded_bg.is_some() {
+                bg_scale.SetInput(0, blurred_snap, true);
+                if let (Some(ref brd), Ok(scaled_img)) =
+                    (&self.glass_border_effect, bg_scale.GetOutput())
+                {
+                    brd.SetInput(0, &scaled_img, true);
+                }
+                return;
+            }
+            let sx_snap = (self.width_px as f32) / (self.glass_half_w as f32);
+            let sy_snap = (self.height_px as f32) / (self.glass_half_h as f32);
+            let up_xf = Matrix3x2 {
+                M11: sx_snap,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sy_snap,
+                M31: 0.0,
+                M32: 0.0,
+            };
+            bg_scale.SetInput(0, blurred_snap, true);
+            let xf_b = mat3x2_bytes(up_xf);
+            let _ = bg_scale.SetValue(
+                D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                &xf_b,
+            );
+            self.bump_stat(|st| st.glass_effect_rebinds += 1);
+            let Ok(scaled_img) = bg_scale.GetOutput() else {
+                self.glass_batch_bounded_bg = None;
+                self.glass_batch_bg_key = None;
+                return;
+            };
+            let bounded: ID2D1Image = if let Some(ref brd) = self.glass_border_effect {
+                brd.SetInput(0, &scaled_img, true);
+                self.bump_stat(|st| st.glass_effect_rebinds += 1);
+                brd.GetOutput().unwrap_or(scaled_img)
+            } else {
+                scaled_img
+            };
+            self.glass_batch_bounded_bg = Some(bounded);
+            self.glass_batch_bg_key = Some(cur_key);
+        }
+    }
+
+    /// Captures ONLY the floating Liquid Glass horizontal ROI strips (`top_dip` + `bottom_dip`) ONCE per frame
+    /// into strip-sized half-resolution offscreen targets (`W × top_px` + `W × bot_px` -> 5x VRAM reduction!)
+    /// and executes ONE batched crystal-clear `GaussianBlur` + `1.26x` vibrancy pass strictly over dirty ROIs.
+    pub fn begin_glass_backdrop_snapshot(&mut self, reduce_transparency: bool) {
+        self.begin_glass_backdrop_snapshot_strips(reduce_transparency, 118.0, 144.0);
+    }
+
+    pub fn begin_glass_backdrop_snapshot_strips(
+        &mut self,
+        reduce_transparency: bool,
+        top_dip: f32,
+        bottom_dip: f32,
+    ) {
+        self.glass_top_x_spans_px = [(0, 0); 2];
+        self.glass_top_x_span_count = 0;
+        self.glass_bot_x_span_px = None;
+        self.begin_glass_backdrop_snapshot_strips_ex(
+            reduce_transparency,
+            top_dip,
+            bottom_dip,
+            None,
+            BACKDROP_DIRTY_ALL,
+        );
+    }
+
+    pub fn begin_glass_backdrop_snapshot_strips_ex(
+        &mut self,
+        reduce_transparency: bool,
+        top_dip: f32,
+        bottom_dip: f32,
+        top_bar_solid_bg: Option<Color>,
+        backdrop_dirty_mask: u32,
+    ) {
+        self.glass_snapshot_active = false;
+        self.glass_snapshot_strip_mode = false;
+        self.glass_gpu_snapshot_ready = false;
+        self.glass_strip_top_px = 0;
+        self.glass_strip_bot_px = 0;
+        self.glass_top_solid_bg = None;
+        self.glass_effect_cursor = 0;
+        self.glass_effect_overflow_used = false;
+        if reduce_transparency
+            || self.glass_refraction_blend <= 0.01
+            || (self.blur_effect.is_none() && self.liquid_glass_gpu.is_none())
+            || self.width_px < 4
+            || self.height_px < 4
+        {
+            self.invalidate_glass_snapshot_cache();
+            return;
+        }
+        let Some(active_tgt) = self.active_draw_target().cloned() else {
+            return;
+        };
+        let use_gpu_glass = self.liquid_glass_gpu.is_some() && !self.in_lyrics_transition_sheet;
+        let half_w = (self.width_px / 2).max(32);
+        let half_h = (self.height_px / 2).max(32);
+        let s = self.dpi_scale.max(1.0);
+        let dpi_q = (s * 100.0).round() as u32;
+        let pad_px = ((if use_gpu_glass { 28.0 } else { 24.0 }) * s).ceil() as u32;
+        let blur_margin_half = (6.0 * s).ceil();
+        let raw_top_px = ((top_dip.max(0.0) * s).ceil() as u32).min(self.height_px);
+        let raw_bot_h = ((bottom_dip.max(0.0) * s).ceil() as u32).min(self.height_px);
+        let raw_bot_px = self.height_px.saturating_sub(raw_bot_h);
+        if raw_top_px == 0 && raw_bot_h == 0 {
+            return;
+        }
+        let copy_top_px = if raw_top_px > 0 {
+            ((raw_top_px + pad_px + 1) & !1).min(self.height_px).max(2)
+        } else {
+            0
+        };
+        let copy_bot_px = if raw_bot_h > 0 {
+            raw_bot_px.saturating_sub(pad_px) & !1
+        } else {
+            self.height_px
+        };
+        let bot_copy_h = self.height_px.saturating_sub(copy_bot_px);
+        let use_strips = if raw_top_px > 0 && raw_bot_h > 0 {
+            copy_top_px + 32 < copy_bot_px
+        } else if raw_top_px > 0 {
+            copy_top_px + 32 < self.height_px
+        } else {
+            copy_bot_px > 32
+        };
+
+        self.glass_top_solid_bg = if use_strips && raw_top_px > 0 {
+            top_bar_solid_bg
+        } else {
+            None
+        };
+
+        let global_mismatch = !use_strips
+            || self.glass_cache_w_px != self.width_px
+            || self.glass_cache_h_px != self.height_px
+            || self.glass_cache_dpi_q != dpi_q
+            || self.glass_cache_lyrics_sheet != self.in_lyrics_transition_sheet;
+        if global_mismatch {
+            self.glass_cache_valid_top = false;
+            self.glass_cache_valid_bot = false;
+        }
+
+        let top_half_h = ((copy_top_px + 1) / 2).max(16);
+        let bot_half_h = ((bot_copy_h + 1) / 2).max(16);
+
+        if use_strips {
+            if use_gpu_glass {
+                if let Some(ref mut gpu) = self.liquid_glass_gpu {
+                    gpu.release_full_window_surface();
+                    if !gpu.has_slot(GlassBackdropSlot::TopStrip)
+                        || self.glass_gpu_top_w != self.width_px
+                        || self.glass_gpu_top_h != copy_top_px
+                    {
+                        self.glass_cache_valid_top = false;
+                    }
+                    if !gpu.has_slot(GlassBackdropSlot::BottomStrip)
+                        || self.glass_gpu_bot_w != self.width_px
+                        || self.glass_gpu_bot_h != bot_copy_h
+                    {
+                        self.glass_cache_valid_bot = false;
+                    }
+                }
+            } else {
+                // Release any stale full-window snapshot textures so strip mode stays at ~2.7 MB VRAM!
+                if self.glass_frame_snapshot.is_some()
+                    || self.glass_blurred_snapshot.is_some()
+                {
+                    self.glass_batch_bounded_bg = None;
+                    self.glass_batch_bg_key = None;
+                    self.glass_frame_snapshot = None;
+                    self.glass_snap_w = 0;
+                    self.glass_snap_h = 0;
+                    self.glass_blurred_snapshot = None;
+                    self.glass_half_w = 0;
+                    self.glass_half_h = 0;
+                    self.gpu_staging_dirty = true;
+                }
+                if self.glass_top_snap.is_none()
+                    || self.glass_top_blurred.is_none()
+                    || self.glass_top_snap_w != self.width_px
+                    || self.glass_top_snap_h != copy_top_px
+                    || self.glass_top_half_w != half_w
+                    || self.glass_top_half_h != top_half_h
+                {
+                    self.glass_cache_valid_top = false;
+                }
+                if self.glass_bot_snap.is_none()
+                    || self.glass_bot_blurred.is_none()
+                    || self.glass_bot_snap_w != self.width_px
+                    || self.glass_bot_snap_h != bot_copy_h
+                    || self.glass_bot_half_w != half_w
+                    || self.glass_bot_half_h != bot_half_h
+                {
+                    self.glass_cache_valid_bot = false;
+                }
+            }
+        }
+
+        let top_geom_match = self.glass_cache_top_px == raw_top_px
+            && self.glass_cache_top_x_span_count == self.glass_top_x_span_count
+            && self.glass_cache_top_x_spans_px == self.glass_top_x_spans_px;
+        let bot_geom_match = self.glass_cache_bot_px == raw_bot_px
+            && self.glass_cache_bot_x_span_px == self.glass_bot_x_span_px;
+
+        if (backdrop_dirty_mask & BACKDROP_DIRTY_TOP) != 0 {
+            self.glass_cache_valid_top = false;
+        }
+        if (backdrop_dirty_mask & BACKDROP_DIRTY_BOTTOM) != 0 {
+            self.glass_cache_valid_bot = false;
+        }
+
+        let need_top_gpu = use_strips && raw_top_px > 0 && self.glass_top_solid_bg.is_none();
+        let need_bot_gpu = use_strips && raw_bot_h > 0;
+        let top_cache_hit = need_top_gpu
+            && self.glass_cache_valid_top
+            && top_geom_match
+            && (backdrop_dirty_mask & BACKDROP_DIRTY_TOP) == 0;
+        let bot_cache_hit = need_bot_gpu
+            && self.glass_cache_valid_bot
+            && bot_geom_match
+            && (backdrop_dirty_mask & BACKDROP_DIRTY_BOTTOM) == 0;
+        if top_cache_hit {
+            self.bump_stat(|st| st.glass_snapshot_cache_hits += 1);
+        }
+        if bot_cache_hit {
+            self.bump_stat(|st| st.glass_snapshot_cache_hits += 1);
+        }
+
+        let draw_top = need_top_gpu && !top_cache_hit;
+        let draw_bot = need_bot_gpu && !bot_cache_hit;
+        let draw_full = !use_strips;
+
+        if !draw_top && !draw_bot && !draw_full {
+            self.glass_strip_top_px = if raw_top_px > 0 { raw_top_px } else { 0 };
+            self.glass_strip_bot_px = if raw_bot_h > 0 { raw_bot_px } else { self.height_px };
+            self.glass_copy_top_px = copy_top_px;
+            self.glass_copy_bot_px = copy_bot_px;
+            self.glass_snapshot_strip_mode = true;
+            self.glass_snapshot_active =
+                self.glass_top_solid_bg.is_some() || top_cache_hit || bot_cache_hit;
+            if use_gpu_glass {
+                self.glass_gpu_snapshot_ready = self.glass_snapshot_active;
+            } else {
+                if top_cache_hit {
+                    self.ensure_glass_batch_bounded_top(false);
+                }
+                if bot_cache_hit {
+                    self.ensure_glass_batch_bounded_bot(false);
+                }
+            }
+            return;
+        }
+
+        // Fast native D3D11 mip-pyramid capture path (1 single flush, zero D2D SetTarget switches!)
+        if use_gpu_glass {
+            self.flush_dc();
+            self.glass_local_fallback_pending_flush.set(false);
+            self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+
+            let mut gpu_ok = true;
+            let mut did_pyramid = false;
+            if let Some(ref mut gpu) = self.liquid_glass_gpu {
+                if use_strips {
+                    if draw_top {
+                        if gpu.capture_and_build_pyramid(
+                            GlassBackdropSlot::TopStrip,
+                            &active_tgt,
+                            0,
+                            0,
+                            self.width_px,
+                            copy_top_px,
+                        ) {
+                            did_pyramid = true;
+                        } else {
+                            gpu_ok = false;
+                        }
+                    }
+                    if gpu_ok && draw_bot {
+                        if gpu.capture_and_build_pyramid(
+                            GlassBackdropSlot::BottomStrip,
+                            &active_tgt,
+                            0,
+                            copy_bot_px,
+                            self.width_px,
+                            bot_copy_h,
+                        ) {
+                            did_pyramid = true;
+                        } else {
+                            gpu_ok = false;
+                        }
+                    }
+                } else if gpu.capture_and_build_pyramid(
+                    GlassBackdropSlot::FullWindow,
+                    &active_tgt,
+                    0,
+                    0,
+                    self.width_px,
+                    self.height_px,
+                ) {
+                    did_pyramid = true;
+                } else {
+                    gpu_ok = false;
+                }
+            } else {
+                gpu_ok = false;
+            }
+
+            if gpu_ok && did_pyramid {
+                self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+                self.glass_snapshot_write_gen = self.glass_snapshot_write_gen.wrapping_add(1);
+                self.glass_strip_top_px = if raw_top_px > 0 { raw_top_px } else { 0 };
+                self.glass_strip_bot_px = if raw_bot_h > 0 { raw_bot_px } else { self.height_px };
+                self.glass_copy_top_px = copy_top_px;
+                self.glass_copy_bot_px = copy_bot_px;
+                self.glass_cache_w_px = self.width_px;
+                self.glass_cache_h_px = self.height_px;
+                self.glass_cache_dpi_q = dpi_q;
+                self.glass_cache_lyrics_sheet = self.in_lyrics_transition_sheet;
+                if use_strips {
+                    if draw_top {
+                        self.glass_cache_valid_top = true;
+                        self.glass_gpu_top_w = self.width_px;
+                        self.glass_gpu_top_h = copy_top_px;
+                        self.glass_cache_top_px = raw_top_px;
+                        self.glass_cache_top_x_spans_px = self.glass_top_x_spans_px;
+                        self.glass_cache_top_x_span_count = self.glass_top_x_span_count;
+                    }
+                    if draw_bot {
+                        self.glass_cache_valid_bot = true;
+                        self.glass_gpu_bot_w = self.width_px;
+                        self.glass_gpu_bot_h = bot_copy_h;
+                        self.glass_cache_bot_px = raw_bot_px;
+                        self.glass_cache_bot_x_span_px = self.glass_bot_x_span_px;
+                    }
+                }
+                self.glass_snapshot_strip_mode = use_strips;
+                self.glass_gpu_snapshot_ready = true;
+                self.glass_snapshot_active = true;
+                return;
+            }
+        }
+
+        unsafe {
+            let alpha_mode = if self.premultiplied_swapchain {
+                D2D1_ALPHA_MODE_PREMULTIPLIED
+            } else {
+                D2D1_ALPHA_MODE_IGNORE
+            };
+            let snap_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: alpha_mode,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let half_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+
+            if use_strips {
+                if draw_top
+                    && (self.glass_top_snap.is_none()
+                        || self.glass_top_snap_w != self.width_px
+                        || self.glass_top_snap_h != copy_top_px
+                        || self.glass_top_blurred.is_none()
+                        || self.glass_top_half_w != half_w
+                        || self.glass_top_half_h != top_half_h)
+                {
+                    self.glass_batch_bounded_top = None;
+                    self.glass_batch_top_key = None;
+                    let snap_sz = D2D_SIZE_U {
+                        width: self.width_px,
+                        height: copy_top_px,
+                    };
+                    let half_sz = D2D_SIZE_U {
+                        width: half_w,
+                        height: top_half_h,
+                    };
+                    if let (Ok(tsnap), Ok(thblur)) = (
+                        self.dc.CreateBitmap(snap_sz, None, 0, &snap_props),
+                        self.dc.CreateBitmap(half_sz, None, 0, &half_props),
+                    ) {
+                        self.glass_top_snap_w = self.width_px;
+                        self.glass_top_snap_h = copy_top_px;
+                        self.glass_top_half_w = half_w;
+                        self.glass_top_half_h = top_half_h;
+                        self.glass_top_snap = Some(tsnap);
+                        self.glass_top_blurred = Some(thblur);
+                        self.gpu_staging_dirty = true;
+                    }
+                }
+                if draw_bot
+                    && (self.glass_bot_snap.is_none()
+                        || self.glass_bot_snap_w != self.width_px
+                        || self.glass_bot_snap_h != bot_copy_h
+                        || self.glass_bot_blurred.is_none()
+                        || self.glass_bot_half_w != half_w
+                        || self.glass_bot_half_h != bot_half_h)
+                {
+                    self.glass_batch_bounded_bot = None;
+                    self.glass_batch_bot_key = None;
+                    let snap_sz = D2D_SIZE_U {
+                        width: self.width_px,
+                        height: bot_copy_h,
+                    };
+                    let half_sz = D2D_SIZE_U {
+                        width: half_w,
+                        height: bot_half_h,
+                    };
+                    if let (Ok(bsnap), Ok(bhblur)) = (
+                        self.dc.CreateBitmap(snap_sz, None, 0, &snap_props),
+                        self.dc.CreateBitmap(half_sz, None, 0, &half_props),
+                    ) {
+                        self.glass_bot_snap_w = self.width_px;
+                        self.glass_bot_snap_h = bot_copy_h;
+                        self.glass_bot_half_w = half_w;
+                        self.glass_bot_half_h = bot_half_h;
+                        self.glass_bot_snap = Some(bsnap);
+                        self.glass_bot_blurred = Some(bhblur);
+                        self.gpu_staging_dirty = true;
+                    }
+                }
+            } else {
+                if self.glass_frame_snapshot.is_none()
+                    || self.glass_snap_w != self.width_px
+                    || self.glass_snap_h != self.height_px
+                {
+                    if let Ok(bmp) = self.dc.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: self.width_px,
+                            height: self.height_px,
+                        },
+                        None,
+                        0,
+                        &snap_props,
+                    ) {
+                        self.glass_snap_w = self.width_px;
+                        self.glass_snap_h = self.height_px;
+                        self.glass_frame_snapshot = Some(bmp);
+                        self.gpu_staging_dirty = true;
+                    }
+                }
+                if self.glass_blurred_snapshot.is_none()
+                    || self.glass_half_w != half_w
+                    || self.glass_half_h != half_h
+                {
+                    self.invalidate_glass_snapshot_cache();
+                    let half_sz = D2D_SIZE_U {
+                        width: half_w,
+                        height: half_h,
+                    };
+                    if let Ok(hblur) = self.dc.CreateBitmap(half_sz, None, 0, &half_props) {
+                        self.glass_half_w = half_w;
+                        self.glass_half_h = half_h;
+                        self.glass_blurred_snapshot = Some(hblur);
+                        self.gpu_staging_dirty = true;
+                    }
+                }
+            }
+
+            let mut top_spans = [(0u32, self.width_px); 2];
+            let top_n: usize = if self.glass_top_x_span_count > 0 {
+                let n = (self.glass_top_x_span_count as usize).min(2);
+                top_spans[..n].copy_from_slice(&self.glass_top_x_spans_px[..n]);
+                n
+            } else {
+                1
+            };
+            let bot_span = self.glass_bot_x_span_px.unwrap_or((0, self.width_px));
+
+            self.flush_dc();
+            self.glass_local_fallback_pending_flush.set(false);
+            self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+
+            if use_strips {
+                if draw_top {
+                    let Some(ref tsnap) = self.glass_top_snap else {
+                        return;
+                    };
+                    for &(xl, xr) in &top_spans[..top_n] {
+                        let copy_l = xl.saturating_sub(pad_px) & !1;
+                        let copy_r = ((xr + pad_px + 1) & !1).min(self.width_px);
+                        if copy_r <= copy_l + 1 {
+                            continue;
+                        }
+                        let top_u = D2D_RECT_U {
+                            left: copy_l,
+                            top: 0,
+                            right: copy_r,
+                            bottom: copy_top_px,
+                        };
+                        let dst_top = D2D_POINT_2U { x: copy_l, y: 0 };
+                        if tsnap
+                            .CopyFromBitmap(Some(&dst_top), &active_tgt, Some(&top_u))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if draw_bot {
+                    let Some(ref bsnap) = self.glass_bot_snap else {
+                        return;
+                    };
+                    let (xl, xr) = bot_span;
+                    let copy_l = xl.saturating_sub(pad_px) & !1;
+                    let copy_r = ((xr + pad_px + 1) & !1).min(self.width_px);
+                    if copy_r > copy_l + 1 {
+                        let bot_u = D2D_RECT_U {
+                            left: copy_l,
+                            top: copy_bot_px,
+                            right: copy_r,
+                            bottom: self.height_px,
+                        };
+                        let dst_bot = D2D_POINT_2U { x: copy_l, y: 0 };
+                        if bsnap
+                            .CopyFromBitmap(Some(&dst_bot), &active_tgt, Some(&bot_u))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                let Some(ref snap_bmp) = self.glass_frame_snapshot else {
+                    return;
+                };
+                let src_u = D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: self.width_px,
+                    bottom: self.height_px,
+                };
+                let dst_pt = D2D_POINT_2U { x: 0, y: 0 };
+                if snap_bmp
+                    .CopyFromBitmap(Some(&dst_pt), &active_tgt, Some(&src_u))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let sx_to_half = (half_w as f32) / (self.width_px as f32);
+            let sigma_half = (3.8 * self.dpi_scale * 0.5).clamp(1.6, 5.5);
+            let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
+            let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
+            let vib_mat = mat5x4_bytes(Self::build_glass_vibrancy_matrix(1.26, 1.03, 0.012));
+
+            // Detach upstream/downstream effect inputs BEFORE binding `thblur`/`bhblur`/`blurred_snap`
+            // as render targets so D2D1/D3D11 never sees RTV/SRV aliasing.
+            if use_strips {
+                if draw_top {
+                    if let Some(ref e) = self.glass_top_downscale_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    if let Some(ref e) = self.blur_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    if let Some(ref e) = self.glass_vibrancy_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    if let Some(ref e) = self.glass_bg_scale_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                }
+                if draw_bot {
+                    if let Some(ref e) = self.glass_bot_downscale_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    if let Some(ref e) = self.glass_bot_blur_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    if let Some(ref e) = self.glass_bot_vibrancy_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    if let Some(ref e) = self.glass_bot_bg_scale_effect {
+                        e.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                }
+            } else {
+                if let Some(ref e) = self.glass_top_downscale_effect {
+                    e.SetInput(0, None::<&ID2D1Image>, true);
+                }
+                if let Some(ref e) = self.blur_effect {
+                    e.SetInput(0, None::<&ID2D1Image>, true);
+                }
+                if let Some(ref e) = self.glass_vibrancy_effect {
+                    e.SetInput(0, None::<&ID2D1Image>, true);
+                }
+                if let Some(ref e) = self.glass_bg_scale_effect {
+                    e.SetInput(0, None::<&ID2D1Image>, true);
+                }
+            }
+
+            // Suspend any active R4 dirty-rect clip before switching D2D render targets (`SetTarget`).
+            self.suspend_dirty_clip();
+
+            let mut did_blur_pass = false;
+            if use_strips {
+                // Top strip: single-pass GPU chain `tsnap (already materialized via CopyFromBitmap)
+                // -> 0.5x AffineTransform -> GaussianBlur -> ColorMatrix -> thblur` (zero intermediate RT!)
+                if draw_top {
+                    if let (Some(ref tsnap), Some(ref thblur), Some(ref down), Some(ref blur)) = (
+                        &self.glass_top_snap,
+                        &self.glass_top_blurred,
+                        &self.glass_top_downscale_effect,
+                        &self.blur_effect,
+                    ) {
+                        let sy_top = (top_half_h as f32) / (copy_top_px.max(1) as f32);
+                        let down_xf = mat3x2_bytes(Matrix3x2 {
+                            M11: sx_to_half,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: sy_top,
+                            M31: 0.0,
+                            M32: 0.0,
+                        });
+                        down.SetInput(0, tsnap, true);
+                        let _ = down.SetValue(
+                            D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                            D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                            &down_xf,
+                        );
+
+                        self.dc.SetTarget(thblur);
+                        self.dc.SetDpi(96.0, 96.0);
+                        self.dc.SetTransform(&Matrix3x2::identity());
+                        if let Ok(down_out) = down.GetOutput() {
+                            blur.SetInput(0, &down_out, true);
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                                D2D1_PROPERTY_TYPE_FLOAT,
+                                &sigma_half.to_le_bytes(),
+                            );
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                                D2D1_PROPERTY_TYPE_UINT32,
+                                &opt.to_le_bytes(),
+                            );
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                                D2D1_PROPERTY_TYPE_UINT32,
+                                &border_mode.to_le_bytes(),
+                            );
+                            let final_top = if let (Some(ref vib), Ok(b_out)) =
+                                (&self.glass_vibrancy_effect, blur.GetOutput())
+                            {
+                                vib.SetInput(0, &b_out, true);
+                                let _ = vib.SetValue(
+                                    D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                                    D2D1_PROPERTY_TYPE_BLOB,
+                                    &vib_mat,
+                                );
+                                vib.GetOutput().ok().or(Some(b_out))
+                            } else {
+                                blur.GetOutput().ok()
+                            };
+                            if let Some(img) = final_top {
+                                for &(xl, xr) in &top_spans[..top_n] {
+                                    let blur_l = ((xl as f32) * sx_to_half - blur_margin_half)
+                                        .floor()
+                                        .max(0.0);
+                                    let blur_r = ((xr as f32) * sx_to_half + blur_margin_half)
+                                        .ceil()
+                                        .min(half_w as f32);
+                                    if blur_r <= blur_l + 1.0 {
+                                        continue;
+                                    }
+                                    let top_img_rc = D2D_RECT_F {
+                                        left: blur_l,
+                                        top: 0.0,
+                                        right: blur_r,
+                                        bottom: top_half_h as f32,
+                                    };
+                                    self.dc.DrawImage(
+                                        &img,
+                                        Some(&pt2(blur_l, 0.0)),
+                                        Some(&top_img_rc),
+                                        D2D1_INTERPOLATION_MODE_LINEAR,
+                                        windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_COPY,
+                                    );
+                                }
+                                did_blur_pass = true;
+                            }
+                        }
+                    }
+                }
+
+                // Bottom strip: single-pass GPU chain `bsnap -> 0.5x AffineTransform -> GaussianBlur
+                // -> ColorMatrix -> bhblur` using independent effect instances (0 intermediate flush!).
+                if draw_bot {
+                    let shares_top_eff = self.glass_bot_blur_effect.is_none()
+                        || self.glass_bot_downscale_effect.is_none();
+                    if draw_top && shares_top_eff {
+                        self.flush_dc();
+                    }
+                    let bot_down_eff = self
+                        .glass_bot_downscale_effect
+                        .as_ref()
+                        .or(self.glass_top_downscale_effect.as_ref());
+                    let bot_blur_eff = self
+                        .glass_bot_blur_effect
+                        .as_ref()
+                        .or(self.blur_effect.as_ref());
+                    let bot_vib_eff = self
+                        .glass_bot_vibrancy_effect
+                        .as_ref()
+                        .or(self.glass_vibrancy_effect.as_ref());
+                    if let (Some(ref bsnap), Some(ref bhblur), Some(down), Some(blur)) = (
+                        &self.glass_bot_snap,
+                        &self.glass_bot_blurred,
+                        bot_down_eff,
+                        bot_blur_eff,
+                    ) {
+                        let sy_bot = (bot_half_h as f32) / (bot_copy_h.max(1) as f32);
+                        let down_xf = mat3x2_bytes(Matrix3x2 {
+                            M11: sx_to_half,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: sy_bot,
+                            M31: 0.0,
+                            M32: 0.0,
+                        });
+                        down.SetInput(0, bsnap, true);
+                        let _ = down.SetValue(
+                            D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                            D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                            &down_xf,
+                        );
+
+                        self.dc.SetTarget(bhblur);
+                        self.dc.SetDpi(96.0, 96.0);
+                        self.dc.SetTransform(&Matrix3x2::identity());
+                        if let Ok(down_out) = down.GetOutput() {
+                            blur.SetInput(0, &down_out, true);
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                                D2D1_PROPERTY_TYPE_FLOAT,
+                                &sigma_half.to_le_bytes(),
+                            );
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                                D2D1_PROPERTY_TYPE_UINT32,
+                                &opt.to_le_bytes(),
+                            );
+                            let _ = blur.SetValue(
+                                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                                D2D1_PROPERTY_TYPE_UINT32,
+                                &border_mode.to_le_bytes(),
+                            );
+                            let final_bot = if let (Some(vib), Ok(b_out)) =
+                                (bot_vib_eff, blur.GetOutput())
+                            {
+                                vib.SetInput(0, &b_out, true);
+                                let _ = vib.SetValue(
+                                    D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                                    D2D1_PROPERTY_TYPE_BLOB,
+                                    &vib_mat,
+                                );
+                                vib.GetOutput().ok().or(Some(b_out))
+                            } else {
+                                blur.GetOutput().ok()
+                            };
+                            if let Some(img) = final_bot {
+                                let (xl, xr) = bot_span;
+                                let blur_l = ((xl as f32) * sx_to_half - blur_margin_half)
+                                    .floor()
+                                    .max(0.0);
+                                let blur_r = ((xr as f32) * sx_to_half + blur_margin_half)
+                                    .ceil()
+                                    .min(half_w as f32);
+                                if blur_r > blur_l + 1.0 {
+                                    let bot_img_rc = D2D_RECT_F {
+                                        left: blur_l,
+                                        top: 0.0,
+                                        right: blur_r,
+                                        bottom: bot_half_h as f32,
+                                    };
+                                    self.dc.DrawImage(
+                                        &img,
+                                        Some(&pt2(blur_l, 0.0)),
+                                        Some(&bot_img_rc),
+                                        D2D1_INTERPOLATION_MODE_LINEAR,
+                                        windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_COPY,
+                                    );
+                                }
+                                did_blur_pass = true;
+                            }
+                        }
+                    }
+                }
+
+                if did_blur_pass {
+                    self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+                    self.glass_snapshot_write_gen = self.glass_snapshot_write_gen.wrapping_add(1);
+                    self.glass_strip_top_px = if raw_top_px > 0 { raw_top_px } else { 0 };
+                    self.glass_strip_bot_px = if raw_bot_h > 0 { raw_bot_px } else { self.height_px };
+                    self.glass_copy_top_px = copy_top_px;
+                    self.glass_copy_bot_px = copy_bot_px;
+                    self.glass_cache_w_px = self.width_px;
+                    self.glass_cache_h_px = self.height_px;
+                    self.glass_cache_dpi_q = dpi_q;
+                    self.glass_cache_lyrics_sheet = self.in_lyrics_transition_sheet;
+                    if draw_top {
+                        self.glass_cache_valid_top = true;
+                        self.glass_cache_top_px = raw_top_px;
+                        self.glass_cache_top_x_spans_px = self.glass_top_x_spans_px;
+                        self.glass_cache_top_x_span_count = self.glass_top_x_span_count;
+                    }
+                    if draw_bot {
+                        self.glass_cache_valid_bot = true;
+                        self.glass_cache_bot_px = raw_bot_px;
+                        self.glass_cache_bot_x_span_px = self.glass_bot_x_span_px;
+                    }
+                    self.glass_snapshot_strip_mode = true;
+                    self.glass_snapshot_active = true;
+                }
+            } else if let (
+                Some(ref snap_bmp),
+                Some(ref blurred_snap),
+                Some(ref down),
+                Some(ref blur),
+            ) = (
+                &self.glass_frame_snapshot,
+                &self.glass_blurred_snapshot,
+                &self.glass_top_downscale_effect,
+                &self.blur_effect,
+            ) {
+                let half_rc = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: half_w as f32,
+                    bottom: half_h as f32,
+                };
+                let sy_full = (half_h as f32) / (self.height_px.max(1) as f32);
+                let down_xf = mat3x2_bytes(Matrix3x2 {
+                    M11: sx_to_half,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: sy_full,
+                    M31: 0.0,
+                    M32: 0.0,
+                });
+                down.SetInput(0, snap_bmp, true);
+                let _ = down.SetValue(
+                    D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                    D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                    &down_xf,
+                );
+
+                self.dc.SetTarget(blurred_snap);
+                self.dc.SetDpi(96.0, 96.0);
+                self.dc.SetTransform(&Matrix3x2::identity());
+                if let Ok(down_out) = down.GetOutput() {
+                    blur.SetInput(0, &down_out, true);
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_FLOAT,
+                        &sigma_half.to_le_bytes(),
+                    );
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_UINT32,
+                        &opt.to_le_bytes(),
+                    );
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                        D2D1_PROPERTY_TYPE_UINT32,
+                        &border_mode.to_le_bytes(),
+                    );
+                    let final_blur = if let (Some(ref vib), Ok(b_out)) =
+                        (&self.glass_vibrancy_effect, blur.GetOutput())
+                    {
+                        vib.SetInput(0, &b_out, true);
+                        let _ = vib.SetValue(
+                            D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                            D2D1_PROPERTY_TYPE_BLOB,
+                            &vib_mat,
+                        );
+                        vib.GetOutput().ok().or(Some(b_out))
+                    } else {
+                        blur.GetOutput().ok()
+                    };
+                    if let Some(img) = final_blur {
+                        self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+                        self.glass_snapshot_write_gen = self.glass_snapshot_write_gen.wrapping_add(1);
+                        self.dc.DrawImage(
+                            &img,
+                            Some(&pt2(0.0, 0.0)),
+                            Some(&half_rc),
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_COPY,
+                        );
+                        self.glass_snapshot_strip_mode = false;
+                        self.glass_snapshot_active = true;
+                        did_blur_pass = true;
+                    }
+                }
+            }
+
+            // Direct2D 1.1 requires a Flush barrier between drawing into an offscreen target
+            // (`thblur`/`bhblur`/`blurred_snap`) and reading it back via an `ID2D1Effect`
+            // (`glass_bg_scale_effect -> DisplacementMap -> ImageBrush`) within the same frame.
+            // One single Flush here covers BOTH top and bottom strips with zero frame lag!
+            if did_blur_pass {
+                self.flush_dc();
+            }
+
+            // Restore active render target, DPI, transform, and any suspended R4 dirty clip
+            self.dc.SetTarget(&active_tgt);
+            let main_dpi = 96.0 * self.dpi_scale;
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+            self.resume_dirty_clip();
+        }
+
+        if self.glass_snapshot_active {
+            if self.glass_snapshot_strip_mode {
+                if need_top_gpu {
+                    self.ensure_glass_batch_bounded_top(draw_top);
+                }
+                if need_bot_gpu {
+                    self.ensure_glass_batch_bounded_bot(draw_bot);
+                }
+            } else {
+                self.ensure_glass_batch_bounded_bg(draw_full);
+            }
+        }
+    }
+
+    pub fn end_glass_backdrop_snapshot(&mut self) {
+        self.glass_snapshot_active = false;
+        self.glass_snapshot_strip_mode = false;
+        self.glass_gpu_snapshot_ready = false;
+        self.glass_strip_top_px = 0;
+        self.glass_strip_bot_px = 0;
+        self.glass_top_solid_bg = None;
+        self.glass_top_x_spans_px = [(0, 0); 2];
+        self.glass_top_x_span_count = 0;
+        self.glass_bot_x_span_px = None;
+        self.glass_effect_cursor = 0;
+        self.glass_effect_overflow_used = false;
+        unsafe {
+            if let Some(ref b) = self.glass_image_brush {
+                b.SetImage(None::<&ID2D1Image>);
+            }
+        }
+    }
+
+    /// Evaluates the C2-continuous quintic Hermite (`6u^5 - 15u^4 + 10u^3`) SDF convex glass lens
+    /// normalized displacement `(dx, dy)` in `[-1.0, 1.0]` at centered coordinates `(px, py)`.
+    #[inline]
+    pub(in crate::d2d_renderer) fn eval_sdf_glass_lens_offset(
+        px: f32,
+        py: f32,
+        bx: f32,
+        by: f32,
+        r: f32,
+        bezel_w: f32,
+        inv_bezel: f32,
+    ) -> (f32, f32) {
+        let sx = if px < 0.0 { -1.0f32 } else { 1.0f32 };
+        let sy = if py < 0.0 { -1.0f32 } else { 1.0f32 };
+        let qx = px.abs() - bx;
+        let qy = py.abs() - by;
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+
+        // Exact rounded-rect SDF (<= 0 inside, 0 on outer perimeter)
+        let sdf = ox.hypot(oy) + qx.max(qy).min(0.0) - r;
+        let d_edge = (-sdf).max(0.0);
+        if d_edge >= bezel_w {
+            return (0.0, 0.0);
+        }
+
+        let (nx, ny) = if qx > 0.0 && qy > 0.0 {
+            let len = ox.hypot(oy).max(1e-5);
+            ((ox / len) * sx, (oy / len) * sy)
+        } else {
+            // C-infinity normal transition across medial axis (qx == qy) -> zero diagonal crease
+            let diff = (qx - qy).clamp(-16.0, 16.0);
+            let wx = 1.0 / (1.0 + (-diff * 1.4).exp());
+            let wy = 1.0 - wx;
+            let gx = wx * sx;
+            let gy = wy * sy;
+            let len = gx.hypot(gy).max(1e-5);
+            (gx / len, gy / len)
+        };
+
+        let u = (1.0 - d_edge * inv_bezel).clamp(0.0, 1.0);
+        // C2 quintic smootherstep (zero 1st & 2nd derivative at core boundary -> zero seam on 4K HiDPI!)
+        let quintic = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+        let mag = quintic * (0.24 + 0.76 * u * u);
+        // Convex perimeter bends viewing rays INWARD along -normal
+        (-mag * nx, -mag * ny)
+    }
+
+    /// Generates an IEEE-754 16-bit float (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `[R=dx, G=dy, B=0.5, A=1.0]`)
+    /// SDF convex glass lens displacement map with zero 8-bit staircase banding even on 4K 200% HiDPI!
+    pub fn generate_liquid_glass_sdf_displacement_map_f16(
+        map_w: u32,
+        map_h: u32,
+        rect_w: f32,
+        rect_h: f32,
+        radius: f32,
+    ) -> Vec<u16> {
+        let mw = map_w.max(2);
+        let mh = map_h.max(2);
+        let rw = rect_w.max(2.0);
+        let rh = rect_h.max(2.0);
+        let hx = rw * 0.5;
+        let hy = rh * 0.5;
+        let r = radius.clamp(0.0, hx.min(hy));
+        let bx = (hx - r).max(0.0);
+        let by = (hy - r).max(0.0);
+        let bezel_w = (rw.min(rh) * 0.24).clamp(6.0, 42.0).min(hx.min(hy).max(1.0));
+        let inv_bezel = 1.0 / bezel_w.max(1.0);
+
+        const HALF_05: u16 = 0x3800; // exact 0.5 in IEEE-754 binary16
+        const HALF_10: u16 = 0x3C00; // exact 1.0 in IEEE-754 binary16
+
+        let mut data = vec![0u16; (mw * mh * 4) as usize];
+        for iy in 0..mh {
+            let py = ((iy as f32 + 0.5) / (mh as f32)) * rh - hy;
+            for ix in 0..mw {
+                let px = ((ix as f32 + 0.5) / (mw as f32)) * rw - hx;
+                let (dx_norm, dy_norm) =
+                    Self::eval_sdf_glass_lens_offset(px, py, bx, by, r, bezel_w, inv_bezel);
+                let idx = ((iy * mw + ix) * 4) as usize;
+                data[idx] = f32_to_f16_bits((0.5 + dx_norm * 0.5).clamp(0.0, 1.0));
+                data[idx + 1] = f32_to_f16_bits((0.5 + dy_norm * 0.5).clamp(0.0, 1.0));
+                data[idx + 2] = HALF_05;
+                data[idx + 3] = HALF_10;
+            }
+        }
+        data
+    }
+
+    /// Generates an analytical C2 quintic SDF convex glass lens displacement map in BGRA8 layout
+    /// (`[B, G=dy, R=dx, A=255]`) with 4×4 Bayer dithering on the bezel (fallback when FP16 is unavailable).
+    pub fn generate_liquid_glass_sdf_displacement_map(
+        map_w: u32,
+        map_h: u32,
+        rect_w: f32,
+        rect_h: f32,
+        radius: f32,
+    ) -> Vec<u8> {
+        const BAYER4: [f32; 16] = [
+            0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0,
+            12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0,
+            3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0,
+            15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0,
+        ];
+        let mw = map_w.max(2);
+        let mh = map_h.max(2);
+        let rw = rect_w.max(2.0);
+        let rh = rect_h.max(2.0);
+        let hx = rw * 0.5;
+        let hy = rh * 0.5;
+        let r = radius.clamp(0.0, hx.min(hy));
+        let bx = (hx - r).max(0.0);
+        let by = (hy - r).max(0.0);
+        let bezel_w = (rw.min(rh) * 0.24).clamp(6.0, 42.0).min(hx.min(hy).max(1.0));
+        let inv_bezel = 1.0 / bezel_w.max(1.0);
+
+        let mut pixels = vec![0u8; (mw * mh * 4) as usize];
+        for iy in 0..mh {
+            let py = ((iy as f32 + 0.5) / (mh as f32)) * rh - hy;
+            let by_idx = ((iy & 3) * 4) as usize;
+            for ix in 0..mw {
+                let px = ((ix as f32 + 0.5) / (mw as f32)) * rw - hx;
+                let (dx_norm, dy_norm) =
+                    Self::eval_sdf_glass_lens_offset(px, py, bx, by, r, bezel_w, inv_bezel);
+                let dither = if dx_norm != 0.0 || dy_norm != 0.0 {
+                    (BAYER4[by_idx + ((ix & 3) as usize)] - 0.5) / 255.0
+                } else {
+                    0.0
+                };
+                let r_u8 = ((0.5 + dx_norm * 0.5 + dither) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g_u8 = ((0.5 + dy_norm * 0.5 + dither) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let idx = ((iy * mw + ix) * 4) as usize;
+                pixels[idx] = 128;
+                pixels[idx + 1] = g_u8;
+                pixels[idx + 2] = r_u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+        pixels
+    }
+
+    /// Returns a cached GPU `ID2D1Bitmap1` SDF displacement map in unified `96.0 DPI` physical-pixel
+    /// space (prefers 16-bit float `DXGI_FORMAT_R16G16B16A16_FLOAT` with automatic BGRA8 fallback,
+    /// LRU-bounded at 32 entries, keyed by quantized physical pixel `(w_px, h_px, rad_px)`).
+    pub(in crate::d2d_renderer) fn ensure_glass_displacement_map(
+        &mut self,
+        rw_px: f32,
+        rh_px: f32,
+        rad_px: f32,
+    ) -> Option<(ID2D1Bitmap1, u32, u32)> {
+        let w_q = ((rw_px / 4.0).round() as u16).clamp(8, 2048);
+        let h_q = ((rh_px / 4.0).round() as u16).clamp(8, 2048);
+        let r_q = ((rad_px / 2.0).round() as u16).clamp(0, 1024);
+        let key = (w_q, h_q, r_q);
+
+        if let Some(hit) = self.glass_disp_maps.get_touch(&key).cloned() {
+            return Some(hit);
+        }
+
+        let map_w = (rw_px.round() as u32).clamp(64, 512);
+        let map_h = (rh_px.round() as u32).clamp(64, 320);
+        let q_rw = (w_q as f32) * 4.0;
+        let q_rh = (h_q as f32) * 4.0;
+        let q_rad = (r_q as f32) * 2.0;
+
+        unsafe {
+            // Try 16-bit half-float displacement map first (zero 8-bit banding on 4K 200% HiDPI!)
+            let f16_data = Self::generate_liquid_glass_sdf_displacement_map_f16(
+                map_w, map_h, q_rw, q_rh, q_rad,
+            );
+            let props_f16 = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bmp = self
+                .dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: map_w,
+                        height: map_h,
+                    },
+                    Some(f16_data.as_ptr() as *const c_void),
+                    map_w * 8,
+                    &props_f16,
+                )
+                .or_else(|_| {
+                    // Fallback: smooth Bayer-dithered BGRA8
+                    let u8_data = Self::generate_liquid_glass_sdf_displacement_map(
+                        map_w, map_h, q_rw, q_rh, q_rad,
+                    );
+                    let props_u8 = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    self.dc.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: map_w,
+                            height: map_h,
+                        },
+                        Some(u8_data.as_ptr() as *const c_void),
+                        map_w * 4,
+                        &props_u8,
+                    )
+                })
+                .ok()?;
+
+            let entry = (bmp, map_w, map_h);
+            self.glass_disp_maps.insert(key, entry.clone(), 32);
+            self.gpu_staging_dirty = true;
+            Some(entry)
+        }
+    }
+
+    /// Ultra-Fast HiDPI-Exact iPadOS 26 Liquid Glass Optical Refraction Pipeline:
+    /// - Executes 100% in unified `96.0 DPI` physical-pixel space (Input 0, Input 1, AND `dc` DPI
+    ///   all match identically -> ZERO HiDPI tear seam or discontinuity on 125%–300% displays!).
+    /// - When `begin_glass_backdrop_snapshot` is active, samples the single pre-blurred half-res
+    ///   snapshot with ZERO Gaussian blurs, ZERO ColorMatrix passes, and ZERO flushes — just ONE
+    ///   fast `CLSID_D2D1DisplacementMap` pass using our FP16 C2 quintic SDF lens!
+    /// - When called outside a batch snapshot (popovers/context menus), captures a tight local
+    ///   region in `96.0 DPI` physical pixels with single-pass crystal blur + single-pass lens.
+    pub(in crate::d2d_renderer) fn create_glass_effect_slot(&self) -> Option<GlassEffectSlot> {
+        unsafe {
+            let disp_xform = self.dc.CreateEffect(&CLSID_D2D12DAffineTransform).ok()?;
+            let interp = (D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR.0 as u32).to_le_bytes();
+            let bmode = (D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes();
+            let _ = disp_xform.SetValue(
+                D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &interp,
+            );
+            let _ = disp_xform.SetValue(
+                D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &bmode,
+            );
+
+            let disp_border = self.dc.CreateEffect(&CLSID_D2D1Border).ok()?;
+            let clamp_mode = (D2D1_BORDER_EDGE_MODE_CLAMP.0 as u32).to_le_bytes();
+            let _ = disp_border.SetValue(
+                D2D1_BORDER_PROP_EDGE_MODE_X.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &clamp_mode,
+            );
+            let _ = disp_border.SetValue(
+                D2D1_BORDER_PROP_EDGE_MODE_Y.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &clamp_mode,
+            );
+            let xform_out = disp_xform.GetOutput().ok()?;
+            disp_border.SetInput(0, &xform_out, true);
+
+            let disp_g = self.dc.CreateEffect(&CLSID_D2D1DisplacementMap).ok()?;
+            let cx = (D2D1_CHANNEL_SELECTOR_R.0 as u32).to_le_bytes();
+            let cy = (D2D1_CHANNEL_SELECTOR_G.0 as u32).to_le_bytes();
+            let _ = disp_g.SetValue(
+                D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &cx,
+            );
+            let _ = disp_g.SetValue(
+                D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &cy,
+            );
+            let border_out = disp_border.GetOutput().ok()?;
+            disp_g.SetInput(1, &border_out, true);
+            let output = disp_g.GetOutput().ok()?;
+
+            Some(GlassEffectSlot {
+                disp_xform,
+                disp_border,
+                disp_g,
+                output,
+                bound_bg_ptr: 0,
+                bound_disp_ptr: 0,
+                last_xf_bytes: [0u8; 24],
+                last_scale_bytes: [0u8; 4],
+                state_valid: false,
+            })
+        }
+    }
+
+    pub(in crate::d2d_renderer) fn draw_liquid_glass_backdrop_only(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        sigma: f32,
+        _core_zoom: f32,
+        _unused_dispersion: bool,
+    ) -> bool {
+        if rect.w <= 2.0 || rect.h <= 2.0 || self.blur_effect.is_none() {
+            return false;
+        }
+        let blend = self.glass_refraction_blend.clamp(0.0, 1.0);
+        if blend <= 0.01 {
+            return false;
+        }
+        if self.width_px < 4 || self.height_px < 4 {
+            return false;
+        }
+
+        let s = self.dpi_scale.max(1.0);
+        let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+        let rx_px = rect.x * s;
+        let ry_px = rect.y * s;
+        let rw_px = (rect.w * s).max(2.0);
+        let rh_px = (rect.h * s).max(2.0);
+        let rad_px = rad * s;
+
+        // Solid-BG_PRIMARY (+ tb_guard_a scrim) top-bar fast path: exact CPU vibrancy (`sat=1.26, con=1.03, lift=0.012`),
+        // skipping snapshot copy, blur, displacement, and ImageBrush/PushLayer completely!
+        if self.glass_snapshot_active && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0 {
+            if let Some(solid_bg) = self.glass_top_solid_bg {
+                let lum = 0.2126 * solid_bg.r + 0.7152 * solid_bg.g + 0.0722 * solid_bg.b;
+                let vib_ch = |c: f32| -> f32 {
+                    ((c * 1.26 + (1.0 - 1.26) * lum) * 1.03 + 0.012).clamp(0.0, 1.0)
+                };
+                let vib_col = Color {
+                    r: vib_ch(solid_bg.r),
+                    g: vib_ch(solid_bg.g),
+                    b: vib_ch(solid_bg.b),
+                    a: solid_bg.a * blend,
+                };
+                if rad >= rect.w.min(rect.h) * 0.49 && (rect.w - rect.h).abs() < 2.0 {
+                    self.fill_circle(rect.center_x(), rect.center_y(), rect.w * 0.5, vib_col);
+                } else {
+                    self.fill_rounded_rect(rect, rad, vib_col);
+                }
+                self.bump_stat(|st| st.glass_solid_fastpath_draws += 1);
+                return true;
+            }
+        }
+
+        let disp_map = self.ensure_glass_displacement_map(rw_px, rh_px, rad_px);
+
+        // Identify which pre-blurred batch snapshot image covers `rect` (0 = none, 1 = top strip, 2 = bot strip, 3 = full)
+        let batch_region: u8 = if !self.glass_snapshot_active {
+            0
+        } else if self.glass_snapshot_strip_mode {
+            if self.glass_strip_top_px > 0 && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0 {
+                let x_ok = if self.glass_top_x_span_count > 0 {
+                    let n = (self.glass_top_x_span_count as usize).min(2);
+                    self.glass_top_x_spans_px[..n]
+                        .iter()
+                        .any(|&(l, r)| rx_px >= (l as f32) - 2.0 && (rx_px + rw_px) <= (r as f32) + 2.0)
+                } else {
+                    true
+                };
+                if x_ok && self.glass_top_blurred.is_some() && self.glass_bg_scale_effect.is_some() {
+                    1
+                } else {
+                    0
+                }
+            } else if self.glass_strip_bot_px < self.height_px
+                && ry_px >= (self.glass_strip_bot_px as f32) - 2.0
+            {
+                let x_ok = if let Some((bl, br)) = self.glass_bot_x_span_px {
+                    rx_px >= (bl as f32) - 2.0 && (rx_px + rw_px) <= (br as f32) + 2.0
+                } else {
+                    true
+                };
+                if x_ok
+                    && self.glass_bot_blurred.is_some()
+                    && self.glass_bot_bg_scale_effect.is_some()
+                {
+                    2
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else if self.glass_blurred_snapshot.is_some()
+            && self.glass_bg_scale_effect.is_some()
+            && self.glass_half_w > 0
+            && self.glass_half_h > 0
+        {
+            3
+        } else {
+            0
+        };
+        let use_batch_snapshot = batch_region != 0;
+
+        match batch_region {
+            1 if self.glass_batch_bounded_top.is_none() => self.ensure_glass_batch_bounded_top(false),
+            2 if self.glass_batch_bounded_bot.is_none() => self.ensure_glass_batch_bounded_bot(false),
+            3 if self.glass_batch_bounded_bg.is_none() => self.ensure_glass_batch_bounded_bg(false),
+            _ => {}
+        }
+
+        unsafe {
+            let (bounded_bg_img, disp_ox_px, disp_oy_px) = if use_batch_snapshot {
+                let bounded_opt = match batch_region {
+                    1 => self.glass_batch_bounded_top.clone(),
+                    2 => self.glass_batch_bounded_bot.clone(),
+                    _ => self.glass_batch_bounded_bg.clone(),
+                };
+                let Some(bounded) = bounded_opt else {
+                    return false;
+                };
+                (bounded, rx_px, ry_px)
+            } else {
+                // Tight local 0.5x downsampled capture for popovers / context menus drawn outside snapshot
+                // (4x fewer blur pixels & 1 flush instead of 2!)
+                let pad_px = (20.0 * s).ceil();
+                let px_l = ((rx_px - pad_px).floor() as i32)
+                    .clamp(0, self.width_px as i32 - 1) as u32;
+                let px_t = ((ry_px - pad_px).floor() as i32)
+                    .clamp(0, self.height_px as i32 - 1) as u32;
+                let px_r = ((rx_px + rw_px + pad_px).ceil() as i32)
+                    .clamp(px_l as i32, self.width_px as i32) as u32;
+                let px_b = ((ry_px + rh_px + pad_px).ceil() as i32)
+                    .clamp(px_t as i32, self.height_px as i32) as u32;
+                if px_r <= px_l + 1 || px_b <= px_t + 1 {
+                    return false;
+                }
+                let cap_w = px_r - px_l;
+                let cap_h = px_b - px_t;
+                let loc_half_w = (cap_w / 2).max(16);
+                let loc_half_h = (cap_h / 2).max(16);
+
+                let Some(active_tgt) = self.active_draw_target().cloned() else {
+                    return false;
+                };
+                if self.glass_capture_bmp.is_none()
+                    || cap_w > self.glass_cap_w
+                    || cap_h > self.glass_cap_h
+                {
+                    let alloc_w = ((cap_w + 63) & !63).clamp(128, self.width_px.max(128));
+                    let alloc_h = ((cap_h + 63) & !63).clamp(64, self.height_px.max(64));
+                    let alpha_mode = if self.premultiplied_swapchain {
+                        D2D1_ALPHA_MODE_PREMULTIPLIED
+                    } else {
+                        D2D1_ALPHA_MODE_IGNORE
+                    };
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: alpha_mode,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    if let Ok(bmp) = self.dc.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: alloc_w,
+                            height: alloc_h,
+                        },
+                        None,
+                        0,
+                        &props,
+                    ) {
+                        self.glass_cap_w = alloc_w;
+                        self.glass_cap_h = alloc_h;
+                        self.glass_capture_bmp = Some(bmp);
+                        self.gpu_staging_dirty = true;
+                    }
+                }
+                if self.glass_local_half_blurred.is_none()
+                    || self.glass_local_half_w != loc_half_w
+                    || self.glass_local_half_h != loc_half_h
+                {
+                    let half_props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    let hsz = D2D_SIZE_U {
+                        width: loc_half_w,
+                        height: loc_half_h,
+                    };
+                    if let Ok(hblur) = self.dc.CreateBitmap(hsz, None, 0, &half_props) {
+                        self.glass_local_half_w = loc_half_w;
+                        self.glass_local_half_h = loc_half_h;
+                        self.glass_local_half_blurred = Some(hblur);
+                        self.gpu_staging_dirty = true;
+                    }
+                }
+                let Some(ref cap_bmp) = self.glass_capture_bmp else {
+                    return false;
+                };
+                if cap_w > self.glass_cap_w || cap_h > self.glass_cap_h {
+                    return false;
+                }
+                self.flush_dc();
+                self.glass_local_fallback_pending_flush.set(false);
+                self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+                let src_u = D2D_RECT_U {
+                    left: px_l,
+                    top: px_t,
+                    right: px_r,
+                    bottom: px_b,
+                };
+                let dst_pt = D2D_POINT_2U { x: 0, y: 0 };
+                if cap_bmp
+                    .CopyFromBitmap(Some(&dst_pt), &active_tgt, Some(&src_u))
+                    .is_err()
+                {
+                    return false;
+                }
+
+                let Some(ref blur) = self.blur_effect else {
+                    return false;
+                };
+                let sigma_px = ((sigma * 0.22).clamp(3.2, 4.8) * s).clamp(3.2, 16.0);
+                let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
+                let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
+                let vib_mat = mat5x4_bytes(Self::build_glass_vibrancy_matrix(1.26, 1.03, 0.012));
+
+                let core_img: Option<ID2D1Image> = if let (
+                    Some(ref hblur),
+                    Some(ref loc_scale),
+                    Some(ref loc_down),
+                    Some(ref crop),
+                ) = (
+                    &self.glass_local_half_blurred,
+                    &self.glass_local_scale_effect,
+                    &self.glass_local_downscale_effect,
+                    &self.glass_crop_effect,
+                ) {
+                    let mut saved_xf_loc = Matrix3x2::identity();
+                    self.dc.GetTransform(&mut saved_xf_loc);
+                    self.suspend_dirty_clip();
+
+                    // Detach downstream upscale/border before binding `hblur` as render target
+                    loc_scale.SetInput(0, None::<&ID2D1Image>, true);
+                    if let Some(ref brd) = self.glass_local_border_effect {
+                        brd.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+
+                    // 1. Single-pass 0.5x crop -> downscale -> GaussianBlur -> vibrancy into `hblur`
+                    // (4x fewer blur pixels, zero intermediate RT!)
+                    crop.SetInput(0, cap_bmp, true);
+                    let cb = vec4_bytes([0.0, 0.0, cap_w as f32, cap_h as f32]);
+                    let _ = crop.SetValue(
+                        D2D1_CROP_PROP_RECT.0 as u32,
+                        D2D1_PROPERTY_TYPE_VECTOR4,
+                        &cb,
+                    );
+                    let down_xf = mat3x2_bytes(Matrix3x2 {
+                        M11: (loc_half_w as f32) / (cap_w as f32),
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: (loc_half_h as f32) / (cap_h as f32),
+                        M31: 0.0,
+                        M32: 0.0,
+                    });
+                    if let Ok(cropped_img) = crop.GetOutput() {
+                        loc_down.SetInput(0, &cropped_img, true);
+                    } else {
+                        loc_down.SetInput(0, cap_bmp, true);
+                    }
+                    let _ = loc_down.SetValue(
+                        D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                        D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                        &down_xf,
+                    );
+
+                    let half_rc = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: loc_half_w as f32,
+                        bottom: loc_half_h as f32,
+                    };
+                    self.dc.SetTarget(hblur);
+                    self.dc.SetDpi(96.0, 96.0);
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    let sigma_half = (sigma_px * 0.5).clamp(1.6, 8.0);
+                    if let Ok(down_out) = loc_down.GetOutput() {
+                        blur.SetInput(0, &down_out, true);
+                        let _ = blur.SetValue(
+                            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                            D2D1_PROPERTY_TYPE_FLOAT,
+                            &sigma_half.to_le_bytes(),
+                        );
+                        let _ = blur.SetValue(
+                            D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                            D2D1_PROPERTY_TYPE_UINT32,
+                            &opt.to_le_bytes(),
+                        );
+                        let _ = blur.SetValue(
+                            D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                            D2D1_PROPERTY_TYPE_UINT32,
+                            &border_mode.to_le_bytes(),
+                        );
+                        self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+                        let blurred_half = if let (Some(ref vib), Ok(b_out)) =
+                            (&self.glass_vibrancy_effect, blur.GetOutput())
+                        {
+                            vib.SetInput(0, &b_out, true);
+                            let _ = vib.SetValue(
+                                D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                                D2D1_PROPERTY_TYPE_BLOB,
+                                &vib_mat,
+                            );
+                            vib.GetOutput().ok().or(Some(b_out))
+                        } else {
+                            blur.GetOutput().ok()
+                        };
+                        if let Some(ref b_img) = blurred_half {
+                            self.dc.DrawImage(
+                                b_img,
+                                Some(&pt2(0.0, 0.0)),
+                                Some(&half_rc),
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_COPY,
+                            );
+                        }
+                    }
+                    // Commit `hblur` before `loc_scale` (ID2D1Effect) reads it on `active_tgt`!
+                    self.flush_dc();
+
+                    self.dc.SetTarget(&active_tgt);
+                    let main_dpi = 96.0 * s;
+                    self.dc.SetDpi(main_dpi, main_dpi);
+                    self.dc.SetTransform(&saved_xf_loc);
+                    self.resume_dirty_clip();
+
+                    // 2. Hardware bilinear upscale back to `(cap_w, cap_h)` via isolated `glass_local_scale_effect`
+                    let up_xf = Matrix3x2 {
+                        M11: (cap_w as f32) / (loc_half_w as f32),
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: (cap_h as f32) / (loc_half_h as f32),
+                        M31: 0.0,
+                        M32: 0.0,
+                    };
+                    loc_scale.SetInput(0, hblur, true);
+                    let xf_b = mat3x2_bytes(up_xf);
+                    let _ = loc_scale.SetValue(
+                        D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                        D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                        &xf_b,
+                    );
+                    loc_scale.GetOutput().ok()
+                } else {
+                    // Fallback full-res path if local half targets couldn't be allocated
+                    let blur_input_img: ID2D1Image = if let Some(ref crop) = self.glass_crop_effect {
+                        crop.SetInput(0, cap_bmp, true);
+                        let cb = vec4_bytes([0.0, 0.0, cap_w as f32, cap_h as f32]);
+                        let _ = crop.SetValue(
+                            D2D1_CROP_PROP_RECT.0 as u32,
+                            D2D1_PROPERTY_TYPE_VECTOR4,
+                            &cb,
+                        );
+                        crop.GetOutput().unwrap_or_else(|_| cap_bmp.cast().unwrap())
+                    } else {
+                        cap_bmp.cast().unwrap()
+                    };
+                    blur.SetInput(0, &blur_input_img, true);
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_FLOAT,
+                        &sigma_px.to_le_bytes(),
+                    );
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_UINT32,
+                        &opt.to_le_bytes(),
+                    );
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                        D2D1_PROPERTY_TYPE_UINT32,
+                        &border_mode.to_le_bytes(),
+                    );
+                    self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+                    if let (Some(ref vib), Ok(blur_out)) =
+                        (&self.glass_vibrancy_effect, blur.GetOutput())
+                    {
+                        vib.SetInput(0, &blur_out, true);
+                        let _ = vib.SetValue(
+                            D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                            D2D1_PROPERTY_TYPE_BLOB,
+                            &vib_mat,
+                        );
+                        vib.GetOutput().ok().or(Some(blur_out))
+                    } else {
+                        blur.GetOutput().ok()
+                    }
+                };
+                let Some(core_img) = core_img else {
+                    return false;
+                };
+                // Isolate fallback border effect from batch `self.glass_border_effect`!
+                let bounded: ID2D1Image = if let Some(ref brd) = self.glass_local_border_effect {
+                    brd.SetInput(0, &core_img, true);
+                    brd.GetOutput().unwrap_or(core_img)
+                } else {
+                    core_img
+                };
+                (bounded, rx_px - (px_l as f32), ry_px - (px_t as f32))
+            };
+
+            // Single ultra-fast FP16 SDF displacement pass (all in 96.0 DPI physical pixels!)
+            let final_img: ID2D1Image = if let Some((ref disp_bmp, map_w, map_h)) = disp_map {
+                let map_xf = Matrix3x2 {
+                    M11: rw_px / (map_w as f32).max(1.0),
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: rh_px / (map_h as f32).max(1.0),
+                    M31: disp_ox_px,
+                    M32: disp_oy_px,
+                };
+                let xf_bytes = mat3x2_bytes(map_xf);
+                let bezel_w_dip = (rect.w.min(rect.h) * 0.24).clamp(6.0, 20.0);
+                let max_deflect_px = (bezel_w_dip * 0.90).clamp(5.5, 16.0) * s * blend;
+                let disp_scale_px = max_deflect_px * 2.0;
+                let scale_bytes = disp_scale_px.to_le_bytes();
+
+                let mut pooled_out: Option<ID2D1Image> = None;
+                if use_batch_snapshot {
+                    if self.glass_effect_cursor == self.glass_effect_pool.len()
+                        && self.glass_effect_pool.len() < GLASS_EFFECT_POOL_SIZE
+                    {
+                        if let Some(new_slot) = self.create_glass_effect_slot() {
+                            self.glass_effect_pool.push(new_slot);
+                        }
+                    }
+                    if self.glass_effect_cursor < self.glass_effect_pool.len() {
+                        let slot = &mut self.glass_effect_pool[self.glass_effect_cursor];
+                        self.glass_effect_cursor += 1;
+                        let bg_ptr = bounded_bg_img.as_raw() as usize;
+                        let disp_ptr = disp_bmp.as_raw() as usize;
+                        let mut rebinds = 0u32;
+                        if !slot.state_valid || slot.bound_disp_ptr != disp_ptr {
+                            slot.disp_xform.SetInput(0, disp_bmp, true);
+                            slot.bound_disp_ptr = disp_ptr;
+                            rebinds += 1;
+                        }
+                        if !slot.state_valid || slot.last_xf_bytes != xf_bytes {
+                            let _ = slot.disp_xform.SetValue(
+                                D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                                D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                                &xf_bytes,
+                            );
+                            slot.last_xf_bytes = xf_bytes;
+                            rebinds += 1;
+                        }
+                        if !slot.state_valid || slot.bound_bg_ptr != bg_ptr {
+                            slot.disp_g.SetInput(0, &bounded_bg_img, true);
+                            slot.bound_bg_ptr = bg_ptr;
+                            rebinds += 1;
+                        }
+                        if !slot.state_valid || slot.last_scale_bytes != scale_bytes {
+                            let _ = slot.disp_g.SetValue(
+                                D2D1_DISPLACEMENTMAP_PROP_SCALE.0 as u32,
+                                D2D1_PROPERTY_TYPE_FLOAT,
+                                &scale_bytes,
+                            );
+                            slot.last_scale_bytes = scale_bytes;
+                            rebinds += 1;
+                        }
+                        slot.state_valid = true;
+                        pooled_out = Some(slot.output.clone());
+                        if rebinds > 0 {
+                            self.bump_stat(|st| st.glass_effect_rebinds += rebinds);
+                        }
+                    }
+                }
+
+                if let Some(out) = pooled_out {
+                    out
+                } else if let (Some(ref xform), Some(ref disp_g)) =
+                    (&self.glass_disp_xform_effect, &self.glass_disp_g_effect)
+                {
+                    if use_batch_snapshot {
+                        if self.glass_effect_overflow_used || self.glass_local_fallback_pending_flush.get() {
+                            let _ = self.dc.Flush(None, None);
+                            self.glass_local_fallback_pending_flush.set(false);
+                            self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+                        }
+                        self.glass_effect_overflow_used = true;
+                    }
+                    xform.SetInput(0, disp_bmp, true);
+                    let _ = xform.SetValue(
+                        D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                        D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                        &xf_bytes,
+                    );
+                    if let Ok(disp_aligned) = xform.GetOutput() {
+                        // Edge-clamp Input 1 so sub-pixel perimeter sampling NEVER sees (0,0,0,0) tear!
+                        let disp_clamped: ID2D1Image =
+                            if let Some(ref d_brd) = self.glass_disp_border_effect {
+                                d_brd.SetInput(0, &disp_aligned, true);
+                                d_brd.GetOutput().unwrap_or(disp_aligned)
+                            } else {
+                                disp_aligned
+                            };
+                        disp_g.SetInput(0, &bounded_bg_img, true);
+                        disp_g.SetInput(1, &disp_clamped, true);
+                        let _ = disp_g.SetValue(
+                            D2D1_DISPLACEMENTMAP_PROP_SCALE.0 as u32,
+                            D2D1_PROPERTY_TYPE_FLOAT,
+                            &scale_bytes,
+                        );
+                        self.bump_stat(|st| st.glass_effect_rebinds += 3);
+                        disp_g.GetOutput().unwrap_or(bounded_bg_img)
+                    } else {
+                        bounded_bg_img
+                    }
+                } else {
+                    bounded_bg_img
+                }
+            } else {
+                bounded_bg_img
+            };
+
+            let rect_px = D2D_RECT_F {
+                left: rx_px,
+                top: ry_px,
+                right: rx_px + rw_px,
+                bottom: ry_px + rh_px,
+            };
+            let rr_px = D2D1_ROUNDED_RECT {
+                rect: rect_px,
+                radiusX: rad_px,
+                radiusY: rad_px,
+            };
+            let src_disp_rc = D2D_RECT_F {
+                left: disp_ox_px,
+                top: disp_oy_px,
+                right: disp_ox_px + rw_px,
+                bottom: disp_oy_px + rh_px,
+            };
+
+            if self.glass_image_brush.is_none() {
+                let ib_props = D2D1_IMAGE_BRUSH_PROPERTIES {
+                    sourceRectangle: src_disp_rc,
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                };
+                if let Ok(ib) = self.dc.CreateImageBrush(&final_img, &ib_props, None) {
+                    self.glass_image_brush = Some(ib);
+                }
+            }
+
+            // Switch temporarily to 96.0 DPI physical pixel space (preserving any active transform!)
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let xf_px = Matrix3x2 {
+                M11: saved_xf.M11,
+                M12: saved_xf.M12,
+                M21: saved_xf.M21,
+                M22: saved_xf.M22,
+                M31: saved_xf.M31 * s,
+                M32: saved_xf.M32 * s,
+            };
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&xf_px);
+
+            if let Some(ref img_brush) = self.glass_image_brush {
+                img_brush.SetImage(&final_img);
+                img_brush.SetSourceRectangle(&src_disp_rc);
+                img_brush.SetExtendModeX(D2D1_EXTEND_MODE_CLAMP);
+                img_brush.SetExtendModeY(D2D1_EXTEND_MODE_CLAMP);
+                img_brush.SetInterpolationMode(D2D1_INTERPOLATION_MODE_LINEAR);
+                img_brush.SetOpacity(blend);
+                img_brush.SetTransform(&Matrix3x2::translation(rx_px, ry_px));
+                if rad_px >= rw_px.min(rh_px) * 0.49 && (rw_px - rh_px).abs() < 2.0 {
+                    let el_px = D2D1_ELLIPSE {
+                        point: pt2(rx_px + rw_px * 0.5, ry_px + rh_px * 0.5),
+                        radiusX: rw_px * 0.5,
+                        radiusY: rh_px * 0.5,
+                    };
+                    self.dc.FillEllipse(&el_px, img_brush);
+                } else {
+                    self.dc.FillRoundedRectangle(&rr_px, img_brush);
+                }
+            } else if let Ok(outer_geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr_px) {
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: rect_px,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(outer_geom.cast().unwrap())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: blend,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.dc.PushLayer(&layer_params, None);
+                self.dc.DrawImage(
+                    &final_img,
+                    Some(&pt2(rx_px, ry_px)),
+                    Some(&src_disp_rc),
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+                self.dc.PopLayer();
+                let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
+                self.bump_stat(|st| st.glass_push_layers += 1);
+            } else {
+                let main_dpi = 96.0 * s;
+                self.dc.SetDpi(main_dpi, main_dpi);
+                self.dc.SetTransform(&saved_xf);
+                return false;
+            }
+
+            let main_dpi = 96.0 * s;
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+
+            if !use_batch_snapshot {
+                // Defer flushing until another local fallback / overflow draw reuses the shared local effects
+                // (or until EndDraw), cutting single-popover flushes from 2 down to 1!
+                self.glass_local_fallback_pending_flush.set(true);
+            }
+            true
+        }
+    }
+
+    /// Renders one Liquid Glass surface through our native D3D11 HLSL engine into the shared
+    /// DXGI/D2D tile atlas and composites it via `dc.DrawBitmap` in `96.0 DPI` physical-pixel
+    /// space (honoring active D2D transforms, dirty clips, and opacity layers with 0 PushLayers).
+    pub(in crate::d2d_renderer) fn try_draw_gpu_liquid_glass_surface(
+        &mut self,
+        mut params: GlassSurfaceParams,
+        composite_opacity: f32,
+    ) -> bool {
+        if self.liquid_glass_gpu.is_none()
+            || self.in_lyrics_transition_sheet
+            || self.width_px < 4
+            || self.height_px < 4
+            || params.rect_px.w <= 2.0
+            || params.rect_px.h <= 2.0
+        {
+            return false;
+        }
+
+        let s = self.dpi_scale.max(1.0);
+        let rx_px = params.rect_px.x;
+        let ry_px = params.rect_px.y;
+        let rw_px = params.rect_px.w;
+        let rh_px = params.rect_px.h;
+
+        // 1. Solid top-bar fast path (zero snapshot copy, zero mip pyramid blur, zero texture reads!)
+        let slot: GlassBackdropSlot = if self.glass_snapshot_active
+            && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0
+            && self.glass_top_solid_bg.is_some()
+        {
+            params.solid_bg = self.glass_top_solid_bg;
+            self.bump_stat(|st| st.glass_solid_fastpath_draws += 1);
+            GlassBackdropSlot::SolidColor
+        } else if self.glass_snapshot_active && self.glass_gpu_snapshot_ready {
+            if self.glass_snapshot_strip_mode {
+                let top_ok = self.glass_strip_top_px > 0
+                    && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0
+                    && self
+                        .liquid_glass_gpu
+                        .as_ref()
+                        .map(|g| g.has_slot(GlassBackdropSlot::TopStrip))
+                        .unwrap_or(false);
+                let bot_ok = self.glass_strip_bot_px < self.height_px
+                    && ry_px >= (self.glass_strip_bot_px as f32) - 2.0
+                    && self
+                        .liquid_glass_gpu
+                        .as_ref()
+                        .map(|g| g.has_slot(GlassBackdropSlot::BottomStrip))
+                        .unwrap_or(false);
+                if top_ok {
+                    GlassBackdropSlot::TopStrip
+                } else if bot_ok {
+                    GlassBackdropSlot::BottomStrip
+                } else {
+                    GlassBackdropSlot::LocalRegion
+                }
+            } else if self
+                .liquid_glass_gpu
+                .as_ref()
+                .map(|g| g.has_slot(GlassBackdropSlot::FullWindow))
+                .unwrap_or(false)
+            {
+                GlassBackdropSlot::FullWindow
+            } else {
+                GlassBackdropSlot::LocalRegion
+            }
+        } else {
+            GlassBackdropSlot::LocalRegion
+        };
+
+        // 2. Local capture fallback for popovers / context menus / floating sidebar / modals
+        if slot == GlassBackdropSlot::LocalRegion {
+            let Some(active_tgt) = self.active_draw_target().cloned() else {
+                return false;
+            };
+            let pad_px = (28.0 * s).ceil();
+            let px_l = ((rx_px - pad_px).floor() as i32).clamp(0, self.width_px as i32 - 1) as u32;
+            let px_t = ((ry_px - pad_px).floor() as i32).clamp(0, self.height_px as i32 - 1) as u32;
+            let px_r =
+                ((rx_px + rw_px + pad_px).ceil() as i32).clamp(px_l as i32, self.width_px as i32)
+                    as u32;
+            let px_b =
+                ((ry_px + rh_px + pad_px).ceil() as i32).clamp(px_t as i32, self.height_px as i32)
+                    as u32;
+            if px_r <= px_l + 1 || px_b <= px_t + 1 {
+                return false;
+            }
+            let cap_w = px_r - px_l;
+            let cap_h = px_b - px_t;
+            self.flush_dc();
+            self.glass_local_fallback_pending_flush.set(false);
+            self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+            let ok = if let Some(ref mut gpu) = self.liquid_glass_gpu {
+                gpu.capture_and_build_pyramid(
+                    GlassBackdropSlot::LocalRegion,
+                    &active_tgt,
+                    px_l,
+                    px_t,
+                    cap_w,
+                    cap_h,
+                )
+            } else {
+                false
+            };
+            if !ok {
+                return false;
+            }
+            self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+        }
+
+        // 3. Render HLSL Liquid Glass into a disjoint tile of the shared DXGI/D2D atlas
+        let tile = {
+            let cur_seq = self.dc_flush_seq.get();
+            let first = match self.liquid_glass_gpu.as_mut() {
+                Some(gpu) => gpu.render_surface(&self.dc, slot, &params, cur_seq),
+                None => return false,
+            };
+            match first {
+                Ok(t) => t,
+                Err(GlassRenderError::AtlasFull) => {
+                    self.flush_dc();
+                    let next_seq = self.dc_flush_seq.get();
+                    match self.liquid_glass_gpu.as_mut() {
+                        Some(gpu) => match gpu.render_surface(&self.dc, slot, &params, next_seq) {
+                            Ok(t) => t,
+                            Err(_) => return false,
+                        },
+                        None => return false,
+                    }
+                }
+                Err(GlassRenderError::Unavailable) => return false,
+            }
+        };
+
+        let Some(atlas_bmp) = self
+            .liquid_glass_gpu
+            .as_ref()
+            .and_then(|g| g.atlas_bitmap().cloned())
+        else {
+            return false;
+        };
+
+        // 4. Composite tile in 96.0 DPI physical-pixel space (preserving active parent transform!)
+        unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let xf_px = Matrix3x2 {
+                M11: saved_xf.M11,
+                M12: saved_xf.M12,
+                M21: saved_xf.M21,
+                M22: saved_xf.M22,
+                M31: saved_xf.M31 * s,
+                M32: saved_xf.M32 * s,
+            };
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&xf_px);
+            let dst_rc = to_d2d_rect(tile.dst_px);
+            let src_rc = to_d2d_rect(tile.src_px);
+            self.dc.DrawBitmap(
+                &atlas_bmp,
+                Some(&dst_rc),
+                composite_opacity.clamp(0.0, 1.0),
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src_rc),
+                None,
+            );
+            let main_dpi = 96.0 * s;
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+        }
+        true
+    }
+
+    /// Authentic Liquid Glass Surface powered by native D3D11 HLSL optics (WebGL Apple Liquid
+    /// Glass V2 edge capture, continuous superellipse normals, adaptive contrast hairline + Cocos
+    /// RGB chromatic dispersion & strictly vertical top/bottom specular highlights), with transparent
+    /// D2D fallback.
+    pub fn draw_liquid_glass(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        sigma: f32,
+        tint: Color,
+        rim_color: Color,
+        reduce_transparency: bool,
+    ) {
+        let fade_op = if rim_color.a < Theme::GLASS_RIM_LIGHT.a * 0.97 {
+            (rim_color.a / Theme::GLASS_RIM_LIGHT.a.max(0.01)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let norm_tint = if fade_op < 0.99 {
+            tint.with_alpha((tint.a / fade_op.max(0.05)).clamp(0.14, 0.92))
+        } else {
+            tint
+        };
+        let norm_rim = if fade_op < 0.99 {
+            Theme::GLASS_RIM_LIGHT
+        } else {
+            rim_color
+        };
+        let sh_scale = self.glass_shadow_scale;
+        self.draw_liquid_glass_ex(
+            rect,
+            radius,
+            sigma,
+            norm_tint,
+            norm_rim,
+            fade_op,
+            sh_scale,
+            0.0,
+            reduce_transparency,
+        );
+    }
+
+    /// Extended Liquid Glass Surface for lively spring-animated popovers, context menus, and modals.
+    /// Pass screen-space morphed `rect` & `radius` so live GPU refraction captures underlying pixels
+    /// 1:1 with zero stretch artifacts.
+    ///
+    /// - `opacity`: unified surface fade (`0.0..=1.0`)
+    /// - `shadow_scale`: dynamic elevation shadow scale (`0.0..=1.5`)
+    /// - `blur_boost`: optional extra blur/frost bloom in DIPs (`0.0..=12.0`, e.g. `(1-t)^1.5 * 8.0`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_liquid_glass_ex(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        sigma: f32,
+        tint: Color,
+        rim_color: Color,
+        opacity: f32,
+        shadow_scale: f32,
+        blur_boost: f32,
+        reduce_transparency: bool,
+    ) {
+        let fade_op = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if rect.w <= 1.0 || rect.h <= 1.0 || fade_op <= 0.004 {
+            return;
+        }
+        let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+        let sh_s = if shadow_scale.is_finite() {
+            shadow_scale.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        if reduce_transparency
+            || (self.blur_effect.is_none() && self.liquid_glass_gpu.is_none())
+            || self.target_bitmap.is_none()
+        {
+            self.fill_rounded_rect(rect, rad, Color::rgba(30, 30, 36, 0.96 * fade_op));
+            self.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.10 * fade_op), 1.0);
+            return;
+        }
+
+        let blend = self.glass_refraction_blend.clamp(0.0, 1.0);
+        if blend > 0.01 && self.liquid_glass_gpu.is_some() {
+            let s = self.dpi_scale.max(1.0);
+            let rim_mul = (rim_color.a / 0.44).clamp(0.75, 1.25);
+            let (sh_close, sh_far, sh_dy) = if rad > 2.0 && sh_s > 0.01 {
+                (0.24 * sh_s, 0.11 * sh_s, 3.6 * (0.45 + 0.55 * sh_s))
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let params = GlassSurfaceParams {
+                rect_px: RectF::new(
+                    rect.x * s,
+                    rect.y * s,
+                    (rect.w * s).max(2.0),
+                    (rect.h * s).max(2.0),
+                ),
+                radius_px: rad * s,
+                dpr: s,
+                sigma_dip: sigma,
+                tint,
+                rim_mul,
+                refraction_blend: blend,
+                hover_t: 0.0,
+                press_t: 0.0,
+                caustic_px: (rect.center_x() * s, rect.center_y() * s),
+                caustic_strength: 0.0,
+                shadow_close_a: sh_close,
+                shadow_far_a: sh_far,
+                shadow_dy_dip: sh_dy,
+                is_button: false,
+                is_prominent_light: false,
+                solid_bg: None,
+                blur_boost: if blur_boost.is_finite() {
+                    blur_boost.clamp(0.0, 12.0)
+                } else {
+                    0.0
+                },
+                tuning: self.glass_tuning,
+            };
+            if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
+                self.record_live_glass_rect(rect);
+                return;
+            }
+        }
+
+        let refracted_drawn = if blend > 0.01 {
+            self.draw_liquid_glass_backdrop_only(rect, rad, sigma, fade_op, false)
+        } else {
+            false
+        };
+        if refracted_drawn {
+            self.record_live_glass_rect(rect);
+            if rad > 2.0 && sh_s > 0.01 {
+                self.draw_exterior_glass_shadow(
+                    rect,
+                    rad,
+                    0.24 * sh_s * fade_op,
+                    0.11 * sh_s * fade_op,
+                    3.6 * (0.45 + 0.55 * sh_s),
+                );
+            }
+        }
+
+        // Frosted translucent fallback target used smoothly during 250ms adaptive degradation (`blend -> 0.0`)
+        let frost_top = tint
+            .lerp(Color::rgb(24, 26, 34), 0.45)
+            .with_alpha(tint.a.clamp(0.68, 0.84) * fade_op);
+        let frost_bot = tint
+            .lerp(Color::rgb(14, 16, 22), 0.45)
+            .with_alpha((tint.a + 0.10).clamp(0.76, 0.90) * fade_op);
+
+        if refracted_drawn {
+            let base_a = tint.a.clamp(0.15, 0.78);
+            let crystal_top = tint.with_alpha((base_a * 0.82).clamp(0.12, 0.70) * fade_op);
+            let crystal_bot = tint.with_alpha((base_a * 1.12).clamp(0.18, 0.82) * fade_op);
+            let (top_glaze, bot_glaze) = if blend >= 0.995 {
+                (crystal_top, crystal_bot)
+            } else {
+                let t = 1.0 - blend;
+                (crystal_top.lerp(frost_top, t), crystal_bot.lerp(frost_bot, t))
+            };
+            self.fill_linear_gradient_rect(
+                rect,
+                rad,
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.bottom(),
+                top_glaze,
+                bot_glaze,
+            );
+        } else if blend <= 0.01 {
+            if rad > 2.0 && sh_s > 0.01 {
+                self.fill_rounded_rect(
+                    RectF::new(rect.x - 1.0, rect.y + 3.0, rect.w + 2.0, rect.h + 2.0),
+                    (rad + 1.0).min(rect.h * 0.5 + 1.0),
+                    Color::rgba(0, 0, 0, 0.20 * sh_s * fade_op),
+                );
+            }
+            self.fill_linear_gradient_rect(
+                rect,
+                rad,
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.bottom(),
+                frost_top,
+                frost_bot,
+            );
+        } else {
+            self.fill_rounded_rect(
+                rect,
+                rad,
+                Theme::GLASS_OPAQUE_FALLBACK.with_alpha(Theme::GLASS_OPAQUE_FALLBACK.a * fade_op),
+            );
+        }
+
+        // Strictly VERTICAL top & bottom iPadOS 26 specular rim highlights (cached brushes!)
+        let rim_op = (rim_color.a / 0.44).clamp(0.75, 1.25) * fade_op;
+        self.draw_vertical_glass_rim(rect, rad, 0.0, rim_op, 0.22 * fade_op);
+    }
+
+    // ========================================================================
+    // Zero-Banding GPU Dithered Backdrops (Sidebar, Album Expand, Cover Shadow & Custom Bg)
+    // ========================================================================
+
+    pub(in crate::d2d_renderer) fn draw_dithered_surface_to_rect(
+        &mut self,
+        slot: DitherSurfaceSlot,
+        dst_rect: RectF,
+        params: DitherAmbientParams,
+    ) -> bool {
+        if self.liquid_glass_gpu.is_none() || dst_rect.w <= 0.5 || dst_rect.h <= 0.5 {
+            return false;
+        }
+        let bmp = {
+            let cur_seq = self.dc_flush_seq.get();
+            let first = match self.liquid_glass_gpu.as_mut() {
+                Some(gpu) => gpu.render_dithered_ambient(&self.dc, slot, &params, cur_seq),
+                None => return false,
+            };
+            match first {
+                Ok(b) => b,
+                Err(GlassRenderError::AtlasFull) => {
+                    self.flush_dc();
+                    let next_seq = self.dc_flush_seq.get();
+                    match self.liquid_glass_gpu.as_mut() {
+                        Some(gpu) => {
+                            match gpu.render_dithered_ambient(&self.dc, slot, &params, next_seq) {
+                                Ok(b) => b,
+                                Err(_) => return false,
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+                Err(GlassRenderError::Unavailable) => return false,
+            }
+        };
+
+        let s = self.dpi_scale.max(1.0);
+        unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let is_axis_unscaled = (saved_xf.M11 - 1.0).abs() < 1e-4
+                && saved_xf.M12.abs() < 1e-4
+                && saved_xf.M21.abs() < 1e-4
+                && (saved_xf.M22 - 1.0).abs() < 1e-4;
+            let xf_px = Matrix3x2 {
+                M11: saved_xf.M11,
+                M12: saved_xf.M12,
+                M21: saved_xf.M21,
+                M22: saved_xf.M22,
+                M31: saved_xf.M31 * s,
+                M32: saved_xf.M32 * s,
+            };
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&xf_px);
+            let dst_x = (dst_rect.x * s).floor();
+            let dst_y = (dst_rect.y * s).floor();
+            let dst_rc = D2D_RECT_F {
+                left: dst_x,
+                top: dst_y,
+                right: dst_x + (params.width_px as f32),
+                bottom: dst_y + (params.height_px as f32),
+            };
+            let interp = if is_axis_unscaled {
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            } else {
+                D2D1_INTERPOLATION_MODE_LINEAR
+            };
+            self.dc.DrawBitmap(&bmp, Some(&dst_rc), 1.0, interp, None, None);
+            let main_dpi = 96.0 * s;
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+        }
+        true
+    }
+
+    /// Renders a general zero-banding 32-bit float HLSL + IGN TPDF spatial-dithered ambient
+    /// gradient backdrop with up to 4 smooth Gaussian orbs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_dithered_ambient_backdrop(
+        &mut self,
+        area: RectF,
+        base_top: Color,
+        base_bot: Color,
+        orbs: [(f32, f32, f32, f32, Color, f32); 4],
+        top_sheen_h: f32,
+        top_sheen_a: f32,
+    ) {
+        if area.w <= 1.0 || area.h <= 1.0 {
+            return;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let w_px = (area.w * s).ceil().clamp(2.0, 4096.0) as u32;
+        let h_px = (area.h * s).ceil().clamp(2.0, 4096.0) as u32;
+        let mut orb_pos_rad = [[0.0f32; 4]; 4];
+        let mut orb_col = [Color::rgba(0, 0, 0, 0.0); 4];
+        for (i, &(nx, ny, rx_n, ry_n, col, a)) in orbs.iter().enumerate() {
+            orb_pos_rad[i] = [
+                nx * (w_px as f32),
+                ny * (h_px as f32),
+                (rx_n * (w_px as f32)).max(0.0),
+                (ry_n * (h_px as f32)).max(0.0),
+            ];
+            orb_col[i] = col.with_alpha(a.clamp(0.0, 1.0));
+        }
+        let params = DitherAmbientParams {
+            width_px: w_px,
+            height_px: h_px,
+            mode: 0,
+            dpr: s,
+            base_top,
+            base_bot,
+            orb_pos_rad,
+            orb_col,
+            top_sheen_h_px: top_sheen_h.max(0.0) * s,
+            top_sheen_alpha: top_sheen_a.clamp(0.0, 0.5),
+            dither_amp_lsb: 1.25,
+            global_alpha: 1.0,
+            origin_geom_px: [0.0; 4],
+            expand_params: [0.0; 4],
+        };
+        if self.draw_dithered_surface_to_rect(DitherSurfaceSlot::AmbientExpand, area, params) {
+            return;
+        }
+        self.fill_linear_gradient_rect(
+            area,
+            0.0,
+            area.x,
+            area.y,
+            area.x,
+            area.bottom(),
+            base_top,
+            base_bot,
+        );
+    }
+
+    /// Zero-banding Left Sidebar Backdrop (`左边侧栏零色阶`):
+    /// evaluates base tone + dual organic album-hue ambient glows + subtle top sheen in 32-bit
+    /// float HLSL with zero-mean IGN Triangular-PDF spatial dithering at exact 1:1 physical pixels
+    /// (cached by content hash -> 0 GPU cost on steady/sliding frames!) + crisp right hairline.
+    pub fn draw_dithered_sidebar_backdrop(
+        &mut self,
+        sb: RectF,
+        base_color: Color,
+        palette_top: Color,
+        palette_bottom: Color,
+    ) {
+        self.draw_dithered_sidebar_backdrop_ex(sb, base_color, palette_top, palette_bottom, true);
+    }
+
+    /// Variant of `draw_dithered_sidebar_backdrop` that optionally skips the right hairline divider
+    /// so the docked sidebar backdrop can sit at Z=0 beneath a full-window expanding album-color sheet
+    /// while the sidebar's UI foreground and crisp hairline float cleanly on top.
+    pub fn draw_dithered_sidebar_backdrop_ex(
+        &mut self,
+        sb: RectF,
+        base_color: Color,
+        palette_top: Color,
+        palette_bottom: Color,
+        draw_hairline: bool,
+    ) {
+        if sb.w <= 1.0 || sb.h <= 1.0 {
+            return;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let w_px = (sb.w * s).ceil().clamp(2.0, 4096.0) as u32;
+        let h_px = (sb.h * s).ceil().clamp(2.0, 4096.0) as u32;
+        let wf = w_px as f32;
+        let hf = h_px as f32;
+        let base_top = base_color.with_alpha(1.0);
+        let base_bot = base_color.lerp(Color::rgb(12, 11, 15), 0.16).with_alpha(1.0);
+
+        let params = DitherAmbientParams {
+            width_px: w_px,
+            height_px: h_px,
+            mode: 0,
+            dpr: s,
+            base_top,
+            base_bot,
+            orb_pos_rad: [
+                [wf * 0.20, hf * 0.14, wf * 1.25, hf * 0.42],
+                [wf * 0.85, hf * 0.82, wf * 1.18, hf * 0.44],
+                [0.0; 4],
+                [0.0; 4],
+            ],
+            orb_col: [
+                palette_top.with_alpha(0.14),
+                palette_bottom.with_alpha(0.11),
+                Color::rgba(0, 0, 0, 0.0),
+                Color::rgba(0, 0, 0, 0.0),
+            ],
+            top_sheen_h_px: 88.0 * s,
+            top_sheen_alpha: 0.036,
+            dither_amp_lsb: 1.25,
+            global_alpha: 1.0,
+            origin_geom_px: [0.0; 4],
+            expand_params: [0.0; 4],
+        };
+
+        if !self.draw_dithered_surface_to_rect(DitherSurfaceSlot::Sidebar, sb, params) {
+            self.fill_rect(sb, base_color);
+            self.push_clip(sb);
+            self.fill_radial_glow(
+                sb.x + sb.w * 0.20,
+                sb.y + sb.h * 0.14,
+                sb.w * 1.15,
+                sb.h * 0.38,
+                palette_top.with_alpha(0.12),
+                palette_top.with_alpha(0.0),
+            );
+            self.fill_radial_glow(
+                sb.x + sb.w * 0.85,
+                sb.y + sb.h * 0.82,
+                sb.w * 1.10,
+                sb.h * 0.40,
+                palette_bottom.with_alpha(0.09),
+                palette_bottom.with_alpha(0.0),
+            );
+            self.pop_clip();
+        }
+        if draw_hairline {
+            self.draw_line(
+                sb.right() - 0.5,
+                sb.y,
+                sb.right() - 0.5,
+                sb.bottom(),
+                Color::rgba(255, 255, 255, 0.12),
+                1.0,
+            );
+        }
+    }
+
+    /// Derives WCAG-AAA velvet album-detail backdrop colors `(velvet_top, velvet_bot, luminous_glow, sidebar_tint)`
+    /// from an album's 4-quadrant palette, calibrated to iPadOS 26 Apple Music (preserves hue,
+    /// boosts chromatic saturation `S ∈ [0.52, 0.94]`, clamps base lightness into velvet band
+    /// `L ∈ [0.095, 0.165]`, and cleanly handles neutral/monochrome covers).
+    pub fn derive_album_backdrop_colors(palette: &[Color; 4]) -> (Color, Color, Color, Color) {
+        fn rgb_to_hsl(c: Color) -> (f32, f32, f32) {
+            let r = c.r.clamp(0.0, 1.0);
+            let g = c.g.clamp(0.0, 1.0);
+            let b = c.b.clamp(0.0, 1.0);
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let l = (mx + mn) * 0.5;
+            let d = mx - mn;
+            if d < 1e-4 {
+                return (0.0, 0.0, l);
+            }
+            let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-4);
+            let mut h = if (mx - r).abs() < 1e-5 {
+                ((g - b) / d) % 6.0
+            } else if (mx - g).abs() < 1e-5 {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            };
+            h *= 60.0;
+            if h < 0.0 {
+                h += 360.0;
+            }
+            (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+        }
+
+        fn hsl_to_color(h_deg: f32, s: f32, l: f32) -> Color {
+            let h = h_deg.rem_euclid(360.0) / 360.0;
+            let s = s.clamp(0.0, 1.0);
+            let l = l.clamp(0.0, 1.0);
+            if s <= 1e-4 {
+                return Color { r: l, g: l, b: l, a: 1.0 };
+            }
+            let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+            let p = 2.0 * l - q;
+            let chan = |mut t: f32| -> f32 {
+                if t < 0.0 { t += 1.0; }
+                if t > 1.0 { t -= 1.0; }
+                if t < 1.0 / 6.0 {
+                    p + (q - p) * 6.0 * t
+                } else if t < 0.5 {
+                    q
+                } else if t < 2.0 / 3.0 {
+                    p + (q - p) * (2.0 / 3.0 - t) * 6.0
+                } else {
+                    p
+                }
+            };
+            Color {
+                r: chan(h + 1.0 / 3.0).clamp(0.0, 1.0),
+                g: chan(h).clamp(0.0, 1.0),
+                b: chan(h - 1.0 / 3.0).clamp(0.0, 1.0),
+                a: 1.0,
+            }
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_score = -1.0f32;
+        let mut hsls = [(0.0f32, 0.0f32, 0.0f32); 4];
+        for (i, &c) in palette.iter().enumerate() {
+            let (h, s, l) = rgb_to_hsl(c);
+            hsls[i] = (h, s, l);
+            let score = s * (1.0 - (l - 0.48).abs() * 0.55);
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        let (h0, s0, l0) = hsls[best_idx];
+        if s0 < 0.08 {
+            // Neutral monochrome album cover (matches Top 25 Shanghai `#3D3A3D -> #292629`)
+            return (
+                Color::rgb(52, 49, 54),
+                Color::rgb(30, 28, 33),
+                Color::rgb(74, 70, 78),
+                Color::rgb(38, 40, 46),
+            );
+        }
+
+        // Secondary distinct hue for rich lower/accent glow
+        let mut sec_idx = (best_idx + 1) % 4;
+        let mut sec_score = -1.0f32;
+        for (i, &(h, s, l)) in hsls.iter().enumerate() {
+            if i == best_idx {
+                continue;
+            }
+            let h_diff = ((h - h0 + 540.0) % 360.0 - 180.0).abs() / 180.0;
+            let sc = s * (0.65 + 0.35 * h_diff) * (1.0 - (l - 0.5).abs() * 0.4);
+            if sc > sec_score {
+                sec_score = sc;
+                sec_idx = i;
+            }
+        }
+        let (h1, s1, _) = hsls[sec_idx];
+
+        let s_velvet = (s0 * 1.25).clamp(0.52, 0.94);
+        let l_top = (0.095 + l0 * 0.095).clamp(0.105, 0.165);
+        let l_bot = (l_top * 0.72).clamp(0.072, 0.125);
+        let s_glow = if s1 >= 0.12 {
+            (s1 * 1.15).clamp(0.48, 0.92)
+        } else {
+            (s_velvet * 0.90).clamp(0.45, 0.88)
+        };
+        let h_glow = if s1 >= 0.12 { h1 } else { h0 };
+        let l_glow = (l_top + 0.090).clamp(0.185, 0.275);
+        let l_sb = (l_top + 0.028).clamp(0.115, 0.195);
+        let s_sb = (s_velvet * 0.78).clamp(0.36, 0.82);
+
+        (
+            hsl_to_color(h0, s_velvet, l_top),
+            hsl_to_color(h0, s_velvet * 0.90, l_bot),
+            hsl_to_color(h_glow, s_glow, l_glow),
+            hsl_to_color(h0, s_sb, l_sb),
+        )
+    }
+
+    /// Computes the exact expanding rounded-rectangle sheet geometry `(sheet_rect, corner_radius_dip)`
+    /// shared by `draw_album_expand_color_backdrop` and `ContainerDetail` content clipping so the
+    /// detail content and expanding album-color sheet ALWAYS stay 100% pixel-aligned.
+    pub fn compute_album_expand_sheet_rect(
+        area: RectF,
+        origin_rect: RectF,
+        expand_t: f32,
+    ) -> (RectF, f32) {
+        let t = if expand_t.is_finite() {
+            expand_t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let sx0 = origin_rect.x + (area.x - origin_rect.x) * t;
+        let sy0 = origin_rect.y + (area.y - origin_rect.y) * t;
+        let sw = (origin_rect.w + (area.w - origin_rect.w) * t).max(8.0);
+        let sh = (origin_rect.h + (area.h - origin_rect.h) * t).max(8.0);
+        let r_dip = if t < 0.25 {
+            14.0 + 12.0 * (t / 0.25)
+        } else {
+            let u = ((t - 0.72) / 0.26).clamp(0.0, 1.0);
+            let smooth = u * u * (3.0 - 2.0 * u);
+            26.0 * (1.0 - smooth)
+        };
+        (RectF::new(sx0, sy0, sw, sh), r_dip)
+    }
+
+    /// Renders a zero-banding GPU-dithered expanding album-color velvet backdrop that emerges
+    /// from behind `origin_rect` (clicked album cover) and expands smoothly into `area`, matching
+    /// iPadOS 26 Apple Music's Zoom Transition (rounded sheet `r: 14 -> 26 -> 0 DIP`, velvet base
+    /// `L ∈ [0.095, 0.165]`, luminous cover/header radial glow, zero 8-bit banding!).
+    pub fn draw_album_expand_color_backdrop(
+        &mut self,
+        area: RectF,
+        origin_rect: RectF,
+        expand_t: f32,
+        palette: [Color; 4],
+        alpha: f32,
+    ) {
+        if area.w <= 1.0 || area.h <= 1.0 || !expand_t.is_finite() || !alpha.is_finite() {
+            return;
+        }
+        let t = expand_t.clamp(0.0, 1.0);
+        let sm_alpha = {
+            let u = (t / 0.26).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let eff_alpha = (alpha.clamp(0.0, 1.0) * sm_alpha).clamp(0.0, 1.0);
+        if eff_alpha <= 0.002 || t <= 0.002 {
+            return;
+        }
+
+        let (sheet, r_dip) = Self::compute_album_expand_sheet_rect(area, origin_rect, t);
+
+        let (velvet_top, velvet_bot, lum_glow, _) = Self::derive_album_backdrop_colors(&palette);
+
+        let s = self.dpi_scale.max(1.0);
+        let w_px = (area.w * s).ceil().clamp(2.0, 4096.0) as u32;
+        let h_px = (area.h * s).ceil().clamp(2.0, 4096.0) as u32;
+        let sheet_cx_px = (sheet.center_x() - area.x) * s;
+        let sheet_cy_px = (sheet.center_y() - area.y) * s;
+        let sheet_hw_px = (sheet.w * 0.5) * s;
+        let sheet_hh_px = (sheet.h * 0.5) * s;
+        let sheet_max_px = (sheet.w.max(sheet.h)) * s;
+
+        let params = DitherAmbientParams {
+            width_px: w_px,
+            height_px: h_px,
+            mode: 1,
+            dpr: s,
+            base_top: velvet_top,
+            base_bot: velvet_bot,
+            orb_pos_rad: [
+                // Primary luminous glow radiating around the hero album cover region
+                [
+                    sheet_cx_px - sheet_hw_px * 0.36 * t,
+                    sheet_cy_px - sheet_hh_px * 0.38 * t,
+                    sheet_max_px * 0.64,
+                    sheet_max_px * 0.58,
+                ],
+                // Secondary warm/accent lower bloom (matches iPadOS C-Pop `#81173D` lower depth)
+                [
+                    sheet_cx_px + sheet_hw_px * 0.28 * t,
+                    sheet_cy_px + sheet_hh_px * 0.52 * t,
+                    sheet_max_px * 0.68,
+                    sheet_max_px * 0.56,
+                ],
+                // Subtle upper-right harmonic counterbalance
+                [
+                    sheet_cx_px + sheet_hw_px * 0.62 * t,
+                    sheet_cy_px - sheet_hh_px * 0.44 * t,
+                    sheet_max_px * 0.52,
+                    sheet_max_px * 0.48,
+                ],
+                [0.0; 4],
+            ],
+            orb_col: [
+                lum_glow.with_alpha(0.46),
+                lum_glow.lerp(palette[1], 0.28).with_alpha(0.32),
+                velvet_top.lerp(palette[2], 0.22).with_alpha(0.22),
+                Color::rgba(0, 0, 0, 0.0),
+            ],
+            top_sheen_h_px: 120.0 * s,
+            top_sheen_alpha: 0.028,
+            dither_amp_lsb: 1.25,
+            global_alpha: eff_alpha,
+            origin_geom_px: [sheet_cx_px, sheet_cy_px, sheet_hw_px, sheet_hh_px],
+            expand_params: [t, r_dip * s, 0.0, 0.0],
+        };
+
+        if self.draw_dithered_surface_to_rect(DitherSurfaceSlot::AmbientExpand, area, params) {
+            return;
+        }
+        // Graceful D2D fallback
+        self.fill_linear_gradient_rect(
+            sheet,
+            r_dip,
+            sheet.x,
+            sheet.y,
+            sheet.x,
+            sheet.bottom(),
+            velvet_top.with_alpha(eff_alpha),
+            velvet_bot.with_alpha(eff_alpha),
+        );
+    }
+
+    /// Renders an airy, exact rounded-rectangle SDF elevation shadow via HLSL + IGN TPDF dither
+    /// (zero oversized circular black halo, zero 8-bit banding!). Calibrated to iPadOS 26 Lyrics
+    /// cover shadow profile (`peak ~10%` below cover bottom, `0%` above top edge, `0%` by 22 DIP).
+    pub fn draw_soft_cover_shadow(
+        &mut self,
+        cover_rect: RectF,
+        corner_radius: f32,
+        offset_y_dip: f32,
+        spread_dip: f32,
+        alpha: f32,
+    ) {
+        if cover_rect.w <= 2.0 || cover_rect.h <= 2.0 || alpha <= 0.002 {
+            return;
+        }
+        let spread = spread_dip.clamp(4.0, 32.0);
+        let off_y = offset_y_dip.clamp(0.0, 24.0);
+        let pad = (spread * 2.4).ceil().clamp(14.0, 48.0);
+        // Slightly inset shadow core horizontally so top edge has ~0% dark halo while bottom lifts softly
+        let sh_rect = RectF::new(
+            cover_rect.x + 2.0,
+            cover_rect.y + off_y,
+            (cover_rect.w - 4.0).max(2.0),
+            (cover_rect.h - 2.0).max(2.0),
+        );
+        let dst = RectF::new(
+            sh_rect.x - pad,
+            sh_rect.y - pad,
+            sh_rect.w + pad * 2.0,
+            sh_rect.h + pad * 2.0,
+        );
+        let s = self.dpi_scale.max(1.0);
+        let w_px = (dst.w * s).ceil().clamp(4.0, 4096.0) as u32;
+        let h_px = (dst.h * s).ceil().clamp(4.0, 4096.0) as u32;
+
+        let params = DitherAmbientParams {
+            width_px: w_px,
+            height_px: h_px,
+            mode: 2,
+            dpr: s,
+            base_top: Color::rgba(0, 0, 0, 0.0),
+            base_bot: Color::rgba(0, 0, 0, 0.0),
+            orb_pos_rad: [[0.0; 4]; 4],
+            orb_col: [Color::rgba(0, 0, 0, 0.0); 4],
+            top_sheen_h_px: pad * s,
+            top_sheen_alpha: 0.0,
+            dither_amp_lsb: 1.0,
+            global_alpha: alpha.clamp(0.0, 0.45),
+            origin_geom_px: [
+                (sh_rect.center_x() - dst.x) * s,
+                (sh_rect.center_y() - dst.y) * s,
+                (sh_rect.w * 0.5) * s,
+                (sh_rect.h * 0.5) * s,
+            ],
+            expand_params: [0.0, corner_radius.max(0.0) * s, spread * s, 0.0],
+        };
+
+        if self.draw_dithered_surface_to_rect(DitherSurfaceSlot::CoverShadow, dst, params) {
+            return;
+        }
+        self.fill_radial_glow(
+            cover_rect.center_x(),
+            cover_rect.center_y() + off_y,
+            cover_rect.w * 0.56,
+            cover_rect.h * 0.54,
+            Color::rgba(0, 0, 0, (alpha * 0.85).clamp(0.0, 0.25)),
+            Color::rgba(0, 0, 0, 0.0),
+        );
+    }
+
+}
