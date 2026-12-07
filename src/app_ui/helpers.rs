@@ -1852,33 +1852,6 @@ pub(in crate::app_ui) fn spotify_card_to_media_card(c: spotify_api::SpotifyCard)
     }
 }
 
-pub(in crate::app_ui) fn spotify_detail_to_container(det: spotify_api::SpotifyDetail) -> ContainerDetailData {
-    ContainerDetailData {
-        id: det.id,
-        kind: det.kind,
-        title: det.title,
-        subtitle: det.subtitle,
-        description: det.description,
-        artwork_url: det.artwork_url,
-        motion_video_url: None,
-        tracks: det.tracks,
-        related_albums: det
-            .related_albums
-            .into_iter()
-            .map(spotify_card_to_media_card)
-            .collect(),
-        release_sections: det
-            .release_sections
-            .into_iter()
-            .map(|s: PlatformReleaseSection| ArtistReleaseSection {
-                key: s.key,
-                title: s.title,
-                items: s.items.into_iter().map(platform_card_to_media_card).collect(),
-            })
-            .collect(),
-    }
-}
-
 pub(in crate::app_ui) fn build_spotify_radio_shelf(tracks: &[AgentTrackInput]) -> EditorialShelf {
     let items = tracks
         .iter()

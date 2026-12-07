@@ -4,7 +4,7 @@ pub mod traits;
 pub use adapters::backend_for;
 pub use traits::{
     BackendAuthInput, BackendAuthStatus, BackendFetchContext, BoxFuture, MusicBackend,
-    TransportControlRequest,
+    PlatformSearchResult, TransportControlRequest,
 };
 use crate::am_agent::AgentTrackInput;
 use crate::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};

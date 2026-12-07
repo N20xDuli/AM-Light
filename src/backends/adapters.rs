@@ -2,9 +2,9 @@
 
 use super::traits::{
     BackendAuthInput, BackendAuthStatus, BackendFetchContext, BoxFuture, MusicBackend,
-    TransportControlRequest,
+    PlatformSearchResult, TransportControlRequest,
 };
-use super::{HomePageData, PlayHistoryBundle, PlaybackBackend, PlatformDetail};
+use super::{HomePageData, PlayHistoryBundle, PlaybackBackend, PlatformCard, PlatformDetail};
 use crate::am_agent::{self, AgentTrackInput};
 use crate::bilibili_api;
 use crate::local_media;
@@ -106,6 +106,34 @@ fn control_native_stream<'a>(
     })
 }
 
+fn local_card_to_platform_card(c: local_media::LocalCard) -> PlatformCard {
+    PlatformCard {
+        id: c.id,
+        kind: c.kind,
+        title: c.title,
+        subtitle: c.subtitle,
+        description: c.description,
+        artwork_url: c.artwork_url,
+        badge: c.badge,
+        track_input: c.track_input,
+        ..PlatformCard::default()
+    }
+}
+
+fn spotify_card_to_platform_card(c: spotify_api::SpotifyCard) -> PlatformCard {
+    PlatformCard {
+        id: c.id,
+        kind: c.kind,
+        title: c.title,
+        subtitle: c.subtitle,
+        description: c.description,
+        artwork_url: c.artwork_url,
+        badge: c.badge,
+        track_input: c.track_input,
+        ..PlatformCard::default()
+    }
+}
+
 fn apple_music_native_snapshot() -> SmtcState {
     if am_agent::is_agent_active() {
         return am_agent::get_playback_state();
@@ -194,6 +222,14 @@ impl MusicBackend for AppleMusicNativeBackend {
         _query: String,
         _ctx: BackendFetchContext,
     ) -> BoxFuture<'a, Result<Vec<AgentTrackInput>, String>> {
+        Box::pin(async { Err("Apple Music search uses storefront catalog loader".to_string()) })
+    }
+
+    fn search_catalog<'a>(
+        &'a self,
+        _query: String,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
         Box::pin(async { Err("Apple Music search uses storefront catalog loader".to_string()) })
     }
 
@@ -292,6 +328,14 @@ impl MusicBackend for AppleMusicWebBackend {
         AM_NATIVE.search_tracks(query, ctx)
     }
 
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        AM_NATIVE.search_catalog(query, ctx)
+    }
+
     fn fetch_detail<'a>(
         &'a self,
         kind: String,
@@ -316,6 +360,10 @@ impl MusicBackend for AppleMusicWebBackend {
 impl MusicBackend for NetEaseBackend {
     fn id(&self) -> PlaybackBackend {
         PlaybackBackend::NetEase
+    }
+
+    fn home_error_label(&self) -> &'static str {
+        "获取网易云精选失败"
     }
 
     fn sidebar_radio_label(&self) -> &'static str {
@@ -378,6 +426,24 @@ impl MusicBackend for NetEaseBackend {
         })
     }
 
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async move {
+            let (arts, albs, pls, songs) =
+                netease_api::search_catalog(&query, ctx.cookie_or_token.as_deref()).await?;
+            Ok(PlatformSearchResult {
+                artists: arts.iter().map(|c| c.to_platform_card()).collect(),
+                albums: albs.iter().map(|c| c.to_platform_card()).collect(),
+                playlists: pls.iter().map(|c| c.to_platform_card()).collect(),
+                songs,
+                direct_detail: None,
+            })
+        })
+    }
+
     fn fetch_detail<'a>(
         &'a self,
         kind: String,
@@ -412,6 +478,10 @@ impl MusicBackend for NetEaseBackend {
 impl MusicBackend for QQMusicBackend {
     fn id(&self) -> PlaybackBackend {
         PlaybackBackend::QQMusic
+    }
+
+    fn home_error_label(&self) -> &'static str {
+        "获取 QQ 音乐主页失败"
     }
 
     fn sidebar_radio_label(&self) -> &'static str {
@@ -472,6 +542,24 @@ impl MusicBackend for QQMusicBackend {
         })
     }
 
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async move {
+            let (arts, albs, pls, songs) =
+                qq_api::search_catalog(&query, ctx.cookie_or_token.as_deref()).await?;
+            Ok(PlatformSearchResult {
+                artists: arts.into_iter().map(|c| c.into_platform_card()).collect(),
+                albums: albs.into_iter().map(|c| c.into_platform_card()).collect(),
+                playlists: pls.into_iter().map(|c| c.into_platform_card()).collect(),
+                songs,
+                direct_detail: None,
+            })
+        })
+    }
+
     fn fetch_detail<'a>(
         &'a self,
         kind: String,
@@ -490,7 +578,12 @@ impl MusicBackend for QQMusicBackend {
         ctx: BackendFetchContext,
     ) -> BoxFuture<'a, Result<PlayHistoryBundle, String>> {
         Box::pin(async move {
-            qq_api::fetch_recent_plays(ctx.cookie_or_token.as_deref(), 80).await
+            let limit = if ctx.history_limit > 0 {
+                ctx.history_limit
+            } else {
+                80
+            };
+            qq_api::fetch_recent_plays(ctx.cookie_or_token.as_deref(), limit).await
         })
     }
 }
@@ -565,6 +658,35 @@ impl MusicBackend for LocalBackend {
         Box::pin(async move {
             let res = local_media::search_library(&ctx.local_sources, &query).await?;
             Ok(res.songs)
+        })
+    }
+
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async move {
+            let sr = local_media::search_library(&ctx.local_sources, &query).await?;
+            Ok(PlatformSearchResult {
+                artists: sr
+                    .artists
+                    .into_iter()
+                    .map(local_card_to_platform_card)
+                    .collect(),
+                albums: sr
+                    .albums
+                    .into_iter()
+                    .map(local_card_to_platform_card)
+                    .collect(),
+                playlists: sr
+                    .playlists
+                    .into_iter()
+                    .map(local_card_to_platform_card)
+                    .collect(),
+                songs: sr.songs,
+                direct_detail: None,
+            })
         })
     }
 
@@ -662,6 +784,42 @@ impl MusicBackend for BilibiliBackend {
         Box::pin(async move {
             let res = bilibili_api::search(&query, ctx.cookie_or_token.as_deref()).await?;
             Ok(res.songs)
+        })
+    }
+
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async move {
+            let sr = bilibili_api::search(&query, ctx.cookie_or_token.as_deref()).await?;
+            if let Some(det) = sr.direct_detail {
+                return Ok(PlatformSearchResult {
+                    direct_detail: Some(det.into_platform_detail()),
+                    ..PlatformSearchResult::default()
+                });
+            }
+            let mut artists = Vec::new();
+            let mut albums = Vec::new();
+            let mut playlists = Vec::new();
+            for c in sr.cards {
+                let pc = c.to_platform_card();
+                match pc.kind.as_str() {
+                    "bili-up" => artists.push(pc),
+                    "bili-fav" | "bili-season" | "bili-series" | "bili-channel" => {
+                        playlists.push(pc)
+                    }
+                    _ => albums.push(pc),
+                }
+            }
+            Ok(PlatformSearchResult {
+                artists,
+                albums,
+                playlists,
+                songs: sr.songs,
+                direct_detail: None,
+            })
         })
     }
 
@@ -780,6 +938,57 @@ impl MusicBackend for SpotifyBackend {
         })
     }
 
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async move {
+            let cred = ctx.cookie_or_token.unwrap_or_default();
+            let sr = spotify_api::search(&query, &cred).await?;
+            if let Some(det) = sr.direct_detail {
+                return Ok(PlatformSearchResult {
+                    direct_detail: Some(PlatformDetail {
+                        id: det.id,
+                        kind: det.kind,
+                        title: det.title,
+                        subtitle: det.subtitle,
+                        description: det.description,
+                        artwork_url: det.artwork_url,
+                        tracks: det.tracks,
+                        related_cards: det
+                            .related_albums
+                            .into_iter()
+                            .map(spotify_card_to_platform_card)
+                            .collect(),
+                        release_sections: det.release_sections,
+                        ..PlatformDetail::default()
+                    }),
+                    ..PlatformSearchResult::default()
+                });
+            }
+            Ok(PlatformSearchResult {
+                artists: sr
+                    .artists
+                    .into_iter()
+                    .map(spotify_card_to_platform_card)
+                    .collect(),
+                albums: sr
+                    .albums
+                    .into_iter()
+                    .map(spotify_card_to_platform_card)
+                    .collect(),
+                playlists: sr
+                    .playlists
+                    .into_iter()
+                    .map(spotify_card_to_platform_card)
+                    .collect(),
+                songs: sr.songs,
+                direct_detail: None,
+            })
+        })
+    }
+
     fn fetch_detail<'a>(
         &'a self,
         kind: String,
@@ -863,6 +1072,14 @@ impl MusicBackend for ExternalSmtcBackend {
         _ctx: BackendFetchContext,
     ) -> BoxFuture<'a, Result<Vec<AgentTrackInput>, String>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn search_catalog<'a>(
+        &'a self,
+        _query: String,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async { Ok(PlatformSearchResult::default()) })
     }
 
     fn fetch_detail<'a>(

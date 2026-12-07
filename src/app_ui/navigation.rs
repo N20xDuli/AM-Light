@@ -19,8 +19,68 @@ impl AppUi {
             return;
         }
 
-        // Backend-adaptive Library routes for NetEase & QQ Music!
+        // Backend-adaptive Library routes for NetEase, QQ Music, Local, Bilibili & Spotify!
         let lib_guard = Self::route_to_lib_key(route).and_then(|k| self.acquire_lib_in_flight(k));
+        if matches!(route, PageRoute::LibRecent)
+            && matches!(
+                self.settings.playback_backend,
+                PlaybackBackend::NetEase
+                    | PlaybackBackend::QQMusic
+                    | PlaybackBackend::Bilibili
+                    | PlaybackBackend::Spotify
+            )
+        {
+            let backend = self.settings.playback_backend;
+            let (should_fetch, ctx) = match backend {
+                PlaybackBackend::NetEase => (
+                    true,
+                    backends::BackendFetchContext {
+                        cookie_or_token: non_empty_opt(&self.settings.netease_cookie),
+                        uid: self.settings.netease_uid,
+                        ..backends::BackendFetchContext::default()
+                    },
+                ),
+                PlaybackBackend::QQMusic => (
+                    true,
+                    backends::BackendFetchContext {
+                        cookie_or_token: non_empty_opt(&self.settings.qq_cookie),
+                        history_limit: 50,
+                        ..backends::BackendFetchContext::default()
+                    },
+                ),
+                PlaybackBackend::Bilibili => (
+                    !self.settings.bili_cookie.trim().is_empty(),
+                    backends::BackendFetchContext {
+                        cookie_or_token: non_empty_opt(&self.settings.bili_cookie),
+                        ..backends::BackendFetchContext::default()
+                    },
+                ),
+                PlaybackBackend::Spotify => {
+                    let tok = self.settings.spotify_token.trim().to_string();
+                    let has_auth = !tok.is_empty() || spotify_api::has_saved_session();
+                    (
+                        has_auth,
+                        backends::BackendFetchContext {
+                            cookie_or_token: (!tok.is_empty()).then_some(tok),
+                            ..backends::BackendFetchContext::default()
+                        },
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                let _guard = lib_guard;
+                if should_fetch {
+                    if let Ok(bundle) = backends::backend_for(backend).fetch_history(ctx).await {
+                        let _ = tx.send(AsyncMsg::PlayHistoryLoaded { backend, bundle });
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
         match self.settings.playback_backend {
             PlaybackBackend::NetEase => {
                 let tx = self.tx.clone();
@@ -31,17 +91,12 @@ impl AppUi {
                 self.rt.spawn(async move {
                     let _guard = lib_guard;
                     let ck_opt = non_empty_opt(&ck);
+                    let home_ctx = || backends::BackendFetchContext {
+                        cookie_or_token: ck_opt.clone(),
+                        uid,
+                        ..backends::BackendFetchContext::default()
+                    };
                     match r {
-                        PageRoute::LibRecent => {
-                            if let Ok(bundle) =
-                                netease_api::fetch_play_history_bundle(ck_opt.as_deref(), uid).await
-                            {
-                                let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
-                                    backend: PlaybackBackend::NetEase,
-                                    bundle,
-                                });
-                            }
-                        }
                         PageRoute::LibSongs => {
                             let mut songs = Vec::new();
                             if uid > 0 && !ck.trim().is_empty() {
@@ -123,9 +178,11 @@ impl AppUi {
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
-                                    cards = b
-                                        .home_data
+                                if let Ok(hd) = backends::backend_for(PlaybackBackend::NetEase)
+                                    .fetch_home(home_ctx())
+                                    .await
+                                {
+                                    cards = hd
                                         .playlists
                                         .into_iter()
                                         .map(platform_card_to_media_card)
@@ -156,9 +213,11 @@ impl AppUi {
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
-                                    cards = b
-                                        .home_data
+                                if let Ok(hd) = backends::backend_for(PlaybackBackend::NetEase)
+                                    .fetch_home(home_ctx())
+                                    .await
+                                {
+                                    cards = hd
                                         .playlists
                                         .into_iter()
                                         .map(platform_card_to_media_card)
@@ -181,9 +240,11 @@ impl AppUi {
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
-                                    cards = b
-                                        .home_data
+                                if let Ok(hd) = backends::backend_for(PlaybackBackend::NetEase)
+                                    .fetch_home(home_ctx())
+                                    .await
+                                {
+                                    cards = hd
                                         .albums
                                         .into_iter()
                                         .map(platform_card_to_media_card)
@@ -206,12 +267,14 @@ impl AppUi {
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(b) = netease_api::fetch_home_bundle(ck_opt.as_deref(), uid).await {
-                                    for sec in b
-                                        .home_data
+                                if let Ok(hd) = backends::backend_for(PlaybackBackend::NetEase)
+                                    .fetch_home(home_ctx())
+                                    .await
+                                {
+                                    for sec in hd
                                         .home_sections
                                         .into_iter()
-                                        .chain(b.home_data.browse_sections.into_iter())
+                                        .chain(hd.browse_sections.into_iter())
                                     {
                                         for it in sec.items {
                                             if it.kind == "ne-artist" {
@@ -241,17 +304,11 @@ impl AppUi {
                 self.rt.spawn(async move {
                     let _guard = lib_guard;
                     let ck_opt = non_empty_opt(&ck);
+                    let home_ctx = || backends::BackendFetchContext {
+                        cookie_or_token: ck_opt.clone(),
+                        ..backends::BackendFetchContext::default()
+                    };
                     match r {
-                        PageRoute::LibRecent => {
-                            if let Ok(bundle) =
-                                qq_api::fetch_recent_plays(ck_opt.as_deref(), 50).await
-                            {
-                                let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
-                                    backend: PlaybackBackend::QQMusic,
-                                    bundle,
-                                });
-                            }
-                        }
                         PageRoute::LibSongs => {
                             let mut songs = Vec::new();
                             if !ck.trim().is_empty() {
@@ -299,7 +356,10 @@ impl AppUi {
                                     track_input: None,
                                 },
                             ];
-                            if let Ok(data) = qq_api::fetch_home_page_data(ck_opt.as_deref()).await {
+                            if let Ok(data) = backends::backend_for(PlaybackBackend::QQMusic)
+                                .fetch_home(home_ctx())
+                                .await
+                            {
                                 cards.extend(
                                     data.playlists.into_iter().map(platform_card_to_media_card),
                                 );
@@ -321,7 +381,10 @@ impl AppUi {
                                 }
                             }
                             if cards.is_empty() {
-                                if let Ok(data) = qq_api::fetch_home_page_data(ck_opt.as_deref()).await {
+                                if let Ok(data) = backends::backend_for(PlaybackBackend::QQMusic)
+                                    .fetch_home(home_ctx())
+                                    .await
+                                {
                                     cards = data
                                         .playlists
                                         .into_iter()
@@ -336,7 +399,10 @@ impl AppUi {
                             });
                         }
                         PageRoute::LibAlbums => {
-                            if let Ok(data) = qq_api::fetch_home_page_data(ck_opt.as_deref()).await {
+                            if let Ok(data) = backends::backend_for(PlaybackBackend::QQMusic)
+                                .fetch_home(home_ctx())
+                                .await
+                            {
                                 let cards: Vec<MediaCardItem> = data
                                     .albums
                                     .into_iter()
@@ -392,18 +458,6 @@ impl AppUi {
                     let _guard = lib_guard;
                     let ck_opt = non_empty_opt(&ck);
                     match r {
-                        PageRoute::LibRecent => {
-                            if !ck.trim().is_empty() {
-                                if let Ok(bundle) =
-                                    bilibili_api::fetch_watch_history(&ck, 60).await
-                                {
-                                    let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
-                                        backend: PlaybackBackend::Bilibili,
-                                        bundle,
-                                    });
-                                }
-                            }
-                        }
                         PageRoute::LibSongs => {
                             let tracks = match bilibili_api::fetch_home_bundle(ck_opt.as_deref()).await {
                                 Ok(b) if !b.tracks.is_empty() => b.tracks,
@@ -517,16 +571,6 @@ impl AppUi {
                 self.rt.spawn(async move {
                     let _guard = lib_guard;
                     match r {
-                        PageRoute::LibRecent => {
-                            if has_auth {
-                                if let Ok(bundle) = spotify_api::fetch_recently_played(&tok).await {
-                                    let _ = tx.send(AsyncMsg::PlayHistoryLoaded {
-                                        backend: PlaybackBackend::Spotify,
-                                        bundle,
-                                    });
-                                }
-                            }
-                        }
                         PageRoute::LibSongs => {
                             if has_auth {
                                 if let Ok(songs) = spotify_api::fetch_user_saved_tracks(&tok).await {

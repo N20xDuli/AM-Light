@@ -6,7 +6,7 @@
 
 use super::{
     BackendCapabilities, HomePageData, LocalNasSource, PlayHistoryBundle, PlaybackBackend,
-    PlatformDetail,
+    PlatformCard, PlatformDetail,
 };
 use crate::am_agent::AgentTrackInput;
 use crate::lyrics::LyricsSourcePref;
@@ -47,6 +47,19 @@ pub struct BackendFetchContext {
     pub uid: u64,
     pub local_sources: Vec<LocalNasSource>,
     pub force_refresh: bool,
+    /// Optional entry cap for `fetch_history` (`0` uses the backend's default limit).
+    pub history_limit: usize,
+}
+
+/// Normalized catalog search response shared across non-Apple-Music backends.
+#[derive(Clone, Debug, Default)]
+pub struct PlatformSearchResult {
+    pub artists: Vec<PlatformCard>,
+    pub albums: Vec<PlatformCard>,
+    pub playlists: Vec<PlatformCard>,
+    pub songs: Vec<AgentTrackInput>,
+    /// Direct container detail returned when the search query resolves to a platform URL/ID.
+    pub direct_detail: Option<PlatformDetail>,
 }
 
 /// Parameters for unified transport control dispatch (`play`, `pause`, `next`, `prev`, `seek`, `volume`).
@@ -90,6 +103,10 @@ pub trait MusicBackend: Send + Sync {
 
     fn home_heading(&self) -> &'static str {
         self.id().home_heading()
+    }
+
+    fn home_error_label(&self) -> &'static str {
+        "获取主页内容失败"
     }
 
     fn browse_heading(&self) -> &'static str {
@@ -149,6 +166,12 @@ pub trait MusicBackend: Send + Sync {
         query: String,
         ctx: BackendFetchContext,
     ) -> BoxFuture<'a, Result<Vec<AgentTrackInput>, String>>;
+
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>>;
 
     fn fetch_detail<'a>(
         &'a self,
