@@ -226,19 +226,66 @@ fn is_mzstatic_size_tail(tail: &str) -> bool {
     (16..=8192).contains(&w) && (16..=8192).contains(&h)
 }
 
+/// Returns `true` when `base` is hosted on `*.music.126.net` and `query` is strictly a pure
+/// NetEase resize parameter `param=<W>y<H>` (or `<W>x<H>`) with dimensions in `16..=8192`
+/// and no additional query parameters.
+fn is_netease_music126_resize_query(base: &str, query: &str) -> bool {
+    let Some(after_scheme) = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    let is_music126 = host.eq_ignore_ascii_case("music.126.net")
+        || (host.len() > ".music.126.net".len()
+            && host
+                .get(host.len() - ".music.126.net".len()..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(".music.126.net")));
+    if !is_music126 {
+        return false;
+    }
+    let Some(dims) = query.strip_prefix("param=") else {
+        return false;
+    };
+    let Some(sep_idx) = dims.find(|c| c == 'y' || c == 'Y' || c == 'x' || c == 'X') else {
+        return false;
+    };
+    let w_str = &dims[..sep_idx];
+    let h_str = &dims[sep_idx + 1..];
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) else {
+        return false;
+    };
+    (16..=8192).contains(&w) && (16..=8192).contains(&h)
+}
+
 /// Zero-allocation `&str` variant of [`artwork_canonical_stem`]: normalizes an Apple Music / mzstatic
-/// artwork URL across sizes (`120x120`, `240x240`, `360x360`, `600x600`) to a single canonical
-/// identity stem with ZERO heap allocation.
+/// artwork URL across sizes (`120x120`, `240x240`, `360x360`, `600x600`) AND NetEase `*.music.126.net`
+/// resize-only `?param=<W>y<H>` URLs to a single canonical identity stem with ZERO heap allocation.
 /// Strictly preserves `smtc://` keys, signed/generated query URLs (e.g. `.../gen/1200x1200AM.*.jpg?...`),
-/// and non-dimension CDN filenames (e.g. NetEase/QQ numeric IDs) so distinct covers NEVER collide.
+/// and non-dimension CDN filenames so distinct covers NEVER collide.
 pub fn artwork_canonical_stem_ref(url: &str) -> &str {
     let t = url.trim();
     if t.starts_with("smtc://") || (!t.starts_with("http://") && !t.starts_with("https://")) {
         return t;
     }
     // Query-bearing URLs (including Apple's `/gen/1200x1200AM.*.jpg?c1=...&t=...` generated playlist art
-    // and signed blobstore URLs) distinguish artwork by query params and must NEVER be collapsed.
-    if t.contains('?') {
+    // and signed blobstore URLs) distinguish artwork by query params and must NEVER be collapsed,
+    // EXCEPT pure NetEase `*.music.126.net` `?param=<W>y<H>` resize suffixes.
+    if let Some(q_idx) = t.find('?') {
+        let base = &t[..q_idx];
+        let query = &t[q_idx + 1..];
+        if is_netease_music126_resize_query(base, query) {
+            return base;
+        }
         return t;
     }
     if let Some(slash) = t.rfind('/') {
@@ -4207,6 +4254,45 @@ pub struct EditorialShelf {
     pub items: Vec<EditorialItem>,
 }
 
+/// Drops redundant bilingual English boilerplate subtitles (such as `"Top Picks for You"`,
+/// `"Recently Played"`, `"Made For You"`, etc.) when attached under a CJK shelf title, or
+/// exact title duplicates, while preserving genuinely informative editorial metadata.
+fn sanitize_editorial_shelf_subtitle(title: &str, raw_subtitle: &str) -> String {
+    let sub = raw_subtitle.trim();
+    if sub.is_empty() {
+        return String::new();
+    }
+    let ttl = title.trim();
+    if !ttl.is_empty() && sub.eq_ignore_ascii_case(ttl) {
+        return String::new();
+    }
+    let has_cjk = ttl.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+    });
+    if has_cjk {
+        let lower = sub.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "top picks for you"
+                | "top picks"
+                | "recently played"
+                | "made for you"
+                | "official charts"
+                | "top albums"
+                | "top songs"
+                | "personal & recommended stations"
+                | "featured live radio"
+                | "station genre"
+        ) {
+            return String::new();
+        }
+    }
+    sub.to_string()
+}
+
 fn format_artwork_template_with_crop(raw: &str, w: u32, h: u32, default_crop: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4673,21 +4759,23 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
             }
 
             if !parsed_items.is_empty() {
-                shelves.push(EditorialShelf {
-                    title: if title.is_empty() {
-                        match shelf_kind {
-                            EditorialShelfKind::HomeTopPicks => "为你精选".to_string(),
-                            EditorialShelfKind::NewFeatureHero | EditorialShelfKind::HeroFlowcase => {
-                                String::new()
-                            }
-                            EditorialShelfKind::TrackGrid => "热门新歌".to_string(),
-                            EditorialShelfKind::RadioStationRow => "Apple Music 广播电台".to_string(),
-                            EditorialShelfKind::SquareShelf => "推荐精选".to_string(),
+                let final_title = if title.is_empty() {
+                    match shelf_kind {
+                        EditorialShelfKind::HomeTopPicks => "为你精选".to_string(),
+                        EditorialShelfKind::NewFeatureHero | EditorialShelfKind::HeroFlowcase => {
+                            String::new()
                         }
-                    } else {
-                        title
-                    },
-                    subtitle: shelf_sub,
+                        EditorialShelfKind::TrackGrid => "热门新歌".to_string(),
+                        EditorialShelfKind::RadioStationRow => "Apple Music 广播电台".to_string(),
+                        EditorialShelfKind::SquareShelf => "推荐精选".to_string(),
+                    }
+                } else {
+                    title
+                };
+                let final_sub = sanitize_editorial_shelf_subtitle(&final_title, &shelf_sub);
+                shelves.push(EditorialShelf {
+                    title: final_title,
+                    subtitle: final_sub,
                     kind: shelf_kind,
                     items: parsed_items,
                 });
@@ -4913,6 +5001,209 @@ async fn confirm_home_shelves_motion_artwork(
     }
 }
 
+fn build_personalized_home_shelves(
+    rec_groups: Vec<(String, Vec<EditorialItem>)>,
+    recent_items: Vec<EditorialItem>,
+) -> Vec<EditorialShelf> {
+    let mut shelves: Vec<EditorialShelf> = Vec::new();
+
+    // Build Shelf 1: `为你精选` (`HomeTopPicks` tall 3:4 portrait cards matching official Apple Music!)
+    // Priority: Personal/Mood stations -> Top animated Mixes/Playlists -> Latest Releases / Recent Picks
+    let mut top_picks: Vec<EditorialItem> = Vec::new();
+    let mut picked_ids = std::collections::HashSet::new();
+    let mut push_pick = |it: &EditorialItem, eyebrow: &str, max_n: usize| {
+        if top_picks.len() >= max_n || !picked_ids.insert(it.id.clone()) {
+            return;
+        }
+        let mut p = it.clone();
+        p.badge = eyebrow.to_string();
+        top_picks.push(p);
+    };
+
+    // 1. User's personal station & animated stations first (e.g. "xxx的电台", Discovery Station, Mood Stations)
+    for (gt, items) in &rec_groups {
+        let is_station_group = gt.contains("电台")
+            || gt.contains("ステーション")
+            || gt.contains("心情")
+            || gt.contains("ムード")
+            || gt.to_ascii_lowercase().contains("station")
+            || gt.to_ascii_lowercase().contains("mood");
+        if is_station_group {
+            for it in items
+                .iter()
+                .filter(|x| x.motion_video_url.is_some() || x.kind == "station")
+                .take(2)
+            {
+                let lbl = if gt.contains("心情") || gt.contains("ムード") {
+                    "符合心情的音乐"
+                } else {
+                    "为你推荐"
+                };
+                push_pick(it, lbl, 8);
+            }
+        }
+    }
+    // 2. Top personalized mixes & new releases
+    for (gt, items) in &rec_groups {
+        if gt.contains("最近播放") || gt.contains("最近の再生") {
+            continue;
+        }
+        let lbl = if gt.contains("新发行") || gt.contains("ニューリリース") {
+            "新发行"
+        } else if gt.contains("歌单") || gt.contains("Mix") {
+            "为你推荐"
+        } else {
+            gt.as_str()
+        };
+        if let Some(best) = items
+            .iter()
+            .find(|x| x.motion_tall_video_url.is_some() || x.motion_video_url.is_some())
+            .or_else(|| items.first())
+        {
+            push_pick(best, lbl, 8);
+        }
+    }
+    // 3. Fill remaining slots up to 6 with animated items from recent/recommendations
+    for it in &recent_items {
+        if it.motion_video_url.is_some() {
+            push_pick(it, "为你推荐", 6);
+        }
+    }
+
+    if !top_picks.is_empty() {
+        shelves.push(EditorialShelf {
+            title: "为你精选".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::HomeTopPicks,
+            items: top_picks,
+        });
+    }
+
+    // Build Shelf 2: `最近播放` (prefer recommendations `最近播放` if it already has inline motion, else `v1/me/recent/played`)
+    let mut added_recent = false;
+    if let Some((_, rec_recent)) = rec_groups
+        .iter()
+        .find(|(gt, _)| gt.contains("最近播放") || gt.contains("最近の再生"))
+    {
+        shelves.push(EditorialShelf {
+            title: "最近播放".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: rec_recent.clone(),
+        });
+        added_recent = true;
+    } else if !recent_items.is_empty() {
+        shelves.push(EditorialShelf {
+            title: "最近播放".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: recent_items,
+        });
+        added_recent = true;
+    }
+
+    // Remaining personalized recommendation shelves (Mixes, New Releases, Anime/Genres, Recommended Stations, Moods, Decades...)
+    for (gt, items) in rec_groups {
+        if added_recent && (gt.contains("最近播放") || gt.contains("最近の再生")) {
+            continue;
+        }
+        if shelves.len() >= 14 {
+            break;
+        }
+        shelves.push(EditorialShelf {
+            title: gt,
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items,
+        });
+    }
+
+    shelves
+}
+
+fn build_fallback_chart_home_shelves(cj: &Value, sf: &str) -> Vec<EditorialShelf> {
+    let mut shelves: Vec<EditorialShelf> = Vec::new();
+    let mut picks: Vec<EditorialItem> = Vec::new();
+    let mut chart_shelves: Vec<EditorialShelf> = Vec::new();
+
+    if let Some(pl_arr) = cj
+        .pointer("/results/playlists/0/data")
+        .and_then(Value::as_array)
+    {
+        let items: Vec<EditorialItem> = pl_arr
+            .iter()
+            .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 480))
+            .collect();
+        for it in &items {
+            if it.motion_video_url.is_some() && picks.len() < 4 {
+                let mut p = it.clone();
+                p.badge = "编辑精选歌单".to_string();
+                picks.push(p);
+            }
+        }
+        if !items.is_empty() {
+            chart_shelves.push(EditorialShelf {
+                title: "热门精选歌单".to_string(),
+                subtitle: String::new(),
+                kind: EditorialShelfKind::SquareShelf,
+                items,
+            });
+        }
+    }
+    if let Some(alb_arr) = cj
+        .pointer("/results/albums/0/data")
+        .and_then(Value::as_array)
+    {
+        let items: Vec<EditorialItem> = alb_arr
+            .iter()
+            .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 480))
+            .collect();
+        for it in &items {
+            if it.motion_video_url.is_some() && picks.len() < 6 {
+                let mut p = it.clone();
+                p.badge = "热门精选专辑".to_string();
+                picks.push(p);
+            }
+        }
+        if !items.is_empty() {
+            chart_shelves.push(EditorialShelf {
+                title: "热门专辑".to_string(),
+                subtitle: String::new(),
+                kind: EditorialShelfKind::SquareShelf,
+                items,
+            });
+        }
+    }
+    if let Some(song_arr) = cj
+        .pointer("/results/songs/0/data")
+        .and_then(Value::as_array)
+    {
+        let items: Vec<EditorialItem> = song_arr
+            .iter()
+            .take(12)
+            .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 160))
+            .collect();
+        if !items.is_empty() {
+            chart_shelves.push(EditorialShelf {
+                title: "飙升单曲榜单".to_string(),
+                subtitle: String::new(),
+                kind: EditorialShelfKind::TrackGrid,
+                items,
+            });
+        }
+    }
+    if !picks.is_empty() {
+        shelves.push(EditorialShelf {
+            title: "为你精选".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::HomeTopPicks,
+            items: picks,
+        });
+    }
+    shelves.extend(chart_shelves);
+    shelves
+}
+
 pub async fn fetch_home_editorial_shelves(
     storefront: &str,
     user_token: Option<&str>,
@@ -4987,112 +5278,7 @@ pub async fn fetch_home_editorial_shelves(
             }
         }
 
-        // Build Shelf 1: `为你精选` (`HomeTopPicks` tall 3:4 portrait cards matching official Apple Music!)
-        // Priority: Personal/Mood stations -> Top animated Mixes/Playlists -> Latest Releases / Recent Picks
-        let mut top_picks: Vec<EditorialItem> = Vec::new();
-        let mut picked_ids = std::collections::HashSet::new();
-        let mut push_pick = |it: &EditorialItem, eyebrow: &str, max_n: usize| {
-            if top_picks.len() >= max_n || !picked_ids.insert(it.id.clone()) {
-                return;
-            }
-            let mut p = it.clone();
-            p.badge = eyebrow.to_string();
-            top_picks.push(p);
-        };
-
-        // 1. User's personal station & animated stations first (e.g. "xxx的电台", Discovery Station, Mood Stations)
-        for (gt, items) in &rec_groups {
-            let is_station_group = gt.contains("电台")
-                || gt.contains("ステーション")
-                || gt.contains("心情")
-                || gt.contains("ムード")
-                || gt.to_ascii_lowercase().contains("station")
-                || gt.to_ascii_lowercase().contains("mood");
-            if is_station_group {
-                for it in items.iter().filter(|x| x.motion_video_url.is_some() || x.kind == "station").take(2) {
-                    let lbl = if gt.contains("心情") || gt.contains("ムード") {
-                        "符合心情的音乐"
-                    } else {
-                        "为你推荐"
-                    };
-                    push_pick(it, lbl, 8);
-                }
-            }
-        }
-        // 2. Top personalized mixes & new releases
-        for (gt, items) in &rec_groups {
-            if gt.contains("最近播放") || gt.contains("最近の再生") {
-                continue;
-            }
-            let lbl = if gt.contains("新发行") || gt.contains("ニューリリース") {
-                "新发行"
-            } else if gt.contains("歌单") || gt.contains("Mix") {
-                "为你推荐"
-            } else {
-                gt.as_str()
-            };
-            if let Some(best) = items
-                .iter()
-                .find(|x| x.motion_tall_video_url.is_some() || x.motion_video_url.is_some())
-                .or_else(|| items.first())
-            {
-                push_pick(best, lbl, 8);
-            }
-        }
-        // 3. Fill remaining slots up to 6 with animated items from recent/recommendations
-        for it in &recent_items {
-            if it.motion_video_url.is_some() {
-                push_pick(it, "为你推荐", 6);
-            }
-        }
-
-        if !top_picks.is_empty() {
-            shelves.push(EditorialShelf {
-                title: "为你精选".to_string(),
-                subtitle: "Top Picks for You".to_string(),
-                kind: EditorialShelfKind::HomeTopPicks,
-                items: top_picks,
-            });
-        }
-
-        // Build Shelf 2: `最近播放` (prefer recommendations `最近播放` if it already has inline motion, else `v1/me/recent/played`)
-        let mut added_recent = false;
-        if let Some((_, rec_recent)) = rec_groups
-            .iter()
-            .find(|(gt, _)| gt.contains("最近播放") || gt.contains("最近の再生"))
-        {
-            shelves.push(EditorialShelf {
-                title: "最近播放".to_string(),
-                subtitle: "Recently Played".to_string(),
-                kind: EditorialShelfKind::SquareShelf,
-                items: rec_recent.clone(),
-            });
-            added_recent = true;
-        } else if !recent_items.is_empty() {
-            shelves.push(EditorialShelf {
-                title: "最近播放".to_string(),
-                subtitle: "Recently Played".to_string(),
-                kind: EditorialShelfKind::SquareShelf,
-                items: recent_items,
-            });
-            added_recent = true;
-        }
-
-        // Remaining personalized recommendation shelves (Mixes, New Releases, Anime/Genres, Recommended Stations, Moods, Decades...)
-        for (gt, items) in rec_groups {
-            if added_recent && (gt.contains("最近播放") || gt.contains("最近の再生")) {
-                continue;
-            }
-            if shelves.len() >= 14 {
-                break;
-            }
-            shelves.push(EditorialShelf {
-                title: gt,
-                subtitle: "Made For You".to_string(),
-                kind: EditorialShelfKind::SquareShelf,
-                items,
-            });
-        }
+        shelves.extend(build_personalized_home_shelves(rec_groups, recent_items));
     }
 
     // Fallback (signed out or empty recommendations): official Charts + Spotlight
@@ -5101,84 +5287,7 @@ pub async fn fetch_home_editorial_shelves(
             "v1/catalog/{sf}/charts?types=albums,playlists,songs&extend=editorialVideo,editorialArtwork,editorialNotes,audioTraits&limit=18&l={loc}"
         );
         if let Ok(cj) = fetch_am_api(charts_path, utok.clone(), None, Some(sf.to_string())).await {
-            let mut picks: Vec<EditorialItem> = Vec::new();
-            let mut chart_shelves: Vec<EditorialShelf> = Vec::new();
-
-            if let Some(pl_arr) = cj
-                .pointer("/results/playlists/0/data")
-                .and_then(Value::as_array)
-            {
-                let items: Vec<EditorialItem> = pl_arr
-                    .iter()
-                    .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 480))
-                    .collect();
-                for it in &items {
-                    if it.motion_video_url.is_some() && picks.len() < 4 {
-                        let mut p = it.clone();
-                        p.badge = "编辑精选歌单".to_string();
-                        picks.push(p);
-                    }
-                }
-                if !items.is_empty() {
-                    chart_shelves.push(EditorialShelf {
-                        title: "热门精选歌单".to_string(),
-                        subtitle: "Official Charts".to_string(),
-                        kind: EditorialShelfKind::SquareShelf,
-                        items,
-                    });
-                }
-            }
-            if let Some(alb_arr) = cj
-                .pointer("/results/albums/0/data")
-                .and_then(Value::as_array)
-            {
-                let items: Vec<EditorialItem> = alb_arr
-                    .iter()
-                    .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 480))
-                    .collect();
-                for it in &items {
-                    if it.motion_video_url.is_some() && picks.len() < 6 {
-                        let mut p = it.clone();
-                        p.badge = "热门精选专辑".to_string();
-                        picks.push(p);
-                    }
-                }
-                if !items.is_empty() {
-                    chart_shelves.push(EditorialShelf {
-                        title: "热门专辑".to_string(),
-                        subtitle: "Top Albums".to_string(),
-                        kind: EditorialShelfKind::SquareShelf,
-                        items,
-                    });
-                }
-            }
-            if let Some(song_arr) = cj
-                .pointer("/results/songs/0/data")
-                .and_then(Value::as_array)
-            {
-                let items: Vec<EditorialItem> = song_arr
-                    .iter()
-                    .take(12)
-                    .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 160))
-                    .collect();
-                if !items.is_empty() {
-                    chart_shelves.push(EditorialShelf {
-                        title: "飙升单曲榜单".to_string(),
-                        subtitle: "Top Songs".to_string(),
-                        kind: EditorialShelfKind::TrackGrid,
-                        items,
-                    });
-                }
-            }
-            if !picks.is_empty() {
-                shelves.push(EditorialShelf {
-                    title: "为你精选".to_string(),
-                    subtitle: "Top Picks".to_string(),
-                    kind: EditorialShelfKind::HomeTopPicks,
-                    items: picks,
-                });
-            }
-            shelves.extend(chart_shelves);
+            shelves.extend(build_fallback_chart_home_shelves(&cj, sf));
         }
     }
 
@@ -5285,7 +5394,7 @@ pub async fn fetch_official_radio_shelves(
         }
         (!personal_items.is_empty()).then(|| EditorialShelf {
             title: "你的专属与常用电台".to_string(),
-            subtitle: "Personal & Recommended Stations".to_string(),
+            subtitle: String::new(),
             kind: EditorialShelfKind::RadioStationRow,
             items: personal_items,
         })
@@ -5327,7 +5436,7 @@ pub async fn fetch_official_radio_shelves(
         }
         (!live_items.is_empty()).then(|| EditorialShelf {
             title: "Apple Music 广播电台".to_string(),
-            subtitle: "Featured Live Radio".to_string(),
+            subtitle: String::new(),
             kind: EditorialShelfKind::RadioStationRow,
             items: live_items,
         })
@@ -5375,7 +5484,7 @@ pub async fn fetch_official_radio_shelves(
                 }
                 (!items.is_empty()).then(|| EditorialShelf {
                     title: format!("{gname} 电台"),
-                    subtitle: "Station Genre".to_string(),
+                    subtitle: String::new(),
                     kind: EditorialShelfKind::RadioStationRow,
                     items,
                 })
@@ -6648,5 +6757,161 @@ mod tests {
         })
         .expect_err("slow closure must time out");
         assert!(err.contains("超时"), "expected timeout error, got: {err}");
+    }
+
+    #[test]
+    fn apple_music_home_shelves_omit_redundant_english_subtitles_and_preserve_item_metadata() {
+        let mk_item = |id: &str, title: &str, sub: &str, motion: bool| EditorialItem {
+            id: id.to_string(),
+            kind: "album".to_string(),
+            play_kind: "albums".to_string(),
+            title: title.to_string(),
+            subtitle: sub.to_string(),
+            badge: String::new(),
+            artwork_url: "https://example.com/art.jpg".to_string(),
+            motion_video_url: motion.then(|| "https://example.com/motion.m3u8".to_string()),
+            motion_tall_video_url: None,
+            storefront: "cn".to_string(),
+        };
+
+        // 1. Personalized Home shelves (Top Picks, Recently Played, Made For You groups)
+        let rec_groups = vec![
+            (
+                "为你推荐的歌单".to_string(),
+                vec![mk_item("pl.1", "深夜歌单", "Apple Music 流行", true)],
+            ),
+            (
+                "最近播放".to_string(),
+                vec![mk_item("alb.2", "叶惠美", "周杰伦", false)],
+            ),
+            (
+                "新发行".to_string(),
+                vec![mk_item("alb.3", "新专辑", "林俊杰", false)],
+            ),
+        ];
+        let recent_items = vec![mk_item("alb.4", "七里香", "周杰伦", true)];
+        let personalized = build_personalized_home_shelves(rec_groups, recent_items);
+        assert!(personalized.len() >= 3);
+        assert_eq!(personalized[0].title, "为你精选");
+        assert_eq!(personalized[1].title, "最近播放");
+        for shelf in &personalized {
+            assert!(
+                shelf.subtitle.is_empty(),
+                "Apple Music Home shelf `{}` must not carry redundant English subtitle, got `{}`",
+                shelf.title,
+                shelf.subtitle
+            );
+            assert!(
+                shelf.items.iter().all(|it| !it.subtitle.is_empty()),
+                "per-card EditorialItem.subtitle metadata must remain intact"
+            );
+        }
+
+        // 2. Fallback Charts Home shelves (signed out / empty recommendations)
+        let charts_json = json!({
+            "results": {
+                "playlists": [{
+                    "data": [{
+                        "id": "pl.chart1",
+                        "type": "playlists",
+                        "attributes": {
+                            "name": "今日热门",
+                            "curatorName": "Apple Music",
+                            "artwork": { "url": "https://example.com/{w}x{h}bb.jpg" },
+                            "editorialVideo": {
+                                "motionDetailSquare": { "video": "https://example.com/pl.m3u8" }
+                            }
+                        }
+                    }]
+                }],
+                "albums": [{
+                    "data": [{
+                        "id": "1001",
+                        "type": "albums",
+                        "attributes": {
+                            "name": "热榜专辑",
+                            "artistName": "歌手 A",
+                            "artwork": { "url": "https://example.com/{w}x{h}bb.jpg" }
+                        }
+                    }]
+                }],
+                "songs": [{
+                    "data": [{
+                        "id": "2001",
+                        "type": "songs",
+                        "attributes": {
+                            "name": "热榜单曲",
+                            "artistName": "歌手 B",
+                            "artwork": { "url": "https://example.com/{w}x{h}bb.jpg" }
+                        }
+                    }]
+                }]
+            }
+        });
+        let fallback = build_fallback_chart_home_shelves(&charts_json, "cn");
+        assert_eq!(fallback.len(), 4);
+        for shelf in &fallback {
+            assert!(
+                shelf.subtitle.is_empty(),
+                "Fallback Home chart shelf `{}` must have empty subtitle, got `{}`",
+                shelf.title,
+                shelf.subtitle
+            );
+        }
+
+        // 3. SSR shelf subtitle sanitizer strips redundant English boilerplate & exact duplicates,
+        //    while preserving genuinely informative editorial subtitles.
+        assert_eq!(
+            sanitize_editorial_shelf_subtitle("为你精选", "Top Picks for You"),
+            ""
+        );
+        assert_eq!(
+            sanitize_editorial_shelf_subtitle("最近播放", "Recently Played"),
+            ""
+        );
+        assert_eq!(
+            sanitize_editorial_shelf_subtitle("专属歌单", "Made For You"),
+            ""
+        );
+        assert_eq!(
+            sanitize_editorial_shelf_subtitle("热门专辑", "热门专辑"),
+            ""
+        );
+        assert_eq!(
+            sanitize_editorial_shelf_subtitle("编辑推荐", "每周五精选全球新声"),
+            "每周五精选全球新声"
+        );
+    }
+
+    #[test]
+    fn artwork_canonical_stem_ref_normalizes_netease_param_without_collapsing_signed_queries() {
+        let ne_480 = "https://p2.music.126.net/hashXYZ==/109951165432109876.jpg?param=480y480";
+        let ne_600 = "https://p2.music.126.net/hashXYZ==/109951165432109876.jpg?param=600y600";
+        let ne_raw = "https://p2.music.126.net/hashXYZ==/109951165432109876.jpg";
+        assert_eq!(artwork_canonical_stem_ref(ne_480), ne_raw);
+        assert_eq!(artwork_canonical_stem_ref(ne_600), ne_raw);
+        assert_eq!(
+            artwork_canonical_stem_ref(ne_480),
+            artwork_canonical_stem_ref(ne_600)
+        );
+
+        // Distinct NetEase covers remain distinct
+        let ne_other = "https://p2.music.126.net/otherHash==/109951169999999999.jpg?param=480y480";
+        assert_ne!(
+            artwork_canonical_stem_ref(ne_480),
+            artwork_canonical_stem_ref(ne_other)
+        );
+
+        // Extra query params or non-music.126.net hosts stay strictly verbatim
+        let ne_signed =
+            "https://p2.music.126.net/hashXYZ==/109951165432109876.jpg?param=480y480&sig=abc";
+        assert_eq!(artwork_canonical_stem_ref(ne_signed), ne_signed);
+
+        let other_host = "https://cdn.example.com/cover.jpg?param=480y480";
+        assert_eq!(artwork_canonical_stem_ref(other_host), other_host);
+
+        let apple_gen =
+            "https://is1-ssl.mzstatic.com/image/thumb/gen/1200x1200AM.PDCXS19.jpg?c1=aaa&t=1";
+        assert_eq!(artwork_canonical_stem_ref(apple_gen), apple_gen);
     }
 }

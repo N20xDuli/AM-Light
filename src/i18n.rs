@@ -849,6 +849,12 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("默认 12px", ["預設 12px", "Default 12px", "既定 12px", "기본 12px"]),
         ("大圆角 22px", ["大圓角 22px", "Rounded 22px", "大角丸 22px", "둥글게 22px"]),
         ("液态玻璃材质", ["液態玻璃材質", "Liquid Glass Material", "リキッドガラス質感", "리퀴드 글래스 재질"]),
+        ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "リキッドガラススタイル", "리퀴드 글래스 스타일"]),
+        ("自适应", ["自適應", "Adaptive", "自動", "자동"]),
+        ("清澈通透", ["清澈通透", "Clear", "クリア", "투명"]),
+        ("柔和磨砂", ["柔和磨砂", "Frosted", "フロスト", "반투명"]),
+        ("光学折射强度", ["光學折射強度", "Optical Refraction", "光学屈折の強さ", "광학 굴절 강도"]),
+        ("边缘色散强度", ["邊緣色散強度", "Edge Dispersion", "エッジ色収差の強さ", "가장자리 색분산 강도"]),
         ("默认关闭；开启后侧栏与控件启用实时折射与流光边", [
             "預設關閉；開啟後側欄與控制項啟用即時折射與流光邊",
             "Off by default; enables live backdrop refraction and specular rims on sidebar & floating controls",
@@ -1168,6 +1174,172 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("背景风格", ["背景風格", "Backdrop Style", "背景スタイル", "배경 스타일"]),
         ("背景风格：流光", ["背景風格：流光", "Backdrop: Aurora", "背景スタイル：オーロラ", "배경 스타일: 오로라"]),
         ("背景风格：柔焦", ["背景風格：柔焦", "Backdrop: Soft Focus", "背景スタイル：ソフト", "배경 스타일: 소프트"]),
+        ("歌词背景渲染管线", ["歌詞背景算繪管線", "Backdrop Render Pipeline", "背景描画パイプライン", "배경 렌더링 파이프라인"]),
+        ("新版高精度", ["新版高精準", "High Precision", "高精度 (新版)", "고정밀 (신형)"]),
+        ("经典轻量", ["經典輕量", "Classic Light", "軽量 (クラシック)", "클래식 경량"]),
+        ("背景管线：新版高精度", ["背景管線：新版高精準", "Pipeline: High Precision", "描画管線：高精度", "파이프라인: 고정밀"]),
+        ("背景管线：经典轻量", ["背景管線：經典輕量", "Pipeline: Classic Light", "描画管線：軽量", "파이프라인: 클래식 경량"]),
+
+        // --- Lyrics Font Size, Weight, Italic & Custom Font Import ---
+        ("歌词字体大小", ["歌詞字體大小", "Lyrics Font Size", "歌詞フォントサイズ", "가사 글꼴 크기"]),
+        ("歌词字体粗细", ["歌詞字體粗細", "Lyrics Font Weight", "歌詞フォントの太さ", "가사 글꼴 굵기"]),
+        ("歌词斜体显示", ["歌詞斜體顯示", "Italic Lyrics", "歌詞を斜体表示", "가사 기울임꼴 표시"]),
+        ("自定义歌词字体", ["自訂歌詞字體", "Custom Lyrics Font", "カスタム歌詞フォント", "사용자 지정 가사 글꼴"]),
+        ("自定义字体", ["自訂字體", "Custom Font", "カスタムフォント", "사용자 지정 글꼴"]),
+        ("导入字体...", ["匯入字體...", "Import Font...", "フォントを読み込む...", "글꼴 가져오기..."]),
+        ("恢复默认", ["恢復預設", "Reset Default", "既定に戻す", "기본값 복원"]),
+        ("已恢复默认歌词字体", ["已恢復預設歌詞字體", "Restored default lyrics font", "歌詞フォントを既定に戻しました", "기본 가사 글꼴로 복원했습니다"]),
+        ("细体", ["細體", "Light", "細字", "가늘게"]),
+        ("常规", ["常規", "Regular", "標準", "보통"]),
+        ("中等", ["中等", "Medium", "中字", "중간"]),
+        ("半粗", ["半粗", "SemiBold", "準太字", "세미볼드"]),
+        ("粗体", ["粗體", "Bold", "太字", "굵게"]),
+        ("特粗", ["特粗", "ExtraBold", "特太字", "아주 굵게"]),
+
+        // --- Local Music Redesign ---
+        ("管理目录 ▾", ["管理目錄 ▾", "Manage Folders ▾", "フォルダ管理 ▾", "폴더 관리 ▾"]),
+        ("管理目录 ›", ["管理目錄 ›", "Manage Folders ›", "フォルダ管理 ›", "폴더 관리 ›"]),
+        ("+ 添加文件夹", ["+ 新增資料夾", "+ Add Folder", "+ フォルダを追加", "+ 폴더 추가"]),
+        ("音乐来源", ["音樂來源", "Music Sources", "音楽ソース", "음악 소스"]),
+        ("尚未添加音乐目录", ["尚未新增音樂目錄", "No music folders added yet", "音楽フォルダがまだ追加されていません", "아직 추가된 음악 폴더가 없습니다"]),
+        ("歌词库目录", ["歌詞庫目錄", "Lyrics Folders", "歌詞フォルダ", "가사 라이브러리 폴더"]),
+        ("尚未添加歌词库目录", ["尚未新增歌詞庫目錄", "No lyrics folders added yet", "歌詞フォルダがまだ追加されていません", "아직 추가된 가사 폴더가 없습니다"]),
+        ("歌单", ["歌單", "Playlists", "プレイリスト", "플레이리스트"]),
+        ("筛选本地专辑...", ["篩選本機專輯...", "Filter local albums...", "ローカルアルバムを絞り込む...", "로컬 앨범 필터링..."]),
+        ("筛选本地艺人...", ["篩選本機藝人...", "Filter local artists...", "ローカルアーティストを絞り込む...", "로컬 아티스트 필터링..."]),
+        ("筛选本地文件夹...", ["篩選本機資料夾...", "Filter local folders...", "ローカルフォルダを絞り込む...", "로컬 폴더 필터링..."]),
+        ("筛选本地歌单...", ["篩選本機歌單...", "Filter local playlists...", "ローカルプレイリストを絞り込む...", "로컬 플레이리스트 필터링..."]),
+        ("清除筛选", ["清除篩選", "Clear Filter", "絞り込みを解除", "필터 지우기"]),
+        ("未找到匹配的本地歌单", ["未找到符合的本機歌單", "No matching local playlists found", "一致するローカルプレイリストが見つかりません", "일치하는 로컬 플레이리스트를 찾을 수 없습니다"]),
+        ("暂无本地歌单", ["暫無本機歌單", "No local playlists yet", "ローカルプレイリストがありません", "로컬 플레이리스트가 없습니다"]),
+        ("构建你的本地与 NAS 音乐库", ["打造你的本機與 NAS 音樂庫", "Build Your Local & NAS Music Library", "ローカル＆NAS音楽ライブラリを構築", "로컬 및 NAS 음악 라이브러리 만들기"]),
+        ("FLAC / ALAC / WAV / MP3 / AAC / OPUS · 支持 SMB / WebDAV / Subsonic 与拖放导入", [
+            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · 支援 SMB / WebDAV / Subsonic 與拖放匯入",
+            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · Supports SMB / WebDAV / Subsonic & drag-and-drop",
+            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · SMB / WebDAV / Subsonic・ドラッグ＆ドロップ対応",
+            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · SMB / WebDAV / Subsonic 및 드래그 앤 드롭 지원"
+        ]),
+
+        // --- Universal Playlist JSON Export ---
+        ("导出 JSON", ["匯出 JSON", "Export JSON", "JSON 出力", "JSON 내보내기"]),
+        ("导出歌单为 JSON", ["匯出歌單為 JSON", "Export Playlist as JSON", "プレイリストを JSON で書き出す", "플레이리스트를 JSON으로 내보내기"]),
+        ("打开歌单", ["開啟歌單", "Open Playlist", "プレイリストを開く", "플레이리스트 열기"]),
+        ("正在获取歌单曲目以导出 JSON...", ["正在取得歌單曲目以匯出 JSON...", "Fetching playlist tracks for JSON export...", "JSON 出力用に曲目を取得しています...", "JSON 내보내기를 위해 트랙을 불러오는 중..."]),
+        ("当前没有可导出的歌单内容", ["目前沒有可匯出的歌單內容", "No playlist available to export", "書き出せるプレイリストがありません", "내보낼 플레이리스트가 없습니다"]),
+        ("该歌单暂无可导出的曲目", ["該歌單暫無可匯出的曲目", "This playlist has no tracks to export", "このプレイリストには書き出せる曲がありません", "이 플레이리스트에 내보낼 트랙이 없습니다"]),
+        ("该虚拟歌单暂无可导出的曲目", ["該虛擬歌單暫無可匯出的曲目", "This virtual playlist has no tracks to export", "この仮想プレイリストには書き出せる曲がありません", "이 가상 플레이리스트에 내보낼 트랙이 없습니다"]),
+
+        // --- QQ Foreign Track Write Guard ---
+        ("当前曲目非 QQ 音乐曲源，无法直接写入 QQ 歌单", [
+            "目前曲目非 QQ 音樂曲源，無法直接寫入 QQ 歌單",
+            "Current track is not from QQ Music and cannot be written to a QQ playlist",
+            "現在の曲は QQ Music の楽曲ではないため、QQ プレイリストに書き込めません",
+            "현재 트랙은 QQ 뮤직 음원이 아니므로 QQ 플레이리스트에 직접 추가할 수 없습니다"
+        ]),
+        ("无效的 QQ 音乐目标歌单 ID", [
+            "無效的 QQ 音樂目標歌單 ID",
+            "Invalid QQ Music destination playlist ID",
+            "無効な QQ Music 保存先プレイリスト ID です",
+            "유효하지 않은 QQ 뮤직 대상 플레이리스트 ID입니다"
+        ]),
+
+        // --- Bilibili Hi-Res Zone ---
+        ("Hi-Res 无损专区", ["Hi-Res 無損專區", "Hi-Res Lossless Zone", "Hi-Res ロスレス特集", "Hi-Res 무손실 존"]),
+        ("Hi-Res 演唱会与现场", ["Hi-Res 演唱會與現場", "Hi-Res Concerts & Live", "Hi-Res ライブ＆コンサート", "Hi-Res 콘서트 & 라이브"]),
+        ("Hi-Res 器乐与古典", ["Hi-Res 器樂與古典", "Hi-Res Instrumental & Classical", "Hi-Res 器楽＆クラシック", "Hi-Res 기악 & 클래식"]),
+        ("Hi-Res 原创与翻唱", ["Hi-Res 原創與翻唱", "Hi-Res Originals & Covers", "Hi-Res オリジナル＆カバー", "Hi-Res 오리지널 & 커버"]),
+        ("Hi-Res 动漫与原声 OST", ["Hi-Res 動漫與原聲 OST", "Hi-Res Anime & OST", "Hi-Res アニメ＆OST", "Hi-Res 애니메이션 & OST"]),
+        ("Hi-Res 分类精选", ["Hi-Res 分類精選", "Hi-Res Categories", "Hi-Res カテゴリ特集", "Hi-Res 카테고리 엄선"]),
+        ("更多 Hi-Res 分类", ["更多 Hi-Res 分類", "More Hi-Res Categories", "その他の Hi-Res カテゴリ", "더 많은 Hi-Res 카테고리"]),
+        ("视频分 P 与合集", ["影片分 P 與合集", "Multi-Part Videos & Collections", "パート動画・コレクション", "파트 영상 및 컬렉션"]),
+        ("B 站无损音质精选 · 优先拉取 FLAC 30251 纯音频流", [
+            "B 站無損音質精選 · 優先拉取 FLAC 30251 純音訊串流",
+            "Bilibili Lossless Picks · Prioritizes FLAC 30251 audio-only streams",
+            "Bilibili ロスレス厳選 · FLAC 30251 音声ストリーム優先",
+            "Bilibili 무손실 엄선 · FLAC 30251 순수 오디오 스트림 우선"
+        ]),
+        ("B 站无损音质精选 · 登录大会员可解锁 FLAC 30251", [
+            "B 站無損音質精選 · 登入大會員可解鎖 FLAC 30251",
+            "Bilibili Lossless Picks · Sign in with VIP to unlock FLAC 30251",
+            "Bilibili ロスレス厳選 · 大会員ログインで FLAC 30251 解放",
+            "Bilibili 무손실 엄선 · VIP 로그인 시 FLAC 30251 잠금 해제"
+        ]),
+        ("无损母带 · 音乐现场 · 器乐古典 · 原创翻唱 · ACG 原声", [
+            "無損母帶 · 音樂現場 · 器樂古典 · 原創翻唱 · ACG 原聲",
+            "Lossless Masters · Live · Classical · Covers · ACG OST",
+            "ロスレス原盤 · ライブ · クラシック · カバー · ACG OST",
+            "무손실 마스터 · 라이브 · 클래식 · 커버 · ACG OST"
+        ]),
+        ("稍后再看 · 云端历史 · Hi-Res 专区 · 音乐榜单", [
+            "稍後再看 · 雲端紀錄 · Hi-Res 專區 · 音樂榜單",
+            "Watch Later · Cloud History · Hi-Res Zone · Music Charts",
+            "あとで見る · 履歴 · Hi-Res 特集 · 音楽チャート",
+            "나중에 볼 영상 · 기록 · Hi-Res 존 · 음악 차트"
+        ]),
+        ("无损音乐 · FLAC 30251", ["無損音樂 · FLAC 30251", "Lossless Music · FLAC 30251", "ロスレス音楽 · FLAC 30251", "무손실 음악 · FLAC 30251"]),
+        ("B 站无损音质 · 精选 Hi-Res 音乐与现场", [
+            "B 站無損音質 · 精選 Hi-Res 音樂與現場",
+            "Bilibili Lossless · Curated Hi-Res Music & Live",
+            "Bilibili ロスレス · 厳選 Hi-Res 音楽＆ライブ",
+            "Bilibili 무손실 · 엄선 Hi-Res 음악 및 라이브"
+        ]),
+        ("音乐现场 · 无损录音室与高能 Live", [
+            "音樂現場 · 無損錄音室與高能 Live",
+            "Live Music · Lossless Studio & High-Energy Concerts",
+            "音楽ライブ · ロスレススタジオ＆迫力のライブ",
+            "음악 라이브 · 무손실 스튜디오 & 콘서트"
+        ]),
+        ("交响乐 · 钢琴独奏与发烧级器乐纯享", [
+            "交響樂 · 鋼琴獨奏與發燒級器樂純享",
+            "Symphony · Piano Solo & Audiophile Instrumentals",
+            "交響曲 · ピアノ独奏＆オーディオファイル器楽",
+            "교향곡 · 피아노 독주 및 오디오파일 기악"
+        ]),
+        ("高规格原创词曲 · 人声无损翻唱精选", [
+            "高規格原創詞曲 · 人聲無損翻唱精選",
+            "High-Spec Originals · Curated Lossless Vocal Covers",
+            "高品質オリジナル · ロスレスボーカルカバー厳選",
+            "고품질 오리지널 · 무손실 보컬 커버 엄선"
+        ]),
+        ("ACG 燃曲 · 影视游戏无损原声合集", [
+            "ACG 燃曲 · 影視遊戲無損原聲合集",
+            "Anime Anthems · Film & Game Lossless OSTs",
+            "ACG 名曲 · 映画＆ゲーム ロスレスサントラ集",
+            "ACG 명곡 · 영화 및 게임 무손실 OST 모음"
+        ]),
+        ("B 站 Hi-Res 精选 · 无损纯音频", [
+            "B 站 Hi-Res 精選 · 無損純音訊",
+            "Bilibili Hi-Res Picks · Lossless Audio Only",
+            "Bilibili Hi-Res 厳選 · ロスレス音声のみ",
+            "Bilibili Hi-Res 엄선 · 무손실 순수 오디오"
+        ]),
+        ("精选 B 站音乐区 Hi-Res / FLAC 无损音频内容；音质设为「无损 FLAC · 杜比」时大会员将优先解析 30251 无损流，非大会员自动回落至高码率纯音频。", [
+            "精選 B 站音樂區 Hi-Res / FLAC 無損音訊內容；音質設為「無損 FLAC · 杜比」時大會員將優先解析 30251 無損串流，非大會員自動回落至高碼率純音訊。",
+            "Curated Bilibili Hi-Res / FLAC lossless audio; with quality set to Lossless FLAC / Dolby, VIP accounts prioritize 30251 FLAC streams while non-VIP falls back to high-bitrate audio.",
+            "Bilibili 音楽区の Hi-Res / FLAC 厳選音声。音質を「ロスレス FLAC・Dolby」にすると大会員は 30251 無劣化ストリームを優先し、非会員は高ビットレート音声に自動切替します。",
+            "Bilibili 음악 구역 Hi-Res / FLAC 무손실 오디오 엄선. 음질을 '무손실 FLAC · Dolby'로 설정하면 VIP는 30251 무손실 스트림을 우선 재생하고 비회원은 고비트레이트 오디오로 자동 전환됩니다."
+        ]),
+        ("精选 B 站音乐区 Hi-Res / FLAC 无损音频内容；免登录即可收听纯音频流，登录 B 站大会员可进一步解锁 30251 无损 FLAC。", [
+            "精選 B 站音樂區 Hi-Res / FLAC 無損音訊內容；免登入即可收聽純音訊串流，登入 B 站大會員可進一步解鎖 30251 無損 FLAC。",
+            "Curated Bilibili Hi-Res / FLAC lossless audio; listen to audio-only streams without signing in, or sign in with VIP to unlock 30251 lossless FLAC.",
+            "Bilibili 音楽区の Hi-Res / FLAC 厳選音声。ログイン不要で音声再生でき、Bilibili 大会員でログインすると 30251 ロスレス FLAC を解放できます。",
+            "Bilibili 음악 구역 Hi-Res / FLAC 무손실 오디오 엄선. 로그인 없이 오디오 스트림을 감상할 수 있으며 Bilibili VIP 로그인 시 30251 무손실 FLAC을 잠금 해제할 수 있습니다."
+        ]),
+        ("杜比", ["杜比", "Dolby", "ドルビー", "돌비"]),
+        ("Hi-Res 现场", ["Hi-Res 現場", "Hi-Res Live", "Hi-Res ライブ", "Hi-Res 라이브"]),
+        ("Hi-Res 器乐", ["Hi-Res 器樂", "Hi-Res Instrumental", "Hi-Res 器楽", "Hi-Res 기악"]),
+        ("Hi-Res 原创", ["Hi-Res 原創", "Hi-Res Original", "Hi-Res オリジナル", "Hi-Res 오리지널"]),
+        ("Hi-Res OST", ["Hi-Res OST", "Hi-Res OST", "Hi-Res OST", "Hi-Res OST"]),
+        ("无损优先", ["無損優先", "Lossless Priority", "ロスレス優先", "무손실 우선"]),
+        ("免登录可播", ["免登入可播", "Guest Playable", "ログイン不要で再生可", "로그인 없이 재생 가능"]),
+        ("音乐精选", ["音樂精選", "Music Picks", "音楽厳選", "음악 엄선"]),
+        ("无效的 B 站 Hi-Res 专区分类 ID", ["無效的 B 站 Hi-Res 專區分類 ID", "Invalid Bilibili Hi-Res category ID", "無効な Bilibili Hi-Res カテゴリ ID", "유효하지 않은 Bilibili Hi-Res 카테고리 ID"]),
+        ("暂时无法加载 B 站 Hi-Res 无损专区，请检查网络后重试", [
+            "暫時無法載入 B 站 Hi-Res 無損專區，請檢查網路後重試",
+            "Unable to load Bilibili Hi-Res Zone right now. Check your network and try again.",
+            "Bilibili Hi-Res 特集を読み込めません。ネットワークを確認して再試行してください",
+            "지금은 Bilibili Hi-Res 존을 불러올 수 없습니다. 네트워크를 확인한 뒤 다시 시도해 주세요"
+        ]),
         ("歌词来源", ["歌詞來源", "Lyrics Source", "歌詞ソース", "가사 소스"]),
         ("页面缓存", ["頁面快取", "Page Cache", "ページキャッシュ", "페이지 캐시"]),
         ("页面缓存与加载加速", ["頁面快取與載入加速", "Page Cache & Fast Navigation", "ページキャッシュ・高速切替", "페이지 캐시 및 빠른 전환"]),
@@ -1238,17 +1410,55 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "リキッドガラスはサイドバーや浮遊コントロールで既定オンです。設定画面は省電力のため常にフラット表示になります。",
             "리퀴드 글래스는 사이드바와 플로팅 UI에 기본 적용되며, 설정 화면은 GPU 절약을 위해 항상 평면 정적 UI를 유지합니다."
         ]),
+        ("液态玻璃默认开启，在主界面与设置页的侧栏和浮层控件上实时折射背景；支持自定义纯色、图片、矢量 SVG 与动态背景。", [
+            "液態玻璃預設開啟，在主介面與設定頁的側欄和浮層控制項上即時折射背景；支援自訂純色、圖片、向量 SVG 與動態背景。",
+            "Liquid Glass is on by default across the main views and Settings, refracting content behind the sidebar and floating chrome. Supports custom solid colors, images, vector/animated SVGs, and videos.",
+            "リキッドガラスはメイン画面と設定画面のサイドバーや浮遊コントロールで背景をリアルタイムに屈折します。単色・画像・静的/アニメSVG・動画のカスタム背景に対応。",
+            "리퀴드 글래스는 메인 화면과 설정 화면의 사이드바 및 플로팅 컨트롤에서 배경을 실시간 굴절합니다. 단색·이미지·정적/애니메이션 SVG·동영상 배경을 지원합니다."
+        ]),
+        ("应用背景", ["應用程式背景", "App Background", "アプリ背景", "앱 배경"]),
+        ("默认深黑", ["預設深黑", "Obsidian", "標準ダーク", "기본 다크"]),
+        ("纯色背景", ["純色背景", "Solid Color", "単色", "단색"]),
+        ("图片 / 矢量", ["圖片 / 向量", "Image / SVG", "画像 / SVG", "이미지 / SVG"]),
+        ("预设与自定义颜色", ["預設與自訂顏色", "Presets & Custom Color", "プリセットとカスタムカラー", "프리셋 및 사용자 지정 색상"]),
+        ("背景压暗强度", ["背景壓暗強度", "Background Dimming", "背景の暗さ調整", "배경 어둡게 강도"]),
+        ("背景柔和模糊", ["背景柔和霧化", "Background Soft Blur", "背景のソフトぼかし", "배경 부드러운 블러"]),
+        ("背景文件", ["背景檔案", "Background File", "背景ファイル", "배경 파일"]),
+        ("选择文件", ["選擇檔案", "Choose File", "ファイルを選択", "파일 선택"]),
+        ("位图", ["點陣圖", "Bitmap", "画像", "이미지"]),
+        ("动图", ["動態圖片", "Animated", "アニメ画像", "움직이는 이미지"]),
+        ("矢量 SVG", ["向量 SVG", "Vector SVG", "ベクター SVG", "벡터 SVG"]),
+        ("动态 SVG", ["動態 SVG", "Animated SVG", "アニメ SVG", "애니메이션 SVG"]),
+        ("视频", ["影片", "Video", "動画", "동영상"]),
+        ("支持 PNG / JPG / WebP / GIF / 静态与动态 SVG / MP4", [
+            "支援 PNG / JPG / WebP / GIF / 靜態與動態 SVG / MP4",
+            "Supports PNG / JPG / WebP / GIF / Static & Animated SVG / MP4",
+            "PNG / JPG / WebP / GIF / 静止・アニメ SVG / MP4 に対応",
+            "PNG / JPG / WebP / GIF / 정적·애니메이션 SVG / MP4 지원"
+        ]),
+        ("已应用自定义背景文件", [
+            "已套用自訂背景檔案",
+            "Custom background file applied",
+            "カスタム背景ファイルを適用しました",
+            "사용자 지정 배경 파일이 적용되었습니다"
+        ]),
+        ("已恢复默认背景", [
+            "已恢復預設背景",
+            "Restored default background",
+            "既定の背景に戻しました",
+            "기본 배경으로 복원했습니다"
+        ]),
         ("开启后自动预热侧栏并秒开歌单/专辑详情（后台静默更新）；关闭则每次重新拉取。", [
             "開啟後自動預熱側欄並秒開歌單/專輯詳情（背景靜默更新）；關閉則每次重新拉取。",
             "Pre-warms sidebar tabs and opens playlists/albums instantly with silent background revalidation.",
             "サイドバーを事前読込し、プレイリストやアルバムを瞬時表示（裏で自動更新）します。",
             "사이드바를 미리 불러오고 플레이리스트·앨범을 즉시 표시합니다 (백그라운드 자동 갱신)."
         ]),
-        ("沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；开启降采样可将未唱行景深降至 0.75× 节能。", [
-            "沉浸模式隱藏歌詞頁四角控制項並在滑鼠靠近時自動漸顯；開啟降採樣可將未唱行景深降至 0.75× 節能。",
-            "Immersive mode hides corner controls until hovered; downsample lowers inactive line blur to 0.75× to save power.",
-            "没入モードは四隅の操作UIを隠しホバー時に表示。ダウンサンプリングで未唱行のぼかしを 0.75× に省電力化します。",
-            "몰입 모드는 모서리 컨트롤을 숨기고 마우스를 가까이 대면 표시합니다. 다운샘플링으로 비활성 가사 블러를 0.75×로 절전합니다."
+        ("沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；旧显卡或核显卡顿时可将背景渲染管线切为「经典轻量」即时降载。", [
+            "沉浸模式隱藏歌詞頁四角控制項並在滑鼠靠近時自動漸顯；舊顯卡或內顯卡頓時可將背景算繪管線切為「經典輕量」即時降載。",
+            "Immersive mode hides corner controls until hovered; switch Backdrop Pipeline to Classic Light on older/integrated GPUs to cut GPU load.",
+            "没入モードは四隅のUIを隠しホバー時に表示。旧世代GPUで重い場合は背景描画を「軽量 (クラシック)」へ切替できます。",
+            "몰입 모드는 모서리 컨트롤을 숨기고 마우스를 가까이 대면 표시합니다. 구형 GPU에서 버벅이면 배경 파이프라인을 '클래식 경량'으로 전환하세요."
         ]),
         ("仅在主页与歌词页启用纯 Win32 硬件解码动态封面；关闭实时频谱播放图标可停用后台采样。", [
             "僅在主頁與歌詞頁啟用純 Win32 硬體解碼動態封面；關閉即時頻譜播放圖示可停用背景取樣。",
@@ -2963,6 +3173,241 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Spotify アカウント接続済：Spotify ライブラリから曲を照合し、新しいクラウドプレイリストを作成します。",
             "Spotify 계정 연결됨: Spotify 카탈로그에서 곡을 매칭하고 새 클라우드 플레이리스트를 생성합니다."
         ]),
+        // Community feedback wave: QQ QR & Cookie diagnostics, Standalone Local Music & Lyrics Library, Trad-ZH Translation Auto-Hide
+        ("QQ 扫码登录", [
+            "QQ 掃碼登入",
+            "QQ QR Sign In",
+            "QQ QRログイン",
+            "QQ QR 로그인"
+        ]),
+        ("微信扫码登录", [
+            "微信掃碼登入",
+            "WeChat QR Sign In",
+            "WeChat QRログイン",
+            "WeChat QR 로그인"
+        ]),
+        ("打开手机「QQ」扫一扫", [
+            "開啟手機「QQ」掃一掃",
+            "Scan with the QQ app on your phone",
+            "スマホの「QQ」アプリでスキャンしてください",
+            "휴대폰 QQ 앱으로 QR 코드를 스캔하세요"
+        ]),
+        ("打开手机「微信」扫一扫", [
+            "開啟手機「微信」掃一掃",
+            "Scan with the WeChat app on your phone",
+            "スマホの「WeChat」アプリでスキャンしてください",
+            "휴대폰 WeChat 앱으로 QR 코드를 스캔하세요"
+        ]),
+        ("扫码确认后自动获取完整登录凭证并同步个人「我喜欢」与歌单。", [
+            "掃碼確認後自動取得完整登入憑證並同步個人「我喜歡」與歌單。",
+            "Confirm on your phone to save your session and sync Favorites and playlists automatically.",
+            "スマホで確認すると認証情報を保存し、お気に入りやプレイリストを自動同期します。",
+            "휴대폰에서 확인하면 로그인 자격 증명을 자동 저장하고 즐겨찾기와 플레이리스트를 동기화합니다."
+        ]),
+        ("推荐使用 QQ / 微信扫码登录；若手动粘贴，需从 F12 → Network 复制包含 qm_keyst 的完整 Cookie 请求头。", [
+            "推薦使用 QQ / 微信掃碼登入；若手動貼上，需從 F12 → Network 複製包含 qm_keyst 的完整 Cookie 請求標頭。",
+            "QR sign-in is recommended. If pasting manually, copy the full Cookie request header (including qm_keyst) from DevTools Network.",
+            "QQ / WeChat QRログインを推奨します。手動で貼り付ける場合は DevTools Network から qm_keyst を含む完全な Cookie ヘッダーをコピーしてください。",
+            "QQ / WeChat QR 로그인을 권장합니다. 수동 붙여넣기 시 DevTools Network에서 qm_keyst가 포함된 전체 Cookie 요청 헤더를 복사하세요."
+        ]),
+        ("已保存的 QQ 音乐 Cookie 缺少 qm_keyst，请扫码登录或重新粘贴完整请求头 Cookie", [
+            "已儲存的 QQ 音樂 Cookie 缺少 qm_keyst，請掃碼登入或重新貼上完整請求標頭 Cookie",
+            "Saved QQ Music cookie is missing qm_keyst — sign in via QR or paste the full Cookie request header",
+            "保存済みの QQ Music Cookie に qm_keyst がありません。QRログインするか完全な Cookie ヘッダーを貼り付けてください",
+            "저장된 QQ Music 쿠키에 qm_keyst가 없습니다. QR 로그인하거나 전체 Cookie 요청 헤더를 다시 붙여넣으세요"
+        ]),
+        ("未配置 QQ 音乐账号（游客模式可浏览全站并播放免费曲目）", [
+            "未設定 QQ 音樂帳號（訪客模式可瀏覽全站並播放免費曲目）",
+            "QQ Music account not connected (guest mode can browse and play free tracks)",
+            "QQ Music アカウント未接続（ゲストモードで無料曲を再生可能）",
+            "QQ Music 계정 미연결 (게스트 모드로 무료 곡 재생 가능)"
+        ]),
+        ("正在生成 QQ 扫码登录二维码...", [
+            "正在產生 QQ 掃碼登入二維碼...",
+            "Generating QQ QR code...",
+            "QQ ログイン用 QR コードを生成中...",
+            "QQ 로그인 QR 코드 생성 중..."
+        ]),
+        ("正在生成微信扫码登录二维码...", [
+            "正在產生微信掃碼登入二維碼...",
+            "Generating WeChat QR code...",
+            "WeChat ログイン用 QR コードを生成中...",
+            "WeChat 로그인 QR 코드 생성 중..."
+        ]),
+        ("QQ 音乐扫码登录成功，正在同步账号与歌单...", [
+            "QQ 音樂掃碼登入成功，正在同步帳號與歌單...",
+            "QQ Music QR sign-in succeeded — syncing account and playlists...",
+            "QQ Music QRログインに成功しました。アカウントとプレイリストを同期中...",
+            "QQ Music QR 로그인 성공 — 계정과 플레이리스트 동기화 중..."
+        ]),
+        ("QQ 音乐扫码登录成功，已自动保存登录状态", [
+            "QQ 音樂掃碼登入成功，已自動儲存登入狀態",
+            "Signed in to QQ Music via QR — session saved automatically",
+            "QQ Music に QR ログインしました（セッション保存済み）",
+            "QQ Music QR 로그인 완료 — 로그인 상태가 자동 저장되었습니다"
+        ]),
+        ("扫码已确认但未收到有效 QQ 音乐 Cookie，请重试或改用粘贴 Cookie", [
+            "掃碼已確認但未收到有效 QQ 音樂 Cookie，請重試或改用貼上 Cookie",
+            "QR confirmed but no valid QQ Music cookie was returned — please retry or paste your cookie",
+            "スキャン確認後に有効な QQ Music Cookie を取得できませんでした。再試行するか Cookie を貼り付けてください",
+            "QR 확인 후 유효한 QQ Music 쿠키를 받지 못했습니다. 다시 시도하거나 쿠키를 붙여넣으세요"
+        ]),
+        ("Cookie 缺少 HttpOnly 的 qm_keyst / qqmusic_key（document.cookie 会省略该字段），请改用「QQ/微信扫码登录」或从 DevTools Network 复制完整 Cookie 请求头", [
+            "Cookie 缺少 HttpOnly 的 qm_keyst / qqmusic_key（document.cookie 會省略該欄位），請改用「QQ/微信掃碼登入」或從 DevTools Network 複製完整 Cookie 請求標頭",
+            "Cookie is missing HttpOnly qm_keyst / qqmusic_key (omitted by document.cookie). Use QQ/WeChat QR sign-in or copy the full Cookie request header from DevTools Network.",
+            "Cookie に HttpOnly の qm_keyst / qqmusic_key が含まれていません（document.cookie では省略されます）。QQ/WeChat QRログインを使うか、DevTools Network から完全な Cookie ヘッダーをコピーしてください。",
+            "쿠키에 HttpOnly qm_keyst / qqmusic_key가 없습니다 (document.cookie에서는 생략됨). QQ/WeChat QR 로그인을 사용하거나 DevTools Network에서 전체 Cookie 요청 헤더를 복사하세요."
+        ]),
+        ("已保存 QQ 音乐 Cookie，正在验证账号并同步歌单...", [
+            "已儲存 QQ 音樂 Cookie，正在驗證帳號並同步歌單...",
+            "Saved QQ Music cookie — verifying account and syncing playlists...",
+            "QQ Music Cookie を保存しました。アカウント確認とプレイリスト同期中...",
+            "QQ Music 쿠키 저장됨 — 계정 확인 및 플레이리스트 동기화 중..."
+        ]),
+        ("本地音乐", [
+            "本地音樂",
+            "Local Music",
+            "ローカル音楽",
+            "로컬 음악"
+        ]),
+        ("实时监听中", [
+            "即時監聽中",
+            "Live Watch",
+            "リアルタイム監視中",
+            "실시간 감시 중"
+        ]),
+        ("扫描中...", [
+            "掃描中...",
+            "Scanning...",
+            "スキャン中...",
+            "스캔 중..."
+        ]),
+        ("添加歌词库目录", [
+            "新增歌詞庫資料夾",
+            "Add Lyrics Folder",
+            "歌詞フォルダを追加",
+            "가사 폴더 추가"
+        ]),
+        ("配置 NAS", [
+            "設定 NAS",
+            "NAS Setup",
+            "NAS 設定",
+            "NAS 설정"
+        ]),
+        ("重新扫描", [
+            "重新掃描",
+            "Rescan",
+            "再スキャン",
+            "다시 스캔"
+        ]),
+        ("文件夹", [
+            "資料夾",
+            "Folders",
+            "フォルダ",
+            "폴더"
+        ]),
+        ("歌词库", [
+            "歌詞庫",
+            "Lyrics",
+            "歌詞ライブラリ",
+            "가사 라이브러리"
+        ]),
+        ("筛选本地歌曲、艺人或专辑...", [
+            "篩選本地歌曲、藝人或專輯...",
+            "Filter local songs, artists, or albums...",
+            "ローカル曲・アーティスト・アルバムを絞り込み...",
+            "로컬 노래, 아티스트 또는 앨범 필터링..."
+        ]),
+        ("暂无本地音乐", [
+            "暫無本地音樂",
+            "No Local Music",
+            "ローカル音楽がありません",
+            "로컬 음악이 없습니다"
+        ]),
+        ("正在扫描本地音乐...", [
+            "正在掃描本地音樂...",
+            "Scanning local music...",
+            "ローカル音楽をスキャン中...",
+            "로컬 음악 스캔 중..."
+        ]),
+        ("未找到匹配的本地歌曲", [
+            "未找到符合的本地歌曲",
+            "No matching local songs",
+            "一致するローカル曲が見つかりません",
+            "일치하는 로컬 노래가 없습니다"
+        ]),
+        ("未找到匹配的本地专辑", [
+            "未找到符合的本地專輯",
+            "No matching local albums",
+            "一致するローカルアルバムが見つかりません",
+            "일치하는 로컬 앨범이 없습니다"
+        ]),
+        ("未找到匹配的本地艺人", [
+            "未找到符合的本地藝人",
+            "No matching local artists",
+            "一致するローカルアーティストが見つかりません",
+            "일치하는 로컬 아티스트가 없습니다"
+        ]),
+        ("未找到匹配的本地文件夹", [
+            "未找到符合的本地資料夾",
+            "No matching local folders",
+            "一致するローカルフォルダが見つかりません",
+            "일치하는 로컬 폴더가 없습니다"
+        ]),
+        ("在资源管理器中显示", [
+            "在檔案總管中顯示",
+            "Reveal in Explorer",
+            "エクスプローラーで表示",
+            "탐색기에서 표시"
+        ]),
+        ("未找到该本地曲目对应的磁盘文件", [
+            "未找到該本地曲目對應的磁碟檔案",
+            "Local audio file not found on disk",
+            "このローカル曲のファイルが見つかりません",
+            "디스크에서 해당 로컬 오디오 파일을 찾을 수 없습니다"
+        ]),
+        ("该歌词库目录已在列表中，正在刷新索引...", [
+            "該歌詞庫資料夾已在清單中，正在重新整理索引...",
+            "Lyrics folder already added — refreshing index...",
+            "この歌詞フォルダは登録済みです。インデックスを更新中...",
+            "이미 추가된 가사 폴더입니다. 인덱스를 새로 고치는 중..."
+        ]),
+        ("已添加歌词库目录，正在索引歌词...", [
+            "已新增歌詞庫資料夾，正在索引歌詞...",
+            "Lyrics folder added — indexing lyrics...",
+            "歌詞フォルダを追加しました。インデックス作成中...",
+            "가사 폴더가 추가되었습니다. 가사 인덱싱 중..."
+        ]),
+        ("已移除歌词库目录", [
+            "已移除歌詞庫資料夾",
+            "Removed lyrics folder",
+            "歌詞フォルダを削除しました",
+            "가사 폴더를 제거했습니다"
+        ]),
+        ("本地音乐、NAS 与歌词库", [
+            "本地音樂、NAS 與歌詞庫",
+            "Local Music, NAS & Lyrics Library",
+            "ローカル音楽・NAS・歌詞ライブラリ",
+            "로컬 음악, NAS 및 가사 라이브러리"
+        ]),
+        ("本地曲库与歌词目录", [
+            "本地曲庫與歌詞目錄",
+            "Local Library & Lyrics Folders",
+            "ローカル曲庫と歌詞フォルダ",
+            "로컬 보관함 및 가사 폴더"
+        ]),
+        ("支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录；后台实时监听文件增删并自动读取内嵌/GBK/TTML 歌词。", [
+            "支援本機硬碟、SMB/UNC、WebDAV、Subsonic 與獨立歌詞庫目錄；背景即時監聽檔案增刪並自動讀取內嵌/GBK/TTML 歌詞。",
+            "Supports local drives, SMB/UNC, WebDAV, Subsonic, and standalone lyrics folders with live file watching and embedded/GBK/TTML lyrics.",
+            "ローカルドライブ・SMB/UNC・WebDAV・Subsonic・歌詞フォルダに対応。リアルタイム監視と埋め込み/GBK/TTML歌詞読み込みを自動実行します。",
+            "로컬 드라이브, SMB/UNC, WebDAV, Subsonic 및 독립 가사 폴더를 지원하며 실시간 파일 감시와 내장/GBK/TTML 가사를 자동 로드합니다."
+        ]),
+        ("繁体歌词自动隐藏翻译", [
+            "繁體歌詞自動隱藏翻譯",
+            "Auto-Hide Translation for Traditional Chinese Lyrics",
+            "繁体字歌詞の翻訳を自動で隠す",
+            "번체 중국어 가사 번역 자동 숨기기"
+        ]),
     ];
 
     let mut map = HashMap::with_capacity(entries.len() * 2);
@@ -3018,7 +3463,8 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检' | '发' | '版'
                 | '出' | '预' | '会' | '命' | '切' | 'P' | '查' | '专' | '单' | '现' | '合' | '参'
                 | '剩' | '定' | '本' | 'B' | '扫' | '获' | '验' | '推' | '同' | '被' | '虚' | '跟'
-                | '多' | 'S' | '设' | '未' | '后' | '网' | '连' | '等' | '锁' | '看' | '0'..='9'
+                | '多' | 'S' | '设' | '未' | '后' | '网' | '连' | '等' | '锁' | '看' | '目' | '尚'
+                | '生' | '轮' | '管' | '匹' | '导' | '0'..='9'
         )
     );
     if !may_match_prefix && !has_mid_dot {
@@ -3192,6 +3638,152 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     if let Some(rest) = input.strip_prefix("验证 B 站账号失败: ") {
         let p = pick(lang, ["驗證 B 站帳號失敗: ", "Bilibili account verification failed: ", "Bilibili アカウント確認失敗: ", "Bilibili 계정 확인 실패: "]);
         return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("验证 QQ 音乐账号失败: ") {
+        let p = pick(lang, ["驗證 QQ 音樂帳號失敗: ", "QQ Music account verification failed: ", "QQ Music アカウント確認失敗: ", "QQ Music 계정 확인 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("生成 QQ 音乐二维码失败: ") {
+        let p = pick(lang, ["產生 QQ 音樂二維碼失敗: ", "Failed to create QQ Music QR code: ", "QQ Music QRコード生成失敗: ", "QQ Music QR 코드 생성 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("轮询状态异常：") {
+        let p = pick(lang, ["輪詢狀態異常：", "QR polling error: ", "QR 確認エラー：", "QR 상태 확인 오류: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已添加 ") {
+        if let Some(n) = rest.strip_suffix(" 个本地音乐文件夹，正在扫描曲库...") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已新增 {n} 個本地音樂資料夾，正在掃描曲庫..."),
+                ResolvedLang::En => format!("Added {n} local music folder(s) — scanning library..."),
+                ResolvedLang::Ja => format!("ローカル音楽フォルダを {n} 件追加しました。スキャン中..."),
+                ResolvedLang::Ko => format!("로컬 음악 폴더 {n}개를 추가했습니다. 보관함 스캔 중..."),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("尚未添加音乐源（歌词库已索引 ") {
+        if let Some(n) = rest.strip_suffix(" 份）") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("尚未新增音樂來源（歌詞庫已索引 {n} 份）"),
+                ResolvedLang::En => format!("No music folders yet ({n} lyrics indexed)"),
+                ResolvedLang::Ja => format!("音楽フォルダ未登録（歌詞インデックス {n} 件）"),
+                ResolvedLang::Ko => format!("음악 소스 미등록 (가사 {n}개 인덱싱됨)"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("目录与歌词库 (") {
+        if let Some(n) = rest.strip_suffix(") ▾") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("目錄與歌詞庫 ({n}) ▾"),
+                ResolvedLang::En => format!("Folders & Lyrics ({n}) ▾"),
+                ResolvedLang::Ja => format!("フォルダと歌詞庫 ({n}) ▾"),
+                ResolvedLang::Ko => format!("폴더 및 가사 라이브러리 ({n}) ▾"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+        if let Some(n) = rest.strip_suffix(") ›") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("目錄與歌詞庫 ({n}) ›"),
+                ResolvedLang::En => format!("Folders & Lyrics ({n}) ›"),
+                ResolvedLang::Ja => format!("フォルダと歌詞庫 ({n}) ›"),
+                ResolvedLang::Ko => format!("폴더 및 가사 라이브러리 ({n}) ›"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("管理目录 (") {
+        if let Some(n) = rest.strip_suffix(") ▾") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("管理目錄 ({n}) ▾"),
+                ResolvedLang::En => format!("Manage Folders ({n}) ▾"),
+                ResolvedLang::Ja => format!("フォルダ管理 ({n}) ▾"),
+                ResolvedLang::Ko => format!("폴더 관리 ({n}) ▾"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+        if let Some(n) = rest.strip_suffix(") ›") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("管理目錄 ({n}) ›"),
+                ResolvedLang::En => format!("Manage Folders ({n}) ›"),
+                ResolvedLang::Ja => format!("フォルダ管理 ({n}) ›"),
+                ResolvedLang::Ko => format!("폴더 관리 ({n}) ›"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("匹配 ") {
+        if let Some(n) = rest.strip_suffix(" 项") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("符合 {n} 項"),
+                ResolvedLang::En => format!("{n} matches"),
+                ResolvedLang::Ja => format!("{n} 件一致"),
+                ResolvedLang::Ko => format!("{n}개 일치"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some((songs, after_songs)) = input.split_once(" 首歌曲 · ") {
+        if let Some((albums, after_albums)) = after_songs.split_once(" 张专辑 · ") {
+            if let Some((artists, after_artists)) = after_albums.split_once(" 位艺人 · 歌词库 ") {
+                if let Some(lyr) = after_artists.strip_suffix(" 份") {
+                    return Cow::Owned(match lang {
+                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · {artists} 位藝人 · 歌詞庫 {lyr} 份"),
+                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {artists} artists · {lyr} lyrics"),
+                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · {artists} アーティスト · 歌詞 {lyr} 件"),
+                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 아티스트 {artists}명 · 가사 {lyr}개"),
+                        ResolvedLang::ZhCn => input.to_string(),
+                    });
+                }
+            } else if let Some(after_lyr) = after_albums.strip_prefix("歌词库 ") {
+                if let Some(lyr) = after_lyr.strip_suffix(" 份 · 扫描中...") {
+                    return Cow::Owned(match lang {
+                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · 歌詞庫 {lyr} 份 · 掃描中..."),
+                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {lyr} lyrics · Scanning..."),
+                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · 歌詞 {lyr} 件 · スキャン中..."),
+                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 가사 {lyr}개 · 스캔 중..."),
+                        ResolvedLang::ZhCn => input.to_string(),
+                    });
+                }
+                if let Some(lyr) = after_lyr.strip_suffix(" 份 · 实时监听中") {
+                    return Cow::Owned(match lang {
+                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · 歌詞庫 {lyr} 份 · 即時監聽中"),
+                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {lyr} lyrics · Live Watch"),
+                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · 歌詞 {lyr} 件 · リアルタイム監視中"),
+                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 가사 {lyr}개 · 실시간 감시 중"),
+                        ResolvedLang::ZhCn => input.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已导出歌单 JSON（") {
+        if let Some((n, fname)) = rest.split_once(" 首）：") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已匯出歌單 JSON（{n} 首）：{fname}"),
+                ResolvedLang::En => format!("Exported playlist JSON ({n} tracks): {fname}"),
+                ResolvedLang::Ja => format!("プレイリスト JSON を書き出しました（{n} 曲）：{fname}"),
+                ResolvedLang::Ko => format!("플레이리스트 JSON 내보내기 완료 ({n}곡): {fname}"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(err) = input.strip_prefix("导出歌单 JSON 失败: ") {
+        let p = pick(lang, ["匯出歌單 JSON 失敗: ", "Failed to export playlist JSON: ", "プレイリスト JSON の書き出しに失敗しました: ", "플레이리스트 JSON 내보내기 실패: "]);
+        return Cow::Owned(format!("{p}{err}"));
+    }
+    if let Some(err) = input.strip_prefix("获取歌单曲目失败: ") {
+        let p = pick(lang, ["取得歌單曲目失敗: ", "Failed to fetch playlist tracks: ", "プレイリスト曲目の取得に失敗しました: ", "플레이리스트 트랙 가져오기 실패: "]);
+        return Cow::Owned(format!("{p}{err}"));
+    }
+    if let Some(fam) = input.strip_prefix("已导入自定义歌词字体：") {
+        let p = pick(lang, ["已匯入自訂歌詞字體：", "Imported custom lyrics font: ", "カスタム歌詞フォントを読み込みました：", "사용자 지정 가사 글꼴을 가져왔습니다: "]);
+        return Cow::Owned(format!("{p}{fam}"));
+    }
+    if let Some(err) = input.strip_prefix("导入歌词字体失败: ") {
+        let p = pick(lang, ["匯入歌詞字體失敗: ", "Failed to import lyrics font: ", "歌詞フォントの読み込みに失敗しました: ", "가사 글꼴 가져오기 실패: "]);
+        return Cow::Owned(format!("{p}{err}"));
     }
     if let Some(rest) = input.strip_prefix("前往艺人 · ") {
         let p = pick(lang, ["前往藝人 · ", "Go to Artist · ", "アーティストへ · ", "아티스트로 이동 · "]);
@@ -3944,6 +4536,9 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     if let Some(translated_hist) = translate_history_badge_segment(input, lang) {
         return Cow::Owned(translated_hist);
     }
+    if let Some(translated_loc) = translate_local_lyrics_segment(input, lang) {
+        return Cow::Owned(translated_loc);
+    }
     if input.contains(" · ") {
         // Translate known UI-only composite quality/channel/diagnostic badges
         // (e.g. "Hi-Res 无损 · 杜比全景声", "1.1792.39942.0 · 1.1792+ 标准分支 · PE 静态解析 (56 项)")
@@ -3961,6 +4556,9 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 } else if let Some(hist) = translate_history_badge_segment(p, lang) {
                     any_hit = true;
                     Cow::Owned(hist)
+                } else if let Some(loc) = translate_local_lyrics_segment(p, lang) {
+                    any_hit = true;
+                    Cow::Owned(loc)
                 } else if let Some(rest) = p.strip_prefix("已登录：") {
                     any_hit = true;
                     let pre = pick(lang, ["已登入：", "Signed in: ", "ログイン中：", "로그인됨: "]);
@@ -4060,6 +4658,64 @@ fn translate_history_badge_segment(seg: &str, lang: ResolvedLang) -> Option<Stri
                 ResolvedLang::Ko => format!("{n}일 전"),
                 ResolvedLang::ZhCn => seg.to_string(),
             });
+        }
+    }
+    None
+}
+
+fn translate_local_lyrics_segment(seg: &str, lang: ResolvedLang) -> Option<String> {
+    if let Some(n) = seg.strip_suffix(" 首歌曲") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 首歌曲"),
+                ResolvedLang::En => format!("{n} Songs"),
+                ResolvedLang::Ja => format!("{n} 曲"),
+                ResolvedLang::Ko => format!("{n}곡"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = seg.strip_prefix("歌词库 ") {
+        if let Some(n) = rest.strip_suffix(" 份") {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                return Some(match lang {
+                    ResolvedLang::ZhTw => format!("歌詞庫 {n} 份"),
+                    ResolvedLang::En => format!("{n} Lyrics"),
+                    ResolvedLang::Ja => format!("歌詞庫 {n} 件"),
+                    ResolvedLang::Ko => format!("가사 {n}개"),
+                    ResolvedLang::ZhCn => seg.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = seg.strip_prefix("已配置 ") {
+        if let Some(n) = rest.strip_suffix(" 个音乐源") {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                return Some(match lang {
+                    ResolvedLang::ZhTw => format!("已設定 {n} 個音樂來源"),
+                    ResolvedLang::En => format!("{n} music sources configured"),
+                    ResolvedLang::Ja => format!("{n}件の音源を設定済み"),
+                    ResolvedLang::Ko => format!("음악 소스 {n}개 설정됨"),
+                    ResolvedLang::ZhCn => seg.to_string(),
+                });
+            }
+        }
+    }
+    if let Some((l_part, rest)) = seg.split_once(" 个歌词库目录（") {
+        if let Some(n_part) = rest.strip_suffix(" 份歌词）") {
+            if !l_part.is_empty()
+                && l_part.chars().all(|c| c.is_ascii_digit())
+                && !n_part.is_empty()
+                && n_part.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(match lang {
+                    ResolvedLang::ZhTw => format!("{l_part} 個歌詞庫目錄（{n_part} 份歌詞）"),
+                    ResolvedLang::En => format!("{l_part} lyrics folders ({n_part} files)"),
+                    ResolvedLang::Ja => format!("歌詞フォルダ {l_part} 件（{n_part} 曲分）"),
+                    ResolvedLang::Ko => format!("가사 폴더 {l_part}개 ({n_part}개 가사)"),
+                    ResolvedLang::ZhCn => seg.to_string(),
+                });
+            }
         }
     }
     None
@@ -4884,5 +5540,259 @@ mod tests {
             translate_ui_text_for("刚刚 · 3 次", ResolvedLang::En),
             "Just now · 3 plays"
         );
+    }
+
+    #[test]
+    fn community_feedback_wave_five_locale_translations() {
+        let exact_keys = [
+            "QQ 扫码登录",
+            "微信扫码登录",
+            "打开手机「QQ」扫一扫",
+            "打开手机「微信」扫一扫",
+            "扫码确认后自动获取完整登录凭证并同步个人「我喜欢」与歌单。",
+            "推荐使用 QQ / 微信扫码登录；若手动粘贴，需从 F12 → Network 复制包含 qm_keyst 的完整 Cookie 请求头。",
+            "已保存的 QQ 音乐 Cookie 缺少 qm_keyst，请扫码登录或重新粘贴完整请求头 Cookie",
+            "未配置 QQ 音乐账号（游客模式可浏览全站并播放免费曲目）",
+            "正在生成 QQ 扫码登录二维码...",
+            "正在生成微信扫码登录二维码...",
+            "QQ 音乐扫码登录成功，正在同步账号与歌单...",
+            "QQ 音乐扫码登录成功，已自动保存登录状态",
+            "扫码已确认但未收到有效 QQ 音乐 Cookie，请重试或改用粘贴 Cookie",
+            "Cookie 缺少 HttpOnly 的 qm_keyst / qqmusic_key（document.cookie 会省略该字段），请改用「QQ/微信扫码登录」或从 DevTools Network 复制完整 Cookie 请求头",
+            "已保存 QQ 音乐 Cookie，正在验证账号并同步歌单...",
+            "本地音乐",
+            "实时监听中",
+            "扫描中...",
+            "添加歌词库目录",
+            "配置 NAS",
+            "重新扫描",
+            "文件夹",
+            "歌词库",
+            "筛选本地歌曲、艺人或专辑...",
+            "暂无本地音乐",
+            "正在扫描本地音乐...",
+            "未找到匹配的本地歌曲",
+            "未找到匹配的本地专辑",
+            "未找到匹配的本地艺人",
+            "未找到匹配的本地文件夹",
+            "在资源管理器中显示",
+            "未找到该本地曲目对应的磁盘文件",
+            "该歌词库目录已在列表中，正在刷新索引...",
+            "已添加歌词库目录，正在索引歌词...",
+            "已移除歌词库目录",
+            "本地音乐、NAS 与歌词库",
+            "本地曲库与歌词目录",
+            "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录；后台实时监听文件增删并自动读取内嵌/GBK/TTML 歌词。",
+            "繁体歌词自动隐藏翻译",
+            "歌词背景渲染管线",
+            "新版高精度",
+            "经典轻量",
+            "背景管线：新版高精度",
+            "背景管线：经典轻量",
+            "沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；旧显卡或核显卡顿时可将背景渲染管线切为「经典轻量」即时降载。",
+            "液态玻璃默认开启，在主界面与设置页的侧栏和浮层控件上实时折射背景；支持自定义纯色、图片、矢量 SVG 与动态背景。",
+            "应用背景",
+            "默认深黑",
+            "纯色背景",
+            "图片 / 矢量",
+            "预设与自定义颜色",
+            "背景压暗强度",
+            "背景柔和模糊",
+            "背景文件",
+            "选择文件",
+            "位图",
+            "动图",
+            "矢量 SVG",
+            "动态 SVG",
+            "视频",
+            "支持 PNG / JPG / WebP / GIF / 静态与动态 SVG / MP4",
+            "已应用自定义背景文件",
+            "已恢复默认背景",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "歌词库 15 份",
+            "目录与歌词库 (3) ▾",
+            "目录与歌词库 (3) ›",
+            "已添加 2 个本地音乐文件夹，正在扫描曲库...",
+            "尚未添加音乐源（歌词库已索引 8 份）",
+            "已配置 2 个音乐源 · 1 个歌词库目录（12 份歌词） · 实时监听中",
+            "验证 QQ 音乐账号失败: timeout",
+            "生成 QQ 音乐二维码失败: network",
+            "轮询状态异常：502",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "missing template translation for '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+        assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::En), "42 Songs");
+        assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::Ja), "42 曲");
+        assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::Ko), "42곡");
+    }
+
+    #[test]
+    fn wave2_v030_ui_strings_five_locale_translations() {
+        let strict_five_locale_keys = [
+            "歌词字体大小",
+            "歌词字体粗细",
+            "歌词斜体显示",
+            "自定义歌词字体",
+            "自定义字体",
+            "导入字体...",
+            "恢复默认",
+            "已恢复默认歌词字体",
+            "细体",
+            "常规",
+            "粗体",
+            "管理目录 ▾",
+            "管理目录 ›",
+            "+ 添加文件夹",
+            "音乐来源",
+            "尚未添加音乐目录",
+            "歌词库目录",
+            "尚未添加歌词库目录",
+            "歌单",
+            "筛选本地专辑...",
+            "筛选本地艺人...",
+            "筛选本地文件夹...",
+            "筛选本地歌单...",
+            "清除筛选",
+            "未找到匹配的本地歌单",
+            "暂无本地歌单",
+            "构建你的本地与 NAS 音乐库",
+            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · 支持 SMB / WebDAV / Subsonic 与拖放导入",
+            "导出 JSON",
+            "导出歌单为 JSON",
+            "打开歌单",
+            "正在获取歌单曲目以导出 JSON...",
+            "当前没有可导出的歌单内容",
+            "该歌单暂无可导出的曲目",
+            "该虚拟歌单暂无可导出的曲目",
+            "当前曲目非 QQ 音乐曲源，无法直接写入 QQ 歌单",
+            "无效的 QQ 音乐目标歌单 ID",
+            "Hi-Res 无损专区",
+            "Hi-Res 演唱会与现场",
+            "Hi-Res 器乐与古典",
+            "Hi-Res 原创与翻唱",
+            "Hi-Res 动漫与原声 OST",
+            "Hi-Res 分类精选",
+            "更多 Hi-Res 分类",
+            "视频分 P 与合集",
+            "B 站无损音质精选 · 优先拉取 FLAC 30251 纯音频流",
+            "B 站无损音质精选 · 登录大会员可解锁 FLAC 30251",
+            "无损母带 · 音乐现场 · 器乐古典 · 原创翻唱 · ACG 原声",
+            "稍后再看 · 云端历史 · Hi-Res 专区 · 音乐榜单",
+            "无损音乐 · FLAC 30251",
+            "B 站无损音质 · 精选 Hi-Res 音乐与现场",
+            "音乐现场 · 无损录音室与高能 Live",
+            "交响乐 · 钢琴独奏与发烧级器乐纯享",
+            "高规格原创词曲 · 人声无损翻唱精选",
+            "ACG 燃曲 · 影视游戏无损原声合集",
+            "B 站 Hi-Res 精选 · 无损纯音频",
+            "精选 B 站音乐区 Hi-Res / FLAC 无损音频内容；音质设为「无损 FLAC · 杜比」时大会员将优先解析 30251 无损流，非大会员自动回落至高码率纯音频。",
+            "精选 B 站音乐区 Hi-Res / FLAC 无损音频内容；免登录即可收听纯音频流，登录 B 站大会员可进一步解锁 30251 无损 FLAC。",
+            "Hi-Res 现场",
+            "Hi-Res 器乐",
+            "Hi-Res 原创",
+            "无损优先",
+            "免登录可播",
+            "音乐精选",
+            "无效的 B 站 Hi-Res 专区分类 ID",
+            "暂时无法加载 B 站 Hi-Res 无损专区，请检查网络后重试",
+        ];
+        for key in strict_five_locale_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        // Shared ZhCn/ZhTw glyph keys (e.g. 中等/半粗/特粗/杜比) verified across En/Ja/Ko
+        for key in ["中等", "半粗", "特粗", "杜比"] {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhTw), key);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "管理目录 (3) ▾",
+            "管理目录 (3) ›",
+            "匹配 12 项",
+            "128 首歌曲 · 14 张专辑 · 9 位艺人 · 歌词库 42 份",
+            "128 首歌曲 · 14 张专辑 · 歌词库 42 份 · 扫描中...",
+            "128 首歌曲 · 14 张专辑 · 歌词库 42 份 · 实时监听中",
+            "已导出歌单 JSON（25 首）：MyPlaylist.json",
+            "导出歌单 JSON 失败: permission denied",
+            "获取歌单曲目失败: timeout",
+            "已导入自定义歌词字体：Noto Serif SC",
+            "导入歌词字体失败: invalid magic",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "missing template translation for '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
     }
 }

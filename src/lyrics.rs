@@ -564,6 +564,8 @@ pub struct ParsedLyrics {
     pub is_syllable_synced: bool,
     pub lines: Vec<LyricLine>,
     pub songwriters: Vec<String>,
+    #[serde(default)]
+    pub source_lang: Option<String>,
 }
 
 impl ParsedLyrics {
@@ -587,6 +589,9 @@ impl ParsedLyrics {
 
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         mix_bytes(&mut h, self.source_name.as_bytes());
+        if let Some(ref lang) = self.source_lang {
+            mix_bytes(&mut h, lang.as_bytes());
+        }
         mix_u64(&mut h, self.is_syllable_synced as u64);
         mix_u64(&mut h, self.lines.len() as u64);
         for line in &self.lines {
@@ -2475,7 +2480,8 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
 
     let ttml = ttml.trim_start_matches('\u{feff}');
 
-    // Reject unsynced static TTML (`itunes:timing="None"`) when no timed `<p>` or `<span>` exists
+    // Reject unsynced static TTML (`itunes:timing="None"`) and capture root `<tt xml:lang="...">`
+    let mut source_lang: Option<String> = None;
     if let Some(tt_open) = ttml.find("<tt") {
         if let Some(tt_gt) = ttml[tt_open..].find('>') {
             let tt_head = &ttml[tt_open..tt_open + tt_gt + 1];
@@ -2484,6 +2490,11 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             {
                 return None;
             }
+            source_lang = extract_xml_attr(tt_head, "xml:lang")
+                .or_else(|| extract_xml_attr(tt_head, "lang"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
         }
     }
 
@@ -2937,6 +2948,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         is_syllable_synced: any_word_sync,
         lines,
         songwriters,
+        source_lang,
     })
 }
 
@@ -3344,6 +3356,7 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
         is_syllable_synced: true,
         lines,
         songwriters: Vec::new(),
+        source_lang: None,
     })
 }
 
@@ -3645,6 +3658,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         is_syllable_synced: any_word,
         lines,
         songwriters: Vec::new(),
+        source_lang: None,
     })
 }
 
@@ -3714,6 +3728,34 @@ pub fn register_local_track_path(track_id: &str, path: std::path::PathBuf) {
     }
 }
 
+/// Removes a single stale track ID from `LOCAL_TRACK_PATHS`.
+pub fn remove_local_track_path(track_id: &str) {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    if let Ok(mut cache) = LOCAL_TRACK_PATHS.write() {
+        if cache.map.remove(id).is_some() {
+            cache.order.retain(|k| k != id);
+        }
+    }
+}
+
+/// Replaces `LOCAL_TRACK_PATHS` with the authoritative set of valid local track paths after a rescan
+/// so deleted or renamed files never leave orphan path mappings behind.
+pub fn sync_local_track_paths(valid_paths: &HashMap<String, std::path::PathBuf>) {
+    if let Ok(mut cache) = LOCAL_TRACK_PATHS.write() {
+        cache.map.clear();
+        cache.order.clear();
+        for (id, path) in valid_paths {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                cache.insert_bounded(trimmed, path.clone(), LOCAL_TRACK_PATHS_MAX);
+            }
+        }
+    }
+}
+
 fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
     let id = track_id.trim();
     if id.is_empty() {
@@ -3727,7 +3769,38 @@ fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
     crate::local_media::find_local_track_path(id)
 }
 
-fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
+#[cfg(target_os = "windows")]
+fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{
+        MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+    };
+    if bytes.is_empty() || bytes.len() > (i32::MAX as usize) / 2 {
+        return None;
+    }
+    for &(cp, flags) in &[
+        (936u32, MB_ERR_INVALID_CHARS),
+        (54936u32, MB_ERR_INVALID_CHARS),
+        (936u32, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0)),
+    ] {
+        let needed = unsafe { MultiByteToWideChar(cp, flags, bytes, None) };
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = unsafe { MultiByteToWideChar(cp, flags, bytes, Some(&mut wide)) };
+            if written > 0 {
+                wide.truncate(written as usize);
+                return Some(String::from_utf16_lossy(&wide));
+            }
+        }
+    }
+    None
+}
+
+/// Decodes raw sidecar or lyrics-library bytes:
+/// 1. UTF-16LE / UTF-16BE BOM fast paths,
+/// 2. Strict UTF-8 fast path (stripping optional UTF-8 BOM),
+/// 3. Win32 `MultiByteToWideChar(936 / 54936)` GBK/GB18030 decoding for legacy Chinese `.lrc` files,
+/// 4. `String::from_utf8_lossy` fallback.
+pub fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
@@ -3742,7 +3815,19 @@ fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    let body = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    if let Ok(utf8) = std::str::from_utf8(body) {
+        return utf8.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(gbk) = decode_gbk_win32(body) {
+        return gbk;
+    }
+    String::from_utf8_lossy(body).into_owned()
 }
 
 /// Checks for sidecar `.ttml` / `.yrc` / `.lrc` lyric files sitting next to `audio_path`
@@ -3765,6 +3850,493 @@ pub fn parse_sidecar_lyrics_for_audio_path(audio_path: &std::path::Path) -> Opti
         }
     }
     None
+}
+
+// ============================================================================
+// Automatic Local Lyrics Library Index (`LYRICS_LIBRARY_INDEX`)
+// ============================================================================
+
+const MAX_LYRICS_LIBRARY_FILES: usize = 50_000;
+const MAX_LYRICS_LIBRARY_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LyricFormatRank {
+    Lrc = 1,
+    Yrc = 2,
+    Ttml = 3,
+}
+
+impl LyricFormatRank {
+    fn from_path(path: &std::path::Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())?;
+        match ext.as_str() {
+            "ttml" => Some(Self::Ttml),
+            "yrc" => Some(Self::Yrc),
+            "lrc" => Some(Self::Lrc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexedLyricEntry {
+    path: std::path::PathBuf,
+    rank: LyricFormatRank,
+}
+
+#[derive(Default)]
+struct LyricsLibraryIndex {
+    /// Normalized file stem (and track-number-stripped stem) -> best lyric file
+    by_stem: HashMap<String, IndexedLyricEntry>,
+    /// Normalized `artist\0title` -> best lyric file
+    by_artist_title: HashMap<String, IndexedLyricEntry>,
+    /// Normalized `title\0artist` -> best lyric file
+    by_title_artist: HashMap<String, IndexedLyricEntry>,
+    /// Normalized bare title (files without `Artist - Title` separator) -> best lyric file
+    by_bare_title: HashMap<String, IndexedLyricEntry>,
+    /// Normalized title from any file (fallback ONLY when query artist is empty)
+    by_title_any: HashMap<String, IndexedLyricEntry>,
+    total_files: usize,
+}
+
+static LYRICS_LIBRARY_INDEX: Lazy<std::sync::RwLock<LyricsLibraryIndex>> =
+    Lazy::new(|| std::sync::RwLock::new(LyricsLibraryIndex::default()));
+
+fn normalize_lyrics_index_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.trim().to_lowercase().chars() {
+        let mapped = match ch {
+            '–' | '—' | '－' => '-',
+            '\u{3000}' | '\t' | '\r' | '\n' => ' ',
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '_' => ' ',
+            other => other,
+        };
+        if mapped.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn make_lyrics_pair_key(a: &str, b: &str) -> Option<String> {
+    let na = normalize_lyrics_index_key(a);
+    let nb = normalize_lyrics_index_key(b);
+    if na.is_empty() || nb.is_empty() {
+        return None;
+    }
+    Some(format!("{na}\0{nb}"))
+}
+
+fn strip_leading_track_num_from_stem(stem: &str) -> &str {
+    let mut work = stem.trim();
+    if (work.starts_with('[') || work.starts_with('(')) && work.len() >= 4 {
+        let close = if work.starts_with('[') { ']' } else { ')' };
+        if let Some(pos) = work.find(close) {
+            let inner = work[1..pos].trim();
+            if !inner.is_empty() && inner.len() <= 3 && inner.bytes().all(|b| b.is_ascii_digit()) {
+                work = work[pos + 1..].trim_start_matches(|c: char| {
+                    c.is_whitespace() || c == '.' || c == '-' || c == '_'
+                });
+            }
+        }
+    }
+    let digits = work.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) && digits < work.len() {
+        let after = &work[digits..];
+        let rest_opt = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix('.').map(str::trim_start))
+            .or_else(|| after.strip_prefix(" - "))
+            .or_else(|| after.strip_prefix(" – "))
+            .or_else(|| after.strip_prefix('-').map(str::trim_start))
+            .or_else(|| after.strip_prefix('_').map(str::trim_start))
+            .or_else(|| (digits == 2 && after.starts_with(' ')).then(|| after.trim_start()));
+        if let Some(rest) = rest_opt {
+            if !rest.trim().is_empty() {
+                return rest.trim();
+            }
+        }
+    }
+    work
+}
+
+fn split_lyrics_stem_pair(stem: &str) -> Option<(&str, &str)> {
+    for sep in [" - ", " – ", " — ", " － "] {
+        if let Some((l, r)) = stem.split_once(sep) {
+            let lt = l.trim();
+            let rt = r.trim();
+            if !lt.is_empty() && !rt.is_empty() {
+                return Some((lt, rt));
+            }
+        }
+    }
+    None
+}
+
+impl LyricsLibraryIndex {
+    fn upsert(map: &mut HashMap<String, IndexedLyricEntry>, key: String, entry: &IndexedLyricEntry) {
+        if key.is_empty() {
+            return;
+        }
+        match map.get(&key) {
+            Some(existing) if existing.rank >= entry.rank => {}
+            _ => {
+                map.insert(key, entry.clone());
+            }
+        }
+    }
+
+    fn insert_file(&mut self, path: std::path::PathBuf) -> bool {
+        let Some(rank) = LyricFormatRank::from_path(&path) else {
+            return false;
+        };
+        let Some(stem_owned) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            return false;
+        };
+        let entry = IndexedLyricEntry { path, rank };
+
+        let raw_stem_key = normalize_lyrics_index_key(&stem_owned);
+        Self::upsert(&mut self.by_stem, raw_stem_key, &entry);
+
+        let stripped = strip_leading_track_num_from_stem(&stem_owned);
+        let stripped_key = normalize_lyrics_index_key(stripped);
+        Self::upsert(&mut self.by_stem, stripped_key.clone(), &entry);
+
+        if let Some((left, right)) = split_lyrics_stem_pair(stripped) {
+            if let Some(pk) = make_lyrics_pair_key(left, right) {
+                Self::upsert(&mut self.by_artist_title, pk.clone(), &entry);
+                Self::upsert(&mut self.by_title_artist, pk, &entry);
+            }
+            let r_key = normalize_lyrics_index_key(right);
+            let l_key = normalize_lyrics_index_key(left);
+            Self::upsert(&mut self.by_title_any, r_key, &entry);
+            Self::upsert(&mut self.by_title_any, l_key, &entry);
+        } else {
+            Self::upsert(&mut self.by_bare_title, stripped_key.clone(), &entry);
+            Self::upsert(&mut self.by_title_any, stripped_key, &entry);
+        }
+
+        self.total_files += 1;
+        true
+    }
+
+    fn lookup_best_path(
+        &self,
+        audio_path: Option<&std::path::Path>,
+        title: &str,
+        artist: &str,
+    ) -> Option<std::path::PathBuf> {
+        if self.total_files == 0 {
+            return None;
+        }
+
+        // 1. Exact audio filename stem (and track-number-stripped stem)
+        if let Some(stem) = audio_path
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+        {
+            let raw_k = normalize_lyrics_index_key(stem);
+            if let Some(hit) = self.by_stem.get(&raw_k) {
+                return Some(hit.path.clone());
+            }
+            let stripped = strip_leading_track_num_from_stem(stem);
+            let stripped_k = normalize_lyrics_index_key(stripped);
+            if let Some(hit) = self.by_stem.get(&stripped_k) {
+                return Some(hit.path.clone());
+            }
+        }
+
+        let title_trimmed = title.trim();
+        let artist_trimmed = artist.trim();
+        let title_clean = strip_non_edition_brackets(title_trimmed);
+        let title_variants: Vec<&str> = if !title_clean.is_empty()
+            && !title_clean.eq_ignore_ascii_case(title_trimmed)
+        {
+            vec![title_trimmed, title_clean.as_str()]
+        } else if !title_trimmed.is_empty() {
+            vec![title_trimmed]
+        } else {
+            Vec::new()
+        };
+
+        // 2. `<artist> - <title>`
+        if !artist_trimmed.is_empty() {
+            for tv in &title_variants {
+                if let Some(pk) = make_lyrics_pair_key(artist_trimmed, tv) {
+                    if let Some(hit) = self.by_artist_title.get(&pk) {
+                        return Some(hit.path.clone());
+                    }
+                }
+                let stem_at = normalize_lyrics_index_key(&format!("{artist_trimmed} - {tv}"));
+                if let Some(hit) = self.by_stem.get(&stem_at) {
+                    return Some(hit.path.clone());
+                }
+            }
+
+            // 3. `<title> - <artist>`
+            for tv in &title_variants {
+                if let Some(pk) = make_lyrics_pair_key(tv, artist_trimmed) {
+                    if let Some(hit) = self.by_title_artist.get(&pk) {
+                        return Some(hit.path.clone());
+                    }
+                }
+                let stem_ta = normalize_lyrics_index_key(&format!("{tv} - {artist_trimmed}"));
+                if let Some(hit) = self.by_stem.get(&stem_ta) {
+                    return Some(hit.path.clone());
+                }
+            }
+        }
+
+        // 4. `<title>` (prefer bare-title files when artist is known so another artist's song never collides)
+        for tv in &title_variants {
+            let tk = normalize_lyrics_index_key(tv);
+            if let Some(hit) = self.by_bare_title.get(&tk) {
+                return Some(hit.path.clone());
+            }
+            if artist_trimmed.is_empty() {
+                if let Some(hit) = self.by_title_any.get(&tk) {
+                    return Some(hit.path.clone());
+                }
+            }
+        }
+
+        None
+    }
+}
+
+fn should_skip_lyrics_dir_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with('.')
+        || low == "$recycle.bin"
+        || low == "system volume information"
+        || low == "@eadir"
+        || low == "#recycle"
+        || low == "#snapshot"
+        || low == "node_modules"
+}
+
+fn normalize_lyrics_dir_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let mut trimmed = raw.trim().to_string();
+    while trimmed.len() > 3 && trimmed.ends_with('\\') {
+        trimmed.pop();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Scans default `%LOCALAPPDATA%\AMLight\lyrics`, discovered `Lyrics/` / `LRC/` / `歌词/` subfolders
+/// inside enabled `LocalFolder` sources, and all `extra_dirs` into the global `LYRICS_LIBRARY_INDEX`.
+/// Preferring `.ttml > .yrc > .lrc`, bounded to `50,000` files. Returns total indexed lyric files.
+pub fn refresh_lyrics_library_index(
+    local_sources: &[crate::backends::LocalNasSource],
+    extra_dirs: &[String],
+) -> usize {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_root = |p: std::path::PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let k = normalize_lyrics_dir_key(&p);
+        if !k.is_empty() && seen_roots.insert(k) {
+            roots.push(p);
+        }
+    };
+
+    if let Some(def_dir) = crate::local_media::default_lyrics_library_dir() {
+        push_root(def_dir);
+    }
+    for sub in crate::local_media::discover_lyrics_subfolders(local_sources) {
+        push_root(sub);
+    }
+    for raw in extra_dirs {
+        let trimmed = raw.trim().trim_matches('"').trim();
+        if !trimmed.is_empty() {
+            push_root(std::path::PathBuf::from(trimmed));
+        }
+    }
+
+    let mut new_index = LyricsLibraryIndex::default();
+    for root in roots {
+        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root, 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if new_index.total_files >= MAX_LYRICS_LIBRARY_FILES {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+
+            for path in entries {
+                if new_index.total_files >= MAX_LYRICS_LIBRARY_FILES {
+                    break;
+                }
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if depth < MAX_LYRICS_LIBRARY_DEPTH {
+                        let skip = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(should_skip_lyrics_dir_name);
+                        if !skip {
+                            stack.push((path, depth + 1));
+                        }
+                    }
+                } else if meta.is_file() && LyricFormatRank::from_path(&path).is_some() {
+                    new_index.insert_file(path);
+                }
+            }
+        }
+    }
+
+    let count = new_index.total_files;
+    if let Ok(mut guard) = LYRICS_LIBRARY_INDEX.write() {
+        *guard = new_index;
+    }
+    count
+}
+
+/// Looks up the best matching lyric file path in `LYRICS_LIBRARY_INDEX`
+/// (`<stem>` -> `<artist> - <title>` -> `<title> - <artist>` -> `<title>`, preferring `.ttml > .yrc > .lrc`).
+pub fn lookup_lyrics_path_in_library(
+    audio_path: Option<&std::path::Path>,
+    title: &str,
+    artist: &str,
+) -> Option<std::path::PathBuf> {
+    LYRICS_LIBRARY_INDEX
+        .read()
+        .ok()
+        .and_then(|idx| idx.lookup_best_path(audio_path, title, artist))
+}
+
+/// Looks up and parses the best matching lyric file from `LYRICS_LIBRARY_INDEX`.
+pub fn lookup_lyrics_in_library(
+    audio_path: Option<&std::path::Path>,
+    title: &str,
+    artist: &str,
+) -> Option<ParsedLyrics> {
+    let path = lookup_lyrics_path_in_library(audio_path, title, artist)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = decode_sidecar_lyrics_bytes(&bytes);
+    let mut parsed = parse_any_lyrics_file(&text)?;
+    if parsed.lines.is_empty() {
+        return None;
+    }
+    parsed.source_name = match LyricFormatRank::from_path(&path) {
+        Some(LyricFormatRank::Ttml) => "本地词库 TTML 逐词歌词".to_string(),
+        Some(LyricFormatRank::Yrc) => "本地词库 YRC 逐字歌词".to_string(),
+        _ => "本地词库 LRC 歌词".to_string(),
+    };
+    Some(parsed)
+}
+
+fn sanitize_lyrics_filename_part(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if out.chars().count() >= 96 {
+            break;
+        }
+        let mapped = if ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
+            '_'
+        } else {
+            ch
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string()
+}
+
+fn persist_imported_lyrics_to_dir(
+    dest_dir: &std::path::Path,
+    title: &str,
+    artist: &str,
+    src_path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if !src_path.is_file() {
+        return None;
+    }
+    std::fs::create_dir_all(dest_dir).ok()?;
+
+    let ext = src_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "ttml" | "yrc" | "lrc"))
+        .unwrap_or_else(|| "lrc".to_string());
+
+    let safe_artist = sanitize_lyrics_filename_part(artist);
+    let safe_title = sanitize_lyrics_filename_part(title);
+    let file_name = if !safe_artist.is_empty() && !safe_title.is_empty() {
+        format!("{safe_artist} - {safe_title}.{ext}")
+    } else if !safe_title.is_empty() {
+        format!("{safe_title}.{ext}")
+    } else {
+        let fallback_stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_lyrics_filename_part)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "imported".to_string());
+        format!("{fallback_stem}.{ext}")
+    };
+
+    let dest_path = dest_dir.join(file_name);
+    let same_file = normalize_lyrics_dir_key(src_path) == normalize_lyrics_dir_key(&dest_path);
+    if !same_file {
+        std::fs::copy(src_path, &dest_path).ok()?;
+    }
+
+    if let Ok(mut guard) = LYRICS_LIBRARY_INDEX.write() {
+        guard.insert_file(dest_path.clone());
+    }
+    Some(dest_path)
+}
+
+/// Copies a manually imported lyric file into `%LOCALAPPDATA%\AMLight\lyrics` and indexes it
+/// immediately so manual imports survive app restarts cleanly.
+pub fn persist_imported_lyrics_to_library(
+    title: &str,
+    artist: &str,
+    src_path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let dest_dir = crate::local_media::default_lyrics_library_dir()?;
+    persist_imported_lyrics_to_dir(&dest_dir, title, artist, src_path)
 }
 
 /// Returns `true` when a Bilibili audio track title/album clearly denotes ASMR, white noise,
@@ -3891,6 +4463,26 @@ pub fn get_cached_lyrics(key: &str) -> Option<Option<ParsedLyrics>> {
 
 pub fn lyrics_cache_len() -> usize {
     LYRICS_CACHE.lock().map(|g| g.len()).unwrap_or(0)
+}
+
+/// Evicts cached local / lyrics-library / embedded / metadata-keyed lyrics from `LYRICS_CACHE`
+/// so real-time filesystem watcher edits take effect immediately on reload.
+pub fn invalidate_local_lyrics_cache() {
+    if let Ok(mut g) = LYRICS_CACHE.lock() {
+        g.entries.retain(|k, (val, _)| {
+            let is_local_key = k.starts_with("id:local:")
+                || k.starts_with("id:webdav:")
+                || k.starts_with("id:subsonic:")
+                || k.starts_with("meta:")
+                || k.starts_with("manual:");
+            let is_local_src = val.as_ref().is_some_and(|p| {
+                p.source_name.contains("本地")
+                    || p.source_name.contains("内嵌")
+                    || p.source_name.contains("词库")
+            });
+            !(is_local_key || is_local_src)
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4210,30 +4802,69 @@ pub async fn fetch_lyrics_with_pref_ex(
     let mut line_fallback: Option<ParsedLyrics> = None;
 
     // Direct native-backend fast-paths:
-    // - `local:` / registered local path: check sibling `.ttml` / `.yrc` / `.lrc` sidecar files FIRST!
+    // - `local:` / registered local path:
+    //   1. Exact sidecar next to audio (`<stem>.{ttml,yrc,lrc}`),
+    //   2. `LYRICS_LIBRARY_INDEX` lookup (`<stem>`, `<artist> - <title>`, `<title> - <artist>`, `<title>`),
+    //   3. Embedded audio tags (`local_media::extract_embedded_lyrics`),
+    //   4. Existing online fallback pipeline.
     // - `bili:` with ASMR / white noise / podcast cues: skip noisy music-lyrics fuzzy search (try CC subtitle only)!
     // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC / `sp:<id>` Spotify color-lyrics
     let mut title = title;
-    let is_bili_track = adam_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| s.starts_with("bili:"));
-    if let Some(raw_aid) = adam_id.as_deref().map(str::trim) {
-        if pref == LyricsSourcePref::Auto {
-            if let Some(local_path) = lookup_local_track_path(raw_aid) {
-                let parsed_opt = tokio::task::spawn_blocking(move || {
-                    parse_sidecar_lyrics_for_audio_path(&local_path)
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(parsed) = parsed_opt {
-                    if can_cache {
-                        put_cache_bounded(&key, Some(parsed.clone()));
-                    }
+    let raw_aid_opt = adam_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let is_bili_track = raw_aid_opt.is_some_and(|s| s.starts_with("bili:"));
+    let local_path_opt = raw_aid_opt.and_then(lookup_local_track_path);
+    let is_local_track = local_path_opt.is_some()
+        || raw_aid_opt.is_some_and(|s| {
+            s.starts_with("local:") || s.starts_with("webdav:") || s.starts_with("subsonic:")
+        });
+
+    if pref == LyricsSourcePref::Auto && is_local_track {
+        let local_path_bg = local_path_opt.clone();
+        let title_bg = title.clone();
+        let artist_bg = artist.clone();
+        let parsed_opt = tokio::task::spawn_blocking(move || {
+            // 1. Exact sidecar next to audio (`<stem>.{ttml,yrc,lrc}`)
+            if let Some(ref lp) = local_path_bg {
+                if let Some(parsed) = parse_sidecar_lyrics_for_audio_path(lp) {
                     return Some(parsed);
                 }
             }
+            // 2. Automatic lyrics library index (`LYRICS_LIBRARY_INDEX`)
+            if let Some(parsed) =
+                lookup_lyrics_in_library(local_path_bg.as_deref(), &title_bg, &artist_bg)
+            {
+                return Some(parsed);
+            }
+            // 3. Embedded audio tags (ID3v2 USLT/SYLT, FLAC/Ogg Vorbis LYRICS, MP4 ©lyr)
+            if let Some(ref lp) = local_path_bg {
+                if let Some(raw_emb) = crate::local_media::extract_embedded_lyrics(lp) {
+                    if let Some(mut parsed) = parse_any_lyrics_file(&raw_emb) {
+                        if !parsed.lines.is_empty() {
+                            parsed.source_name = if parsed.is_syllable_synced {
+                                "本地内嵌逐词歌词".to_string()
+                            } else {
+                                "本地内嵌歌词".to_string()
+                            };
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(parsed) = parsed_opt {
+            if can_cache {
+                put_cache_bounded(&key, Some(parsed.clone()));
+            }
+            return Some(parsed);
+        }
+    }
+
+    if let Some(raw_aid) = raw_aid_opt {
+        if pref == LyricsSourcePref::Auto {
             if raw_aid.starts_with("bili:") && is_non_music_bili_audio(&title, &album) {
                 let bili_ck = crate::app_ui::active_bili_cookie();
                 if let Ok(Some(lrc)) =
@@ -4551,6 +5182,24 @@ pub async fn fetch_lyrics_with_pref_ex(
                     return Some(parsed);
                 }
             }
+        }
+    }
+
+    // Final offline fallback for non-local tracks when all online providers miss (e.g. manually persisted imports)
+    if !is_local_track && pref == LyricsSourcePref::Auto && !title.trim().is_empty() {
+        let title_bg = title.clone();
+        let artist_bg = artist.clone();
+        let lib_fallback = tokio::task::spawn_blocking(move || {
+            lookup_lyrics_in_library(None, &title_bg, &artist_bg)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(parsed) = lib_fallback {
+            if can_cache {
+                put_cache_bounded(&key, Some(parsed.clone()));
+            }
+            return Some(parsed);
         }
     }
 
@@ -5233,6 +5882,646 @@ pub fn is_effectively_instrumental_or_empty(lyrics: Option<&ParsedLyrics>) -> bo
     false
 }
 
+// ============================================================================
+// Traditional Chinese Redundant Translation Detector
+// ============================================================================
+
+/// Curated 865-pair Traditional -> Simplified Hanzi mapping stored as alternating `(trad, simp)`
+/// codepoints (covers Mandopop/Cantopop/Taiwanese/HK lyrics, Kangxi/HK/TW variants such as
+/// `妳->你`, `著->着`, `牠->它`, `祂->他`, `藉->借`, `蹟->迹`, `菸->烟`, `覆->复`, `乾->干`,
+/// `癒->愈`, `譁->哗`, `麼/麽->么`, `鍾/锺->钟`, `裡/裏->里`, `臺/檯/颱->台`, etc.).
+/// Used directly by `trad_to_simp_char`, as the cross-platform fallback for `trad_to_simp`,
+/// and as the post-pass after Win32 `LCMapStringEx(LCMAP_SIMPLIFIED_CHINESE)` on Windows.
+const TRAD_TO_SIMP_PAIRS_STR: &str = concat!(
+    "丟丢並并乾干亂乱佈布佔占併并來来係系倆俩個个們们値值偽伪傘伞備备傢家傳传債债傷伤傾倾僅仅僱雇價价億亿儘尽償偿優优兒儿兩两凍冻凜凛別别剋克剛刚創创劃划劇剧劉刘劍剑",
+    "動动務务勝胜勞劳勢势勵励勸劝匯汇區区協协卻却卽即厭厌厲厉參参叢丛吶呐唄呗問问啓启啞哑啟启喚唤喪丧喬乔單单喲哟嗆呛嗎吗嗩唢嘆叹嘍喽嘗尝嘩哗噓嘘嚇吓嚐尝嚮向囉罗國国",
+    "圍围園园圓圆圖图團团執执堅坚報报場场塊块塵尘墜坠墮堕壓压壞坏壽寿夠够夢梦夥伙奪夺奮奋妝妆妳你媽妈嬌娇學学宮宫實实寧宁審审寫写寬宽寵宠寶宝將将專专尋寻對对屢屡層层",
+    "屬属峯峰島岛嶺岭巔巅帥帅師师帳帐帶带幣币幫帮幹干幾几廠厂廢废廣广廳厅張张強强彈弹彎弯彙汇彿佛後后徑径從从復复徹彻恆恒悅悦悶闷惡恶愛爱態态慘惨慮虑慶庆憂忧憊惫憐怜",
+    "憑凭憫悯憶忆應应懲惩懶懒懷怀懺忏戀恋戰战戲戏戸户拋抛捨舍捲卷掙挣掛挂採采揚扬換换揮挥損损搖摇搶抢摺折撐撑撫抚擁拥擇择擊击擋挡擔担據据擰拧擺摆擾扰攔拦攜携攝摄敎教",
+    "敗败敵敌數数斕斓斷断於于時时晝昼暫暂曆历曇昙曉晓曖暧曠旷曬晒書书會会朧胧東东桿杆條条棄弃棟栋楓枫業业極极構构槍枪樂乐樑梁樓楼標标樣样樹树橋桥機机檯台檻槛櫻樱欄栏",
+    "權权欽钦歎叹歡欢歩步歲岁歳岁歴历歷历歸归殘残毀毁氣气氳氲氷冰汙污決决沒没沖冲況况洶汹涼凉淒凄淚泪淨净淵渊淸清淺浅減减渦涡測测湧涌準准溝沟溫温溼湿滄沧滅灭滯滞滲渗",
+    "滾滚滿满漁渔漣涟漲涨漸渐潑泼潔洁潛潜潤润澀涩澆浇澗涧濃浓濕湿濘泞濛蒙濟济濤涛濫滥濱滨濺溅濾滤瀉泻瀟潇瀾澜灑洒灘滩灣湾災灾為为烏乌無无煉炼煖暖煙烟煩烦熱热熾炽燈灯",
+    "燒烧燙烫燦灿燭烛燼烬爍烁爐炉爛烂爭争爲为爺爷爾尔牀床牆墙牠它牽牵犧牺猶犹獄狱獅狮獎奖獨独獵猎獸兽獻献現现瑪玛環环產产畢毕畫画異异當当疊叠瘋疯療疗癒愈癡痴癢痒發发",
+    "盡尽監监盤盘盧卢盪荡眞真眾众睏困睜睁瞞瞒瞭了矇蒙矯矫確确碼码磚砖礙碍礫砾祂他祇只祕秘祿禄禍祸禮礼禱祷種种稱称穀谷積积穩稳窮穷窯窑窺窥竅窍競竞筆笔箋笺箏筝節节範范",
+    "築筑簡简簫箫簽签簾帘籌筹籠笼粧妆紀纪約约紅红紋纹納纳紐纽純纯紗纱紙纸級级紛纷細细終终組组絆绊結结絕绝絞绞絡络絢绚給给統统絲丝絶绝綁绑經经綜综綠绿綢绸綫线維维網网",
+    "綺绮綻绽綿绵緊紧緋绯緑绿緒绪線线緞缎締缔緣缘編编緩缓緬缅緯纬練练緻致縛缚縫缝縮缩縱纵縷缕總总織织繞绕繡绣繩绳繪绘繫系繭茧繳缴繼继續续纏缠纔才纖纤罰罚罵骂罷罢羅罗",
+    "羈羁羣群義义習习聖圣聞闻聯联聰聪聲声職职聽听聾聋肅肃脈脉脫脱脹胀腦脑腫肿腳脚膩腻臉脸臘腊臨临臺台與与興兴舉举舊旧艙舱艦舰艱艰艷艳華华菸烟萬万葉叶著着蒼苍蓋盖蓮莲",
+    "蕩荡蕭萧薑姜薔蔷薩萨藉借藍蓝藝艺藥药蘇苏蘋苹蘭兰處处虛虚號号虧亏螞蚂螢萤蟬蝉蟲虫蟻蚁蠟蜡衆众衛卫衝冲衞卫裏里補补裝装裡里製制複复褲裤襪袜襯衬襲袭覆复見见規规視视",
+    "親亲覺觉覽览觀观觸触計计訊讯討讨託托記记設设許许訴诉註注詞词試试詩诗話话該该詳详誇夸認认語语誠诚誤误說说説说誰谁課课調调談谈請请諒谅論论諦谛諷讽諾诺謊谎謎谜謐谧",
+    "講讲謝谢謠谣謹谨譁哗證证識识譜谱譯译議议護护譽誉讀读變变讓让讚赞豐丰豔艳貓猫貝贝貞贞負负財财貧贫貨货貫贯責责貴贵買买費费貼贴賀贺資资賓宾賜赐賞赏賠赔賢贤賣卖賤贱",
+    "質质賬账賭赌賴赖賺赚賽赛贈赠贏赢贖赎趕赶趙赵趨趋跡迹蹟迹躊踌躍跃軀躯車车軌轨軟软較较載载輕轻輝辉輩辈輪轮輯辑輸输轉转辦办辭辞迴回這这連连週周進进遊游運运過过達达",
+    "違违遙遥遞递遠远適适遲迟選选遺遗邁迈還还邊边邏逻郵邮鄉乡鄧邓鄭郑鄰邻醜丑醫医釋释釘钉針针鈕钮鈴铃銀银銅铜銘铭銳锐鋪铺鋼钢錄录錘锤錢钱錦锦錯错録录錶表鍊链鍾钟鎖锁",
+    "鎮镇鏈链鏡镜鏽锈鐘钟鐵铁鑄铸鑰钥鑽钻锺钟長长門门閃闪閉闭開开閒闲間间閣阁閱阅閲阅闊阔闖闯關关陣阵陰阴陳陈陸陆陽阳階阶際际隨随險险隱隐隻只雖虽雙双雜杂雞鸡離离難难",
+    "雲云電电霧雾靈灵靑青靚靓靜静鞦秋韆千韌韧韻韵響响頁页頂顶項项順顺須须預预頑顽頓顿頗颇領领頭头頹颓頻频顆颗題题額额顏颜願愿顛颠類类顧顾顫颤顯显風风颱台颳刮飄飘飛飞",
+    "飯饭飲饮飽饱飾饰餅饼養养餓饿餘余館馆馬马駐驻駕驾騎骑騙骗騰腾騷骚驅驱驕骄驗验驚惊髒脏體体髮发鬆松鬍胡鬥斗鬧闹鬱郁魘魇魚鱼魯鲁鮮鲜鯨鲸鳥鸟鳳凤鳴鸣鴉鸦鴛鸳鴦鸯鴨鸭",
+    "鴻鸿鴿鸽鵝鹅鵡鹉鶴鹤鷗鸥鷹鹰鸚鹦鹹咸麗丽麥麦麪面麵面麼么麽么黃黄黒黑點点黨党齊齐齒齿齡龄齣出龍龙龜龟"
+);
+
+/// Strictly Traditional-only high-frequency Hanzi (zero overlap with Simplified Chinese; excludes
+/// contextual/ambiguous Simplified-valid chars like `著`/`乾`/`覆`/`藉`/`夥`/`祇`/`锺`/`瞭`).
+const TRAD_ONLY_HANZI: &str = concat!(
+    "丟並亂佈佔併來係倆個們値偽傘備傢傳債傷傾僅僱價億儘償優兒兩凍凜別剋剛創劃劇劉劍動務勝勞勢勵勸匯區協卻卽厭厲參叢吶唄問啓啞啟喚喪喬單喲嗆嗎嗩嘆嘍嘗嘩噓嚇嚐嚮囉國圍",
+    "園圓圖團執堅報場塊塵墜墮壓壞壽夠夢奪奮妝妳媽嬌學宮實寧審寫寬寵寶將專尋對屢層屬峯島嶺巔帥師帳帶幣幫幹幾廠廢廣廳張強彈彎彙彿後徑從復徹恆悅悶惡愛態慘慮慶憂憊憐憑憫",
+    "憶應懲懶懷懺戀戰戲戸拋捨捲掙掛採揚換揮損搖搶摺撐撫擁擇擊擋擔據擰擺擾攔攜攝敎敗敵數斕斷於時晝暫曆曇曉曖曠曬書會朧東桿條棄棟楓業極構槍樂樑樓標樣樹橋機檯檻櫻欄權欽",
+    "歎歡歩歲歳歴歷歸殘毀氣氳氷汙決沒沖況洶涼淒淚淨淵淸淺減渦測湧準溝溫溼滄滅滯滲滾滿漁漣漲漸潑潔潛潤澀澆澗濃濕濘濛濟濤濫濱濺濾瀉瀟瀾灑灘灣災為烏無煉煖煙煩熱熾燈燒燙",
+    "燦燭燼爍爐爛爭爲爺爾牀牆牠牽犧猶獄獅獎獨獵獸獻現瑪環產畢畫異當疊瘋療癒癡癢發盡監盤盧盪眞眾睏睜瞞矇矯確碼磚礙礫祂祕祿禍禮禱種稱穀積穩窮窯窺竅競筆箋箏節範築簡簫簽",
+    "簾籌籠粧紀約紅紋納紐純紗紙級紛細終組絆結絕絞絡絢給統絲絶綁經綜綠綢綫維網綺綻綿緊緋緑緒線緞締緣編緩緬緯練緻縛縫縮縱縷總織繞繡繩繪繫繭繳繼續纏纔纖罰罵罷羅羈羣義習聖",
+    "聞聯聰聲職聽聾肅脈脫脹腦腫腳膩臉臘臨臺與興舉舊艙艦艱艷華菸萬葉蒼蓋蓮蕩蕭薑薔薩藍藝藥蘇蘋蘭處虛號虧螞螢蟬蟲蟻蠟衆衛衝衞裏補裝裡製複褲襪襯襲見規視親覺覽觀觸計訊討託",
+    "記設許訴註詞試詩話該詳誇認語誠誤說説誰課調談請諒論諦諷諾謊謎謐講謝謠謹譁證識譜譯議護譽讀變讓讚豐豔貓貝貞負財貧貨貫責貴買費貼賀資賓賜賞賠賢賣賤質賬賭賴賺賽贈贏贖",
+    "趕趙趨跡蹟躊躍軀車軌軟較載輕輝輩輪輯輸轉辦辭迴這連週進遊運過達違遙遞遠適遲選遺邁還邊邏郵鄉鄧鄭鄰醜醫釋釘針鈕鈴銀銅銘銳鋪鋼錄錘錢錦錯録錶鍊鍾鎖鎮鏈鏡鏽鐘鐵鑄鑰鑽長",
+    "門閃閉開閒間閣閱閲闊闖關陣陰陳陸陽階際隨險隱隻雖雙雜雞離難雲電霧靈靑靚靜鞦韆韌韻響頁頂項順須預頑頓頗領頭頹頻顆題額顏願顛類顧顫顯風颱颳飄飛飯飲飽飾餅養餓餘館馬駐駕",
+    "騎騙騰騷驅驕驗驚髒體髮鬆鬍鬥鬧鬱魘魚魯鮮鯨鳥鳳鳴鴉鴛鴦鴨鴻鴿鵝鵡鶴鷗鷹鸚鹹麗麥麪麵麼麽黃黒點黨齊齒齡齣龍龜"
+);
+
+/// Strictly Simplified-only high-frequency Hanzi (excludes all shared characters like 里/云/余/面/只/后/划/制/丑/松/斗/系/于/台/叶/涌/晒/准/冲/并/赞).
+#[cfg(test)]
+const SIMP_ONLY_HANZI: &str = concat!(
+    "这为们个说时会来对点还进过发动实业开关长问间学经机体爱梦听见无边与从当应让万华国东车书风电龙飞鸟马鱼岁气声灯画广厂压响乐亲头颜题愿类转运连远选际随隐难双灵静页顶项顺须预领额顾显饭饮饰饱养馆驻驾验惊闹鲁鲜鸣凤鸿鹅鹰麦黄党齐齿龄龟",
+    "么样总觉记忆泪伤恋怀拥离别终结续绝断残独谁该认识话语诗词试诚诺许诉请变欢温热蓝红绿阳阴雾尘旧归遗错钟镜铁银锁针飘荡满浅渐灭烧灿烂烟烛墙桥楼树樱枫兰苍亿没给约线缘纸细纯单轻软辉辈轮轨载较输赢卖买贵费赏赐负责质败财货倾仅传价优备伪俩偿儿两剧创刘剑刚劝务胜劳势励区医协却厌厉参丛号叹吗唤丧乔围园圆图团圣场块坚报执堕坏够夺奖奋妆妈娇宝审写宽宠寻将专层属岛岭带师帐帮厅张强弹录彻径复忧怜凭惫态惨惩懒戏战择挡挣换扬挥损摇携摄摆扰数敌晓暧暂旷条极构枪标权历毁决况凄凉测减沟沧滚滞渔渗洁潜润湿济涛滥滨溅滤泻洒滩湾乌炼烫争爷尔牵牺犹狱猎兽献现环产毕异叠疯疗痴尽监盘卢睁众瞒矫确码碍礼祷种称积稳穷窑窥窍竞笔筑筹签简箫笼纪纷级纳纽组绊络统丝综维网紧绪缔编缓缅纬练缚缝缩纵织绕绘绳茧缴继缠罗罚罢羁义习闻联聪职肃脉脱胀脑肿脚脸腊腻腾临举兴舱舰艰艺节盖莲药苏处虚亏虫萤蝉蜡卫补装裤衬袭规视览观触计讯讨设详误课调谈谅论谛谜谢谣谨证谱译议护誉读贞贫贯贴贺资宾赔贤赖赚赛赠赎赶赵趋迹跃躯辑办辞达违遥适逻乡邻郑释铃铜铭锐锦钢钱链镇钥门闪闭闲阁阅闯陈阵阶陆险顽顿颇频颗颠颤饿饼骄骚驱鲸鸦鸽鹤鸥讲"
+);
+
+static TRAD_TO_SIMP_MAP: Lazy<HashMap<char, char>> = Lazy::new(|| {
+    let mut map = HashMap::with_capacity(1024);
+    let mut it = TRAD_TO_SIMP_PAIRS_STR.chars();
+    while let (Some(t), Some(s)) = (it.next(), it.next()) {
+        map.insert(t, s);
+    }
+    map
+});
+
+static TRAD_ONLY_SET: Lazy<std::collections::HashSet<char>> =
+    Lazy::new(|| TRAD_ONLY_HANZI.chars().collect());
+
+#[cfg(test)]
+static SIMP_ONLY_SET: Lazy<std::collections::HashSet<char>> =
+    Lazy::new(|| SIMP_ONLY_HANZI.chars().collect());
+
+#[inline]
+fn is_hanzi_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
+    )
+}
+
+#[inline]
+fn is_kana_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F
+    )
+}
+
+#[inline]
+fn is_hangul_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF
+    )
+}
+
+fn is_trad_zh_lang_tag(lang: &str) -> bool {
+    let norm = lang.trim().to_ascii_lowercase().replace('_', "-");
+    norm == "zh-hant"
+        || norm.starts_with("zh-hant-")
+        || norm == "zh-tw"
+        || norm.starts_with("zh-tw-")
+        || norm == "zh-hk"
+        || norm.starts_with("zh-hk-")
+        || norm == "zh-mo"
+        || norm.starts_with("zh-mo-")
+        || norm == "yue-hant"
+        || norm.starts_with("yue-hant-")
+}
+
+fn is_ja_or_ko_lang_tag(lang: &str) -> bool {
+    let norm = lang.trim().to_ascii_lowercase().replace('_', "-");
+    norm == "ja"
+        || norm.starts_with("ja-")
+        || norm == "jp"
+        || norm.starts_with("jp-")
+        || norm == "ko"
+        || norm.starts_with("ko-")
+        || norm == "kr"
+        || norm.starts_with("kr-")
+}
+
+/// Deterministic, O(1) Traditional -> Simplified character mapping covering 865 common
+/// Mandopop/Cantopop/Taiwanese/HK characters and Kangxi/regional variants.
+#[inline]
+pub fn trad_to_simp_char(c: char) -> char {
+    if !is_hanzi_char(c) {
+        return c;
+    }
+    TRAD_TO_SIMP_MAP.get(&c).copied().unwrap_or(c)
+}
+
+#[cfg(target_os = "windows")]
+fn win32_trad_to_simp(text: &str) -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
+
+    if text.is_empty() || !text.chars().any(is_hanzi_char) {
+        return None;
+    }
+    let src: Vec<u16> = text.encode_utf16().collect();
+    if src.is_empty() || src.len() > (i32::MAX as usize) / 2 {
+        return None;
+    }
+    let needed = unsafe {
+        LCMapStringEx(
+            w!("zh-CN"),
+            LCMAP_SIMPLIFIED_CHINESE,
+            &src,
+            None,
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut dst = vec![0u16; needed as usize];
+    let written = unsafe {
+        LCMapStringEx(
+            w!("zh-CN"),
+            LCMAP_SIMPLIFIED_CHINESE,
+            &src,
+            Some(&mut dst),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    dst.truncate(written as usize);
+    Some(String::from_utf16_lossy(&dst))
+}
+
+/// Converts Traditional Chinese Hanzi in `text` to canonical Simplified Chinese.
+///
+/// On Windows, leverages Win32 `LCMapStringEx("zh-CN", LCMAP_SIMPLIFIED_CHINESE)` for full
+/// Unicode Traditional Hanzi coverage (~2,800+ characters) followed by `trad_to_simp_char`
+/// to canonicalize HK/TW/Cantopop variants (`麼/麽->么`, `鍾/锺->钟`, `藉->借`, `蹟->迹`,
+/// `菸->烟`, `覆->复`, `乾->干`, `癒->愈`, `譁->哗`, `牠->它`, `祂->他`, `摺->折`, etc.).
+/// Falls back seamlessly to `trad_to_simp_char` on non-Windows targets.
+pub fn trad_to_simp(text: &str) -> String {
+    if !text.chars().any(is_hanzi_char) {
+        return text.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(mapped) = win32_trad_to_simp(text) {
+        return mapped.chars().map(trad_to_simp_char).collect();
+    }
+    text.chars().map(trad_to_simp_char).collect()
+}
+
+struct NormalizedCompareText {
+    chars: Vec<char>,
+    hanzi: Vec<char>,
+    kana_count: usize,
+    hangul_count: usize,
+    latin_count: usize,
+}
+
+#[inline]
+fn fold_fullwidth_alnum(c: char) -> char {
+    match c as u32 {
+        0xFF10..=0xFF19 => char::from_u32(('0' as u32) + (c as u32 - 0xFF10)).unwrap_or(c),
+        0xFF21..=0xFF3A => char::from_u32(('a' as u32) + (c as u32 - 0xFF21)).unwrap_or(c),
+        0xFF41..=0xFF5A => char::from_u32(('a' as u32) + (c as u32 - 0xFF41)).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn normalize_for_trad_zh_compare(text: &str) -> NormalizedCompareText {
+    let mut simp = trad_to_simp(text);
+    // Minimal canonical HK/TW <-> Mainland spelling equivalences after char simplification
+    if simp.contains("甚么") {
+        simp = simp.replace("甚么", "什么");
+    }
+    if simp.contains("彷佛") {
+        simp = simp.replace("彷佛", "仿佛");
+    }
+
+    let mut chars = Vec::with_capacity(simp.chars().count());
+    let mut hanzi = Vec::new();
+    let mut kana_count = 0usize;
+    let mut hangul_count = 0usize;
+    let mut latin_count = 0usize;
+
+    for raw_ch in simp.chars() {
+        let c = fold_fullwidth_alnum(raw_ch);
+        if is_hanzi_char(c) {
+            chars.push(c);
+            hanzi.push(c);
+        } else if is_kana_char(c) {
+            chars.push(c);
+            kana_count += 1;
+        } else if is_hangul_char(c) {
+            chars.push(c);
+            hangul_count += 1;
+        } else if c.is_alphabetic() {
+            for lc in c.to_lowercase() {
+                chars.push(lc);
+                latin_count += 1;
+            }
+        } else if c.is_ascii_digit() || c.is_numeric() {
+            chars.push(c);
+        }
+    }
+
+    NormalizedCompareText {
+        chars,
+        hanzi,
+        kana_count,
+        hangul_count,
+        latin_count,
+    }
+}
+
+/// Exact O(min(m, n))-space Longest Common Subsequence length for lyric comparison,
+/// with a multiset fallback guard for abnormally long (> 256-char) lines.
+fn lcs_len(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    if a == b {
+        return a.len();
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.len().saturating_mul(long.len()) > 65_536 {
+        let mut counts: HashMap<char, usize> = HashMap::with_capacity(short.len());
+        for &ch in short {
+            *counts.entry(ch).or_insert(0) += 1;
+        }
+        let mut overlap = 0usize;
+        for &ch in long {
+            if let Some(cnt) = counts.get_mut(&ch) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    overlap += 1;
+                }
+            }
+        }
+        return overlap;
+    }
+    let mut prev = vec![0usize; short.len() + 1];
+    let mut curr = vec![0usize; short.len() + 1];
+    for &lc in long {
+        curr[0] = 0;
+        for (j, &sc) in short.iter().enumerate() {
+            curr[j + 1] = if lc == sc {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[short.len()]
+}
+
+/// Counts Hanzi characters in `orig` that actually underwent a Traditional -> Simplified
+/// transformation into `tr` (even for contextual characters like `著 -> 着` or rare Hanzi
+/// mapped via Win32 NLS), while returning `0` when an identical character stays unchanged
+/// (e.g. Simplified `"著名"` -> `"著名"`).
+fn count_trad_to_simp_diffs(orig: &str, tr: &str) -> usize {
+    let orig_simp = trad_to_simp(orig);
+    let mut orig_counts: HashMap<char, usize> = HashMap::new();
+    let mut tr_counts: HashMap<char, usize> = HashMap::new();
+    for ch in orig.chars().filter(|&c| is_hanzi_char(c)) {
+        *orig_counts.entry(ch).or_insert(0) += 1;
+    }
+    for ch in tr.chars().filter(|&c| is_hanzi_char(c)) {
+        *tr_counts.entry(ch).or_insert(0) += 1;
+    }
+    let mut seen: std::collections::HashSet<char> = std::collections::HashSet::new();
+    let mut diffs = 0usize;
+    if orig.chars().count() == orig_simp.chars().count() {
+        for (o_ch, s_ch) in orig.chars().zip(orig_simp.chars()) {
+            if o_ch != s_ch && is_hanzi_char(o_ch) && is_hanzi_char(s_ch) && seen.insert(o_ch) {
+                let o_cnt = orig_counts.get(&o_ch).copied().unwrap_or(0);
+                let t_cnt = tr_counts.get(&o_ch).copied().unwrap_or(0);
+                if o_cnt > t_cnt && tr_counts.contains_key(&s_ch) {
+                    diffs += o_cnt - t_cnt;
+                }
+            }
+        }
+    } else {
+        for o_ch in orig.chars().filter(|&c| is_hanzi_char(c)) {
+            let s_ch = trad_to_simp_char(o_ch);
+            if o_ch != s_ch && seen.insert(o_ch) {
+                let o_cnt = orig_counts.get(&o_ch).copied().unwrap_or(0);
+                let t_cnt = tr_counts.get(&o_ch).copied().unwrap_or(0);
+                if o_cnt > t_cnt && tr_counts.contains_key(&s_ch) {
+                    diffs += o_cnt - t_cnt;
+                }
+            }
+        }
+    }
+    diffs
+}
+
+/// Pure per-line detector returning `true` when `translation` is merely a redundant
+/// Traditional-Chinese -> Simplified-Chinese conversion (or identical Chinese echo) of `original`.
+///
+/// Works cleanly on:
+/// - Pure Traditional Chinese -> Simplified Chinese lines (`"這世界那麼多人"` / `"这世界那么多人"`),
+/// - Mostly shared CJK lines with only 1–2 Traditional chars (`"我愛你"` / `"我爱你"`),
+/// - Mixed Traditional Chinese + English lines regardless of English-to-Hanzi ratio
+///   (`"I love you forever 我愛妳"` / `"I love you forever 我爱你"`),
+/// - HK/TW orthographic variants (`"為甚麼"` / `"为什么"`, `"彷彿"` / `"仿佛"`, `"看著妳"` / `"看着你"`),
+/// - Redundant Chinese echoes where English ad-libs/parentheticals were omitted without translating them.
+///
+/// Guarantees ZERO false positives on:
+/// - Japanese lines (any Hiragana/Katakana present),
+/// - Korean lines (any Hangul present),
+/// - English-only lines translated into Chinese (`original` has 0 Hanzi),
+/// - Mixed Trad-ZH + English lines whose English words WERE genuinely translated into new Chinese Hanzi
+///   (`"Baby don't cry 今夜我想妳"` / `"宝贝别哭 今夜我想你"`),
+/// - English / Pinyin / Jyutping / Zhuyin translations of Chinese lines (`translation` has 0 Hanzi),
+/// - Genuine Cantonese -> Mandarin semantic translations (`"點解你會唔開心"` / `"为什么你会不开心"`).
+pub fn is_redundant_trad_zh_line_translation(original: &str, translation: &str) -> bool {
+    let orig_trim = original.trim();
+    let tr_trim = translation.trim();
+    if orig_trim.is_empty() || tr_trim.is_empty() {
+        return false;
+    }
+
+    let n_orig = normalize_for_trad_zh_compare(orig_trim);
+    let n_tr = normalize_for_trad_zh_compare(tr_trim);
+
+    // Both original and translation must contain Hanzi.
+    if n_orig.hanzi.is_empty() || n_tr.hanzi.is_empty() {
+        return false;
+    }
+
+    // Strict Japanese Kana & Korean Hangul guard.
+    if n_orig.kana_count > 0
+        || n_orig.hangul_count > 0
+        || n_tr.kana_count > 0
+        || n_tr.hangul_count > 0
+    {
+        return false;
+    }
+
+    // Fast path: 100% identical after Traditional->Simplified + punctuation/width/case normalization.
+    if n_orig.chars == n_tr.chars {
+        return true;
+    }
+
+    let max_all = n_orig.chars.len().max(n_tr.chars.len());
+    let lcs_all = lcs_len(&n_orig.chars, &n_tr.chars);
+    let max_hanzi = n_orig.hanzi.len().max(n_tr.hanzi.len());
+    let lcs_hanzi = lcs_len(&n_orig.hanzi, &n_tr.hanzi);
+    let tr_new_hanzi = n_tr.hanzi.len().saturating_sub(lcs_hanzi);
+
+    // Foreign-word-translated guard: if original contained English/Latin words (>= 2 letters)
+    // that were dropped/replaced in translation AND translation introduced new Hanzi not in
+    // original, the foreign phrase was genuinely translated -> keep!
+    if n_orig.latin_count >= 2
+        && n_tr.latin_count + 2 <= n_orig.latin_count
+        && tr_new_hanzi >= 1
+    {
+        return false;
+    }
+
+    // High-similarity near-match (>= 85% LCS on both full normalized text and Hanzi)
+    if max_all > 0 && lcs_all * 100 >= max_all * 85 && lcs_hanzi * 100 >= max_hanzi * 85 {
+        return true;
+    }
+
+    // Pure Hanzi mirror where English ad-libs or repeated parentheticals were simply dropped
+    // without translating them (`tr_new_hanzi == 0 && n_tr.latin_count == 0`).
+    if n_tr.latin_count == 0 && tr_new_hanzi == 0 && n_tr.hanzi.len() >= 2 {
+        if lcs_hanzi * 100 >= n_orig.hanzi.len() * 85 {
+            return true;
+        }
+        if n_tr.hanzi.len() >= 4
+            && lcs_hanzi * 100 >= n_orig.hanzi.len() * 55
+            && (orig_trim.contains('(') || orig_trim.contains('（'))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Precomputed song-level and per-line Traditional Chinese redundant translation filter.
+///
+/// Compute once per track/layout rebuild via `TradZhTranslationFilter::analyze(lyrics)` in O(L),
+/// then query `filter.hide_all` (song-level auto-hide) or `filter.should_hide_line(line)`
+/// (O(line_len) per-line suppression for mixed bilingual songs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TradZhTranslationFilter {
+    /// True when the entire track's translation track is redundant Trad->Simp (matches
+    /// `has_redundant_trad_zh_translation`).
+    pub hide_all: bool,
+    /// True when at least one non-credit line in the track should have its redundant Trad->Simp
+    /// translation hidden (true whenever `hide_all` is true, AND true for mixed bilingual tracks
+    /// where English/foreign lines have real Chinese translations while Trad-ZH lines only have
+    /// redundant Simp-ZH mirrors).
+    pub hide_redundant_lines: bool,
+    song_is_ja_or_ko: bool,
+}
+
+impl TradZhTranslationFilter {
+    /// Analyzes `lyrics` in a single O(L) pass to produce both song-level (`hide_all`) and
+    /// line-level (`hide_redundant_lines` / `should_hide_line`) decisions.
+    pub fn analyze(lyrics: &ParsedLyrics) -> Self {
+        let trad_set = &*TRAD_ONLY_SET;
+
+        let mut song_orig_hanzi = 0usize;
+        let mut song_orig_kana = 0usize;
+        let mut song_orig_hangul = 0usize;
+        let mut song_trad_only_chars = 0usize;
+        let mut song_trad_to_simp_diffs = 0usize;
+
+        let mut redundant_zh_lines = 0usize;
+        let mut strong_trad_zh_redundant_lines = 0usize;
+        let mut genuine_foreign_to_zh_lines = 0usize;
+        let mut other_non_redundant_lines = 0usize;
+
+        for line in &lyrics.lines {
+            let orig = line.text.trim();
+            if orig.is_empty() || is_credit_or_meta_line(orig) {
+                continue;
+            }
+            let mut line_has_trad_only = false;
+            for ch in orig.chars() {
+                if is_hanzi_char(ch) {
+                    song_orig_hanzi += 1;
+                    if trad_set.contains(&ch) {
+                        song_trad_only_chars += 1;
+                        line_has_trad_only = true;
+                    }
+                } else if is_kana_char(ch) {
+                    song_orig_kana += 1;
+                } else if is_hangul_char(ch) {
+                    song_orig_hangul += 1;
+                }
+            }
+
+            let Some(ref tr_raw) = line.translation else {
+                continue;
+            };
+            let tr = tr_raw.trim();
+            if tr.is_empty() || is_credit_or_meta_line(tr) {
+                continue;
+            }
+
+            if is_redundant_trad_zh_line_translation(orig, tr) {
+                redundant_zh_lines += 1;
+                let diffs = count_trad_to_simp_diffs(orig, tr);
+                song_trad_to_simp_diffs += diffs;
+                if (line_has_trad_only || diffs > 0)
+                    && orig.chars().filter(|&c| is_hanzi_char(c)).count() >= 6
+                {
+                    strong_trad_zh_redundant_lines += 1;
+                }
+                continue;
+            }
+
+            let n_orig = normalize_for_trad_zh_compare(orig);
+            let n_tr = normalize_for_trad_zh_compare(tr);
+            if n_orig.chars.is_empty() || n_tr.chars.is_empty() {
+                continue;
+            }
+
+            // Untranslated verbatim/near-verbatim non-Hanzi echo (e.g. `"Oh yeah yeah"` ->
+            // `"Oh yeah yeah"`): adds zero translation value, so do not penalize song-level hide.
+            if n_orig.hanzi.is_empty()
+                && n_tr.hanzi.is_empty()
+                && n_orig.kana_count == 0
+                && n_orig.hangul_count == 0
+                && n_tr.kana_count == 0
+                && n_tr.hangul_count == 0
+            {
+                let max_len = n_orig.chars.len().max(n_tr.chars.len());
+                if max_len > 0 && lcs_len(&n_orig.chars, &n_tr.chars) * 100 >= max_len * 75 {
+                    continue;
+                }
+            }
+
+            // Genuine foreign-language -> Chinese translation (English/Japanese/Korean -> Chinese,
+            // or a mixed line whose English portion was genuinely translated into Chinese).
+            let foreign_orig_letters = n_orig.latin_count + n_orig.kana_count + n_orig.hangul_count;
+            let is_genuine_foreign_to_zh = !n_tr.hanzi.is_empty()
+                && n_tr.kana_count == 0
+                && n_tr.hangul_count == 0
+                && ((n_orig.hanzi.is_empty() && foreign_orig_letters >= 2)
+                    || n_orig.kana_count > 0
+                    || n_orig.hangul_count > 0
+                    || (n_orig.latin_count >= 2 && n_tr.latin_count + 2 <= n_orig.latin_count));
+
+            if is_genuine_foreign_to_zh {
+                genuine_foreign_to_zh_lines += 1;
+            } else {
+                other_non_redundant_lines += 1;
+            }
+        }
+
+        if song_orig_hanzi == 0 || redundant_zh_lines == 0 {
+            return Self::default();
+        }
+
+        let lang_is_trad = lyrics
+            .source_lang
+            .as_deref()
+            .is_some_and(is_trad_zh_lang_tag);
+        let lang_is_ja_or_ko = lyrics
+            .source_lang
+            .as_deref()
+            .is_some_and(is_ja_or_ko_lang_tag);
+        let song_is_ja_or_ko = lang_is_ja_or_ko
+            || song_orig_kana * 10 >= song_orig_hanzi.max(1)
+            || song_orig_hangul * 10 >= song_orig_hanzi.max(1);
+        let has_trad_signal =
+            lang_is_trad || song_trad_only_chars > 0 || song_trad_to_simp_diffs > 0;
+
+        if !has_trad_signal {
+            return Self {
+                hide_all: false,
+                hide_redundant_lines: false,
+                song_is_ja_or_ko,
+            };
+        }
+
+        if song_is_ja_or_ko {
+            return Self {
+                hide_all: false,
+                hide_redundant_lines: strong_trad_zh_redundant_lines > 0,
+                song_is_ja_or_ko: true,
+            };
+        }
+
+        let substantive_lines = redundant_zh_lines + other_non_redundant_lines;
+        let hide_all = genuine_foreign_to_zh_lines == 0
+            && substantive_lines > 0
+            && redundant_zh_lines * 100 >= substantive_lines * 75;
+
+        Self {
+            hide_all,
+            hide_redundant_lines: true,
+            song_is_ja_or_ko: false,
+        }
+    }
+
+    /// Returns `true` if `line.translation` should be auto-hidden when
+    /// `auto_hide_trad_zh_translation` is enabled (and not manually overridden).
+    #[inline]
+    pub fn should_hide_line(&self, line: &LyricLine) -> bool {
+        let Some(ref tr_raw) = line.translation else {
+            return false;
+        };
+        let tr = tr_raw.trim();
+        if tr.is_empty() {
+            return false;
+        }
+        if self.hide_all {
+            return true;
+        }
+        if !self.hide_redundant_lines {
+            return false;
+        }
+        let orig = line.text.trim();
+        if orig.is_empty() || !is_redundant_trad_zh_line_translation(orig, tr) {
+            return false;
+        }
+        if self.song_is_ja_or_ko {
+            let has_trad = orig.chars().any(|c| TRAD_ONLY_SET.contains(&c))
+                || count_trad_to_simp_diffs(orig, tr) > 0;
+            return has_trad && orig.chars().filter(|&c| is_hanzi_char(c)).count() >= 6;
+        }
+        true
+    }
+}
+
+/// Detects whether the entire translation track of `lyrics` is a redundant
+/// Traditional-Chinese -> Simplified-Chinese conversion (e.g. Cantopop / Taiwanese Mandopop,
+/// mixed Traditional + Simplified Chinese, or Traditional Chinese + untranslated/echoed English
+/// pop tracks whose translation merely mirrors the Chinese lines in Simplified Hanzi).
+///
+/// Guarantees:
+/// - Ignores songwriter/production credit lines (`作詞：` / `作曲：`).
+/// - Handles mixed Trad-ZH + English tracks (even when Hanzi < 45% of letters!) when English
+///   lines are untranslated or echoed verbatim.
+/// - Handles mixed Trad-ZH + Simp-ZH tracks and mostly-shared CJK tracks with even 1 Trad char.
+/// - Returns `false` for bilingual tracks where English/Japanese/Korean lines have genuine Chinese
+///   translations (so whole-track translations stay ON while `TradZhTranslationFilter::should_hide_line`
+///   / `is_redundant_trad_zh_line_translation` selectively hides ONLY the redundant Trad->Simp lines).
+/// - Returns `false` for Japanese, Korean, English, Trad-ZH->English, Pinyin/Jyutping, genuine
+///   Cantonese->Mandarin semantic translations, and pure Simplified Chinese tracks.
+pub fn has_redundant_trad_zh_translation(lyrics: &ParsedLyrics) -> bool {
+    TradZhTranslationFilter::analyze(lyrics).hide_all
+}
+
 #[cfg(test)]
 mod local_and_bili_lyrics_tests {
     use super::*;
@@ -5502,6 +6791,7 @@ mod bg_vocal_blur_regression_tests {
                 mk_simple("Overlap two", 15.0, 18.0),
             ],
             songwriters: Vec::new(),
+            source_lang: None,
         };
 
         let mut anim = LyricsAnimator::default();
@@ -6150,5 +7440,672 @@ mod tests {
         assert!(!cache.map.contains_key("local:a"));
         assert!(cache.map.contains_key("local:b"));
         assert!(cache.map.contains_key("local:c"));
+    }
+
+    #[test]
+    fn gbk_and_bom_sidecar_lrc_decode_cleanly_without_mojibake() {
+        // Authentic CP936/GBK bytes for "[00:01.00]周杰伦 - 晴天\n[00:05.00]故事的小黄花\n"
+        let gbk_bytes: &[u8] = &[
+            0x5B, 0x30, 0x30, 0x3A, 0x30, 0x31, 0x2E, 0x30, 0x30, 0x5D, 0xD6, 0xDC, 0xBD, 0xDC,
+            0xC2, 0xD7, 0x20, 0x2D, 0x20, 0xC7, 0xE7, 0xCC, 0xEC, 0x0A, 0x5B, 0x30, 0x30, 0x3A,
+            0x30, 0x35, 0x2E, 0x30, 0x30, 0x5D, 0xB9, 0xCA, 0xCA, 0xC2, 0xB5, 0xC4, 0xD0, 0xA1,
+            0xBB, 0xC6, 0xBB, 0xA8, 0x0A,
+        ];
+        let decoded = decode_sidecar_lyrics_bytes(gbk_bytes);
+        assert_eq!(decoded, "[00:01.00]周杰伦 - 晴天\n[00:05.00]故事的小黄花\n");
+
+        // UTF-8 BOM fast path
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("[00:01.00]七里香".as_bytes());
+        assert_eq!(decode_sidecar_lyrics_bytes(&utf8_bom), "[00:01.00]七里香");
+
+        // UTF-16LE BOM fast path
+        let mut u16_le = vec![0xFF, 0xFE];
+        for cu in "[00:01.00]稻香".encode_utf16() {
+            u16_le.extend_from_slice(&cu.to_le_bytes());
+        }
+        assert_eq!(decode_sidecar_lyrics_bytes(&u16_le), "[00:01.00]稻香");
+
+        // Sidecar file on disk encoded in GBK must parse cleanly
+        let dir = std::env::temp_dir().join(format!("am_light_gbk_lrc_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let audio = dir.join("sunny_day.flac");
+        let lrc = dir.join("sunny_day.lrc");
+        let _ = std::fs::write(&audio, b"fLaC");
+        let _ = std::fs::write(&lrc, gbk_bytes);
+        let parsed = parse_sidecar_lyrics_for_audio_path(&audio).expect("GBK sidecar must parse");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "周杰伦 - 晴天");
+        assert_eq!(parsed.lines[1].text, "故事的小黄花");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyrics_library_index_matching_priority_persistence_and_cache_invalidation() {
+        let root = std::env::temp_dir().join(format!("am_light_lyr_lib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let music_dir = root.join("Music");
+        let sibling_lyr = music_dir.join("Lyrics");
+        let extra_dir = root.join("ExtraLrc");
+        let default_dir = root.join("DefaultLyrics");
+        let import_src = root.join("Downloads");
+        std::fs::create_dir_all(&sibling_lyr).expect("mkdir sibling_lyr");
+        std::fs::create_dir_all(&extra_dir).expect("mkdir extra_dir");
+        std::fs::create_dir_all(&default_dir).expect("mkdir default_dir");
+        std::fs::create_dir_all(&import_src).expect("mkdir import_src");
+
+        // Priority test: `.ttml > .yrc > .lrc` for `周杰伦 - 晴天`
+        std::fs::write(
+            extra_dir.join("周杰伦 - 晴天.lrc"),
+            "[00:01.00]LRC version\n",
+        )
+        .expect("write lrc");
+        std::fs::write(
+            extra_dir.join("周杰伦 - 晴天.yrc"),
+            "[1000,2000](1000,1000,0)YRC(2000,1000,0)版\n",
+        )
+        .expect("write yrc");
+        std::fs::write(
+            sibling_lyr.join("周杰伦 - 晴天.ttml"),
+            r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:04.000">TTML版</span></p></div></body></tt>"#,
+        )
+        .expect("write ttml");
+
+        // `<title> - <artist>` format in YRC
+        std::fs::write(
+            extra_dir.join("七里香 - 周杰伦.yrc"),
+            "[2000,2000](2000,1000,0)窗(3000,1000,0)外\n",
+        )
+        .expect("write title-artist yrc");
+
+        // Bare `<title>` file
+        std::fs::write(extra_dir.join("夜曲.lrc"), "[00:03.00]一群嗜血的蚂蚁\n")
+            .expect("write bare title lrc");
+
+        // Different artist same title should NOT collide when artist is specified
+        std::fs::write(
+            extra_dir.join("林俊杰 - 江南.lrc"),
+            "[00:01.00]风到这里就是粘\n",
+        )
+        .expect("write other artist lrc");
+
+        let src = crate::backends::LocalNasSource {
+            id: "local-test".to_string(),
+            name: "Music".to_string(),
+            kind: crate::backends::LocalSourceKind::LocalFolder,
+            path_or_url: music_dir.to_string_lossy().to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        };
+
+        crate::local_media::set_test_lyrics_library_dir_override(Some(default_dir.clone()));
+        let count = refresh_lyrics_library_index(
+            &[src],
+            &[extra_dir.to_string_lossy().to_string()],
+        );
+        assert_eq!(count, 6);
+
+        // 1. `.ttml > .yrc > .lrc` priority on `<artist> - <title>`
+        let p_qingtian = lookup_lyrics_in_library(None, "晴天", "周杰伦")
+            .expect("should match 周杰伦 - 晴天.ttml");
+        assert!(p_qingtian.is_syllable_synced);
+        assert_eq!(p_qingtian.lines[0].text, "TTML版");
+        assert!(p_qingtian.source_name.contains("TTML"));
+
+        // 2. `<title> - <artist>` match
+        let p_qlx = lookup_lyrics_in_library(None, "七里香", "周杰伦")
+            .expect("should match 七里香 - 周杰伦.yrc");
+        assert!(p_qlx.is_syllable_synced);
+        assert_eq!(p_qlx.lines[0].text, "窗外");
+
+        // 3. Bare `<title>` match
+        let p_yq =
+            lookup_lyrics_in_library(None, "夜曲", "周杰伦").expect("should match bare 夜曲.lrc");
+        assert_eq!(p_yq.lines[0].text, "一群嗜血的蚂蚁");
+
+        // 4. Different artist must NOT match `林俊杰 - 江南.lrc`
+        assert!(lookup_lyrics_in_library(None, "江南", "陈奕迅").is_none());
+        assert!(lookup_lyrics_in_library(None, "江南", "林俊杰").is_some());
+
+        // 5. Stem match (ignoring leading track number)
+        let audio_with_num = music_dir.join("01 - 周杰伦 - 晴天.flac");
+        let hit_path = lookup_lyrics_path_in_library(Some(&audio_with_num), "Other", "Other")
+            .expect("stem match with stripped track number");
+        assert!(hit_path.ends_with("周杰伦 - 晴天.ttml"));
+
+        // 6. `persist_imported_lyrics_to_library` copies & immediately indexes for restart survival
+        let src_import = import_src.join("random_download.lrc");
+        std::fs::write(&src_import, "[00:01.00]还记得你说家是唯一的城堡\n")
+            .expect("write import lrc");
+        let persisted = persist_imported_lyrics_to_library("稻香", "周杰伦", &src_import)
+            .expect("persist imported lyrics");
+        assert!(persisted.starts_with(&default_dir));
+        assert!(persisted.is_file());
+        let p_dx = lookup_lyrics_in_library(None, "稻香", "周杰伦")
+            .expect("persisted lyric must be immediately discoverable");
+        assert_eq!(p_dx.lines[0].text, "还记得你说家是唯一的城堡");
+
+        // 7. `invalidate_local_lyrics_cache` clears local/meta entries while preserving online entries
+        let online_parsed =
+            parse_lrc_lyrics("[00:01.00]Online", None, "Apple Music 同步歌词").unwrap();
+        let local_parsed = parse_lrc_lyrics("[00:01.00]Local", None, "本地 LRC 歌词").unwrap();
+        put_custom_lyrics_in_cache("id:1440818842", online_parsed);
+        put_custom_lyrics_in_cache("id:local:abc123", local_parsed.clone());
+        put_custom_lyrics_in_cache("meta:稻香|周杰伦", local_parsed);
+        invalidate_local_lyrics_cache();
+        assert!(get_cached_lyrics("id:local:abc123").is_none());
+        assert!(get_cached_lyrics("meta:稻香|周杰伦").is_none());
+        assert!(get_cached_lyrics("id:1440818842").is_some());
+
+        // 8. `sync_local_track_paths` & `remove_local_track_path`
+        let mut valid_map = HashMap::new();
+        valid_map.insert("local:keep".to_string(), music_dir.join("keep.flac"));
+        register_local_track_path("local:stale", music_dir.join("stale.flac"));
+        sync_local_track_paths(&valid_map);
+        assert!(lookup_local_track_path("local:stale").is_none());
+        assert!(lookup_local_track_path("local:keep").is_some());
+        remove_local_track_path("local:keep");
+        assert!(lookup_local_track_path("local:keep").is_none());
+
+        crate::local_media::set_test_lyrics_library_dir_override(None);
+        let _ = refresh_lyrics_library_index(&[], &[]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_local_track_pipeline_sidecar_then_library_then_embedded() {
+        let root = std::env::temp_dir().join(format!(
+            "am_light_local_pipeline_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let audio_dir = root.join("Audio");
+        let lib_dir = root.join("LyricsLib");
+        std::fs::create_dir_all(&audio_dir).expect("mkdir audio");
+        std::fs::create_dir_all(&lib_dir).expect("mkdir lib");
+
+        // Build MP3 with embedded ID3v2.3 USLT LRC
+        let mut uslt = vec![3u8];
+        uslt.extend_from_slice(b"zho");
+        uslt.push(0);
+        uslt.extend_from_slice("[00:01.00]Embedded Tag Line".as_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"USLT");
+        frame.extend_from_slice(&(uslt.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&uslt);
+        let sz = frame.len() as u32;
+        let ss = [
+            ((sz >> 21) & 0x7F) as u8,
+            ((sz >> 14) & 0x7F) as u8,
+            ((sz >> 7) & 0x7F) as u8,
+            (sz & 0x7F) as u8,
+        ];
+        let mut mp3 = Vec::new();
+        mp3.extend_from_slice(b"ID3");
+        mp3.extend_from_slice(&[3, 0, 0]);
+        mp3.extend_from_slice(&ss);
+        mp3.extend_from_slice(&frame);
+
+        let audio_path = audio_dir.join("Pipeline Artist - Pipeline Song.mp3");
+        std::fs::write(&audio_path, &mp3).expect("write mp3");
+
+        let tid = "local:pipeline_test_001".to_string();
+        register_local_track_path(&tid, audio_path.clone());
+        let _ = refresh_lyrics_library_index(&[], &[]);
+        invalidate_local_lyrics_cache();
+
+        // Step A: Only embedded tag exists -> returns embedded lyrics
+        let p_emb = fetch_lyrics_with_pref_ex(
+            LyricsSourcePref::Auto,
+            Some(tid.clone()),
+            "Pipeline Song".to_string(),
+            "Pipeline Artist".to_string(),
+            String::new(),
+            180.0,
+            "cn".to_string(),
+            None,
+            true,
+            false,
+        )
+        .await
+        .expect("must extract embedded lyrics");
+        assert_eq!(p_emb.lines[0].text, "Embedded Tag Line");
+        assert!(p_emb.source_name.contains("内嵌"));
+
+        // Step B: Add matching file in lyrics library -> library takes precedence over embedded
+        std::fs::write(
+            lib_dir.join("Pipeline Artist - Pipeline Song.lrc"),
+            "[00:01.00]Library Index Line\n",
+        )
+        .expect("write library lrc");
+        let _ = refresh_lyrics_library_index(&[], &[lib_dir.to_string_lossy().to_string()]);
+        invalidate_local_lyrics_cache();
+
+        let p_lib = fetch_lyrics_with_pref_ex(
+            LyricsSourcePref::Auto,
+            Some(tid.clone()),
+            "Pipeline Song".to_string(),
+            "Pipeline Artist".to_string(),
+            String::new(),
+            180.0,
+            "cn".to_string(),
+            None,
+            true,
+            false,
+        )
+        .await
+        .expect("must hit lyrics library index");
+        assert_eq!(p_lib.lines[0].text, "Library Index Line");
+        assert!(p_lib.source_name.contains("词库"));
+
+        // Step C: Add exact sibling sidecar next to audio -> sidecar takes highest precedence
+        std::fs::write(
+            audio_path.with_extension("lrc"),
+            "[00:01.00]Exact Sidecar Line\n",
+        )
+        .expect("write sidecar lrc");
+        invalidate_local_lyrics_cache();
+
+        let p_side = fetch_lyrics_with_pref_ex(
+            LyricsSourcePref::Auto,
+            Some(tid.clone()),
+            "Pipeline Song".to_string(),
+            "Pipeline Artist".to_string(),
+            String::new(),
+            180.0,
+            "cn".to_string(),
+            None,
+            true,
+            false,
+        )
+        .await
+        .expect("must hit exact sidecar");
+        assert_eq!(p_side.lines[0].text, "Exact Sidecar Line");
+
+        remove_local_track_path(&tid);
+        let _ = refresh_lyrics_library_index(&[], &[]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trad_zh_redundant_translation_detector_precision_and_recall() {
+        // Structural integrity: TRAD_ONLY_SET and SIMP_ONLY_SET must be strictly disjoint Hanzi
+        assert!(
+            TRAD_ONLY_SET.is_disjoint(&SIMP_ONLY_SET),
+            "TRAD_ONLY_HANZI and SIMP_ONLY_HANZI must have zero overlap"
+        );
+        assert!(TRAD_ONLY_SET.len() >= 250);
+        assert!(TRAD_ONLY_SET.iter().all(|&c| is_hanzi_char(c)));
+        assert!(SIMP_ONLY_SET.iter().all(|&c| is_hanzi_char(c)));
+
+        let mk_lrc = |orig: &str, tr: Option<&str>| {
+            parse_lrc_lyrics(orig, tr, "Test").expect("valid test lrc")
+        };
+
+        // TRUE 1: Traditional HK/TW Mandopop/Cantopop with Simplified Chinese translation (no xml:lang)
+        let trad_to_simp = mk_lrc(
+            "[00:01.00]作詞：林夕\n[00:05.00]這世界那麼多人\n[00:10.00]多幸運我有個我們\n[00:15.00]聽見風聲與雲海轉動\n",
+            Some("[00:01.00]作词：林夕\n[00:05.00]这世界那么多人\n[00:10.00]多幸运我有个我们\n[00:15.00]听见风声与云海转动\n"),
+        );
+        assert!(has_redundant_trad_zh_translation(&trad_to_simp));
+
+        // TRUE 2: Mixed Traditional Chinese + English pop lyrics (>= 45% Hanzi) with Simplified translation
+        let mixed_pop = mk_lrc(
+            "[00:05.00]Baby 愛與夢隨風遠去\n[00:10.00]Yeah 這世界為你而閃耀\n",
+            Some("[00:05.00]Baby 爱与梦随风远去\n[00:10.00]Yeah 这世界为你而闪耀\n"),
+        );
+        assert!(has_redundant_trad_zh_translation(&mixed_pop));
+
+        // TRUE 3: TTML with `xml:lang="zh-Hant"` (even if sample words happen to be shared Hanzi!)
+        let ttml_hant = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="zh-Hant">
+          <body><div>
+            <p begin="00:01.000" end="00:04.000">我在天涯海角<span ttm:role="x-translation">我在天涯海角</span></p>
+          </div></body>
+        </tt>"#;
+        let parsed_hant = parse_ttml_lyrics(ttml_hant, "TTML").expect("parse hant ttml");
+        assert_eq!(parsed_hant.source_lang.as_deref(), Some("zh-Hant"));
+        assert!(has_redundant_trad_zh_translation(&parsed_hant));
+
+        // TRUE 4: TTML `xml:lang="zh-HK"` and `"yue-Hant"`
+        let ttml_yue = ttml_hant.replace("zh-Hant", "yue-Hant");
+        let parsed_yue = parse_ttml_lyrics(&ttml_yue, "TTML").expect("parse yue-Hant");
+        assert!(has_redundant_trad_zh_translation(&parsed_yue));
+
+        // FALSE 1: Japanese Kanji + Kana song with Chinese translation
+        let jp_song = mk_lrc(
+            "[00:01.00]夢の中で君を愛してる\n[00:05.00]ずっと忘れないよこの時間\n",
+            Some("[00:01.00]在梦中我爱着你\n[00:05.00]永远不会忘记这段时光\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&jp_song));
+
+        // FALSE 2: Korean Hangul song with Chinese translation
+        let kr_song = mk_lrc(
+            "[00:01.00]사랑해요 꿈속에서도\n[00:05.00]영원히 함께 걸어가요\n",
+            Some("[00:01.00]在梦里也爱着你\n[00:05.00]永远一起走下去\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&kr_song));
+
+        // FALSE 3: English song with Chinese translation
+        let en_song = mk_lrc(
+            "[00:01.00]Never gonna give you up\n[00:05.00]Never gonna let you down\n",
+            Some("[00:01.00]永远不会放弃你\n[00:05.00]永远不会让你失望\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&en_song));
+
+        // FALSE 4: Traditional Chinese song with English translation (MUST NEVER hide!)
+        let trad_with_en = mk_lrc(
+            "[00:01.00]這世界那麼多人\n[00:05.00]愛與夢聽見風聲遠去\n",
+            Some("[00:01.00]So many people in this world\n[00:05.00]Love and dreams hear the wind drift away\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&trad_with_en));
+
+        // FALSE 5: Traditional Chinese song with Pinyin / Jyutping romanization (MUST NEVER hide!)
+        let trad_with_pinyin = mk_lrc(
+            "[00:01.00]這世界那麼多人\n[00:05.00]愛與夢隨風飄蕩\n",
+            Some("[00:01.00]Zhè shìjiè nàme duō rén\n[00:05.00]Ài yǔ mèng suí fēng piāodàng\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&trad_with_pinyin));
+
+        let trad_with_jyutping = mk_lrc(
+            "[00:01.00]這世界那麼多人\n[00:05.00]聽見風聲與雲海\n",
+            Some("[00:01.00]Ze5 sai3 gaai3 naa5 mo1 do1 jan4\n[00:05.00]Ting1 gin3 fung1 sing1 jyu5 wan4 hoi2\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&trad_with_jyutping));
+
+        // FALSE 6: Pure Simplified Chinese song (no redundant Trad->Simp)
+        let pure_simp = mk_lrc(
+            "[00:01.00]这世界那么多人\n[00:05.00]爱与梦听见风声与云海转动\n",
+            Some("[00:01.00]这世界那么多人\n[00:05.00]爱与梦听见风声与云海转动\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&pure_simp));
+
+        // FALSE 7: Traditional Chinese song with NO translations
+        let trad_no_tr = mk_lrc("[00:01.00]這世界那麼多人\n[00:05.00]愛與夢隨風飄蕩\n", None);
+        assert!(!has_redundant_trad_zh_translation(&trad_no_tr));
+
+        // FALSE 8: Only credit lines have translations
+        let only_credits_tr = mk_lrc(
+            "[00:01.00]作詞：林夕\n[00:05.00]這世界那麼多人\n",
+            Some("[00:01.00]作词：林夕\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&only_credits_tr));
+    }
+
+    #[test]
+    fn trad_to_simp_table_integrity_and_hybrid_conversion() {
+        // 1. Structural integrity of TRAD_TO_SIMP_PAIRS_STR: even length, zero duplicates, all Hanzi,
+        //    every pair non-identity, single-step idempotent, and covers 100% of TRAD_ONLY_SET!
+        let raw_chars: Vec<char> = TRAD_TO_SIMP_PAIRS_STR.chars().collect();
+        assert_eq!(raw_chars.len() % 2, 0);
+        let pair_count = raw_chars.len() / 2;
+        assert!(pair_count >= 850, "expected >= 850 pairs, got {pair_count}");
+
+        let mut seen = std::collections::HashSet::with_capacity(pair_count);
+        for chunk in raw_chars.chunks_exact(2) {
+            let (t, s) = (chunk[0], chunk[1]);
+            assert!(is_hanzi_char(t), "non-Hanzi key '{t}'");
+            assert!(is_hanzi_char(s), "non-Hanzi value '{s}'");
+            assert_ne!(t, s, "identity pair '{t}' -> '{s}'");
+            assert!(seen.insert(t), "duplicate Traditional key '{t}'");
+        }
+        for &t in TRAD_ONLY_SET.iter() {
+            assert_ne!(
+                trad_to_simp_char(t),
+                t,
+                "TRAD_ONLY_HANZI char '{t}' missing from TRAD_TO_SIMP_MAP"
+            );
+        }
+        // Idempotency on every table entry
+        for (&t, &s) in TRAD_TO_SIMP_MAP.iter() {
+            assert_eq!(
+                trad_to_simp_char(s),
+                s,
+                "chained mapping '{t}' -> '{s}' -> '{}'",
+                trad_to_simp_char(s)
+            );
+        }
+
+        // 2. Hybrid `trad_to_simp` handles standard Trad, HK/TW variants, and Win32 NLS edge cases
+        //    (`麼/麽->么`, `鍾/锺->钟`, `妳->你`, `著->着`, `藉->借`, `蹟->迹`, `菸->烟`, `覆->复`,
+        //     `乾->干`, `癒->愈`, `譁->哗`, `嗎誰墮將採樑獸矇濛褲邏剋`, plus exact UTF-16 length!)
+        assert_eq!(trad_to_simp("這世界那麼多人"), "这世界那么多人");
+        assert_eq!(trad_to_simp("看著妳的藉口與奇蹟"), "看着你的借口与奇迹");
+        assert_eq!(trad_to_simp("擦乾眼淚反覆治癒喧譁"), "擦干眼泪反复治愈喧哗");
+        assert_eq!(trad_to_simp("一見鍾情香菸夥伴摺紙"), "一见钟情香烟伙伴折纸");
+        assert_eq!(
+            trad_to_simp("嗎誰墮將採樑獸矇濛褲邏剋"),
+            "吗谁堕将采梁兽蒙蒙裤逻克"
+        );
+        assert_eq!(trad_to_simp("嗎誰墮將採樑獸矇濛褲邏剋").chars().count(), 12);
+        // Preserves ASCII, Japanese Kana, Korean Hangul, and pure Simplified untouched
+        assert_eq!(trad_to_simp("Baby don't cry!"), "Baby don't cry!");
+        assert_eq!(trad_to_simp("夢の中で君を愛してる"), "梦の中で君を爱してる");
+        assert_eq!(trad_to_simp("사랑해요 꿈속에서도"), "사랑해요 꿈속에서도");
+        assert_eq!(trad_to_simp("这世界那么多人"), "这世界那么多人");
+        // Full idempotency
+        let sample = "為甚麼彷彿聽見風聲與雲海轉動，Baby 我愛妳！";
+        assert_eq!(trad_to_simp(&trad_to_simp(sample)), trad_to_simp(sample));
+    }
+
+    #[test]
+    fn trad_zh_mixed_language_partial_trad_and_per_line_precision() {
+        let mk_lrc = |orig: &str, tr: Option<&str>| {
+            parse_lrc_lyrics(orig, tr, "Test").expect("valid test lrc")
+        };
+
+        // 1. Heavy English + Traditional Chinese song (Hanzi < 30% of letters!) where translation
+        //    only mirrors Chinese in Simplified & repeats/omits English -> MUST hide whole track!
+        let heavy_en_echo_trad = mk_lrc(
+            "[00:05.00]Baby don't cry 今夜我好想妳\n\
+             [00:10.00]I love you forever 這世界那麼美\n\
+             [00:15.00]Oh yeah yeah yeah\n\
+             [00:20.00]Hold my hand tonight 聽見風聲\n",
+            Some(
+                "[00:05.00]Baby don't cry 今夜我好想你\n\
+                 [00:10.00]I love you forever 这世界那么美\n\
+                 [00:15.00]Oh yeah yeah yeah\n\
+                 [00:20.00]Hold my hand tonight 听见风声\n",
+            ),
+        );
+        assert!(has_redundant_trad_zh_translation(&heavy_en_echo_trad));
+        let f_echo = TradZhTranslationFilter::analyze(&heavy_en_echo_trad);
+        assert!(f_echo.hide_all);
+        assert!(f_echo.hide_redundant_lines);
+
+        // 2. Bilingual song where English lines have NO translation (`None`), while Trad-ZH lines
+        //    have redundant Simp-ZH mirrors (Hanzi < 25% of song letters!) -> MUST hide whole track!
+        let en_untranslated_trad_mirror = mk_lrc(
+            "[00:05.00]Never gonna give you up tonight\n\
+             [00:10.00]Never gonna let you down forever\n\
+             [00:15.00]這世界那麼多人\n\
+             [00:20.00]聽見風聲與雲海轉動\n",
+            Some(
+                "[00:15.00]这世界那么多人\n\
+                 [00:20.00]听见风声与云海转动\n",
+            ),
+        );
+        assert!(has_redundant_trad_zh_translation(&en_untranslated_trad_mirror));
+
+        // 3. Mixed Trad-ZH + English bilingual song where English lines have REAL Chinese
+        //    translations while Trad-ZH lines only have redundant Trad->Simp mirrors:
+        //    - Song-level `has_redundant_trad_zh_translation` MUST return `false` (do NOT hide English->ZH!)
+        //    - Per-line helper MUST hide ONLY the redundant Trad-ZH lines and KEEP English->ZH!
+        let mixed_bilingual_real_tr = mk_lrc(
+            "[00:05.00]Baby don't cry tonight\n\
+             [00:10.00]這世界那麼多人\n\
+             [00:15.00]Hold my hand forever\n\
+             [00:20.00]Baby 我愛妳\n\
+             [00:25.00]Baby don't cry 今夜我想妳\n\
+             [00:30.00]我在天涯海角\n",
+            Some(
+                "[00:05.00]宝贝今晚别哭泣\n\
+                 [00:10.00]这世界那么多人\n\
+                 [00:15.00]永远握紧我的手\n\
+                 [00:20.00]Baby 我爱你\n\
+                 [00:25.00]宝贝别哭 今夜我想你\n\
+                 [00:30.00]我在天涯海角\n",
+            ),
+        );
+        assert!(
+            !has_redundant_trad_zh_translation(&mixed_bilingual_real_tr),
+            "must NOT blanket-hide a bilingual track that has genuine English->Chinese translations"
+        );
+        let filter = TradZhTranslationFilter::analyze(&mixed_bilingual_real_tr);
+        assert!(!filter.hide_all);
+        assert!(filter.hide_redundant_lines);
+        // Line 0: English -> real Chinese translation => KEEP!
+        assert!(!filter.should_hide_line(&mixed_bilingual_real_tr.lines[0]));
+        assert!(!is_redundant_trad_zh_line_translation(
+            "Baby don't cry tonight",
+            "宝贝今晚别哭泣"
+        ));
+        // Line 1: Trad-ZH -> redundant Simp-ZH => HIDE!
+        assert!(filter.should_hide_line(&mixed_bilingual_real_tr.lines[1]));
+        assert!(is_redundant_trad_zh_line_translation(
+            "這世界那麼多人",
+            "这世界那么多人"
+        ));
+        // Line 2: English -> real Chinese translation => KEEP!
+        assert!(!filter.should_hide_line(&mixed_bilingual_real_tr.lines[2]));
+        // Line 3: Mixed English + Trad-ZH with echoed English => HIDE!
+        assert!(filter.should_hide_line(&mixed_bilingual_real_tr.lines[3]));
+        assert!(is_redundant_trad_zh_line_translation(
+            "Baby 我愛妳",
+            "Baby 我爱你"
+        ));
+        // Line 4: Mixed English + Trad-ZH where English WAS translated into Chinese => KEEP!
+        assert!(!filter.should_hide_line(&mixed_bilingual_real_tr.lines[4]));
+        assert!(!is_redundant_trad_zh_line_translation(
+            "Baby don't cry 今夜我想妳",
+            "宝贝别哭 今夜我想你"
+        ));
+        // Line 5: Shared-only Hanzi echoed verbatim inside a Trad-ZH song => HIDE!
+        assert!(filter.should_hide_line(&mixed_bilingual_real_tr.lines[5]));
+
+        // 4. Mostly shared CJK chars with only 1 Traditional char (`"我愛你"` / `"我爱你"`)
+        //    and contextual `著 -> 着` (`"看著你"` / `"看着你"`) -> MUST hide!
+        let one_trad_char = mk_lrc(
+            "[00:05.00]我愛你\n[00:10.00]我在天涯海角\n",
+            Some("[00:05.00]我爱你\n[00:10.00]我在天涯海角\n"),
+        );
+        assert!(has_redundant_trad_zh_translation(&one_trad_char));
+        assert!(is_redundant_trad_zh_line_translation("我愛你", "我爱你"));
+
+        let contextual_zhe = mk_lrc(
+            "[00:05.00]看著你笑著走\n",
+            Some("[00:05.00]看着你笑着走\n"),
+        );
+        assert!(has_redundant_trad_zh_translation(&contextual_zhe));
+        assert!(is_redundant_trad_zh_line_translation("看著你笑著走", "看着你笑着走"));
+
+        // Pure Simplified using `著名` unchanged -> MUST NOT trigger song-level Trad detector!
+        let simp_zhuming = mk_lrc(
+            "[00:05.00]你在著名的地方\n",
+            Some("[00:05.00]你在著名的地方\n"),
+        );
+        assert!(!has_redundant_trad_zh_translation(&simp_zhuming));
+
+        // 5. Mixed Traditional + Simplified Chinese lyrics (where Simplified chars outnumber
+        //    Traditional chars, `"歌词不止有繁体"`) with Simp-ZH mirror -> MUST hide!
+        let mixed_trad_and_simp = mk_lrc(
+            "[00:05.00]这世界那么多人\n\
+             [00:10.00]爱与梦听见风声与云海转动\n\
+             [00:15.00]多幸運我有個我們\n",
+            Some(
+                "[00:05.00]这世界那么多人\n\
+                 [00:10.00]爱与梦听见风声与云海转动\n\
+                 [00:15.00]多幸运我有个我们\n",
+            ),
+        );
+        assert!(has_redundant_trad_zh_translation(&mixed_trad_and_simp));
+
+        // 6. HK/TW spelling variants (`為甚麼`/`彷彿`/`藉口`), punctuation/full-width differences,
+        //    and omitted English ad-libs (`"Oh yeah 這世界那麼多人"` -> `"这世界那么多人"`) -> MUST hide!
+        assert!(is_redundant_trad_zh_line_translation(
+            "為甚麼彷彿總是找藉口！",
+            "为什么仿佛总是找借口"
+        ));
+        assert!(is_redundant_trad_zh_line_translation(
+            "Ｂａｂｙ　Don't cry，我愛妳！",
+            "baby don’t cry 我爱你"
+        ));
+        assert!(is_redundant_trad_zh_line_translation(
+            "Oh yeah 這世界那麼多人",
+            "这世界那么多人"
+        ));
+        // Long Chinese line where a trailing English word WAS translated -> MUST keep!
+        assert!(!is_redundant_trad_zh_line_translation(
+            "這世界那麼多人多幸運我有個我們永遠陪著你 baby",
+            "这世界那么多人多幸运我有个我们永远陪着你 宝贝"
+        ));
+
+        // 7. Cantonese Trad-ZH -> Simp-ZH mirror vs genuine Cantonese -> Mandarin semantic translation
+        let canto_mirror = mk_lrc(
+            "[00:05.00]你話過唔會離開嘅，點解而家變咗樣\n",
+            Some("[00:05.00]你话过唔会离开嘅，点解而家变咗样\n"),
+        );
+        assert!(has_redundant_trad_zh_translation(&canto_mirror));
+
+        let canto_semantic = mk_lrc(
+            "[00:05.00]你話過唔會離開嘅，點解而家變咗樣\n\
+             [00:10.00]佢哋話今日唔返嚟食飯\n",
+            Some(
+                "[00:05.00]你说过不会离开的，为什么现在变了样\n\
+                 [00:10.00]他们说今天不回来吃饭\n",
+            ),
+        );
+        assert!(!has_redundant_trad_zh_translation(&canto_semantic));
+        assert!(!is_redundant_trad_zh_line_translation(
+            "點解你會唔開心",
+            "为什么你会不开心"
+        ));
+
+        // 8. ZERO false positives on Japanese (including a lone short Kanji line inside a JP song!),
+        //    Korean, and English songs!
+        let jp_with_kanji_line = mk_lrc(
+            "[00:01.00]夢の中で君を愛してる\n\
+             [00:05.00]ずっと忘れないよこの時間\n\
+             [00:10.00]永遠\n",
+            Some(
+                "[00:01.00]在梦中我爱着你\n\
+                 [00:05.00]永远不会忘记这段时光\n\
+                 [00:10.00]永远\n",
+            ),
+        );
+        assert!(!has_redundant_trad_zh_translation(&jp_with_kanji_line));
+        let jp_filter = TradZhTranslationFilter::analyze(&jp_with_kanji_line);
+        assert!(!jp_filter.hide_all);
+        assert!(!jp_filter.hide_redundant_lines);
+        assert!(!jp_filter.should_hide_line(&jp_with_kanji_line.lines[0]));
+        assert!(!jp_filter.should_hide_line(&jp_with_kanji_line.lines[1]));
+        assert!(
+            !jp_filter.should_hide_line(&jp_with_kanji_line.lines[2]),
+            "short pure-Kanji line inside a Japanese song must NEVER be hidden"
+        );
+        assert!(!is_redundant_trad_zh_line_translation(
+            "夢の中で君を愛してる",
+            "在梦中我爱着你"
+        ));
+        assert!(!is_redundant_trad_zh_line_translation(
+            "사랑해요 꿈속에서도",
+            "在梦里也爱着你"
+        ));
+        assert!(!is_redundant_trad_zh_line_translation(
+            "Never gonna give you up",
+            "永远不会放弃你"
+        ));
+        // Even with TTML `xml:lang="zh-Hant"`, English translation is NEVER hidden!
+        let ttml_hant_en = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="zh-Hant">
+          <body><div>
+            <p begin="00:01.000" end="00:04.000">這世界那麼多人<span ttm:role="x-translation">So many people in this world</span></p>
+          </div></body>
+        </tt>"#;
+        let parsed_hant_en = parse_ttml_lyrics(ttml_hant_en, "TTML").expect("parse hant en");
+        assert!(!has_redundant_trad_zh_translation(&parsed_hant_en));
     }
 }

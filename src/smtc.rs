@@ -92,10 +92,135 @@ pub struct SmtcPublishPayload {
     pub track_key: String,
 }
 
+/// Session selection policy for the SMTC consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtcSessionFilter {
+    /// Passive fallback for `AppleMusicNative`: only bind official Apple Music / iTunes sessions.
+    AppleMusicOnly,
+    /// `ExternalSmtc` takeover mode: bind any external media player session (excluding AM-Light itself).
+    AnyExternal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmtcSessionPlayState {
+    Playing,
+    Paused,
+    ChangingOrOpened,
+    Stopped,
+    ClosedOrUnknown,
+}
+
+pub(crate) struct SmtcSessionCandidate<'a> {
+    pub idx: usize,
+    pub app_id_lower: &'a str,
+    pub play_state: SmtcSessionPlayState,
+    pub is_current: bool,
+    pub is_bound: bool,
+}
+
+#[inline]
+pub(crate) fn is_apple_music_aumid(app_id_lower: &str) -> bool {
+    if is_self_aumid(app_id_lower) {
+        return false;
+    }
+    app_id_lower.contains("applemusic")
+        || app_id_lower.contains("apple.music")
+        || app_id_lower.contains("music.ui")
+        || app_id_lower.contains("itunes")
+}
+
+/// Pure session priority selector shared by `AppleMusicOnly` and `AnyExternal` SMTC modes.
+/// Always excludes AM-Light's own published session (`is_self_aumid`), prioritizes actively
+/// `Playing` sessions over `Paused`/`Stopped`, prefers Windows' current session on ties, and
+/// preserves the already-bound paused session to prevent ping-ponging across idle players.
+pub(crate) fn select_best_smtc_session_index(
+    candidates: &[SmtcSessionCandidate<'_>],
+    filter: SmtcSessionFilter,
+) -> Option<usize> {
+    let mut best: Option<(u32, usize)> = None;
+    for cand in candidates {
+        if is_self_aumid(cand.app_id_lower) {
+            continue;
+        }
+        if filter == SmtcSessionFilter::AppleMusicOnly && !is_apple_music_aumid(cand.app_id_lower) {
+            continue;
+        }
+        let score: u32 = match cand.play_state {
+            SmtcSessionPlayState::Playing => {
+                if cand.is_current {
+                    100
+                } else if cand.is_bound {
+                    90
+                } else {
+                    80
+                }
+            }
+            SmtcSessionPlayState::Paused | SmtcSessionPlayState::ChangingOrOpened => {
+                if cand.is_current {
+                    60
+                } else if cand.is_bound {
+                    55
+                } else {
+                    50
+                }
+            }
+            SmtcSessionPlayState::Stopped => {
+                if cand.is_current {
+                    20
+                } else if cand.is_bound {
+                    15
+                } else {
+                    10
+                }
+            }
+            SmtcSessionPlayState::ClosedOrUnknown => {
+                if filter == SmtcSessionFilter::AppleMusicOnly {
+                    if cand.is_current {
+                        6
+                    } else {
+                        5
+                    }
+                } else if cand.is_current {
+                    4
+                } else {
+                    continue;
+                }
+            }
+        };
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, cand.idx));
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
 /// Defense-in-depth AUMID check so AM-Light's SMTC consumer never binds to its own published session.
 #[inline]
 pub fn is_self_aumid(app_id_lower: &str) -> bool {
-    app_id_lower.contains("am-light") || app_id_lower.contains("amlight")
+    if app_id_lower.contains("am-light")
+        || app_id_lower.contains("amlight")
+        || app_id_lower.contains("am_light")
+    {
+        return true;
+    }
+    #[cfg(not(test))]
+    {
+        static SELF_EXE_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(exe_lower) = SELF_EXE_NAME.get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                .filter(|n| !n.is_empty())
+        }) {
+            if app_id_lower == exe_lower
+                || app_id_lower.ends_with(&format!("\\{exe_lower}"))
+                || app_id_lower.ends_with(&format!("/{exe_lower}"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 const SMTC_STALE_THUMB_WINDOW_MS: u64 = 2_500;
@@ -300,6 +425,132 @@ pub(crate) fn resolve_paused_smtc_position(
     }
 }
 
+/// Transitions SMTC calibration state from `Paused -> Playing` without dropping `cal_trusted`
+/// while `TimelineProperties.LastUpdatedTime` (`current_tl_univ`) is still the pre-pause timestamp.
+/// Records `resume_stale_tl_univ` and keeps `cal_trusted = true` anchored at `frozen` until a
+/// genuinely fresh `TimelineProperties` arrives.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn resume_smtc_from_pause(
+    paused_pos_sec: &mut Option<f64>,
+    has_cal: &mut bool,
+    cal_trusted: &mut bool,
+    cal_base_sec: &mut f64,
+    cal_anchor_inst: &mut Option<Instant>,
+    resume_stale_tl_univ: &mut Option<i64>,
+    synthetic_timeline_id: &mut i64,
+    fallback_pos_sec: Option<f64>,
+    current_tl_univ: i64,
+    now_inst: Instant,
+) {
+    *resume_stale_tl_univ = (current_tl_univ > 0).then_some(current_tl_univ);
+    if let Some(frozen) = paused_pos_sec.take().or(fallback_pos_sec) {
+        *cal_base_sec = frozen;
+        *cal_anchor_inst = Some(now_inst);
+        *has_cal = true;
+        *cal_trusted = true;
+    }
+    *synthetic_timeline_id = synthetic_timeline_id.wrapping_add(1);
+}
+
+/// Resolves the live `Playing` SMTC playhead position during `get_smtc_state()`.
+///
+/// Guarantees that a stale pre-pause `TimelineProperties.LastUpdatedTime` (`resume_stale_tl_univ`)
+/// NEVER extrapolates `out_pos += (now_univ - tl_univ)` (which would jump forward by the entire
+/// pause duration), and transitions cleanly once a genuinely new `TimelineProperties` arrives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_playing_smtc_position(
+    has_cal: &mut bool,
+    cal_trusted: &mut bool,
+    cal_base_sec: &mut f64,
+    cal_anchor_inst: &mut Option<Instant>,
+    paused_pos_sec: &mut Option<f64>,
+    resume_stale_tl_univ: &mut Option<i64>,
+    synthetic_timeline_id: &mut i64,
+    was_playing: bool,
+    prev_raw_ticks: i64,
+    raw_ticks: i64,
+    tl_univ: i64,
+    now_inst: Instant,
+    now_univ: i64,
+) -> (f64, i64, bool) {
+    const TICKS_PER_SEC_I: i64 = 10_000_000;
+    const TICKS_PER_SEC_F: f64 = 10_000_000.0;
+
+    let raw_sec = (raw_ticks as f64) / TICKS_PER_SEC_F;
+    let is_whole_second = (raw_ticks % TICKS_PER_SEC_I) == 0;
+
+    if !was_playing {
+        resume_smtc_from_pause(
+            paused_pos_sec,
+            has_cal,
+            cal_trusted,
+            cal_base_sec,
+            cal_anchor_inst,
+            resume_stale_tl_univ,
+            synthetic_timeline_id,
+            Some(raw_sec),
+            tl_univ,
+            now_inst,
+        );
+    } else {
+        *paused_pos_sec = None;
+    }
+
+    let stale_tl_active = match *resume_stale_tl_univ {
+        Some(stale) => {
+            let tl_changed = tl_univ > 0 && tl_univ != stale;
+            let pos_changed = prev_raw_ticks >= 0 && raw_ticks != prev_raw_ticks;
+            if tl_changed || pos_changed {
+                *resume_stale_tl_univ = None;
+                if tl_changed && !is_whole_second {
+                    *has_cal = false;
+                    *cal_trusted = false;
+                    *cal_anchor_inst = None;
+                }
+                tl_univ == stale
+            } else {
+                true
+            }
+        }
+        None => false,
+    };
+
+    let mut out_pos = raw_sec;
+    let mut cal_fresh = *has_cal && *cal_trusted && cal_anchor_inst.is_some();
+    if cal_fresh {
+        let cand_cal = *cal_base_sec
+            + cal_anchor_inst
+                .map(|t0| now_inst.saturating_duration_since(t0).as_secs_f64())
+                .unwrap_or(0.0);
+        // Invalidate calibration only if a newly updated (non-stale) `tl_univ` diverges >2.2s.
+        if !stale_tl_active
+            && tl_univ != 0
+            && prev_raw_ticks != raw_ticks
+            && (cand_cal - raw_sec).abs() > 2.2
+        {
+            *has_cal = false;
+            *cal_trusted = false;
+            *cal_anchor_inst = None;
+            cal_fresh = false;
+        } else {
+            out_pos = cand_cal;
+        }
+    }
+
+    if cal_fresh {
+        (out_pos, *synthetic_timeline_id, *cal_trusted)
+    } else {
+        if !stale_tl_active && tl_univ > 100_000_000_000_000_000 {
+            let elapsed_sec = ((now_univ - tl_univ).max(0) as f64) / TICKS_PER_SEC_F;
+            if elapsed_sec < 1800.0 {
+                out_pos += elapsed_sec;
+            }
+        }
+        (out_pos, tl_univ, !is_whole_second && !stale_tl_active)
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
@@ -309,10 +560,12 @@ mod win {
     use std::pin::Pin;
     use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError};
     use std::task::{Context, Poll, Wake, Waker};
-    use windows::core::{Error as WinError, Interface, BOOL, HRESULT, HSTRING, PCWSTR, PWSTR};
+    use windows::core::{
+        Error as WinError, IUnknown, Interface, BOOL, HRESULT, HSTRING, PCWSTR, PWSTR,
+    };
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::Control::{
-        GlobalSystemMediaTransportControlsSession,
+        CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
         PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
@@ -527,11 +780,14 @@ mod win {
             if slot.is_none() {
                 unsafe {
                     // Initialize MTA COM once per thread and pair it with CoUninitialize on thread exit.
-                    // Only call CoUninitialize if CoInitializeEx succeeded (S_OK / S_FALSE); never on RPC_E_CHANGED_MODE.
+                    // Only store the guard if CoInitializeEx succeeded (S_OK / S_FALSE); on temporary
+                    // RPC_E_CHANGED_MODE, allow future calls on this thread to retry once STA exits.
                     let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    *slot = Some(SmtcComGuard {
-                        should_uninit: hr.is_ok(),
-                    });
+                    if hr.is_ok() {
+                        *slot = Some(SmtcComGuard {
+                            should_uninit: true,
+                        });
+                    }
                     let _ = crate::am_agent::init_process_com_security();
                 }
             }
@@ -539,24 +795,45 @@ mod win {
     }
 
     #[inline]
-    fn is_apple_music_aumid(app_id_lower: &str) -> bool {
-        if is_self_aumid(app_id_lower) {
-            return false;
+    fn session_identity_ptr(sess: &GlobalSystemMediaTransportControlsSession) -> usize {
+        sess.cast::<IUnknown>()
+            .map(|u| u.as_raw() as usize)
+            .unwrap_or_else(|_| sess.as_raw() as usize)
+    }
+
+    #[inline]
+    fn classify_session_play_state(
+        sess: &GlobalSystemMediaTransportControlsSession,
+    ) -> SmtcSessionPlayState {
+        match sess.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()) {
+            Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) => {
+                SmtcSessionPlayState::Playing
+            }
+            Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused) => {
+                SmtcSessionPlayState::Paused
+            }
+            Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing)
+            | Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened) => {
+                SmtcSessionPlayState::ChangingOrOpened
+            }
+            Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped) => {
+                SmtcSessionPlayState::Stopped
+            }
+            _ => SmtcSessionPlayState::ClosedOrUnknown,
         }
-        app_id_lower.contains("applemusic")
-            || app_id_lower.contains("apple.music")
-            || app_id_lower.contains("music.ui")
-            || app_id_lower.contains("itunes")
     }
 
     struct SmtcTracker {
         manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
         sessions_token: Option<i64>,
+        current_session_token: Option<i64>,
         bound_session: Option<GlobalSystemMediaTransportControlsSession>,
         bound_raw_ptr: usize,
+        bound_aumid_lower: String,
         tl_token: Option<i64>,
         pb_token: Option<i64>,
         mp_token: Option<i64>,
+        consecutive_rpc_errors: u32,
         // Cached media metadata (refreshed on `MediaPropertiesChanged` + 2.0s watchdog)
         cached_title: String,
         cached_artist: String,
@@ -572,9 +849,33 @@ mod win {
         cal_base_sec: f64,
         cal_anchor_inst: Option<Instant>,
         paused_pos_sec: Option<f64>,
+        resume_stale_tl_univ: Option<i64>,
         synthetic_timeline_id: i64,
         last_song_timeline_univ: i64,
         prev_song_timeline_univ: i64,
+    }
+
+    impl SmtcTracker {
+        fn reset_session_state(&mut self) {
+            self.cached_title.clear();
+            self.cached_artist.clear();
+            self.cached_album.clear();
+            self.cached_thumb = None;
+            self.last_media_fetch = None;
+            self.track_key.clear();
+            self.prev_raw_ticks = -1;
+            self.was_playing = false;
+            self.has_cal = false;
+            self.cal_trusted = false;
+            self.cal_base_sec = 0.0;
+            self.cal_anchor_inst = None;
+            self.paused_pos_sec = None;
+            self.resume_stale_tl_univ = None;
+            self.last_song_timeline_univ = 0;
+            self.prev_song_timeline_univ = 0;
+            self.consecutive_rpc_errors = 0;
+            self.synthetic_timeline_id = self.synthetic_timeline_id.wrapping_add(1);
+        }
     }
 
     impl Default for SmtcTracker {
@@ -582,11 +883,14 @@ mod win {
             Self {
                 manager: None,
                 sessions_token: None,
+                current_session_token: None,
                 bound_session: None,
                 bound_raw_ptr: 0,
+                bound_aumid_lower: String::new(),
                 tl_token: None,
                 pb_token: None,
                 mp_token: None,
+                consecutive_rpc_errors: 0,
                 cached_title: String::new(),
                 cached_artist: String::new(),
                 cached_album: String::new(),
@@ -600,6 +904,7 @@ mod win {
                 cal_base_sec: 0.0,
                 cal_anchor_inst: None,
                 paused_pos_sec: None,
+                resume_stale_tl_univ: None,
                 synthetic_timeline_id: 1_000_000,
                 last_song_timeline_univ: 0,
                 prev_song_timeline_univ: 0,
@@ -659,7 +964,72 @@ mod win {
         drop(sess);
     }
 
+    fn unsubscribe_manager_events(
+        mgr: GlobalSystemMediaTransportControlsSessionManager,
+        sessions_tok: Option<i64>,
+        curr_tok: Option<i64>,
+    ) {
+        if let Some(t) = sessions_tok {
+            let _ = mgr.RemoveSessionsChanged(t);
+        }
+        if let Some(t) = curr_tok {
+            let _ = mgr.RemoveCurrentSessionChanged(t);
+        }
+        drop(mgr);
+    }
+
+    fn invalidate_bound_session_only() {
+        let old_unbind = {
+            let mut tr = lock_tracker("invalidate_bound_session_only");
+            tr.bound_raw_ptr = 0;
+            tr.bound_aumid_lower.clear();
+            tr.reset_session_state();
+            let old_s = tr.bound_session.take();
+            let tl_t = tr.tl_token.take();
+            let pb_t = tr.pb_token.take();
+            let mp_t = tr.mp_token.take();
+            old_s.map(|s| (s, tl_t, pb_t, mp_t))
+        };
+        lock_thumb_cache("invalidate_bound_session_only::clear_thumb").clear();
+        if let Some((old_s, tl_t, pb_t, mp_t)) = old_unbind {
+            unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
+        }
+    }
+
+    fn invalidate_manager_and_session() {
+        let (old_mgr, old_sess_tok, old_curr_tok, old_unbind) = {
+            let mut tr = lock_tracker("invalidate_manager_and_session");
+            let m = tr.manager.take();
+            let st = tr.sessions_token.take();
+            let ct = tr.current_session_token.take();
+            let old_s = tr.bound_session.take();
+            let tl_t = tr.tl_token.take();
+            let pb_t = tr.pb_token.take();
+            let mp_t = tr.mp_token.take();
+            tr.bound_raw_ptr = 0;
+            tr.bound_aumid_lower.clear();
+            tr.reset_session_state();
+            (m, st, ct, old_s.map(|s| (s, tl_t, pb_t, mp_t)))
+        };
+        lock_thumb_cache("invalidate_manager_and_session::clear_thumb").clear();
+        if let Some((old_s, tl_t, pb_t, mp_t)) = old_unbind {
+            unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
+        }
+        if let Some(m) = old_mgr {
+            unsubscribe_manager_events(m, old_sess_tok, old_curr_tok);
+        }
+    }
+
+    /// Resets the currently bound SMTC consumer session so backend switches start cleanly
+    /// without lingering metadata or timeline latches from a previous player.
+    pub fn reset_consumer_session() {
+        invalidate_bound_session_only();
+        SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
+        SMTC_EVENT_SEQ.fetch_add(1, Ordering::Release);
+    }
+
     fn handle_timeline_event(sess: &GlobalSystemMediaTransportControlsSession) {
+        let sender_ptr = session_identity_ptr(sess);
         let now_inst = Instant::now();
         let is_playing = sess
             .GetPlaybackInfo()
@@ -678,85 +1048,127 @@ mod win {
         {
             let mut tr_guard = lock_tracker("handle_timeline_event");
             let tr = &mut *tr_guard;
-            if is_whole_second {
-                if is_playing
-                    && tr.was_playing
-                    && tr.prev_raw_ticks >= 0
-                    && (raw_ticks - tr.prev_raw_ticks) == TICKS_PER_SEC
-                {
-                    let new_cal_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64) + ROLLOVER_IPC_COMP_SEC;
-                    let drift_exceeds = if tr.has_cal && tr.cal_trusted {
-                        tr.cal_anchor_inst
-                            .map(|t0| {
-                                let pred = tr.cal_base_sec + t0.elapsed().as_secs_f64();
-                                (new_cal_sec - pred).abs() > 0.050
-                            })
-                            .unwrap_or(true)
-                    } else {
-                        true
-                    };
-                    tr.cal_base_sec = new_cal_sec;
-                    tr.cal_anchor_inst = Some(now_inst);
-                    tr.has_cal = true;
-                    tr.cal_trusted = true;
-                    tr.paused_pos_sec = None;
-                    if drift_exceeds {
+            if tr.bound_raw_ptr == 0 || tr.bound_raw_ptr != sender_ptr {
+                return;
+            }
+            let mut handled_stale_resume = false;
+            if !is_playing {
+                tr.resume_stale_tl_univ = None;
+            } else if let Some(stale_univ) = tr.resume_stale_tl_univ {
+                let tl_changed = tl_univ > 0 && tl_univ != stale_univ;
+                let pos_changed = tr.prev_raw_ticks >= 0 && raw_ticks != tr.prev_raw_ticks;
+                if tl_changed || pos_changed {
+                    tr.resume_stale_tl_univ = None;
+                } else {
+                    // Duplicate pre-pause TimelineProperties while resuming: preserve resume anchor.
+                    tr.was_playing = true;
+                    handled_stale_resume = true;
+                }
+            } else if !tr.was_playing
+                && tl_univ > 0
+                && tl_univ == tr.last_song_timeline_univ
+                && (tr.prev_raw_ticks < 0 || raw_ticks == tr.prev_raw_ticks)
+            {
+                // TimelinePropertiesChanged fired on Paused -> Playing while tl_univ is still stale.
+                let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
+                resume_smtc_from_pause(
+                    &mut tr.paused_pos_sec,
+                    &mut tr.has_cal,
+                    &mut tr.cal_trusted,
+                    &mut tr.cal_base_sec,
+                    &mut tr.cal_anchor_inst,
+                    &mut tr.resume_stale_tl_univ,
+                    &mut tr.synthetic_timeline_id,
+                    Some(raw_sec),
+                    tl_univ,
+                    now_inst,
+                );
+                tr.prev_raw_ticks = raw_ticks;
+                tr.was_playing = true;
+                handled_stale_resume = true;
+            }
+
+            if !handled_stale_resume {
+                if is_whole_second {
+                    if is_playing
+                        && tr.was_playing
+                        && tr.prev_raw_ticks >= 0
+                        && (raw_ticks - tr.prev_raw_ticks) == TICKS_PER_SEC
+                    {
+                        let new_cal_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64) + ROLLOVER_IPC_COMP_SEC;
+                        let drift_exceeds = if tr.has_cal && tr.cal_trusted {
+                            tr.cal_anchor_inst
+                                .map(|t0| {
+                                    let pred = tr.cal_base_sec + t0.elapsed().as_secs_f64();
+                                    (new_cal_sec - pred).abs() > 0.050
+                                })
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        tr.cal_base_sec = new_cal_sec;
+                        tr.cal_anchor_inst = Some(now_inst);
+                        tr.has_cal = true;
+                        tr.cal_trusted = true;
+                        tr.paused_pos_sec = None;
+                        if drift_exceeds {
+                            tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
+                        }
+                    } else if is_playing
+                        && (!tr.was_playing
+                            || tr.prev_raw_ticks < 0
+                            || (raw_ticks - tr.prev_raw_ticks).abs() >= TICKS_PER_SEC)
+                    {
+                        // Non-`+1s` jump or start/resume with fresh timeline: clear phase lock until next clean `+1.000s` rollover
+                        tr.has_cal = false;
+                        tr.cal_trusted = false;
+                        tr.cal_anchor_inst = None;
+                        tr.paused_pos_sec = None;
                         tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
+                    } else if !is_playing && tr.was_playing {
+                        let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
+                        let _ = latch_smtc_pause_position(
+                            tr.has_cal,
+                            tr.cal_base_sec,
+                            tr.cal_anchor_inst,
+                            raw_sec,
+                            &mut tr.paused_pos_sec,
+                            &mut tr.cal_trusted,
+                            &mut tr.synthetic_timeline_id,
+                        );
+                    } else if !is_playing {
+                        let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
+                        let _ = resolve_paused_smtc_position(
+                            &mut tr.paused_pos_sec,
+                            &mut tr.has_cal,
+                            &mut tr.cal_trusted,
+                            &mut tr.cal_anchor_inst,
+                            &mut tr.synthetic_timeline_id,
+                            raw_sec,
+                        );
                     }
-                } else if is_playing
-                    && (!tr.was_playing
-                        || tr.prev_raw_ticks < 0
-                        || (raw_ticks - tr.prev_raw_ticks).abs() >= TICKS_PER_SEC)
-                {
-                    // Non-`+1s` jump or start/resume: clear phase lock until next clean `+1.000s` rollover
+                } else {
+                    let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
                     tr.has_cal = false;
                     tr.cal_trusted = false;
-                    tr.cal_anchor_inst = None;
-                    tr.paused_pos_sec = None;
-                    tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
-                } else if !is_playing && tr.was_playing {
-                    let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
-                    let _ = latch_smtc_pause_position(
-                        tr.has_cal,
-                        tr.cal_base_sec,
-                        tr.cal_anchor_inst,
-                        raw_sec,
-                        &mut tr.paused_pos_sec,
-                        &mut tr.cal_trusted,
-                        &mut tr.synthetic_timeline_id,
-                    );
-                } else if !is_playing {
-                    let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
-                    let _ = resolve_paused_smtc_position(
-                        &mut tr.paused_pos_sec,
-                        &mut tr.has_cal,
-                        &mut tr.cal_trusted,
-                        &mut tr.cal_anchor_inst,
-                        &mut tr.synthetic_timeline_id,
-                        raw_sec,
-                    );
+                    if is_playing {
+                        tr.paused_pos_sec = None;
+                    } else {
+                        let _ = resolve_paused_smtc_position(
+                            &mut tr.paused_pos_sec,
+                            &mut tr.has_cal,
+                            &mut tr.cal_trusted,
+                            &mut tr.cal_anchor_inst,
+                            &mut tr.synthetic_timeline_id,
+                            raw_sec,
+                        );
+                    }
                 }
-            } else {
-                let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
-                tr.has_cal = false;
-                tr.cal_trusted = false;
-                if is_playing {
-                    tr.paused_pos_sec = None;
-                } else {
-                    let _ = resolve_paused_smtc_position(
-                        &mut tr.paused_pos_sec,
-                        &mut tr.has_cal,
-                        &mut tr.cal_trusted,
-                        &mut tr.cal_anchor_inst,
-                        &mut tr.synthetic_timeline_id,
-                        raw_sec,
-                    );
+                tr.prev_raw_ticks = raw_ticks;
+                tr.was_playing = is_playing;
+                if tl_univ > 0 {
+                    tr.last_song_timeline_univ = tl_univ;
                 }
-            }
-            tr.prev_raw_ticks = raw_ticks;
-            tr.was_playing = is_playing;
-            if tl_univ > 0 {
-                tr.last_song_timeline_univ = tl_univ;
             }
         }
 
@@ -765,31 +1177,67 @@ mod win {
     }
 
     fn handle_playback_info_event(sess: &GlobalSystemMediaTransportControlsSession) {
+        let sender_ptr = session_identity_ptr(sess);
         let now_inst = Instant::now();
         let is_playing = sess
             .GetPlaybackInfo()
             .and_then(|info| info.PlaybackStatus())
             .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
             .unwrap_or(false);
+        let tl_snapshot = sess.GetTimelineProperties().ok().map(|tl| {
+            let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
+            let pos = tl.Position().map(|d| d.Duration).unwrap_or(0);
+            let tl_univ = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
+            let raw_sec = ((pos - start).max(0) as f64) / (TICKS_PER_SEC as f64);
+            (raw_sec, tl_univ)
+        });
 
         {
-            let mut tr = lock_tracker("handle_playback_info_event");
+            let mut tr_guard = lock_tracker("handle_playback_info_event");
+            let tr = &mut *tr_guard;
+            if tr.bound_raw_ptr == 0 || tr.bound_raw_ptr != sender_ptr {
+                return;
+            }
             if !is_playing && tr.was_playing {
                 if tr.has_cal {
                     if let Some(t0) = tr.cal_anchor_inst {
                         tr.paused_pos_sec = Some(tr.cal_base_sec + t0.elapsed().as_secs_f64());
                     }
+                } else if let Some((raw_sec, _)) = tl_snapshot {
+                    tr.paused_pos_sec = Some(raw_sec);
                 }
                 tr.cal_trusted = false;
+                tr.resume_stale_tl_univ = None;
                 tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
             } else if is_playing && !tr.was_playing {
-                if let Some(frozen) = tr.paused_pos_sec.take() {
-                    tr.cal_base_sec = frozen;
-                    tr.cal_anchor_inst = Some(now_inst);
-                    tr.has_cal = true;
-                    tr.cal_trusted = false;
+                let current_tl_univ = tl_snapshot
+                    .map(|(_, u)| u)
+                    .filter(|&u| u > 0)
+                    .unwrap_or(tr.last_song_timeline_univ);
+                if let (Some(frozen), Some((raw_sec, tl_u))) = (tr.paused_pos_sec, tl_snapshot) {
+                    if tl_u > 0
+                        && tl_u != tr.last_song_timeline_univ
+                        && (raw_sec - frozen).abs() > 2.2
+                    {
+                        tr.paused_pos_sec = Some(raw_sec);
+                    }
                 }
-                tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
+                let fallback_pos = tl_snapshot.map(|(sec, _)| sec).or_else(|| {
+                    (tr.prev_raw_ticks >= 0)
+                        .then_some((tr.prev_raw_ticks as f64) / (TICKS_PER_SEC as f64))
+                });
+                resume_smtc_from_pause(
+                    &mut tr.paused_pos_sec,
+                    &mut tr.has_cal,
+                    &mut tr.cal_trusted,
+                    &mut tr.cal_base_sec,
+                    &mut tr.cal_anchor_inst,
+                    &mut tr.resume_stale_tl_univ,
+                    &mut tr.synthetic_timeline_id,
+                    fallback_pos,
+                    current_tl_univ,
+                    now_inst,
+                );
             }
             tr.was_playing = is_playing;
         }
@@ -798,153 +1246,166 @@ mod win {
         crate::audio_viz::wake_registered_ui_window();
     }
 
-    fn pick_apple_session(
-        manager: &GlobalSystemMediaTransportControlsSessionManager,
-    ) -> Option<GlobalSystemMediaTransportControlsSession> {
-        if let Ok(sessions) = manager.GetSessions() {
-            let count = sessions.Size().unwrap_or(0);
-            for i in 0..count {
-                if let Ok(sess) = sessions.GetAt(i) {
-                    let app_id = sess
-                        .SourceAppUserModelId()
-                        .map(|h| h.to_string_lossy().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if is_apple_music_aumid(&app_id) {
-                        return Some(sess);
-                    }
-                }
-            }
-        }
-
-        if let Ok(curr) = manager.GetCurrentSession() {
-            let app_id = curr
-                .SourceAppUserModelId()
-                .map(|h| h.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if is_apple_music_aumid(&app_id) {
-                return Some(curr);
-            }
-        }
-
-        None
-    }
-
-    fn find_apple_music_session() -> Option<GlobalSystemMediaTransportControlsSession> {
-        ensure_com();
-
-        // 1. Obtain cached SessionManager (creating & subscribing once outside lock)
-        let mut manager_opt = lock_tracker("find_apple_music_session::read_mgr")
+    fn acquire_session_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+        let existing = lock_tracker("acquire_session_manager::read_mgr")
             .manager
             .clone();
-
-        if manager_opt.is_none() {
-            let req_op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
-            let fresh_mgr = await_winrt_op_timeout!(
-                req_op,
-                SMTC_METADATA_TIMEOUT_MS,
-                "SessionManager::RequestAsync"
-            )
-            .ok()?;
-            let sessions_tok = fresh_mgr
-                .SessionsChanged(&TypedEventHandler::<
-                    GlobalSystemMediaTransportControlsSessionManager,
-                    SessionsChangedEventArgs,
-                >::new(|_mgr, _args| {
-                    SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-                    SMTC_EVENT_SEQ.fetch_add(1, Ordering::Release);
-                    crate::audio_viz::wake_registered_ui_window();
-                    Ok(())
-                }))
-                .ok();
-            let mut duplicate_mgr: Option<(
+        if let Some(m) = existing {
+            return Some(m);
+        }
+        let req_op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
+        let fresh_mgr = await_winrt_op_timeout!(
+            req_op,
+            SMTC_METADATA_TIMEOUT_MS,
+            "SessionManager::RequestAsync"
+        )
+        .ok()?;
+        let sessions_tok = fresh_mgr
+            .SessionsChanged(&TypedEventHandler::<
                 GlobalSystemMediaTransportControlsSessionManager,
-                Option<i64>,
-            )> = None;
-            let chosen_mgr = {
-                let mut tr = lock_tracker("find_apple_music_session::store_mgr");
-                if let Some(existing) = tr.manager.clone() {
-                    duplicate_mgr = Some((fresh_mgr, sessions_tok));
-                    existing
-                } else {
-                    tr.manager = Some(fresh_mgr.clone());
-                    tr.sessions_token = sessions_tok;
-                    fresh_mgr
-                }
-            };
-            // Drop/unsubscribe any beaten concurrent manager strictly OUTSIDE `SMTC_TRACKER`.
-            if let Some((dup_mgr, dup_tok)) = duplicate_mgr {
-                if let Some(tok) = dup_tok {
-                    let _ = dup_mgr.RemoveSessionsChanged(tok);
-                }
-                drop(dup_mgr);
+                SessionsChangedEventArgs,
+            >::new(|_mgr, _args| {
+                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
+                SMTC_EVENT_SEQ.fetch_add(1, Ordering::Release);
+                crate::audio_viz::wake_registered_ui_window();
+                Ok(())
+            }))
+            .ok();
+        let curr_tok = fresh_mgr
+            .CurrentSessionChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(|_mgr, _args| {
+                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
+                SMTC_EVENT_SEQ.fetch_add(1, Ordering::Release);
+                crate::audio_viz::wake_registered_ui_window();
+                Ok(())
+            }))
+            .ok();
+        let mut duplicate_mgr: Option<(
+            GlobalSystemMediaTransportControlsSessionManager,
+            Option<i64>,
+            Option<i64>,
+        )> = None;
+        let chosen_mgr = {
+            let mut tr = lock_tracker("acquire_session_manager::store_mgr");
+            if let Some(existing) = tr.manager.clone() {
+                duplicate_mgr = Some((fresh_mgr, sessions_tok, curr_tok));
+                existing
+            } else {
+                tr.manager = Some(fresh_mgr.clone());
+                tr.sessions_token = sessions_tok;
+                tr.current_session_token = curr_tok;
+                fresh_mgr
             }
-            manager_opt = Some(chosen_mgr);
+        };
+        if let Some((dup_mgr, dup_st, dup_ct)) = duplicate_mgr {
+            unsubscribe_manager_events(dup_mgr, dup_st, dup_ct);
+        }
+        Some(chosen_mgr)
+    }
+
+    fn pick_smtc_session(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+        filter: SmtcSessionFilter,
+        bound_ptr: usize,
+        bound_aumid_lower: &str,
+    ) -> Result<Option<GlobalSystemMediaTransportControlsSession>, ()> {
+        let sessions = manager.GetSessions().map_err(|_| ())?;
+        let curr_opt = manager.GetCurrentSession().ok();
+        let curr_ptr = curr_opt.as_ref().map(session_identity_ptr).unwrap_or(0);
+        let curr_aumid = curr_opt
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|h| h.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let mut list: Vec<(GlobalSystemMediaTransportControlsSession, String, SmtcSessionPlayState, bool, bool)> =
+            Vec::new();
+        let count = sessions.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(sess) = sessions.GetAt(i) {
+                let app_id = sess
+                    .SourceAppUserModelId()
+                    .map(|h| h.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let id_ptr = session_identity_ptr(&sess);
+                let is_curr = (curr_ptr != 0 && id_ptr == curr_ptr)
+                    || (!curr_aumid.is_empty() && app_id == curr_aumid && curr_ptr == 0);
+                let is_bound = (bound_ptr != 0 && id_ptr == bound_ptr)
+                    || (!bound_aumid_lower.is_empty() && app_id == bound_aumid_lower && bound_ptr == 0);
+                let play_state = classify_session_play_state(&sess);
+                list.push((sess, app_id, play_state, is_curr, is_bound));
+            }
+        }
+        // Include `GetCurrentSession()` if it wasn't returned in `GetSessions()`.
+        if let Some(curr) = curr_opt {
+            let already = list
+                .iter()
+                .any(|(s, _, _, is_curr, _)| *is_curr || session_identity_ptr(s) == curr_ptr);
+            if !already {
+                let is_bound = bound_ptr != 0 && curr_ptr == bound_ptr;
+                let play_state = classify_session_play_state(&curr);
+                list.push((curr, curr_aumid, play_state, true, is_bound));
+            }
         }
 
-        let manager = manager_opt?;
-        let sess_opt = match manager.GetSessions() {
-            Ok(_) => pick_apple_session(&manager),
-            Err(_) => {
-                // Manager RPC invalidated (e.g. Explorer/SMTC service restarted): swap cached COM
-                // proxies out under lock and release/unsubscribe strictly OUTSIDE `SMTC_TRACKER`.
-                let (old_mgr, old_mgr_tok, old_unbind) = {
-                    let mut tr = lock_tracker("find_apple_music_session::invalidate_mgr");
-                    let m = tr.manager.take();
-                    let mt = tr.sessions_token.take();
-                    let old_s = tr.bound_session.take();
-                    let tl_t = tr.tl_token.take();
-                    let pb_t = tr.pb_token.take();
-                    let mp_t = tr.mp_token.take();
-                    tr.bound_raw_ptr = 0;
-                    (m, mt, old_s.map(|s| (s, tl_t, pb_t, mp_t)))
-                };
-                if let Some((old_s, tl_t, pb_t, mp_t)) = old_unbind {
-                    unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
-                }
-                if let Some(m) = old_mgr {
-                    if let Some(tok) = old_mgr_tok {
-                        let _ = m.RemoveSessionsChanged(tok);
-                    }
-                    drop(m);
-                }
-                return None;
+        let candidates: Vec<SmtcSessionCandidate<'_>> = list
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, app_id, play_state, is_curr, is_bound))| SmtcSessionCandidate {
+                idx,
+                app_id_lower: app_id.as_str(),
+                play_state: *play_state,
+                is_current: *is_curr,
+                is_bound: *is_bound,
+            })
+            .collect();
+
+        Ok(select_best_smtc_session_index(&candidates, filter).map(|i| list.swap_remove(i).0))
+    }
+
+    fn find_smtc_session(
+        filter: SmtcSessionFilter,
+    ) -> Option<GlobalSystemMediaTransportControlsSession> {
+        ensure_com();
+
+        let (bound_ptr, bound_aumid_lower) = {
+            let tr = lock_tracker("find_smtc_session::read_bound");
+            (tr.bound_raw_ptr, tr.bound_aumid_lower.clone())
+        };
+
+        // 1. Obtain cached SessionManager and pick best matching session (with 1-shot re-acquire
+        //    if the cached SessionManager RPC became invalid, e.g. Explorer / NPSMSvc restart).
+        let manager = acquire_session_manager()?;
+        let sess_opt = match pick_smtc_session(&manager, filter, bound_ptr, &bound_aumid_lower) {
+            Ok(s) => s,
+            Err(()) => {
+                invalidate_manager_and_session();
+                let fresh = acquire_session_manager()?;
+                pick_smtc_session(&fresh, filter, 0, "").ok()?
             }
         };
 
         let Some(sess) = sess_opt else {
-            let prev_unbind = {
-                let mut tr = lock_tracker("find_apple_music_session::clear_missing");
-                tr.bound_raw_ptr = 0;
-                tr.has_cal = false;
-                tr.cal_trusted = false;
-                tr.cached_title.clear();
-                tr.cached_artist.clear();
-                tr.cached_album.clear();
-                tr.cached_thumb = None;
-                tr.last_media_fetch = None;
-                let old_s = tr.bound_session.take();
-                let tl_t = tr.tl_token.take();
-                let pb_t = tr.pb_token.take();
-                let mp_t = tr.mp_token.take();
-                old_s.map(|s| (s, tl_t, pb_t, mp_t))
-            };
-            lock_thumb_cache("find_apple_music_session::clear_thumb").clear();
-            if let Some((old_s, tl_t, pb_t, mp_t)) = prev_unbind {
-                unsubscribe_session_events(old_s, tl_t, pb_t, mp_t);
-            }
+            invalidate_bound_session_only();
             return None;
         };
 
-        // 2. Subscribe WinRT timeline/playback/media listeners if session instance changed
-        let raw_ptr = sess.as_raw() as usize;
+        // 2. Subscribe WinRT timeline/playback/media listeners if COM session identity changed
+        let raw_ptr = session_identity_ptr(&sess);
+        let sess_aumid_lower = sess
+            .SourceAppUserModelId()
+            .map(|h| h.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
         let already_bound = {
-            let tr = lock_tracker("find_apple_music_session::check_bound");
+            let tr = lock_tracker("find_smtc_session::check_bound");
             tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some()
         };
 
         if !already_bound {
             let old_unbind = {
-                let mut tr = lock_tracker("find_apple_music_session::take_old");
+                let mut tr = lock_tracker("find_smtc_session::take_old");
                 if tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some() {
                     return Some(sess);
                 }
@@ -953,6 +1414,7 @@ mod win {
                 let pb_t = tr.pb_token.take();
                 let mp_t = tr.mp_token.take();
                 tr.bound_raw_ptr = 0;
+                tr.bound_aumid_lower.clear();
                 old_s.map(|s| (s, tl_t, pb_t, mp_t))
             };
             if let Some((old_s, tl_t, pb_t, mp_t)) = old_unbind {
@@ -985,7 +1447,17 @@ mod win {
                 .MediaPropertiesChanged(&TypedEventHandler::<
                     GlobalSystemMediaTransportControlsSession,
                     MediaPropertiesChangedEventArgs,
-                >::new(|_sender, _args| {
+                >::new(|sender, _args| {
+                    if let Some(s) = sender.as_ref() {
+                        let sp = session_identity_ptr(s);
+                        let is_bound = {
+                            let tr = lock_tracker("media_properties_changed::check");
+                            tr.bound_raw_ptr != 0 && tr.bound_raw_ptr == sp
+                        };
+                        if !is_bound {
+                            return Ok(());
+                        }
+                    }
                     SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
                     SMTC_EVENT_SEQ.fetch_add(1, Ordering::Release);
                     crate::audio_viz::wake_registered_ui_window();
@@ -1002,7 +1474,7 @@ mod win {
             )> = None;
             let mut installed = false;
             {
-                let mut tr = lock_tracker("find_apple_music_session::store_bound");
+                let mut tr = lock_tracker("find_smtc_session::store_bound");
                 if tr.bound_raw_ptr == raw_ptr && tr.bound_session.is_some() {
                     // Concurrent caller already bound this exact session: release our duplicate
                     // tokens cleanly outside the lock so we never leak event subscriptions.
@@ -1016,16 +1488,8 @@ mod win {
                         displaced_unbind = Some((ps, prev_tl, prev_pb, prev_mp));
                     }
                     tr.bound_raw_ptr = raw_ptr;
-                    tr.cached_title.clear();
-                    tr.cached_artist.clear();
-                    tr.cached_album.clear();
-                    tr.cached_thumb = None;
-                    tr.last_media_fetch = None;
-                    tr.prev_raw_ticks = -1;
-                    tr.has_cal = false;
-                    tr.cal_trusted = false;
-                    tr.cal_anchor_inst = None;
-                    tr.paused_pos_sec = None;
+                    tr.bound_aumid_lower = sess_aumid_lower;
+                    tr.reset_session_state();
                     installed = true;
                 }
             }
@@ -1037,7 +1501,7 @@ mod win {
             }
             if installed {
                 SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-                lock_thumb_cache("find_apple_music_session::reset_thumb").clear();
+                lock_thumb_cache("find_smtc_session::reset_thumb").clear();
             }
         }
 
@@ -1077,7 +1541,11 @@ mod win {
     }
 
     pub fn get_smtc_state() -> SmtcState {
-        let Some(session) = find_apple_music_session() else {
+        get_smtc_state_for(SmtcSessionFilter::AppleMusicOnly)
+    }
+
+    pub fn get_smtc_state_for(filter: SmtcSessionFilter) -> SmtcState {
+        let Some(session) = find_smtc_session(filter) else {
             return SmtcState {
                 status: "Stopped".to_string(),
                 sampled_at: Some(Instant::now()),
@@ -1090,16 +1558,18 @@ mod win {
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
 
-        let status = match session.GetPlaybackInfo() {
+        let (status, pb_info_ok) = match session.GetPlaybackInfo() {
             Ok(info) => match info.PlaybackStatus() {
-                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) => "Playing",
-                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused) => "Paused",
-                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped) => "Stopped",
-                _ => "Unknown",
+                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) => ("Playing", true),
+                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused) => ("Paused", true),
+                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped) => ("Stopped", true),
+                Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing)
+                | Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened) => ("Paused", true),
+                _ => ("Unknown", false),
             },
-            Err(_) => "Unknown",
-        }
-        .to_string();
+            Err(_) => ("Unknown", false),
+        };
+        let status = status.to_string();
 
         // Refresh MediaProperties immediately on `MediaPropertiesChanged`, empty cache,
         // 250ms retry while awaiting a delayed fresh thumbnail, or 2.0s watchdog (`#7` `0x404ca5`).
@@ -1177,7 +1647,7 @@ mod win {
         };
 
         let sampled_now = Instant::now();
-        let (position_sec, duration_sec, timeline_updated_univ, position_is_calibrated) =
+        let (position_sec, duration_sec, timeline_updated_univ, position_is_calibrated, tl_ok) =
             match session.GetTimelineProperties() {
                 Ok(tl) => {
                     let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
@@ -1207,6 +1677,7 @@ mod win {
                             tr.cal_trusted = false;
                             tr.cal_anchor_inst = None;
                             tr.paused_pos_sec = None;
+                            tr.resume_stale_tl_univ = None;
                             tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
                         }
 
@@ -1222,6 +1693,7 @@ mod win {
                             }
                             let raw_sec = (raw_ticks as f64) / (TICKS_PER_SEC as f64);
                             if !is_playing {
+                                tr.resume_stale_tl_univ = None;
                                 if tr.paused_pos_sec.is_none() && tr.was_playing && tr.has_cal {
                                     let _ = latch_smtc_pause_position(
                                         tr.has_cal,
@@ -1251,50 +1723,31 @@ mod win {
                                     out_cal = !is_whole_second;
                                 }
                             } else {
-                                tr.paused_pos_sec = None;
-                                let mut cal_fresh = tr.has_cal
-                                    && tr.cal_trusted
-                                    && tr.cal_anchor_inst.is_some();
-                                if cal_fresh {
-                                    let cand_cal = tr.cal_base_sec
-                                        + tr.cal_anchor_inst
-                                            .map(|t0| t0.elapsed().as_secs_f64())
-                                            .unwrap_or(0.0);
-                                    // Invalidate calibration only if a newly updated `tl_univ` diverges >2.2s
-                                    if tl_univ != 0
-                                        && tr.prev_raw_ticks != raw_ticks
-                                        && (cand_cal - raw_sec).abs() > 2.2
-                                    {
-                                        tr.has_cal = false;
-                                        tr.cal_trusted = false;
-                                        tr.cal_anchor_inst = None;
-                                        cal_fresh = false;
-                                    } else {
-                                        out_pos = cand_cal;
-                                    }
-                                }
-
-                                if cal_fresh {
-                                    out_univ = tr.synthetic_timeline_id;
-                                    out_cal = tr.cal_trusted;
-                                } else {
-                                    if tl_univ > 100_000_000_000_000_000 {
-                                        let unix_100ns = (std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_nanos()
-                                            / 100)
-                                            as i64;
-                                        let now_univ = unix_100ns + 116_444_736_000_000_000i64;
-                                        let elapsed_sec = ((now_univ - tl_univ).max(0) as f64)
-                                            / (TICKS_PER_SEC as f64);
-                                        if elapsed_sec < 1800.0 {
-                                            out_pos += elapsed_sec;
-                                        }
-                                    }
-                                    out_univ = tl_univ;
-                                    out_cal = !is_whole_second;
-                                }
+                                let unix_100ns = (std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_nanos()
+                                    / 100)
+                                    as i64;
+                                let now_univ = unix_100ns + 116_444_736_000_000_000i64;
+                                let (p, u, c) = resolve_playing_smtc_position(
+                                    &mut tr.has_cal,
+                                    &mut tr.cal_trusted,
+                                    &mut tr.cal_base_sec,
+                                    &mut tr.cal_anchor_inst,
+                                    &mut tr.paused_pos_sec,
+                                    &mut tr.resume_stale_tl_univ,
+                                    &mut tr.synthetic_timeline_id,
+                                    tr.was_playing,
+                                    tr.prev_raw_ticks,
+                                    raw_ticks,
+                                    tl_univ,
+                                    sampled_now,
+                                    now_univ,
+                                );
+                                out_pos = p;
+                                out_univ = u;
+                                out_cal = c;
                             }
                             tr.was_playing = is_playing;
                             tr.prev_raw_ticks = raw_ticks;
@@ -1304,10 +1757,33 @@ mod win {
                     if dur > 0.0 && out_pos > dur {
                         out_pos = dur;
                     }
-                    (out_pos.max(0.0), dur, out_univ, out_cal)
+                    (out_pos.max(0.0), dur, out_univ, out_cal, true)
                 }
-                Err(_) => (0.0, 0.0, 0, false),
+                Err(_) => (0.0, 0.0, 0, false, false),
             };
+
+        // Self-heal dead/zombie sessions (e.g. player crashed or NPSMSvc restarted) instead of
+        // remaining permanently stuck on stale cached ghost metadata.
+        if !pb_info_ok && !tl_ok {
+            let errs = {
+                let mut tr = lock_tracker("get_smtc_state::rpc_err");
+                tr.consecutive_rpc_errors = tr.consecutive_rpc_errors.saturating_add(1);
+                tr.consecutive_rpc_errors
+            };
+            if errs >= 4 {
+                invalidate_manager_and_session();
+            } else if errs >= 2 {
+                invalidate_bound_session_only();
+            }
+            return SmtcState {
+                status: "Stopped".to_string(),
+                sampled_at: Some(sampled_now),
+                ..SmtcState::default()
+            };
+        } else {
+            let mut tr = lock_tracker("get_smtc_state::rpc_ok");
+            tr.consecutive_rpc_errors = 0;
+        }
 
         let active = !title.is_empty() || status == "Playing" || status == "Paused";
 
@@ -1334,6 +1810,14 @@ mod win {
     }
 
     pub fn control_playback(action: &str, seek_sec: Option<f64>) -> Result<(), String> {
+        control_playback_for(SmtcSessionFilter::AppleMusicOnly, action, seek_sec)
+    }
+
+    pub fn control_playback_for(
+        filter: SmtcSessionFilter,
+        action: &str,
+        seek_sec: Option<f64>,
+    ) -> Result<(), String> {
         if action == "seek" {
             if let Some(v) = seek_sec {
                 if !v.is_finite() {
@@ -1341,8 +1825,14 @@ mod win {
                 }
             }
         }
-        let session = find_apple_music_session()
-            .ok_or_else(|| "当前没有运行中的官方 Apple Music 媒体会话".to_string())?;
+        let session = find_smtc_session(filter).ok_or_else(|| match filter {
+            SmtcSessionFilter::AppleMusicOnly => {
+                "当前没有运行中的官方 Apple Music 媒体会话".to_string()
+            }
+            SmtcSessionFilter::AnyExternal => {
+                "当前没有运行中的外部媒体播放会话".to_string()
+            }
+        })?;
 
         match action {
             "toggle" => {
@@ -1392,6 +1882,7 @@ mod win {
                     tr.has_cal = true;
                     tr.cal_trusted = false;
                     tr.paused_pos_sec = (!tr.was_playing).then_some(secs);
+                    tr.resume_stale_tl_univ = None;
                     tr.synthetic_timeline_id = tr.synthetic_timeline_id.wrapping_add(1);
                 }
                 let op = session
@@ -1953,7 +2444,7 @@ mod win {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(p) = guard.as_mut() {
                     if p.enabled {
-                        let _ = p.controls.SetPlaybackStatus(MediaPlaybackStatus::Stopped);
+                        let _ = p.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
                         if let Ok(updater) = p.controls.DisplayUpdater() {
                             let _ = updater.ClearAll();
                             let _ = updater.Update();
@@ -1998,6 +2489,10 @@ mod win {
     use super::*;
 
     pub fn get_smtc_state() -> SmtcState {
+        get_smtc_state_for(SmtcSessionFilter::AppleMusicOnly)
+    }
+
+    pub fn get_smtc_state_for(_filter: SmtcSessionFilter) -> SmtcState {
         SmtcState {
             status: "Stopped".to_string(),
             sampled_at: Some(Instant::now()),
@@ -2008,6 +2503,16 @@ mod win {
     pub fn control_playback(_action: &str, _seek_sec: Option<f64>) -> Result<(), String> {
         Err("仅支持 Windows 平台".to_string())
     }
+
+    pub fn control_playback_for(
+        _filter: SmtcSessionFilter,
+        _action: &str,
+        _seek_sec: Option<f64>,
+    ) -> Result<(), String> {
+        Err("仅支持 Windows 平台".to_string())
+    }
+
+    pub fn reset_consumer_session() {}
 
     pub fn minimize_official_am() -> Result<u32, String> {
         Ok(0)
@@ -2035,8 +2540,9 @@ mod win {
 }
 
 pub use win::{
-    control_playback, disable_publisher, drain_published_commands, enqueue_published_command,
-    get_smtc_state, init_publisher, minimize_official_am, set_publisher_thumbnail_bytes,
+    control_playback, control_playback_for, disable_publisher, drain_published_commands,
+    enqueue_published_command, get_smtc_state, get_smtc_state_for, init_publisher,
+    minimize_official_am, reset_consumer_session, set_publisher_thumbnail_bytes,
     shutdown_publisher, sync_publisher_state,
 };
 
@@ -2239,5 +2745,229 @@ mod tests {
         enqueue_published_command(SmtcPublishedCommand::Next);
         let drained = drain_published_commands();
         assert!(drained.contains(&SmtcPublishedCommand::Next));
+    }
+
+    #[test]
+    fn smtc_resume_after_30s_pause_with_stale_timeline_never_jumps_and_recalibrates_on_fresh_update() {
+        const TICKS: i64 = 10_000_000;
+        let pre_pause_univ: i64 = 133_800_000_000_000_000;
+        let pause_dur_ticks: i64 = 30 * TICKS;
+
+        let mut has_cal = true;
+        let mut cal_trusted = true;
+        let mut cal_base_sec = 42.15;
+        let mut cal_anchor_inst = Some(Instant::now() - Duration::from_millis(350));
+        let mut paused_pos_sec: Option<f64> = None;
+        let mut resume_stale_tl_univ: Option<i64> = None;
+        let mut synth_id: i64 = 1_000_000;
+
+        // 1. Pause at ~42.5s (with pre-pause timeline timestamp `pre_pause_univ` at raw 42s).
+        let frozen = latch_smtc_pause_position(
+            has_cal,
+            cal_base_sec,
+            cal_anchor_inst,
+            42.0,
+            &mut paused_pos_sec,
+            &mut cal_trusted,
+            &mut synth_id,
+        );
+        assert!((frozen - 42.5).abs() < 0.35, "frozen={frozen}");
+        assert!(!cal_trusted);
+
+        // 2. Resume after a 30-second pause while Windows SMTC still holds stale `pre_pause_univ`.
+        let t_resume = Instant::now();
+        resume_smtc_from_pause(
+            &mut paused_pos_sec,
+            &mut has_cal,
+            &mut cal_trusted,
+            &mut cal_base_sec,
+            &mut cal_anchor_inst,
+            &mut resume_stale_tl_univ,
+            &mut synth_id,
+            Some(42.0),
+            pre_pause_univ,
+            t_resume,
+        );
+        assert!(has_cal);
+        assert!(cal_trusted, "resume must keep cal_trusted=true while tl_univ is stale");
+        assert_eq!(resume_stale_tl_univ, Some(pre_pause_univ));
+
+        // 3. Poll 200ms after resume with stale `tl_univ == pre_pause_univ` (30.2s old!).
+        //    MUST anchor at `frozen + 0.2s` (~42.7s), NEVER jumping +30s to ~72.2s!
+        let t_poll_stale = t_resume + Duration::from_millis(200);
+        let now_univ_stale = pre_pause_univ + pause_dur_ticks + 2_000_000;
+        let (pos1, univ1, cal1) = resolve_playing_smtc_position(
+            &mut has_cal,
+            &mut cal_trusted,
+            &mut cal_base_sec,
+            &mut cal_anchor_inst,
+            &mut paused_pos_sec,
+            &mut resume_stale_tl_univ,
+            &mut synth_id,
+            true,
+            42 * TICKS,
+            42 * TICKS,
+            pre_pause_univ,
+            t_poll_stale,
+            now_univ_stale,
+        );
+        assert!(
+            (pos1 - (frozen + 0.2)).abs() < 0.02,
+            "stale post-pause poll must stay at frozen+0.2s (~{:.2}s), got {pos1:.2}s",
+            frozen + 0.2
+        );
+        assert_eq!(univ1, synth_id);
+        assert!(cal1);
+        assert_eq!(resume_stale_tl_univ, Some(pre_pause_univ));
+
+        // 4. Even if calibration were absent (`has_cal = false`), stale `resume_stale_tl_univ`
+        //    MUST STILL block `out_pos += (now_univ - tl_univ)` extrapolation!
+        let mut no_cal = false;
+        let mut no_trust = false;
+        let mut no_base = 0.0;
+        let mut no_anchor = None;
+        let mut no_paused = None;
+        let mut stale_guard = Some(pre_pause_univ);
+        let mut synth2 = 2_000_000;
+        let (pos_fallback, _, _) = resolve_playing_smtc_position(
+            &mut no_cal,
+            &mut no_trust,
+            &mut no_base,
+            &mut no_anchor,
+            &mut no_paused,
+            &mut stale_guard,
+            &mut synth2,
+            true,
+            42 * TICKS,
+            42 * TICKS,
+            pre_pause_univ,
+            t_poll_stale,
+            now_univ_stale,
+        );
+        assert!(
+            (pos_fallback - 42.0).abs() < 1e-6,
+            "stale tl_univ must NEVER add 30s pause elapsed even without cal_trusted, got {pos_fallback:.2}s"
+        );
+
+        // 5. Once a genuinely FRESH TimelineProperties arrives (`fresh_univ != pre_pause_univ`),
+        //    `resume_stale_tl_univ` clears and playback recalibrates cleanly.
+        let fresh_univ = pre_pause_univ + pause_dur_ticks + 6_000_000; // +30.6s
+        let t_poll_fresh = t_resume + Duration::from_millis(700);
+        let now_univ_fresh = fresh_univ + 1_000_000; // 0.1s after fresh_univ
+        let fresh_raw_ticks = 43 * TICKS + 3_500_000; // 43.35s sub-second timeline
+        let (pos2, univ2, cal2) = resolve_playing_smtc_position(
+            &mut has_cal,
+            &mut cal_trusted,
+            &mut cal_base_sec,
+            &mut cal_anchor_inst,
+            &mut paused_pos_sec,
+            &mut resume_stale_tl_univ,
+            &mut synth_id,
+            true,
+            42 * TICKS,
+            fresh_raw_ticks,
+            fresh_univ,
+            t_poll_fresh,
+            now_univ_fresh,
+        );
+        assert!(resume_stale_tl_univ.is_none(), "fresh tl_univ must clear stale guard");
+        assert!(
+            (pos2 - 43.45).abs() < 0.02,
+            "fresh sub-second timeline must recalibrate cleanly to ~43.45s, got {pos2:.2}s"
+        );
+        assert_eq!(univ2, fresh_univ);
+        assert!(cal2);
+    }
+
+    #[test]
+    fn external_smtc_session_ranking_picks_playing_non_self_and_respects_filter() {
+        assert!(is_self_aumid("am-light.exe"));
+        assert!(is_self_aumid("amlight"));
+        assert!(is_self_aumid("am_light_custom"));
+        assert!(!is_self_aumid("spotify.exe"));
+
+        // Scenario 1: AM-Light self Playing (current), paused Chrome at index 0, Playing Spotify at index 2.
+        let cands = vec![
+            SmtcSessionCandidate {
+                idx: 0,
+                app_id_lower: "chrome.exe",
+                play_state: SmtcSessionPlayState::Paused,
+                is_current: false,
+                is_bound: true,
+            },
+            SmtcSessionCandidate {
+                idx: 1,
+                app_id_lower: "am-light.exe",
+                play_state: SmtcSessionPlayState::Playing,
+                is_current: true,
+                is_bound: false,
+            },
+            SmtcSessionCandidate {
+                idx: 2,
+                app_id_lower: "spotify.exe",
+                play_state: SmtcSessionPlayState::Playing,
+                is_current: false,
+                is_bound: false,
+            },
+        ];
+        assert_eq!(
+            select_best_smtc_session_index(&cands, SmtcSessionFilter::AnyExternal),
+            Some(2),
+            "AnyExternal must ignore self and pick actively Playing Spotify over paused Chrome"
+        );
+        assert_eq!(
+            select_best_smtc_session_index(&cands, SmtcSessionFilter::AppleMusicOnly),
+            None,
+            "AppleMusicOnly must ignore Chrome and Spotify"
+        );
+
+        // Scenario 2: Multiple paused external players — keep already-bound session to avoid ping-pong.
+        let paused_cands = vec![
+            SmtcSessionCandidate {
+                idx: 0,
+                app_id_lower: "cloudmusic.exe",
+                play_state: SmtcSessionPlayState::Paused,
+                is_current: false,
+                is_bound: false,
+            },
+            SmtcSessionCandidate {
+                idx: 1,
+                app_id_lower: "qqmusic.exe",
+                play_state: SmtcSessionPlayState::Paused,
+                is_current: false,
+                is_bound: true,
+            },
+        ];
+        assert_eq!(
+            select_best_smtc_session_index(&paused_cands, SmtcSessionFilter::AnyExternal),
+            Some(1),
+            "AnyExternal must stay on already-bound paused player when none is current or playing"
+        );
+
+        // Scenario 3: Paused Apple Music vs Playing foobar2000 — AnyExternal picks foobar2000, AppleMusicOnly picks Apple Music.
+        let mixed = vec![
+            SmtcSessionCandidate {
+                idx: 0,
+                app_id_lower: "appleinc.applemusicwin_nzyj5cx40ttqa!app",
+                play_state: SmtcSessionPlayState::Paused,
+                is_current: true,
+                is_bound: false,
+            },
+            SmtcSessionCandidate {
+                idx: 1,
+                app_id_lower: "foobar2000.exe",
+                play_state: SmtcSessionPlayState::Playing,
+                is_current: false,
+                is_bound: false,
+            },
+        ];
+        assert_eq!(
+            select_best_smtc_session_index(&mixed, SmtcSessionFilter::AnyExternal),
+            Some(1)
+        );
+        assert_eq!(
+            select_best_smtc_session_index(&mixed, SmtcSessionFilter::AppleMusicOnly),
+            Some(0)
+        );
     }
 }

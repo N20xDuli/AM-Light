@@ -5397,29 +5397,17 @@ lo48.m3u8\n";
         ui.execute_action(UiAction::ClearPageCache);
         assert!(ui.on_key_down(0x74 /* VK_F5 */));
 
-        // Settings page must disable Liquid Glass completely while Home & Lyrics overlay retain it
+        // Settings page now runs live dynamic Liquid Glass (while keeping reduce_transparency / liquid_glass_enabled switches authoritative)
         assert!(!ui.glass_off(), "Home page must have Liquid Glass ON by default");
         ui.route = PageRoute::Settings;
         ui.show_lyrics_overlay = false;
-        assert!(ui.glass_off(), "Settings page must force Liquid Glass OFF for pure iPadOS matte perf");
+        assert!(!ui.glass_off(), "Settings page must keep dynamic Liquid Glass ON by default");
+        ui.settings.liquid_glass_enabled = false;
+        assert!(ui.glass_off(), "Disabling liquid_glass_enabled must turn glass_off ON in Settings");
+        ui.settings.liquid_glass_enabled = true;
         ui.show_lyrics_overlay = true;
         assert!(!ui.glass_off(), "Lyrics overlay opened from Settings must keep Liquid Glass ON");
         ui.show_lyrics_overlay = false;
-
-        let app_ui_src = std::fs::read_to_string("src/app_ui.rs").expect("read src/app_ui.rs");
-        let sp_start = app_ui_src
-            .find("fn draw_settings_page(")
-            .expect("draw_settings_page");
-        let sp_rest = &app_ui_src[sp_start + 20..];
-        let sp_end = sp_rest
-            .find("\n    fn ")
-            .map(|o| sp_start + 20 + o)
-            .unwrap_or(app_ui_src.len());
-        let settings_fn_src = &app_ui_src[sp_start..sp_end];
-        assert!(
-            !settings_fn_src.contains("draw_liquid_glass"),
-            "draw_settings_page must contain ZERO draw_liquid_glass calls"
-        );
 
         ui.route = PageRoute::Home;
         ui.show_lyrics_overlay = false;
@@ -6214,16 +6202,16 @@ lo48.m3u8\n";
         assert!(p2.exists(), "qa2_2_home_200hidpi.png must be written");
 
         // ====================================================================
-        // SHOT 3: New iPadOS Grouped Settings Page (ZERO Liquid Glass!)
+        // SHOT 3: iPadOS Grouped Settings Page (Live Dynamic Liquid Glass ON!)
         // ====================================================================
         ui.execute_action(UiAction::Navigate(PageRoute::Settings));
         ui.show_lyrics_overlay = false;
         ui.scroll_y = 0.0;
         ui.scroll_target_y = 0.0;
         ui.banner_text = None;
-        assert!(ui.glass_off(), "Settings must run with glass_off == true");
-        bench_30("Settings (iPadOS matte, 100% DPI 1400x880)", &mut ui, &mut r100);
-        bench_30("Settings (iPadOS matte, 200% HiDPI 2800x1760)", &mut ui, &mut r200);
+        assert!(!ui.glass_off(), "Settings must run with live dynamic Liquid Glass ON");
+        bench_30("Settings (Live Liquid Glass, 100% DPI 1400x880)", &mut ui, &mut r100);
+        bench_30("Settings (Live Liquid Glass, 200% HiDPI 2800x1760)", &mut ui, &mut r200);
         let p3 = out_dir.join("qa2_3_settings_ipados.png");
         r100.pending_capture_path = Some(p3.clone());
         ui.step_and_render_ex(&mut r100, 1.0 / 60.0, true);
@@ -7040,9 +7028,10 @@ lo48.m3u8\n";
         assert_eq!(st_fallback.glass_push_layers, 0, "fallback popover must also use ID2D1ImageBrush (0 PushLayers)");
         assert!(st_fallback.glass_snapshot_flushes >= 1, "fallback popover must perform local capture flush");
         ui.show_more_popover = false;
-        // Confirm batch pool & cached snapshot remain intact after fallback
-        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
-        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        // Animated close: popover droplet keeps animating smoothly for several frames, then settles to 0 flushes/blurs!
+        for _ in 0..32 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
         let st_after_fb = renderer.frame_stats();
         assert_eq!(st_after_fb.glass_effect_rebinds, 0, "fallback must not corrupt batch pool slots");
         assert_eq!(st_after_fb.glass_snapshot_flushes, 0);
@@ -15161,7 +15150,10 @@ avc_1080.m3u8
                     track: vp_am_tr,
                     anchor: RectF::new(400.0, 220.0, 28.0, 28.0),
                 });
-                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                // Step context menu droplet open animation so menu items reveal cleanly
+                for _ in 0..24 {
+                    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                }
                 assert!(
                     ui.hit_regions.iter().any(|h| matches!(
                         &h.action,
@@ -15733,25 +15725,28 @@ avc_1080.m3u8
     }
 
     #[test]
-    fn test_v0217_release_metadata_tray_tooltip_and_app_defaults() {
+    fn test_v030_release_metadata_tray_tooltip_and_app_defaults() {
         use am_light_lib::app_ui::{AppSettings, CloseWindowAction, APP_VERSION};
         use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
         use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-        assert_eq!(APP_VERSION, "0.2.17");
-        assert!(is_newer_version("0.2.16", "v0.2.17"));
-        assert!(!is_newer_version("0.2.17", "v0.2.17"));
+        assert_eq!(APP_VERSION, "0.3.0");
+        assert!(is_newer_version("0.2.17", "v0.3.0"));
+        assert!(!is_newer_version("0.3.0", "v0.3.0"));
 
-        let notes = embedded_changelog_summary("0.2.17");
+        let notes = embedded_changelog_summary("0.3.0");
         assert!(notes.contains("新增内容"));
         assert!(notes.contains("Bug 修复"));
-        assert!(notes.contains("界面无响应诊断"));
-        assert!(notes.contains("超时保护"));
-        assert!(notes.contains("横幅提醒"));
-        assert!(notes.contains("未播放歌曲时点击下一首或上一首"));
-        assert!(notes.contains("持续转圈加载"));
-        assert!(notes.contains("本地/NAS 离线文件"));
-        assert!(notes.contains("退出卡住"));
+        assert!(notes.contains("其他改动"));
+        assert!(notes.contains("本地音乐"));
+        assert!(notes.contains("QQ 音乐扫码登录"));
+        assert!(notes.contains("繁体歌词自动隐藏翻译"));
+        assert!(notes.contains("拖动进度条"));
+        assert!(notes.contains("延时或偏快"));
+        assert!(notes.contains("色彩断层"));
+
+        let notes17 = embedded_changelog_summary("0.2.17");
+        assert!(notes17.contains("界面无响应诊断"));
 
         assert_eq!(format_tray_tooltip(""), "AM Light");
         assert_eq!(format_tray_tooltip("夜曲"), "AM Light - 夜曲");
@@ -15913,5 +15908,1551 @@ avc_1080.m3u8
         ui.execute_action(UiAction::SetPlaybackBackend(
             PlaybackBackend::AppleMusicNative,
         ));
+    }
+
+    #[test]
+    fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
+        use am_light_lib::app_ui::{AppSettings, AppUi, PageRoute, UiAction};
+        use am_light_lib::d2d_renderer::{
+            D2DRenderer, GlassBtnVariant, TextAlign, BACKDROP_DIRTY_ALL,
+        };
+        use am_light_lib::i18n::{translate_ui_text_for, ResolvedLang};
+        use am_light_lib::liquid_glass_gpu::{LiquidGlassStyle, LiquidGlassTuning};
+        use am_light_lib::lyrics::parse_lrc_lyrics;
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::{Color, RectF, Theme};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // 1. Settings backward-compat & clamping (never touches %APPDATA%)
+        let tmp_dir = std::env::temp_dir().join("amlight_lg_rework_settings_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let legacy_path = tmp_dir.join("legacy.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"storefront":"cn","liquid_glass_enabled":true,"liquid_glass_v2_migrated":true}"#,
+        )
+        .expect("write legacy");
+        let loaded = AppSettings::load_from_paths(&[legacy_path]).expect("load legacy");
+        assert_eq!(loaded.liquid_glass_style, LiquidGlassStyle::Auto);
+        assert!((loaded.liquid_glass_refraction - 1.0).abs() < 1e-4);
+        assert!((loaded.liquid_glass_dispersion - 1.0).abs() < 1e-4);
+
+        let clamp_path = tmp_dir.join("clamp.json");
+        std::fs::write(
+            &clamp_path,
+            r#"{"liquid_glass_style":"Clear","liquid_glass_refraction":9.5,"liquid_glass_dispersion":-3.0,"liquid_glass_v2_migrated":true}"#,
+        )
+        .expect("write clamp");
+        let clamped = AppSettings::load_from_paths(&[clamp_path]).expect("load clamp");
+        assert_eq!(clamped.liquid_glass_style, LiquidGlassStyle::Clear);
+        assert!((clamped.liquid_glass_refraction - 1.8).abs() < 1e-4);
+        assert!((clamped.liquid_glass_dispersion - 0.0).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 2. All 6 new settings labels translated across all 4 non-SC locales
+        for key in [
+            "液态玻璃风格",
+            "自适应",
+            "清澈通透",
+            "柔和磨砂",
+            "光学折射强度",
+            "边缘色散强度",
+        ] {
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert!(!tr.is_empty(), "empty translation for {key} ({lang:?})");
+                if lang == ResolvedLang::En {
+                    assert_ne!(tr.as_ref(), key, "missing EN translation for {key}");
+                }
+            }
+        }
+
+        // 3. Spin up offscreen D2D+D3D11 renderer & verify GPU HLSL engine
+        unsafe extern "system" fn lg_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightLiquidGlassReworkTestHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(lg_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Liquid Glass QA").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1400,
+                880,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let mut r = D2DRenderer::new(hwnd, 1400, 880, 1.0).expect("D2DRenderer::new");
+        assert!(
+            r.has_gpu_liquid_glass(),
+            "native D3D11 HLSL LiquidGlassGpu engine must initialize cleanly"
+        );
+
+        let out_dir = std::env::temp_dir().join("amlight_liquid_glass_qa");
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        // Helper: paint rich high-contrast optical test backdrop (vivid album-like blocks + stripes)
+        let draw_optical_backdrop = |r: &mut D2DRenderer| {
+            r.fill_rect(RectF::new(0.0, 0.0, 1400.0, 880.0), Color::rgb(14, 15, 20));
+            // Bold diagonal-feeling color stripes & high-contrast white/cyan/magenta/gold bars
+            let palette = [
+                Color::rgb(250, 45, 72),
+                Color::rgb(255, 196, 36),
+                Color::rgb(46, 214, 180),
+                Color::rgb(52, 132, 255),
+                Color::rgb(196, 86, 255),
+                Color::rgb(245, 246, 250),
+                Color::rgb(22, 24, 34),
+            ];
+            for idx in 0..24 {
+                let x = (idx as f32) * 60.0;
+                r.fill_rect(RectF::new(x, 0.0, 28.0, 880.0), palette[idx % palette.len()]);
+            }
+            for row in 0..10 {
+                let y = (row as f32) * 92.0 + 36.0;
+                r.fill_rounded_rect(
+                    RectF::new(40.0, y, 1320.0, 18.0),
+                    9.0,
+                    if row % 2 == 0 {
+                        Color::rgba(255, 255, 255, 0.88)
+                    } else {
+                        Color::rgba(10, 12, 18, 0.82)
+                    },
+                );
+            }
+        };
+
+        // 4. Quantitative optical proof: refraction & dispersion & press-squash measurably affect pixels
+        let render_bench_pill = |r: &mut D2DRenderer, tuning: LiquidGlassTuning, pressed: bool| {
+            r.set_liquid_glass_tuning(tuning);
+            r.set_glass_refraction_blend(1.0);
+            r.begin_draw(Color::rgb(14, 15, 20));
+            draw_optical_backdrop(r);
+            r.begin_glass_backdrop_snapshot_strips_ex(false, 440.0, 440.0, None, BACKDROP_DIRTY_ALL);
+            r.draw_liquid_glass(
+                RectF::new(220.0, 220.0, 520.0, 84.0),
+                42.0,
+                16.0,
+                Theme::GLASS_REGULAR_FILL,
+                Theme::GLASS_RIM_LIGHT,
+                false,
+            );
+            r.draw_liquid_glass_floating_button(
+                RectF::new(820.0, 228.0, 68.0, 68.0),
+                34.0,
+                GlassBtnVariant::Regular,
+                pressed,
+                pressed,
+                (854.0, 262.0),
+                false,
+            );
+            r.step_glass_animations(1.0);
+            r.end_glass_backdrop_snapshot();
+            r.end_window_draw_and_present(0.0, true, 0);
+            r.readback_backbuffer_bgra().expect("readback")
+        };
+
+        let (_, _, buf_zero) = render_bench_pill(
+            &mut r,
+            LiquidGlassTuning {
+                style: LiquidGlassStyle::Clear,
+                refraction_strength: 0.0,
+                dispersion_strength: 0.0,
+            },
+            false,
+        );
+        let (w_b, _, buf_refr) = render_bench_pill(
+            &mut r,
+            LiquidGlassTuning {
+                style: LiquidGlassStyle::Clear,
+                refraction_strength: 1.4,
+                dispersion_strength: 0.0,
+            },
+            false,
+        );
+        let (_, _, buf_disp) = render_bench_pill(
+            &mut r,
+            LiquidGlassTuning {
+                style: LiquidGlassStyle::Clear,
+                refraction_strength: 1.4,
+                dispersion_strength: 1.8,
+            },
+            false,
+        );
+        let (_, _, buf_press) = render_bench_pill(
+            &mut r,
+            LiquidGlassTuning {
+                style: LiquidGlassStyle::Clear,
+                refraction_strength: 1.4,
+                dispersion_strength: 1.2,
+            },
+            true,
+        );
+
+        let diff_region = |a: &[u8], b: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| -> u64 {
+            let mut acc = 0u64;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let i = ((py * w_b + px) * 4) as usize;
+                    acc += a[i].abs_diff(b[i]) as u64
+                        + a[i + 1].abs_diff(b[i + 1]) as u64
+                        + a[i + 2].abs_diff(b[i + 2]) as u64;
+                }
+            }
+            acc
+        };
+
+        // Bezel edge region of the capsule (x: 222..258, y: 222..302)
+        let refr_delta = diff_region(&buf_zero, &buf_refr, 222, 222, 258, 302);
+        let disp_delta = diff_region(&buf_refr, &buf_disp, 222, 222, 258, 302);
+        let press_delta = diff_region(&buf_disp, &buf_press, 822, 230, 886, 294);
+        assert!(
+            refr_delta > 15_000,
+            "refraction must visibly bend rim backdrop pixels (delta={refr_delta})"
+        );
+        assert!(
+            disp_delta > 2_500,
+            "RGB dispersion must visibly separate edge channels (delta={disp_delta})"
+        );
+        assert!(
+            press_delta > 5_000,
+            "press squash must visibly deform floating glass button (delta={press_delta})"
+        );
+
+        // 5. Render QA Shot 1: Optical showcase bench (Auto / Clear / Frosted + Floating Buttons)
+        r.pending_capture_path = Some(out_dir.join("lg_1_optical_bench.png"));
+        r.begin_draw(Color::rgb(14, 15, 20));
+        draw_optical_backdrop(&mut r);
+        r.begin_glass_backdrop_snapshot_strips_ex(false, 880.0, 0.0, None, BACKDROP_DIRTY_ALL);
+        for (idx, (label, style, refr, disp)) in [
+            ("Auto · Clear Pill (100% / 100%)", LiquidGlassStyle::Auto, 1.0, 1.0),
+            ("Clear · High Prism (135% / 160%)", LiquidGlassStyle::Clear, 1.35, 1.60),
+            ("Frosted · Soft Veil (100% / 100%)", LiquidGlassStyle::Frosted, 1.0, 1.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 80.0 + (idx as f32) * 145.0;
+            r.set_liquid_glass_tuning(LiquidGlassTuning {
+                style: *style,
+                refraction_strength: *refr,
+                dispersion_strength: *disp,
+            });
+            let pill = RectF::new(110.0, y, 680.0, 74.0);
+            r.draw_liquid_glass(pill, 37.0, 18.0, Theme::GLASS_REGULAR_FILL, Theme::GLASS_RIM_LIGHT, false);
+            r.draw_text(label, pill.inset(24.0, 0.0), 17.0, 600, Theme::TEXT_PRIMARY, TextAlign::Left, true, false);
+            for (b_i, (hov, prs, var)) in [
+                (false, false, GlassBtnVariant::Regular),
+                (true, false, GlassBtnVariant::Regular),
+                (true, true, GlassBtnVariant::Regular),
+                (true, false, GlassBtnVariant::Tinted(Theme::ACCENT_RED)),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let bx = 840.0 + (b_i as f32) * 86.0;
+                let br = RectF::new(bx, y + 11.0, 52.0, 52.0);
+                r.draw_liquid_glass_floating_button(
+                    br,
+                    26.0,
+                    *var,
+                    *hov,
+                    *prs,
+                    (br.center_x() - 6.0, br.center_y() - 6.0),
+                    false,
+                );
+            }
+        }
+        // Regular text-heavy Popover card in Auto style
+        r.set_liquid_glass_tuning(LiquidGlassTuning::default());
+        let pop = RectF::new(110.0, 535.0, 540.0, 270.0);
+        r.draw_liquid_glass(pop, 20.0, 20.0, Color::rgba(22, 24, 30, 0.56), Theme::GLASS_RIM_LIGHT, false);
+        r.draw_text("Auto Regular Popover (Legibility First)", RectF::new(138.0, 560.0, 480.0, 30.0), 18.0, 600, Theme::TEXT_PRIMARY, TextAlign::Left, true, false);
+        r.draw_text("Apple HIG Regular variant applies smooth pre-blur & coherent dark veil while preserving curved refractive rims and adaptive contrast hairlines.", RectF::new(138.0, 602.0, 480.0, 120.0), 14.0, 400, Theme::TEXT_SECONDARY, TextAlign::Left, false, true);
+        r.end_glass_backdrop_snapshot();
+        r.end_window_draw_and_present(14.0, false, 0);
+
+        // 6. Render real AppUi scenes (Home scrolled Auto/Clear/Frosted + Lyrics + Settings Section 4)
+        let mut ui = AppUi::new(0);
+        ui.settings.liquid_glass_enabled = true;
+        ui.settings.reduce_transparency = false;
+        ui.settings.reduce_motion = false;
+        ui.sidebar_open_spring.snap(1.0);
+        ui.route = PageRoute::Home;
+        ui.scroll_y = 140.0;
+        ui.scroll_target_y = 140.0;
+        ui.smtc = SmtcState {
+            active: true,
+            title: "Midnight Reflections".to_string(),
+            artist: "Liquid Glass Ensemble".to_string(),
+            album: "Refraction Studies (Hi-Res)".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 74.0,
+            duration_sec: 215.0,
+            backend_mode: "native".to_string(),
+            ..Default::default()
+        };
+        ui.current_lyrics = parse_lrc_lyrics(
+            "[00:68.00]Light bends through curved crystal glass\n[00:72.00]Every edge captures the color below\n[00:78.00]Chromatic dispersion softly glows\n",
+            None,
+            "lg_qa",
+        );
+        ui.current_lyrics_key = "lg_qa_track".to_string();
+
+        // Warm Home Auto
+        ui.settings.liquid_glass_style = LiquidGlassStyle::Auto;
+        ui.settings.liquid_glass_refraction = 1.0;
+        ui.settings.liquid_glass_dispersion = 1.0;
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        r.pending_capture_path = Some(out_dir.join("lg_2_home_auto.png"));
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+        // Home Clear + Queue Popover
+        ui.execute_action(UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Clear));
+        ui.settings.liquid_glass_refraction = 1.3;
+        ui.settings.liquid_glass_dispersion = 1.5;
+        ui.show_queue_popover = true;
+        ui.step_and_render_ex(&mut r, 0.5, false);
+        r.pending_capture_path = Some(out_dir.join("lg_3_home_clear_popover.png"));
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        ui.show_queue_popover = false;
+
+        // Lyrics overlay with aurora mesh + Clear floating glass pills
+        ui.execute_action(UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Auto));
+        ui.settings.liquid_glass_refraction = 1.0;
+        ui.settings.liquid_glass_dispersion = 1.0;
+        ui.show_lyrics_overlay = true;
+        ui.lyrics_open_spring.snap(1.0);
+        ui.mouse_pos = (64.0, 30.0);
+        r.pending_capture_path = Some(out_dir.join("lg_4_lyrics_glass.png"));
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        ui.show_lyrics_overlay = false;
+        ui.lyrics_open_spring.snap(0.0);
+
+        // Settings page scrolled to Section 4 (外观与显示) so all Liquid Glass controls are in view
+        ui.route = PageRoute::Settings;
+        ui.scroll_y = 1120.0;
+        ui.scroll_target_y = 1120.0;
+        ui.mouse_pos = (-100.0, -100.0);
+        r.pending_capture_path = Some(out_dir.join("lg_5_settings_appearance.png"));
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+        assert_eq!(
+            r.total_d2d_end_draw_errors(),
+            0,
+            "HLSL Liquid Glass rework must produce ZERO Direct2D EndDraw errors"
+        );
+        for name in [
+            "lg_1_optical_bench.png",
+            "lg_2_home_auto.png",
+            "lg_3_home_clear_popover.png",
+            "lg_4_lyrics_glass.png",
+            "lg_5_settings_appearance.png",
+        ] {
+            let p = out_dir.join(name);
+            assert!(p.exists(), "expected QA capture {}", p.display());
+        }
+
+        drop(r);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
+        use am_light_lib::am_agent::AgentTrackInput;
+        use am_light_lib::app_ui::{
+            compute_popover_morph, AppSettings, AppUi, ContainerDetailData, MediaCardItem,
+            PageRoute, UiAction, WhatsNewModalState,
+        };
+        use am_light_lib::audio_viz::AudioOutputDevice;
+        use am_light_lib::custom_bg::{CustomBgConfig, CustomBgMediaKind, CustomBgMode};
+        use am_light_lib::d2d_renderer::{
+            D2DRenderer, GlassBtnVariant, TextAlign, BACKDROP_DIRTY_ALL,
+        };
+        use am_light_lib::i18n::{translate_ui_text_for, ResolvedLang};
+        use am_light_lib::liquid_glass_gpu::{LiquidGlassStyle, LiquidGlassTuning};
+        use am_light_lib::lyrics::parse_lrc_lyrics;
+        use am_light_lib::smtc::SmtcState;
+        use am_light_lib::theme::{Color, RectF, Theme};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+            WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+
+        // Helper: encode uncompressed 24-bit BGR BMP in pure Rust (zero external crates)
+        let make_bmp = |w: u32, h: u32, pixel_fn: &dyn Fn(u32, u32) -> (u8, u8, u8)| -> Vec<u8> {
+            let row_stride = (w * 3).div_ceil(4) * 4;
+            let pix_bytes = row_stride * h;
+            let file_size = 54 + pix_bytes;
+            let mut out = Vec::with_capacity(file_size as usize);
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&file_size.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&(w as i32).to_le_bytes());
+            out.extend_from_slice(&(h as i32).to_le_bytes()); // bottom-up
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&24u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&pix_bytes.to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let pad = (row_stride - w * 3) as usize;
+            for y_rev in 0..h {
+                let y = h - 1 - y_rev;
+                for x in 0..w {
+                    let (r, g, b) = pixel_fn(x, y);
+                    out.push(b);
+                    out.push(g);
+                    out.push(r);
+                }
+                for _ in 0..pad {
+                    out.push(0);
+                }
+            }
+            out
+        };
+
+        let out_dir = std::env::var_os("AMLIGHT_QA_SHOTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("amlight_lg_v2_qa"));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let tmp_assets = std::env::temp_dir().join(format!(
+            "amlight_lg_v2_assets_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        std::fs::create_dir_all(&tmp_assets).expect("create tmp assets dir");
+
+        // Create synthetic vivid bitmap + animated SVG + corrupt SVG assets
+        let bmp_bg_path = tmp_assets.join("vivid_studio_wallpaper.bmp");
+        let bmp_bg = make_bmp(320, 200, &|x, y| {
+            let fx = x as f32 / 320.0;
+            let fy = y as f32 / 200.0;
+            // High-frequency crisp diagonal studio bars + vivid magenta/cyan/gold gradient
+            let stripe = if ((x / 10 + y / 10) % 2) == 0 { 1.0 } else { 0.45 };
+            let r = ((35.0 + 210.0 * fx) * stripe).clamp(0.0, 255.0) as u8;
+            let g = ((40.0 + 185.0 * (1.0 - fy)) * stripe).clamp(0.0, 255.0) as u8;
+            let b = ((95.0 + 150.0 * (1.0 - fx * 0.5)) * stripe).clamp(0.0, 255.0) as u8;
+            (r, g, b)
+        });
+        std::fs::write(&bmp_bg_path, &bmp_bg).expect("write bmp bg");
+
+        let svg_anim_path = tmp_assets.join("aurora_orbs_animated.svg");
+        let animated_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1630"/>
+      <stop offset="50%" stop-color="#1E1038"/>
+      <stop offset="100%" stop-color="#08242E"/>
+    </linearGradient>
+    <radialGradient id="orbA" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF3B7F" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FF3B7F" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orbB" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22E4D0" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#22E4D0" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="800" fill="url(#bgGrad)"/>
+  <circle cx="280" cy="340" r="240" fill="url(#orbA)">
+    <animate attributeName="cx" values="220;960;220" dur="1.0s" repeatCount="indefinite"/>
+    <animate attributeName="cy" values="240;560;240" dur="1.0s" repeatCount="indefinite"/>
+  </circle>
+  <g transform="translate(600,400)">
+    <g>
+      <animateTransform attributeName="transform" type="rotate" from="0 0 0" to="360 0 0" dur="1.0s" repeatCount="indefinite"/>
+      <rect x="-260" y="-42" width="520" height="84" rx="42" fill="#3B82F6" fill-opacity="0.72"/>
+      <circle cx="260" cy="0" r="145" fill="url(#orbB)"/>
+    </g>
+  </g>
+</svg>"##;
+        std::fs::write(&svg_anim_path, animated_svg).expect("write animated svg");
+
+        let svg_broken_path = tmp_assets.join("malformed_broken.svg");
+        std::fs::write(&svg_broken_path, "<svg><rect width=\"nan\" <unclosed").expect("write broken svg");
+
+        // Album A artwork: vivid C-Pop Crimson-Magenta (`#E02E68`)
+        let crimson_art = make_bmp(160, 160, &|x, y| {
+            let fx = x as f32 / 160.0;
+            let fy = y as f32 / 160.0;
+            let r = (210.0 + 38.0 * (1.0 - fy)).clamp(0.0, 255.0) as u8;
+            let g = (30.0 + 44.0 * fx).clamp(0.0, 255.0) as u8;
+            let b = (88.0 + 62.0 * fy).clamp(0.0, 255.0) as u8;
+            (r, g, b)
+        });
+        // Album B artwork: vivid Emerald-Teal (`#12A894`)
+        let emerald_art = make_bmp(160, 160, &|x, y| {
+            let fx = x as f32 / 160.0;
+            let fy = y as f32 / 160.0;
+            let r = (14.0 + 26.0 * fx).clamp(0.0, 255.0) as u8;
+            let g = (155.0 + 60.0 * (1.0 - fy)).clamp(0.0, 255.0) as u8;
+            let b = (135.0 + 70.0 * fx).clamp(0.0, 255.0) as u8;
+            (r, g, b)
+        });
+        // Bright Warm Champagne-Gold cover for Lyrics airy-shadow test (makes dark halos glaringly obvious!)
+        let champagne_art = make_bmp(160, 160, &|x, y| {
+            let fx = x as f32 / 160.0;
+            let fy = y as f32 / 160.0;
+            let r = (214.0 + 32.0 * fx).clamp(0.0, 255.0) as u8;
+            let g = (182.0 + 40.0 * (1.0 - fy)).clamp(0.0, 255.0) as u8;
+            let b = (152.0 + 42.0 * fy).clamp(0.0, 255.0) as u8;
+            (r, g, b)
+        });
+
+        // --------------------------------------------------------------------
+        // PART A: Serde Backward-Compat, Clamping & 5-Language i18n Contract
+        // --------------------------------------------------------------------
+        let legacy_json = tmp_assets.join("legacy_v029.json");
+        std::fs::write(&legacy_json, r#"{"storefront":"cn","liquid_glass_v2_migrated":true}"#)
+            .expect("write legacy json");
+        let legacy = AppSettings::load_from_paths(&[legacy_json]).expect("load legacy");
+        assert_eq!(legacy.custom_bg_mode, CustomBgMode::Default);
+        assert!(
+            (legacy.custom_bg_dim - AppSettings::default().custom_bg_dim).abs() < 1e-4
+                && (0.20..=0.50).contains(&legacy.custom_bg_dim)
+        );
+        assert!((legacy.custom_bg_blur - 0.0).abs() < 1e-3);
+
+        let clamp_json = tmp_assets.join("clamp_custom_bg.json");
+        std::fs::write(
+            &clamp_json,
+            r#"{"custom_bg_mode":"SolidColor","custom_bg_color":[20,60,120],"custom_bg_dim":4.2,"custom_bg_blur":-9.5,"liquid_glass_v2_migrated":true}"#,
+        )
+        .expect("write clamp json");
+        let clamped = AppSettings::load_from_paths(&[clamp_json]).expect("load clamp");
+        assert_eq!(clamped.custom_bg_mode, CustomBgMode::SolidColor);
+        assert_eq!(clamped.custom_bg_color, [20, 60, 120]);
+        assert!((clamped.custom_bg_dim - 0.85).abs() < 1e-4);
+        assert!((clamped.custom_bg_blur - 0.0).abs() < 1e-4);
+
+        for key in [
+            "液态玻璃默认开启，在主界面与设置页的侧栏和浮层控件上实时折射背景；支持自定义纯色、图片、矢量 SVG 与动态背景。",
+            "应用背景",
+            "默认深黑",
+            "纯色背景",
+            "图片 / 矢量",
+            "预设与自定义颜色",
+            "背景压暗强度",
+            "背景柔和模糊",
+            "背景文件",
+            "选择文件",
+            "位图",
+            "动图",
+            "矢量 SVG",
+            "动态 SVG",
+            "视频",
+            "支持 PNG / JPG / WebP / GIF / 静态与动态 SVG / MP4",
+            "已应用自定义背景文件",
+            "已恢复默认背景",
+        ] {
+            for lang in [
+                ResolvedLang::ZhCn,
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert!(!tr.is_empty(), "empty translation for {key} ({lang:?})");
+                if lang == ResolvedLang::En {
+                    assert_ne!(tr.as_ref(), key, "missing EN translation for {key}");
+                    assert!(
+                        !tr.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                        "untranslated CJK leaked into EN for {key}: {tr}"
+                    );
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // PART B: Popover Morph & Spring Physics Unit Proofs (#7 Spec Match)
+        // --------------------------------------------------------------------
+        {
+            let target = RectF::new(920.0, 420.0, 336.0, 368.0);
+            let anchor = RectF::new(1210.0, 800.0, 36.0, 36.0);
+            let m08 = compute_popover_morph(target, anchor, 18.0, 0.08, false, false);
+            let m25 = compute_popover_morph(target, anchor, 18.0, 0.25, false, false);
+            let m55 = compute_popover_morph(target, anchor, 18.0, 0.55, false, false);
+            let m_over = compute_popover_morph(target, anchor, 18.0, 1.045, false, false);
+            let m100 = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
+            let m_close_mid = compute_popover_morph(target, anchor, 18.0, 0.55, true, false);
+            assert!(m08.rect.w < target.w * 0.45 && m08.rect.h < target.h * 0.45, "t=0.08 must start small near anchor");
+            assert!(m08.radius > 18.0 || (m08.radius - m08.rect.w.min(m08.rect.h) * 0.5).abs() < 1.5, "t=0.08 must be droplet/pill shaped");
+            assert!(m08.blur_boost > 5.0 && m100.blur_boost == 0.0, "blur_boost must ramp down cleanly");
+            assert!(m25.rect.w > m08.rect.w && m55.rect.w > m25.rect.w, "popover must expand monotonically before overshoot");
+            assert!(m_over.rect.w > target.w * 1.02 && m_over.rect.h > target.h * 1.02, "spring overshoot must NOT be clamped!");
+            assert!(m_close_mid.content_alpha < 0.05 && m_close_mid.glass_alpha > 0.95, "close must fade text fast while glass droplet retracts");
+            println!(
+                "[QA-1-MATH] m08=({:.1}x{:.1},r={:.1},blur={:.1},ga={:.2},ca={:.2}) over=({:.1}x{:.1}) close@0.55=(ga={:.2},ca={:.2})",
+                m08.rect.w, m08.rect.h, m08.radius, m08.blur_boost, m08.glass_alpha, m08.content_alpha,
+                m_over.rect.w, m_over.rect.h, m_close_mid.glass_alpha, m_close_mid.content_alpha
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // Spin up offscreen D2D+D3D11 1400x880 renderer for GPU + Pixel QA
+        // --------------------------------------------------------------------
+        unsafe extern "system" fn qa2_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightLiquidGlassV2JudgeHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(qa2_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light Liquid Glass V2 Judge QA").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1400,
+                880,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let mut r = D2DRenderer::new(hwnd, 1400, 880, 1.0).expect("D2DRenderer::new");
+        assert!(r.has_gpu_liquid_glass(), "D3D11 HLSL LiquidGlassGpu must be active");
+
+        // Pixel sampling helpers (BGRA layout)
+        let luma_at = |buf: &[u8], w: u32, x: u32, y: u32| -> f32 {
+            let i = ((y * w + x) * 4) as usize;
+            0.0722 * (buf[i] as f32) + 0.7152 * (buf[i + 1] as f32) + 0.2126 * (buf[i + 2] as f32)
+        };
+        let avg_rgb = |buf: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32| -> (f32, f32, f32) {
+            let mut sr = 0.0f64;
+            let mut sg = 0.0f64;
+            let mut sb = 0.0f64;
+            let mut n = 0u64;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let i = ((py * w + px) * 4) as usize;
+                    sb += buf[i] as f64;
+                    sg += buf[i + 1] as f64;
+                    sr += buf[i + 2] as f64;
+                    n += 1;
+                }
+            }
+            let d = n.max(1) as f64;
+            ((sr / d) as f32, (sg / d) as f32, (sb / d) as f32)
+        };
+        let diff_region_stats = |a: &[u8], b: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32| -> (u64, u64) {
+            let mut sad = 0u64;
+            let mut changed = 0u64;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let i = ((py * w + px) * 4) as usize;
+                    let d = a[i].abs_diff(b[i]) as u64
+                        + a[i + 1].abs_diff(b[i + 1]) as u64
+                        + a[i + 2].abs_diff(b[i + 2]) as u64;
+                    sad += d;
+                    if d >= 6 {
+                        changed += 1;
+                    }
+                }
+            }
+            (sad, changed)
+        };
+
+        // --------------------------------------------------------------------
+        // PART C (Category 5a): Strictly VERTICAL Top & Bottom Specular Highlights
+        // --------------------------------------------------------------------
+        {
+            r.set_liquid_glass_tuning(LiquidGlassTuning::default());
+            r.set_glass_refraction_blend(1.0);
+            r.pending_capture_path = Some(out_dir.join("qa_5a_vertical_specular_bench.png"));
+            r.begin_draw(Color::rgb(16, 17, 22));
+            r.fill_rect(RectF::new(0.0, 0.0, 1400.0, 880.0), Color::rgb(16, 17, 22));
+            // Uniform subtle grid below so refraction & specular rim stand out cleanly
+            r.begin_glass_backdrop_snapshot_strips_ex(false, 880.0, 0.0, None, BACKDROP_DIRTY_ALL);
+            let pill = RectF::new(140.0, 120.0, 620.0, 74.0);
+            r.draw_liquid_glass(pill, 37.0, 18.0, Theme::GLASS_REGULAR_FILL, Theme::GLASS_RIM_LIGHT, false);
+            r.draw_text("Strictly Vertical Top & Bottom Specular Pill", pill.inset(24.0, 0.0), 17.0, 600, Theme::TEXT_PRIMARY, TextAlign::Left, true, false);
+            let card = RectF::new(140.0, 260.0, 420.0, 340.0);
+            r.draw_liquid_glass(card, 22.0, 20.0, Color::rgba(22, 24, 30, 0.44), Theme::GLASS_RIM_LIGHT, false);
+            r.draw_text("Popover Card — Quiet Vertical Sides", RectF::new(168.0, 390.0, 364.0, 28.0), 16.0, 600, Theme::TEXT_PRIMARY, TextAlign::Center, true, false);
+            let btn = RectF::new(860.0, 126.0, 62.0, 62.0);
+            r.draw_liquid_glass_floating_button(btn, 31.0, GlassBtnVariant::Regular, false, false, (0.0, 0.0), false);
+            r.end_glass_backdrop_snapshot();
+            r.end_window_draw_and_present(0.0, true, 0);
+
+            let (w_b, _, buf) = r.readback_backbuffer_bgra().expect("readback spec");
+            // Measure peak rim luminance along Card's Top, Bottom, Left, Right mid-edges + TL/TR symmetry
+            let max_luma_box = |x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
+                let mut m = 0.0f32;
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        m = m.max(luma_at(&buf, w_b, px, py));
+                    }
+                }
+                m
+            };
+            let top_rim = max_luma_box(330, 258, 370, 266);
+            let bot_rim = max_luma_box(330, 594, 370, 602);
+            let left_rim = max_luma_box(138, 410, 146, 450);
+            let right_rim = max_luma_box(554, 410, 562, 450);
+            let tl_corner = max_luma_box(144, 260, 168, 284);
+            let tr_corner = max_luma_box(532, 260, 556, 284);
+            let pill_top = max_luma_box(430, 118, 470, 125);
+            let pill_bot = max_luma_box(430, 189, 470, 196);
+            let pill_left = max_luma_box(138, 150, 146, 164);
+            let pill_right = max_luma_box(754, 150, 762, 164);
+            println!(
+                "[QA-5A-SPECULAR] card(top={top_rim:.1}, bot={bot_rim:.1}, left={left_rim:.1}, right={right_rim:.1}, TL={tl_corner:.1}, TR={tr_corner:.1}) pill(top={pill_top:.1}, bot={pill_bot:.1}, left={pill_left:.1}, right={pill_right:.1})"
+            );
+            assert!(
+                top_rim > left_rim + 15.0 && top_rim > right_rim + 15.0,
+                "Card top rim ({top_rim:.1}) must be strongly brighter than quiet left ({left_rim:.1}) & right ({right_rim:.1}) sides"
+            );
+            assert!(
+                bot_rim > left_rim + 12.0 && bot_rim > right_rim + 12.0,
+                "Card bottom rim ({bot_rim:.1}) must be strongly brighter than quiet left ({left_rim:.1}) & right ({right_rim:.1}) sides"
+            );
+            assert!(
+                (tl_corner - tr_corner).abs() < 6.0,
+                "Specular highlight must be horizontally symmetric (NOT 45-deg diagonal): TL={tl_corner:.1}, TR={tr_corner:.1}"
+            );
+            assert!(
+                pill_top > pill_left + 12.0 && pill_bot > pill_right + 12.0,
+                "Pill top/bottom rims must strongly exceed quiet left/right caps"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // Prepare Rich Realistic AppUi Fixture (Home albums + Queue + Output Devices + Lyrics)
+        // --------------------------------------------------------------------
+        let crimson_url = "qa://album/crimson_cpop".to_string();
+        let emerald_url = "qa://album/emerald_spin".to_string();
+        let champagne_url = "qa://album/champagne_nowplaying".to_string();
+        assert!(r.insert_artwork_bytes(crimson_url.clone(), &crimson_art, true));
+        assert!(r.insert_artwork_bytes(emerald_url.clone(), &emerald_art, true));
+        assert!(r.insert_artwork_bytes(champagne_url.clone(), &champagne_art, true));
+        let pal_crimson = r.get_artwork_palette(&crimson_url).expect("crimson palette");
+        let pal_emerald = r.get_artwork_palette(&emerald_url).expect("emerald palette");
+        println!("[QA-2-PALETTE] crimson={pal_crimson:?} emerald={pal_emerald:?}");
+
+        let make_track = |id: &str, name: &str, artist: &str, album: &str, art: &str| AgentTrackInput {
+            id: id.to_string(),
+            name: name.to_string(),
+            artist_name: artist.to_string(),
+            album_name: album.to_string(),
+            duration_sec: 224.0,
+            artwork_url: Some(art.to_string()),
+            ..Default::default()
+        };
+
+        let mut ui = AppUi::new(0);
+        ui.settings.liquid_glass_enabled = true;
+        ui.settings.reduce_transparency = false;
+        ui.settings.reduce_motion = false;
+        ui.settings.liquid_glass_style = LiquidGlassStyle::Auto;
+        ui.sidebar_open_spring.snap(1.0);
+        ui.route = PageRoute::Home;
+        ui.smtc = SmtcState {
+            active: true,
+            title: "Continuous Feedback".to_string(),
+            artist: "Lenire".to_string(),
+            album: "Refraction Studies (Hi-Res)".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 74.0,
+            duration_sec: 215.0,
+            artwork_url: Some(champagne_url.clone()),
+            backend_mode: "native".to_string(),
+            ..Default::default()
+        };
+        ui.hybrid_queue = vec![
+            make_track("qa1", "网络热播：C-Pop", "Apple Music C-Pop", "C-Pop", &crimson_url),
+            make_track("qa2", "Spin Emerald Nights", "Midnight Groove", "Spin Emerald", &emerald_url),
+            make_track("qa3", "Continuous Feedback", "Lenire", "Refraction Studies", &champagne_url),
+            make_track("qa4", "Liquid Glass Overture", "Spatial Ensemble", "Glass", &crimson_url),
+        ];
+        ui.hybrid_queue_active = true;
+        ui.devices = vec![
+            AudioOutputDevice {
+                id: "dev_default".to_string(),
+                name: "Studio Reference DAC (WASAPI 96kHz)".to_string(),
+                is_default: true,
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                format_tag: "PCM 24-bit".to_string(),
+                spatial_audio_active: false,
+            },
+            AudioOutputDevice {
+                id: "dev_hp".to_string(),
+                name: "AirPods Max (Spatial Audio)".to_string(),
+                is_default: false,
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                format_tag: "Float32".to_string(),
+                spatial_audio_active: true,
+            },
+        ];
+        let qa_cards = vec![
+            MediaCardItem {
+                id: "alb_crimson".to_string(),
+                kind: "albums".to_string(),
+                title: "网络热播：C-Pop".to_string(),
+                subtitle: "Apple Music C-Pop".to_string(),
+                artwork_url: Some(crimson_url.clone()),
+                ..Default::default()
+            },
+            MediaCardItem {
+                id: "alb_emerald".to_string(),
+                kind: "albums".to_string(),
+                title: "Spin Emerald".to_string(),
+                subtitle: "Electronic Essentials".to_string(),
+                artwork_url: Some(emerald_url.clone()),
+                ..Default::default()
+            },
+            MediaCardItem {
+                id: "alb_champagne".to_string(),
+                kind: "albums".to_string(),
+                title: "Refraction Studies".to_string(),
+                subtitle: "Lenire".to_string(),
+                artwork_url: Some(champagne_url.clone()),
+                ..Default::default()
+            },
+            MediaCardItem {
+                id: "alb_crimson_2".to_string(),
+                kind: "albums".to_string(),
+                title: "Hot Hits Crimson".to_string(),
+                subtitle: "Editorial Picks".to_string(),
+                artwork_url: Some(crimson_url.clone()),
+                ..Default::default()
+            },
+            MediaCardItem {
+                id: "alb_emerald_2".to_string(),
+                kind: "albums".to_string(),
+                title: "Happy Teal Waves".to_string(),
+                subtitle: "Chillout Mix".to_string(),
+                artwork_url: Some(emerald_url.clone()),
+                ..Default::default()
+            },
+        ];
+        ui.home_albums = qa_cards.clone();
+        ui.home_playlists = qa_cards.clone();
+        ui.lib_cards.insert("recent".to_string(), qa_cards);
+        ui.current_lyrics = parse_lrc_lyrics(
+            "[00:68.00]Light bends through curved crystal glass\n[00:72.00]Every edge captures the color below\n[00:78.00]Chromatic dispersion softly glows\n[00:84.00]Weightless shadows float on warm aurora\n",
+            None,
+            "qa_v2_lyr",
+        );
+        ui.current_lyrics_key = "qa_v2_lyr".to_string();
+
+        // Pre-populate cached ContainerDetailData for Album A (Crimson) & Album B (Emerald)
+        let detail_crimson = Arc::new(ContainerDetailData {
+            id: "alb_crimson".to_string(),
+            kind: "albums".to_string(),
+            title: "网络热播：C-Pop".to_string(),
+            subtitle: "Apple Music C-Pop · 2026".to_string(),
+            description: "多姿多彩的旋律与热播新曲，展现根据专辑封面的深邃丝绒色彩背景展开效果。".to_string(),
+            artwork_url: Some(crimson_url.clone()),
+            motion_video_url: None,
+            tracks: ui.hybrid_queue.clone(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+        let detail_emerald = Arc::new(ContainerDetailData {
+            id: "alb_emerald".to_string(),
+            kind: "albums".to_string(),
+            title: "Spin Emerald".to_string(),
+            subtitle: "Electronic Essentials · 2026".to_string(),
+            description: "翡翠碧绿专辑背景验证：色彩由真实封面调色板实时提取，绝非静态硬编码色值。".to_string(),
+            artwork_url: Some(emerald_url.clone()),
+            motion_video_url: None,
+            tracks: ui.hybrid_queue.clone(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+        let key_crimson = AppUi::detail_cache_key_for_route(
+            ui.settings.playback_backend,
+            &PageRoute::ContainerDetail {
+                kind: "albums".to_string(),
+                id: "alb_crimson".to_string(),
+                title_hint: "网络热播：C-Pop".to_string(),
+            },
+        )
+        .unwrap();
+        let key_emerald = AppUi::detail_cache_key_for_route(
+            ui.settings.playback_backend,
+            &PageRoute::ContainerDetail {
+                kind: "albums".to_string(),
+                id: "alb_emerald".to_string(),
+                title_hint: "Spin Emerald".to_string(),
+            },
+        )
+        .unwrap();
+        ui.detail_mem_cache.insert(key_crimson, (detail_crimson, Instant::now()));
+        ui.detail_mem_cache.insert(key_emerald, (detail_emerald, Instant::now()));
+
+        // Warm Home frame to populate MiniPlayer button anchors!
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+        // --------------------------------------------------------------------
+        // PART D (Category 5b): Left Sidebar Zero-Banding Smoothness Check
+        // --------------------------------------------------------------------
+        {
+            // Give sidebar rich dark-violet/crimson palette glow to stress-test 8-bit banding!
+            ui.lyrics_view.smooth_palette = pal_crimson;
+            r.pending_capture_path = Some(out_dir.join("qa_5b_sidebar_smoothness.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (w_b, _, buf) = r.readback_backbuffer_bgra().expect("readback sidebar");
+            // Scan clean lower-left empty sidebar region (x=28..196, y=655..810 — below playlists & above account footer!)
+            let mut max_step = 0u8;
+            let mut one_lsb_transitions = 0u64;
+            let mut total_steps = 0u64;
+            for py in 655..810 {
+                for px in 28..195 {
+                    let i0 = ((py * w_b + px) * 4) as usize;
+                    let i1 = ((py * w_b + px + 1) * 4) as usize;
+                    for c in 0..3 {
+                        let d = buf[i0 + c].abs_diff(buf[i1 + c]);
+                        if d > max_step {
+                            max_step = d;
+                        }
+                        if d == 1 {
+                            one_lsb_transitions += 1;
+                        }
+                        total_steps += 1;
+                    }
+                }
+            }
+            let dither_ratio = (one_lsb_transitions as f64) / (total_steps.max(1) as f64);
+            println!(
+                "[QA-5B-SIDEBAR] empty-gradient max_step={max_step} LSB, 1-LSB dither_ratio={:.3}",
+                dither_ratio
+            );
+            assert!(
+                max_step <= 4,
+                "Left sidebar empty gradient must have ZERO staircase banding cliffs (max_step={max_step})"
+            );
+            assert!(
+                dither_ratio > 0.05,
+                "Left sidebar must show active spatial micro-dither breaking up 8-bit bands (ratio={dither_ratio:.4})"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // PART E (Category 1): Popover (`Queue`/`More`), Context Menu & Modal Fluid Animations
+        // --------------------------------------------------------------------
+        {
+            // Step 1: Queue Popover Open Sequence (real spring stepping from ToggleQueuePopover!)
+            ui.execute_action(UiAction::ToggleQueuePopover);
+            assert!(ui.show_queue_popover);
+            assert!(ui.has_active_ui_motion(), "opening Queue popover must wake UI motion loop");
+
+            let mut max_spring_val = 0.0f32;
+            let mut captured_open_08 = false;
+            let mut captured_open_25 = false;
+            let mut captured_open_55 = false;
+            let mut buf_open_08 = Vec::new();
+            let mut buf_open_55 = Vec::new();
+
+            for step_i in 0..42 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                let v = ui.queue_popover_open_spring.value;
+                if v > max_spring_val {
+                    max_spring_val = v;
+                }
+                if !captured_open_08 && v >= 0.05 {
+                    r.pending_capture_path = Some(out_dir.join("qa_1a_queue_open_t08.png"));
+                    ui.step_and_render_ex(&mut r, 0.001, false);
+                    buf_open_08 = r.readback_backbuffer_bgra().expect("rb").2;
+                    captured_open_08 = true;
+                } else if !captured_open_25 && v >= 0.25 {
+                    r.pending_capture_path = Some(out_dir.join("qa_1b_queue_open_t25.png"));
+                    ui.step_and_render_ex(&mut r, 0.001, false);
+                    captured_open_25 = true;
+                } else if !captured_open_55 && v >= 0.55 {
+                    r.pending_capture_path = Some(out_dir.join("qa_1c_queue_open_t55.png"));
+                    ui.step_and_render_ex(&mut r, 0.001, false);
+                    buf_open_55 = r.readback_backbuffer_bgra().expect("rb").2;
+                    captured_open_55 = true;
+                }
+                if step_i == 41 {
+                    r.pending_capture_path = Some(out_dir.join("qa_1d_queue_open_t100.png"));
+                    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                }
+            }
+            let (w_b, _, buf_open_100) = r.readback_backbuffer_bgra().expect("rb settled");
+            assert!(captured_open_08 && captured_open_25 && captured_open_55, "must traverse t=0.08, 0.25, 0.55 during open");
+            assert!(
+                max_spring_val > 1.02,
+                "Queue popover open spring must have lively iPadOS overshoot > 1.02 (got {max_spring_val:.4})"
+            );
+            let (d_08_55, c_08_55) = diff_region_stats(&buf_open_08, &buf_open_55, w_b, 600, 350, 1280, 820);
+            let (d_55_100, c_55_100) = diff_region_stats(&buf_open_55, &buf_open_100, w_b, 600, 350, 1280, 820);
+            assert!(c_08_55 > 4000 && c_55_100 > 2000, "multi-frame open must visibly morph across pixels");
+
+            // Step 2: Queue Popover Animated Close (must NOT instantly pop out!)
+            ui.execute_action(UiAction::ToggleQueuePopover);
+            assert!(!ui.show_queue_popover);
+            assert!(ui.has_active_ui_motion(), "closing Queue popover must stay alive for animated suck-back!");
+            let mut captured_close_mid = false;
+            let mut buf_close_mid = Vec::new();
+            for _ in 0..32 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                let v = ui.queue_popover_open_spring.value;
+                if !captured_close_mid && v <= 0.62 && v >= 0.22 {
+                    r.pending_capture_path = Some(out_dir.join("qa_1e_queue_close_mid.png"));
+                    ui.step_and_render_ex(&mut r, 0.001, false);
+                    buf_close_mid = r.readback_backbuffer_bgra().expect("rb close mid").2;
+                    captured_close_mid = true;
+                }
+            }
+            let (_, _, buf_closed) = r.readback_backbuffer_bgra().expect("rb closed");
+            assert!(captured_close_mid, "closing Queue popover must render mid-retract droplet frame!");
+            let (d_mid_closed, c_mid_closed) = diff_region_stats(&buf_close_mid, &buf_closed, w_b, 600, 350, 1280, 820);
+            assert!(
+                c_mid_closed > 2000,
+                "mid-close frame must still draw retracting glass droplet (changed={c_mid_closed})"
+            );
+            assert!(
+                ui.queue_popover_open_spring.value <= 0.015,
+                "Queue popover close spring must settle cleanly to idle"
+            );
+
+            // Step 3: More Popover Open + Close
+            ui.execute_action(UiAction::ToggleMorePopover);
+            for _ in 0..10 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            assert!(ui.more_popover_open_spring.value > 0.5);
+            ui.execute_action(UiAction::ToggleMorePopover);
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert!(ui.more_popover_open_spring.value > 0.3, "More popover must animate closed");
+            for _ in 0..30 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+
+            // Step 4: Context Menu Open + Mid-Morph + Settled + Animated Close
+            ui.execute_action(UiAction::OpenTrackContextMenu {
+                track: ui.hybrid_queue[0].clone(),
+                anchor: RectF::new(820.0, 220.0, 32.0, 32.0),
+            });
+            for _ in 0..6 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            r.pending_capture_path = Some(out_dir.join("qa_1f_context_menu_open_mid.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            for _ in 0..24 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            r.pending_capture_path = Some(out_dir.join("qa_1g_context_menu_settled.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_cm_open) = r.readback_backbuffer_bgra().expect("rb cm open");
+            ui.execute_action(UiAction::CloseContextMenu);
+            assert!(ui.context_menu.is_none());
+            for _ in 0..4 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            let (_, _, buf_cm_closing) = r.readback_backbuffer_bgra().expect("rb cm closing");
+            for _ in 0..28 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            let (_, _, buf_cm_closed) = r.readback_backbuffer_bgra().expect("rb cm closed");
+            let (_, c_cm_closing) = diff_region_stats(&buf_cm_closing, &buf_cm_closed, w_b, 560, 180, 1080, 620);
+            assert!(c_cm_closing > 1500, "Context Menu must animate close cleanly (changed={c_cm_closing})");
+            let (_, _) = (d_08_55, d_55_100);
+            let (_, _) = (d_mid_closed, buf_cm_open);
+
+            // Step 5: Floating Modal (WhatsNew) Open + Animated Close
+            ui.whats_new_modal = Some(WhatsNewModalState {
+                version: "0.3.0".to_string(),
+                summary_lines: vec![
+                    "新增液态玻璃灵动弹窗与专辑背景色彩展开动效".to_string(),
+                    "支持自定义纯色、位图、矢量与动态 SVG 背景".to_string(),
+                ],
+            });
+            ui.whats_new_modal_open_spring = am_light_lib::lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0);
+            ui.whats_new_modal_open_spring.target = 1.0;
+            for _ in 0..28 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            r.pending_capture_path = Some(out_dir.join("qa_1h_modal_settled.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            ui.execute_action(UiAction::DismissWhatsNewModal);
+            for _ in 0..4 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            assert!(ui.whats_new_modal_open_spring.value > 0.15, "Modal must animate close smoothly");
+            for _ in 0..32 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            println!(
+                "[QA-1-POPUPS] queue_peak={max_spring_val:.4}, open_diff=({c_08_55},{c_55_100}), close_mid_diff={c_mid_closed}, cm_close_diff={c_cm_closing}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // PART F (Category 2): Album Click -> Expanding Album-Color Background (Open + Back + 2 Real Albums!)
+        // --------------------------------------------------------------------
+        {
+            ui.route = PageRoute::Home;
+            ui.scroll_y = 0.0;
+            ui.scroll_target_y = 0.0;
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_home_sb) = r.readback_backbuffer_bgra().expect("rb home sb");
+            let sb_rgb_before = avg_rgb(&buf_home_sb, 1400, 40, 620, 180, 760);
+
+            // Click Crimson Album Card at (620, 340, 180, 180)
+            ui.execute_action(UiAction::OpenContainerFromCard {
+                kind: "albums".to_string(),
+                id: "alb_crimson".to_string(),
+                title_hint: "网络热播：C-Pop".to_string(),
+                artwork_url: Some(crimson_url.clone()),
+                motion_video_url: None,
+                card_rect: RectF::new(620.0, 340.0, 180.0, 180.0),
+                card_radius: 14.0,
+            });
+            assert!(ui.album_bg_expand.is_some());
+            // Snap exact keyframes t = 0.10, 0.35, 0.70, 1.0 (while also verifying spring advances naturally!)
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            assert!(ui.album_bg_expand_spring.value > 0.02, "album_bg_expand_spring must advance on step");
+
+            let mut buf_t10 = Vec::new();
+            let mut buf_t100_crimson = Vec::new();
+            for (tag, tv) in [
+                ("qa_2a_album_crimson_t10.png", 0.10f32),
+                ("qa_2b_album_crimson_t35.png", 0.35f32),
+                ("qa_2c_album_crimson_t70.png", 0.70f32),
+                ("qa_2d_album_crimson_t100.png", 1.00f32),
+            ] {
+                ui.album_bg_expand_spring.snap(tv);
+                r.pending_capture_path = Some(out_dir.join(tag));
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+                if (tv - 0.10).abs() < 0.01 {
+                    buf_t10 = r.readback_backbuffer_bgra().expect("rb t10").2;
+                }
+                if (tv - 1.00).abs() < 0.01 {
+                    buf_t100_crimson = r.readback_backbuffer_bgra().expect("rb t100").2;
+                }
+            }
+            // Check corner far outside origin_rect at t=0.10 vs t=1.00 (x=1180..1360, y=680..800)
+            let far_t10 = avg_rgb(&buf_t10, 1400, 1180, 680, 1360, 780);
+            let far_t100 = avg_rgb(&buf_t100_crimson, 1400, 1180, 680, 1360, 780);
+            let center_t100_crimson = avg_rgb(&buf_t100_crimson, 1400, 960, 120, 1340, 260);
+            let sb_rgb_after = avg_rgb(&buf_t100_crimson, 1400, 40, 620, 180, 760);
+            // Also verify ZERO ghost title text leaks above/outside expanding sheet at t=0.10 (x=540..780, y=80..140)
+            let top_outside_t10 = avg_rgb(&buf_t10, 1400, 540, 80, 780, 140);
+            let top_outside_luma =
+                0.2126 * top_outside_t10.0 + 0.7152 * top_outside_t10.1 + 0.0722 * top_outside_t10.2;
+            assert!(
+                top_outside_luma < 24.0,
+                "Detail header text must stay strictly clipped inside expanding sheet at t=0.10 (top_outside_luma={top_outside_luma:.1})"
+            );
+
+            // NavigateBack -> smooth retracting album-color sheet!
+            ui.execute_action(UiAction::NavigateBack);
+            assert!(ui.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing));
+            ui.album_bg_expand_spring.snap(0.45);
+            r.pending_capture_path = Some(out_dir.join("qa_2e_album_crimson_back_t45.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            for _ in 0..35 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            assert!(ui.album_bg_expand.is_none(), "NavigateBack album retract must clear when settled");
+
+            // Now open Album B (Emerald-Teal) and verify REAL extracted album color shift!
+            ui.execute_action(UiAction::OpenContainerFromCard {
+                kind: "albums".to_string(),
+                id: "alb_emerald".to_string(),
+                title_hint: "Spin Emerald".to_string(),
+                artwork_url: Some(emerald_url.clone()),
+                motion_video_url: None,
+                card_rect: RectF::new(840.0, 340.0, 180.0, 180.0),
+                card_radius: 14.0,
+            });
+            ui.album_bg_expand_spring.snap(1.0);
+            for _ in 0..18 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            r.pending_capture_path = Some(out_dir.join("qa_2f_album_emerald_t100.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_t100_emerald) = r.readback_backbuffer_bgra().expect("rb emerald");
+            let center_t100_emerald = avg_rgb(&buf_t100_emerald, 1400, 960, 120, 1340, 260);
+
+            println!(
+                "[QA-2-ALBUM] far_t10={far_t10:?} far_t100={far_t100:?} crimson_bg={center_t100_crimson:?} emerald_bg={center_t100_emerald:?} sb_before={sb_rgb_before:?} sb_after={sb_rgb_after:?}"
+            );
+            assert!(
+                far_t100.0 > far_t10.0 + 14.0,
+                "Expanding crimson backdrop must grow outward from origin_rect to fill far viewport corner"
+            );
+            assert!(
+                center_t100_crimson.0 > center_t100_crimson.1 + 18.0,
+                "Crimson album backdrop must derive warm crimson-magenta hue (got {center_t100_crimson:?})"
+            );
+            assert!(
+                center_t100_emerald.1 > center_t100_emerald.0 + 14.0,
+                "Emerald album backdrop must derive cool emerald-teal hue (got {center_t100_emerald:?})"
+            );
+            assert!(
+                sb_rgb_after.0 > sb_rgb_before.0 + 6.0,
+                "Left sidebar must smoothly pick up album-derived crimson tint (before={sb_rgb_before:?}, after={sb_rgb_after:?})"
+            );
+            ui.execute_action(UiAction::Navigate(PageRoute::Home));
+            ui.album_bg_expand = None;
+            ui.album_bg_expand_spring.snap(0.0);
+            for _ in 0..18 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // PART G (Category 3): Custom Solid Color + Bitmap (Dim & Blur) + Animated SVG + Corrupt SVG
+        // --------------------------------------------------------------------
+        {
+            // (a) Custom Solid Color
+            ui.execute_action(UiAction::SetCustomBgMode(CustomBgMode::SolidColor));
+            ui.execute_action(UiAction::SetCustomBgColor([28, 74, 142]));
+            ui.settings.custom_bg_dim = 0.22;
+            r.pending_capture_path = Some(out_dir.join("qa_3a_custom_solid_home.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_solid) = r.readback_backbuffer_bgra().expect("rb solid");
+            let solid_rgb = avg_rgb(&buf_solid, 1400, 520, 68, 1300, 140);
+            assert!(
+                solid_rgb.2 > solid_rgb.0 + 22.0,
+                "Custom SolidColor [28,74,142] must paint sapphire-blue backdrop (got {solid_rgb:?})"
+            );
+
+            // (b) Custom Static Bitmap + Dim & Blur Controls
+            ui.settings.custom_bg_mode = CustomBgMode::CustomMedia;
+            ui.settings.custom_bg_path = bmp_bg_path.to_string_lossy().to_string();
+            ui.settings.custom_bg_dim = 0.20;
+            ui.settings.custom_bg_blur = 0.0;
+            r.pending_capture_path = Some(out_dir.join("qa_3b_custom_bmp_sharp.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_bmp_sharp) = r.readback_backbuffer_bgra().expect("rb bmp sharp");
+            assert_eq!(r.loaded_custom_bg_media_kind(), CustomBgMediaKind::StaticImage);
+
+            // Measure spatial high-frequency edge energy on sharp vs blurred bitmap (empty top-right canvas band)
+            let edge_energy = |buf: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| -> f64 {
+                let mut e = 0.0f64;
+                let mut n = 0u64;
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        let a = luma_at(buf, 1400, px, py);
+                        let b = luma_at(buf, 1400, px + 1, py);
+                        e += (a - b).abs() as f64;
+                        n += 1;
+                    }
+                }
+                e / (n.max(1) as f64)
+            };
+            let sharp_luma = {
+                let c = avg_rgb(&buf_bmp_sharp, 1400, 520, 68, 1300, 140);
+                0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2
+            };
+            let sharp_edge = edge_energy(&buf_bmp_sharp, 520, 68, 1298, 140);
+
+            ui.settings.custom_bg_dim = 0.68;
+            ui.settings.custom_bg_blur = 16.0;
+            r.pending_capture_path = Some(out_dir.join("qa_3c_custom_bmp_dim_blur.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_bmp_blur) = r.readback_backbuffer_bgra().expect("rb bmp blur");
+            let blur_luma = {
+                let c = avg_rgb(&buf_bmp_blur, 1400, 520, 68, 1300, 140);
+                0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2
+            };
+            let blur_edge = edge_energy(&buf_bmp_blur, 520, 68, 1298, 140);
+            assert!(
+                blur_luma < sharp_luma * 0.65,
+                "Increasing dimming 0.20->0.68 must darken backdrop (sharp={sharp_luma:.1}, dim={blur_luma:.1})"
+            );
+            assert!(
+                blur_edge < sharp_edge * 0.60,
+                "Increasing blur 0->16 DIP must measurably soften high-frequency edges (sharp={sharp_edge:.2}, blur={blur_edge:.2})"
+            );
+
+            // (c) Animated Vector SVG (`t = 0.0s` vs `t = 0.5s` pixel diff > 0!)
+            let svg_cfg = CustomBgConfig {
+                mode: CustomBgMode::CustomMedia,
+                color_rgb: [18, 22, 32],
+                media_path: svg_anim_path.to_string_lossy().to_string(),
+                dim: 0.22,
+                blur_dip: 0.0,
+            };
+            let full_area = RectF::new(0.0, 0.0, 1400.0, 880.0);
+            r.pending_capture_path = Some(out_dir.join("qa_3d_animated_svg_t0.png"));
+            r.begin_draw(Color::rgb(8, 8, 10));
+            assert!(r.draw_custom_background_at_time(full_area, &svg_cfg, 0.0, false));
+            r.end_window_draw_and_present(0.0, true, 0);
+            let (_, _, buf_svg_t0) = r.readback_backbuffer_bgra().expect("rb svg t0");
+            assert_eq!(r.loaded_custom_bg_media_kind(), CustomBgMediaKind::AnimatedSvg);
+            assert!(r.has_active_custom_bg_animation(&svg_cfg, false));
+            assert!(!r.has_active_custom_bg_animation(&svg_cfg, true), "reduce_motion must pause animated SVG");
+
+            r.pending_capture_path = Some(out_dir.join("qa_3e_animated_svg_t500ms.png"));
+            r.begin_draw(Color::rgb(8, 8, 10));
+            assert!(r.draw_custom_background_at_time(full_area, &svg_cfg, 0.5, false));
+            r.end_window_draw_and_present(0.0, true, 0);
+            let (_, _, buf_svg_t5) = r.readback_backbuffer_bgra().expect("rb svg t5");
+            let (svg_sad, svg_changed) = diff_region_stats(&buf_svg_t0, &buf_svg_t5, 1400, 100, 100, 1300, 780);
+            assert!(
+                svg_changed > 20_000 && svg_sad > 500_000,
+                "Animated SVG must visibly animate between t=0.0s and t=0.5s (changed={svg_changed}, sad={svg_sad})"
+            );
+
+            // Also test malformed SVG degrades safely with zero panic & zero D2D errors
+            let broken_cfg = CustomBgConfig {
+                mode: CustomBgMode::CustomMedia,
+                media_path: svg_broken_path.to_string_lossy().to_string(),
+                ..Default::default()
+            };
+            r.begin_draw(Color::rgb(8, 8, 10));
+            let _ = r.draw_custom_background_at_time(full_area, &broken_cfg, 0.0, false);
+            r.end_window_draw_and_present(0.0, true, 0);
+
+            println!(
+                "[QA-3-CUSTOMBG] solid_rgb={solid_rgb:?}, bmp(luma {sharp_luma:.1}->{blur_luma:.1}, edge {sharp_edge:.2}->{blur_edge:.2}), svg_anim(changed={svg_changed}, sad={svg_sad})"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // PART H (Category 4): Settings Page Live Dynamic Liquid Glass (Top Bar + MiniPlayer + Output Device Popover + Section 4 Cards!)
+        // --------------------------------------------------------------------
+        {
+            ui.execute_action(UiAction::Navigate(PageRoute::Settings));
+            assert!(!ui.glass_off(), "Settings page must have dynamic Liquid Glass ON");
+            // Warm page_transition so Settings cards render at 100% settled opacity
+            for _ in 0..18 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+
+            // 1. Settings with Default obsidian background scrolled to Section 4
+            ui.settings.custom_bg_mode = CustomBgMode::Default;
+            ui.scroll_y = 1040.0;
+            ui.scroll_target_y = 1040.0;
+            ui.mouse_pos = (-100.0, -100.0);
+            r.pending_capture_path = Some(out_dir.join("qa_4a_settings_obsidian_sec4.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_set_obs) = r.readback_backbuffer_bgra().expect("rb set obs");
+
+            // 2. Settings with Custom SolidColor mode showing ALL Section 4 color swatches + RGB sliders + dimming + bottom controls (zero clipping!)
+            ui.settings.custom_bg_mode = CustomBgMode::SolidColor;
+            ui.settings.custom_bg_color = [34, 86, 152];
+            ui.settings.custom_bg_dim = 0.25;
+            ui.scroll_y = 1160.0;
+            ui.scroll_target_y = 1160.0;
+            r.pending_capture_path = Some(out_dir.join("qa_4b_settings_solid_sec4.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            ui.scroll_y = 1520.0;
+            ui.scroll_target_y = 1520.0;
+            r.pending_capture_path = Some(out_dir.join("qa_4e_settings_solid_sec4_bottom.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+            // 3. Settings with vivid Custom Animated SVG background + Output Device Liquid Glass Popover OPEN!
+            ui.settings.custom_bg_mode = CustomBgMode::CustomMedia;
+            ui.settings.custom_bg_path = svg_anim_path.to_string_lossy().to_string();
+            ui.settings.custom_bg_dim = 0.26;
+            ui.settings.custom_bg_blur = 4.0;
+            ui.scroll_y = 1160.0;
+            ui.scroll_target_y = 1160.0;
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_set_vivid) = r.readback_backbuffer_bgra().expect("rb set vivid");
+
+            // Quantitative refraction proof on Settings page: MiniPlayer capsule (y=808..860) MUST measurably refract vivid background!
+            let (mini_sad, mini_changed) = diff_region_stats(&buf_set_obs, &buf_set_vivid, 1400, 480, 810, 1140, 862);
+            // Also check Top Bar glass area (y=12..46)
+            let (top_sad, top_changed) = diff_region_stats(&buf_set_obs, &buf_set_vivid, 1400, 250, 12, 1380, 46);
+            assert!(
+                mini_changed > 4000 && mini_sad > 50_000,
+                "Settings Floating MiniPlayer must visibly refract live Settings backdrop (changed={mini_changed}, sad={mini_sad})"
+            );
+            assert!(
+                top_changed > 800 && top_sad > 10_000,
+                "Settings Top Bar Liquid Glass controls must visibly refract live Settings backdrop (changed={top_changed}, sad={top_sad})"
+            );
+
+            // Open Output Device Popover on Settings page (scrolled to top where device row sits)
+            ui.scroll_y = 0.0;
+            ui.scroll_target_y = 0.0;
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            ui.execute_action(UiAction::ToggleOutputDevicePopover);
+            for _ in 0..28 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            r.pending_capture_path = Some(out_dir.join("qa_4c_settings_svg_output_popover.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            // Also capture Section 4 in CustomMedia mode (showing File Picker + `动态 SVG` badge + dimming + blur sliders!)
+            ui.execute_action(UiAction::CloseOutputDevicePopover);
+            for _ in 0..30 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            ui.scroll_y = 1140.0;
+            ui.scroll_target_y = 1140.0;
+            r.pending_capture_path = Some(out_dir.join("qa_4d_settings_media_sec4.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+            println!(
+                "[QA-4-SETTINGS-GLASS] mini_refract=(changed={mini_changed}, sad={mini_sad}), top_refract=(changed={top_changed}, sad={top_sad})"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // PART I (Category 5c): Lyrics Page Airy Shadows (Cover + Top/Bottom-Right Glass Controls)
+        // --------------------------------------------------------------------
+        {
+            ui.settings.custom_bg_mode = CustomBgMode::Default;
+            ui.route = PageRoute::Home;
+            ui.show_lyrics_overlay = true;
+            ui.lyrics_open_spring.snap(1.0);
+            ui.mouse_pos = (64.0, 30.0); // show top-left/top-right floating glass controls cleanly
+            // Warm several frames so aurora palette settles onto warm champagne cover
+            for _ in 0..10 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            r.pending_capture_path = Some(out_dir.join("qa_5c_lyrics_airy_shadows.png"));
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            let (_, _, buf_lyr) = r.readback_backbuffer_bgra().expect("rb lyrics");
+
+            // Also directly measure `draw_soft_cover_shadow` over a bright uniform aurora canvas (`rgb(112, 96, 82)`)
+            // so we get an exact detrended shadow profile matching `@video-analyst` #7!
+            r.begin_draw(Color::rgb(112, 96, 82));
+            r.fill_rect(RectF::new(0.0, 0.0, 1400.0, 880.0), Color::rgb(112, 96, 82));
+            let test_cov = RectF::new(200.0, 220.0, 326.0, 326.0);
+            r.draw_soft_cover_shadow(test_cov, 16.0, 8.0, 12.0, 0.14);
+            r.fill_rounded_rect(test_cov, 16.0, Color::rgb(228, 204, 180));
+            r.end_window_draw_and_present(0.0, true, 0);
+            let (_, _, buf_sh) = r.readback_backbuffer_bgra().expect("rb cover shadow bench");
+
+            let bg_ref = luma_at(&buf_sh, 1400, 900, 400);
+            let above_2 = luma_at(&buf_sh, 1400, 363, 217);
+            let below_2 = luma_at(&buf_sh, 1400, 363, 548);
+            let below_10 = luma_at(&buf_sh, 1400, 363, 556);
+            let below_30 = luma_at(&buf_sh, 1400, 363, 576);
+            let top_darken_pct = ((bg_ref - above_2) / bg_ref.max(1.0) * 100.0).max(0.0);
+            let bot_darken_pct = ((bg_ref - below_2) / bg_ref.max(1.0) * 100.0).max(0.0);
+            let bot30_darken_pct = ((bg_ref - below_30) / bg_ref.max(1.0) * 100.0).max(0.0);
+            println!(
+                "[QA-5C-SHADOW] bg_luma={bg_ref:.1}, top(-3px)={top_darken_pct:.2}%, bot(+2px)={bot_darken_pct:.2}%, bot(+10px)={:.2}%, bot(+30px)={bot30_darken_pct:.2}%",
+                ((bg_ref - below_10) / bg_ref.max(1.0) * 100.0).max(0.0)
+            );
+            assert!(
+                top_darken_pct < 3.5,
+                "Lyrics cover top edge must have near-zero dark halo (got {top_darken_pct:.2}%)"
+            );
+            assert!(
+                bot_darken_pct > 2.5 && bot_darken_pct < 24.0,
+                "Lyrics cover bottom shadow must be airy & subtle (got {bot_darken_pct:.2}%)"
+            );
+            assert!(
+                bot30_darken_pct < 6.0,
+                "Lyrics cover shadow must dissipate smoothly by 30 DIP (got {bot30_darken_pct:.2}%)"
+            );
+            let _ = buf_lyr;
+        }
+
+        // --------------------------------------------------------------------
+        // PART J (Category 6): Hard Engineering Quality Gate (Zero D2D Errors + Zero Disk Pollution)
+        // --------------------------------------------------------------------
+        assert_eq!(
+            r.total_d2d_end_draw_errors(),
+            0,
+            "ZERO Direct2D EndDraw errors allowed across entire V2 Liquid Glass QA suite"
+        );
+
+        for shot in [
+            "qa_1a_queue_open_t08.png",
+            "qa_1b_queue_open_t25.png",
+            "qa_1c_queue_open_t55.png",
+            "qa_1d_queue_open_t100.png",
+            "qa_1e_queue_close_mid.png",
+            "qa_1f_context_menu_open_mid.png",
+            "qa_1g_context_menu_settled.png",
+            "qa_1h_modal_settled.png",
+            "qa_2a_album_crimson_t10.png",
+            "qa_2b_album_crimson_t35.png",
+            "qa_2c_album_crimson_t70.png",
+            "qa_2d_album_crimson_t100.png",
+            "qa_2e_album_crimson_back_t45.png",
+            "qa_2f_album_emerald_t100.png",
+            "qa_3a_custom_solid_home.png",
+            "qa_3b_custom_bmp_sharp.png",
+            "qa_3c_custom_bmp_dim_blur.png",
+            "qa_3d_animated_svg_t0.png",
+            "qa_3e_animated_svg_t500ms.png",
+            "qa_4a_settings_obsidian_sec4.png",
+            "qa_4b_settings_solid_sec4.png",
+            "qa_4c_settings_svg_output_popover.png",
+            "qa_4d_settings_media_sec4.png",
+            "qa_4e_settings_solid_sec4_bottom.png",
+            "qa_5a_vertical_specular_bench.png",
+            "qa_5b_sidebar_smoothness.png",
+            "qa_5c_lyrics_airy_shadows.png",
+        ] {
+            let p = out_dir.join(shot);
+            assert!(p.exists(), "expected QA screenshot {}", p.display());
+        }
+
+        r.release_custom_bg_resources();
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        drop(r);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

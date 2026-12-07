@@ -7,6 +7,7 @@ pub mod backends;
 pub mod bilibili_api;
 pub mod binaural_dsp;
 pub mod bplist;
+pub mod custom_bg;
 pub mod downloads;
 pub mod drm_fix;
 pub mod i18n;
@@ -17,6 +18,7 @@ pub mod lyrics;
 pub mod motion_art;
 pub mod netease_api;
 pub mod perf_policy;
+pub mod playlist_export;
 pub mod qq_api;
 pub mod smtc;
 pub mod spotify_api;
@@ -29,6 +31,8 @@ pub mod watchdog;
 pub mod app_ui;
 #[cfg(target_os = "windows")]
 pub mod d2d_renderer;
+#[cfg(target_os = "windows")]
+pub mod liquid_glass_gpu;
 #[cfg(target_os = "windows")]
 pub mod lyrics_view;
 #[cfg(target_os = "windows")]
@@ -187,6 +191,130 @@ pub fn format_tray_tooltip(track_title: &str) -> String {
     } else {
         format!("AM Light - {trimmed}")
     }
+}
+
+/// Minimum interval between consecutive `Shell_NotifyIconW(NIM_MODIFY)` tooltip updates during
+/// rapid track-change bursts so a slow `explorer.exe` cannot stall `WndProc`.
+pub const TRAY_TOOLTIP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Returns `true` when `next_tip` represents an empty or default/reset tray tooltip (`""` or `"AM Light"`).
+#[inline]
+pub fn is_tray_tooltip_reset(next_tip: &str) -> bool {
+    let trimmed = next_tip.trim();
+    trimmed.is_empty() || trimmed == "AM Light"
+}
+
+/// Decision returned by [`TrayTooltipGate::evaluate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayTooltipDecision {
+    /// Identical to the last successfully applied tooltip — skip `Shell_NotifyIconW` RPC.
+    SkipIdentical,
+    /// Rapid burst within `TRAY_TOOLTIP_MIN_INTERVAL` — defer by the remaining duration.
+    Throttle(std::time::Duration),
+    /// Proceed with synchronous `Shell_NotifyIconW(NIM_MODIFY)` tooltip update.
+    ApplyNow,
+}
+
+/// Deduplicates and rate-limits Windows tray tooltip updates while caching only the last
+/// **successfully applied** tooltip string.
+#[derive(Clone, Debug, Default)]
+pub struct TrayTooltipGate {
+    last_applied_tooltip: Option<String>,
+    last_applied_at: Option<std::time::Instant>,
+}
+
+impl TrayTooltipGate {
+    pub const fn new() -> Self {
+        Self {
+            last_applied_tooltip: None,
+            last_applied_at: None,
+        }
+    }
+
+    /// Initializes the cache with a tooltip already applied during startup `NIM_ADD` without
+    /// imposing a burst throttle on the first subsequent track update.
+    pub fn with_applied_unthrottled(tooltip: String) -> Self {
+        Self {
+            last_applied_tooltip: Some(tooltip),
+            last_applied_at: None,
+        }
+    }
+
+    /// Resets the cached tooltip string and throttle timestamp (e.g. on `TaskbarCreated`,
+    /// tray icon recreate, or `NIM_MODIFY` failure).
+    pub fn reset(&mut self) {
+        self.last_applied_tooltip = None;
+        self.last_applied_at = None;
+    }
+
+    /// Records a successfully applied tooltip string and timestamp.
+    pub fn record_applied(&mut self, tooltip: String, now: std::time::Instant) {
+        self.last_applied_tooltip = Some(tooltip);
+        self.last_applied_at = Some(now);
+    }
+
+    #[inline]
+    pub fn last_applied_tooltip(&self) -> Option<&str> {
+        self.last_applied_tooltip.as_deref()
+    }
+
+    /// Evaluates whether a tooltip update for `next_tip` should be skipped, throttled, or applied.
+    pub fn evaluate(&self, next_tip: &str, now: std::time::Instant) -> TrayTooltipDecision {
+        if self.last_applied_tooltip.as_deref() == Some(next_tip) {
+            return TrayTooltipDecision::SkipIdentical;
+        }
+        if !is_tray_tooltip_reset(next_tip) {
+            if let Some(last_at) = self.last_applied_at {
+                let elapsed = now.saturating_duration_since(last_at);
+                if elapsed < TRAY_TOOLTIP_MIN_INTERVAL {
+                    return TrayTooltipDecision::Throttle(TRAY_TOOLTIP_MIN_INTERVAL - elapsed);
+                }
+            }
+        }
+        TrayTooltipDecision::ApplyNow
+    }
+}
+
+/// Maximum number of dropped items processed in a single `WM_DROPFILES` event.
+pub const MAX_DROPPED_FILES_PER_EVENT: usize = 256;
+
+/// Returns `true` when a dropped path is either a supported audio file or a directory
+/// (`path.is_dir()`).
+#[inline]
+pub fn is_dropped_audio_or_dir(path: &std::path::Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    let is_local_extra_audio = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "aac" | "mp4" | "ogg" | "opus" | "wma" | "m4b"
+            )
+        });
+    crate::am_import::is_supported_local_audio_path(path) || is_local_extra_audio
+}
+
+/// Classifies dropped `WM_DROPFILES` paths (capped at [`MAX_DROPPED_FILES_PER_EVENT`]) into
+/// `(audio_and_dir_paths, first_lyrics_path)`.
+pub fn classify_dropped_paths<I>(
+    paths: I,
+) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>)
+where
+    I: IntoIterator<Item = std::path::PathBuf>,
+{
+    let mut audio_and_dir_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut first_lyrics_path: Option<std::path::PathBuf> = None;
+    for path in paths.into_iter().take(MAX_DROPPED_FILES_PER_EVENT) {
+        if is_dropped_audio_or_dir(&path) {
+            audio_and_dir_paths.push(path);
+        } else if first_lyrics_path.is_none() {
+            first_lyrics_path = Some(path);
+        }
+    }
+    (audio_and_dir_paths, first_lyrics_path)
 }
 
 /// Encodes UTF-8 text into a fixed-size UTF-16 buffer `[u16; N]`, safely truncated to at most
@@ -348,6 +476,7 @@ mod win_app {
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
     const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
+    const TRAY_TOOLTIP_FLUSH_TIMER_ID: usize = 0xA119;
 
     struct WindowContext {
         renderer: D2DRenderer,
@@ -368,7 +497,8 @@ mod win_app {
         tray_added: bool,
         tray_icon: HICON,
         taskbar_created_msg: u32,
-        last_tray_tooltip: String,
+        tray_tooltip_gate: crate::TrayTooltipGate,
+        tray_tooltip_timer_armed: bool,
         tray_hint_shown: bool,
     }
 
@@ -470,35 +600,161 @@ mod win_app {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
+    unsafe fn apply_tray_tooltip_update(hwnd: HWND) {
+        enum Action {
+            None { cancel_timer: bool },
+            Defer { delay_ms: u32, arm_timer: bool },
+            Apply { tip: String, cancel_timer: bool },
+        }
+
+        let mut action = Action::None {
+            cancel_timer: false,
+        };
+        let now = Instant::now();
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    if !ctx.tray_added {
+                        let cancel_timer = ctx.tray_tooltip_timer_armed;
+                        ctx.tray_tooltip_timer_armed = false;
+                        action = Action::None { cancel_timer };
+                        return;
+                    }
+                    let next_tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
+                    match ctx.tray_tooltip_gate.evaluate(&next_tip, now) {
+                        crate::TrayTooltipDecision::SkipIdentical => {
+                            let cancel_timer = ctx.tray_tooltip_timer_armed;
+                            ctx.tray_tooltip_timer_armed = false;
+                            action = Action::None { cancel_timer };
+                        }
+                        crate::TrayTooltipDecision::Throttle(remaining) => {
+                            let arm_timer = !ctx.tray_tooltip_timer_armed;
+                            if arm_timer {
+                                ctx.tray_tooltip_timer_armed = true;
+                            }
+                            let delay_ms = (remaining.as_millis() as u32)
+                                .saturating_add(16)
+                                .clamp(32, 1000);
+                            action = Action::Defer {
+                                delay_ms,
+                                arm_timer,
+                            };
+                        }
+                        crate::TrayTooltipDecision::ApplyNow => {
+                            let cancel_timer = ctx.tray_tooltip_timer_armed;
+                            ctx.tray_tooltip_timer_armed = false;
+                            action = Action::Apply {
+                                tip: next_tip,
+                                cancel_timer,
+                            };
+                        }
+                    }
+                }
+            }
+        });
+
+        match action {
+            Action::None { cancel_timer } => {
+                if cancel_timer {
+                    let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
+                }
+            }
+            Action::Defer {
+                delay_ms,
+                arm_timer,
+            } => {
+                if arm_timer
+                    && SetTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID, delay_ms, None) == 0
+                {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.tray_tooltip_timer_armed = false;
+                            }
+                        }
+                    });
+                }
+            }
+            Action::Apply { tip, cancel_timer } => {
+                if cancel_timer {
+                    let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
+                }
+                if update_tray_tooltip(hwnd, &tip) {
+                    let applied_at = Instant::now();
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.tray_added {
+                                    ctx.tray_tooltip_gate.record_applied(tip, applied_at);
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    crate::logger::warn(
+                        "tray",
+                        "NIM_MODIFY tooltip failed; marking tray_added=false and resetting tooltip cache",
+                    );
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.tray_added = false;
+                                ctx.tray_tooltip_gate.reset();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     unsafe fn hide_window_to_tray(hwnd: HWND) {
-        let mut snapshot: Option<(bool, HICON, String, bool)> = None;
+        let mut snapshot: Option<(bool, HICON, String, bool, bool)> = None;
         WIN_CTX.with(|cell| {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
                     let tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
-                    ctx.last_tray_tooltip = tip.clone();
-                    snapshot = Some((ctx.tray_added, ctx.tray_icon, tip, ctx.tray_hint_shown));
+                    let cancel_timer = ctx.tray_tooltip_timer_armed;
+                    ctx.tray_tooltip_timer_armed = false;
+                    snapshot = Some((
+                        ctx.tray_added,
+                        ctx.tray_icon,
+                        tip,
+                        ctx.tray_hint_shown,
+                        cancel_timer,
+                    ));
                 }
             }
         });
-        let Some((was_added, hicon, tooltip, hint_shown)) = snapshot else {
+        let Some((was_added, hicon, tooltip, hint_shown, cancel_timer)) = snapshot else {
             crate::logger::warn("tray", "WIN_CTX unavailable during hide_window_to_tray; minimizing instead");
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
             return;
         };
+        if cancel_timer {
+            let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
+        }
 
-        let mut tray_ok = refresh_tray_icon(hwnd, hicon, &tooltip);
-        if !tray_ok {
+        let refreshed = refresh_tray_icon(hwnd, hicon, &tooltip);
+        let tray_ok = if refreshed {
+            true
+        } else {
             crate::logger::info(
                 "tray",
                 &format!("Tray icon absent or stale (was_added={was_added}); re-adding before hide"),
             );
-            tray_ok = add_tray_icon(hwnd, hicon, &tooltip);
-        }
+            add_tray_icon(hwnd, hicon, &tooltip)
+        };
+        let applied_at = Instant::now();
         WIN_CTX.with(|cell| {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
                     ctx.tray_added = tray_ok;
+                    if refreshed {
+                        ctx.tray_tooltip_gate.record_applied(tooltip, applied_at);
+                    } else {
+                        ctx.tray_tooltip_gate.reset();
+                    }
                 }
             }
         });
@@ -1023,6 +1279,16 @@ mod win_app {
                             }
                         }
                     });
+                } else if wparam.0 == TRAY_TOOLTIP_FLUSH_TIMER_ID {
+                    let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.tray_tooltip_timer_armed = false;
+                            }
+                        }
+                    });
+                    apply_tray_tooltip_update(hwnd);
                 } else if wparam.0 == SIZEMOVE_TIMER_ID && !IsIconic(hwnd).as_bool() {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -1679,32 +1945,18 @@ mod win_app {
                 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
                 let hdrop = HDROP(wparam.0 as *mut c_void);
                 let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                let mut audio_paths: Vec<std::path::PathBuf> = Vec::new();
-                let mut first_lyrics_path: Option<std::path::PathBuf> = None;
+                let limit = (count as usize).min(crate::MAX_DROPPED_FILES_PER_EVENT);
+                let mut dropped: Vec<std::path::PathBuf> = Vec::with_capacity(limit);
                 let mut path_buf = [0u16; 520];
-                for i in 0..count.min(256) {
-                    let len = DragQueryFileW(hdrop, i, Some(&mut path_buf));
+                for i in 0..limit {
+                    let len = DragQueryFileW(hdrop, i as u32, Some(&mut path_buf));
                     if len > 0 {
-                        let path_str = String::from_utf16_lossy(&path_buf[..len as usize]);
-                        let path = std::path::PathBuf::from(path_str);
-                        let is_local_extra_audio = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| {
-                                matches!(
-                                    ext.to_ascii_lowercase().as_str(),
-                                    "aac" | "mp4" | "ogg" | "opus" | "wma" | "m4b"
-                                )
-                            });
-                        if crate::am_import::is_supported_local_audio_path(&path)
-                            || is_local_extra_audio
-                        {
-                            audio_paths.push(path);
-                        } else if first_lyrics_path.is_none() {
-                            first_lyrics_path = Some(path);
-                        }
+                        let used = (len as usize).min(path_buf.len());
+                        let path_str = String::from_utf16_lossy(&path_buf[..used]);
+                        dropped.push(std::path::PathBuf::from(path_str));
                     }
                 }
+                let (audio_paths, first_lyrics_path) = crate::classify_dropped_paths(dropped);
                 if !audio_paths.is_empty() || first_lyrics_path.is_some() {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -1763,32 +2015,7 @@ mod win_app {
             }
 
             WM_APP_TRAY_UPDATE_TOOLTIP => {
-                let mut tip_update: Option<String> = None;
-                WIN_CTX.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(ctx) = borrow.as_mut() {
-                            if ctx.tray_added {
-                                let next_tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
-                                if next_tip != ctx.last_tray_tooltip {
-                                    ctx.last_tray_tooltip = next_tip.clone();
-                                    tip_update = Some(next_tip);
-                                }
-                            }
-                        }
-                    }
-                });
-                if let Some(tip) = tip_update {
-                    if !update_tray_tooltip(hwnd, &tip) {
-                        crate::logger::warn("tray", "NIM_MODIFY tooltip failed; marking tray_added=false");
-                        WIN_CTX.with(|cell| {
-                            if let Ok(mut borrow) = cell.try_borrow_mut() {
-                                if let Some(ctx) = borrow.as_mut() {
-                                    ctx.tray_added = false;
-                                }
-                            }
-                        });
-                    }
-                }
+                apply_tray_tooltip_update(hwnd);
                 LRESULT(0)
             }
 
@@ -1837,12 +2064,15 @@ mod win_app {
             WM_DESTROY => {
                 crate::logger::info("window", "WM_DESTROY received, shutting down");
                 watchdog::stop_ui_watchdog();
+                let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 remove_tray_icon(hwnd);
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.tray_added = false;
+                            ctx.tray_tooltip_timer_armed = false;
+                            ctx.tray_tooltip_gate.reset();
                             ctx.ui.abort_background_tasks_on_exit();
                             ctx.ui.flush_pending_disk_writes_sync();
                         }
@@ -1876,28 +2106,46 @@ mod win_app {
             }
 
             _ => {
-                let mut readd_info: Option<(HICON, String)> = None;
-                WIN_CTX.with(|cell| {
-                    if let Ok(borrow) = cell.try_borrow() {
-                        if let Some(ctx) = borrow.as_ref() {
-                            if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
-                                readd_info = Some((ctx.tray_icon, ctx.last_tray_tooltip.clone()));
-                            }
-                        }
-                    }
+                let is_taskbar_created = WIN_CTX.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|b| {
+                            b.as_ref().map(|ctx| {
+                                ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg
+                            })
+                        })
+                        .unwrap_or(false)
                 });
-                if let Some((hicon, tip)) = readd_info {
-                    crate::logger::info("tray", "TaskbarCreated received; verifying/re-adding tray icon");
-                    let ok = refresh_tray_icon(hwnd, hicon, &tip)
-                        || add_tray_icon(hwnd, hicon, &tip);
+                if is_taskbar_created {
+                    let mut readd_info: Option<(HICON, String, bool)> = None;
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                ctx.tray_added = ok;
+                                let cancel_timer = ctx.tray_tooltip_timer_armed;
+                                ctx.tray_tooltip_timer_armed = false;
+                                ctx.tray_tooltip_gate.reset();
+                                let tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
+                                readd_info = Some((ctx.tray_icon, tip, cancel_timer));
                             }
                         }
                     });
-                    return LRESULT(0);
+                    if let Some((hicon, tip, cancel_timer)) = readd_info {
+                        if cancel_timer {
+                            let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
+                        }
+                        crate::logger::info("tray", "TaskbarCreated received; verifying/re-adding tray icon");
+                        let ok = refresh_tray_icon(hwnd, hicon, &tip)
+                            || add_tray_icon(hwnd, hicon, &tip);
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    ctx.tray_added = ok;
+                                    ctx.tray_tooltip_gate.reset();
+                                }
+                            }
+                        });
+                        return LRESULT(0);
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2088,10 +2336,6 @@ mod win_app {
                 }
             };
 
-            if hwnd.0 as isize != 0 {
-                watchdog::start_ui_watchdog(hwnd.0 as isize, crate::sync_guard::current_tid());
-            }
-
             // Disable OS window rounding & OS rectangular border so DirectComposition renders our
             // exact adjustable rounded-rectangle Liquid Glass window border (0..28 px)!
             let dark_on: i32 = 1;
@@ -2126,7 +2370,6 @@ mod win_app {
             let renderer = match D2DRenderer::new(hwnd, w_px, h_px, scale) {
                 Ok(r) => r,
                 Err(e) => {
-                    watchdog::stop_ui_watchdog();
                     let _modal = watchdog::enter_modal_pause();
                     am_agent::show_fatal_error_dialog(&format!("初始化 Direct2D 渲染器失败: {e}"));
                     return;
@@ -2198,6 +2441,11 @@ mod win_app {
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let init_tray_tip = crate::format_tray_tooltip("");
             let tray_added = add_tray_icon(hwnd, tray_icon, &init_tray_tip);
+            let tray_tooltip_gate = if tray_added {
+                crate::TrayTooltipGate::with_applied_unthrottled(init_tray_tip)
+            } else {
+                crate::TrayTooltipGate::new()
+            };
 
             WIN_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(WindowContext {
@@ -2217,7 +2465,8 @@ mod win_app {
                     tray_added,
                     tray_icon,
                     taskbar_created_msg,
-                    last_tray_tooltip: init_tray_tip,
+                    tray_tooltip_gate,
+                    tray_tooltip_timer_armed: false,
                     tray_hint_shown: false,
                 });
             });
@@ -2239,6 +2488,12 @@ mod win_app {
             let mut eco_qos_guard = crate::EcoQosGuard::new();
             let mut msg = MSG::default();
             let mut running = true;
+
+            // Start the UI watchdog only after cold startup & ShowWindow finish, right before
+            // entering the Win32 main message loop so startup init never triggers a false hang.
+            if hwnd.0 as isize != 0 {
+                watchdog::start_ui_watchdog(hwnd.0 as isize, crate::sync_guard::current_tid());
+            }
 
             while running {
                 let is_minimized = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
@@ -2321,6 +2576,7 @@ mod win_app {
                                     let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
                                     ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
                                 }
+                                watchdog::mark_ui_first_frame_ready();
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
                             }
@@ -2444,6 +2700,7 @@ mod win_app {
                                         let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
                                         ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
                                     }
+                                    watchdog::mark_ui_first_frame_ready();
                                     ctx.dirty = false;
                                 }
                             } else {
@@ -2725,5 +2982,109 @@ mod tray_tests {
         assert!(!is_alt_left_back_shortcut(VK_F4_CODE, true, false, false));
         assert!(!is_alt_left_back_shortcut(VK_SPACE_CODE, true, false, false));
         assert!(!is_alt_left_back_shortcut(VK_TAB_CODE, true, false, false));
+    }
+
+    #[test]
+    fn tray_tooltip_gate_deduplicates_throttles_bypasses_reset_and_resets_cleanly() {
+        use crate::{TrayTooltipDecision, TrayTooltipGate, TRAY_TOOLTIP_MIN_INTERVAL};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        // Initial unthrottled startup state deduplicates default tooltip but applies first track immediately.
+        let mut gate = TrayTooltipGate::with_applied_unthrottled(format_tray_tooltip(""));
+        assert_eq!(gate.evaluate("AM Light", t0), TrayTooltipDecision::SkipIdentical);
+        assert_eq!(gate.evaluate("AM Light - Track A", t0), TrayTooltipDecision::ApplyNow);
+
+        // If the RPC failed (record_applied NOT called), cache stays untouched and next attempt still applies.
+        assert_eq!(gate.last_applied_tooltip(), Some("AM Light"));
+        assert_eq!(gate.evaluate("AM Light - Track A", t0), TrayTooltipDecision::ApplyNow);
+
+        // Once applied, identical updates skip RPC completely.
+        gate.record_applied("AM Light - Track A".to_string(), t0);
+        assert_eq!(
+            gate.evaluate("AM Light - Track A", t0 + Duration::from_millis(50)),
+            TrayTooltipDecision::SkipIdentical
+        );
+
+        // Rapid burst within 300ms is throttled with remaining duration.
+        assert_eq!(
+            gate.evaluate("AM Light - Track B", t0 + Duration::from_millis(120)),
+            TrayTooltipDecision::Throttle(Duration::from_millis(180))
+        );
+
+        // Empty / default reset tooltip bypasses the 300ms burst throttle immediately.
+        assert_eq!(
+            gate.evaluate("AM Light", t0 + Duration::from_millis(120)),
+            TrayTooltipDecision::ApplyNow
+        );
+        assert_eq!(
+            gate.evaluate("", t0 + Duration::from_millis(120)),
+            TrayTooltipDecision::ApplyNow
+        );
+
+        // After >= 300ms cooldown, track update proceeds normally.
+        let t1 = t0 + TRAY_TOOLTIP_MIN_INTERVAL;
+        assert_eq!(gate.evaluate("AM Light - Track B", t1), TrayTooltipDecision::ApplyNow);
+        gate.record_applied("AM Light - Track B".to_string(), t1);
+
+        // Reset (e.g. TaskbarCreated / tray icon recreate) clears both cache and throttle window.
+        gate.reset();
+        assert_eq!(gate.last_applied_tooltip(), None);
+        assert_eq!(
+            gate.evaluate("AM Light - Track B", t1 + Duration::from_millis(10)),
+            TrayTooltipDecision::ApplyNow
+        );
+    }
+
+    #[test]
+    fn classify_dropped_paths_includes_directories_audio_and_lyrics_with_cap() {
+        use crate::{classify_dropped_paths, MAX_DROPPED_FILES_PER_EVENT};
+        use std::path::PathBuf;
+
+        let unique = format!(
+            "am_light_drop_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp test dir");
+
+        let audio_flac = temp_dir.join("track.flac");
+        let audio_opus = temp_dir.join("track.opus");
+        let lyrics_lrc = temp_dir.join("track.lrc");
+        let lyrics_ttml = temp_dir.join("track.ttml");
+
+        // Directory alone routes to media/dir list (not first_lyrics_path)
+        let (media_only_dir, lyr_only_dir) = classify_dropped_paths(vec![temp_dir.clone()]);
+        assert_eq!(media_only_dir, vec![temp_dir.clone()]);
+        assert_eq!(lyr_only_dir, None);
+
+        // Mix of directory, supported audio, and lyrics keeps dir + audio together and captures first lyrics
+        let (mixed_media, mixed_lyr) = classify_dropped_paths(vec![
+            temp_dir.clone(),
+            audio_flac.clone(),
+            lyrics_lrc.clone(),
+            audio_opus.clone(),
+            lyrics_ttml.clone(),
+        ]);
+        assert_eq!(mixed_media, vec![temp_dir.clone(), audio_flac.clone(), audio_opus.clone()]);
+        assert_eq!(mixed_lyr, Some(lyrics_lrc.clone()));
+
+        // Lyrics-only drop preserves existing lyrics import fallback
+        let (lyr_media, lyr_only) = classify_dropped_paths(vec![lyrics_lrc.clone()]);
+        assert!(lyr_media.is_empty());
+        assert_eq!(lyr_only, Some(lyrics_lrc));
+
+        // Safety cap enforces MAX_DROPPED_FILES_PER_EVENT (256)
+        let flood: Vec<PathBuf> = (0..(MAX_DROPPED_FILES_PER_EVENT + 40))
+            .map(|i| temp_dir.join(format!("song_{i}.mp3")))
+            .collect();
+        let (capped, _) = classify_dropped_paths(flood);
+        assert_eq!(capped.len(), MAX_DROPPED_FILES_PER_EVENT);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,3 +1,4 @@
+use crate::backends::RepeatMode;
 use crate::bplist::{decode_bplist_hex, empty_dict_hex, encode_bplist_hex, PlistValue};
 use crate::smtc::SmtcState;
 use once_cell::sync::Lazy;
@@ -5,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -18,6 +19,69 @@ static LAST_PLAY_INTENT_MS: AtomicU64 = AtomicU64::new(0);
 static SHARED_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
 static LAST_KNOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_KNOWN_CONNECTED: AtomicBool = AtomicBool::new(false);
+static OPTIMISTIC_PAUSE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static DESIRED_SHUFFLE: AtomicBool = AtomicBool::new(false);
+static DESIRED_REPEAT_MODE: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub fn set_desired_shuffle(enabled: bool) {
+    DESIRED_SHUFFLE.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn get_desired_shuffle() -> bool {
+    DESIRED_SHUFFLE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_desired_repeat_mode(mode: RepeatMode) {
+    DESIRED_REPEAT_MODE.store(mode.to_u8(), Ordering::Release);
+}
+
+#[inline]
+pub fn get_desired_repeat_mode() -> RepeatMode {
+    RepeatMode::from_u8(DESIRED_REPEAT_MODE.load(Ordering::Acquire))
+}
+
+const OPTIMISTIC_PAUSE_WINDOW_MS: u64 = 550;
+const POST_RESUME_RESYNC_WINDOW: Duration = Duration::from_millis(2500);
+/// Minimum reported `currentTime` (20ms) that confirms real FairPlay/HLS audio onset
+/// when starting from `0.0` while `awaiting_audio_onset` is armed.
+const AUDIO_ONSET_MIN_ADVANCE_SEC: f64 = 0.02;
+/// Safe fallback timeout after the backend first confirms `Playing` + `canBePositioned`
+/// with `!scrubber_indeterminate` while `currentTime` stays `<= 0.02` (e.g. muted or
+/// silent-intro cached tracks that emit neither WASAPI audio energy nor early time ticks).
+const AUDIO_ONSET_FALLBACK_TIMEOUT: Duration = Duration::from_millis(2200);
+
+#[inline]
+fn arm_optimistic_pause_ms(duration_ms: u64) {
+    let until = mono_ms_now().saturating_add(duration_ms).max(1);
+    OPTIMISTIC_PAUSE_UNTIL_MS.store(until, Ordering::Release);
+}
+
+#[inline]
+fn clear_optimistic_pause_atomic() {
+    OPTIMISTIC_PAUSE_UNTIL_MS.store(0, Ordering::Release);
+}
+
+#[inline]
+fn is_optimistic_pause_active_atomic() -> bool {
+    let until = OPTIMISTIC_PAUSE_UNTIL_MS.load(Ordering::Acquire);
+    if until == 0 {
+        return false;
+    }
+    if mono_ms_now() < until {
+        true
+    } else {
+        let _ = OPTIMISTIC_PAUSE_UNTIL_MS.compare_exchange(
+            until,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        false
+    }
+}
 
 fn report_shared_poison_once(site: &'static str) {
     if !SHARED_POISON_REPORTED.swap(true, Ordering::AcqRel) {
@@ -68,7 +132,12 @@ pub(crate) fn decide_idle_control(
         if action == "volume" {
             return IdleControlDecision::UpdateLocalVolumeOnly;
         }
-        if !snap_active && matches!(action, "pause" | "stop" | "seek" | "next" | "prev") {
+        if !snap_active
+            && matches!(
+                action,
+                "pause" | "stop" | "seek" | "next" | "prev" | "shuffle" | "repeat"
+            )
+        {
             return IdleControlDecision::NoOpReturnState;
         }
         if !snap_active && !has_queue && matches!(action, "play" | "toggle") {
@@ -76,7 +145,10 @@ pub(crate) fn decide_idle_control(
         }
         return IdleControlDecision::Proceed;
     }
-    if !snap_active && !has_queue && matches!(action, "next" | "prev" | "play" | "toggle") {
+    if !snap_active
+        && !has_queue
+        && matches!(action, "next" | "prev" | "play" | "toggle" | "shuffle" | "repeat")
+    {
         return IdleControlDecision::NoOpReturnState;
     }
     IdleControlDecision::Proceed
@@ -110,10 +182,12 @@ pub fn resolved_play_cmd_epoch() -> u64 {
 /// (`current_play_cmd_epoch() + 1`).
 pub fn prepare_optimistic_play_epoch() -> u64 {
     LAST_PLAY_INTENT_MS.store(mono_ms_now(), Ordering::Release);
+    clear_optimistic_pause_atomic();
     match SHARED.try_write() {
         Ok(mut snap) => {
             snap.resolved_epoch = 0;
             snap.optimistic_pause_until = None;
+            snap.post_resume_resync_until = None;
         }
         Err(TryLockError::WouldBlock) => {}
         Err(TryLockError::Poisoned(p)) => {
@@ -121,6 +195,7 @@ pub fn prepare_optimistic_play_epoch() -> u64 {
             let mut snap = p.into_inner();
             snap.resolved_epoch = 0;
             snap.optimistic_pause_until = None;
+            snap.post_resume_resync_until = None;
         }
     }
     PLAY_CMD_EPOCH.load(Ordering::Acquire) + 1
@@ -873,12 +948,17 @@ fn build_library_item_descriptor(library_item_id: &str, kind: Option<&str>) -> P
 /// `"libraryParams"` dict (`rdx`) and reads `"action"`, `"items"`, `"shuffle"`,
 /// `"queueAfterID"`, `"startItem"`, `"metrics"`, and `"sortParams"` from INSIDE `"libraryParams"`.
 fn build_library_playback_params(items: Vec<PlistValue>, action: &str) -> PlistValue {
+    let shuf_str = if DESIRED_SHUFFLE.load(Ordering::Acquire) {
+        "tracks"
+    } else {
+        "off"
+    };
     PlistValue::dict([(
         "libraryParams",
         PlistValue::dict([
             ("action", PlistValue::String(action.to_string())),
             ("items", PlistValue::Array(items)),
-            ("shuffle", PlistValue::String("off".to_string())),
+            ("shuffle", PlistValue::String(shuf_str.to_string())),
             ("queueAfterID", PlistValue::UInt(0)),
         ]),
     )])
@@ -1209,6 +1289,200 @@ impl PendingQueueLater {
             }
         }
         PendingQueueLaterAction::DispatchNext
+    }
+
+    /// Extracts all remaining deferred upcoming tracks in chronological playback order.
+    fn chronological_tracks(&self) -> Vec<AgentTrackInput> {
+        let mut out = Vec::new();
+        let push_seg = |seg: &PlannedPlaybackSegment, acc: &mut Vec<AgentTrackInput>| match seg {
+            PlannedPlaybackSegment::Store { tracks, .. }
+            | PlannedPlaybackSegment::Library { tracks } => acc.extend(tracks.iter().cloned()),
+        };
+        if self.queue_action == "queueNext" {
+            for seg in self.runs.iter().rev() {
+                push_seg(seg, &mut out);
+            }
+        } else {
+            for seg in &self.runs {
+                push_seg(seg, &mut out);
+            }
+        }
+        out
+    }
+}
+
+/// When the user clicks Next while `pending_queue_later` still holds deferred upcoming tracks that
+/// have NOT yet been flushed into `AMPLibraryAgent`, returns `Some((queue, next_idx))` so we play
+/// the next track directly instead of cancelling `pending_queue_later` and sending `SkipNext` into
+/// an empty up-next queue!
+#[allow(clippy::too_many_arguments)]
+fn resolve_direct_next_from_pending_queue(
+    pending_queue_later: Option<&PendingQueueLater>,
+    last_queue: &[AgentTrackInput],
+    last_queue_pos: usize,
+    shared_queue: &[AgentTrackInput],
+    cur_aid: Option<&str>,
+    cur_req_id: Option<&str>,
+    cur_lib_id: Option<&str>,
+    cloud_lib_id_cache: &HashMap<String, String>,
+) -> Option<(Vec<AgentTrackInput>, usize)> {
+    let pending = pending_queue_later.filter(|p| !p.runs.is_empty())?;
+    if !last_queue.is_empty() {
+        let cur_idx = find_track_pos_in_queue(
+            last_queue,
+            cur_aid,
+            cur_req_id,
+            cur_req_id,
+            cur_lib_id,
+            cloud_lib_id_cache,
+        )
+        .or_else(|| (last_queue_pos < last_queue.len()).then_some(last_queue_pos));
+        if let Some(idx) = cur_idx {
+            if idx + 1 < last_queue.len() {
+                return Some((last_queue.to_vec(), idx + 1));
+            }
+        }
+    }
+    if !shared_queue.is_empty() {
+        if let Some(idx) = find_track_pos_in_queue(
+            shared_queue,
+            cur_aid,
+            cur_req_id,
+            cur_req_id,
+            cur_lib_id,
+            cloud_lib_id_cache,
+        ) {
+            if idx + 1 < shared_queue.len() {
+                return Some((shared_queue.to_vec(), idx + 1));
+            }
+        }
+    }
+    let upcoming = pending.chronological_tracks();
+    (!upcoming.is_empty()).then_some((upcoming, 0))
+}
+
+/// Decides whether `Play (5001)` must be explicitly issued after `SkipNext` / `SkipPrevious`.
+/// `AMPLibraryAgent` preserves paused transport across `SkipNext`/`SkipPrevious`, so skipping while
+/// paused (or settling at `Paused` on the new item) would otherwise leave silence.
+#[allow(clippy::too_many_arguments)]
+fn should_send_play_after_skip(
+    was_paused_before_skip: bool,
+    used_start_or_queue_play: bool,
+    reconnected_fresh: bool,
+    optimistic_pause_active: bool,
+    settled_active: bool,
+    settled_status: &str,
+    settled_play_btn_shows_pause: bool,
+    settled_awaiting_onset: bool,
+) -> bool {
+    if used_start_or_queue_play || reconnected_fresh || optimistic_pause_active {
+        return false;
+    }
+    if was_paused_before_skip {
+        return true;
+    }
+    settled_active
+        && settled_status == "Paused"
+        && !settled_play_btn_shows_pause
+        && !settled_awaiting_onset
+}
+
+/// Resolves `(target_adam_id, target_req_id, target_pos_sec)` when a COM reconnect occurs during
+/// `"play"`, `"next"`, or `"prev"`, ensuring `"next"` / `"prev"` land on the intended track rather
+/// than replaying the old `prev_aid`.
+fn resolve_reconnect_target_for_action(
+    queue: &[AgentTrackInput],
+    action: &str,
+    prev_aid: Option<&str>,
+    prev_req_id: Option<&str>,
+    prev_lib_id: Option<&str>,
+    prev_pos: f64,
+    cloud_lib_id_cache: &HashMap<String, String>,
+) -> (Option<String>, Option<String>, f64) {
+    match action {
+        "next" => {
+            if let Some(cur_idx) = find_track_pos_in_queue(
+                queue,
+                prev_aid,
+                prev_req_id,
+                prev_req_id,
+                prev_lib_id,
+                cloud_lib_id_cache,
+            ) {
+                if let Some(next_tr) = queue.get(cur_idx + 1) {
+                    return (
+                        Some(next_tr.effective_adam_id()),
+                        Some(next_tr.id.clone()),
+                        0.0,
+                    );
+                }
+            }
+            (
+                prev_aid.map(str::to_string),
+                prev_req_id.map(str::to_string),
+                0.0,
+            )
+        }
+        "prev" => {
+            if prev_pos > 3.0 {
+                return (
+                    prev_aid.map(str::to_string),
+                    prev_req_id.map(str::to_string),
+                    0.0,
+                );
+            }
+            if let Some(cur_idx) = find_track_pos_in_queue(
+                queue,
+                prev_aid,
+                prev_req_id,
+                prev_req_id,
+                prev_lib_id,
+                cloud_lib_id_cache,
+            ) {
+                if let Some(prev_tr) = cur_idx.checked_sub(1).and_then(|pi| queue.get(pi)) {
+                    return (
+                        Some(prev_tr.effective_adam_id()),
+                        Some(prev_tr.id.clone()),
+                        0.0,
+                    );
+                }
+            }
+            (
+                prev_aid.map(str::to_string),
+                prev_req_id.map(str::to_string),
+                0.0,
+            )
+        }
+        _ => (
+            prev_aid.map(str::to_string),
+            prev_req_id.map(str::to_string),
+            prev_pos,
+        ),
+    }
+}
+
+/// Asymmetric bidirectional soft-PLL for `Playing` `currentTime` callbacks:
+/// - During `post_resume_resync_active`, snaps immediately with zero deadband.
+/// - Otherwise leaves steady-state `-95ms < err <= +45ms` untouched (absorbing delayed HLS
+///   `LoadedTimeRangesChanged` jitter up to ~90ms without pulling backward), nudges
+///   `err <= -95ms` or `err > +45ms` (with `|err| < 140ms`) bidirectionally by 25%, and
+///   snaps directly once `|err| >= 140ms`.
+#[inline]
+fn compute_playing_pll_position(
+    cur_pos_before: f64,
+    effective_t: f64,
+    post_resume_resync_active: bool,
+) -> Option<f64> {
+    if post_resume_resync_active {
+        return Some(effective_t.max(0.0));
+    }
+    let err = effective_t - cur_pos_before;
+    if err > -0.095 && err <= 0.045 {
+        None
+    } else if err.abs() < 0.14 {
+        Some((cur_pos_before + 0.25 * err).max(0.0))
+    } else {
+        Some(effective_t.max(0.0))
     }
 }
 
@@ -2131,11 +2405,13 @@ struct SharedSnapshot {
     anchor_instant: Option<Instant>,
     track_started_at: Option<Instant>,
     awaiting_audio_onset: bool,
+    onset_playing_confirmed_at: Option<Instant>,
     scrubber_indeterminate: bool,
     can_be_positioned: bool,
     pending_reload_seek: Option<f64>,
     optimistic_seek_target: Option<(f64, Instant)>,
     optimistic_pause_until: Option<Instant>,
+    post_resume_resync_until: Option<Instant>,
     artwork_url: Option<String>,
     audio_quality: Option<String>,
     live_agent_sample_rate: Option<u32>,
@@ -2187,11 +2463,13 @@ impl Default for SharedSnapshot {
             anchor_instant: None,
             track_started_at: None,
             awaiting_audio_onset: false,
+            onset_playing_confirmed_at: None,
             scrubber_indeterminate: false,
             can_be_positioned: false,
             pending_reload_seek: None,
             optimistic_seek_target: None,
             optimistic_pause_until: None,
+            post_resume_resync_until: None,
             artwork_url: None,
             audio_quality: None,
             live_agent_sample_rate: None,
@@ -2301,6 +2579,9 @@ impl SharedSnapshot {
             .or_else(|| self.audio_quality.clone())
             .or_else(|| self.active.then(|| "Apple Music 音频流".to_string()));
 
+        let position_is_calibrated = !self.awaiting_audio_onset
+            && !self.scrubber_indeterminate
+            && (self.status != "Playing" || self.anchor_instant.is_some());
         SmtcState {
             active: self.active,
             app_id: "AMPLibraryAgent".to_string(),
@@ -2322,9 +2603,13 @@ impl SharedSnapshot {
             agent_pid: self.agent_pid,
             adam_id: self.adam_id.clone(),
             stream_specs: self.stream_specs.clone(),
-            sampled_at: Some(Instant::now()),
+            sampled_at: if self.status == "Playing" && !position_is_calibrated {
+                None
+            } else {
+                Some(Instant::now())
+            },
             timeline_updated_univ: 0,
-            position_is_calibrated: !self.awaiting_audio_onset && !self.scrubber_indeterminate,
+            position_is_calibrated,
         }
     }
 
@@ -3743,7 +4028,9 @@ mod win {
                     if pqi_switched {
                         just_switched_pqi = true;
                         snap.transition_from_pqi = None;
+                        clear_optimistic_pause_atomic();
                         snap.optimistic_pause_until = None;
+                        snap.post_resume_resync_until = None;
                         snap.resolved_epoch = snap
                             .cmd_epoch
                             .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
@@ -3765,6 +4052,7 @@ mod win {
                             snap.anchor_pos_sec = cur_time_opt.unwrap_or(0.0).max(0.0);
                             snap.anchor_instant = None;
                             snap.awaiting_audio_onset = true;
+                            snap.onset_playing_confirmed_at = None;
                             if play_btn_state.is_none() && explicit_is_playing.is_none() {
                                 snap.status = "Paused".to_string();
                             }
@@ -4026,15 +4314,20 @@ mod win {
             // 3. Determine playback status (`Playing` / `Paused` / `Stopped`) & onset readiness
             let mut next_status: Option<&'static str> = None;
             let cmd_starting = snap.cmd_in_flight || snap.pending_play_tracks;
-            let optimistic_pause_active = snap
-                .optimistic_pause_until
-                .is_some_and(|u| now_inst < u);
+            let optimistic_pause_active = is_optimistic_pause_active_atomic();
             if !optimistic_pause_active {
                 snap.optimistic_pause_until = None;
             }
             let incoming_claims_playing = explicit_is_playing == Some(true)
                 || play_btn_state.is_some_and(|pbs| pbs.eq_ignore_ascii_case("pause"));
             let suppressed_stale_playing = optimistic_pause_active && incoming_claims_playing;
+            let is_authoritative_paused_pkt = explicit_is_playing == Some(false)
+                || play_btn_state.is_some_and(|pbs| {
+                    pbs.eq_ignore_ascii_case("stop")
+                        || (pbs.eq_ignore_ascii_case("play")
+                            && !target_rate_opt.is_some_and(|tr| tr > 0.5))
+                })
+                || target_rate_opt.is_some_and(|tr| tr <= 0.01);
 
             if let Some(exp_play) = explicit_is_playing {
                 if exp_play {
@@ -4049,7 +4342,10 @@ mod win {
                     snap.play_btn_shows_pause = false;
                     snap.desired_playing = false;
                     snap.awaiting_audio_onset = false;
+                    snap.onset_playing_confirmed_at = None;
+                    clear_optimistic_pause_atomic();
                     snap.optimistic_pause_until = None;
+                    snap.post_resume_resync_until = None;
                 }
             } else if let Some(pbs) = play_btn_state {
                 if pbs.eq_ignore_ascii_case("pause") {
@@ -4066,8 +4362,11 @@ mod win {
                     if !cmd_starting {
                         snap.desired_playing = false;
                         snap.awaiting_audio_onset = false;
+                        snap.onset_playing_confirmed_at = None;
                         snap.scrubber_indeterminate = false;
+                        clear_optimistic_pause_atomic();
                         snap.optimistic_pause_until = None;
+                        snap.post_resume_resync_until = None;
                         next_status = Some("Stopped");
                     }
                 } else if pbs.eq_ignore_ascii_case("play") {
@@ -4087,7 +4386,10 @@ mod win {
                         snap.play_btn_shows_pause = false;
                         snap.desired_playing = false;
                         snap.awaiting_audio_onset = false;
+                        snap.onset_playing_confirmed_at = None;
+                        clear_optimistic_pause_atomic();
                         snap.optimistic_pause_until = None;
+                        snap.post_resume_resync_until = None;
                         next_status = Some("Paused");
                     }
                 }
@@ -4096,7 +4398,9 @@ mod win {
                     next_status = Some("Paused");
                     snap.desired_playing = false;
                     snap.play_btn_shows_pause = false;
+                    clear_optimistic_pause_atomic();
                     snap.optimistic_pause_until = None;
+                    snap.post_resume_resync_until = None;
                 } else if tr > 0.01 && !optimistic_pause_active {
                     snap.desired_playing = true;
                 }
@@ -4110,15 +4414,23 @@ mod win {
                 }
             }
 
-            // 5. Apply authoritative backend playback status + `currentTime` with soft-PLL anti-snapback
+            // 5. Apply authoritative backend playback status + `currentTime` with bidirectional soft-PLL
             let cur_pos_before = snap.current_position_sec();
             if let Some(st_str) = next_status {
                 snap.status = st_str.to_string();
                 snap.active = st_str != "Stopped";
                 if matches!(st_str, "Paused" | "Stopped") {
+                    clear_optimistic_pause_atomic();
                     snap.optimistic_pause_until = None;
+                    snap.post_resume_resync_until = None;
                 }
                 changed = true;
+            }
+            let post_resume_resync_active = snap
+                .post_resume_resync_until
+                .is_some_and(|u| now_inst < u);
+            if !post_resume_resync_active {
+                snap.post_resume_resync_until = None;
             }
 
             let backend_playing_confirmed = !optimistic_pause_active
@@ -4161,15 +4473,42 @@ mod win {
                         sc.eq_ignore_ascii_case("indeterminate")
                             || sc.eq_ignore_ascii_case("unknown")
                     });
+                    if scrubber_is_indet {
+                        snap.onset_playing_confirmed_at = None;
+                    }
                     let cbp_ready =
                         cbp_opt == Some(true) || (snap.can_be_positioned && scrubber_opt.is_none());
+                    let ready_signal = cbp_ready
+                        || backend_playing_confirmed
+                        || (!optimistic_pause_active && explicit_is_playing == Some(true));
+                    let onset_meter_ready = snap.audio_onset_watch_epoch != 0
+                        && crate::audio_viz::has_amp_agent_audio_onset_since(
+                            snap.audio_onset_watch_epoch,
+                        );
+                    // While `awaiting_audio_onset == true` and `t <= 0.02`, do NOT falsely arm
+                    // wall-clock extrapolation (`anchor_instant`) solely because `cbp_ready` or
+                    // `playButtonState == "pause"` arrived before FairPlay/HLS actually started
+                    // rendering audio — hold cleanly at `0.0` until `t > 0.02`, real WASAPI audio
+                    // onset, or the safe fallback timeout after playing+positionable confirmation.
+                    let onset_fallback_ready = if snap.awaiting_audio_onset
+                        && !scrubber_is_indet
+                        && ready_signal
+                        && (cbp_ready || backend_playing_confirmed)
+                    {
+                        let first_confirmed =
+                            *snap.onset_playing_confirmed_at.get_or_insert(now_inst);
+                        now_inst.saturating_duration_since(first_confirmed)
+                            >= AUDIO_ONSET_FALLBACK_TIMEOUT
+                    } else {
+                        false
+                    };
                     let time_confirms_onset = !scrubber_is_indet
-                        && (t > 0.02
-                            || cbp_ready
-                            || backend_playing_confirmed
-                            || (!optimistic_pause_active && explicit_is_playing == Some(true)));
+                        && (t > AUDIO_ONSET_MIN_ADVANCE_SEC
+                            || (!snap.awaiting_audio_onset && ready_signal)
+                            || (ready_signal && (onset_meter_ready || onset_fallback_ready)));
                     if time_confirms_onset {
                         snap.awaiting_audio_onset = false;
+                        snap.onset_playing_confirmed_at = None;
                         snap.scrubber_indeterminate = false;
                         if !optimistic_pause_active
                             && (snap.desired_playing
@@ -4195,16 +4534,12 @@ mod win {
                         && !just_switched_pqi
                         && snap.seeking_in_flight == 0
                     {
-                        let err = effective_t - cur_pos_before;
-                        if err.abs() <= 0.045 {
-                            // Deadband: leave monotonic `(anchor_pos_sec, anchor_instant)` untouched!
-                        } else if err.abs() < 0.14 {
-                            let nudged = (cur_pos_before + 0.25 * err).max(cur_pos_before);
-                            snap.anchor_pos_sec = nudged;
-                            snap.anchor_instant = Some(now_inst);
-                            changed = true;
-                        } else {
-                            snap.anchor_pos_sec = effective_t;
+                        if let Some(next_pos) = compute_playing_pll_position(
+                            cur_pos_before,
+                            effective_t,
+                            post_resume_resync_active,
+                        ) {
+                            snap.anchor_pos_sec = next_pos;
                             snap.anchor_instant = Some(now_inst);
                             changed = true;
                         }
@@ -4212,22 +4547,13 @@ mod win {
                         && !just_switched_pqi
                         && snap.seeking_in_flight == 0
                     {
-                        // Anti-backward & paused micro-jitter guard:
-                        // `AMPLibraryAgent` reports buffered/hardware-presentation `currentTime`
-                        // which lags wall clock by ~50-400ms on Pause (or jitters slightly while
-                        // already paused). Preserve `cur_pos_before` for <= 1.25s backward drops,
-                        // <= 0.25s forward jitter while already paused, and stale pre-pause
-                        // Playing packets during the optimistic pause window, while still
-                        // accepting genuine external seeks > 1.25s immediately.
-                        let backward_drop = cur_pos_before - effective_t;
-                        let forward_jitter = effective_t - cur_pos_before;
-                        let already_paused = !was_advancing && snap.status == "Paused";
+                        // Suppress ONLY stale in-flight `Playing` (or unconfirmed time-only)
+                        // callbacks during the optimistic pause window; allow authoritative
+                        // `Paused`/`Stopped` callbacks to settle `anchor_pos_sec` cleanly so
+                        // pause/resume never accumulates clock drift!
                         let hold_frozen = snap.status != "Stopped"
                             && (suppressed_stale_playing
-                                || (backward_drop > 0.0 && backward_drop <= 1.25)
-                                || (already_paused
-                                    && forward_jitter >= 0.0
-                                    && forward_jitter <= 0.25));
+                                || (optimistic_pause_active && !is_authoritative_paused_pkt));
                         if hold_frozen {
                             let anchor_changed = snap.anchor_instant.is_some()
                                 || (snap.anchor_pos_sec - cur_pos_before).abs() > 1e-6;
@@ -4237,9 +4563,13 @@ mod win {
                                 changed = true;
                             }
                         } else {
+                            let anchor_changed = snap.anchor_instant.is_some()
+                                || (snap.anchor_pos_sec - effective_t).abs() > 1e-6;
                             snap.anchor_pos_sec = effective_t;
                             snap.anchor_instant = None;
-                            changed = true;
+                            if anchor_changed {
+                                changed = true;
+                            }
                         }
                     } else {
                         snap.anchor_pos_sec = effective_t;
@@ -4249,9 +4579,27 @@ mod win {
                 }
             } else if snap.status == "Playing" {
                 if snap.awaiting_audio_onset && backend_playing_confirmed {
-                    snap.awaiting_audio_onset = false;
-                    snap.anchor_instant = (snap.seeking_in_flight == 0).then_some(now_inst);
-                    changed = true;
+                    let onset_meter_ready = snap.audio_onset_watch_epoch != 0
+                        && crate::audio_viz::has_amp_agent_audio_onset_since(
+                            snap.audio_onset_watch_epoch,
+                        );
+                    let onset_fallback_ready = if snap.can_be_positioned {
+                        let first_confirmed =
+                            *snap.onset_playing_confirmed_at.get_or_insert(now_inst);
+                        now_inst.saturating_duration_since(first_confirmed)
+                            >= AUDIO_ONSET_FALLBACK_TIMEOUT
+                    } else {
+                        false
+                    };
+                    if snap.anchor_pos_sec > AUDIO_ONSET_MIN_ADVANCE_SEC
+                        || onset_meter_ready
+                        || onset_fallback_ready
+                    {
+                        snap.awaiting_audio_onset = false;
+                        snap.onset_playing_confirmed_at = None;
+                        snap.anchor_instant = (snap.seeking_in_flight == 0).then_some(now_inst);
+                        changed = true;
+                    }
                 } else if !snap.awaiting_audio_onset
                     && !snap.scrubber_indeterminate
                     && !was_advancing
@@ -6370,14 +6718,58 @@ mod win {
                 snap.pending_reload_seek = (target_sec > 0.4).then_some(target_sec);
             }
 
-            // Mute during stream re-negotiation so 0:00 startup before seek is completely silent
+            // Mute during stream re-negotiation with an unconditional RAII volume-restore guard so
+            // COM errors or early returns can NEVER leave `AMPLibraryAgent` muted at `0.0`!
+            struct ReloadVolumeRestoreGuard<'a> {
+                sess: &'a mut AgentSession,
+                restore_vol: f64,
+                restored: bool,
+            }
+            impl<'a> ReloadVolumeRestoreGuard<'a> {
+                unsafe fn restore_now(&mut self) {
+                    if !self.restored {
+                        self.restored = true;
+                        let v = self.restore_vol.clamp(0.0, 1.0);
+                        if self
+                            .sess
+                            .exec_playback_cmd(
+                                self.sess.cmds.set_volume,
+                                Some(PlistValue::dict([("volume", PlistValue::Real(v))])),
+                            )
+                            .is_err()
+                        {
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = self.sess.exec_playback_cmd(
+                                self.sess.cmds.set_volume,
+                                Some(PlistValue::dict([("volume", PlistValue::Real(v))])),
+                            );
+                        }
+                    }
+                }
+            }
+            impl<'a> Drop for ReloadVolumeRestoreGuard<'a> {
+                fn drop(&mut self) {
+                    unsafe {
+                        self.restore_now();
+                    }
+                    if let Ok(mut snap) = SHARED.write() {
+                        snap.pending_reload_seek = None;
+                    }
+                }
+            }
+
             let _ = self.exec_playback_cmd(
                 self.cmds.set_volume,
                 Some(PlistValue::dict([("volume", PlistValue::Real(0.0))])),
             );
+            let mut vol_guard = ReloadVolumeRestoreGuard {
+                sess: self,
+                restore_vol: cur_vol,
+                restored: false,
+            };
 
-            self.grace_until = Instant::now() + Duration::from_secs(6);
-            if let Ok(started) = self.start_or_queue_tracks_window(
+            vol_guard.sess.grace_until = Instant::now() + Duration::from_secs(6);
+            if let Ok(started) = vol_guard.sess.start_or_queue_tracks_window(
                 &queue_tracks,
                 selected_idx,
                 action_str,
@@ -6392,26 +6784,21 @@ mod win {
                     == 0
                 {
                     if target_sec > 0.4 {
-                        self.wait_until_player_seekable(2_800);
-                        let _ = self.exec_playback_cmd(
-                            self.cmds.set_position,
+                        vol_guard.sess.wait_until_player_seekable(2_800);
+                        let _ = vol_guard.sess.exec_playback_cmd(
+                            vol_guard.sess.cmds.set_position,
                             Some(PlistValue::dict([(
                                 "currentTime",
                                 PlistValue::Real(target_sec),
                             )])),
                         );
                     }
-                    let _ = self.exec_playback_cmd(
-                        self.cmds.set_volume,
-                        Some(PlistValue::dict([(
-                            "volume",
-                            PlistValue::Real(cur_vol.clamp(0.0, 1.0)),
-                        )])),
-                    );
+                    vol_guard.restore_now();
                     if let Ok(mut snap) = SHARED.write() {
                         snap.pqi_id = None;
                         snap.pending_reload_seek = None;
                         snap.awaiting_audio_onset = false;
+                        snap.onset_playing_confirmed_at = None;
                         snap.scrubber_indeterminate = false;
                         snap.desired_playing = was_playing;
                         snap.play_btn_shows_pause = was_playing;
@@ -6423,21 +6810,9 @@ mod win {
                             "Paused".to_string()
                         };
                     }
-                    return;
                 }
             }
-
-            // Restore volume & clear pending flag on error fallback
-            let _ = self.exec_playback_cmd(
-                self.cmds.set_volume,
-                Some(PlistValue::dict([(
-                    "volume",
-                    PlistValue::Real(cur_vol.clamp(0.0, 1.0)),
-                )])),
-            );
-            if let Ok(mut snap) = SHARED.write() {
-                snap.pending_reload_seek = None;
-            }
+            drop(vol_guard);
         }
 
         unsafe fn apply_prefs_to_agent(&mut self, prefs: AudioPrefs) -> Result<AudioPrefs, String> {
@@ -6766,6 +7141,7 @@ mod win {
                         snap.desired_playing = keep_playing;
                         snap.anchor_pos_sec = 0.0;
                         snap.awaiting_audio_onset = keep_playing;
+                        snap.onset_playing_confirmed_at = None;
                         snap.anchor_instant = None;
                         snap.track_started_at = Some(Instant::now());
                         snap.play_btn_shows_pause = keep_playing;
@@ -6916,6 +7292,7 @@ mod win {
                 snap.active = false;
                 snap.desired_playing = false;
                 snap.awaiting_audio_onset = false;
+                snap.onset_playing_confirmed_at = None;
                 snap.audio_onset_watch_epoch = 0;
                 snap.status = "Stopped".to_string();
                 snap.anchor_pos_sec = 0.0;
@@ -7075,6 +7452,7 @@ mod win {
                 snap.active = false;
                 snap.desired_playing = false;
                 snap.awaiting_audio_onset = false;
+                snap.onset_playing_confirmed_at = None;
                 snap.audio_onset_watch_epoch = 0;
                 snap.status = "Stopped".to_string();
                 snap.agent_pid = None;
@@ -7097,21 +7475,40 @@ mod win {
     }
 
     unsafe fn try_complete_audio_onset_from_meter() -> bool {
-        let onset_ep = SHARED
+        let (onset_ep, fallback_ready) = SHARED
             .read()
             .ok()
-            .and_then(|s| {
-                (s.awaiting_audio_onset && s.desired_playing)
-                    .then_some(s.audio_onset_watch_epoch)
+            .map(|s| {
+                let waiting = s.awaiting_audio_onset && s.desired_playing;
+                let fb = waiting
+                    && s.status == "Playing"
+                    && s.play_btn_shows_pause
+                    && !s.scrubber_indeterminate
+                    && s.can_be_positioned
+                    && s.onset_playing_confirmed_at
+                        .is_some_and(|t0| t0.elapsed() >= AUDIO_ONSET_FALLBACK_TIMEOUT);
+                (if waiting { s.audio_onset_watch_epoch } else { 0 }, fb)
             })
-            .unwrap_or(0);
-        if onset_ep == 0 || !crate::audio_viz::has_amp_agent_audio_onset_since(onset_ep) {
+            .unwrap_or((0, false));
+        let meter_ready =
+            onset_ep != 0 && crate::audio_viz::has_amp_agent_audio_onset_since(onset_ep);
+        if !meter_ready && !fallback_ready {
             return false;
         }
         let mut promoted = false;
         if let Ok(mut snap) = SHARED.write() {
-            if snap.awaiting_audio_onset && snap.desired_playing {
+            let fb_still_ready = fallback_ready
+                && snap.status == "Playing"
+                && snap.play_btn_shows_pause
+                && !snap.scrubber_indeterminate
+                && snap.can_be_positioned
+                && snap
+                    .onset_playing_confirmed_at
+                    .is_some_and(|t0| t0.elapsed() >= AUDIO_ONSET_FALLBACK_TIMEOUT);
+            if snap.awaiting_audio_onset && snap.desired_playing && (meter_ready || fb_still_ready)
+            {
                 snap.awaiting_audio_onset = false;
+                snap.onset_playing_confirmed_at = None;
                 snap.scrubber_indeterminate = false;
                 snap.play_btn_shows_pause = true;
                 snap.status = "Playing".to_string();
@@ -7231,7 +7628,9 @@ mod win {
             snap.play_btn_shows_pause = false;
             snap.seeking_in_flight = 0;
             snap.optimistic_seek_target = None;
+            clear_optimistic_pause_atomic();
             snap.optimistic_pause_until = None;
+            snap.post_resume_resync_until = None;
             snap.active = true;
             snap.status = "Paused".to_string();
             snap.requested_track_id = Some(chosen.id.clone());
@@ -7251,6 +7650,7 @@ mod win {
             snap.anchor_instant = None;
             snap.track_started_at = Some(Instant::now());
             snap.awaiting_audio_onset = true;
+            snap.onset_playing_confirmed_at = None;
             snap.scrubber_indeterminate = true;
             snap.can_be_positioned = false;
             snap.pending_reload_seek = None;
@@ -7344,6 +7744,7 @@ mod win {
                         snap.active = false;
                         snap.desired_playing = false;
                         snap.awaiting_audio_onset = false;
+                        snap.onset_playing_confirmed_at = None;
                         snap.audio_onset_watch_epoch = 0;
                         snap.scrubber_indeterminate = false;
                         snap.pending_play_tracks = false;
@@ -7379,6 +7780,26 @@ mod win {
                         Some(PlistValue::dict([(
                             "volume",
                             PlistValue::Real(cur_vol.clamp(0.0, 1.0)),
+                        )])),
+                    );
+                    let desired_shuf = if DESIRED_SHUFFLE.load(Ordering::Acquire) {
+                        "tracks"
+                    } else {
+                        "off"
+                    };
+                    let _ = sess.exec_playback_cmd(
+                        sess.cmds.set_shuffle_mode,
+                        Some(PlistValue::dict([(
+                            "shuffle",
+                            PlistValue::String(desired_shuf.to_string()),
+                        )])),
+                    );
+                    let desired_rep = RepeatMode::from_u8(DESIRED_REPEAT_MODE.load(Ordering::Acquire));
+                    let _ = sess.exec_playback_cmd(
+                        sess.cmds.set_repeat_mode,
+                        Some(PlistValue::dict([(
+                            "repeat",
+                            PlistValue::String(desired_rep.amp_str().to_string()),
                         )])),
                     );
                     // Sync initial `pqiID` & `descriptor` right away so `GetLyrics`
@@ -7420,6 +7841,7 @@ mod win {
                     snap.active = false;
                     snap.desired_playing = false;
                     snap.awaiting_audio_onset = false;
+                    snap.onset_playing_confirmed_at = None;
                     snap.audio_onset_watch_epoch = 0;
                     snap.scrubber_indeterminate = false;
                     snap.pending_play_tracks = false;
@@ -7948,6 +8370,8 @@ mod win {
                                 action.as_str()
                             };
 
+                            let was_paused_before_skip = prev_status != "Playing";
+                            let mut used_start_or_queue_play = false;
                             let mut sent_cmd_name: &'static str = "Control";
                             let mut sent_cmd_id: u32 = 0;
                             let mut sent_params_summary = format!("action={effective_action}");
@@ -7968,6 +8392,7 @@ mod win {
                             let mut res = if let Some(sess) = session.as_mut() {
                                 match effective_action {
                                     "play" => {
+                                        clear_optimistic_pause_atomic();
                                         if let Ok(mut snap) = SHARED.write() {
                                             snap.optimistic_pause_until = None;
                                         }
@@ -7997,7 +8422,7 @@ mod win {
                                         if let Ok(mut snap) = SHARED.write() {
                                             if snap.active
                                                 && (snap.status == "Playing"
-                                                    || snap.optimistic_pause_until.is_none())
+                                                    || !is_optimistic_pause_active_atomic())
                                             {
                                                 let frozen = snap.current_position_sec();
                                                 snap.anchor_pos_sec = frozen;
@@ -8005,8 +8430,13 @@ mod win {
                                                 snap.status = "Paused".to_string();
                                                 snap.desired_playing = false;
                                                 snap.play_btn_shows_pause = false;
+                                                snap.post_resume_resync_until = None;
+                                                arm_optimistic_pause_ms(OPTIMISTIC_PAUSE_WINDOW_MS);
                                                 snap.optimistic_pause_until = Some(
-                                                    Instant::now() + Duration::from_millis(550),
+                                                    Instant::now()
+                                                        + Duration::from_millis(
+                                                            OPTIMISTIC_PAUSE_WINDOW_MS,
+                                                        ),
                                                 );
                                                 froze_now = true;
                                             }
@@ -8019,8 +8449,10 @@ mod win {
                                         sess.exec_playback_cmd(sent_cmd_id, None)
                                     }
                                     "stop" => {
+                                        clear_optimistic_pause_atomic();
                                         if let Ok(mut snap) = SHARED.write() {
                                             snap.optimistic_pause_until = None;
+                                            snap.post_resume_resync_until = None;
                                         }
                                         sess.cancel_pending_queue_later();
                                         if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
@@ -8062,6 +8494,7 @@ mod win {
                                             && sess.last_queue_pos <= sess.last_queue.len();
 
                                         if needs_seamless_prev_replay {
+                                            used_start_or_queue_play = true;
                                             let prev_idx = sess.last_queue_pos - 1;
                                             let queue_clone = sess.last_queue.clone();
                                             let target = queue_clone[prev_idx].clone();
@@ -8073,6 +8506,7 @@ mod win {
                                                 target.effective_adam_id(),
                                                 target.name
                                             );
+                                            clear_optimistic_pause_atomic();
                                             if let Ok(mut snap) = SHARED.write() {
                                                 prev_snap_backup = Some(snap.clone());
                                                 snap.transition_from_pqi = snap.pqi_id;
@@ -8087,6 +8521,7 @@ mod win {
                                                 snap.seeking_in_flight = 0;
                                                 snap.optimistic_seek_target = None;
                                                 snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
                                                 snap.active = true;
                                                 snap.status = "Paused".to_string();
                                                 snap.requested_track_id = Some(target.id.clone());
@@ -8104,6 +8539,7 @@ mod win {
                                                 snap.anchor_instant = None;
                                                 snap.track_started_at = Some(Instant::now());
                                                 snap.awaiting_audio_onset = true;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.scrubber_indeterminate = true;
                                                 snap.can_be_positioned = false;
                                                 snap.pending_expectation = Some(
@@ -8153,6 +8589,7 @@ mod win {
                                         } else {
                                             sent_cmd_name = "SkipPrevious";
                                             sent_cmd_id = sess.cmds.skip_previous;
+                                            let is_prev_restart = prev_pos > 3.0;
                                             let active_q = if !sess.last_queue.is_empty() {
                                                 &sess.last_queue
                                             } else {
@@ -8183,6 +8620,207 @@ mod win {
                                                 exp_next_title,
                                                 exp_next_aid,
                                             ));
+                                            clear_optimistic_pause_atomic();
+                                            if let Ok(mut snap) = SHARED.write() {
+                                                // When restarting the current track (`prev_pos > 3.0s`),
+                                                // `pqi_id` stays the SAME — never arm `transition_from_pqi`
+                                                // or callbacks for the restarted track get dropped for 2.2s!
+                                                snap.transition_from_pqi = if is_prev_restart {
+                                                    None
+                                                } else {
+                                                    snap.pqi_id
+                                                };
+                                                snap.cmd_in_flight = true;
+                                                snap.pending_play_tracks = false;
+                                                snap.pending_expectation = None;
+                                                snap.cmd_epoch = cmd_ep;
+                                                snap.resolved_epoch = 0;
+                                                snap.settled_play_epoch = 0;
+                                                snap.desired_playing = true;
+                                                snap.audio_onset_watch_epoch = onset_ep;
+                                                snap.play_btn_shows_pause = false;
+                                                snap.seeking_in_flight = 0;
+                                                snap.optimistic_seek_target = if is_prev_restart {
+                                                    Some((
+                                                        0.0,
+                                                        Instant::now()
+                                                            + Duration::from_millis(1200),
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
+                                                snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
+                                                snap.anchor_pos_sec = 0.0;
+                                                snap.anchor_instant = None;
+                                                snap.track_started_at = Some(Instant::now());
+                                                snap.awaiting_audio_onset = true;
+                                                snap.onset_playing_confirmed_at = None;
+                                                snap.scrubber_indeterminate = true;
+                                                snap.can_be_positioned = false;
+                                                snap.status = "Paused".to_string();
+                                            }
+                                            AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+                                            sess.grace_until =
+                                                Instant::now() + Duration::from_secs(5);
+                                            sess.exec_playback_cmd(sent_cmd_id, None)
+                                        }
+                                    }
+                                    "next" => {
+                                        if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
+                                            last_queue_backup = sess.last_queue.clone();
+                                            if let Ok(snap) = SHARED.read() {
+                                                shared_queue_backup = snap.queue_tracks.clone();
+                                            }
+                                        }
+                                        let cmd_ep =
+                                            PLAY_CMD_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+                                        let onset_ep =
+                                            crate::audio_viz::reset_amp_agent_audio_onset();
+                                        let direct_next_from_pending =
+                                            resolve_direct_next_from_pending_queue(
+                                                sess.pending_queue_later.as_ref(),
+                                                &sess.last_queue,
+                                                sess.last_queue_pos,
+                                                &shared_queue_backup,
+                                                prev_aid.as_deref(),
+                                                prev_req_id.as_deref(),
+                                                prev_lib_id.as_deref(),
+                                                &sess.cloud_lib_id_cache,
+                                            );
+                                        if let Some((queue_clone, next_idx)) =
+                                            direct_next_from_pending
+                                        {
+                                            // `pending_queue_later` still holds upcoming tracks that
+                                            // have NOT been flushed into `AMPLibraryAgent` yet: play
+                                            // the next track directly from the known queue instead of
+                                            // cancelling `pending_queue_later` and sending `SkipNext`
+                                            // to an empty agent queue!
+                                            used_start_or_queue_play = true;
+                                            let target = queue_clone[next_idx].clone();
+                                            sent_cmd_name = "StartOrQueuePlayback";
+                                            sent_cmd_id = sess.cmds.start_or_queue_playback;
+                                            sent_params_summary = format!(
+                                                "action=next_from_pending_queue, next_idx={next_idx}, req_id={}, adam_id={}, title='{}'",
+                                                target.id,
+                                                target.effective_adam_id(),
+                                                target.name
+                                            );
+                                            clear_optimistic_pause_atomic();
+                                            if let Ok(mut snap) = SHARED.write() {
+                                                prev_snap_backup = Some(snap.clone());
+                                                snap.transition_from_pqi = snap.pqi_id;
+                                                snap.cmd_in_flight = true;
+                                                snap.pending_play_tracks = true;
+                                                snap.cmd_epoch = cmd_ep;
+                                                snap.resolved_epoch = 0;
+                                                snap.settled_play_epoch = 0;
+                                                snap.desired_playing = true;
+                                                snap.audio_onset_watch_epoch = onset_ep;
+                                                snap.play_btn_shows_pause = false;
+                                                snap.seeking_in_flight = 0;
+                                                snap.optimistic_seek_target = None;
+                                                snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
+                                                snap.active = true;
+                                                snap.status = "Paused".to_string();
+                                                snap.requested_track_id = Some(target.id.clone());
+                                                snap.requested_library_item_id = None;
+                                                snap.adam_id = Some(target.effective_adam_id());
+                                                snap.current_descriptor = None;
+                                                snap.title = target.name.clone();
+                                                snap.artist = target.artist_name.clone();
+                                                snap.album = target.album_name.clone();
+                                                snap.duration_sec = target.duration_sec;
+                                                snap.artwork_url = target.artwork_url.clone();
+                                                snap.audio_quality =
+                                                    format_audio_traits_badge(&target.audio_traits);
+                                                snap.anchor_pos_sec = 0.0;
+                                                snap.anchor_instant = None;
+                                                snap.track_started_at = Some(Instant::now());
+                                                snap.awaiting_audio_onset = true;
+                                                snap.onset_playing_confirmed_at = None;
+                                                snap.scrubber_indeterminate = true;
+                                                snap.can_be_positioned = false;
+                                                snap.pending_expectation = Some(
+                                                    PendingPlaybackExpectation::PlayTrack {
+                                                        cmd_epoch: cmd_ep,
+                                                        command_id: sent_cmd_id,
+                                                        expected_adam_id: target.effective_adam_id(),
+                                                        expected_requested_id: target.id.clone(),
+                                                        expected_library_item_id: None,
+                                                        expected_title: target.name.clone(),
+                                                        expected_artist: target.artist_name.clone(),
+                                                        sent_params_summary: sent_params_summary
+                                                            .clone(),
+                                                        sent_at: Instant::now(),
+                                                    },
+                                                );
+                                                snap.recompute_current_stream_specs();
+                                            }
+                                            AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+                                            sess.start_or_queue_tracks_window(
+                                                &queue_clone,
+                                                next_idx,
+                                                "play",
+                                                cmd_ep,
+                                                |lib_id| {
+                                                    if let Ok(mut snap) = SHARED.write() {
+                                                        snap.requested_library_item_id =
+                                                            Some(lib_id.to_string());
+                                                        if let Some(
+                                                            PendingPlaybackExpectation::PlayTrack {
+                                                                cmd_epoch,
+                                                                expected_library_item_id,
+                                                                ..
+                                                            },
+                                                        ) = snap.pending_expectation.as_mut()
+                                                        {
+                                                            if *cmd_epoch == cmd_ep {
+                                                                *expected_library_item_id =
+                                                                    Some(lib_id.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                            .map(|started| started.response)
+                                            .map_err(LibraryResolveError::into_message)
+                                        } else {
+                                            sess.cancel_pending_queue_later();
+                                            sent_cmd_name = "SkipNext";
+                                            sent_cmd_id = sess.cmds.skip_next;
+                                            let active_q = if !sess.last_queue.is_empty() {
+                                                &sess.last_queue
+                                            } else {
+                                                &shared_queue_backup
+                                            };
+                                            let adj = find_adjacent_queue_track(
+                                                active_q,
+                                                prev_aid.as_deref(),
+                                                prev_req_id.as_deref(),
+                                                "next",
+                                            );
+                                            let (has_adj, exp_next_title, exp_next_aid) = match adj {
+                                                Some((t, a)) => (true, t, a),
+                                                None => (false, String::new(), String::new()),
+                                            };
+                                            sent_params_summary = format!(
+                                                "action=next, from_pos={prev_pos:.1}s, has_adjacent={has_adj}"
+                                            );
+                                            skip_arm_ctx = Some((
+                                                cmd_ep,
+                                                sent_cmd_id,
+                                                "next".to_string(),
+                                                prev_pqi,
+                                                prev_aid.clone(),
+                                                prev_title.clone(),
+                                                prev_pos,
+                                                has_adj,
+                                                exp_next_title,
+                                                exp_next_aid,
+                                            ));
+                                            clear_optimistic_pause_atomic();
                                             if let Ok(mut snap) = SHARED.write() {
                                                 snap.transition_from_pqi = snap.pqi_id;
                                                 snap.cmd_in_flight = true;
@@ -8197,10 +8835,12 @@ mod win {
                                                 snap.seeking_in_flight = 0;
                                                 snap.optimistic_seek_target = None;
                                                 snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
                                                 snap.anchor_pos_sec = 0.0;
                                                 snap.anchor_instant = None;
                                                 snap.track_started_at = Some(Instant::now());
                                                 snap.awaiting_audio_onset = true;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.scrubber_indeterminate = true;
                                                 snap.can_be_positioned = false;
                                                 snap.status = "Paused".to_string();
@@ -8211,85 +8851,17 @@ mod win {
                                             sess.exec_playback_cmd(sent_cmd_id, None)
                                         }
                                     }
-                                    "next" => {
-                                        sess.cancel_pending_queue_later();
-                                        if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
-                                            last_queue_backup = sess.last_queue.clone();
-                                            if let Ok(snap) = SHARED.read() {
-                                                shared_queue_backup = snap.queue_tracks.clone();
-                                            }
-                                        }
-                                        sent_cmd_name = "SkipNext";
-                                        sent_cmd_id = sess.cmds.skip_next;
-                                        let cmd_ep =
-                                            PLAY_CMD_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-                                        let onset_ep =
-                                            crate::audio_viz::reset_amp_agent_audio_onset();
-                                        let active_q = if !sess.last_queue.is_empty() {
-                                            &sess.last_queue
-                                        } else {
-                                            &shared_queue_backup
-                                        };
-                                        let adj = find_adjacent_queue_track(
-                                            active_q,
-                                            prev_aid.as_deref(),
-                                            prev_req_id.as_deref(),
-                                            "next",
-                                        );
-                                        let (has_adj, exp_next_title, exp_next_aid) = match adj {
-                                            Some((t, a)) => (true, t, a),
-                                            None => (false, String::new(), String::new()),
-                                        };
-                                        sent_params_summary = format!(
-                                            "action=next, from_pos={prev_pos:.1}s, has_adjacent={has_adj}"
-                                        );
-                                        skip_arm_ctx = Some((
-                                            cmd_ep,
-                                            sent_cmd_id,
-                                            "next".to_string(),
-                                            prev_pqi,
-                                            prev_aid.clone(),
-                                            prev_title.clone(),
-                                            prev_pos,
-                                            has_adj,
-                                            exp_next_title,
-                                            exp_next_aid,
-                                        ));
-                                        if let Ok(mut snap) = SHARED.write() {
-                                            snap.transition_from_pqi = snap.pqi_id;
-                                            snap.cmd_in_flight = true;
-                                            snap.pending_play_tracks = false;
-                                            snap.pending_expectation = None;
-                                            snap.cmd_epoch = cmd_ep;
-                                            snap.resolved_epoch = 0;
-                                            snap.settled_play_epoch = 0;
-                                            snap.desired_playing = true;
-                                            snap.audio_onset_watch_epoch = onset_ep;
-                                            snap.play_btn_shows_pause = false;
-                                            snap.seeking_in_flight = 0;
-                                            snap.optimistic_seek_target = None;
-                                            snap.optimistic_pause_until = None;
-                                            snap.anchor_pos_sec = 0.0;
-                                            snap.anchor_instant = None;
-                                            snap.track_started_at = Some(Instant::now());
-                                            snap.awaiting_audio_onset = true;
-                                            snap.scrubber_indeterminate = true;
-                                            snap.can_be_positioned = false;
-                                            snap.status = "Paused".to_string();
-                                        }
-                                        AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-                                        sess.grace_until = Instant::now() + Duration::from_secs(5);
-                                        sess.exec_playback_cmd(sent_cmd_id, None)
-                                    }
                                     "seek" => {
                                         let sec = value.unwrap_or(0.0).max(0.0);
                                         sent_params_summary = format!("currentTime={sec:.2}");
+                                        clear_optimistic_pause_atomic();
                                         if let Ok(mut snap) = SHARED.write() {
                                             snap.seeking_in_flight =
                                                 snap.seeking_in_flight.saturating_add(1);
                                             snap.anchor_pos_sec = sec;
                                             snap.anchor_instant = None;
                                             snap.optimistic_pause_until = None;
+                                            snap.post_resume_resync_until = None;
                                             snap.optimistic_seek_target = Some((
                                                 sec,
                                                 Instant::now() + Duration::from_millis(2400),
@@ -8343,6 +8915,37 @@ mod win {
                                             )])),
                                         )
                                     }
+                                    "shuffle" => {
+                                        let on = value.unwrap_or(0.0) >= 0.5;
+                                        DESIRED_SHUFFLE.store(on, Ordering::Release);
+                                        let mode_str = if on { "tracks" } else { "off" };
+                                        sent_cmd_name = "SetShuffleMode";
+                                        sent_cmd_id = sess.cmds.set_shuffle_mode;
+                                        sent_params_summary = format!("shuffle={mode_str}");
+                                        sess.exec_playback_cmd(
+                                            sent_cmd_id,
+                                            Some(PlistValue::dict([(
+                                                "shuffle",
+                                                PlistValue::String(mode_str.to_string()),
+                                            )])),
+                                        )
+                                    }
+                                    "repeat" => {
+                                        let mode = RepeatMode::from_u8(
+                                            value.unwrap_or(0.0).round().clamp(0.0, 2.0) as u8,
+                                        );
+                                        DESIRED_REPEAT_MODE.store(mode.to_u8(), Ordering::Release);
+                                        sent_cmd_name = "SetRepeatMode";
+                                        sent_cmd_id = sess.cmds.set_repeat_mode;
+                                        sent_params_summary = format!("repeat={}", mode.amp_str());
+                                        sess.exec_playback_cmd(
+                                            sent_cmd_id,
+                                            Some(PlistValue::dict([(
+                                                "repeat",
+                                                PlistValue::String(mode.amp_str().to_string()),
+                                            )])),
+                                        )
+                                    }
                                     other => Err(format!("未知播放控制动作: {other}")),
                                 }
                             } else {
@@ -8372,10 +8975,25 @@ mod win {
                                         "play" | "next" | "prev" => {
                                             sent_cmd_name = "StartOrQueuePlayback";
                                             sent_cmd_id = fresh.cmds.start_or_queue_playback;
+                                            let reconnect_q = if !fresh.last_queue.is_empty() {
+                                                &fresh.last_queue
+                                            } else {
+                                                &shared_queue_backup
+                                            };
+                                            let (target_aid, target_req_id, target_pos) =
+                                                resolve_reconnect_target_for_action(
+                                                    reconnect_q,
+                                                    effective_action,
+                                                    prev_aid.as_deref(),
+                                                    prev_req_id.as_deref(),
+                                                    prev_lib_id.as_deref(),
+                                                    prev_pos,
+                                                    &fresh.cloud_lib_id_cache,
+                                                );
                                             fresh.resume_queue_on_fresh_session(
-                                                prev_aid.as_deref(),
-                                                prev_req_id.as_deref(),
-                                                prev_pos,
+                                                target_aid.as_deref(),
+                                                target_req_id.as_deref(),
+                                                target_pos,
                                             )
                                         }
                                         "pause" | "stop" => Ok(PlistValue::Null),
@@ -8432,6 +9050,7 @@ mod win {
                                                     snap.seeking_in_flight.saturating_sub(1);
                                             }
                                             if effective_action == "pause" {
+                                                clear_optimistic_pause_atomic();
                                                 snap.optimistic_pause_until = None;
                                             }
                                             if matches!(effective_action, "next" | "prev") {
@@ -8458,6 +9077,8 @@ mod win {
                                                     snap.track_started_at = saved.track_started_at;
                                                     snap.awaiting_audio_onset =
                                                         saved.awaiting_audio_onset;
+                                                    snap.onset_playing_confirmed_at =
+                                                        saved.onset_playing_confirmed_at;
                                                     snap.scrubber_indeterminate =
                                                         saved.scrubber_indeterminate;
                                                     snap.can_be_positioned =
@@ -8471,6 +9092,7 @@ mod win {
                                                         saved.settled_play_epoch;
                                                 } else {
                                                     snap.awaiting_audio_onset = false;
+                                                    snap.onset_playing_confirmed_at = None;
                                                     snap.scrubber_indeterminate = false;
                                                 }
                                                 snap.cmd_in_flight = false;
@@ -8509,16 +9131,25 @@ mod win {
                                                     || !snap.title.trim().is_empty()
                                                     || snap.pqi_id.is_some();
                                                 if has_playable_context {
+                                                    let already_advancing = snap.status == "Playing"
+                                                        && snap.anchor_instant.is_some();
+                                                    clear_optimistic_pause_atomic();
                                                     snap.desired_playing = true;
                                                     snap.play_btn_shows_pause = true;
                                                     snap.status = "Playing".to_string();
                                                     snap.active = true;
                                                     snap.optimistic_pause_until = None;
+                                                    snap.post_resume_resync_until = Some(
+                                                        Instant::now() + POST_RESUME_RESYNC_WINDOW,
+                                                    );
                                                     if reconnected_fresh
-                                                        || snap.anchor_pos_sec > 0.02
-                                                        || snap.can_be_positioned
+                                                        || snap.anchor_pos_sec
+                                                            > AUDIO_ONSET_MIN_ADVANCE_SEC
+                                                        || (!snap.awaiting_audio_onset
+                                                            && snap.can_be_positioned)
                                                     {
                                                         snap.awaiting_audio_onset = false;
+                                                        snap.onset_playing_confirmed_at = None;
                                                         snap.scrubber_indeterminate = false;
                                                         if snap.resolved_epoch == 0 {
                                                             snap.resolved_epoch = snap
@@ -8527,7 +9158,14 @@ mod win {
                                                                 .max(1);
                                                         }
                                                     }
-                                                    if snap.anchor_instant.is_none()
+                                                    // Do NOT start wall-clock `anchor_instant` prematurely
+                                                    // on Resume before `AMPLibraryAgent` confirms `Playing`:
+                                                    // keep `anchor_instant` frozen (`None`) unless already
+                                                    // confirmed advancing or fresh-reconnected, and snap
+                                                    // with zero deadband on the first `Playing` callback!
+                                                    if !already_advancing
+                                                        && reconnected_fresh
+                                                        && snap.anchor_instant.is_none()
                                                         && !snap.awaiting_audio_onset
                                                         && !snap.scrubber_indeterminate
                                                         && snap.seeking_in_flight == 0
@@ -8540,30 +9178,43 @@ mod win {
                                                 let cur = snap.current_position_sec();
                                                 snap.desired_playing = false;
                                                 snap.awaiting_audio_onset = false;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.audio_onset_watch_epoch = 0;
                                                 snap.anchor_pos_sec = cur;
                                                 snap.anchor_instant = None;
                                                 snap.play_btn_shows_pause = false;
                                                 snap.status = "Paused".to_string();
-                                                if snap.optimistic_pause_until.is_some() {
+                                                snap.post_resume_resync_until = None;
+                                                if is_optimistic_pause_active_atomic()
+                                                    || snap.optimistic_pause_until.is_some()
+                                                {
+                                                    arm_optimistic_pause_ms(
+                                                        OPTIMISTIC_PAUSE_WINDOW_MS,
+                                                    );
                                                     snap.optimistic_pause_until = Some(
-                                                        Instant::now() + Duration::from_millis(550),
+                                                        Instant::now()
+                                                            + Duration::from_millis(
+                                                                OPTIMISTIC_PAUSE_WINDOW_MS,
+                                                            ),
                                                     );
                                                 }
                                                 crate::audio_viz::clear_amp_agent_audio_onset_watch();
                                             }
                                             "stop" => {
+                                                clear_optimistic_pause_atomic();
                                                 snap.active = false;
                                                 snap.desired_playing = false;
                                                 snap.status = "Stopped".to_string();
                                                 snap.anchor_pos_sec = 0.0;
                                                 snap.anchor_instant = None;
                                                 snap.awaiting_audio_onset = false;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.audio_onset_watch_epoch = 0;
                                                 snap.scrubber_indeterminate = false;
                                                 snap.play_btn_shows_pause = false;
                                                 snap.seeking_in_flight = 0;
                                                 snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
                                                 snap.settled_play_epoch = 0;
                                                 snap.stream_specs = None;
                                                 snap.pending_expectation = None;
@@ -8571,11 +9222,14 @@ mod win {
                                             }
                                             "seek" => {
                                                 let sec = value.unwrap_or(0.0).max(0.0);
+                                                clear_optimistic_pause_atomic();
                                                 snap.seeking_in_flight =
                                                     snap.seeking_in_flight.saturating_sub(1);
                                                 snap.awaiting_audio_onset = false;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.scrubber_indeterminate = false;
                                                 snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
                                                 if snap.seeking_in_flight == 0 {
                                                     snap.optimistic_seek_target = None;
                                                     if snap.anchor_instant.is_none()
@@ -8597,6 +9251,7 @@ mod win {
                                                     snap.desired_playing = true;
                                                     snap.play_btn_shows_pause = true;
                                                     snap.awaiting_audio_onset = false;
+                                                    snap.onset_playing_confirmed_at = None;
                                                     snap.scrubber_indeterminate = false;
                                                     snap.status = "Playing".to_string();
                                                     snap.anchor_instant = Some(Instant::now());
@@ -8642,12 +9297,71 @@ mod win {
                                             _ => {}
                                         }
                                     }
-                                    if matches!(effective_action, "next" | "prev")
+                                    if effective_action == "shuffle" {
+                                        if let Some(sess) = session.as_mut() {
+                                            std::thread::sleep(Duration::from_millis(90));
+                                            if let Ok(Some(live_q)) = sess.sync_queue_state_inner(true) {
+                                                let mut rebuilt: Vec<AgentTrackInput> = Vec::new();
+                                                if let Some(cur) = live_q.current {
+                                                    rebuilt.push(cur);
+                                                }
+                                                rebuilt.extend(live_q.up_next);
+                                                if !rebuilt.is_empty() {
+                                                    sess.last_queue = rebuilt.clone();
+                                                    sess.last_queue_pos = 0;
+                                                    if let Ok(mut snap) = SHARED.write() {
+                                                        snap.queue_tracks = rebuilt;
+                                                    }
+                                                }
+                                            }
+                                            last_queue_sync = Instant::now();
+                                        }
+                                    } else if matches!(effective_action, "next" | "prev")
                                         || reconnected_fresh
                                     {
                                         if let Some(sess) = session.as_mut() {
                                             std::thread::sleep(Duration::from_millis(140));
                                             let _ = sess.sync_queue_state();
+                                            if matches!(effective_action, "next" | "prev") {
+                                                let (
+                                                    settled_active,
+                                                    settled_status,
+                                                    settled_play_btn,
+                                                    settled_awaiting,
+                                                ) = SHARED
+                                                    .read()
+                                                    .map(|s| {
+                                                        (
+                                                            s.active,
+                                                            s.status.clone(),
+                                                            s.play_btn_shows_pause,
+                                                            s.awaiting_audio_onset,
+                                                        )
+                                                    })
+                                                    .unwrap_or((false, String::new(), false, false));
+                                                if should_send_play_after_skip(
+                                                    was_paused_before_skip,
+                                                    used_start_or_queue_play,
+                                                    reconnected_fresh,
+                                                    is_optimistic_pause_active_atomic(),
+                                                    settled_active,
+                                                    &settled_status,
+                                                    settled_play_btn,
+                                                    settled_awaiting,
+                                                ) {
+                                                    let _ = sess.exec_playback_cmd(
+                                                        sess.cmds.play,
+                                                        None,
+                                                    );
+                                                    if let Ok(mut snap) = SHARED.write() {
+                                                        snap.desired_playing = true;
+                                                        snap.post_resume_resync_until = Some(
+                                                            Instant::now()
+                                                                + POST_RESUME_RESYNC_WINDOW,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             sess.try_flush_all_pending_queues();
                                             last_queue_sync = Instant::now();
                                         }
@@ -8658,6 +9372,7 @@ mod win {
                                                 snap.desired_playing = true;
                                                 snap.play_btn_shows_pause = true;
                                                 snap.awaiting_audio_onset = false;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.scrubber_indeterminate = false;
                                                 snap.status = "Playing".to_string();
                                                 if snap.anchor_instant.is_none() {
@@ -8685,6 +9400,7 @@ mod win {
                                             }
                                         }
                                     } else if effective_action == "pause" {
+                                        clear_optimistic_pause_atomic();
                                         if let Ok(mut snap) = SHARED.write() {
                                             snap.optimistic_pause_until = None;
                                         }
@@ -8714,6 +9430,8 @@ mod win {
                                                 snap.track_started_at = saved.track_started_at;
                                                 snap.awaiting_audio_onset =
                                                     saved.awaiting_audio_onset;
+                                                snap.onset_playing_confirmed_at =
+                                                    saved.onset_playing_confirmed_at;
                                                 snap.scrubber_indeterminate =
                                                     saved.scrubber_indeterminate;
                                                 snap.can_be_positioned = saved.can_be_positioned;
@@ -8725,6 +9443,7 @@ mod win {
                                                 snap.settled_play_epoch = saved.settled_play_epoch;
                                             } else {
                                                 snap.awaiting_audio_onset = false;
+                                                snap.onset_playing_confirmed_at = None;
                                                 snap.scrubber_indeterminate = false;
                                             }
                                             snap.cmd_in_flight = false;
@@ -9062,6 +9781,7 @@ mod win {
                                             snap.active = false;
                                             snap.desired_playing = false;
                                             snap.awaiting_audio_onset = false;
+                                            snap.onset_playing_confirmed_at = None;
                                             snap.audio_onset_watch_epoch = 0;
                                             snap.status = "Stopped".to_string();
                                             snap.settled_play_epoch = 0;
@@ -9287,6 +10007,16 @@ mod win {
             .map_err(|_| "发送下一首播放指令超时".to_string())?
     }
 
+    pub fn set_shuffle_mode(enabled: bool) -> Result<SmtcState, String> {
+        set_desired_shuffle(enabled);
+        control("shuffle", Some(if enabled { 1.0 } else { 0.0 }))
+    }
+
+    pub fn set_repeat_mode(mode: RepeatMode) -> Result<SmtcState, String> {
+        set_desired_repeat_mode(mode);
+        control("repeat", Some(mode.to_u8() as f64))
+    }
+
     pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
         validate_control_value(action, value)?;
         // Fast-path disconnected/idle checks so idle clicks never wake/spawn `AMPLibraryAgent`
@@ -9345,11 +10075,18 @@ mod win {
                     snap.status = "Paused".to_string();
                     snap.desired_playing = false;
                     snap.play_btn_shows_pause = false;
-                    snap.optimistic_pause_until = Some(Instant::now() + Duration::from_millis(550));
+                    snap.post_resume_resync_until = None;
+                    arm_optimistic_pause_ms(OPTIMISTIC_PAUSE_WINDOW_MS);
+                    snap.optimistic_pause_until =
+                        Some(Instant::now() + Duration::from_millis(OPTIMISTIC_PAUSE_WINDOW_MS));
                     bumped = true;
                 }
             }
-            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::WouldBlock) => {
+                if LAST_KNOWN_ACTIVE.load(Ordering::Acquire) {
+                    arm_optimistic_pause_ms(OPTIMISTIC_PAUSE_WINDOW_MS);
+                }
+            }
             Err(TryLockError::Poisoned(p)) => {
                 report_shared_poison_once("notify_optimistic_pause");
                 let mut snap = p.into_inner();
@@ -9360,7 +10097,10 @@ mod win {
                     snap.status = "Paused".to_string();
                     snap.desired_playing = false;
                     snap.play_btn_shows_pause = false;
-                    snap.optimistic_pause_until = Some(Instant::now() + Duration::from_millis(550));
+                    snap.post_resume_resync_until = None;
+                    arm_optimistic_pause_ms(OPTIMISTIC_PAUSE_WINDOW_MS);
+                    snap.optimistic_pause_until =
+                        Some(Instant::now() + Duration::from_millis(OPTIMISTIC_PAUSE_WINDOW_MS));
                     bumped = true;
                 }
             }
@@ -9371,6 +10111,8 @@ mod win {
     }
 
     pub fn clear_optimistic_pause() {
+        // Lock-free atomic clear guarantees rapid Pause->Play NEVER drops the clear under SHARED contention!
+        clear_optimistic_pause_atomic();
         match SHARED.try_write() {
             Ok(mut snap) => {
                 snap.optimistic_pause_until = None;
@@ -9794,6 +10536,14 @@ mod win {
     pub fn queue_next_track(_track: AgentTrackInput) -> Result<SmtcState, String> {
         Err("仅支持 Windows 平台".to_string())
     }
+    pub fn set_shuffle_mode(enabled: bool) -> Result<SmtcState, String> {
+        set_desired_shuffle(enabled);
+        Ok(SmtcState::default())
+    }
+    pub fn set_repeat_mode(mode: RepeatMode) -> Result<SmtcState, String> {
+        set_desired_repeat_mode(mode);
+        Ok(SmtcState::default())
+    }
     pub fn control(_action: &str, _value: Option<f64>) -> Result<SmtcState, String> {
         Err("仅支持 Windows 平台".to_string())
     }
@@ -9857,7 +10607,7 @@ pub use win::{
     get_store_lyrics_via_agent, init_process_com_security, inspect_and_log_command_table,
     is_agent_active, is_agent_connected, notify_optimistic_pause, play_tracks,
     playback_event_count, playback_reg_diagnostics, query_playback_delegate_iid, queue_next_track,
-    save_agent_log, set_audio_prefs, show_fatal_error_dialog,
+    save_agent_log, set_audio_prefs, set_repeat_mode, set_shuffle_mode, show_fatal_error_dialog,
 };
 
 pub fn set_track_hls_manifest(adam_id: &str, m3u8_text: String) {
@@ -10340,6 +11090,7 @@ pub fn notify_optimistic_seek(pos_sec: f64) {
     if !pos_sec.is_finite() {
         return;
     }
+    clear_optimistic_pause_atomic();
     let clamped = pos_sec.max(0.0);
     let now = Instant::now();
     match SHARED.try_write() {
@@ -10348,6 +11099,7 @@ pub fn notify_optimistic_seek(pos_sec: f64) {
                 snap.anchor_pos_sec = clamped;
                 snap.anchor_instant = None;
                 snap.optimistic_pause_until = None;
+                snap.post_resume_resync_until = None;
                 snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
                 AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
             }
@@ -10360,6 +11112,7 @@ pub fn notify_optimistic_seek(pos_sec: f64) {
                 snap.anchor_pos_sec = clamped;
                 snap.anchor_instant = None;
                 snap.optimistic_pause_until = None;
+                snap.post_resume_resync_until = None;
                 snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
                 AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
             }
@@ -13354,8 +14107,9 @@ mod tests {
             assert!(snap.optimistic_pause_until.is_some());
         }
 
-        // 3. Real incoming Paused event confirming pause with lagged hardware timestamp (<= 1.25s)
-        //    clears optimistic_pause_until AND preserves frozen_pos instead of snapping backward!
+        // 3. Real incoming Paused event confirming pause clears optimistic_pause_until AND settles
+        //    anchor_pos_sec cleanly to the authoritative backend timestamp (no 1.25s drift hold!)
+        let paused_actual_t = frozen_pos - 0.90;
         let real_pause_lagged_evt = PlistValue::dict([
             (
                 "controls",
@@ -13367,7 +14121,7 @@ mod tests {
             (
                 "time",
                 PlistValue::dict([
-                    ("currentTime", PlistValue::Real(frozen_pos - 0.90)),
+                    ("currentTime", PlistValue::Real(paused_actual_t)),
                     ("canBePositioned", PlistValue::Bool(true)),
                 ]),
             ),
@@ -13384,17 +14138,18 @@ mod tests {
             let snap = SHARED.read().expect("read shared");
             assert_eq!(snap.status, "Paused");
             assert!(
-                snap.optimistic_pause_until.is_none(),
+                !is_optimistic_pause_active_atomic() && snap.optimistic_pause_until.is_none(),
                 "Real Paused confirmation must clear optimistic_pause_until"
             );
             assert!(
-                (snap.anchor_pos_sec - frozen_pos).abs() < 1e-6,
-                "Backward pause lag <= 1.25s must hold frozen_pos ({frozen_pos}), got {}",
+                (snap.anchor_pos_sec - paused_actual_t).abs() < 1e-6,
+                "Authoritative Paused callback must settle anchor_pos_sec to {paused_actual_t}, got {}",
                 snap.anchor_pos_sec
             );
         }
 
-        // 4. Tiny forward jitter while already paused (<= 0.25s) also holds frozen_pos
+        // 4. Subsequent authoritative Paused timestamp update (+0.15s) settles cleanly as well
+        let paused_next_t = paused_actual_t + 0.15;
         let paused_tiny_fwd_evt = PlistValue::dict([
             (
                 "controls",
@@ -13402,15 +14157,16 @@ mod tests {
             ),
             (
                 "time",
-                PlistValue::dict([("currentTime", PlistValue::Real(frozen_pos + 0.15))]),
+                PlistValue::dict([("currentTime", PlistValue::Real(paused_next_t))]),
             ),
         ]);
         dispatch_playback_event_plist(&paused_tiny_fwd_evt);
         {
             let snap = SHARED.read().expect("read shared");
             assert!(
-                (snap.anchor_pos_sec - frozen_pos).abs() < 1e-6,
-                "Tiny <= 0.25s forward jitter while paused must hold frozen_pos"
+                (snap.anchor_pos_sec - paused_next_t).abs() < 1e-6,
+                "Authoritative Paused update must settle anchor_pos_sec to {paused_next_t}, got {}",
+                snap.anchor_pos_sec
             );
         }
 
@@ -13432,12 +14188,12 @@ mod tests {
             assert_eq!(snap.status, "Paused");
             assert!(
                 (snap.anchor_pos_sec - external_seek_target).abs() < 1e-6,
-                "Genuine > 1.25s external seek while paused must be accepted"
+                "Genuine external seek while paused must be accepted"
             );
         }
 
-        // 6. Playing -> Paused direct transition (without prior notify_optimistic_pause) also clamps
-        //    <= 1.25s backward lag AND notify_optimistic_seek clears optimistic_pause_until!
+        // 6. Playing -> Paused direct transition settles cleanly to authoritative backend timestamp
+        //    AND notify_optimistic_seek / clear_optimistic_pause clear atomic optimistic pause!
         {
             let mut snap = SHARED.write().expect("write shared");
             snap.status = "Playing".to_string();
@@ -13445,6 +14201,7 @@ mod tests {
             snap.anchor_instant = Some(Instant::now() - Duration::from_millis(20));
             snap.desired_playing = true;
             snap.play_btn_shows_pause = true;
+            clear_optimistic_pause_atomic();
             snap.optimistic_pause_until = None;
         }
         let playing_to_paused_lag = PlistValue::dict([
@@ -13465,37 +14222,39 @@ mod tests {
             let snap = SHARED.read().expect("read shared");
             assert_eq!(snap.status, "Paused");
             assert!(
-                snap.anchor_pos_sec >= 80.0,
-                "Playing -> Paused with 1.0s lag must hold >= 80.0, got {}",
+                (snap.anchor_pos_sec - 79.0).abs() < 1e-6,
+                "Authoritative Playing -> Paused callback must settle cleanly to 79.0, got {}",
                 snap.anchor_pos_sec
             );
             assert!(snap.anchor_instant.is_none());
         }
 
-        // Verify notify_optimistic_seek clears an active optimistic_pause_until guard
+        // Verify notify_optimistic_seek clears an active optimistic pause guard
         {
             let mut snap = SHARED.write().expect("write shared");
             snap.status = "Playing".to_string();
             snap.anchor_instant = Some(Instant::now());
         }
         notify_optimistic_pause();
-        assert!(SHARED.read().expect("read").optimistic_pause_until.is_some());
+        assert!(is_optimistic_pause_active_atomic());
         notify_optimistic_seek(120.0);
         {
             let snap = SHARED.read().expect("read shared");
+            assert!(!is_optimistic_pause_active_atomic());
             assert!(snap.optimistic_pause_until.is_none());
             assert!((snap.anchor_pos_sec - 120.0).abs() < 1e-6);
         }
 
-        // Verify clear_optimistic_pause clears an active optimistic_pause_until guard
+        // Verify clear_optimistic_pause clears an active optimistic pause guard
         {
             let mut snap = SHARED.write().expect("write shared");
             snap.status = "Playing".to_string();
             snap.anchor_instant = Some(Instant::now());
         }
         notify_optimistic_pause();
-        assert!(SHARED.read().expect("read").optimistic_pause_until.is_some());
+        assert!(is_optimistic_pause_active_atomic());
         clear_optimistic_pause();
+        assert!(!is_optimistic_pause_active_atomic());
         assert!(SHARED.read().expect("read").optimistic_pause_until.is_none());
 
         // Clean up shared snapshot for subsequent tests
@@ -13661,6 +14420,621 @@ mod tests {
         assert!(fb_active);
         assert!(fb_connected);
         assert!(fb_mismatches.is_empty());
+
+        if let Ok(mut snap) = SHARED.write() {
+            *snap = SharedSnapshot::default();
+        }
+    }
+
+    #[test]
+    fn atomic_clear_optimistic_pause_succeeds_under_shared_write_contention() {
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            *snap = SharedSnapshot::default();
+            snap.active = true;
+            snap.status = "Playing".to_string();
+            snap.pqi_id = Some(912);
+            snap.duration_sec = 200.0;
+            snap.anchor_pos_sec = 30.0;
+            snap.anchor_instant = Some(Instant::now());
+            snap.desired_playing = true;
+            snap.play_btn_shows_pause = true;
+            snap.can_be_positioned = true;
+        }
+        notify_optimistic_pause();
+        assert!(
+            is_optimistic_pause_active_atomic(),
+            "optimistic pause atomic deadline must be armed"
+        );
+
+        // Hold SHARED.write() on a background thread so try_write() returns WouldBlock,
+        // and verify clear_optimistic_pause() STILL clears the atomic deadline lock-free!
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = SHARED.write().expect("holder write lock");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).expect("locked");
+
+        let t0 = Instant::now();
+        clear_optimistic_pause();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "clear_optimistic_pause must remain lock-free; took {elapsed:?}"
+        );
+        assert!(
+            !is_optimistic_pause_active_atomic(),
+            "atomic optimistic pause MUST be cleared even while SHARED.write() is held"
+        );
+
+        let _ = release_tx.send(());
+        let _ = holder.join();
+
+        // Subsequent Playing callback must NOT be suppressed after contended clear!
+        let playing_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([
+                    ("playButtonState", PlistValue::String("pause".to_string())),
+                    ("targetRate", PlistValue::Real(1.0)),
+                ]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(30.5)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(912))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&playing_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert_eq!(snap.status, "Playing");
+            assert!(snap.anchor_instant.is_some());
+        }
+
+        clear_optimistic_pause_atomic();
+        if let Ok(mut snap) = SHARED.write() {
+            *snap = SharedSnapshot::default();
+        }
+    }
+
+    #[test]
+    fn bidirectional_playing_pll_and_post_resume_zero_deadband_resync() {
+        // 1. Pure PLL checks: asymmetric deadband (-95ms < err <= +45ms), bidirectional nudge, and snap
+        assert_eq!(compute_playing_pll_position(50.0, 50.03, false), None);
+        assert_eq!(compute_playing_pll_position(50.0, 50.044, false), None);
+        assert_eq!(compute_playing_pll_position(0.0, 0.045, false), None);
+        assert_eq!(compute_playing_pll_position(50.0, 49.97, false), None);
+        // Delayed HLS callback jitter (-75ms, -90ms) stays inside steady-state negative deadband
+        assert_eq!(compute_playing_pll_position(50.0, 49.925, false), None);
+        assert_eq!(compute_playing_pll_position(50.0, 49.91, false), None);
+
+        // Positive error (+50ms & +100ms): nudges forward by 25%
+        let small_pos = compute_playing_pll_position(50.0, 50.05, false).expect("small pos nudge");
+        assert!((small_pos - 50.0125).abs() < 1e-6);
+        let pos_nudge = compute_playing_pll_position(50.0, 50.10, false).expect("positive nudge");
+        assert!((pos_nudge - 50.025).abs() < 1e-6);
+
+        // Negative error beyond -95ms (-96ms & -100ms, UI running too fast): pulls BACKWARD by 25%
+        let neg_edge =
+            compute_playing_pll_position(50.0, 49.904, false).expect("negative boundary nudge");
+        assert!(
+            (neg_edge - 49.976).abs() < 1e-6,
+            "negative -96ms error must pull back to 49.976, got {neg_edge}"
+        );
+        let neg_nudge = compute_playing_pll_position(50.0, 49.90, false).expect("negative nudge");
+        assert!(
+            (neg_nudge - 49.975).abs() < 1e-6,
+            "negative PLL error must smoothly pull back to 49.975, got {neg_nudge}"
+        );
+
+        // Large error (>=140ms): snaps directly
+        let big_neg = compute_playing_pll_position(50.0, 49.80, false).expect("big neg snap");
+        assert!((big_neg - 49.80).abs() < 1e-6);
+
+        // Post-resume resync window: zero deadband snap even for small -25ms error!
+        let resume_snap = compute_playing_pll_position(50.0, 49.975, true).expect("zero deadband");
+        assert!((resume_snap - 49.975).abs() < 1e-6);
+
+        // 2. End-to-end dispatch test: resuming with anchor_instant=None keeps position_is_calibrated=false
+        //    and freezes extrapolation until Playing callback snaps with zero deadband!
+        clear_optimistic_pause_atomic();
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            *snap = SharedSnapshot::default();
+            snap.active = true;
+            snap.status = "Playing".to_string();
+            snap.pqi_id = Some(920);
+            snap.duration_sec = 220.0;
+            snap.anchor_pos_sec = 60.0;
+            snap.anchor_instant = None; // waiting for agent Playing confirmation
+            snap.desired_playing = true;
+            snap.play_btn_shows_pause = true;
+            snap.can_be_positioned = true;
+            snap.post_resume_resync_until = Some(Instant::now() + POST_RESUME_RESYNC_WINDOW);
+        }
+        let pre_confirm = get_playback_state();
+        assert!(
+            !pre_confirm.position_is_calibrated,
+            "Playing without anchor_instant must report position_is_calibrated=false"
+        );
+        assert!((pre_confirm.position_sec - 60.0).abs() < 1e-6);
+
+        // First Playing callback at 59.96s (effective_t = 59.978s) snaps with zero deadband and calibrates!
+        let resume_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([
+                    ("playButtonState", PlistValue::String("pause".to_string())),
+                    ("targetRate", PlistValue::Real(1.0)),
+                ]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(59.96)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(920))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&resume_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(snap.anchor_instant.is_some());
+            assert!((snap.anchor_pos_sec - 59.978).abs() < 1e-6);
+            assert!(snap.to_smtc_state().position_is_calibrated);
+        }
+
+        // Steady-state delayed HLS callback (-75ms behind monotonic clock) must stay untouched
+        let hls_anchor_before = {
+            let mut snap = SHARED.write().expect("write shared");
+            snap.post_resume_resync_until = None;
+            snap.anchor_pos_sec = 61.0;
+            snap.anchor_instant = Some(Instant::now());
+            snap.anchor_pos_sec
+        };
+        // currentTime = 60.907 -> effective_t = 60.925 -> err = -0.075s (within -95ms deadband)
+        let delayed_hls_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([("playButtonState", PlistValue::String("pause".to_string()))]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(60.907)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(920))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&delayed_hls_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(
+                (snap.anchor_pos_sec - hls_anchor_before).abs() < 1e-6,
+                "delayed -75ms HLS callback must not pull anchor backward: expected {hls_anchor_before}, got {}",
+                snap.anchor_pos_sec
+            );
+        }
+
+        // Steady-state negative PLL pullback via dispatch_playback_event_plist (post_resume expired)
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            snap.post_resume_resync_until = None;
+            snap.anchor_pos_sec = 61.0;
+            snap.anchor_instant = Some(Instant::now());
+        }
+        // currentTime = 60.882 -> effective_t = 60.900 -> err = -0.100s -> pulls back to ~60.975s
+        let fast_ui_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([("playButtonState", PlistValue::String("pause".to_string()))]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(60.882)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(920))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&fast_ui_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(
+                snap.anchor_pos_sec < 60.995 && snap.anchor_pos_sec > 60.95,
+                "fast UI must pull back toward 60.975 via bidirectional PLL, got {}",
+                snap.anchor_pos_sec
+            );
+        }
+
+        if let Ok(mut snap) = SHARED.write() {
+            *snap = SharedSnapshot::default();
+        }
+    }
+
+    #[test]
+    fn next_prev_paused_play_followup_pending_queue_direct_next_and_reconnect_targets() {
+        // 1. Next/Prev from Paused MUST send Play (5001)
+        assert!(
+            should_send_play_after_skip(true, false, false, false, true, "Paused", false, true),
+            "SkipNext/SkipPrevious issued while paused must send Play (5001)"
+        );
+        // Agent callback settling at Paused on the new item also triggers Play (5001)
+        assert!(
+            should_send_play_after_skip(false, false, false, false, true, "Paused", false, false),
+            "New item settling at Paused after skip must send Play (5001)"
+        );
+        // Normal Playing skip still buffering -> do not send redundant Play
+        assert!(!should_send_play_after_skip(
+            false, false, false, false, true, "Paused", false, true
+        ));
+        // Already played via StartOrQueuePlayback ("play") or fresh reconnect or user paused -> no extra Play
+        assert!(!should_send_play_after_skip(
+            true, true, false, false, true, "Paused", false, true
+        ));
+        assert!(!should_send_play_after_skip(
+            true, false, true, false, true, "Paused", false, true
+        ));
+        assert!(!should_send_play_after_skip(
+            true, false, false, true, true, "Paused", false, false
+        ));
+
+        // 2. Direct Next when `pending_queue_later` still holds upcoming tracks
+        let t0 = sample_track("i.lib0", None, "Track 0", "Artist");
+        let t1 = sample_track("1001", Some("1001"), "Track 1", "Artist");
+        let t2 = sample_track("1002", Some("1002"), "Track 2", "Artist");
+        let queue = vec![t0.clone(), t1.clone(), t2.clone()];
+        let pending_lib = PendingQueueLater::new(
+            7,
+            vec![
+                PlannedPlaybackSegment::Store {
+                    tracks: vec![t1.clone()],
+                    selected_index: 0,
+                },
+                PlannedPlaybackSegment::Store {
+                    tracks: vec![t2.clone()],
+                    selected_index: 0,
+                },
+            ],
+            true, // started_via_library_params -> runs stored reversed for queueNext!
+            Instant::now(),
+        )
+        .expect("pending queue later");
+        let empty_cache = HashMap::new();
+
+        // With `last_queue` present, resolves directly to `(queue, 1)` (`Track 1`)
+        let direct = resolve_direct_next_from_pending_queue(
+            Some(&pending_lib),
+            &queue,
+            0,
+            &[],
+            Some("i.lib0"),
+            Some("i.lib0"),
+            None,
+            &empty_cache,
+        )
+        .expect("direct next from last_queue");
+        assert_eq!(direct.1, 1);
+        assert_eq!(direct.0[direct.1].id, "1001");
+
+        // Even with empty `last_queue`, extracts `pending_queue_later` in chronological order (`t1`, then `t2`)!
+        let direct_fallback = resolve_direct_next_from_pending_queue(
+            Some(&pending_lib),
+            &[],
+            0,
+            &[],
+            None,
+            None,
+            None,
+            &empty_cache,
+        )
+        .expect("direct next from pending fallback");
+        assert_eq!(direct_fallback.1, 0);
+        assert_eq!(
+            direct_fallback
+                .0
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1001", "1002"]
+        );
+
+        // When pending_queue_later is None, returns None (normal SkipNext proceeds)
+        assert!(resolve_direct_next_from_pending_queue(
+            None,
+            &queue,
+            0,
+            &[],
+            Some("i.lib0"),
+            Some("i.lib0"),
+            None,
+            &empty_cache,
+        )
+        .is_none());
+
+        // 3. COM reconnect target resolution for next / prev / play
+        let next_tgt = resolve_reconnect_target_for_action(
+            &queue,
+            "next",
+            Some("1001"),
+            Some("1001"),
+            None,
+            45.0,
+            &empty_cache,
+        );
+        assert_eq!(next_tgt.0.as_deref(), Some("1002"));
+        assert_eq!(next_tgt.2, 0.0);
+
+        let prev_track_tgt = resolve_reconnect_target_for_action(
+            &queue,
+            "prev",
+            Some("1002"),
+            Some("1002"),
+            None,
+            1.5,
+            &empty_cache,
+        );
+        assert_eq!(prev_track_tgt.0.as_deref(), Some("1001"));
+        assert_eq!(prev_track_tgt.2, 0.0);
+
+        let prev_restart_tgt = resolve_reconnect_target_for_action(
+            &queue,
+            "prev",
+            Some("1002"),
+            Some("1002"),
+            None,
+            25.0,
+            &empty_cache,
+        );
+        assert_eq!(prev_restart_tgt.0.as_deref(), Some("1002"));
+        assert_eq!(prev_restart_tgt.2, 0.0);
+
+        let play_tgt = resolve_reconnect_target_for_action(
+            &queue,
+            "play",
+            Some("1001"),
+            Some("1001"),
+            None,
+            45.0,
+            &empty_cache,
+        );
+        assert_eq!(play_tgt.0.as_deref(), Some("1001"));
+        assert!((play_tgt.2 - 45.0).abs() < 1e-6);
+
+        // 4. Prev restart (`transition_from_pqi = None`) does NOT drop callbacks for the same pqi_id
+        clear_optimistic_pause_atomic();
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            *snap = SharedSnapshot::default();
+            snap.active = true;
+            snap.status = "Paused".to_string();
+            snap.pqi_id = Some(950);
+            snap.transition_from_pqi = None; // prev restart (>3s) keeps transition_from_pqi = None!
+            snap.cmd_in_flight = false;
+            snap.desired_playing = true;
+            snap.awaiting_audio_onset = true;
+            snap.anchor_pos_sec = 0.0;
+            snap.track_started_at = Some(Instant::now());
+        }
+        let restarted_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([
+                    ("playButtonState", PlistValue::String("pause".to_string())),
+                    ("targetRate", PlistValue::Real(1.0)),
+                ]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(0.8)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(950))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&restarted_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert_eq!(
+                snap.status, "Playing",
+                "Same-pqi callback after prev restart must NOT be dropped"
+            );
+            assert!(snap.anchor_pos_sec >= 0.8);
+            assert!(snap.anchor_instant.is_some());
+        }
+
+        if let Ok(mut snap) = SHARED.write() {
+            *snap = SharedSnapshot::default();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn awaiting_audio_onset_holds_zero_until_time_advances_and_prevents_startup_snapback() {
+        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_optimistic_pause_atomic();
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            *snap = SharedSnapshot::default();
+            snap.connected = true;
+            snap.active = true;
+            snap.status = "Paused".to_string();
+            snap.pqi_id = Some(980);
+            snap.duration_sec = 215.0;
+            snap.desired_playing = true;
+            snap.awaiting_audio_onset = true;
+            snap.scrubber_indeterminate = true;
+            snap.can_be_positioned = false;
+            snap.anchor_pos_sec = 0.0;
+            snap.anchor_instant = None;
+            snap.track_started_at = Some(Instant::now() - Duration::from_secs(3));
+            snap.onset_playing_confirmed_at = None;
+            snap.audio_onset_watch_epoch = 0;
+        }
+
+        // 1. Premature Playing + canBePositioned=true + currentTime=0.0 before FairPlay/HLS
+        //    actually starts rendering audio MUST NOT clear `awaiting_audio_onset` or arm
+        //    `anchor_instant`, even when `track_started_at` is already >2.2s old!
+        let premature_zero_evt = PlistValue::dict([
+            ("isPlaying", PlistValue::Bool(true)),
+            (
+                "controls",
+                PlistValue::dict([
+                    ("playButtonState", PlistValue::String("pause".to_string())),
+                    ("targetRate", PlistValue::Real(1.0)),
+                ]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(0.0)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(980))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&premature_zero_evt);
+
+        // 2. A follow-up time-less controls packet and a sub-20ms `t=0.015` packet MUST STILL
+        //    hold at 0.0 without extrapolating ahead to 0:01 and snapping back to 0:00.
+        let controls_only_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([
+                    ("playButtonState", PlistValue::String("pause".to_string())),
+                    ("targetRate", PlistValue::Real(1.0)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(980))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&controls_only_evt);
+
+        let sub_threshold_evt = PlistValue::dict([
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(0.015)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(980))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&sub_threshold_evt);
+
+        std::thread::sleep(Duration::from_millis(40));
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(
+                snap.awaiting_audio_onset,
+                "t<=0.02 must keep awaiting_audio_onset=true"
+            );
+            assert!(
+                snap.anchor_instant.is_none(),
+                "t<=0.02 must NOT arm anchor_instant wall-clock extrapolation"
+            );
+            assert!(
+                snap.current_position_sec() <= 0.02,
+                "position must stay anchored <= 0.02s before onset, got {}",
+                snap.current_position_sec()
+            );
+            let smtc = snap.to_smtc_state();
+            assert!(
+                !smtc.position_is_calibrated,
+                "unconfirmed Playing at 0.0 must report position_is_calibrated=false"
+            );
+            assert_eq!(
+                smtc.sampled_at, None,
+                "unconfirmed Playing at 0.0 must emit sampled_at=None"
+            );
+        }
+
+        // 3. Once real audio advances past 20ms (`t=0.06`), onset locks cleanly and calibrates!
+        let real_onset_evt = PlistValue::dict([
+            (
+                "controls",
+                PlistValue::dict([("playButtonState", PlistValue::String("pause".to_string()))]),
+            ),
+            (
+                "time",
+                PlistValue::dict([
+                    ("currentTime", PlistValue::Real(0.06)),
+                    ("canBePositioned", PlistValue::Bool(true)),
+                ]),
+            ),
+            (
+                "nowplaying",
+                PlistValue::dict([("pqiID", PlistValue::Int(980))]),
+            ),
+        ]);
+        dispatch_playback_event_plist(&real_onset_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(!snap.awaiting_audio_onset, "t=0.06 must confirm audio onset");
+            assert!(snap.anchor_instant.is_some());
+            assert!(snap.anchor_pos_sec >= 0.06 && snap.anchor_pos_sec < 0.10);
+            let smtc = snap.to_smtc_state();
+            assert!(smtc.position_is_calibrated);
+            assert!(smtc.sampled_at.is_some());
+            assert_eq!(smtc.position_sec.floor() as u64, 0);
+        }
+
+        // 4. Safe fallback timeout: muted/silent track confirmed Playing+canBePositioned for
+        //    >= AUDIO_ONSET_FALLBACK_TIMEOUT unlocks cleanly rather than sticking at 0:00 forever.
+        {
+            let mut snap = SHARED.write().expect("write shared");
+            snap.awaiting_audio_onset = true;
+            snap.anchor_pos_sec = 0.0;
+            snap.anchor_instant = None;
+            snap.can_be_positioned = true;
+            snap.scrubber_indeterminate = false;
+            snap.onset_playing_confirmed_at =
+                Some(Instant::now() - AUDIO_ONSET_FALLBACK_TIMEOUT - Duration::from_millis(50));
+        }
+        dispatch_playback_event_plist(&premature_zero_evt);
+        {
+            let snap = SHARED.read().expect("read shared");
+            assert!(
+                !snap.awaiting_audio_onset,
+                "safe fallback timeout must unlock awaiting_audio_onset"
+            );
+            assert!(snap.anchor_instant.is_some());
+            assert!(snap.to_smtc_state().position_is_calibrated);
+        }
 
         if let Ok(mut snap) = SHARED.write() {
             *snap = SharedSnapshot::default();

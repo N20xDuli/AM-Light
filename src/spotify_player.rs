@@ -11,7 +11,7 @@
 
 use crate::am_agent::AgentTrackInput;
 use crate::audio_viz::WM_APP_AUDIO_WAKE;
-use crate::backends::SpotifyQuality;
+use crate::backends::{hot_disable_shuffle, hot_enable_shuffle, RepeatMode, SpotifyQuality};
 use crate::smtc::SmtcState;
 use crate::spotify_api;
 use crate::spotify_api::auth::{self, SpotifyIdentity};
@@ -80,7 +80,8 @@ static SPOTIFY_SEQ: AtomicU64 = AtomicU64::new(0);
 static CDP_CMD_ID: AtomicU64 = AtomicU64::new(1);
 static DESIRED_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f40_0000); // 0.75f32
 static DESIRED_QUALITY: AtomicU8 = AtomicU8::new(1); // 0 = Standard128, 1 = High256
-static REPEAT_ONE: AtomicBool = AtomicBool::new(false);
+static REPEAT_MODE: AtomicU8 = AtomicU8::new(0); // 0 = Off, 1 = All, 2 = One
+static SHUFFLE_ENABLED: AtomicBool = AtomicBool::new(false);
 static FREE_DOWNGRADE_LATCHED: AtomicBool = AtomicBool::new(false);
 static ZERO_RENDER_WIDEVINE_FAILED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -163,6 +164,20 @@ impl SpotifyPauseLatch {
         self.track_key.clear();
         self.last_playing_pos_sec = None;
         self.latched_paused_pos_sec = None;
+    }
+
+    /// Synchronizes the pause latch to the browser's authoritative `"pause"` event position
+    /// so subsequent pause reads and resume transitions stay continuous with `raw_pos_sec`.
+    pub(crate) fn sync_authoritative_pause(&mut self, state: &mut SmtcState) {
+        self.track_key = Self::track_identity(state);
+        let pos = if state.duration_sec > 0.0 {
+            state.position_sec.clamp(0.0, state.duration_sec)
+        } else {
+            state.position_sec.max(0.0)
+        };
+        state.position_sec = pos;
+        self.last_playing_pos_sec = None;
+        self.latched_paused_pos_sec = Some(pos);
     }
 
     #[inline]
@@ -954,6 +969,11 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
 
   let cur = null;
   let loadSeq = 0;
+  let loadingGen = 0;
+  let pendingSeekGen = 0;
+  let pendingSeekSec = null;
+  let pendingWantPlayGen = 0;
+  let pendingWantPlay = null;
   let desiredVol = 0.75;
   let widevineCert = null;
 
@@ -999,7 +1019,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   }
 
   function waitUpdateEnd(sb) {
-    if (!sb.updating) return Promise.resolve();
+    if (!sb || !sb.updating) return Promise.resolve();
     return new Promise((res) => sb.addEventListener('updateend', res, { once: true }));
   }
 
@@ -1114,18 +1134,92 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     return Math.max(0, segments.length - 1);
   }
 
+  function findNextSegmentAfter(segments, sec) {
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i];
+      if (sec < s.start + s.dur - 0.05) return i;
+    }
+    return segments.length;
+  }
+
+  function findBufferedRangeCovering(buffered, pos) {
+    if (!buffered) return null;
+    for (let i = 0; i < buffered.length; i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (pos >= start - 0.05 && pos <= end) {
+        return { start, end };
+      }
+    }
+    return null;
+  }
+
+  // Scan ALL buffered ranges to snap over small forward priming/seek gaps (<1.5s)
+  // even when earlier ranges remain in `buffered[0]` after a forward seek.
+  function snapOverPrimingGap(audio) {
+    if (!audio || audio.readyState >= 3 || !audio.buffered || audio.buffered.length === 0) {
+      return false;
+    }
+    const ct = audio.currentTime || 0;
+    let covered = false;
+    let nearestStart = null;
+    for (let i = 0; i < audio.buffered.length; i++) {
+      const start = audio.buffered.start(i);
+      const end = audio.buffered.end(i);
+      if (ct >= start && ct < end) {
+        covered = true;
+        break;
+      }
+      if (start > ct && start - ct < 1.5) {
+        if (nearestStart === null || start < nearestStart) {
+          nearestStart = start;
+        }
+      }
+    }
+    if (!covered && nearestStart !== null) {
+      try {
+        audio.currentTime = nearestStart;
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   async function loadTrack(gen, startSec, wantPlay) {
     const mySeq = ++loadSeq;
     teardown(cur);
     cur = null;
+    loadingGen = gen;
+    if (pendingSeekGen !== gen) {
+      pendingSeekGen = 0;
+      pendingSeekSec = null;
+    }
+    if (pendingWantPlayGen !== gen) {
+      pendingWantPlayGen = 0;
+      pendingWantPlay = null;
+    }
     const metaResp = await fetch('/m/' + gen + '/meta.json', { headers: HDRS });
     if (mySeq !== loadSeq) return;
     if (!metaResp.ok) {
+      loadingGen = 0;
       postEvent({ gen, type: 'error', t: 0, code: metaResp.status, msg: 'meta http=' + metaResp.status });
       return;
     }
     const meta = await metaResp.json();
     if (mySeq !== loadSeq) return;
+    const deferredSeek = (pendingSeekGen === gen && pendingSeekSec !== null)
+      ? Math.max(0, Math.min(pendingSeekSec, meta.duration || pendingSeekSec))
+      : null;
+    pendingSeekGen = 0;
+    pendingSeekSec = null;
+    const effectiveInitPos = deferredSeek !== null ? deferredSeek : (startSec || 0);
+    const effectiveWantPlay = (pendingWantPlayGen === gen && pendingWantPlay !== null)
+      ? pendingWantPlay
+      : !!wantPlay;
+    pendingWantPlayGen = 0;
+    pendingWantPlay = null;
+    loadingGen = 0;
+
     const audio = document.createElement('audio');
     audio.volume = desiredVol;
     audio.preload = 'auto';
@@ -1140,13 +1234,15 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       ms,
       sb: null,
       initReady: false,
-      pendingSeek: null,
+      pendingSeek: deferredSeek,
       objUrl,
       alive: true,
-      wantPlay: !!wantPlay,
+      wantPlay: effectiveWantPlay,
       abort: new AbortController(),
-      nextIdx: findSegmentIndex(meta.segments, startSec || 0),
+      nextIdx: findSegmentIndex(meta.segments, effectiveInitPos),
       fetching: false,
+      seeking: false,
+      seekSeq: 0,
       endedStream: false,
       endedSent: false,
       requestedInitKeys: new Set(),
@@ -1180,12 +1276,22 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       postEvent({ gen, type: 'ended', t: audio.currentTime || meta.duration || 0, code: 0, msg: reason });
     };
 
+    const maybeResumePlayback = () => {
+      if (cur === session && session.alive && session.wantPlay && audio.paused && !audio.ended) {
+        audio.play().catch(() => {});
+      }
+    };
+    session.maybeResumePlayback = maybeResumePlayback;
+
     for (const evName of ['playing', 'pause', 'waiting', 'seeked']) {
       audio.addEventListener(evName, () => {
         if (cur === session && session.alive) {
           postEvent({ gen, type: evName, t: audio.currentTime || 0, code: 0, msg: '' });
         }
       });
+    }
+    for (const evName of ['canplay', 'canplaythrough', 'seeked']) {
+      audio.addEventListener(evName, maybeResumePlayback);
     }
     audio.addEventListener('ended', () => sendEnded('media_ended'));
     audio.addEventListener('error', () => {
@@ -1195,23 +1301,28 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     });
 
     const pump = async () => {
-      if (!session.alive || !session.sb || session.fetching || session.endedStream) return;
+      if (!session.alive || !session.sb || session.fetching || session.seeking || session.endedStream) return;
       if (ms.readyState === 'closed') return;
       const myAbort = session.abort;
       const tNow = audio.currentTime || 0;
-      let bufEnd = tNow;
-      for (let i = 0; i < audio.buffered.length; i++) {
-        if (audio.buffered.start(i) <= tNow + 1.0 && audio.buffered.end(i) > bufEnd) {
-          bufEnd = audio.buffered.end(i);
-        }
+      const cov = findBufferedRangeCovering(audio.buffered, tNow);
+      if (cov && (cov.end - tNow) >= 28 && session.nextIdx > 0) {
+        snapOverPrimingGap(audio);
+        maybeResumePlayback();
+        return;
       }
-      if (bufEnd - tNow >= 28 && session.nextIdx > 0) return;
       if (session.nextIdx >= meta.segments.length) {
         try {
           await waitUpdateEnd(session.sb);
-          if (session.alive && session.abort === myAbort && ms.readyState === 'open' && !session.endedStream) {
-            session.endedStream = true;
-            ms.endOfStream();
+          if (session.alive && session.abort === myAbort && !session.seeking) {
+            if (ms.readyState === 'open' && !session.endedStream) {
+              session.endedStream = true;
+              ms.endOfStream();
+            } else if (ms.readyState === 'ended') {
+              session.endedStream = true;
+            }
+            snapOverPrimingGap(audio);
+            maybeResumePlayback();
           }
         } catch (_) {}
         return;
@@ -1237,26 +1348,27 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           }
         }
         if (!buf) throw (lastErr || new Error('seg fetch failed'));
-        if (!session.alive || session.abort !== myAbort) return;
+        if (!session.alive || session.abort !== myAbort || session.seeking) return;
         await waitUpdateEnd(session.sb);
-        if (!session.alive || session.abort !== myAbort || ms.readyState === 'closed') return;
+        if (!session.alive || session.abort !== myAbort || session.seeking || ms.readyState === 'closed') return;
+        const curT = audio.currentTime || 0;
         // Evict far back-buffer (>35s behind playhead) to keep RAM tiny.
-        if (ms.readyState === 'open' && tNow > 40 && audio.buffered.length > 0 && audio.buffered.start(0) < tNow - 35) {
+        if (ms.readyState === 'open' && curT > 40 && audio.buffered.length > 0 && audio.buffered.start(0) < curT - 35) {
           try {
-            session.sb.remove(0, tNow - 32);
+            session.sb.remove(0, curT - 32);
             await waitUpdateEnd(session.sb);
           } catch (_) {}
         }
-        if (!session.alive || session.abort !== myAbort || ms.readyState === 'closed') return;
+        if (!session.alive || session.abort !== myAbort || session.seeking || ms.readyState === 'closed') return;
         try {
           session.sb.appendBuffer(buf);
           await waitUpdateEnd(session.sb);
         } catch (qErr) {
-          if (qErr && qErr.name === 'QuotaExceededError' && ms.readyState === 'open' && tNow > 8) {
+          if (qErr && qErr.name === 'QuotaExceededError' && ms.readyState === 'open' && curT > 8) {
             try {
-              session.sb.remove(0, Math.max(0, tNow - 5));
+              session.sb.remove(0, Math.max(0, curT - 5));
               await waitUpdateEnd(session.sb);
-              if (!session.alive || session.abort !== myAbort || ms.readyState === 'closed') return;
+              if (!session.alive || session.abort !== myAbort || session.seeking || ms.readyState === 'closed') return;
               session.sb.appendBuffer(buf);
               await waitUpdateEnd(session.sb);
             } catch (retryErr) {
@@ -1266,18 +1378,10 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
             throw qErr;
           }
         }
-        if (!session.alive || session.abort !== myAbort) return;
+        if (!session.alive || session.abort !== myAbort || session.seeking) return;
         session.nextIdx = idx + 1;
-        // Snap over tiny priming/seek start gap (<0.6s) so Chromium MSE doesn't stall in `waiting`.
-        if (audio.readyState < 3 && audio.buffered.length > 0) {
-          const b0 = audio.buffered.start(0);
-          if (audio.currentTime < b0 && b0 - audio.currentTime < 0.6) {
-            try { audio.currentTime = b0; } catch (_) {}
-          }
-        }
-        if (session.wantPlay && audio.paused && !audio.ended) {
-          audio.play().catch(() => {});
-        }
+        snapOverPrimingGap(audio);
+        maybeResumePlayback();
       } catch (err) {
         if (err && err.name !== 'AbortError' && session.alive && session.abort === myAbort) {
           postEvent({ gen, type: 'error', t: audio.currentTime || 0, code: 0, msg: 'seg_err(#' + idx + '): ' + err });
@@ -1328,7 +1432,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
         session.timeTimer = setInterval(() => {
           if (!session.alive) return;
           const pos = audio.currentTime || 0;
-          if (!audio.paused) {
+          if (!audio.paused && audio.readyState >= 3) {
             postEvent({ gen, type: 'time', t: pos, code: 0, msg: '' });
           }
           // Tail-stall watchdog in case Chromium skips native `ended`.
@@ -1353,26 +1457,55 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   }
 
   async function seekTrack(gen, sec) {
-    if (!cur || cur.gen !== gen || !cur.alive) return;
-    const target = Math.max(0, Math.min(sec, cur.meta.duration || sec));
+    const clampedSec = Math.max(0, Number(sec) || 0);
+    if (!cur || cur.gen !== gen || !cur.alive) {
+      if (gen && loadingGen === gen) {
+        pendingSeekGen = gen;
+        pendingSeekSec = clampedSec;
+      }
+      return;
+    }
+    const target = Math.max(0, Math.min(clampedSec, cur.meta.duration || clampedSec));
     if (!cur.initReady || !cur.sb) {
       cur.pendingSeek = target;
       return;
     }
-    cur.endedSent = false;
-    cur.endedStream = false;
-    cur.stallTicks = 0;
-    try { cur.abort.abort(); } catch (_) {}
-    cur.abort = new AbortController();
-    cur.fetching = false;
-    if (cur.sb && cur.ms && cur.ms.readyState === 'open') {
-      try { cur.sb.abort(); } catch (_) {}
+    const session = cur;
+    const mySeekSeq = ++session.seekSeq;
+    session.seeking = true;
+    session.endedSent = false;
+    session.endedStream = false;
+    session.stallTicks = 0;
+    try { session.abort.abort(); } catch (_) {}
+    session.abort = new AbortController();
+    session.fetching = false;
+    try {
+      await waitUpdateEnd(session.sb);
+      if (!session.alive || cur !== session || session.seekSeq !== mySeekSeq) return;
+      if (session.ms.readyState === 'closed') return;
+      if (cur.sb && cur.ms && cur.ms.readyState === 'open') {
+        try { cur.sb.abort(); } catch (_) {}
+        if (cur.sb.updating) await waitUpdateEnd(cur.sb);
+      }
+      if (!session.alive || cur !== session || session.seekSeq !== mySeekSeq) return;
+      if (session.ms.readyState === 'closed') return;
+      const cov = findBufferedRangeCovering(session.audio.buffered, target);
+      if (cov) {
+        session.nextIdx = findNextSegmentAfter(session.meta.segments, cov.end);
+      } else {
+        session.nextIdx = findSegmentIndex(session.meta.segments, target);
+      }
+      try { session.audio.currentTime = target; } catch (_) {}
+    } finally {
+      if (session.seekSeq === mySeekSeq) {
+        session.seeking = false;
+      }
     }
-    cur.nextIdx = findSegmentIndex(cur.meta.segments, target);
-    try { cur.audio.currentTime = target; } catch (_) {}
-    if (cur.pump) cur.pump();
-    if (cur.wantPlay && cur.audio.paused && !cur.audio.ended) {
-      cur.audio.play().catch(() => {});
+    if (!session.alive || cur !== session || session.seekSeq !== mySeekSeq) return;
+    if (session.pump) session.pump();
+    const dur = session.meta.duration || Infinity;
+    if (session.wantPlay && session.audio.paused && (!session.audio.ended || target < dur - 0.1)) {
+      session.audio.play().catch(() => {});
     }
   }
 
@@ -1386,23 +1519,39 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       if (cur && (!cmd.gen || cur.gen === cmd.gen)) {
         cur.wantPlay = true;
         cur.audio.play().catch(() => {});
+      } else if (!cur && loadingGen && (!cmd.gen || cmd.gen === loadingGen)) {
+        pendingWantPlayGen = loadingGen;
+        pendingWantPlay = true;
       }
     } else if (cmd.op === 'pause') {
       if (cur && (!cmd.gen || cur.gen === cmd.gen)) {
         cur.wantPlay = false;
         cur.audio.pause();
+      } else if (!cur && loadingGen && (!cmd.gen || cmd.gen === loadingGen)) {
+        pendingWantPlayGen = loadingGen;
+        pendingWantPlay = false;
       }
     } else if (cmd.op === 'seek') {
-      seekTrack(cmd.gen || (cur ? cur.gen : 0), Number(cmd.pos || 0));
+      seekTrack(cmd.gen || (cur ? cur.gen : loadingGen), Number(cmd.pos || 0));
     } else if (cmd.op === 'volume') {
       desiredVol = Math.max(0, Math.min(1, Number(cmd.val)));
       if (cur && cur.audio) cur.audio.volume = desiredVol;
     } else if (cmd.op === 'unload') {
       ++loadSeq;
+      loadingGen = 0;
+      pendingSeekGen = 0;
+      pendingSeekSec = null;
+      pendingWantPlayGen = 0;
+      pendingWantPlay = null;
       teardown(cur);
       cur = null;
     } else if (cmd.op === 'shutdown') {
       ++loadSeq;
+      loadingGen = 0;
+      pendingSeekGen = 0;
+      pendingSeekSec = null;
+      pendingWantPlayGen = 0;
+      pendingWantPlay = null;
       teardown(cur);
       cur = null;
       try { window.close(); } catch (_) {}
@@ -2059,13 +2208,54 @@ impl MicroHostState {
 
     fn push_command(&self, cmd: Value) {
         if let Ok(mut q) = self.cmd_queue.lock() {
-            // Coalesce consecutive volume commands to avoid flooding.
-            if cmd.get("op").and_then(Value::as_str) == Some("volume") {
-                q.retain(|c| c.get("op").and_then(Value::as_str) != Some("volume"));
+            match cmd.get("op").and_then(Value::as_str) {
+                Some("volume") => {
+                    // Coalesce consecutive volume commands to avoid flooding.
+                    q.retain(|c| c.get("op").and_then(Value::as_str) != Some("volume"));
+                }
+                Some("load") => {
+                    // Drop superseded queued load/transport commands for earlier generations.
+                    q.retain(|c| {
+                        !matches!(
+                            c.get("op").and_then(Value::as_str),
+                            Some("load" | "play" | "pause" | "seek")
+                        )
+                    });
+                }
+                _ => {}
             }
             q.push_back(cmd);
         }
         self.cmd_notify.notify_waiters();
+    }
+
+    fn commit_active_gen_load(
+        &self,
+        active_gen: u64,
+        next_gen: u64,
+        active_media: Arc<ActiveGenMedia>,
+        pos_clamped: f64,
+        want_play: bool,
+    ) -> bool {
+        if active_gen != next_gen {
+            return false;
+        }
+        if let Ok(mut gm) = self.gens.lock() {
+            if gm.keys().any(|&k| k > next_gen) {
+                return false;
+            }
+            gm.clear();
+            gm.insert(next_gen, active_media);
+        } else {
+            return false;
+        }
+        self.push_command(json!({
+            "op": "load",
+            "gen": next_gen,
+            "pos": pos_clamped,
+            "play": want_play
+        }));
+        true
     }
 
     fn drain_commands(&self) -> Vec<Value> {
@@ -2122,6 +2312,7 @@ struct SpotifyRuntime {
     load_seq: u64,
     active_reaper_gen: u64,
     queue: Vec<AgentTrackInput>,
+    original_queue: Vec<AgentTrackInput>,
     queue_index: usize,
     explicit_cred: Option<String>,
     last_state: SmtcState,
@@ -2141,6 +2332,11 @@ impl SpotifyRuntime {
     fn apply_pause_latch(&mut self) {
         self.pause_latch.apply(&mut self.last_state);
     }
+
+    #[inline]
+    fn sync_authoritative_pause_latch(&mut self) {
+        self.pause_latch.sync_authoritative_pause(&mut self.last_state);
+    }
 }
 
 impl Default for SpotifyRuntime {
@@ -2154,6 +2350,7 @@ impl Default for SpotifyRuntime {
             load_seq: 0,
             active_reaper_gen: 0,
             queue: Vec::new(),
+            original_queue: Vec::new(),
             queue_index: 0,
             explicit_cred: None,
             last_state: SmtcState::default(),
@@ -2286,7 +2483,77 @@ pub fn get_quality() -> SpotifyQuality {
 }
 
 pub fn set_repeat_one(enabled: bool) {
-    REPEAT_ONE.store(enabled, Ordering::Release);
+    set_repeat_mode(if enabled {
+        RepeatMode::One
+    } else {
+        RepeatMode::Off
+    });
+}
+
+pub fn set_repeat_mode(mode: RepeatMode) {
+    REPEAT_MODE.store(mode.to_u8(), Ordering::Release);
+}
+
+pub fn get_repeat_mode() -> RepeatMode {
+    RepeatMode::from_u8(REPEAT_MODE.load(Ordering::Acquire))
+}
+
+pub fn get_shuffle() -> bool {
+    SHUFFLE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Hot-switches shuffle mode on the live Spotify queue without interrupting active playback,
+/// immediately refreshing the UI queue and next-track prefetch target.
+pub fn set_shuffle(enabled: bool) {
+    SHUFFLE_ENABLED.store(enabled, Ordering::Release);
+    let post = {
+        let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::set_shuffle")
+        else {
+            return;
+        };
+        let g = &mut *g;
+        if g.queue.len() <= 1 {
+            None
+        } else {
+            let qi = g.queue_index;
+            if enabled {
+                let seed = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64)
+                    ^ g.active_gen.wrapping_mul(0x9e37_79b9);
+                g.queue_index = hot_enable_shuffle(
+                    &mut g.queue,
+                    &mut g.original_queue,
+                    qi,
+                    seed,
+                );
+            } else {
+                g.queue_index = hot_disable_shuffle(
+                    &mut g.queue,
+                    &mut g.original_queue,
+                    qi,
+                    |a, b| {
+                        (!a.id.is_empty() && a.id == b.id)
+                            || (a.name == b.name && a.artist_name == b.artist_name)
+                    },
+                );
+            }
+            Some((
+                g.queue.clone(),
+                g.active_gen,
+                g.explicit_cred.clone(),
+                g.is_playing_live,
+            ))
+        }
+    };
+    if let Some((q, active_gen, cred, is_live)) = post {
+        update_cached_queue(&q);
+        wake_ui();
+        if is_live && active_gen != 0 {
+            schedule_next_track_prefetch(active_gen, cred);
+        }
+    }
 }
 
 pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
@@ -2317,13 +2584,19 @@ pub fn get_playback_state() -> SmtcState {
             let mut st = g.last_state.clone();
             if g.is_playing_live {
                 if let Some(at) = g.raw_pos_at {
-                    let mut pos = g.raw_pos_sec + at.elapsed().as_secs_f64();
+                    let snap_now = Instant::now();
+                    let mut pos =
+                        g.raw_pos_sec + snap_now.saturating_duration_since(at).as_secs_f64();
                     if st.duration_sec > 0.0 {
                         pos = pos.clamp(0.0, st.duration_sec);
                     }
                     st.position_sec = pos;
-                    st.sampled_at = Some(Instant::now());
+                    st.sampled_at = Some(snap_now);
+                } else {
+                    st.sampled_at = None;
                 }
+            } else {
+                st.sampled_at = None;
             }
             g.pause_latch.apply(&mut st);
             drop(g);
@@ -3265,6 +3538,7 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
                             if g.active_gen == gen_expected {
                                 g.last_error = Some(err);
                                 g.is_playing_live = false;
+                                g.raw_pos_at = None;
                                 g.idle_since = Some(Instant::now());
                                 g.last_state.status = "Paused".to_string();
                                 Some((g.last_state.clone(), build_status_from_runtime(&g)))
@@ -3309,6 +3583,7 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
             if g.active_gen == gmedia.gen {
                 g.last_error = Some(err_msg);
                 g.is_playing_live = false;
+                g.raw_pos_at = None;
                 g.idle_since = Some(Instant::now());
                 g.last_state.status = "Paused".to_string();
                 Some((g.last_state.clone(), build_status_from_runtime(&g)))
@@ -3322,6 +3597,14 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
     }
     wake_ui();
 }
+
+/// Minimum reported `<audio>.currentTime` (20ms) required before a fresh Spotify
+/// `"playing"` or `"time"` event arms live wall-clock extrapolation. Chromium MSE
+/// often fires `"playing"` at `t == 0.0` while Widevine CDM is still decrypting the
+/// first AAC frame; holding `is_playing_live = false`, `sampled_at = None`, and
+/// `position_is_calibrated = false` until `t > 0.02` eliminates `0:00 -> 0:01 -> 0:00`
+/// startup snap-back.
+const SPOTIFY_ONSET_MIN_POS_SEC: f64 = 0.02;
 
 fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
     let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -3381,43 +3664,83 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
         if gen != 0 && gen != g.active_gen {
             return;
         }
+        let clamped_pos = if g.last_state.duration_sec > 0.0 {
+            pos_sec.clamp(0.0, g.last_state.duration_sec)
+        } else {
+            pos_sec.max(0.0)
+        };
+        let now = Instant::now();
         match ev_type {
             "playing" => {
-                g.is_playing_live = true;
+                let onset_ready = clamped_pos > SPOTIFY_ONSET_MIN_POS_SEC;
                 g.idle_since = None;
-                g.raw_pos_sec = pos_sec;
-                g.raw_pos_at = Some(Instant::now());
-                g.saved_resume_pos_sec = pos_sec;
+                g.raw_pos_sec = clamped_pos;
+                g.saved_resume_pos_sec = clamped_pos;
                 g.last_error = None;
                 g.last_state.status = "Playing".to_string();
-                g.last_state.position_sec = pos_sec;
-                g.last_state.sampled_at = Some(Instant::now());
+                g.last_state.position_sec = clamped_pos;
+                if onset_ready {
+                    g.is_playing_live = true;
+                    g.raw_pos_at = Some(now);
+                    g.last_state.sampled_at = Some(now);
+                    g.last_state.position_is_calibrated = true;
+                } else {
+                    g.is_playing_live = false;
+                    g.raw_pos_at = None;
+                    g.last_state.sampled_at = None;
+                    g.last_state.position_is_calibrated = false;
+                }
                 g.apply_pause_latch();
             }
             "pause" => {
                 g.is_playing_live = false;
-                g.idle_since = Some(Instant::now());
-                g.raw_pos_sec = pos_sec;
-                g.raw_pos_at = Some(Instant::now());
-                g.saved_resume_pos_sec = pos_sec;
+                g.raw_pos_at = None;
+                g.idle_since = Some(now);
                 g.last_state.status = "Paused".to_string();
-                g.last_state.position_sec = pos_sec;
-                g.last_state.sampled_at = Some(Instant::now());
-                g.apply_pause_latch();
+                g.last_state.position_sec = clamped_pos;
+                g.last_state.sampled_at = None;
+                g.sync_authoritative_pause_latch();
+                g.raw_pos_sec = g.last_state.position_sec;
+                g.saved_resume_pos_sec = g.last_state.position_sec;
             }
             "waiting" => {
-                g.raw_pos_sec = pos_sec;
-                g.raw_pos_at = Some(Instant::now());
+                g.is_playing_live = false;
+                g.raw_pos_at = None;
+                g.raw_pos_sec = clamped_pos;
+                g.last_state.position_sec = clamped_pos;
+                g.last_state.sampled_at = None;
+                g.last_state.position_is_calibrated = false;
             }
-            "time" | "seeked" => {
-                g.raw_pos_sec = pos_sec;
-                g.raw_pos_at = Some(Instant::now());
-                g.saved_resume_pos_sec = pos_sec;
-                g.last_state.position_sec = pos_sec;
-                g.last_state.sampled_at = Some(Instant::now());
-                if ev_type == "seeked" {
-                    g.pause_latch.reset();
+            "time" => {
+                if g.last_state.status == "Playing" {
+                    let should_promote = g.is_playing_live
+                        || (clamped_pos > g.raw_pos_sec + 0.01
+                            && clamped_pos > SPOTIFY_ONSET_MIN_POS_SEC);
+                    if should_promote {
+                        g.is_playing_live = true;
+                        g.idle_since = None;
+                        g.raw_pos_sec = clamped_pos;
+                        g.raw_pos_at = Some(now);
+                        g.saved_resume_pos_sec = clamped_pos;
+                        g.last_state.position_sec = clamped_pos;
+                        g.last_state.sampled_at = Some(now);
+                        g.last_state.position_is_calibrated = true;
+                        g.apply_pause_latch();
+                    }
                 }
+            }
+            "seeked" => {
+                let seek_live = g.is_playing_live && clamped_pos > SPOTIFY_ONSET_MIN_POS_SEC;
+                if g.last_state.status == "Playing" && !seek_live {
+                    g.is_playing_live = false;
+                    g.last_state.position_is_calibrated = false;
+                }
+                g.raw_pos_sec = clamped_pos;
+                g.raw_pos_at = if seek_live { Some(now) } else { None };
+                g.saved_resume_pos_sec = clamped_pos;
+                g.last_state.position_sec = clamped_pos;
+                g.last_state.sampled_at = if seek_live { Some(now) } else { None };
+                g.pause_latch.reset();
                 g.apply_pause_latch();
             }
             "ended" => {
@@ -3426,16 +3749,26 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                     &format!("Track ended: gen={gen} t={pos_sec:.2}s reason={msg}"),
                 );
                 g.is_playing_live = false;
-                g.idle_since = Some(Instant::now());
+                g.raw_pos_at = None;
+                g.idle_since = Some(now);
                 g.last_state.status = "Paused".to_string();
+                g.last_state.sampled_at = None;
                 g.saved_resume_pos_sec = 0.0;
-                if REPEAT_ONE.load(Ordering::Acquire) {
+                let repeat_mode = RepeatMode::from_u8(REPEAT_MODE.load(Ordering::Acquire));
+                if repeat_mode == RepeatMode::One
+                    || (repeat_mode == RepeatMode::All && g.queue.len() == 1)
+                {
                     if let Some(tr) = g.queue.get(g.queue_index).cloned() {
                         auto_advance_next = Some((tr, g.explicit_cred.clone()));
                     }
                 } else if g.queue_index + 1 < g.queue.len() {
                     g.queue_index += 1;
                     if let Some(tr) = g.queue.get(g.queue_index).cloned() {
+                        auto_advance_next = Some((tr, g.explicit_cred.clone()));
+                    }
+                } else if repeat_mode == RepeatMode::All && !g.queue.is_empty() {
+                    g.queue_index = 0;
+                    if let Some(tr) = g.queue.first().cloned() {
                         auto_advance_next = Some((tr, g.explicit_cred.clone()));
                     }
                 }
@@ -3450,8 +3783,10 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                         ),
                     );
                     g.is_playing_live = false;
+                    g.raw_pos_at = None;
                     g.idle_since = Some(Instant::now());
                     g.last_state.status = "Paused".to_string();
+                    g.last_state.sampled_at = None;
                     if g.last_error.is_none() && !msg.is_empty() {
                         g.last_error = Some(format!("Spotify 播放错误: {msg}"));
                     }
@@ -4113,11 +4448,12 @@ async fn load_and_play_single_track(
             CommitDecision::Cancelled("Spotify 音频引擎已重置，请重试")
         } else {
             g.active_gen = g.active_gen.wrapping_add(1).max(1);
+            let next_gen = g.active_gen;
             g.active_bitrate_kbps = kbps;
             g.raw_pos_sec = pos_clamped;
-            g.raw_pos_at = Some(Instant::now());
+            g.raw_pos_at = None;
             g.saved_resume_pos_sec = pos_clamped;
-            g.is_playing_live = want_play;
+            g.is_playing_live = false;
             g.idle_since = if want_play { None } else { Some(Instant::now()) };
             g.last_error = None;
             g.pause_latch.reset();
@@ -4142,12 +4478,28 @@ async fn load_and_play_single_track(
                 agent_pid: None,
                 adam_id: Some(format!("sp:{clean_id}")),
                 stream_specs: None,
-                sampled_at: Some(Instant::now()),
+                sampled_at: None,
                 timeline_updated_univ: 0,
-                position_is_calibrated: true,
+                position_is_calibrated: false,
             };
-            CommitDecision::Committed(
+            let active_media = Arc::new(ActiveGenMedia {
+                gen: next_gen,
+                track: track.clone(),
+                media: media.clone(),
+                explicit_cred: explicit_cred.map(str::to_string),
+                downgrade_triggered: AtomicBool::new(false),
+            });
+            // Atomically update `host.gens` + enqueue `"load"` while holding `RUNTIME` so rapid
+            // Prev/Next tasks can never interleave and wipe a newer generation's media.
+            let _ = host.commit_active_gen_load(
                 g.active_gen,
+                next_gen,
+                active_media,
+                pos_clamped,
+                want_play,
+            );
+            CommitDecision::Committed(
+                next_gen,
                 g.last_state.clone(),
                 build_status_from_runtime(&g),
             )
@@ -4169,26 +4521,6 @@ async fn load_and_play_single_track(
     };
     update_cached_state(&state_snap);
     update_cached_status(&st_snap);
-
-    let active_media = Arc::new(ActiveGenMedia {
-        gen: next_gen,
-        track: track.clone(),
-        media: media.clone(),
-        explicit_cred: explicit_cred.map(str::to_string),
-        downgrade_triggered: AtomicBool::new(false),
-    });
-
-    if let Ok(mut gm) = host.gens.lock() {
-        gm.clear();
-        gm.insert(next_gen, active_media);
-    }
-
-    host.push_command(json!({
-        "op": "load",
-        "gen": next_gen,
-        "pos": pos_clamped,
-        "play": want_play
-    }));
 
     // Kick off non-blocking prefetch of the next track's manifest + init + first segment
     // after a short settle delay so a Free-tier 256k -> 128k downgrade latches first.
@@ -4271,11 +4603,23 @@ pub async fn play_tracks(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    update_cached_queue(&tracks);
+    let mut queue_to_store = tracks;
+    let mut orig_to_store = Vec::new();
+    let mut active_idx = clamped_idx;
+    if SHUFFLE_ENABLED.load(Ordering::Acquire) && queue_to_store.len() > 1 {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        active_idx = hot_enable_shuffle(&mut queue_to_store, &mut orig_to_store, clamped_idx, seed);
+    }
+
+    update_cached_queue(&queue_to_store);
     if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::play_tracks.queue")
     {
-        g.queue = tracks;
-        g.queue_index = clamped_idx;
+        g.queue = queue_to_store;
+        g.original_queue = orig_to_store;
+        g.queue_index = active_idx;
         g.explicit_cred = cred_opt.clone();
     }
 
@@ -4313,7 +4657,7 @@ pub async fn control(
         (
             g.micro_host.clone(),
             g.active_gen,
-            g.is_playing_live,
+            g.is_playing_live || g.last_state.status == "Playing",
             tr,
             g.saved_resume_pos_sec,
             eff_cred,
@@ -4341,6 +4685,7 @@ pub async fn control(
                             .is_some_and(|cur| Arc::ptr_eq(cur, &dead_host))
                         {
                             g.is_playing_live = false;
+                            g.raw_pos_at = None;
                             g.idle_since = None;
                             g.last_state.status = "Paused".to_string();
                             let h = g.micro_host.take();
@@ -4416,10 +4761,20 @@ pub async fn control(
                         .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.play")
                         .ok()
                         .map(|mut g| {
-                            g.is_playing_live = true;
+                            // Keep position anchored without premature clock extrapolation until
+                            // the micro-host confirms live audio via `"playing"` / `"time"`.
                             g.idle_since = None;
-                            g.raw_pos_at = Some(Instant::now());
+                            if !g.is_playing_live {
+                                g.raw_pos_at = None;
+                                g.last_state.position_sec = g.raw_pos_sec;
+                                g.last_state.position_is_calibrated = false;
+                            }
                             g.last_state.status = "Playing".to_string();
+                            g.last_state.sampled_at = if g.is_playing_live {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
                             g.last_state.clone()
                         });
                     if let Some(st) = state_snap {
@@ -4431,18 +4786,30 @@ pub async fn control(
                         .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.toggle_pause")
                         .ok()
                         .map(|mut g| {
-                            let cur_pos = if let Some(at) = g.raw_pos_at {
-                                g.raw_pos_sec + at.elapsed().as_secs_f64()
+                            let mut cur_pos = if g.is_playing_live {
+                                if let Some(at) = g.raw_pos_at {
+                                    g.raw_pos_sec + at.elapsed().as_secs_f64()
+                                } else {
+                                    g.raw_pos_sec
+                                }
                             } else {
                                 g.raw_pos_sec
                             };
+                            if g.last_state.duration_sec > 0.0 {
+                                cur_pos = cur_pos.clamp(0.0, g.last_state.duration_sec);
+                            }
+                            let now = Instant::now();
                             g.is_playing_live = false;
-                            g.idle_since = Some(Instant::now());
+                            g.raw_pos_at = None;
+                            g.idle_since = Some(now);
                             g.raw_pos_sec = cur_pos;
                             g.saved_resume_pos_sec = cur_pos;
                             g.last_state.status = "Paused".to_string();
                             g.last_state.position_sec = cur_pos;
+                            g.last_state.sampled_at = None;
                             g.apply_pause_latch();
+                            g.raw_pos_sec = g.last_state.position_sec;
+                            g.saved_resume_pos_sec = g.last_state.position_sec;
                             g.last_state.clone()
                         });
                     if let Some(st) = state_snap {
@@ -4482,8 +4849,13 @@ pub async fn control(
                             g.raw_pos_sec += at.elapsed().as_secs_f64();
                         }
                     }
+                    if g.last_state.duration_sec > 0.0 {
+                        g.raw_pos_sec = g.raw_pos_sec.clamp(0.0, g.last_state.duration_sec);
+                    }
+                    let now = Instant::now();
                     g.is_playing_live = false;
-                    g.idle_since = Some(Instant::now());
+                    g.raw_pos_at = None;
+                    g.idle_since = Some(now);
                     g.saved_resume_pos_sec = g.raw_pos_sec;
                     g.last_state.status = if act == "stop" {
                         "Stopped".to_string()
@@ -4491,7 +4863,10 @@ pub async fn control(
                         "Paused".to_string()
                     };
                     g.last_state.position_sec = g.raw_pos_sec;
+                    g.last_state.sampled_at = None;
                     g.apply_pause_latch();
+                    g.raw_pos_sec = g.last_state.position_sec;
+                    g.saved_resume_pos_sec = g.last_state.position_sec;
                     g.last_state.clone()
                 });
             if let Some(st) = state_snap {
@@ -4508,11 +4883,12 @@ pub async fn control(
                     .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.seek")
                     .ok()
                     .map(|mut g| {
+                        let now = Instant::now();
                         g.raw_pos_sec = target_sec;
-                        g.raw_pos_at = Some(Instant::now());
+                        g.raw_pos_at = if g.is_playing_live { Some(now) } else { None };
                         g.saved_resume_pos_sec = target_sec;
                         g.last_state.position_sec = target_sec;
-                        g.last_state.sampled_at = Some(Instant::now());
+                        g.last_state.sampled_at = if g.is_playing_live { Some(now) } else { None };
                         g.last_state.clone()
                     });
                 if let Some(st) = state_snap {
@@ -5421,6 +5797,7 @@ fn reset_runtime_for_shutdown() -> (Option<LoginWindowState>, Option<Arc<MicroHo
         g.load_seq = g.load_seq.wrapping_add(1);
         g.active_reaper_gen = g.active_reaper_gen.wrapping_add(1);
         g.is_playing_live = false;
+        g.raw_pos_at = None;
         g.idle_since = None;
         g.last_state = SmtcState::default();
         g.pause_latch.reset();
@@ -6859,5 +7236,381 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
             update_cached_state(&SmtcState::default());
             update_cached_status(&SpotifyWebStatus::default());
         });
+    }
+
+    #[test]
+    fn micro_player_html_snaps_all_buffered_ranges_and_serializes_seek_races() {
+        assert!(MICRO_PLAYER_HTML.contains("function snapOverPrimingGap(audio)"));
+        assert!(MICRO_PLAYER_HTML.contains("for (let i = 0; i < audio.buffered.length; i++)"));
+        assert!(MICRO_PLAYER_HTML.contains("start > ct && start - ct < 1.5"));
+        assert!(MICRO_PLAYER_HTML.contains("let pendingSeekSec = null;"));
+        assert!(MICRO_PLAYER_HTML.contains("function findBufferedRangeCovering(buffered, pos)"));
+        assert!(MICRO_PLAYER_HTML.contains("await waitUpdateEnd(session.sb);"));
+        assert!(MICRO_PLAYER_HTML.contains("['canplay', 'canplaythrough', 'seeked']"));
+        assert!(MICRO_PLAYER_HTML.contains("if (!audio.paused && audio.readyState >= 3)"));
+    }
+
+    #[test]
+    fn micro_player_events_waiting_pause_and_control_play_toggle_prevent_clock_drift() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let (stop_tx, _stop_rx) = watch::channel(false);
+            let live_host = Arc::new(MicroHostState {
+                server_port: 0,
+                auth_key: "3".repeat(64),
+                profile_dir: None,
+                child: Mutex::new(None),
+                child_pid: None,
+                job: Mutex::new(None),
+                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+                server_stop: Some(stop_tx),
+                cmd_queue: Mutex::new(VecDeque::new()),
+                cmd_notify: Arc::new(Notify::new()),
+                ready_notify: Arc::new(Notify::new()),
+                page_ready: AtomicBool::new(true),
+                eme_status: AtomicU8::new(1),
+                eme_error: Mutex::new(None),
+                active_command_polls: AtomicUsize::new(1),
+                last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+                gens: Mutex::new(HashMap::new()),
+            });
+
+            {
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.setup")
+                    .unwrap();
+                *g = SpotifyRuntime::default();
+                g.micro_host = Some(live_host.clone());
+                g.active_gen = 7;
+                g.last_state = SmtcState {
+                    active: true,
+                    title: "Drift Test".to_string(),
+                    artist: "Tester".to_string(),
+                    status: "Playing".to_string(),
+                    position_sec: 30.0,
+                    duration_sec: 200.0,
+                    adam_id: Some("sp:drift1".to_string()),
+                    backend_mode: "spotify".to_string(),
+                    ..SmtcState::default()
+                };
+            }
+
+            // 1. Live playing event enables live extrapolation and emits sampled_at = Some(snap_now).
+            handle_micro_player_event(&live_host, &json!({ "gen": 7, "type": "playing", "t": 30.0 }));
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.playing")
+                    .unwrap();
+                assert!(g.is_playing_live);
+                assert!(g.raw_pos_at.is_some());
+                assert!(g.last_state.position_is_calibrated);
+                assert!(g.last_state.sampled_at.is_some());
+            }
+            {
+                let t_before = Instant::now();
+                let st_live = get_playback_state();
+                let t_after = Instant::now();
+                let sampled = st_live
+                    .sampled_at
+                    .expect("live playing state must emit Some(snap_now)");
+                assert!(sampled >= t_before && sampled <= t_after);
+            }
+
+            // 2. Buffering `waiting` event MUST stop live extrapolation, clear `raw_pos_at`,
+            //    and emit `sampled_at = None` so app_ui never extrapolates a frozen playhead.
+            handle_micro_player_event(&live_host, &json!({ "gen": 7, "type": "waiting", "t": 35.0 }));
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.waiting")
+                    .unwrap();
+                assert!(!g.is_playing_live, "waiting must clear is_playing_live");
+                assert!(g.raw_pos_at.is_none(), "waiting must clear raw_pos_at");
+                assert!(!g.last_state.position_is_calibrated);
+                assert_eq!(
+                    g.last_state.sampled_at, None,
+                    "waiting must clear last_state.sampled_at"
+                );
+            }
+            let st_wait = get_playback_state();
+            assert!((st_wait.position_sec - 35.0).abs() < 1e-6);
+            assert_eq!(
+                st_wait.sampled_at, None,
+                "get_playback_state must emit sampled_at=None while !is_playing_live (waiting)"
+            );
+            assert_eq!(
+                read_cached_state().sampled_at,
+                None,
+                "cached state must also keep sampled_at=None while waiting"
+            );
+
+            // 3. Even if `raw_pos_at` were somehow stale while `!is_playing_live`, `toggle` pause
+            //    MUST NOT add elapsed time onto `raw_pos_sec` and MUST clear `raw_pos_at`.
+            {
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.inject_stale")
+                    .unwrap();
+                g.raw_pos_at = Some(Instant::now() - Duration::from_secs(20));
+                assert!(!g.is_playing_live);
+                assert_eq!(g.last_state.status, "Playing");
+            }
+            let st_paused = control("toggle", None, None).await.expect("toggle to pause");
+            assert_eq!(st_paused.status, "Paused");
+            assert!(
+                (st_paused.position_sec - 35.0).abs() < 0.05,
+                "toggle pause while !is_playing_live must not add stale elapsed: got {}",
+                st_paused.position_sec
+            );
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.verify_pause")
+                    .unwrap();
+                assert!(!g.is_playing_live);
+                assert!(g.raw_pos_at.is_none());
+            }
+
+            // 4. Authoritative browser `pause` event syncs both `pause_latch` and `raw_pos_sec`
+            //    and keeps `raw_pos_at == None`.
+            handle_micro_player_event(&live_host, &json!({ "gen": 7, "type": "pause", "t": 34.4 }));
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.auth_pause")
+                    .unwrap();
+                assert!(!g.is_playing_live);
+                assert!(g.raw_pos_at.is_none(), "pause event must clear raw_pos_at");
+                assert!((g.raw_pos_sec - 34.4).abs() < 1e-6);
+                assert_eq!(g.pause_latch.latched_paused_pos_sec, Some(34.4));
+                assert!((g.last_state.position_sec - 34.4).abs() < 1e-6);
+            }
+
+            // 5. `control("play")` MUST NOT prematurely set `is_playing_live = true`, `raw_pos_at = Some(...)`,
+            //    or `sampled_at = Some(...)` before the browser confirms `"playing"`/`"time"`, keeping playhead cleanly anchored at 34.4s.
+            let st_resuming = control("play", None, None).await.expect("play command");
+            assert_eq!(st_resuming.status, "Playing");
+            assert!(
+                (st_resuming.position_sec - 34.4).abs() < 1e-6,
+                "resume before browser confirm must stay anchored at 34.4s, got {}",
+                st_resuming.position_sec
+            );
+            assert_eq!(
+                st_resuming.sampled_at, None,
+                "control('play') before live confirmation must emit sampled_at=None"
+            );
+            assert_eq!(
+                read_cached_state().sampled_at,
+                None,
+                "cached state after control('play') before live confirmation must keep sampled_at=None"
+            );
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.pre_confirm")
+                    .unwrap();
+                assert!(!g.is_playing_live, "play cmd must not set is_playing_live prematurely");
+                assert!(g.raw_pos_at.is_none(), "play cmd must not set raw_pos_at prematurely");
+                assert!(!g.last_state.position_is_calibrated);
+                assert_eq!(
+                    g.last_state.sampled_at, None,
+                    "play cmd while !is_playing_live must keep last_state.sampled_at=None"
+                );
+            }
+
+            // 6. Browser confirms `"playing"` -> live tracking resumes smoothly with sampled_at = Some(...).
+            handle_micro_player_event(&live_host, &json!({ "gen": 7, "type": "playing", "t": 34.4 }));
+            {
+                let g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.confirmed_play")
+                    .unwrap();
+                assert!(g.is_playing_live);
+                assert!(g.raw_pos_at.is_some());
+                assert!(g.last_state.position_is_calibrated);
+                assert!(g.last_state.sampled_at.is_some());
+            }
+            assert!(
+                get_playback_state().sampled_at.is_some(),
+                "confirmed live playing state must emit sampled_at=Some"
+            );
+
+            {
+                let mut g = RUNTIME
+                    .lock_timeout(Duration::from_secs(2), "test::clock_drift.cleanup")
+                    .unwrap();
+                *g = SpotifyRuntime::default();
+            }
+            update_cached_state(&SmtcState::default());
+            update_cached_status(&SpotifyWebStatus::default());
+        });
+    }
+
+    #[test]
+    fn commit_active_gen_load_rejects_stale_gen_without_wiping_newer_gen() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let host = MicroHostState {
+            server_port: 0,
+            auth_key: "4".repeat(64),
+            profile_dir: None,
+            child: Mutex::new(None),
+            child_pid: None,
+            job: Mutex::new(None),
+            launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+            server_stop: Some(stop_tx),
+            cmd_queue: Mutex::new(VecDeque::new()),
+            cmd_notify: Arc::new(Notify::new()),
+            ready_notify: Arc::new(Notify::new()),
+            page_ready: AtomicBool::new(true),
+            eme_status: AtomicU8::new(1),
+            eme_error: Mutex::new(None),
+            active_command_polls: AtomicUsize::new(1),
+            last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+            gens: Mutex::new(HashMap::new()),
+        };
+
+        let make_media = |gen: u64, id: &str| {
+            Arc::new(ActiveGenMedia {
+                gen,
+                track: AgentTrackInput {
+                    id: format!("sp:{id}"),
+                    name: format!("Track {gen}"),
+                    ..AgentTrackInput::default()
+                },
+                media: ResolvedSpotifyMedia {
+                    track_id: id.to_string(),
+                    file_id: format!("file_{id}"),
+                    bitrate_bps: 256_000,
+                    has_lower_fallback: false,
+                    duration_sec: 180.0,
+                    hls: ParsedHlsStream {
+                        init_url: None,
+                        init_byte_range: None,
+                        pssh_base64: None,
+                        codec: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+                        segments: Vec::new(),
+                        total_duration_sec: 180.0,
+                    },
+                    resolved_at: Instant::now(),
+                },
+                explicit_cred: None,
+                downgrade_triggered: AtomicBool::new(false),
+            })
+        };
+
+        // Newer gen=2 commits cleanly.
+        assert!(host.commit_active_gen_load(2, 2, make_media(2, "bbb"), 0.0, true));
+
+        // Stale gen=1 MUST NOT wipe gen=2 (both when active_gen has moved to 2 and even if
+        // called with matching arg against a host already holding a higher gen).
+        assert!(!host.commit_active_gen_load(2, 1, make_media(1, "aaa"), 0.0, true));
+        assert!(!host.commit_active_gen_load(1, 1, make_media(1, "aaa"), 0.0, true));
+
+        let gens_guard = host.gens.lock().unwrap();
+        assert_eq!(gens_guard.len(), 1);
+        assert!(gens_guard.contains_key(&2), "newer gen=2 must remain intact");
+        assert!(!gens_guard.contains_key(&1), "stale gen=1 must not be inserted");
+        drop(gens_guard);
+
+        let cmds = host.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].get("op").and_then(Value::as_str), Some("load"));
+        assert_eq!(cmds[0].get("gen").and_then(Value::as_u64), Some(2));
+    }
+
+    #[test]
+    fn playing_event_at_zero_holds_until_advancing_time_tick_prevents_snapback() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let live_host = Arc::new(MicroHostState {
+            server_port: 0,
+            auth_key: "5".repeat(64),
+            profile_dir: None,
+            child: Mutex::new(None),
+            child_pid: None,
+            job: Mutex::new(None),
+            launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
+            server_stop: Some(stop_tx),
+            cmd_queue: Mutex::new(VecDeque::new()),
+            cmd_notify: Arc::new(Notify::new()),
+            ready_notify: Arc::new(Notify::new()),
+            page_ready: AtomicBool::new(true),
+            eme_status: AtomicU8::new(1),
+            eme_error: Mutex::new(None),
+            active_command_polls: AtomicUsize::new(1),
+            last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+            gens: Mutex::new(HashMap::new()),
+        });
+
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::startup_onset.setup")
+                .unwrap();
+            *g = SpotifyRuntime::default();
+            g.micro_host = Some(live_host.clone());
+            g.active_gen = 11;
+            g.last_state = SmtcState {
+                active: true,
+                title: "Onset Song".to_string(),
+                artist: "Tester".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 0.0,
+                duration_sec: 200.0,
+                adam_id: Some("sp:onset1".to_string()),
+                backend_mode: "spotify".to_string(),
+                sampled_at: None,
+                position_is_calibrated: false,
+                ..SmtcState::default()
+            };
+        }
+
+        // 1. Browser fires `"playing"` at t=0.0 before Widevine CDM produces audible frames,
+        //    followed by non-advancing `"time"` ticks at 0.0 and 0.015s: MUST NOT arm live
+        //    extrapolation, MUST keep position_is_calibrated=false and sampled_at=None.
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "playing", "t": 0.0 }));
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "time", "t": 0.0 }));
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "time", "t": 0.015 }));
+        std::thread::sleep(Duration::from_millis(50));
+
+        let st_hold = get_playback_state();
+        assert_eq!(st_hold.status, "Playing");
+        assert_eq!(
+            st_hold.position_sec, 0.0,
+            "playing at t=0.0 must hold position_sec at 0.0 without wall-clock drift, got {}",
+            st_hold.position_sec
+        );
+        assert!(
+            !st_hold.position_is_calibrated,
+            "playing at t=0.0 must stay uncalibrated until real advancing time tick"
+        );
+        assert_eq!(
+            st_hold.sampled_at, None,
+            "playing at t=0.0 must emit sampled_at=None"
+        );
+        assert_eq!(read_cached_state().sampled_at, None);
+
+        // 2. First real advancing `"time"` tick (> 20ms): promotes cleanly & calibrates!
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "time", "t": 0.08 }));
+        let st_live = get_playback_state();
+        assert!(st_live.position_is_calibrated);
+        assert!(st_live.sampled_at.is_some());
+        assert!(
+            st_live.position_sec >= 0.08 && st_live.position_sec < 0.5,
+            "advancing time tick must lock live clock at ~0.08s without snap-back, got {}",
+            st_live.position_sec
+        );
+
+        // 3. Seeking back to 0.0 while playing re-arms the zero-onset hold until audio advances!
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "seeked", "t": 0.0 }));
+        std::thread::sleep(Duration::from_millis(35));
+        let st_seek0 = get_playback_state();
+        assert_eq!(st_seek0.position_sec, 0.0);
+        assert!(!st_seek0.position_is_calibrated);
+        assert_eq!(st_seek0.sampled_at, None);
+
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::startup_onset.cleanup")
+                .unwrap();
+            *g = SpotifyRuntime::default();
+        }
+        update_cached_state(&SmtcState::default());
+        update_cached_status(&SpotifyWebStatus::default());
     }
 }

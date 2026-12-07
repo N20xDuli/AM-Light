@@ -167,7 +167,7 @@ pub struct BiliQrPollResult {
 #[derive(Clone, Debug, Default)]
 pub struct BiliCard {
     pub id: String,
-    pub kind: String, // "bili-video", "bili-fav", "bili-up", "bili-season", "bili-series", "bili-channel", "bili-toview", "bili-history", "bili-dynamic", "bili-ranking", "bili-popular"
+    pub kind: String, // "bili-video", "bili-fav", "bili-up", "bili-season", "bili-series", "bili-channel", "bili-hires", "bili-toview", "bili-history", "bili-dynamic", "bili-ranking", "bili-popular"
     pub title: String,
     pub subtitle: String,
     pub description: String,
@@ -228,6 +228,7 @@ pub struct BiliDetail {
     pub creator_name: Option<String>,
     pub creator_id: Option<String>,
     pub creator_kind: Option<String>,
+    pub extra_tags: Vec<String>,
     pub initial_track_index: Option<usize>,
     pub total_track_count: Option<usize>,
 }
@@ -249,7 +250,7 @@ impl BiliDetail {
             creator_name: self.creator_name,
             creator_id: self.creator_id,
             creator_kind: self.creator_kind,
-            extra_tags: Vec::new(),
+            extra_tags: self.extra_tags,
             initial_track_index: self.initial_track_index,
             total_track_count: total,
             is_subscribed: None,
@@ -369,6 +370,148 @@ impl Default for BiliStreamResolveOpts {
             prefer_dolby: false,
         }
     }
+}
+
+/// Canonical container kind for Bilibili Hi-Res Zone detail pages and cards.
+pub const BILI_HIRES_KIND: &str = "bili-hires";
+/// Canonical root container ID for the flagship Bilibili Hi-Res Zone.
+pub const BILI_HIRES_DEFAULT_ID: &str = "hires";
+
+/// Inferred lossless / Hi-Res audio tier for a Bilibili music archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BiliHiResTier {
+    Standard,
+    LosslessFlac,
+    HiRes,
+}
+
+/// Summary of `dash.flac` availability in a Bilibili `playurl` JSON payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiliFlacAvailability {
+    /// True when Bilibili advertises Hi-Res FLAC on this video (`dash.flac.display == true`
+    /// or a playable FLAC/30251 stream is present).
+    pub advertised: bool,
+    /// True when the current account/session received a playable FLAC/30251 DASH URL.
+    pub playable: bool,
+    /// Nominal bitrate (kbps) of the playable FLAC stream when present.
+    pub flac_bandwidth_kbps: Option<u32>,
+}
+
+/// Public metadata descriptor for a curated Bilibili Hi-Res Zone category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BiliHiResCategoryInfo {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub badge: &'static str,
+    pub tid: u32,
+}
+
+struct BiliHiResCategory {
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    badge: &'static str,
+    extra_tag: Option<&'static str>,
+    tid: u32,
+    fallback_rid: u32,
+    preferred_typename: Option<&'static str>,
+    primary_keyword: &'static str,
+    secondary_keyword: &'static str,
+    aliases: &'static [&'static str],
+}
+
+const BILI_HIRES_CATEGORIES: &[BiliHiResCategory] = &[
+    BiliHiResCategory {
+        id: BILI_HIRES_DEFAULT_ID,
+        title: "Hi-Res 无损专区",
+        subtitle: "B 站无损音质 · 精选 Hi-Res 音乐与现场",
+        badge: "Hi-Res",
+        extra_tag: None,
+        tid: 3,
+        fallback_rid: 3,
+        preferred_typename: None,
+        primary_keyword: "Hi-Res 无损 音乐",
+        secondary_keyword: "Hi-Res FLAC 纯享",
+        aliases: &["", "hires", "all", "default", "featured", "bili-hires", "hi-res", "hi-res 无损专区"],
+    },
+    BiliHiResCategory {
+        id: "live",
+        title: "Hi-Res 演唱会与现场",
+        subtitle: "音乐现场 · 无损录音室与高能 Live",
+        badge: "Hi-Res 现场",
+        extra_tag: Some("音乐现场"),
+        tid: 29,
+        fallback_rid: 29,
+        preferred_typename: Some("音乐现场"),
+        primary_keyword: "Hi-Res 无损 现场 Live",
+        secondary_keyword: "无损 演唱会 纯享",
+        aliases: &["live", "concert", "现场", "音乐现场", "hi-res 演唱会与现场"],
+    },
+    BiliHiResCategory {
+        id: "instrumental",
+        title: "Hi-Res 器乐与古典",
+        subtitle: "交响乐 · 钢琴独奏与发烧级器乐纯享",
+        badge: "Hi-Res 器乐",
+        extra_tag: Some("演奏"),
+        tid: 59,
+        fallback_rid: 59,
+        preferred_typename: Some("演奏"),
+        primary_keyword: "Hi-Res 无损 演奏 钢琴 古典",
+        secondary_keyword: "FLAC 纯音乐 交响 演奏",
+        aliases: &["instrumental", "classical", "perform", "器乐", "演奏", "古典", "hi-res 器乐与古典"],
+    },
+    BiliHiResCategory {
+        id: "original",
+        title: "Hi-Res 原创与翻唱",
+        subtitle: "高规格原创词曲 · 人声无损翻唱精选",
+        badge: "Hi-Res 原创",
+        extra_tag: Some("原创音乐"),
+        tid: 28,
+        fallback_rid: 28,
+        preferred_typename: Some("原创音乐"),
+        primary_keyword: "Hi-Res 无损 原创 翻唱",
+        secondary_keyword: "无损人声 翻唱 纯享",
+        aliases: &["original", "cover", "vocal", "原创", "翻唱", "hi-res 原创与翻唱"],
+    },
+    BiliHiResCategory {
+        id: "acg",
+        title: "Hi-Res 动漫与原声 OST",
+        subtitle: "ACG 燃曲 · 影视游戏无损原声合集",
+        badge: "Hi-Res OST",
+        extra_tag: Some("ACG 原声"),
+        tid: 130,
+        fallback_rid: 30,
+        preferred_typename: Some("音乐综合"),
+        primary_keyword: "Hi-Res 无损 OST 动漫 音乐",
+        secondary_keyword: "FLAC 游戏 原声 动漫音乐",
+        aliases: &["acg", "ost", "vocaloid", "动漫", "原声", "hi-res 动漫与原声 ost"],
+    },
+];
+
+/// Returns all curated Bilibili Hi-Res Zone categories (root flagship + sub-categories).
+pub fn list_hires_categories() -> Vec<BiliHiResCategoryInfo> {
+    BILI_HIRES_CATEGORIES
+        .iter()
+        .map(|c| BiliHiResCategoryInfo {
+            id: c.id,
+            title: c.title,
+            subtitle: c.subtitle,
+            badge: c.badge,
+            tid: c.tid,
+        })
+        .collect()
+}
+
+fn resolve_hires_category(raw_id: &str) -> Option<&'static BiliHiResCategory> {
+    let norm = raw_id.trim().to_ascii_lowercase();
+    BILI_HIRES_CATEGORIES.iter().find(|cat| {
+        cat.id == norm
+            || cat
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&norm))
+    })
 }
 
 /// Curated Browse music & audio-only channels tailored to music sub-zones, focus, radio, and sleep.
@@ -1697,6 +1840,202 @@ pub async fn verify_account(cookie: &str) -> Result<BiliAccountInfo, String> {
 // Video Search, Ranking, Favorites, Home, Browse, Radio
 // ============================================================================
 
+fn canonical_bvid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 12 {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, b"bv") {
+            if rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return format!("BV{rest}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_hires_scan_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '·' | '•' | '－' | '—' | '–' | '_' => out.push('-'),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether `haystack` (already lowercased) contains an ASCII `token` on ASCII word
+/// boundaries so English words like `"synthwave"` or `"landscape"` never false-match `"wav"`/`"ape"`,
+/// while mixed CJK strings like `"无损FLAC纯享"` or `"Hi-Res无损"` match cleanly.
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    if token.is_empty() || haystack.len() < token.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn text_has_hires_marker(norm: &str) -> bool {
+    const ASCII_HIRES: &[&str] = &[
+        "hi-res",
+        "hires",
+        "hi res",
+        "24bit",
+        "24-bit",
+        "24 bit",
+        "96khz",
+        "192khz",
+        "88.2khz",
+        "176.4khz",
+        "dsd",
+        "dsd64",
+        "dsd128",
+    ];
+    const CJK_HIRES: &[&str] = &["母带", "高解析", "超高品质"];
+    ASCII_HIRES.iter().any(|tok| contains_ascii_token(norm, tok))
+        || CJK_HIRES.iter().any(|kw| norm.contains(kw))
+}
+
+fn text_has_lossless_marker(norm: &str) -> bool {
+    const ASCII_LOSSLESS: &[&str] = &["flac", "alac", "wav", "ape", "lossless"];
+    const CJK_LOSSLESS: &[&str] = &["无损"];
+    ASCII_LOSSLESS
+        .iter()
+        .any(|tok| contains_ascii_token(norm, tok))
+        || CJK_LOSSLESS.iter().any(|kw| norm.contains(kw))
+}
+
+fn text_has_dolby_marker(norm: &str) -> bool {
+    const ASCII_DOLBY: &[&str] = &["dolby", "atmos"];
+    const CJK_DOLBY: &[&str] = &["杜比", "全景声", "空间音频"];
+    ASCII_DOLBY.iter().any(|tok| contains_ascii_token(norm, tok))
+        || CJK_DOLBY.iter().any(|kw| norm.contains(kw))
+}
+
+/// Classifies a Bilibili music video into [`BiliHiResTier`] using title, description, tags,
+/// and whether it was returned by a dedicated Hi-Res music zone query.
+pub fn classify_bili_hires_tier(
+    title: &str,
+    description: &str,
+    tags: &[String],
+    from_hires_query: bool,
+) -> BiliHiResTier {
+    let title_norm = normalize_hires_scan_text(title);
+    let desc_norm = normalize_hires_scan_text(description);
+    let tag_norms: Vec<String> = tags
+        .iter()
+        .map(|t| normalize_hires_scan_text(t))
+        .collect();
+
+    if text_has_hires_marker(&title_norm)
+        || tag_norms.iter().any(|t| text_has_hires_marker(t))
+        || text_has_hires_marker(&desc_norm)
+    {
+        return BiliHiResTier::HiRes;
+    }
+
+    if text_has_lossless_marker(&title_norm)
+        || tag_norms.iter().any(|t| text_has_lossless_marker(t))
+        || text_has_lossless_marker(&desc_norm)
+        || from_hires_query
+    {
+        return BiliHiResTier::LosslessFlac;
+    }
+
+    BiliHiResTier::Standard
+}
+
+/// Infers canonical AM-Light `audio_traits` (`"hi-res-lossless"`, `"lossless"`, `"atmos"`)
+/// for a Bilibili video archive so quality pills and playback metadata integrate cleanly.
+pub fn infer_bili_audio_traits(
+    title: &str,
+    description: &str,
+    tags: &[String],
+    from_hires_query: bool,
+) -> Vec<String> {
+    let mut traits = Vec::new();
+    match classify_bili_hires_tier(title, description, tags, from_hires_query) {
+        BiliHiResTier::HiRes => {
+            traits.push("hi-res-lossless".to_string());
+            traits.push("lossless".to_string());
+        }
+        BiliHiResTier::LosslessFlac => {
+            traits.push("lossless".to_string());
+        }
+        BiliHiResTier::Standard => {}
+    }
+
+    let title_norm = normalize_hires_scan_text(title);
+    let desc_norm = normalize_hires_scan_text(description);
+    let has_dolby = text_has_dolby_marker(&title_norm)
+        || text_has_dolby_marker(&desc_norm)
+        || tags
+            .iter()
+            .any(|t| text_has_dolby_marker(&normalize_hires_scan_text(t)));
+    if has_dolby {
+        traits.push("atmos".to_string());
+    }
+    traits
+}
+
+/// Maps canonical `audio_traits` to a compact Bilibili card/row badge (`"Hi-Res"`, `"FLAC"`, `"杜比"`).
+pub fn bili_audio_badge_from_traits(traits: &[String]) -> Option<&'static str> {
+    if traits.iter().any(|t| t == "hi-res-lossless") {
+        Some("Hi-Res")
+    } else if traits.iter().any(|t| t == "lossless") {
+        Some("FLAC")
+    } else if traits.iter().any(|t| t == "atmos" || t == "spatial") {
+        Some("杜比")
+    } else {
+        None
+    }
+}
+
+fn parse_video_tags(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_clean = |raw: &str| {
+        let clean = strip_html_and_unescape(raw);
+        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+            out.push(clean);
+        }
+    };
+
+    if let Some(tag_str) = v.get("tag").and_then(Value::as_str) {
+        for part in tag_str.split([',', '，']) {
+            push_clean(part);
+        }
+    }
+    if let Some(arr) = v.get("tags").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                push_clean(s);
+            } else if let Some(s) = entry
+                .get("tag_name")
+                .or_else(|| entry.get("name"))
+                .and_then(Value::as_str)
+            {
+                push_clean(s);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct ParsedVideoItem {
     bvid: String,
@@ -1708,6 +2047,9 @@ struct ParsedVideoItem {
     duration_sec: f64,
     play_count: u64,
     reason: Option<String>,
+    tags: Vec<String>,
+    typename: String,
+    audio_traits: Vec<String>,
 }
 
 impl ParsedVideoItem {
@@ -1725,7 +2067,7 @@ impl ParsedVideoItem {
             album_name: self.title.clone(),
             duration_sec: self.duration_sec,
             artwork_url: self.artwork_url.clone(),
-            audio_traits: Vec::new(),
+            audio_traits: self.audio_traits.clone(),
         }
     }
 
@@ -1735,6 +2077,7 @@ impl ParsedVideoItem {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or(badge)
+            .or_else(|| bili_audio_badge_from_traits(&self.audio_traits))
             .map(|b| b.to_string());
         BiliCard {
             id: self.bvid.clone(),
@@ -1754,6 +2097,7 @@ impl ParsedVideoItem {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or(badge)
+            .or_else(|| bili_audio_badge_from_traits(&self.audio_traits))
             .map(|b| b.to_string());
         PlatformCard {
             id: self.bvid.clone(),
@@ -1763,6 +2107,42 @@ impl ParsedVideoItem {
             description: self.description.clone(),
             artwork_url: self.artwork_url.clone(),
             badge: eff_badge,
+            track_input: Some(self.to_track()),
+            play_count: (self.play_count > 0).then_some(self.play_count),
+            item_count: None,
+            motion_video_url: None,
+            motion_tall_video_url: None,
+        }
+    }
+
+    fn to_hires_card(&self, fallback_badge: &str) -> BiliCard {
+        let eff_badge = bili_audio_badge_from_traits(&self.audio_traits)
+            .unwrap_or(fallback_badge)
+            .to_string();
+        BiliCard {
+            id: self.bvid.clone(),
+            kind: "bili-video".to_string(),
+            title: self.title.clone(),
+            subtitle: format_video_subtitle(&self.author, self.duration_sec, self.play_count),
+            description: self.description.clone(),
+            artwork_url: self.artwork_url.clone(),
+            badge: Some(eff_badge),
+            track_input: Some(self.to_track()),
+        }
+    }
+
+    fn to_hires_platform_card(&self, fallback_badge: &str) -> PlatformCard {
+        let eff_badge = bili_audio_badge_from_traits(&self.audio_traits)
+            .unwrap_or(fallback_badge)
+            .to_string();
+        PlatformCard {
+            id: self.bvid.clone(),
+            kind: "bili-video".to_string(),
+            title: self.title.clone(),
+            subtitle: format_video_subtitle(&self.author, self.duration_sec, self.play_count),
+            description: self.description.clone(),
+            artwork_url: self.artwork_url.clone(),
+            badge: Some(eff_badge),
             track_input: Some(self.to_track()),
             play_count: (self.play_count > 0).then_some(self.play_count),
             item_count: None,
@@ -1804,7 +2184,7 @@ fn parse_search_video_node(v: &Value) -> Option<ParsedVideoItem> {
     {
         return None;
     }
-    let bvid = v.get("bvid").and_then(Value::as_str)?.trim().to_string();
+    let bvid = canonical_bvid(v.get("bvid").and_then(Value::as_str)?);
     if bvid.is_empty() {
         return None;
     }
@@ -1826,6 +2206,14 @@ fn parse_search_video_node(v: &Value) -> Option<ParsedVideoItem> {
     let artwork_url = normalize_bili_cover_url(v.get("pic").and_then(Value::as_str));
     let duration_sec = parse_duration_value(v.get("duration"));
     let play_count = parse_play_count_value(v.get("play"));
+    let tags = parse_video_tags(v);
+    let typename = strip_html_and_unescape(
+        v.get("typename")
+            .or_else(|| v.get("tname"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let audio_traits = infer_bili_audio_traits(&title, &description, &tags, false);
 
     Some(ParsedVideoItem {
         bvid,
@@ -1837,6 +2225,9 @@ fn parse_search_video_node(v: &Value) -> Option<ParsedVideoItem> {
         duration_sec,
         play_count,
         reason: None,
+        tags,
+        typename,
+        audio_traits,
     })
 }
 
@@ -1847,7 +2238,7 @@ fn parse_ranking_video_node(v: &Value) -> Option<ParsedVideoItem> {
             return None;
         }
     }
-    let bvid = v.get("bvid").and_then(Value::as_str)?.trim().to_string();
+    let bvid = canonical_bvid(v.get("bvid").and_then(Value::as_str)?);
     if bvid.is_empty() {
         return None;
     }
@@ -1873,6 +2264,15 @@ fn parse_ranking_video_node(v: &Value) -> Option<ParsedVideoItem> {
         .and_then(Value::as_str)
         .map(strip_html_and_unescape)
         .filter(|s| !s.is_empty());
+    let tags = parse_video_tags(v);
+    let typename = strip_html_and_unescape(
+        v.get("tname")
+            .or_else(|| v.get("tname_v2"))
+            .or_else(|| v.get("typename"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let audio_traits = infer_bili_audio_traits(&title, &description, &tags, false);
 
     Some(ParsedVideoItem {
         bvid,
@@ -1884,7 +2284,52 @@ fn parse_ranking_video_node(v: &Value) -> Option<ParsedVideoItem> {
         duration_sec,
         play_count,
         reason,
+        tags,
+        typename,
+        audio_traits,
     })
+}
+
+fn parse_search_video_response(json: &Value) -> Result<Vec<ParsedVideoItem>, String> {
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("B 站视频搜索", code, msg));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = json.pointer("/data/result").and_then(Value::as_array) {
+        for node in arr {
+            if let Some(item) = parse_search_video_node(node) {
+                if seen.insert(item.bvid.clone()) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_ranking_video_response(
+    json: &Value,
+    list_pointer: &str,
+    limit: usize,
+) -> Vec<ParsedVideoItem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = json.pointer(list_pointer).and_then(Value::as_array) {
+        for node in arr.iter().take(limit) {
+            if let Some(item) = parse_ranking_video_node(node) {
+                if seen.insert(item.bvid.clone()) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_search_user_node(v: &Value) -> Option<BiliCard> {
@@ -1922,8 +2367,10 @@ fn parse_search_user_node(v: &Value) -> Option<BiliCard> {
     })
 }
 
-async fn search_videos_wbi(
+async fn search_videos_wbi_ex(
     keyword: &str,
+    tids: Option<u32>,
+    order: &str,
     page: u32,
     page_size: u32,
     cookie: Option<&str>,
@@ -1932,40 +2379,32 @@ async fn search_videos_wbi(
     if clean_kw.is_empty() {
         return Ok(Vec::new());
     }
-    let params = [
+    let mut params = vec![
         ("search_type", "video".to_string()),
         ("keyword", clean_kw.to_string()),
         ("page", page.max(1).to_string()),
         ("page_size", page_size.clamp(1, 50).to_string()),
-        ("order", "totalrank".to_string()),
+        ("order", order.to_string()),
     ];
+    if let Some(tid) = tids.filter(|&t| t > 0) {
+        params.push(("tids", tid.to_string()));
+    }
     let json = bili_get_wbi_json(
         "https://api.bilibili.com/x/web-interface/wbi/search/type",
         &params,
         cookie,
     )
     .await?;
-    let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
-    if code != 0 {
-        let msg = json
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        return Err(format_bili_api_error("B 站视频搜索", code, msg));
-    }
+    parse_search_video_response(&json)
+}
 
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = json.pointer("/data/result").and_then(Value::as_array) {
-        for node in arr {
-            if let Some(item) = parse_search_video_node(node) {
-                if seen.insert(item.bvid.clone()) {
-                    out.push(item);
-                }
-            }
-        }
-    }
-    Ok(out)
+async fn search_videos_wbi(
+    keyword: &str,
+    page: u32,
+    page_size: u32,
+    cookie: Option<&str>,
+) -> Result<Vec<ParsedVideoItem>, String> {
+    search_videos_wbi_ex(keyword, None, "totalrank", page, page_size, cookie).await
 }
 
 async fn search_users_wbi(
@@ -2141,18 +2580,7 @@ async fn fetch_home_rcmd_feed(cookie: Option<&str>) -> Result<Vec<ParsedVideoIte
         let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
         return Err(format_bili_api_error("获取 B 站首页推荐", code, msg));
     }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = json.pointer("/data/item").and_then(Value::as_array) {
-        for node in arr {
-            if let Some(item) = parse_ranking_video_node(node) {
-                if seen.insert(item.bvid.clone()) {
-                    out.push(item);
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(parse_ranking_video_response(&json, "/data/item", usize::MAX))
 }
 
 async fn fetch_ranking_by_rid(
@@ -2177,18 +2605,7 @@ async fn fetch_ranking_by_rid(
             .await?
         }
     };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = json.pointer("/data/list").and_then(Value::as_array) {
-        for node in arr.iter().take(limit) {
-            if let Some(item) = parse_ranking_video_node(node) {
-                if seen.insert(item.bvid.clone()) {
-                    out.push(item);
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(parse_ranking_video_response(&json, "/data/list", limit))
 }
 
 async fn fetch_music_ranking(cookie: Option<&str>) -> Result<Vec<ParsedVideoItem>, String> {
@@ -2210,18 +2627,7 @@ async fn fetch_music_region_dynamic(
         let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
         return Err(format_bili_api_error("获取 B 站音乐区动态", code, msg));
     }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = json.pointer("/data/archives").and_then(Value::as_array) {
-        for node in arr {
-            if let Some(item) = parse_ranking_video_node(node) {
-                if seen.insert(item.bvid.clone()) {
-                    out.push(item);
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(parse_ranking_video_response(&json, "/data/archives", usize::MAX))
 }
 
 async fn fetch_popular_videos(
@@ -2240,18 +2646,7 @@ async fn fetch_popular_videos(
         let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
         return Err(format_bili_api_error("获取 B 站热门内容", code, msg));
     }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = json.pointer("/data/list").and_then(Value::as_array) {
-        for node in arr {
-            if let Some(item) = parse_ranking_video_node(node) {
-                if seen.insert(item.bvid.clone()) {
-                    out.push(item);
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(parse_ranking_video_response(&json, "/data/list", usize::MAX))
 }
 
 async fn fetch_dynamic_video_feed(cookie: &str) -> Result<Vec<ParsedVideoItem>, String> {
@@ -2305,8 +2700,9 @@ async fn fetch_dynamic_video_feed(cookie: &str) -> Result<Vec<ParsedVideoItem>, 
             let description = strip_html_and_unescape(
                 archive.get("desc").and_then(Value::as_str).unwrap_or_default(),
             );
+            let audio_traits = infer_bili_audio_traits(&title, &description, &[], false);
             out.push(ParsedVideoItem {
-                bvid,
+                bvid: canonical_bvid(&bvid),
                 cid: None,
                 title,
                 author,
@@ -2315,6 +2711,9 @@ async fn fetch_dynamic_video_feed(cookie: &str) -> Result<Vec<ParsedVideoItem>, 
                 duration_sec,
                 play_count,
                 reason: Some("动态更新".to_string()),
+                tags: Vec::new(),
+                typename: String::new(),
+                audio_traits,
             });
         }
     }
@@ -3177,6 +3576,503 @@ pub async fn fetch_user_favorites(cookie: &str) -> Result<Vec<BiliCard>, String>
     Ok(cards)
 }
 
+// ============================================================================
+// Bilibili Hi-Res Zone (Hi-Res 无损专区): Ranking, Merging, Shelves & Detail
+// ============================================================================
+
+fn is_music_typename(typename: &str) -> bool {
+    let t = typename.trim();
+    if t.is_empty() {
+        return false;
+    }
+    matches!(
+        t,
+        "音乐"
+            | "原创音乐"
+            | "翻唱"
+            | "演奏"
+            | "音乐现场"
+            | "MV"
+            | "音乐综合"
+            | "VOCALOID·UTAU"
+            | "音乐教学"
+            | "乐评盘点"
+            | "电音"
+            | "电台"
+    ) || t.contains("音乐")
+        || t.contains("演奏")
+        || t.contains("翻唱")
+}
+
+fn score_hires_candidate(
+    item: &ParsedVideoItem,
+    from_hires_query: bool,
+    preferred_typename: Option<&str>,
+) -> i64 {
+    let title_norm = normalize_hires_scan_text(&item.title);
+    let desc_norm = normalize_hires_scan_text(&item.description);
+    let tag_norms: Vec<String> = item
+        .tags
+        .iter()
+        .map(|t| normalize_hires_scan_text(t))
+        .collect();
+
+    let title_hires = text_has_hires_marker(&title_norm);
+    let tag_hires = tag_norms.iter().any(|t| text_has_hires_marker(t));
+    let title_lossless = text_has_lossless_marker(&title_norm);
+    let tier = classify_bili_hires_tier(&item.title, &item.description, &item.tags, from_hires_query);
+
+    let mut score: i64 = match tier {
+        BiliHiResTier::HiRes => {
+            500 + if title_hires { 120 } else { 0 } + if tag_hires { 80 } else { 0 }
+        }
+        BiliHiResTier::LosslessFlac => 280 + if title_lossless { 70 } else { 0 },
+        BiliHiResTier::Standard => 40,
+    };
+
+    if from_hires_query {
+        score += 100;
+    }
+
+    if is_music_typename(&item.typename) {
+        score += 90;
+    }
+    if let Some(pref) = preferred_typename {
+        if !pref.is_empty() && item.typename.trim() == pref {
+            score += 80;
+        }
+    }
+
+    // Audiophile & live music signals (capped to prevent keyword stuffing from dominating)
+    const MUSIC_HINTS: &[&str] = &[
+        "纯享",
+        "试音",
+        "发烧",
+        "live",
+        "现场",
+        "演唱会",
+        "交响",
+        "钢琴",
+        "吉他",
+        "原声",
+        "ost",
+        "翻唱",
+        "原创",
+        "专辑",
+    ];
+    let mut hint_bonus = 0i64;
+    for kw in MUSIC_HINTS {
+        let matched = if kw.is_ascii() {
+            contains_ascii_token(&title_norm, kw)
+                || tag_norms.iter().any(|t| contains_ascii_token(t, kw))
+                || contains_ascii_token(&desc_norm, kw)
+        } else {
+            title_norm.contains(kw)
+                || tag_norms.iter().any(|t| t.contains(kw))
+                || desc_norm.contains(kw)
+        };
+        if matched {
+            hint_bonus = (hint_bonus + 25).min(100);
+        }
+    }
+    score += hint_bonus;
+
+    // Duration hygiene: reward full-length music tracks & concerts, strongly demote short clips (<30s)
+    if item.duration_sec >= 90.0 && item.duration_sec <= 5400.0 {
+        score += 40;
+    } else if item.duration_sec > 0.0 && item.duration_sec < 30.0 {
+        score -= 400;
+    }
+
+    // Gentle logarithmic play-count tie-breaker
+    if item.play_count > 0 {
+        score += (((item.play_count as f64) + 1.0).log10() * 18.0).round() as i64;
+    }
+
+    if item.artwork_url.is_some() {
+        score += 20;
+    }
+
+    score
+}
+
+/// Deduplicates, enriches metadata, annotates canonical Hi-Res/FLAC `audio_traits`, and deterministically
+/// ranks candidates from primary Hi-Res queries and music-zone fallback pools.
+fn merge_and_rank_hires_items(
+    primary: &[ParsedVideoItem],
+    fallbacks: &[&[ParsedVideoItem]],
+    preferred_typename: Option<&str>,
+    limit: usize,
+) -> Vec<ParsedVideoItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    struct MergedEntry {
+        item: ParsedVideoItem,
+        from_hires_query: bool,
+        first_order: usize,
+    }
+
+    let mut entries: Vec<MergedEntry> = Vec::new();
+    let mut index_by_bv: HashMap<String, usize> = HashMap::new();
+
+    let mut ingest = |src: &[ParsedVideoItem], is_primary: bool| {
+        for raw in src {
+            let bvid = canonical_bvid(&raw.bvid);
+            if bvid.is_empty() || raw.title.trim().is_empty() {
+                continue;
+            }
+            if let Some(&idx) = index_by_bv.get(&bvid) {
+                let slot = &mut entries[idx];
+                slot.from_hires_query |= is_primary;
+                if slot.item.cid.is_none() {
+                    slot.item.cid = raw.cid;
+                }
+                if slot.item.artwork_url.is_none() {
+                    slot.item.artwork_url = raw.artwork_url.clone();
+                }
+                if slot.item.duration_sec <= 0.0 && raw.duration_sec > 0.0 {
+                    slot.item.duration_sec = raw.duration_sec;
+                }
+                if raw.play_count > slot.item.play_count {
+                    slot.item.play_count = raw.play_count;
+                }
+                if slot.item.description.is_empty() && !raw.description.is_empty() {
+                    slot.item.description = raw.description.clone();
+                }
+                if slot.item.typename.is_empty() && !raw.typename.is_empty() {
+                    slot.item.typename = raw.typename.clone();
+                }
+                for tag in &raw.tags {
+                    if !slot
+                        .item
+                        .tags
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(tag))
+                    {
+                        slot.item.tags.push(tag.clone());
+                    }
+                }
+            } else {
+                let mut item = raw.clone();
+                item.bvid = bvid.clone();
+                let order = entries.len();
+                index_by_bv.insert(bvid, order);
+                entries.push(MergedEntry {
+                    item,
+                    from_hires_query: is_primary,
+                    first_order: order,
+                });
+            }
+        }
+    };
+
+    ingest(primary, true);
+    for pool in fallbacks {
+        ingest(pool, false);
+    }
+
+    let mut scored: Vec<(i64, u64, usize, ParsedVideoItem)> = entries
+        .into_iter()
+        .map(|mut entry| {
+            entry.item.audio_traits = infer_bili_audio_traits(
+                &entry.item.title,
+                &entry.item.description,
+                &entry.item.tags,
+                entry.from_hires_query,
+            );
+            let score =
+                score_hires_candidate(&entry.item, entry.from_hires_query, preferred_typename);
+            (score, entry.item.play_count, entry.first_order, entry.item)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    scored.into_iter().take(limit).map(|(_, _, _, item)| item).collect()
+}
+
+fn collect_unique_covers(pools: &[&[ParsedVideoItem]], limit: usize) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for pool in pools {
+        for item in *pool {
+            if out.len() >= limit {
+                return out;
+            }
+            if let Some(url) = item.artwork_url.as_ref().filter(|u| !u.trim().is_empty()) {
+                if seen.insert(url.clone()) {
+                    out.push(Some(url.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_hires_category_cards(
+    cover_pool: &[Option<String>],
+    exclude_id: Option<&str>,
+) -> Vec<BiliCard> {
+    BILI_HIRES_CATEGORIES
+        .iter()
+        .filter(|cat| exclude_id.is_none_or(|ex| cat.id != ex))
+        .enumerate()
+        .map(|(idx, cat)| BiliCard {
+            id: cat.id.to_string(),
+            kind: BILI_HIRES_KIND.to_string(),
+            title: cat.title.to_string(),
+            subtitle: cat.subtitle.to_string(),
+            description: String::new(),
+            artwork_url: cover_pool
+                .get(idx)
+                .cloned()
+                .flatten()
+                .or_else(|| cover_pool.first().cloned().flatten()),
+            badge: Some(cat.badge.to_string()),
+            track_input: None,
+        })
+        .collect()
+}
+
+fn build_hires_home_section(hires_items: &[ParsedVideoItem], logged_in: bool) -> Option<HomeSection> {
+    if hires_items.is_empty() {
+        return None;
+    }
+    let hires_cards: Vec<PlatformCard> = hires_items
+        .iter()
+        .take(12)
+        .map(|v| v.to_hires_platform_card("音乐精选"))
+        .collect();
+    let hires_tracks: Vec<AgentTrackInput> = hires_items
+        .iter()
+        .take(12)
+        .map(ParsedVideoItem::to_track)
+        .collect();
+    Some(HomeSection {
+        id: "bili_hires_zone".to_string(),
+        title: "Hi-Res 无损专区".to_string(),
+        subtitle: if logged_in {
+            "B 站无损音质精选 · 优先拉取 FLAC 30251 纯音频流".to_string()
+        } else {
+            "B 站无损音质精选 · 登录大会员可解锁 FLAC 30251".to_string()
+        },
+        layout: HomeSectionLayout::NewFeatureHero,
+        items: hires_cards,
+        tracks: hires_tracks,
+        more: ShelfMoreTarget::OpenContainer {
+            kind: BILI_HIRES_KIND.to_string(),
+            id: BILI_HIRES_DEFAULT_ID.to_string(),
+            title: "Hi-Res 无损专区".to_string(),
+        },
+    })
+}
+
+fn build_hires_browse_section(cover_pool: &[Option<String>]) -> HomeSection {
+    let cards: Vec<PlatformCard> = build_hires_category_cards(cover_pool, None)
+        .into_iter()
+        .map(PlatformCard::from)
+        .collect();
+    HomeSection {
+        id: "bili_browse_hires_zone".to_string(),
+        title: "Hi-Res 无损专区".to_string(),
+        subtitle: "无损母带 · 音乐现场 · 器乐古典 · 原创翻唱 · ACG 原声".to_string(),
+        layout: HomeSectionLayout::NewFeatureHero,
+        items: cards,
+        tracks: Vec::new(),
+        more: ShelfMoreTarget::OpenContainer {
+            kind: BILI_HIRES_KIND.to_string(),
+            id: BILI_HIRES_DEFAULT_ID.to_string(),
+            title: "Hi-Res 无损专区".to_string(),
+        },
+    }
+}
+
+fn build_hires_detail(
+    category: Option<&BiliHiResCategory>,
+    custom_id: &str,
+    items: Vec<ParsedVideoItem>,
+    cover_pool: &[Option<String>],
+    logged_in: bool,
+) -> BiliDetail {
+    let (canonical_id, title, base_sub, extra_cat_tag) = match category {
+        Some(cat) => (
+            cat.id.to_string(),
+            cat.title.to_string(),
+            cat.subtitle.to_string(),
+            cat.extra_tag,
+        ),
+        None => (
+            custom_id.to_string(),
+            format!("Hi-Res · {custom_id}"),
+            "B 站 Hi-Res 精选 · 无损纯音频".to_string(),
+            None,
+        ),
+    };
+
+    let artwork_url = items
+        .iter()
+        .find_map(|v| v.artwork_url.clone())
+        .or_else(|| cover_pool.first().cloned().flatten());
+    let tracks: Vec<AgentTrackInput> = items.iter().map(ParsedVideoItem::to_track).collect();
+    let total = tracks.len();
+    let lossless_tagged_count = tracks
+        .iter()
+        .filter(|t| {
+            t.audio_traits
+                .iter()
+                .any(|tr| tr == "hi-res-lossless" || tr == "lossless")
+        })
+        .count();
+
+    let subtitle = if lossless_tagged_count > 0 {
+        format!("{base_sub} · 共 {total} 首（{lossless_tagged_count} 首无损标识）")
+    } else {
+        format!("{base_sub} · 共 {total} 首音乐")
+    };
+    let description = if logged_in {
+        "精选 B 站音乐区 Hi-Res / FLAC 无损音频内容；音质设为「无损 FLAC · 杜比」时大会员将优先解析 30251 无损流，非大会员自动回落至高码率纯音频。"
+            .to_string()
+    } else {
+        "精选 B 站音乐区 Hi-Res / FLAC 无损音频内容；免登录即可收听纯音频流，登录 B 站大会员可进一步解锁 30251 无损 FLAC。"
+            .to_string()
+    };
+
+    let mut extra_tags = vec![
+        "Hi-Res".to_string(),
+        "FLAC 30251".to_string(),
+        if logged_in {
+            "无损优先".to_string()
+        } else {
+            "免登录可播".to_string()
+        },
+    ];
+    if let Some(tag) = extra_cat_tag {
+        extra_tags.push(tag.to_string());
+    }
+
+    let exclude_id = category.map(|c| c.id);
+    let sub_cat_cards = build_hires_category_cards(cover_pool, exclude_id);
+    let video_cards: Vec<BiliCard> = items
+        .iter()
+        .take(20)
+        .map(|v| v.to_hires_card("音乐精选"))
+        .collect();
+
+    let mut release_sections = Vec::new();
+    if !sub_cat_cards.is_empty() {
+        release_sections.push(PlatformReleaseSection {
+            key: "hires-categories".to_string(),
+            title: if exclude_id == Some(BILI_HIRES_DEFAULT_ID) {
+                "Hi-Res 分类精选".to_string()
+            } else {
+                "更多 Hi-Res 分类".to_string()
+            },
+            items: sub_cat_cards.iter().map(BiliCard::to_platform_card).collect(),
+        });
+    }
+    if !video_cards.is_empty() {
+        release_sections.push(PlatformReleaseSection {
+            key: "hires-videos".to_string(),
+            title: "视频分 P 与合集".to_string(),
+            items: video_cards.iter().map(BiliCard::to_platform_card).collect(),
+        });
+    }
+
+    let mut related_cards = Vec::with_capacity(sub_cat_cards.len() + video_cards.len());
+    related_cards.extend(sub_cat_cards);
+    related_cards.extend(video_cards);
+
+    BiliDetail {
+        id: canonical_id,
+        kind: BILI_HIRES_KIND.to_string(),
+        title,
+        subtitle,
+        description,
+        artwork_url,
+        tracks,
+        related_cards,
+        release_sections,
+        creator_name: None,
+        creator_id: None,
+        creator_kind: None,
+        extra_tags,
+        initial_track_index: None,
+        total_track_count: Some(total),
+    }
+}
+
+async fn fetch_hires_home_candidates(cookie: Option<&str>) -> Result<Vec<ParsedVideoItem>, String> {
+    search_videos_wbi_ex("Hi-Res 无损 音乐", Some(3), "totalrank", 1, 20, cookie).await
+}
+
+/// Fetches the Bilibili Hi-Res Zone (`bili-hires`) detail container for the flagship root (`"hires"`/`"all"`/`""`),
+/// a curated sub-category (`"live"`, `"instrumental"`, `"original"`, `"acg"`), or a custom music tag.
+/// Uses WBI-signed music-zone search concurrently with official ranking/region dynamic feeds so it
+/// stays populated and resilient both logged-in and logged-out.
+pub async fn fetch_hires_detail(raw_id: &str, cookie: Option<&str>) -> Result<BiliDetail, String> {
+    let clean = raw_id.trim();
+    if clean.chars().any(char::is_control) || clean.chars().count() > 64 {
+        return Err("无效的 B 站 Hi-Res 专区分类 ID".to_string());
+    }
+
+    let _ = ensure_buvid().await;
+    let _ = ensure_wbi_mixin_key(cookie, false).await;
+
+    let logged_in = cookie
+        .map(normalize_bili_cookie)
+        .is_some_and(|c| has_sessdata_cookie(&c));
+
+    let category = resolve_hires_category(clean);
+    let (primary_res, secondary_res, region_res, rank_res) = if let Some(cat) = category {
+        tokio::join!(
+            search_videos_wbi_ex(cat.primary_keyword, Some(cat.tid), "totalrank", 1, 24, cookie),
+            search_videos_wbi_ex(cat.secondary_keyword, Some(3), "click", 1, 20, cookie),
+            fetch_music_region_dynamic(cat.fallback_rid, 20, cookie),
+            fetch_music_ranking(cookie),
+        )
+    } else {
+        let kw1 = format!("Hi-Res 无损 {clean}");
+        let kw2 = format!("FLAC {clean}");
+        tokio::join!(
+            search_videos_wbi_ex(&kw1, Some(3), "totalrank", 1, 24, cookie),
+            search_videos_wbi_ex(&kw2, Some(3), "click", 1, 20, cookie),
+            fetch_music_region_dynamic(3, 16, cookie),
+            fetch_music_ranking(cookie),
+        )
+    };
+
+    let mut primary = primary_res.unwrap_or_default();
+    primary.extend(secondary_res.unwrap_or_default());
+    let region_items = region_res.unwrap_or_default();
+    let rank_items = rank_res.unwrap_or_default();
+
+    // Final resilience fallback when both WBI searches and primary music endpoints came back empty
+    let (extra_dyn, extra_pop) = if primary.is_empty() && region_items.is_empty() && rank_items.is_empty() {
+        let (d, p) = tokio::join!(
+            fetch_music_region_dynamic(3, 24, cookie),
+            fetch_popular_videos(1, 20, cookie),
+        );
+        (d.unwrap_or_default(), p.unwrap_or_default())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let preferred_typename = category.and_then(|c| c.preferred_typename);
+    let merged = merge_and_rank_hires_items(
+        &primary,
+        &[&region_items, &rank_items, &extra_dyn, &extra_pop],
+        preferred_typename,
+        40,
+    );
+    if merged.is_empty() {
+        return Err("暂时无法加载 B 站 Hi-Res 无损专区，请检查网络后重试".to_string());
+    }
+
+    let cover_pool = collect_unique_covers(&[&merged, &rank_items, &region_items, &extra_pop], 12);
+    Ok(build_hires_detail(category, clean, merged, &cover_pool, logged_in))
+}
+
 pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, String> {
     // Pre-warm buvid + WBI keys once before parallel fetches to avoid thundering-herd nav calls
     let _ = ensure_buvid().await;
@@ -3185,12 +4081,13 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
     let norm_cookie = cookie.map(normalize_bili_cookie);
     let logged_in_cookie = norm_cookie.as_deref().filter(|c| has_sessdata_cookie(c));
 
-    // Zero hardcoded keyword searches on Home boot: use official feed/ranking/region/popular/history APIs!
+    // Fetch official feeds, music ranking/region, Hi-Res music zone, and logged-in user data concurrently
     let (
         rcmd_res,
         music_rank_res,
         music_dyn_res,
         popular_res,
+        hires_res,
         fav_res,
         history_res,
         toview_res,
@@ -3200,6 +4097,7 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
         fetch_music_ranking(cookie),
         fetch_music_region_dynamic(3, 16, cookie),
         fetch_popular_videos(1, 16, cookie),
+        fetch_hires_home_candidates(cookie),
         async {
             if let Some(c) = logged_in_cookie {
                 fetch_user_favorites(c).await
@@ -3234,10 +4132,18 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
     let music_rank = music_rank_res.unwrap_or_default();
     let music_dyn = music_dyn_res.unwrap_or_default();
     let popular = popular_res.unwrap_or_default();
+    let hires_primary = hires_res.unwrap_or_default();
     let fav_folders = fav_res.unwrap_or_default();
     let history_bundle = history_res.unwrap_or_default();
     let toview_detail = toview_res;
     let dynamic_feed = dynamic_res.unwrap_or_default();
+
+    let hires_items = merge_and_rank_hires_items(
+        &hires_primary,
+        &[&music_rank, &music_dyn, &rcmd, &popular],
+        None,
+        12,
+    );
 
     let mut home_sections: Vec<HomeSection> = Vec::new();
     let mut tracks: Vec<AgentTrackInput> = Vec::new();
@@ -3256,7 +4162,7 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
         }
     }
 
-    // 1. Logged-in Quick Actions (Watch Later, Cloud History, Followed UP Feed, Music Ranking)
+    // 1. Logged-in Quick Actions (Watch Later, Cloud History, Followed UP Feed, Hi-Res Zone, Music Ranking)
     if logged_in_cookie.is_some() {
         let mut quick_items = Vec::new();
         let toview_count = toview_detail
@@ -3303,6 +4209,23 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
             motion_video_url: None,
             motion_tall_video_url: None,
         });
+        quick_items.push(PlatformCard {
+            id: BILI_HIRES_DEFAULT_ID.to_string(),
+            kind: BILI_HIRES_KIND.to_string(),
+            title: "Hi-Res 无损专区".to_string(),
+            subtitle: "无损音乐 · FLAC 30251".to_string(),
+            description: String::new(),
+            artwork_url: hires_items
+                .first()
+                .and_then(|v| v.artwork_url.clone())
+                .or_else(|| music_rank.first().and_then(|v| v.artwork_url.clone())),
+            badge: Some("Hi-Res".to_string()),
+            track_input: None,
+            play_count: None,
+            item_count: (!hires_items.is_empty()).then_some(hires_items.len() as u32),
+            motion_video_url: None,
+            motion_tall_video_url: None,
+        });
         if !dynamic_feed.is_empty() {
             quick_items.push(PlatformCard {
                 id: "all".to_string(),
@@ -3336,7 +4259,7 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
         home_sections.push(HomeSection {
             id: "bili_quick_actions".to_string(),
             title: "快捷入口".to_string(),
-            subtitle: "稍后再看 · 云端历史 · 关注动态 · 音乐榜单".to_string(),
+            subtitle: "稍后再看 · 云端历史 · Hi-Res 专区 · 音乐榜单".to_string(),
             layout: HomeSectionLayout::QuickActionGrid,
             items: quick_items,
             tracks: Vec::new(),
@@ -3370,6 +4293,12 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
             tracks: sec_tracks,
             more: ShelfMoreTarget::ExpandInline,
         });
+    }
+
+    // 3. Dedicated Bilibili Hi-Res Zone Shelf (visible to both logged-in and guest users)
+    if let Some(hires_sec) = build_hires_home_section(&hires_items, logged_in_cookie.is_some()) {
+        collect_tracks(&hires_items, 10, &mut seen_bv, &mut tracks);
+        home_sections.push(hires_sec);
     }
 
     // 3. User Favorites & Subscribed Seasons
@@ -3541,15 +4470,11 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
     }
 
     // Build Browse sections using real artwork sampled from the fetched pools (zero extra searches!)
-    let cover_pool: Vec<Option<String>> = music_rank
-        .iter()
-        .chain(music_dyn.iter())
-        .chain(rcmd.iter())
-        .chain(popular.iter())
-        .filter_map(|v| v.artwork_url.clone())
-        .take(16)
-        .map(Some)
-        .collect();
+    let hires_cover_pool = collect_unique_covers(
+        &[&hires_items, &music_rank, &music_dyn, &rcmd, &popular],
+        12,
+    );
+    let cover_pool = collect_unique_covers(&[&music_rank, &music_dyn, &rcmd, &popular], 16);
 
     let music_channel_cards: Vec<PlatformCard> = BILI_CHANNEL_PRESETS
         .iter()
@@ -3592,6 +4517,7 @@ pub async fn fetch_home_bundle(cookie: Option<&str>) -> Result<BiliHomeBundle, S
         .collect();
 
     let mut browse_sections = vec![
+        build_hires_browse_section(&hires_cover_pool),
         HomeSection {
             id: "bili_browse_music_zones".to_string(),
             title: "音乐分区与风格频道".to_string(),
@@ -3687,6 +4613,18 @@ pub async fn fetch_radio_tracks(
     let _ = ensure_wbi_mixin_key(cookie, false).await;
 
     if let Some(ch) = channel.map(str::trim).filter(|s| !s.is_empty()) {
+        let ch_low = ch.to_ascii_lowercase();
+        if let Some(sub) = ch_low.strip_prefix("bili-hires:") {
+            let detail = fetch_hires_detail(sub, cookie).await?;
+            return Ok(detail.tracks);
+        }
+        if matches!(
+            ch_low.as_str(),
+            "hires" | "hi-res" | "bili-hires" | "hi-res 无损专区"
+        ) {
+            let detail = fetch_hires_detail(BILI_HIRES_DEFAULT_ID, cookie).await?;
+            return Ok(detail.tracks);
+        }
         let kw = BILI_CHANNEL_PRESETS
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(ch) || p.title.eq_ignore_ascii_case(ch))
@@ -3912,7 +4850,10 @@ pub async fn search(query: &str, cookie: Option<&str>) -> Result<BiliSearchResul
     let songs: Vec<AgentTrackInput> = items.iter().map(ParsedVideoItem::to_track).collect();
     let mut cards: Vec<BiliCard> = Vec::with_capacity(users.len() + items.len());
     cards.extend(users);
-    cards.extend(items.iter().map(|item| item.to_card(Some("音频"))));
+    cards.extend(items.iter().map(|item| {
+        let badge = bili_audio_badge_from_traits(&item.audio_traits).or(Some("音频"));
+        item.to_card(badge)
+    }));
 
     Ok(BiliSearchResult {
         songs,
@@ -4077,6 +5018,8 @@ async fn fetch_video_detail_with_page(
     let owner_face = normalize_bili_cover_url(data.pointer("/owner/face").and_then(Value::as_str));
     let total_dur = parse_duration_value(data.get("duration"));
     let view_count = data.pointer("/stat/view").and_then(Value::as_u64).unwrap_or(0);
+    let video_tags = parse_video_tags(data);
+    let video_audio_traits = infer_bili_audio_traits(&title, &description, &video_tags, false);
 
     // Expand all 分P (pages[]) into playable audio tracks, with `/x/player/pagelist` fallback
     let mut tracks = Vec::new();
@@ -4115,7 +5058,7 @@ async fn fetch_video_detail_with_page(
                 album_name: title.clone(),
                 duration_sec: if dur > 0.0 { dur } else { total_dur },
                 artwork_url: artwork_url.clone(),
-                audio_traits: Vec::new(),
+                audio_traits: video_audio_traits.clone(),
             });
             page_nums.push(page_num);
         }
@@ -4147,7 +5090,7 @@ async fn fetch_video_detail_with_page(
                         total_dur
                     },
                     artwork_url: artwork_url.clone(),
-                    audio_traits: Vec::new(),
+                    audio_traits: video_audio_traits.clone(),
                 });
                 page_nums.push(p.page);
             }
@@ -4173,7 +5116,7 @@ async fn fetch_video_detail_with_page(
             album_name: title.clone(),
             duration_sec: total_dur,
             artwork_url: artwork_url.clone(),
-            audio_traits: Vec::new(),
+            audio_traits: video_audio_traits.clone(),
         });
         page_nums.push(1);
     }
@@ -4328,6 +5271,13 @@ async fn fetch_video_detail_with_page(
         format_video_subtitle(&owner_name, total_dur, view_count)
     };
     let total_track_count = Some(tracks.len());
+    let mut extra_tags = Vec::new();
+    if let Some(badge) = bili_audio_badge_from_traits(&video_audio_traits) {
+        extra_tags.push(badge.to_string());
+    }
+    if tracks.len() > 1 {
+        extra_tags.push(format!("共 {} P", tracks.len()));
+    }
 
     Ok(BiliDetail {
         id: bvid,
@@ -4342,6 +5292,7 @@ async fn fetch_video_detail_with_page(
         creator_name: Some(owner_name),
         creator_id: (owner_mid > 0).then(|| owner_mid.to_string()),
         creator_kind: (owner_mid > 0).then(|| "bili-up".to_string()),
+        extra_tags,
         initial_track_index,
         total_track_count,
     })
@@ -4521,6 +5472,7 @@ async fn fetch_fav_detail(media_id: &str, cookie: Option<&str>) -> Result<BiliDe
         creator_name: Some(owner_name),
         creator_id: (owner_mid > 0).then(|| owner_mid.to_string()),
         creator_kind: (owner_mid > 0).then(|| "bili-up".to_string()),
+        extra_tags: Vec::new(),
         initial_track_index: None,
         total_track_count,
     })
@@ -4779,6 +5731,7 @@ async fn fetch_up_detail(mid: &str, cookie: Option<&str>) -> Result<BiliDetail, 
         creator_name: Some(up_name),
         creator_id: Some(clean_mid.to_string()),
         creator_kind: Some("bili-up".to_string()),
+        extra_tags: Vec::new(),
         initial_track_index: None,
         total_track_count,
     })
@@ -4937,6 +5890,7 @@ async fn fetch_season_detail_via_fav_endpoint(
         creator_name: Some(owner_name),
         creator_id: (owner_mid > 0).then(|| owner_mid.to_string()),
         creator_kind: (owner_mid > 0).then(|| "bili-up".to_string()),
+        extra_tags: Vec::new(),
         initial_track_index: None,
         total_track_count,
     })
@@ -5111,6 +6065,7 @@ async fn fetch_season_detail(raw_id: &str, cookie: Option<&str>) -> Result<BiliD
         creator_name: Some(owner_name),
         creator_id: (owner_mid > 0).then(|| owner_mid.to_string()),
         creator_kind: (owner_mid > 0).then(|| "bili-up".to_string()),
+        extra_tags: Vec::new(),
         initial_track_index: None,
         total_track_count,
     })
@@ -5271,6 +6226,7 @@ async fn fetch_series_detail(raw_id: &str, cookie: Option<&str>) -> Result<BiliD
         creator_name: Some(owner_name),
         creator_id: Some(owner_mid.to_string()),
         creator_kind: Some("bili-up".to_string()),
+        extra_tags: Vec::new(),
         initial_track_index: None,
         total_track_count,
     })
@@ -5451,20 +6407,60 @@ async fn fetch_channel_detail(channel_id: &str, cookie: Option<&str>) -> Result<
     })
 }
 
-pub async fn fetch_detail(kind: &str, id: &str, cookie: Option<&str>) -> Result<BiliDetail, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiliDetailKind {
+    Video,
+    Fav,
+    Up,
+    Season,
+    Series,
+    Toview,
+    History,
+    Dynamic,
+    Ranking,
+    Popular,
+    Channel,
+    HiRes,
+}
+
+fn classify_detail_kind(kind: &str) -> Option<BiliDetailKind> {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "bili-video" | "video" => fetch_video_detail(id, cookie).await,
-        "bili-fav" | "fav" => fetch_fav_detail(id, cookie).await,
-        "bili-up" | "up" => fetch_up_detail(id, cookie).await,
-        "bili-season" | "season" => fetch_season_detail(id, cookie).await,
-        "bili-series" | "series" => fetch_series_detail(id, cookie).await,
-        "bili-toview" | "toview" => fetch_toview(cookie.unwrap_or_default()).await,
-        "bili-history" | "history" => fetch_history_detail(cookie).await,
-        "bili-dynamic" | "dynamic" => fetch_dynamic_detail(cookie).await,
-        "bili-ranking" | "ranking" => fetch_ranking_detail(id, cookie).await,
-        "bili-popular" | "popular" => fetch_popular_detail(id, cookie).await,
-        "bili-channel" | "channel" => fetch_channel_detail(id, cookie).await,
-        other => Err(format!("不支持的 B 站详情类型: {other}")),
+        "bili-video" | "video" => Some(BiliDetailKind::Video),
+        "bili-fav" | "fav" => Some(BiliDetailKind::Fav),
+        "bili-up" | "up" => Some(BiliDetailKind::Up),
+        "bili-season" | "season" => Some(BiliDetailKind::Season),
+        "bili-series" | "series" => Some(BiliDetailKind::Series),
+        "bili-toview" | "toview" => Some(BiliDetailKind::Toview),
+        "bili-history" | "history" => Some(BiliDetailKind::History),
+        "bili-dynamic" | "dynamic" => Some(BiliDetailKind::Dynamic),
+        "bili-ranking" | "ranking" => Some(BiliDetailKind::Ranking),
+        "bili-popular" | "popular" => Some(BiliDetailKind::Popular),
+        "bili-channel" | "channel" => Some(BiliDetailKind::Channel),
+        "bili-hires" | "hires" => Some(BiliDetailKind::HiRes),
+        _ => None,
+    }
+}
+
+/// Returns true if `kind` is a supported Bilibili detail container kind (including `"bili-hires"`).
+pub fn is_supported_bili_detail_kind(kind: &str) -> bool {
+    classify_detail_kind(kind).is_some()
+}
+
+pub async fn fetch_detail(kind: &str, id: &str, cookie: Option<&str>) -> Result<BiliDetail, String> {
+    match classify_detail_kind(kind) {
+        Some(BiliDetailKind::Video) => fetch_video_detail(id, cookie).await,
+        Some(BiliDetailKind::Fav) => fetch_fav_detail(id, cookie).await,
+        Some(BiliDetailKind::Up) => fetch_up_detail(id, cookie).await,
+        Some(BiliDetailKind::Season) => fetch_season_detail(id, cookie).await,
+        Some(BiliDetailKind::Series) => fetch_series_detail(id, cookie).await,
+        Some(BiliDetailKind::Toview) => fetch_toview(cookie.unwrap_or_default()).await,
+        Some(BiliDetailKind::History) => fetch_history_detail(cookie).await,
+        Some(BiliDetailKind::Dynamic) => fetch_dynamic_detail(cookie).await,
+        Some(BiliDetailKind::Ranking) => fetch_ranking_detail(id, cookie).await,
+        Some(BiliDetailKind::Popular) => fetch_popular_detail(id, cookie).await,
+        Some(BiliDetailKind::Channel) => fetch_channel_detail(id, cookie).await,
+        Some(BiliDetailKind::HiRes) => fetch_hires_detail(id, cookie).await,
+        None => Err(format!("不支持的 B 站详情类型: {}", kind.trim().to_ascii_lowercase())),
     }
 }
 
@@ -5493,8 +6489,16 @@ pub struct DashAudioCandidate {
     pub mime_type: String,
 }
 
-fn parse_dash_audio_node(node: &Value) -> Option<DashAudioCandidate> {
-    let id = node.get("id").and_then(Value::as_u64)? as u32;
+fn parse_dash_audio_node_with_default_id(
+    node: &Value,
+    default_id: Option<u32>,
+) -> Option<DashAudioCandidate> {
+    let parsed_id = node
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .map(|id| id as u32);
+    let id = parsed_id.or(default_id)?;
     let base_url = node
         .get("baseUrl")
         .or_else(|| node.get("base_url"))
@@ -5547,6 +6551,45 @@ fn parse_dash_audio_node(node: &Value) -> Option<DashAudioCandidate> {
     })
 }
 
+/// Returns true if a DASH audio candidate represents a lossless Hi-Res FLAC stream
+/// (`id == 30251`, `codecs` containing `flac`, or `mime_type` containing `flac`).
+pub fn is_flac_dash_candidate(cand: &DashAudioCandidate) -> bool {
+    let codecs_low = cand.codecs.to_ascii_lowercase();
+    let mime_low = cand.mime_type.to_ascii_lowercase();
+    cand.id == 30251 || codecs_low.contains("flac") || mime_low.contains("flac")
+}
+
+/// Inspects a Bilibili `playurl` JSON payload to report whether Hi-Res FLAC is advertised
+/// (`dash.flac.display == true`) and whether a playable FLAC/30251 stream was granted for the session.
+pub fn inspect_playurl_flac_availability(playurl_json: &Value) -> BiliFlacAvailability {
+    let dash = playurl_json
+        .pointer("/data/dash")
+        .or_else(|| playurl_json.get("dash"))
+        .filter(|v| v.is_object());
+    let display_flag = dash
+        .and_then(|d| d.pointer("/flac/display"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let candidates = extract_dash_audio_candidates(playurl_json);
+    let best_flac = candidates
+        .iter()
+        .filter(|c| is_flac_dash_candidate(c))
+        .max_by_key(|c| (c.id == 30251, c.bandwidth));
+    let playable = best_flac.is_some();
+    let flac_bandwidth_kbps = best_flac.map(|c| {
+        if c.bandwidth >= 1000 {
+            (c.bandwidth / 1000) as u32
+        } else {
+            1000
+        }
+    });
+    BiliFlacAvailability {
+        advertised: display_flag || playable,
+        playable,
+        flac_bandwidth_kbps,
+    }
+}
+
 /// Extracts ONLY audio-only DASH streams (`dash.audio[]`, `dash.dolby.audio[]`, `dash.flac.audio`)
 /// from a Bilibili playurl JSON payload. Video streams (`dash.video[]`) are NEVER read or returned.
 pub fn extract_dash_audio_candidates(playurl_json: &Value) -> Vec<DashAudioCandidate> {
@@ -5558,20 +6601,43 @@ pub fn extract_dash_audio_candidates(playurl_json: &Value) -> Vec<DashAudioCandi
         return Vec::new();
     };
 
-    let mut out = Vec::new();
+    let mut out: Vec<DashAudioCandidate> = Vec::new();
+    let mut push_dedup = |cand: DashAudioCandidate| {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.id == cand.id && e.base_url == cand.base_url)
+        {
+            if cand.bandwidth > existing.bandwidth {
+                existing.bandwidth = cand.bandwidth;
+            }
+            if existing.codecs.is_empty() && !cand.codecs.is_empty() {
+                existing.codecs = cand.codecs;
+            }
+            if existing.mime_type.is_empty() && !cand.mime_type.is_empty() {
+                existing.mime_type = cand.mime_type;
+            }
+            for b in cand.backup_urls {
+                if b != existing.base_url && !existing.backup_urls.iter().any(|u| u == &b) {
+                    existing.backup_urls.push(b);
+                }
+            }
+        } else {
+            out.push(cand);
+        }
+    };
 
     if let Some(arr) = dash.get("audio").and_then(Value::as_array) {
         for node in arr {
-            if let Some(c) = parse_dash_audio_node(node) {
-                out.push(c);
+            if let Some(c) = parse_dash_audio_node_with_default_id(node, None) {
+                push_dedup(c);
             }
         }
     }
 
     if let Some(arr) = dash.pointer("/dolby/audio").and_then(Value::as_array) {
         for node in arr {
-            if let Some(c) = parse_dash_audio_node(node) {
-                out.push(c);
+            if let Some(c) = parse_dash_audio_node_with_default_id(node, Some(30250)) {
+                push_dedup(c);
             }
         }
     }
@@ -5579,13 +6645,13 @@ pub fn extract_dash_audio_candidates(playurl_json: &Value) -> Vec<DashAudioCandi
     if let Some(flac_audio) = dash.pointer("/flac/audio") {
         if let Some(arr) = flac_audio.as_array() {
             for node in arr {
-                if let Some(c) = parse_dash_audio_node(node) {
-                    out.push(c);
+                if let Some(c) = parse_dash_audio_node_with_default_id(node, Some(30251)) {
+                    push_dedup(c);
                 }
             }
         } else if flac_audio.is_object() {
-            if let Some(c) = parse_dash_audio_node(flac_audio) {
-                out.push(c);
+            if let Some(c) = parse_dash_audio_node_with_default_id(flac_audio, Some(30251)) {
+                push_dedup(c);
             }
         }
     }
@@ -5775,6 +6841,16 @@ pub fn select_best_dash_audio_with_dolby<'a>(
         return None;
     }
 
+    if quality == BilibiliQuality::HiResFlac {
+        if let Some(best_flac) = candidates
+            .iter()
+            .filter(|c| is_flac_dash_candidate(c))
+            .max_by_key(|c| (c.id == 30251, c.bandwidth))
+        {
+            return Some(best_flac);
+        }
+    }
+
     let pref_order: &[u32] = match (quality, prefer_dolby) {
         (BilibiliQuality::HiResFlac, true) => &[30251, 30250, 30280, 30232, 30216],
         (BilibiliQuality::HiResFlac, false) => &[30251, 30280, 30232, 30216, 30250],
@@ -5821,7 +6897,7 @@ fn dash_candidate_to_stream_ex(
 ) -> ResolvedAudioStream {
     let codecs_low = cand.codecs.to_ascii_lowercase();
     let mime_low = cand.mime_type.to_ascii_lowercase();
-    let is_flac = cand.id == 30251 && (codecs_low.contains("flac") || mime_low.contains("flac"));
+    let is_flac = is_flac_dash_candidate(cand);
     let is_dolby = cand.id == 30250
         || codecs_low.contains("ec-3")
         || codecs_low.contains("ac-3")
@@ -5835,7 +6911,7 @@ fn dash_candidate_to_stream_ex(
         "m4a".to_string()
     };
 
-    let codec = if is_flac || cand.id == 30251 {
+    let codec = if is_flac {
         "FLAC".to_string()
     } else if is_dolby {
         "Dolby".to_string()
@@ -5845,6 +6921,8 @@ fn dash_candidate_to_stream_ex(
 
     let nominal_bitrate_kbps = if cand.bandwidth >= 1000 {
         (cand.bandwidth / 1000) as u32
+    } else if is_flac {
+        1000
     } else {
         match cand.id {
             30251 => 1000,
@@ -5856,13 +6934,16 @@ fn dash_candidate_to_stream_ex(
         }
     };
 
-    let quality_label = match cand.id {
-        30251 => "B站无损 FLAC".to_string(),
-        30250 => "B站杜比音频".to_string(),
-        30280 => "B站音频 192k".to_string(),
-        30232 => "B站音频 132k".to_string(),
-        30216 => "B站音频 64k".to_string(),
-        _ => format!("B站音频 {nominal_bitrate_kbps}k"),
+    let quality_label = if is_flac {
+        "B站无损 FLAC".to_string()
+    } else {
+        match cand.id {
+            30250 => "B站杜比音频".to_string(),
+            30280 => "B站音频 192k".to_string(),
+            30232 => "B站音频 132k".to_string(),
+            30216 => "B站音频 64k".to_string(),
+            _ => format!("B站音频 {nominal_bitrate_kbps}k"),
+        }
     };
 
     let ordered_urls = order_dash_mirror_urls(&cand.base_url, &cand.backup_urls, cdn_pref);
@@ -7140,5 +8221,524 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         assert!(fetch_season_detail("-1:456", None).await.is_err());
         assert!(fetch_season_detail("+123:456", None).await.is_err());
         assert!(fetch_season_detail("123:456&bad=1", None).await.is_err());
+    }
+
+    #[test]
+    fn hires_tier_classification_audio_traits_and_word_boundary_safety() {
+        // Explicit Hi-Res markers (ASCII variants, punctuation variants, bit-depth/sample-rate, CJK)
+        assert_eq!(
+            classify_bili_hires_tier("【Hi-Res无损】周杰伦《稻香》24bit/96kHz 现场", "", &[], false),
+            BiliHiResTier::HiRes
+        );
+        assert_eq!(
+            classify_bili_hires_tier("【Hi·Res】YOASOBI - 夜に駆ける", "", &[], false),
+            BiliHiResTier::HiRes
+        );
+        assert_eq!(
+            classify_bili_hires_tier("久石让交响音乐会", "母带级录音 192kHz", &[], false),
+            BiliHiResTier::HiRes
+        );
+        assert_eq!(
+            classify_bili_hires_tier("测试曲目", "", &["DSD64".to_string()], false),
+            BiliHiResTier::HiRes
+        );
+
+        let hires_traits = infer_bili_audio_traits("【Hi-Res】月光奏鸣曲", "", &[], false);
+        assert_eq!(
+            hires_traits,
+            vec!["hi-res-lossless".to_string(), "lossless".to_string()]
+        );
+        assert_eq!(bili_audio_badge_from_traits(&hires_traits), Some("Hi-Res"));
+
+        // Explicit FLAC / lossless markers (including CJK adjacent to ASCII)
+        let flac_traits = infer_bili_audio_traits("无损FLAC纯享 - 晴天", "", &[], false);
+        assert_eq!(flac_traits, vec!["lossless".to_string()]);
+        assert_eq!(bili_audio_badge_from_traits(&flac_traits), Some("FLAC"));
+
+        // Hi-Res + Dolby Atmos combination vs Dolby only
+        let combo_traits = infer_bili_audio_traits("【Hi-Res + 杜比全景声】光年之外", "", &[], false);
+        assert_eq!(
+            combo_traits,
+            vec![
+                "hi-res-lossless".to_string(),
+                "lossless".to_string(),
+                "atmos".to_string(),
+            ]
+        );
+        assert_eq!(bili_audio_badge_from_traits(&combo_traits), Some("Hi-Res"));
+
+        let dolby_traits = infer_bili_audio_traits("【杜比全景声】演唱会", "", &[], false);
+        assert_eq!(dolby_traits, vec!["atmos".to_string()]);
+        assert_eq!(bili_audio_badge_from_traits(&dolby_traits), Some("杜比"));
+
+        // Track returned by Hi-Res zone query without visible title keyword still gets lossless trait
+        let query_traits = infer_bili_audio_traits("陈奕迅 十年 演唱会", "", &[], true);
+        assert_eq!(query_traits, vec!["lossless".to_string()]);
+        assert_eq!(bili_audio_badge_from_traits(&query_traits), Some("FLAC"));
+
+        // ASCII word-boundary immunity: ordinary English words must never false-trigger wav/ape/hi res
+        for safe_title in [
+            "Synthwave Chill Mix",
+            "Landscape Tape Sessions",
+            "Sushi Restaurant BGM",
+            "New Wave Escape",
+        ] {
+            assert_eq!(
+                classify_bili_hires_tier(safe_title, "", &[], false),
+                BiliHiResTier::Standard,
+                "false positive on '{safe_title}'"
+            );
+            assert!(infer_bili_audio_traits(safe_title, "", &[], false).is_empty());
+        }
+    }
+
+    #[test]
+    fn hires_search_and_ranking_json_parsing_extracts_tags_typename_and_traits() {
+        let search_payload = json!({
+            "code": 0,
+            "data": {
+                "result": [
+                    {
+                        "type": "ketang",
+                        "bvid": "BV1BadKetang0",
+                        "title": "声乐课程 Hi-Res"
+                    },
+                    {
+                        "type": "video",
+                        "bvid": "bv1GJ411x7h7",
+                        "title": "【<em class=\"keyword\">Hi-Res</em>】演唱会无损纯享",
+                        "author": "音乐现场君",
+                        "description": "24bit/96kHz 录音室母带",
+                        "pic": "//i0.hdslb.com/bfs/archive/hires1.jpg",
+                        "duration": "05:18",
+                        "play": 250000,
+                        "tag": "Hi-Res,无损音质，音乐现场",
+                        "typename": "音乐现场"
+                    },
+                    {
+                        // Case-variant duplicate bvid must be deduplicated cleanly
+                        "type": "video",
+                        "bvid": "BV1GJ411x7h7",
+                        "title": "Duplicate entry",
+                        "author": "dup",
+                        "duration": "05:18"
+                    }
+                ]
+            }
+        });
+        let parsed = parse_search_video_response(&search_payload).expect("valid search json");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].bvid, "BV1GJ411x7h7");
+        assert_eq!(parsed[0].typename, "音乐现场");
+        assert_eq!(parsed[0].tags, vec!["Hi-Res", "无损音质", "音乐现场"]);
+        assert!(parsed[0].audio_traits.iter().any(|t| t == "hi-res-lossless"));
+        let tr = parsed[0].to_track();
+        assert_eq!(tr.audio_traits, parsed[0].audio_traits);
+
+        // Non-zero Bilibili anti-bot error surfaces formatted error code
+        let err_payload = json!({ "code": -352, "message": "风控校验失败" });
+        let err = parse_search_video_response(&err_payload).unwrap_err();
+        assert!(err.contains("-352"));
+
+        // Ranking / region dynamic parser filters non-av items and extracts tname + object tags
+        let rank_payload = json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    { "goto": "live", "bvid": "BV1LiveRoom01", "title": "音乐直播间" },
+                    {
+                        "goto": "av",
+                        "bvid": "BV17x411w7KC",
+                        "cid": 88990011,
+                        "title": "钢琴独奏《月光》",
+                        "desc": "古典器乐纯享",
+                        "pic": "http://i1.hdslb.com/bfs/archive/piano.jpg",
+                        "duration": 312,
+                        "tname": "演奏",
+                        "owner": { "name": "钢琴家" },
+                        "stat": { "view": 88000 },
+                        "tags": [{ "tag_name": "FLAC" }, { "tag_name": "钢琴" }]
+                    }
+                ]
+            }
+        });
+        let ranked = parse_ranking_video_response(&rank_payload, "/data/list", 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].bvid, "BV17x411w7KC");
+        assert_eq!(ranked[0].cid, Some(88990011));
+        assert_eq!(ranked[0].typename, "演奏");
+        assert_eq!(ranked[0].audio_traits, vec!["lossless".to_string()]);
+        assert_eq!(ranked[0].to_track().id, "bili:BV17x411w7KC:88990011");
+    }
+
+    #[test]
+    fn hires_merge_dedup_ranking_and_fallback_resilience() {
+        let mk = |bvid: &str,
+                  cid: Option<u64>,
+                  title: &str,
+                  dur: f64,
+                  plays: u64,
+                  typename: &str,
+                  tags: &[&str],
+                  art: Option<&str>| ParsedVideoItem {
+            bvid: bvid.to_string(),
+            cid,
+            title: title.to_string(),
+            author: "测试音乐人".to_string(),
+            description: String::new(),
+            artwork_url: art.map(str::to_string),
+            duration_sec: dur,
+            play_count: plays,
+            reason: None,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            typename: typename.to_string(),
+            audio_traits: Vec::new(),
+        };
+
+        let primary = vec![
+            // Short 15s clip with Hi-Res tag -> should be demoted below full-length music tracks
+            mk("BV1ShortClp1", None, "Hi-Res 15秒预告片", 15.0, 500_000, "音乐综合", &["Hi-Res"], Some("https://i0.hdslb.com/short.jpg")),
+            // Full-length Hi-Res live track (lowercase bv1..., missing cid in search payload)
+            mk("bv1LiveHiRe1", None, "【Hi-Res】神级演唱会现场 Live", 285.0, 45_000, "音乐现场", &["Hi-Res", "无损"], None),
+            // Plain query hit without explicit Hi-Res title keyword
+            mk("BV1FlacSng02", None, "吉他指弹纯音乐", 240.0, 80_000, "演奏", &[], Some("https://i0.hdslb.com/guitar.jpg")),
+        ];
+        let fallback_rank = vec![
+            // Duplicate of bv1LiveHiRe1 carrying cid, higher play_count, and cover art
+            mk("BV1LiveHiRe1", Some(776655), "【Hi-Res】神级演唱会现场 Live", 285.0, 320_000, "音乐现场", &["Live"], Some("https://i0.hdslb.com/live.jpg")),
+            // Plain fallback track without Hi-Res/FLAC keywords
+            mk("BV1PlainPp03", Some(112233), "热门音乐榜单曲", 210.0, 900_000, "原创音乐", &[], Some("https://i0.hdslb.com/pop.jpg")),
+        ];
+
+        let merged = merge_and_rank_hires_items(
+            &primary,
+            &[&fallback_rank],
+            Some("音乐现场"),
+            10,
+        );
+        assert_eq!(merged.len(), 4, "duplicate BV1LiveHiRe1 must be merged once");
+        assert_eq!(merged[0].bvid, "BV1LiveHiRe1");
+        assert_eq!(merged[0].cid, Some(776655), "cid must be preserved from fallback pool");
+        assert_eq!(merged[0].play_count, 320_000, "max play_count preserved on merge");
+        assert_eq!(merged[0].artwork_url.as_deref(), Some("https://i0.hdslb.com/live.jpg"));
+        assert!(merged[0].audio_traits.iter().any(|t| t == "hi-res-lossless"));
+        assert!(merged[0].tags.iter().any(|t| t == "Live"));
+        // Strict ranking order: Full-length Hi-Res > Full-length Lossless > 15s Clip > Plain Fallback
+        let short_pos = merged.iter().position(|x| x.bvid == "BV1ShortClp1").unwrap();
+        let flac_pos = merged.iter().position(|x| x.bvid == "BV1FlacSng02").unwrap();
+        assert!(
+            flac_pos < short_pos,
+            "full-length lossless track ({flac_pos}) must outrank 15s clip ({short_pos})"
+        );
+        assert_eq!(merged.last().unwrap().bvid, "BV1PlainPp03");
+
+        // Determinism & limit enforcement
+        let merged_repeat = merge_and_rank_hires_items(
+            &primary,
+            &[&fallback_rank],
+            Some("音乐现场"),
+            2,
+        );
+        assert_eq!(merged_repeat.len(), 2);
+        assert_eq!(merged_repeat[0].bvid, merged[0].bvid);
+        assert_eq!(merged_repeat[1].bvid, merged[1].bvid);
+
+        // Fallback resilience when WBI search returns empty (e.g. guest -352 / -412)
+        let fallback_only = vec![
+            mk("BV1FbNorml01", Some(101), "本周新歌推荐", 210.0, 400_000, "原创音乐", &[], Some("https://i0.hdslb.com/n1.jpg")),
+            mk("BV1FbFlac002", Some(202), "【FLAC 无损】夜曲钢琴版", 230.0, 50_000, "演奏", &["无损"], Some("https://i0.hdslb.com/n2.jpg")),
+        ];
+        let resilient = merge_and_rank_hires_items(&[], &[&fallback_only], None, 10);
+        assert_eq!(resilient.len(), 2);
+        assert_eq!(resilient[0].bvid, "BV1FbFlac002", "lossless fallback must rise to #1");
+        assert_eq!(resilient[0].audio_traits, vec!["lossless".to_string()]);
+        assert!(
+            resilient[1].audio_traits.is_empty(),
+            "plain fallback track must not falsely claim lossless traits"
+        );
+    }
+
+    #[test]
+    fn hires_home_and_browse_sections_construction() {
+        // Empty input yields None so offline error reporting is never masked
+        assert!(build_hires_home_section(&[], false).is_none());
+
+        let items = vec![
+            ParsedVideoItem {
+                bvid: "BV1HiResItem1".to_string(),
+                cid: Some(12345),
+                title: "【Hi-Res】交响乐现场".to_string(),
+                author: "爱乐乐团".to_string(),
+                description: String::new(),
+                artwork_url: Some("https://i0.hdslb.com/art1.jpg".to_string()),
+                duration_sec: 300.0,
+                play_count: 150_000,
+                reason: Some("已关注".to_string()),
+                tags: vec!["Hi-Res".to_string()],
+                typename: "音乐现场".to_string(),
+                audio_traits: vec!["hi-res-lossless".to_string(), "lossless".to_string()],
+            },
+            ParsedVideoItem {
+                bvid: "BV1FlacItem02".to_string(),
+                cid: None,
+                title: "【FLAC】无损人声".to_string(),
+                author: "独立音乐人".to_string(),
+                description: String::new(),
+                artwork_url: Some("https://i0.hdslb.com/art2.jpg".to_string()),
+                duration_sec: 220.0,
+                play_count: 80_000,
+                reason: None,
+                tags: vec!["FLAC".to_string()],
+                typename: "翻唱".to_string(),
+                audio_traits: vec!["lossless".to_string()],
+            },
+        ];
+
+        let home_guest = build_hires_home_section(&items, false).expect("guest hires section");
+        assert_eq!(home_guest.id, "bili_hires_zone");
+        assert_eq!(home_guest.title, "Hi-Res 无损专区");
+        assert_eq!(home_guest.layout, HomeSectionLayout::NewFeatureHero);
+        assert!(home_guest.subtitle.contains("登录大会员"));
+        assert_eq!(
+            home_guest.more,
+            ShelfMoreTarget::OpenContainer {
+                kind: "bili-hires".to_string(),
+                id: "hires".to_string(),
+                title: "Hi-Res 无损专区".to_string(),
+            }
+        );
+        assert_eq!(home_guest.items.len(), 2);
+        assert_eq!(home_guest.tracks.len(), 2);
+        assert_eq!(home_guest.items[0].badge.as_deref(), Some("Hi-Res"));
+        assert_eq!(home_guest.items[1].badge.as_deref(), Some("FLAC"));
+        assert!(home_guest.tracks[0].audio_traits.iter().any(|t| t == "hi-res-lossless"));
+
+        let home_vip = build_hires_home_section(&items, true).expect("logged-in hires section");
+        assert!(home_vip.subtitle.contains("优先拉取 FLAC 30251"));
+
+        let covers = vec![
+            Some("https://i0.hdslb.com/c1.jpg".to_string()),
+            Some("https://i0.hdslb.com/c2.jpg".to_string()),
+            Some("https://i0.hdslb.com/c3.jpg".to_string()),
+            Some("https://i0.hdslb.com/c4.jpg".to_string()),
+            Some("https://i0.hdslb.com/c5.jpg".to_string()),
+        ];
+        let browse = build_hires_browse_section(&covers);
+        assert_eq!(browse.id, "bili_browse_hires_zone");
+        assert_eq!(browse.items.len(), list_hires_categories().len());
+        assert_eq!(browse.items.len(), 5);
+        assert!(browse.items.iter().all(|c| c.kind == "bili-hires" && c.track_input.is_none()));
+        assert_eq!(browse.items[0].id, "hires");
+        assert_eq!(browse.items[1].id, "live");
+        assert_eq!(browse.items[2].id, "instrumental");
+        assert_eq!(browse.items[3].id, "original");
+        assert_eq!(browse.items[4].id, "acg");
+        assert_eq!(browse.items[4].artwork_url.as_deref(), Some("https://i0.hdslb.com/c5.jpg"));
+    }
+
+    #[tokio::test]
+    async fn hires_container_routing_detail_building_and_invalid_input_rejection() {
+        assert!(is_supported_bili_detail_kind("bili-hires"));
+        assert!(is_supported_bili_detail_kind("BILI-HIRES"));
+        assert!(is_supported_bili_detail_kind("hires"));
+        assert!(is_supported_bili_detail_kind("bili-video"));
+        assert!(!is_supported_bili_detail_kind("bili-unknown"));
+        assert_eq!(classify_detail_kind("bili-hires"), Some(BiliDetailKind::HiRes));
+        assert_eq!(classify_detail_kind("hires"), Some(BiliDetailKind::HiRes));
+
+        // Category alias resolution
+        assert_eq!(resolve_hires_category("").unwrap().id, "hires");
+        assert_eq!(resolve_hires_category("all").unwrap().id, "hires");
+        assert_eq!(resolve_hires_category("live").unwrap().id, "live");
+        assert_eq!(resolve_hires_category("现场").unwrap().id, "live");
+        assert_eq!(resolve_hires_category("classical").unwrap().id, "instrumental");
+        assert_eq!(resolve_hires_category("原创").unwrap().id, "original");
+        assert_eq!(resolve_hires_category("OST").unwrap().id, "acg");
+        assert!(resolve_hires_category("爵士").is_none());
+
+        // Detail DTO construction & PlatformDetail conversion
+        let sample_items = vec![ParsedVideoItem {
+            bvid: "BV1DetailHi01".to_string(),
+            cid: Some(445566),
+            title: "【Hi-Res】Live 录音室版本".to_string(),
+            author: "乐队".to_string(),
+            description: "无损音频".to_string(),
+            artwork_url: Some("https://i0.hdslb.com/d1.jpg".to_string()),
+            duration_sec: 260.0,
+            play_count: 99_000,
+            reason: None,
+            tags: vec!["Hi-Res".to_string()],
+            typename: "音乐现场".to_string(),
+            audio_traits: vec!["hi-res-lossless".to_string(), "lossless".to_string()],
+        }];
+        let covers = vec![Some("https://i0.hdslb.com/d1.jpg".to_string())];
+
+        let root_detail = build_hires_detail(
+            resolve_hires_category("hires"),
+            "hires",
+            sample_items.clone(),
+            &covers,
+            true,
+        )
+        .into_platform_detail();
+        assert_eq!(root_detail.kind, "bili-hires");
+        assert_eq!(root_detail.id, "hires");
+        assert_eq!(root_detail.title, "Hi-Res 无损专区");
+        assert_eq!(root_detail.total_track_count, Some(1));
+        assert!(root_detail.extra_tags.iter().any(|t| t == "Hi-Res"));
+        assert!(root_detail.extra_tags.iter().any(|t| t == "FLAC 30251"));
+        assert_eq!(root_detail.release_sections.len(), 2);
+        assert_eq!(root_detail.release_sections[0].key, "hires-categories");
+        // Root must exclude itself from sub-category cards (4 remaining sub-categories)
+        assert_eq!(root_detail.release_sections[0].items.len(), 4);
+        assert!(root_detail.release_sections[0].items.iter().all(|c| c.id != "hires"));
+        assert_eq!(root_detail.release_sections[1].key, "hires-videos");
+        assert_eq!(root_detail.release_sections[1].items[0].badge.as_deref(), Some("Hi-Res"));
+
+        let live_detail = build_hires_detail(
+            resolve_hires_category("live"),
+            "live",
+            sample_items,
+            &covers,
+            false,
+        )
+        .into_platform_detail();
+        assert_eq!(live_detail.id, "live");
+        assert_eq!(live_detail.title, "Hi-Res 演唱会与现场");
+        assert!(live_detail.extra_tags.iter().any(|t| t == "音乐现场"));
+        assert!(live_detail.extra_tags.iter().any(|t| t == "免登录可播"));
+        assert!(live_detail.release_sections[0].items.iter().any(|c| c.id == "hires"));
+        assert!(live_detail.release_sections[0].items.iter().all(|c| c.id != "live"));
+
+        // Offline invalid-input & unknown-kind rejection without network access
+        assert!(fetch_detail("bili-hires", "bad\0id", None).await.is_err());
+        assert!(fetch_detail("bili-hires", &"x".repeat(65), None).await.is_err());
+        assert!(fetch_detail("bili-unsupported", "1", None).await.is_err());
+    }
+
+    #[test]
+    fn dash_hires_flac_vip_vs_non_vip_fallback_and_idless_flac_object() {
+        // 1. Non-VIP / Guest response: server advertises `dash.flac.display = true` with `audio: null`
+        let guest_playurl = json!({
+            "code": 0,
+            "data": {
+                "dash": {
+                    "audio": [
+                        {
+                            "id": 30216,
+                            "baseUrl": "https://upos-sz-mirrorali.bilivideo.com/a64.m4s?deadline=1893456000",
+                            "bandwidth": 65_000,
+                            "codecs": "mp4a.40.2",
+                            "mimeType": "audio/mp4"
+                        },
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos-sz-mirrorali.bilivideo.com/a192.m4s?deadline=1893456000",
+                            "bandwidth": 195_000,
+                            "codecs": "mp4a.40.2",
+                            "mimeType": "audio/mp4"
+                        }
+                    ],
+                    "flac": {
+                        "display": true,
+                        "audio": null
+                    }
+                }
+            }
+        });
+        let guest_avail = inspect_playurl_flac_availability(&guest_playurl);
+        assert!(guest_avail.advertised);
+        assert!(!guest_avail.playable);
+        assert_eq!(guest_avail.flac_bandwidth_kbps, None);
+
+        let guest_cands = extract_dash_audio_candidates(&guest_playurl);
+        assert_eq!(guest_cands.len(), 2);
+        let guest_pick = select_best_dash_audio_with_dolby(
+            &guest_cands,
+            BilibiliQuality::HiResFlac,
+            false,
+        )
+        .expect("graceful AAC fallback for non-VIP");
+        assert_eq!(guest_pick.id, 30280);
+        let guest_stream = dash_candidate_to_stream(guest_pick, None);
+        assert_eq!(guest_stream.codec, "AAC");
+        assert_eq!(guest_stream.quality_label, "B站音频 192k");
+
+        // 2. VIP response: `dash.flac.audio` omits `id` (defaults to 30251) AND duplicates an entry in `dash.audio[]`
+        let vip_playurl = json!({
+            "code": 0,
+            "data": {
+                "dash": {
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos-sz-mirrorali.bilivideo.com/a192.m4s?deadline=1893456000",
+                            "bandwidth": 195_000,
+                            "codecs": "mp4a.40.2",
+                            "mimeType": "audio/mp4"
+                        },
+                        {
+                            "id": 30251,
+                            "baseUrl": "https://upos-sz-mirrorali.bilivideo.com/flac.m4s?deadline=1893456000",
+                            "backupUrl": ["https://upos-sz-mirrorhw.bilivideo.com/flac.m4s?deadline=1893456000"],
+                            "bandwidth": 1_520_000,
+                            "codecs": "fLaC",
+                            "mimeType": "audio/mp4"
+                        }
+                    ],
+                    "flac": {
+                        "display": true,
+                        "audio": {
+                            "baseUrl": "https://upos-sz-mirrorali.bilivideo.com/flac.m4s?deadline=1893456000",
+                            "backupUrl": ["https://upos-sz-mirrorcos.bilivideo.com/flac.m4s?deadline=1893456000"],
+                            "bandwidth": 1_520_000,
+                            "codecs": "fLaC",
+                            "mimeType": "audio/mp4"
+                        }
+                    }
+                }
+            }
+        });
+        let vip_avail = inspect_playurl_flac_availability(&vip_playurl);
+        assert!(vip_avail.advertised);
+        assert!(vip_avail.playable);
+        assert_eq!(vip_avail.flac_bandwidth_kbps, Some(1520));
+
+        let vip_cands = extract_dash_audio_candidates(&vip_playurl);
+        assert_eq!(vip_cands.len(), 2, "duplicate 30251 baseUrl must be deduplicated");
+        let vip_pick = select_best_dash_audio(&vip_cands, BilibiliQuality::HiResFlac).unwrap();
+        assert_eq!(vip_pick.id, 30251);
+        assert_eq!(vip_pick.backup_urls.len(), 2, "backup URLs merged across duplicate 30251 entries");
+        let vip_stream = dash_candidate_to_stream(vip_pick, None);
+        assert_eq!(vip_stream.codec, "FLAC");
+        assert_eq!(vip_stream.file_ext, "m4a");
+        assert_eq!(vip_stream.quality_label, "B站无损 FLAC");
+
+        // 3. Non-30251 FLAC codec stream is still preferred under HiResFlac
+        let custom_flac = vec![
+            DashAudioCandidate {
+                id: 30280,
+                base_url: "https://upos-sz-mirrorali.bilivideo.com/a192.m4s".to_string(),
+                backup_urls: Vec::new(),
+                bandwidth: 192_000,
+                codecs: "mp4a.40.2".to_string(),
+                mime_type: "audio/mp4".to_string(),
+            },
+            DashAudioCandidate {
+                id: 30299,
+                base_url: "https://upos-sz-mirrorali.bilivideo.com/hires.flac".to_string(),
+                backup_urls: Vec::new(),
+                bandwidth: 2_100_000,
+                codecs: "fLaC".to_string(),
+                mime_type: "audio/flac".to_string(),
+            },
+        ];
+        assert!(is_flac_dash_candidate(&custom_flac[1]));
+        let pick_custom = select_best_dash_audio(&custom_flac, BilibiliQuality::HiResFlac).unwrap();
+        assert_eq!(pick_custom.id, 30299);
+        let custom_stream = dash_candidate_to_stream(pick_custom, None);
+        assert_eq!(custom_stream.codec, "FLAC");
+        assert_eq!(custom_stream.file_ext, "flac");
+        assert_eq!(custom_stream.quality_label, "B站无损 FLAC");
     }
 }

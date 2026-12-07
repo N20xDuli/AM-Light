@@ -6,14 +6,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Polling cadence of the background UI freeze watchdog (zero wakeups to `GetMessageW` when idle).
 pub const WATCHDOG_POLL_INTERVAL_MS: u64 = 1000;
-/// Continuous UI-busy duration before confirming responsiveness via `SendMessageTimeoutW`.
-pub const WATCHDOG_HANG_THRESHOLD_MS: u64 = 3500;
-/// Confirmation probe timeout (`SendMessageTimeoutW`), yielding ~5.0s total freeze threshold.
-pub const WATCHDOG_PROBE_TIMEOUT_MS: u32 = 1500;
-/// Wall-clock delta above which a 1000ms watchdog sleep is treated as OS sleep/hibernate/pause.
+/// Grace period after the UI completes its first frame during which the diagnostic popup is suppressed.
+pub const WATCHDOG_STARTUP_GRACE_MS: u64 = 20_000;
+/// Continuous busy duration during startup grace that emits a silent `WARN` (at most once per span).
+pub const WATCHDOG_STARTUP_WARN_MS: u64 = 4_000;
+/// Continuous steady-state UI-busy duration before starting double-probe confirmation.
+pub const WATCHDOG_HANG_THRESHOLD_MS: u64 = 15_000;
+/// Per-probe confirmation timeout (`SendMessageTimeoutW` without `SMTO_ABORTIFHUNG`).
+pub const WATCHDOG_PROBE_TIMEOUT_MS: u32 = 3_000;
+/// Interruptible wait between Probe 1 and Probe 2 before confirming a genuine UI hang.
+pub const WATCHDOG_SECOND_PROBE_DELAY_MS: u64 = 2_000;
+/// Wall-clock delta above which a 1000ms watchdog sleep (or excess over a longer sleep) is treated
+/// as OS sleep/hibernate/pause.
 pub const WATCHDOG_SLEEP_JUMP_MS: u64 = 2500;
 /// Extra grace period granted when the user clicks "Retry" in the freeze diagnostic dialog.
-pub const WATCHDOG_RETRY_COOLDOWN_MS: u64 = 10_000;
+pub const WATCHDOG_RETRY_COOLDOWN_MS: u64 = 60_000;
 /// Self-recovered transient UI stall duration that emits a structured `logger::warn`.
 pub const TRANSIENT_STALL_WARN_MS: u64 = 2000;
 /// Process exit code used when the user chooses Abort in the freeze diagnostic dialog.
@@ -74,6 +81,8 @@ static UI_LAST_ACTION: AtomicStaticStr = AtomicStaticStr::new();
 static UI_MODAL_DEPTH: AtomicU32 = AtomicU32::new(0);
 static UI_MODAL_SIZEMOVE: AtomicBool = AtomicBool::new(false);
 static UI_MODAL_MENU: AtomicBool = AtomicBool::new(false);
+
+static FIRST_FRAME_READY_MS: AtomicU64 = AtomicU64::new(0);
 
 static WATCHDOG_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -279,6 +288,33 @@ pub fn current_ui_busy_since_ms() -> u64 {
     UI_BUSY_SINCE_MS.load(Ordering::Acquire)
 }
 
+/// Atomically records `FIRST_FRAME_READY_MS` once when the main UI message loop completes its
+/// first frame. Safe to call on every frame (subsequent calls are a single lock-free `Acquire`
+/// load). Reset on `start_ui_watchdog()` and `stop_ui_watchdog()`.
+#[inline]
+pub fn mark_ui_first_frame_ready() {
+    if FIRST_FRAME_READY_MS.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let now = sync_guard::unbiased_now_ms();
+    let _ = FIRST_FRAME_READY_MS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Returns the unbiased timestamp (`>= 1`) when `mark_ui_first_frame_ready()` first ran,
+/// or `0` if the first frame has not completed yet.
+#[inline]
+pub fn first_frame_ready_ms() -> u64 {
+    FIRST_FRAME_READY_MS.load(Ordering::Acquire)
+}
+
+/// Pure predicate returning `true` while the UI has not yet finished its first frame OR is still
+/// within `WATCHDOG_STARTUP_GRACE_MS` (20s) after first-frame completion.
+#[inline]
+pub fn is_in_startup_grace(first_frame_ready_ms: u64, now_ms: u64) -> bool {
+    first_frame_ready_ms == 0
+        || now_ms.saturating_sub(first_frame_ready_ms) < WATCHDOG_STARTUP_GRACE_MS
+}
+
 /// RAII guard pausing watchdog freeze detection while inside a modal OS loop (file picker,
 /// `TrackPopupMenu`, `MessageBoxW`, etc.). Decrements `UI_MODAL_DEPTH` via saturating CAS on drop.
 #[must_use = "hold ModalPauseGuard for the duration of the modal UI operation"]
@@ -340,9 +376,34 @@ pub fn is_modal_paused() -> bool {
         || UI_MODAL_MENU.load(Ordering::Acquire)
 }
 
-/// Pure testable hang-trigger predicate:
+/// Pure testable hang-trigger predicate with explicit `first_frame_ready_ms`:
 /// returns `false` when idle (`busy_since_ms == 0`), modal-paused, after an OS sleep/hibernate
-/// wall-clock jump (`wake_delta_wall_ms > 2500`), or when elapsed unbiased time is `< threshold_ms`.
+/// wall-clock jump (`wake_delta_wall_ms > 2500`), before first-frame ready or during the 20s
+/// startup grace window, or when elapsed unbiased time is `< threshold_ms`.
+#[inline]
+pub fn evaluate_hang_state_with_grace(
+    busy_since_ms: u64,
+    now_ms: u64,
+    first_frame_ready_ms: u64,
+    modal_paused: bool,
+    wake_delta_wall_ms: u64,
+    threshold_ms: u64,
+) -> bool {
+    if busy_since_ms == 0
+        || modal_paused
+        || wake_delta_wall_ms > WATCHDOG_SLEEP_JUMP_MS
+        || is_in_startup_grace(first_frame_ready_ms, now_ms)
+    {
+        return false;
+    }
+    now_ms.saturating_sub(busy_since_ms) >= threshold_ms
+}
+
+/// Hang-trigger predicate reading the global `FIRST_FRAME_READY_MS` startup gate:
+/// returns `false` when idle (`busy_since_ms == 0`), modal-paused, after an OS sleep/hibernate
+/// wall-clock jump (`wake_delta_wall_ms > 2500`), before `mark_ui_first_frame_ready()` or within
+/// `WATCHDOG_STARTUP_GRACE_MS` (20s) of first-frame completion, or when elapsed unbiased time is
+/// `< threshold_ms`.
 #[inline]
 pub fn evaluate_hang_state(
     busy_since_ms: u64,
@@ -351,10 +412,14 @@ pub fn evaluate_hang_state(
     wake_delta_wall_ms: u64,
     threshold_ms: u64,
 ) -> bool {
-    if busy_since_ms == 0 || modal_paused || wake_delta_wall_ms > WATCHDOG_SLEEP_JUMP_MS {
-        return false;
-    }
-    now_ms.saturating_sub(busy_since_ms) >= threshold_ms
+    evaluate_hang_state_with_grace(
+        busy_since_ms,
+        now_ms,
+        FIRST_FRAME_READY_MS.load(Ordering::Acquire),
+        modal_paused,
+        wake_delta_wall_ms,
+        threshold_ms,
+    )
 }
 
 /// Snapshot of captured UI thread instruction/stack pointers (best-effort on x86_64 Windows).
@@ -428,7 +493,7 @@ pub fn format_hang_report(
     out
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn format_hang_dialog_text(
     hung_ms: u64,
     stage: UiStage,
@@ -438,6 +503,7 @@ fn format_hang_dialog_text(
     log_path: Option<&std::path::Path>,
 ) -> String {
     let secs = (hung_ms as f64) / 1000.0;
+    let retry_secs = WATCHDOG_RETRY_COOLDOWN_MS / 1000;
     let action_line = if last_action.is_empty() {
         String::new()
     } else {
@@ -460,14 +526,14 @@ fn format_hang_dialog_text(
         .unwrap_or_else(|| "%APPDATA%\\AMLight\\logs\\hang_latest.log".to_string());
 
     format!(
-        "检测到 AM Light 主界面已无响应约 {secs:.1} 秒。\n\n\
+        "检测到 AM Light 主界面已连续无响应约 {secs:.1} 秒。\n\n\
          阻塞阶段：{stage}（消息 0x{last_msg:04X}）{action_line}\n\
          持锁诊断：\n{locks_summary}\n\n\
          完整诊断报告已写入：\n{path_str}\n\n\
          请选择处理方式：\n\
          • 中止 (Abort)：刷盘日志并立即安全退出\n\
-         • 重试 (Retry)：继续等待 10 秒\n\
-         • 忽略 (Ignore)：本次卡顿不再提示并打开日志目录"
+         • 重试 (Retry)：继续等待 {retry_secs} 秒后再检测\n\
+         • 忽略 (Ignore)：本次运行不再弹出诊断提示（仅后台静默记录）并打开日志目录"
     )
 }
 
@@ -476,7 +542,7 @@ fn confirm_window_hung(hwnd_raw: isize) -> bool {
     use std::ffi::c_void;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+        SendMessageTimeoutW, SMTO_BLOCK, SMTO_NORMAL, WM_NULL,
     };
 
     if hwnd_raw == 0 {
@@ -490,7 +556,7 @@ fn confirm_window_hung(hwnd_raw: isize) -> bool {
             WM_NULL,
             WPARAM(0),
             LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            SMTO_NORMAL | SMTO_BLOCK,
             WATCHDOG_PROBE_TIMEOUT_MS,
             Some(&mut probe_result),
         )
@@ -605,11 +671,285 @@ fn capture_ui_thread_context(_ui_tid: u32) -> Option<UiThreadContextSnapshot> {
     None
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HangDialogChoice {
     Abort,
     Retry,
     Ignore,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Responsive,
+    TimedOut,
+    SleepJump,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeDelayOutcome {
+    Completed,
+    SleepJump,
+    Shutdown,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoubleProbeOutcome {
+    ConfirmedHung,
+    Cleared,
+    SleepJump,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogTickAction {
+    None,
+    SilentStartupWarn {
+        elapsed_ms: u64,
+        first_frame_ready: bool,
+    },
+    RunDoubleProbe {
+        busy_since: u64,
+    },
+}
+
+#[derive(Debug, Default)]
+struct WatchdogLoopState {
+    session_ignore_popups: bool,
+    startup_warned_busy_since: u64,
+    silent_logged_busy_since: u64,
+    cooldown_until_ms: u64,
+}
+
+impl WatchdogLoopState {
+    fn evaluate_tick(
+        &mut self,
+        busy_since: u64,
+        now_ms: u64,
+        first_frame_ready_ms: u64,
+        modal_paused: bool,
+        wake_delta_wall_ms: u64,
+    ) -> WatchdogTickAction {
+        if busy_since == 0 {
+            self.startup_warned_busy_since = 0;
+            self.silent_logged_busy_since = 0;
+            return WatchdogTickAction::None;
+        }
+
+        if wake_delta_wall_ms > WATCHDOG_SLEEP_JUMP_MS {
+            self.record_sleep_jump(now_ms);
+            return WatchdogTickAction::None;
+        }
+
+        if modal_paused {
+            return WatchdogTickAction::None;
+        }
+
+        if is_in_startup_grace(first_frame_ready_ms, now_ms) {
+            let elapsed_ms = now_ms.saturating_sub(busy_since);
+            if elapsed_ms >= WATCHDOG_STARTUP_WARN_MS && self.startup_warned_busy_since != busy_since
+            {
+                self.startup_warned_busy_since = busy_since;
+                return WatchdogTickAction::SilentStartupWarn {
+                    elapsed_ms,
+                    first_frame_ready: first_frame_ready_ms != 0,
+                };
+            }
+            return WatchdogTickAction::None;
+        }
+
+        if now_ms < self.cooldown_until_ms {
+            return WatchdogTickAction::None;
+        }
+
+        if self.session_ignore_popups && self.silent_logged_busy_since == busy_since {
+            return WatchdogTickAction::None;
+        }
+
+        if !evaluate_hang_state_with_grace(
+            busy_since,
+            now_ms,
+            first_frame_ready_ms,
+            modal_paused,
+            wake_delta_wall_ms,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ) {
+            return WatchdogTickAction::None;
+        }
+
+        WatchdogTickAction::RunDoubleProbe { busy_since }
+    }
+
+    #[inline]
+    fn record_sleep_jump(&mut self, now_ms: u64) {
+        self.cooldown_until_ms = self
+            .cooldown_until_ms
+            .max(now_ms.saturating_add(WATCHDOG_HANG_THRESHOLD_MS));
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    #[inline]
+    fn should_show_popup(&self) -> bool {
+        !self.session_ignore_popups
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    #[inline]
+    fn record_silent_hang_logged(&mut self, busy_since: u64) {
+        self.silent_logged_busy_since = busy_since;
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn apply_dialog_choice(&mut self, choice: HangDialogChoice, busy_since: u64, now_ms: u64) {
+        match choice {
+            HangDialogChoice::Abort => {}
+            HangDialogChoice::Retry => {
+                self.cooldown_until_ms = self
+                    .cooldown_until_ms
+                    .max(now_ms.saturating_add(WATCHDOG_RETRY_COOLDOWN_MS));
+            }
+            HangDialogChoice::Ignore => {
+                self.session_ignore_popups = true;
+                self.silent_logged_busy_since = busy_since;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn confirm_double_probe<FProbe, FSleep, FBusy, FModal, FShutdown>(
+    busy_since: u64,
+    mut probe_hung: FProbe,
+    mut sleep_second_probe_delay: FSleep,
+    mut current_busy_since: FBusy,
+    mut is_modal: FModal,
+    mut is_shutdown: FShutdown,
+) -> DoubleProbeOutcome
+where
+    FProbe: FnMut() -> ProbeOutcome,
+    FSleep: FnMut() -> ProbeDelayOutcome,
+    FBusy: FnMut() -> u64,
+    FModal: FnMut() -> bool,
+    FShutdown: FnMut() -> bool,
+{
+    if busy_since == 0 {
+        return DoubleProbeOutcome::Cleared;
+    }
+
+    // Probe 1
+    match probe_hung() {
+        ProbeOutcome::Responsive => return DoubleProbeOutcome::Cleared,
+        ProbeOutcome::SleepJump => return DoubleProbeOutcome::SleepJump,
+        ProbeOutcome::TimedOut => {}
+    }
+    if is_shutdown() {
+        return DoubleProbeOutcome::Shutdown;
+    }
+    if is_modal() || current_busy_since() != busy_since {
+        return DoubleProbeOutcome::Cleared;
+    }
+
+    // Interruptible delay between Probe 1 and Probe 2
+    match sleep_second_probe_delay() {
+        ProbeDelayOutcome::Shutdown => return DoubleProbeOutcome::Shutdown,
+        ProbeDelayOutcome::SleepJump => return DoubleProbeOutcome::SleepJump,
+        ProbeDelayOutcome::Completed => {}
+    }
+    if is_shutdown() {
+        return DoubleProbeOutcome::Shutdown;
+    }
+    if is_modal() || current_busy_since() != busy_since {
+        return DoubleProbeOutcome::Cleared;
+    }
+
+    // Probe 2
+    match probe_hung() {
+        ProbeOutcome::Responsive => return DoubleProbeOutcome::Cleared,
+        ProbeOutcome::SleepJump => return DoubleProbeOutcome::SleepJump,
+        ProbeOutcome::TimedOut => {}
+    }
+    if is_shutdown() {
+        return DoubleProbeOutcome::Shutdown;
+    }
+    if is_modal() || current_busy_since() != busy_since {
+        return DoubleProbeOutcome::Cleared;
+    }
+
+    DoubleProbeOutcome::ConfirmedHung
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sleep_interruptible_ms(wake: &WatchdogWake, duration_ms: u64) -> ProbeDelayOutcome {
+    if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
+        return ProbeDelayOutcome::Shutdown;
+    }
+    let mono_before = Instant::now();
+    let wall_before = SystemTime::now();
+    let deadline = mono_before + Duration::from_millis(duration_ms);
+    {
+        let mut guard = wake
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if *guard || WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
+                return ProbeDelayOutcome::Shutdown;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, timeout_res) = wake
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if *guard || WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
+                return ProbeDelayOutcome::Shutdown;
+            }
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+    }
+    if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
+        return ProbeDelayOutcome::Shutdown;
+    }
+    let mono_delta_ms = mono_before.elapsed().as_millis() as u64;
+    let wall_delta_ms = wall_before
+        .elapsed()
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let delta_ms = mono_delta_ms.max(wall_delta_ms);
+    if delta_ms > duration_ms.saturating_add(WATCHDOG_SLEEP_JUMP_MS) {
+        ProbeDelayOutcome::SleepJump
+    } else {
+        ProbeDelayOutcome::Completed
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_window_hung_probe(hwnd_raw: isize) -> ProbeOutcome {
+    let mono_before = Instant::now();
+    let wall_before = SystemTime::now();
+    let timed_out = confirm_window_hung(hwnd_raw);
+    let mono_delta_ms = mono_before.elapsed().as_millis() as u64;
+    let wall_delta_ms = wall_before
+        .elapsed()
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let probe_delta_ms = mono_delta_ms.max(wall_delta_ms);
+    if probe_delta_ms > (WATCHDOG_PROBE_TIMEOUT_MS as u64).saturating_add(WATCHDOG_SLEEP_JUMP_MS) {
+        return ProbeOutcome::SleepJump;
+    }
+    if timed_out {
+        ProbeOutcome::TimedOut
+    } else {
+        ProbeOutcome::Responsive
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -661,8 +1001,7 @@ fn watchdog_loop(hwnd: isize, ui_tid: u32, exited: Arc<(Mutex<bool>, Condvar)>) 
     let _exit_guard = WatchdogExitGuard { exited };
     let wake = watchdog_wake();
     let poll_dur = Duration::from_millis(WATCHDOG_POLL_INTERVAL_MS);
-    let mut suppressed_busy_since: u64 = 0;
-    let mut cooldown_until_ms: u64 = 0;
+    let mut state = WatchdogLoopState::default();
 
     loop {
         if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
@@ -694,103 +1033,148 @@ fn watchdog_loop(hwnd: isize, ui_tid: u32, exited: Arc<(Mutex<bool>, Condvar)>) 
         let wake_delta_wall_ms = mono_delta_ms.max(wall_delta_ms);
 
         let busy_since = UI_BUSY_SINCE_MS.load(Ordering::Acquire);
-        if busy_since == 0 {
-            suppressed_busy_since = 0;
-            cooldown_until_ms = 0;
-            continue;
-        }
-
         let now_ms = sync_guard::unbiased_now_ms();
-        if wake_delta_wall_ms > WATCHDOG_SLEEP_JUMP_MS {
-            // OS sleep/hibernate or debugger pause detected: grant a fresh grace period.
-            cooldown_until_ms = now_ms.saturating_add(WATCHDOG_HANG_THRESHOLD_MS);
-            continue;
-        }
-
+        let first_frame_ms = FIRST_FRAME_READY_MS.load(Ordering::Acquire);
         let modal_paused = is_modal_paused();
-        if modal_paused {
-            continue;
-        }
-        if suppressed_busy_since == busy_since || now_ms < cooldown_until_ms {
-            continue;
-        }
 
-        if !evaluate_hang_state(
+        match state.evaluate_tick(
             busy_since,
             now_ms,
+            first_frame_ms,
             modal_paused,
             wake_delta_wall_ms,
-            WATCHDOG_HANG_THRESHOLD_MS,
         ) {
-            continue;
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            if !confirm_window_hung(hwnd) {
+            WatchdogTickAction::None => continue,
+            WatchdogTickAction::SilentStartupWarn {
+                elapsed_ms,
+                first_frame_ready,
+            } => {
+                let stage = current_ui_stage();
+                let last_msg = UI_LAST_MSG.load(Ordering::Acquire);
+                let action = last_ui_action();
+                let action_label = if action.is_empty() { "<none>" } else { action };
+                let phase = if first_frame_ready {
+                    "startup-grace"
+                } else {
+                    "pre-first-frame"
+                };
+                crate::logger::warn(
+                    "watchdog",
+                    &format!(
+                        "启动保护期主线程繁忙耗时较长（已静默抑制弹窗）: phase={} stage={} msg=0x{:04X} action={} elapsed={}ms",
+                        phase,
+                        stage.as_str(),
+                        last_msg,
+                        action_label,
+                        elapsed_ms
+                    ),
+                );
                 continue;
             }
-            if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
-                break;
-            }
-            if is_modal_paused() {
-                continue;
-            }
-            let current_busy = UI_BUSY_SINCE_MS.load(Ordering::Acquire);
-            if current_busy == 0 || current_busy != busy_since {
-                continue;
-            }
+            WatchdogTickAction::RunDoubleProbe { busy_since } => {
+                #[cfg(target_os = "windows")]
+                {
+                    let outcome = confirm_double_probe(
+                        busy_since,
+                        || run_window_hung_probe(hwnd),
+                        || sleep_interruptible_ms(wake, WATCHDOG_SECOND_PROBE_DELAY_MS),
+                        || UI_BUSY_SINCE_MS.load(Ordering::Acquire),
+                        is_modal_paused,
+                        || WATCHDOG_SHUTDOWN.load(Ordering::Acquire),
+                    );
+                    match outcome {
+                        DoubleProbeOutcome::Shutdown => break,
+                        DoubleProbeOutcome::Cleared => continue,
+                        DoubleProbeOutcome::SleepJump => {
+                            state.record_sleep_jump(sync_guard::unbiased_now_ms());
+                            continue;
+                        }
+                        DoubleProbeOutcome::ConfirmedHung => {}
+                    }
 
-            let stage = current_ui_stage();
-            let last_msg = UI_LAST_MSG.load(Ordering::Acquire);
-            let last_action = last_ui_action();
-            let held_locks = sync_guard::snapshot_held_locks();
-            let total_hung_ms = sync_guard::unbiased_now_ms().saturating_sub(busy_since);
-            let ui_ctx = capture_ui_thread_context(ui_tid);
+                    let stage = current_ui_stage();
+                    let last_msg = UI_LAST_MSG.load(Ordering::Acquire);
+                    let last_action = last_ui_action();
+                    let held_locks = sync_guard::snapshot_held_locks();
+                    let total_hung_ms = sync_guard::unbiased_now_ms().saturating_sub(busy_since);
+                    let ui_ctx = capture_ui_thread_context(ui_tid);
 
-            let report = format_hang_report(
-                ui_tid,
-                total_hung_ms,
-                stage,
-                last_msg,
-                last_action,
-                &held_locks,
-                ui_ctx.as_ref(),
-            );
-            let log_path = crate::logger::write_hang_report(&report);
+                    let report = format_hang_report(
+                        ui_tid,
+                        total_hung_ms,
+                        stage,
+                        last_msg,
+                        last_action,
+                        &held_locks,
+                        ui_ctx.as_ref(),
+                    );
+                    let log_path = crate::logger::write_hang_report(&report);
 
-            let choice = show_hang_dialog(
-                total_hung_ms,
-                stage,
-                last_msg,
-                last_action,
-                &held_locks,
-                log_path.as_deref(),
-            );
-            if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
-                break;
-            }
-            match choice {
-                HangDialogChoice::Abort => {
-                    crate::logger::try_flush_nonblocking(true);
-                    unsafe {
-                        windows::Win32::System::Threading::ExitProcess(WATCHDOG_ABORT_EXIT_CODE);
+                    if !state.should_show_popup() {
+                        state.record_silent_hang_logged(busy_since);
+                        let action_label = if last_action.is_empty() {
+                            "<none>"
+                        } else {
+                            last_action
+                        };
+                        let path_desc = log_path
+                            .as_deref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "<unavailable>".to_string());
+                        crate::logger::warn(
+                            "watchdog",
+                            &format!(
+                                "检测到主界面无响应（用户已选择本次运行忽略弹窗，仅静默写入诊断报告）: stage={} msg=0x{:04X} action={} elapsed={}ms report={}",
+                                stage.as_str(),
+                                last_msg,
+                                action_label,
+                                total_hung_ms,
+                                path_desc
+                            ),
+                        );
+                        continue;
+                    }
+
+                    if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if is_modal_paused() || UI_BUSY_SINCE_MS.load(Ordering::Acquire) != busy_since {
+                        continue;
+                    }
+
+                    let choice = show_hang_dialog(
+                        total_hung_ms,
+                        stage,
+                        last_msg,
+                        last_action,
+                        &held_locks,
+                        log_path.as_deref(),
+                    );
+                    if WATCHDOG_SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    state.apply_dialog_choice(choice, busy_since, sync_guard::unbiased_now_ms());
+                    match choice {
+                        HangDialogChoice::Abort => {
+                            crate::logger::try_flush_nonblocking(true);
+                            unsafe {
+                                windows::Win32::System::Threading::ExitProcess(
+                                    WATCHDOG_ABORT_EXIT_CODE,
+                                );
+                            }
+                        }
+                        HangDialogChoice::Retry => {}
+                        HangDialogChoice::Ignore => {
+                            let _ = crate::logger::open_logs_folder();
+                        }
                     }
                 }
-                HangDialogChoice::Retry => {
-                    cooldown_until_ms =
-                        sync_guard::unbiased_now_ms().saturating_add(WATCHDOG_RETRY_COOLDOWN_MS);
-                }
-                HangDialogChoice::Ignore => {
-                    suppressed_busy_since = busy_since;
-                    let _ = crate::logger::open_logs_folder();
+
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = (hwnd, ui_tid, busy_since);
                 }
             }
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (hwnd, ui_tid);
         }
     }
 }
@@ -811,6 +1195,7 @@ pub fn start_ui_watchdog(hwnd: isize, ui_tid: u32) {
         return;
     }
 
+    FIRST_FRAME_READY_MS.store(0, Ordering::Release);
     WATCHDOG_SHUTDOWN.store(false, Ordering::Release);
     {
         let mut stop_flag = watchdog_wake()
@@ -840,6 +1225,7 @@ pub fn start_ui_watchdog(hwnd: isize, ui_tid: u32) {
 /// `WM_DESTROY` never deadlocks against `MessageBoxW` or `SendMessageTimeoutW`.
 pub fn stop_ui_watchdog() {
     WATCHDOG_SHUTDOWN.store(true, Ordering::Release);
+    FIRST_FRAME_READY_MS.store(0, Ordering::Release);
     UI_BUSY_SINCE_MS.store(0, Ordering::Release);
     UI_STAGE.store(UiStage::Idle as u32, Ordering::Release);
     UI_BUSY_DEPTH.store(0, Ordering::Release);
@@ -890,28 +1276,485 @@ mod tests {
         UI_MODAL_DEPTH.store(0, Ordering::Release);
         UI_MODAL_SIZEMOVE.store(false, Ordering::Release);
         UI_MODAL_MENU.store(false, Ordering::Release);
+        FIRST_FRAME_READY_MS.store(0, Ordering::Release);
+        WATCHDOG_SHUTDOWN.store(false, Ordering::Release);
         record_ui_action("");
     }
 
     #[test]
-    fn evaluate_hang_state_enforces_idle_modal_sleep_and_threshold_guards() {
+    fn watchdog_timing_constants_match_hardened_thresholds() {
+        assert_eq!(WATCHDOG_STARTUP_GRACE_MS, 20_000);
+        assert_eq!(WATCHDOG_STARTUP_WARN_MS, 4_000);
+        assert_eq!(WATCHDOG_HANG_THRESHOLD_MS, 15_000);
+        assert_eq!(WATCHDOG_PROBE_TIMEOUT_MS, 3_000);
+        assert_eq!(WATCHDOG_SECOND_PROBE_DELAY_MS, 2_000);
+        assert_eq!(WATCHDOG_RETRY_COOLDOWN_MS, 60_000);
+    }
+
+    #[test]
+    fn evaluate_hang_state_blocks_before_first_frame_and_during_startup_grace() {
+        reset_watchdog_globals_for_test();
+        assert_eq!(first_frame_ready_ms(), 0);
+        assert!(is_in_startup_grace(0, 1_000_000));
+
+        // Before `mark_ui_first_frame_ready()`, even a huge busy span must NEVER trigger.
+        assert!(!evaluate_hang_state(
+            1_000,
+            1_000_000,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+
+        // First call records timestamp once; subsequent calls are idempotent.
+        mark_ui_first_frame_ready();
+        let t0 = first_frame_ready_ms();
+        assert!(t0 >= 1);
+        std::thread::sleep(Duration::from_millis(5));
+        mark_ui_first_frame_ready();
+        assert_eq!(
+            first_frame_ready_ms(),
+            t0,
+            "mark_ui_first_frame_ready must record FIRST_FRAME_READY_MS only once"
+        );
+
+        // During the 20s startup grace window, even >= 15s busy must NEVER trigger popup.
+        assert!(is_in_startup_grace(t0, t0 + WATCHDOG_STARTUP_GRACE_MS - 1));
+        assert!(!evaluate_hang_state(
+            t0,
+            t0 + WATCHDOG_STARTUP_GRACE_MS - 1,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+
+        // Once 20s startup grace has elapsed, below 15s busy still does NOT trigger...
+        assert!(!is_in_startup_grace(t0, t0 + WATCHDOG_STARTUP_GRACE_MS));
+        assert!(!evaluate_hang_state(
+            t0 + 5_001,
+            t0 + WATCHDOG_STARTUP_GRACE_MS,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+        // ...and at/above 15s busy triggers cleanly.
+        assert!(evaluate_hang_state(
+            t0 + 5_000,
+            t0 + WATCHDOG_STARTUP_GRACE_MS,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+
+        // `start_ui_watchdog` and `stop_ui_watchdog` both reset `FIRST_FRAME_READY_MS`.
+        start_ui_watchdog(1, sync_guard::current_tid());
+        assert_eq!(
+            first_frame_ready_ms(),
+            0,
+            "start_ui_watchdog must reset FIRST_FRAME_READY_MS"
+        );
+        mark_ui_first_frame_ready();
+        assert!(first_frame_ready_ms() >= 1);
+        stop_ui_watchdog();
+        assert_eq!(
+            first_frame_ready_ms(),
+            0,
+            "stop_ui_watchdog must reset FIRST_FRAME_READY_MS"
+        );
+    }
+
+    #[test]
+    fn evaluate_hang_state_enforces_idle_modal_sleep_and_15s_threshold_guards() {
+        reset_watchdog_globals_for_test();
+        let ready = 1_000;
+        let past_grace_now = ready + WATCHDOG_STARTUP_GRACE_MS + 30_000; // 51_000
+
         // Idle (`busy_since == 0`) must NEVER trigger.
-        assert!(!evaluate_hang_state(0, 100_000, false, 1000, 3500));
+        assert!(!evaluate_hang_state_with_grace(
+            0,
+            past_grace_now,
+            ready,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
 
         // Modal-paused (sizemove/menu/dialog) must NEVER trigger.
-        assert!(!evaluate_hang_state(1000, 50_000, true, 1000, 3500));
+        assert!(!evaluate_hang_state_with_grace(
+            ready,
+            past_grace_now,
+            ready,
+            true,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
 
         // Sleep/hibernate wall-clock jump (> 2500ms) must NEVER trigger.
-        assert!(!evaluate_hang_state(1000, 50_000, false, 2501, 3500));
-        assert!(!evaluate_hang_state(1000, 50_000, false, 60_000, 3500));
+        assert!(!evaluate_hang_state_with_grace(
+            ready,
+            past_grace_now,
+            ready,
+            false,
+            2_501,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+        assert!(!evaluate_hang_state_with_grace(
+            ready,
+            past_grace_now,
+            ready,
+            false,
+            60_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
 
-        // Below threshold must NOT trigger; at/above threshold MUST trigger.
-        assert!(!evaluate_hang_state(1000, 4499, false, 1000, 3500));
-        assert!(evaluate_hang_state(1000, 4500, false, 1000, 3500));
-        assert!(evaluate_hang_state(1000, 6000, false, 2500, 3500));
+        // Below 15_000ms steady-state threshold must NOT trigger; at/above 15_000ms MUST trigger.
+        assert!(!evaluate_hang_state_with_grace(
+            past_grace_now - 14_999,
+            past_grace_now,
+            ready,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+        assert!(evaluate_hang_state_with_grace(
+            past_grace_now - 15_000,
+            past_grace_now,
+            ready,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+        assert!(evaluate_hang_state_with_grace(
+            past_grace_now - 20_000,
+            past_grace_now,
+            ready,
+            false,
+            2_500,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
 
         // Clock inversion safety (`now < busy_since`).
-        assert!(!evaluate_hang_state(5000, 4000, false, 1000, 3500));
+        assert!(!evaluate_hang_state_with_grace(
+            past_grace_now + 5_000,
+            past_grace_now,
+            ready,
+            false,
+            1_000,
+            WATCHDOG_HANG_THRESHOLD_MS,
+        ));
+    }
+
+    #[test]
+    fn startup_grace_logs_silent_warn_at_most_once_per_span_and_never_probes() {
+        let mut state = WatchdogLoopState::default();
+
+        // Pre-first-frame: below 4_000ms -> None; at >= 4_000ms -> SilentStartupWarn once.
+        assert_eq!(
+            state.evaluate_tick(1_000, 4_999, 0, false, 1_000),
+            WatchdogTickAction::None
+        );
+        assert_eq!(
+            state.evaluate_tick(1_000, 5_000, 0, false, 1_000),
+            WatchdogTickAction::SilentStartupWarn {
+                elapsed_ms: 4_000,
+                first_frame_ready: false,
+            }
+        );
+        // Same busy span staying busy for 30s pre-first-frame must NOT warn again or probe.
+        assert_eq!(
+            state.evaluate_tick(1_000, 31_000, 0, false, 1_000),
+            WatchdogTickAction::None
+        );
+
+        // Busy clears, then first frame completes at t=35_000; new span inside 20s grace warns once.
+        assert_eq!(
+            state.evaluate_tick(0, 35_000, 35_000, false, 1_000),
+            WatchdogTickAction::None
+        );
+        assert_eq!(
+            state.evaluate_tick(36_000, 40_000, 35_000, false, 1_000),
+            WatchdogTickAction::SilentStartupWarn {
+                elapsed_ms: 4_000,
+                first_frame_ready: true,
+            }
+        );
+        // Still inside 20s startup grace at 54_999 (elapsed 18_999ms > 15s) -> still None!
+        assert_eq!(
+            state.evaluate_tick(36_000, 54_999, 35_000, false, 1_000),
+            WatchdogTickAction::None
+        );
+        // At t=55_000 (grace ended, elapsed 19_000ms >= 15s) -> RunDoubleProbe!
+        assert_eq!(
+            state.evaluate_tick(36_000, 55_000, 35_000, false, 1_000),
+            WatchdogTickAction::RunDoubleProbe { busy_since: 36_000 }
+        );
+    }
+
+    #[test]
+    fn double_probe_rejects_single_probe_recovery_changed_span_modal_and_sleep_jump() {
+        // 1. Probe 1 responds -> Cleared immediately without sleeping or running Probe 2.
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                ProbeOutcome::Responsive
+            },
+            || {
+                sleeps += 1;
+                ProbeDelayOutcome::Completed
+            },
+            || 10_000,
+            || false,
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::Cleared);
+        assert_eq!(probes, 1);
+        assert_eq!(sleeps, 0);
+
+        // 2. Single-probe recovery: Probe 1 times out, Probe 2 responds -> Cleared.
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                if probes == 1 {
+                    ProbeOutcome::TimedOut
+                } else {
+                    ProbeOutcome::Responsive
+                }
+            },
+            || {
+                sleeps += 1;
+                ProbeDelayOutcome::Completed
+            },
+            || 10_000,
+            || false,
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::Cleared);
+        assert_eq!(probes, 2);
+        assert_eq!(sleeps, 1);
+
+        // 3. `busy_since` changes between Probe 1 and Probe 2 -> Cleared before Probe 2 runs.
+        let mut probes = 0u32;
+        let busy = AtomicU64::new(10_000);
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                ProbeOutcome::TimedOut
+            },
+            || {
+                // UI completed the old span and started a new one during the 2s delay.
+                busy.store(15_000, Ordering::Release);
+                ProbeDelayOutcome::Completed
+            },
+            || busy.load(Ordering::Acquire),
+            || false,
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::Cleared);
+        assert_eq!(probes, 1);
+
+        // 4. `busy_since` changes right after Probe 2 -> Cleared.
+        let mut probes = 0u32;
+        let busy = AtomicU64::new(10_000);
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                if probes == 2 {
+                    busy.store(0, Ordering::Release);
+                }
+                ProbeOutcome::TimedOut
+            },
+            || ProbeDelayOutcome::Completed,
+            || busy.load(Ordering::Acquire),
+            || false,
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::Cleared);
+        assert_eq!(probes, 2);
+
+        // 5. Modal pause entered during inter-probe delay -> Cleared before Probe 2 runs.
+        let mut probes = 0u32;
+        let modal = AtomicBool::new(false);
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                ProbeOutcome::TimedOut
+            },
+            || {
+                modal.store(true, Ordering::Release);
+                ProbeDelayOutcome::Completed
+            },
+            || 10_000,
+            || modal.load(Ordering::Acquire),
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::Cleared);
+        assert_eq!(probes, 1);
+
+        // 6. OS sleep-jump during inter-probe delay -> SleepJump before Probe 2 runs.
+        let mut probes = 0u32;
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                ProbeOutcome::TimedOut
+            },
+            || ProbeDelayOutcome::SleepJump,
+            || 10_000,
+            || false,
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::SleepJump);
+        assert_eq!(probes, 1);
+
+        // 7. Confirmed 2-probe hang on the exact same `busy_since` span -> ConfirmedHung.
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let out = confirm_double_probe(
+            10_000,
+            || {
+                probes += 1;
+                ProbeOutcome::TimedOut
+            },
+            || {
+                sleeps += 1;
+                ProbeDelayOutcome::Completed
+            },
+            || 10_000,
+            || false,
+            || false,
+        );
+        assert_eq!(out, DoubleProbeOutcome::ConfirmedHung);
+        assert_eq!(probes, 2);
+        assert_eq!(sleeps, 1);
+    }
+
+    #[test]
+    fn retry_enforces_60s_cooldown_and_ignore_suppresses_session_popups() {
+        let mut state = WatchdogLoopState::default();
+        let ready = 1_000;
+        let busy1 = 30_000;
+        let t_hang = 45_000; // elapsed = 15_000ms, past 20s startup grace (21_000)
+
+        // Confirmed hang triggers popup initially.
+        assert_eq!(
+            state.evaluate_tick(busy1, t_hang, ready, false, 1_000),
+            WatchdogTickAction::RunDoubleProbe { busy_since: busy1 }
+        );
+        assert!(state.should_show_popup());
+
+        // User clicks Retry (IDRETRY) at t = 53_000 -> enforces 60s cooldown until 113_000.
+        let t_retry = 53_000;
+        state.apply_dialog_choice(HangDialogChoice::Retry, busy1, t_retry);
+        assert!(state.should_show_popup());
+        assert_eq!(
+            state.evaluate_tick(busy1, t_retry + 59_999, ready, false, 1_000),
+            WatchdogTickAction::None
+        );
+        // Even if UI recovers briefly and starts another slow span within the 60s cooldown,
+        // the 60s cooldown still prevents immediate re-popup.
+        assert_eq!(
+            state.evaluate_tick(0, t_retry + 10_000, ready, false, 1_000),
+            WatchdogTickAction::None
+        );
+        assert_eq!(
+            state.evaluate_tick(t_retry + 15_000, t_retry + 59_999, ready, false, 1_000),
+            WatchdogTickAction::None
+        );
+        // At exact 60s cooldown boundary (t_retry + 60_000), triggers cleanly again.
+        assert_eq!(
+            state.evaluate_tick(
+                t_retry + 15_000,
+                t_retry + WATCHDOG_RETRY_COOLDOWN_MS,
+                ready,
+                false,
+                1_000,
+            ),
+            WatchdogTickAction::RunDoubleProbe {
+                busy_since: t_retry + 15_000
+            }
+        );
+
+        // User clicks Ignore (IDIGNORE) -> suppresses ALL further popups for remainder of session!
+        let busy2 = t_retry + 15_000;
+        state.apply_dialog_choice(HangDialogChoice::Ignore, busy2, t_retry + 68_000);
+        assert!(!state.should_show_popup());
+
+        // Same span does not re-probe or spam silent logs.
+        assert_eq!(
+            state.evaluate_tick(busy2, t_retry + 90_000, ready, false, 1_000),
+            WatchdogTickAction::None
+        );
+
+        // UI recovers and later hits a brand-new hang in the same session:
+        // watchdog STILL runs double-probe to log silently, while `should_show_popup()` stays false!
+        assert_eq!(
+            state.evaluate_tick(0, t_retry + 100_000, ready, false, 1_000),
+            WatchdogTickAction::None
+        );
+        let busy3 = t_retry + 110_000;
+        assert_eq!(
+            state.evaluate_tick(busy3, busy3 + 15_000, ready, false, 1_000),
+            WatchdogTickAction::RunDoubleProbe { busy_since: busy3 }
+        );
+        assert!(
+            !state.should_show_popup(),
+            "IDIGNORE must suppress all further diagnostic popups for the rest of the session"
+        );
+        state.record_silent_hang_logged(busy3);
+        assert_eq!(
+            state.evaluate_tick(busy3, busy3 + 25_000, ready, false, 1_000),
+            WatchdogTickAction::None
+        );
+    }
+
+    #[test]
+    fn sleep_interruptible_wakes_immediately_on_shutdown() {
+        reset_watchdog_globals_for_test();
+        let wake = WatchdogWake {
+            lock: Mutex::new(false),
+            cvar: Condvar::new(),
+        };
+        let wake = Arc::new(wake);
+        let wake_bg = Arc::clone(&wake);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            WATCHDOG_SHUTDOWN.store(true, Ordering::Release);
+            let mut g = wake_bg
+                .lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *g = true;
+            wake_bg.cvar.notify_all();
+        });
+
+        let t0 = Instant::now();
+        let out = sleep_interruptible_ms(&wake, WATCHDOG_SECOND_PROBE_DELAY_MS);
+        let elapsed = t0.elapsed();
+        let _ = stopper.join();
+        reset_watchdog_globals_for_test();
+
+        assert_eq!(out, ProbeDelayOutcome::Shutdown);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "inter-probe delay must wake promptly on shutdown, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn hang_dialog_text_reflects_60s_retry_and_session_ignore() {
+        let text = format_hang_dialog_text(23_000, UiStage::Render, 0x000F, "RenderFrame", &[], None);
+        assert!(text.contains("60 秒"));
+        assert!(!text.contains("10 秒"));
+        assert!(text.contains("本次运行不再弹出"));
     }
 
     #[test]

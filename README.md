@@ -71,19 +71,24 @@
 
 ## 核心特性
 
-### v0.2.17 界面无响应诊断、切歌超时保护与卡顿修复
+### v0.3.0 多平台曲库升级、常驻本地音乐、QQ 扫码登录与播控同步修复
 
 #### 新增内容
-- 新增界面无响应诊断与报错弹窗，异常卡顿时自动保存卡死日志并支持重试或退出
-- 新增播放控制与切歌超时保护，超时自动恢复界面并显示错误提示
-- 启动时检测到上次异常崩溃或卡死日志，自动弹出横幅提醒查看
+- 升级网易云、QQ 音乐、B 站音频与 Spotify 的主页、听歌记录、详情与歌词能力
+- 新增全音乐源侧边栏常驻「本地音乐」入口，支持启动自动识别歌词库与目录实时更新
+- 支持读取本地音频内嵌歌词、外置歌词库及 GBK 编码歌词文件
+- 新增 QQ 音乐扫码登录（支持 QQ 扫码与微信扫码）
+- 歌词设置与菜单新增「繁体歌词自动隐藏翻译」开关（默认开启，支持单曲临时展开）
 
 #### Bug 修复
-- 修复未播放歌曲时点击下一首或上一首，随后点歌导致程序卡死的问题
-- 修复未播放或到达队列边界时点击切歌，播放按钮持续转圈加载的问题
-- 修复系统文件选择框、打开外部链接及本地/NAS 离线文件导致的界面假死
-- 修复多播放后端切换、空间音频与动态封面释放及系统媒体控制偶发卡顿
-- 修复关闭程序时后台引擎清理耗时过长导致退出卡住的问题
+- 修复拖动进度条或点击上一首/下一首时偶发无声的问题
+- 修复暂停并恢复播放后，进度条与歌词出现延时或偏快的问题
+- 修复设置 QQ 音乐 Cookie 后部分直链曲目仍提示无版权的问题，并细化失败原因提示
+- 修复点击艺人主页过渡动画结束瞬间由方形回弹为圆形的问题
+
+#### 其他改动
+- 优化界面无响应诊断触发时机与冷却策略，减少应用启动阶段误报弹窗
+- 优化歌词页流光背景渲染精度并加入抖动处理，改善暗部渐变色彩断层
 
 > **实验性 / 不推荐功能说明**：**「多源上传至 Apple Music 资料库 / 虚拟歌单」** 当前仍处于测试阶段（实验性），可能存在 Bug、限流或状态不同步；**「Spotify」** 后端已升级为纯 Rust Pathfinder/spclient 曲库 + 轻量 Widevine 音频引擎；**「Apple Music 网页版」** 因音质上限为 AAC 256kbps 且依赖本机 Edge 进程，标注为 **不推荐**，建议优先使用 **Apple Music 原生** 后端。欢迎提交 Issue 或加入 QQ 交流群 `1124966703` 反馈。
 
@@ -158,8 +163,8 @@
 
 ### 第二步：下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.2.17-x64.exe`）并运行安装。
-   - 静默安装：`AM-Light-Setup-v0.2.17-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.3.0-x64.exe`）并运行安装。
+   - 静默安装：`AM-Light-Setup-v0.3.0-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - 卸载方式：通过 Windows「已安装的应用」或安装目录下的 `Uninstall-AM-Light.exe` 卸载。
 2. 启动 AM Light，在 **「设置」** 中可随时切换播放后端与界面语言。
 
@@ -167,7 +172,7 @@
 
 - **Apple Music**：在浏览器登录 https://music.apple.com，从开发者工具复制 `media-user-token`（或完整 Cookie），在 **「设置 -> Apple Music 账号与地区」** 点击 **「粘贴保存」** 并 **「验证」**；若使用「Apple Music 网页版（不推荐）」后端，登录后可一键 **「同步网页 Token」**。
 - **网易云音乐**：在 **「设置 -> 网易云音乐账号与音质」** 点击 **「扫码登录」**，使用手机 App 扫码即可同步歌单、每日推荐与 VIP 音质。
-- **QQ 音乐**：在 **「设置 -> QQ 音乐账号与音质」** 粘贴浏览器 Cookie（含 `uin` 与 `qm_keyst`）即可同步个人歌单与高音质。
+- **QQ 音乐**：在 **「设置 -> QQ 音乐账号与音质」** 使用 **QQ / 微信扫码登录**，或粘贴浏览器完整请求头 Cookie（含 `uin` 与 `qm_keyst`）同步个人歌单与高音质。
 - **隐私说明**：所有账号凭据、Token 与本地缓存**仅保存在您本机用户目录**，本仓库与发行安装包中不包含任何个人会话或凭据。
 
 ---
@@ -191,7 +196,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # 构建主程序（Release）
 cargo build --release --bin AM-Light
 
-# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.2.17-x64.exe）
+# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.3.0-x64.exe）
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```

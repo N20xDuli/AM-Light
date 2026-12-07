@@ -1,0 +1,2376 @@
+#![cfg(target_os = "windows")]
+
+//! Native Direct3D 11 HLSL Liquid Glass optical rendering engine.
+//!
+//! Combines:
+//! - WebGL Apple Liquid Glass V2 optical model (`Oliverrr2424/webgl-apple-liquid-glass`):
+//!   exact rounded-box / capsule / circle SDF, unbiased `softMax` continuous interior ridge normals
+//!   (eliminating 45-degree corner creases), 6th-order superellipse optical field, one-sided exit
+//!   edge-capture profile (single optical fold without contour kink), Snell-style bezel refraction,
+//!   13-tap dual-filter mip pyramid for variable pre-blur + footprint-aware mip LOD, Beer-Lambert
+//!   optical absorption, real-backdrop adaptive rim reflection, internal echo, per-pixel adaptive
+//!   contrast interface hairline, and interactive liquid press-squash deformation.
+//! - Cocos Shader Liquid Glass optical cues (`forum.cocos.org/t/topic/171941`):
+//!   Snell-Descartes displacement-aligned RGB chromatic dispersion (zero-cost skip when disabled)
+//!   and strictly vertical top/bottom contour specular arcs (top key + symmetric bottom bounce,
+//!   tapering cleanly to quiet sides).
+//! - High-precision 32-bit float HLSL + zero-mean IGN Triangular-PDF (TPDF) spatial dither pass
+//!   for zero-banding sidebars, album-click expanding color backdrops, solid custom backgrounds,
+//!   and airy rounded-rect cover shadows on standard 6-bit+FRC / 8-bit monitors.
+//!
+//! All D3D11 commands execute inside an isolated `ID3DDeviceContextState` (`SwapDeviceContextState`)
+//! so Direct2D 1.1's cached D3D11 pipeline state is never clobbered.
+
+use crate::theme::{Color, RectF};
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_SRV_DIMENSION_TEXTURE2D,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
+    ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, ID3DDeviceContextState, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BOX,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+/// User-selectable Liquid Glass optical preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiquidGlassStyle {
+    /// Apple HIG two-variant automatic selection: Clear optics for floating bars/buttons/lyrics
+    /// over visually rich media; Regular frosted optics for text-heavy popovers, menus, and modals.
+    Auto,
+    /// Clear optical lens across floating surfaces (minimal frost, vivid edge capture & dispersion).
+    Clear,
+    /// Softer frosted scattering with elevated legibility veil across surfaces.
+    Frosted,
+}
+
+impl Default for LiquidGlassStyle {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl LiquidGlassStyle {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Clear => 1,
+            Self::Frosted => 2,
+        }
+    }
+}
+
+/// Global user-tunable optical parameters passed from `AppSettings` into `D2DRenderer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidGlassTuning {
+    pub style: LiquidGlassStyle,
+    /// Refraction & edge-capture strength multiplier (`0.0..=1.8`, default `1.0`).
+    pub refraction_strength: f32,
+    /// RGB chromatic dispersion multiplier (`0.0..=2.0`, default `1.0`).
+    pub dispersion_strength: f32,
+}
+
+impl Default for LiquidGlassTuning {
+    fn default() -> Self {
+        Self {
+            style: LiquidGlassStyle::Auto,
+            refraction_strength: 1.0,
+            dispersion_strength: 1.0,
+        }
+    }
+}
+
+impl LiquidGlassTuning {
+    pub fn clamped(self) -> Self {
+        Self {
+            style: self.style,
+            refraction_strength: if self.refraction_strength.is_finite() {
+                self.refraction_strength.clamp(0.0, 1.8)
+            } else {
+                1.0
+            },
+            dispersion_strength: if self.dispersion_strength.is_finite() {
+                self.dispersion_strength.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+/// Which cached backdrop mip pyramid backs a glass draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassBackdropSlot {
+    TopStrip,
+    BottomStrip,
+    FullWindow,
+    LocalRegion,
+    SolidColor,
+}
+
+/// Per-surface parameters submitted to `LiquidGlassGpu::render_surface`.
+#[derive(Clone, Copy, Debug)]
+pub struct GlassSurfaceParams {
+    /// Target shape bounding box in physical pixels (`96 DPI` window space).
+    pub rect_px: RectF,
+    /// Corner radius in physical pixels.
+    pub radius_px: f32,
+    /// Device pixel ratio (`>= 1.0`).
+    pub dpr: f32,
+    /// Caller's requested blur hint in DIPs (used to differentiate clear vs text-heavy surfaces).
+    pub sigma_dip: f32,
+    /// Component tint color (`a` conveys clear vs regular density, e.g. `0.20` pill vs `0.56` menu).
+    pub tint: Color,
+    /// Rim intensity multiplier (`~1.0` default).
+    pub rim_mul: f32,
+    /// Active performance/degradation refraction blend (`0.0..=1.0`).
+    pub refraction_blend: f32,
+    /// Interactive hover state (`0.0..=1.0`).
+    pub hover_t: f32,
+    /// Interactive press state (`0.0..=1.0`), drives liquid lens squash deformation.
+    pub press_t: f32,
+    /// Pointer caustic position in physical pixels (window space).
+    pub caustic_px: (f32, f32),
+    /// Caustic glow strength (`0.0..=1.0`).
+    pub caustic_strength: f32,
+    /// Exterior shadow intensities & vertical offset in DIPs.
+    pub shadow_close_a: f32,
+    pub shadow_far_a: f32,
+    pub shadow_dy_dip: f32,
+    /// Whether this is a floating circular/pill button (vs larger bar/popover/modal).
+    pub is_button: bool,
+    /// Whether the button is a solid white prominent CTA (`GlassBtnVariant::ProminentLight`).
+    pub is_prominent_light: bool,
+    /// Optional solid-color backdrop (skips texture fetch while preserving full specular/rim/shadow).
+    pub solid_bg: Option<Color>,
+    /// Optional extra blur/frost bloom during spring open/close animations (`0.0..=1.5`, default `0.0`).
+    pub blur_boost: f32,
+    /// User optical tuning (style preset, refraction strength, dispersion strength).
+    pub tuning: LiquidGlassTuning,
+}
+
+/// Which cached zero-banding GPU dithered ambient surface slot to render into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DitherSurfaceSlot {
+    Sidebar,
+    AmbientExpand,
+    CoverShadow,
+}
+
+/// Parameters for the 32-bit float HLSL + zero-mean IGN TPDF dithered ambient/sidebar/expand shader.
+#[derive(Clone, Copy, Debug)]
+pub struct DitherAmbientParams {
+    pub width_px: u32,
+    pub height_px: u32,
+    /// `0` = sidebar/ambient gradient + Gaussian orbs, `1` = album-click expanding color wash,
+    /// `2` = soft dithered rounded-rect elevation shadow.
+    pub mode: u32,
+    pub dpr: f32,
+    pub base_top: Color,
+    pub base_bot: Color,
+    /// Up to 4 Gaussian radial glow orbs: `(cx_px, cy_px, rx_px, ry_px)` and `Color` (`a` = peak alpha).
+    pub orb_pos_rad: [[f32; 4]; 4],
+    pub orb_col: [Color; 4],
+    pub top_sheen_h_px: f32,
+    pub top_sheen_alpha: f32,
+    /// Spatial TPDF dither amplitude in 8-bit LSB units (e.g. `1.20` -> `[-1.20/255, +1.20/255]`).
+    pub dither_amp_lsb: f32,
+    pub global_alpha: f32,
+    /// Origin cover center & half-size in local surface pixels (for mode 1 & mode 2).
+    pub origin_geom_px: [f32; 4],
+    /// Mode 1: `[expand_t, radius_px, spread_px, vertical_fade]`;
+    /// Mode 2: `[0.0, radius_px, spread_px, 0.0]`.
+    pub expand_params: [f32; 4],
+}
+
+/// Result of rendering a Liquid Glass tile into the shared DXGI/D2D atlas.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderedGlassTile {
+    /// Source rectangle inside the atlas texture in physical pixels.
+    pub src_px: RectF,
+    /// Destination rectangle on the window render target in physical pixels (includes shadow pad).
+    pub dst_px: RectF,
+}
+
+/// Error returned when the tile atlas has no space remaining in the current unflushed D2D batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassRenderError {
+    AtlasFull,
+    Unavailable,
+}
+
+// ============================================================================
+// HLSL Shaders (SM 4.0: compatible with D3D 10.0..11.1 HW and WARP)
+// ============================================================================
+
+const HLSL_VS_FULLSCREEN: &str = r#"
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+"#;
+
+/// 13-tap Dual-Filter Downsample (`FS_DOWN` from webgl-apple-liquid-glass) with sRGB-linear
+/// averaging so blurred backdrop mip levels retain luminous saturation without dark haloes.
+const HLSL_PS_DOWN: &str = r#"
+Texture2D<float4> gSrc : register(t0);
+SamplerState gLin : register(s0);
+
+cbuffer DownCB : register(b0) {
+    float2 uTexel;
+    float2 uPad;
+};
+
+float3 srgbToLinear(float3 c) {
+    c = max(c, 0.0);
+    float3 low = c / 12.92;
+    float3 high = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(high, low, step(c, 0.04045));
+}
+
+float3 linearToSrgb(float3 c) {
+    c = max(c, 0.0);
+    float3 low = 12.92 * c;
+    float3 high = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return lerp(high, low, step(c, 0.0031308));
+}
+
+float3 sampleLin(float2 uv) {
+    float4 s = gSrc.SampleLevel(gLin, saturate(uv), 0.0);
+    float3 rgb = (s.a > 0.002 && s.a < 0.998) ? saturate(s.rgb / s.a) : s.rgb;
+    return srgbToLinear(rgb);
+}
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 main(PSIn i) : SV_Target {
+    float2 t = uTexel;
+    float2 uv = i.uv;
+    float3 a = sampleLin(uv) * 0.125;
+    float3 b = (sampleLin(uv + float2(-t.x, -t.y)) +
+                sampleLin(uv + float2( t.x, -t.y)) +
+                sampleLin(uv + float2(-t.x,  t.y)) +
+                sampleLin(uv + float2( t.x,  t.y))) * 0.125;
+    float3 c = (sampleLin(uv + float2(-2.0 * t.x, 0.0)) +
+                sampleLin(uv + float2( 2.0 * t.x, 0.0)) +
+                sampleLin(uv + float2(0.0, -2.0 * t.y)) +
+                sampleLin(uv + float2(0.0,  2.0 * t.y))) * 0.0625;
+    float3 d = (sampleLin(uv + float2(-2.0 * t.x, -2.0 * t.y)) +
+                sampleLin(uv + float2( 2.0 * t.x, -2.0 * t.y)) +
+                sampleLin(uv + float2(-2.0 * t.x,  2.0 * t.y)) +
+                sampleLin(uv + float2( 2.0 * t.x,  2.0 * t.y))) * 0.03125;
+    return float4(saturate(linearToSrgb(a + b + c + d)), 1.0);
+}
+"#;
+
+/// Unified Liquid Glass Fragment Shader fusing:
+/// - Oliverrr V2 clear/regular optical equations (exact SDF, `softMax` continuous ridge normals,
+///   6th-order superellipse optical field, one-sided exit capture profile, Snell bezel bending,
+///   press-squash lens, footprint-aware mip pyramid blur + caustic softening, Beer-Lambert
+///   absorption, adaptive real-backdrop rim reflection, internal echo, adaptive contrast hairline)
+/// - Cocos Shader optical cues (displacement-aligned RGB chromatic dispersion & strictly vertical
+///   top / bottom luminous specular rim arcs tapering smoothly to quiet sides)
+/// - Interactive cursor caustic glow + smooth Gaussian exterior drop shadow + sub-LSB dither.
+const HLSL_PS_LIQUID_GLASS: &str = r#"
+Texture2D<float4> gBackdrop : register(t0);
+SamplerState gLin : register(s0);
+
+cbuffer GlassCB : register(b0) {
+    float4 uTileRect;      // xy = tile origin in backdrop px, zw = tile size px
+    float4 uBackdropInfo;  // xy = backdrop size px, z = mip count, w = dpr
+    float4 uShapeGeom;     // xy = shape center in backdrop px, zw = halfSize px
+    float4 uShapeParams;   // x = radius px, y = shapeKind (0 rect, 1 pill, 2 circle), z = hoverT, w = pressT
+    float4 uOptics0;       // x = refraction, y = edgeReach, z = edgeWidth, w = dispersion
+    float4 uOptics1;       // x = frost, y = backdropBlurPx, z = body, w = absorption
+    float4 uOptics2;       // x = rim, y = reflection, z = highlight, w = echo
+    float4 uOptics3;       // x = hairline, y = hairWidth, z = vibrancySat, w = refractionBlend
+    float4 uTint;          // rgb = coherent tint color, a = tintOpacity
+    float4 uLightCaustic;  // xy = lightDir (strictly vertical (0, -1)), zw = causticCenter in backdrop px
+    float4 uShadow;        // x = closeA, y = farA, z = offsetY px, w = spread px
+    float4 uSolidBg;       // rgb = solid fallback bg, a = solidMode (>0.5 skips backdrop fetch)
+    float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = dualRimArc, w = padLimitPx
+};
+
+static const float FROST_PREBLUR_SCALE = 0.05;
+static const float PRESS_SQUASH = 0.85;
+static const float CAPTURE_REACH_SCALE = 1.24;
+
+float luminance(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float hash12(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float sdRoundBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float softMax(float a, float b, float k) {
+    return 0.5 * (a + b + sqrt((a - b) * (a - b) + k * k)) - k * 0.5;
+}
+
+float sdRoundBoxSoft(float2 p, float2 b, float r, float k) {
+    float2 q = abs(p) - b + r;
+    return min(softMax(q.x, q.y, k), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float shapeSdf(float2 pt) {
+    float2 p = pt - uShapeGeom.xy;
+    float2 hs = uShapeGeom.zw;
+    float minH = min(hs.x, hs.y);
+    int kind = (int)(uShapeParams.y + 0.5);
+    if (kind == 2) return length(p) - minH;
+    if (kind == 1) return sdRoundBox(p, hs, minH);
+    return sdRoundBox(p, hs, min(uShapeParams.x, minH));
+}
+
+float shapeField(float2 pt) {
+    float2 p = pt - uShapeGeom.xy;
+    float2 hs = uShapeGeom.zw;
+    float minH = min(hs.x, hs.y);
+    int kind = (int)(uShapeParams.y + 0.5);
+    if (kind == 2) return length(p) - minH;
+    float k = clamp(minH * 0.08, 1.5, 12.0);
+    float r = (kind == 1) ? minH : min(uShapeParams.x, minH);
+    return sdRoundBoxSoft(p, hs, r, k);
+}
+
+float2 opticalNormal(float2 pt, float2 sdfNormal) {
+    float2 p = pt - uShapeGeom.xy;
+    float2 hs = max(uShapeGeom.zw, float2(1.0, 1.0));
+    int kind = (int)(uShapeParams.y + 0.5);
+    if (kind == 0) {
+        // 6th-order superellipse optical field (Oliverrr V2)
+        float2 q = p / hs;
+        float2 g = float2(
+            sign(q.x) * pow(abs(q.x), 5.0) / hs.x,
+            sign(q.y) * pow(abs(q.y), 5.0) / hs.y
+        );
+        return normalize(g + sdfNormal * 0.0001);
+    }
+    if (kind == 1) {
+        float2 closest;
+        if (hs.x >= hs.y) {
+            float seg = max(hs.x - hs.y, 0.0);
+            closest = float2(clamp(p.x, -seg, seg), 0.0);
+        } else {
+            float seg = max(hs.y - hs.x, 0.0);
+            closest = float2(0.0, clamp(p.y, -seg, seg));
+        }
+        return normalize(p - closest + sdfNormal * 0.0001);
+    }
+    return normalize(p + sdfNormal * 0.0001);
+}
+
+float3 backdropLod(float2 uv, float lod) {
+    if (uSolidBg.a > 0.5) {
+        return uSolidBg.rgb;
+    }
+    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+    float2 margin = 0.5 / res;
+    float2 cuv = clamp(uv, margin, 1.0 - margin);
+    float maxMip = max(uBackdropInfo.z - 1.0, 0.0);
+    float4 s = gBackdrop.SampleLevel(gLin, cuv, clamp(lod, 0.0, maxMip));
+    return (s.a > 0.002 && s.a < 0.998) ? saturate(s.rgb / s.a) : s.rgb;
+}
+
+float footprintLod(float2 uv) {
+    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+    float2 dx = ddx(uv) * res;
+    float2 dy = ddy(uv) * res;
+    return 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8));
+}
+
+float3 softBackdrop(float2 uv, float radius) {
+    if (uSolidBg.a > 0.5) return uSolidBg.rgb;
+    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+    float lod = log2(max(radius * 0.9, 1.0));
+    float2 r = float2(max(radius * 0.42, 0.35), max(radius * 0.42, 0.35)) / res;
+    float2 c = clamp(uv, 0.5 / res, 1.0 - 0.5 / res);
+    float3 col = backdropLod(c, lod) * 0.44;
+    col += backdropLod(c + float2(r.x, 0.0), lod) * 0.14;
+    col += backdropLod(c - float2(r.x, 0.0), lod) * 0.14;
+    col += backdropLod(c + float2(0.0, r.y), lod) * 0.14;
+    col += backdropLod(c - float2(0.0, r.y), lod) * 0.14;
+    return col;
+}
+
+float3 preBlurredBackdrop(float2 uv, float radius, float footprint) {
+    if (uSolidBg.a > 0.5) return uSolidBg.rgb;
+    if (radius <= 0.15) return backdropLod(uv, footprint);
+    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+    float lod = max(log2(max(radius * 0.9, 1e-3)), footprint);
+    float2 r = float2(radius * 0.42, radius * 0.42) / res;
+    float2 c = clamp(uv, 0.5 / res, 1.0 - 0.5 / res);
+    float3 col = backdropLod(c, lod) * 0.44;
+    col += backdropLod(c + float2(r.x, 0.0), lod) * 0.14;
+    col += backdropLod(c - float2(r.x, 0.0), lod) * 0.14;
+    col += backdropLod(c + float2(0.0, r.y), lod) * 0.14;
+    col += backdropLod(c - float2(0.0, r.y), lod) * 0.14;
+    return col;
+}
+
+float3 interfaceColor(float2 pt, float2 nrm, float preBlur) {
+    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+    float radius = max(2.0, preBlur);
+    float probeStep = 1.8 * max(uBackdropInfo.w, 1.0);
+    float3 outCol = softBackdrop((pt + nrm * probeStep) / res, radius);
+    float3 inCol  = softBackdrop((pt - nrm * probeStep) / res, radius);
+    float outVal = max(outCol.r, max(outCol.g, outCol.b));
+    float inVal  = max(inCol.r,  max(inCol.g,  inCol.b));
+    float outL = max(luminance(outCol), outVal * 0.72);
+    float inL  = max(luminance(inCol),  inVal  * 0.72);
+    float ifaceL = outL * 0.68 + inL * 0.32;
+    float darkLine = smoothstep(0.42, 0.64, ifaceL);
+    return lerp(float3(0.92, 0.94, 0.98), float3(0.014, 0.013, 0.018), darkLine);
+}
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 main(PSIn i) : SV_Target {
+    float2 pt = uTileRect.xy + i.uv * uTileRect.zw;
+    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+    float dpr = max(uBackdropInfo.w, 1.0);
+
+    float d = shapeSdf(pt);
+    float edgeAA = max(fwidth(d), 0.72);
+
+    float2 center = uShapeGeom.xy;
+    float2 hs = max(uShapeGeom.zw, float2(1.0, 1.0));
+    float minH = min(hs.x, hs.y);
+    // Cap effective optical rim radius on tall popovers/modals so large sheets keep a consistent,
+    // Apple-authentic ~16-20 DIP curved glass bezel instead of stretching refraction across text.
+    float effMinH = min(minH, 40.0 * dpr);
+    float e = 1.35 * dpr;
+    float gx = shapeField(pt + float2(e, 0.0)) - shapeField(pt - float2(e, 0.0));
+    float gy = shapeField(pt + float2(0.0, e)) - shapeField(pt - float2(0.0, e));
+    float2 nrm = normalize(float2(gx, gy) + float2(0.0, -1e-5));
+
+    float depth = clamp(-d / max(12.0 * dpr, effMinH * 0.62), 0.0, 1.0);
+    float refractionSupport = max(12.0 * dpr, effMinH * 0.52);
+    float edgeCurve = pow(1.0 - smoothstep(0.0, refractionSupport, -d), 2.2);
+    float2 local = (pt - center) / hs;
+
+    float edgeDepth = max(-d, 0.0);
+    float causticSupport = max(7.0 * dpr, effMinH * uOptics0.z);
+    float captureX = clamp(edgeDepth / causticSupport, 0.0, 1.0);
+    float causticT = 1.0 - smoothstep(0.0, causticSupport, edgeDepth);
+    float causticShade = causticT * causticT * (3.0 - 2.0 * causticT);
+
+    // One-sided exit capture profile (Oliverrr V2): single optical fold, zero contour reversal
+    float captureProfile = pow(1.0 - captureX, 1.64);
+    float refractionX = clamp(edgeDepth / refractionSupport, 0.0, 1.0);
+    float refractionProfile = pow(1.0 - refractionX, 2.2);
+    float opticalNormalMix = smoothstep(0.12, 0.55, captureX);
+    float2 bendNormal = normalize(lerp(nrm, opticalNormal(pt, nrm), opticalNormalMix));
+    float2 inward = -bendNormal;
+
+    float blend = clamp(uOptics3.w, 0.0, 1.0);
+    float refr = uOptics0.x * blend;
+    float reach = uOptics0.y * blend;
+    float disp = uOptics0.w * blend;
+
+    float captureDistance = reach * effMinH * 2.0 * CAPTURE_REACH_SCALE * captureProfile;
+    float shallowRefraction = refr * refractionProfile * 0.32;
+    float2 lensShift = inward * (shallowRefraction + captureDistance);
+    lensShift += -local * (refr * 0.028) * smoothstep(0.16, 0.92, depth);
+
+    // Interactive pressed-in diverging liquid lens squash (Oliverrr V2)
+    float pressure = clamp(uShapeParams.w, 0.0, 1.0) * blend;
+    float pressDepth = clamp(edgeDepth / max(effMinH, 1.0), 0.0, 1.0);
+    lensShift *= (1.0 - pressure * 0.35);
+    lensShift += nrm * (PRESS_SQUASH * effMinH * pressure * pressDepth * (1.0 - pressDepth));
+
+    // Snell + displacement-aligned RGB chromatic dispersion (Oliverrr V2 + Cocos 3.2)
+    // Clamped relative to effMinH so compact 34px buttons get jewel-like dispersion without neon bleed.
+    float maxChromaPx = effMinH * 0.11;
+    float2 rawChroma = bendNormal * disp * dpr * (0.28 + edgeCurve * 0.85);
+    float rawChromaLen = length(rawChroma);
+    float2 chromaShift = (rawChromaLen > maxChromaPx && rawChromaLen > 1e-4)
+        ? rawChroma * (maxChromaPx / rawChromaLen)
+        : rawChroma;
+    float dispGain = min(disp * 0.009, 0.032);
+    float2 uvG = (pt + lensShift) / res;
+    float2 uvR = (pt + lensShift * (1.0 + dispGain) + chromaShift) / res;
+    float2 uvB = (pt + lensShift * (1.0 - dispGain * 1.15) - chromaShift) / res;
+
+    float causticBlur = min(0.7 + 1.13 * dpr, 0.7 + captureDistance * 0.026);
+    float frostRadius = clamp(uOptics1.x, 0.0, 1.0) * effMinH * 2.0 * FROST_PREBLUR_SCALE;
+    float preBlur = sqrt(frostRadius * frostRadius + uOptics1.y * uOptics1.y);
+
+    // Compute derivatives in uniform control flow BEFORE early branch!
+    float lodG = footprintLod(uvG);
+    float lodR = footprintLod(uvR);
+    float lodB = footprintLod(uvB);
+    float2 echoUv = (pt - nrm * (11.0 * dpr)) / res;
+    float echoLod = footprintLod(echoUv);
+
+    // Exterior-only smooth Gaussian two-tier drop shadow windowed cleanly to 0 before tile edge
+    // (zero interior darkening, zero rectangular tile-box cutoff on bright Lyrics/aurora backgrounds!)
+    float shOffY = uShadow.z;
+    float shSpread = max(uShadow.w, 1.5);
+    float dsFar = max(shapeSdf(pt - float2(0.0, shOffY * 1.20)), 0.0);
+    float dsClose = max(shapeSdf(pt - float2(0.0, shOffY * 0.42)), 0.0);
+    float sigFar = shSpread * 0.92;
+    float sigClose = shSpread * 0.36;
+    float shFar = exp(-0.5 * (dsFar * dsFar) / (sigFar * sigFar)) * uShadow.y;
+    float shClose = exp(-0.5 * (dsClose * dsClose) / (sigClose * sigClose)) * uShadow.x;
+    float padLim = max(uExtra.w, shSpread * 2.4);
+    float tileWin = 1.0 - smoothstep(padLim * 0.58, padLim, max(d, 0.0));
+    float shadowA = clamp((shFar + shClose) * tileWin * smoothstep(-0.25, 0.95, d), 0.0, 0.62);
+
+    float n0 = hash12(i.pos.xy + float2(17.0, 59.0));
+    float n1 = hash12(i.pos.yx + float2(83.0, 11.0));
+    float dither = (n0 - n1) * (0.85 / 255.0);
+
+    if (d > 2.2 * edgeAA) {
+        float sa = (shadowA > 0.002) ? saturate(shadowA + dither * 0.65) : 0.0;
+        return float4(0.0, 0.0, 0.0, sa);
+    }
+
+    // 1. Transmitted refracted backdrop + conditional RGB dispersion
+    float3 sg = preBlurredBackdrop(uvG, preBlur, lodG);
+    float3 sr = sg;
+    float3 sb = sg;
+    if (disp > 0.02 && uSolidBg.a <= 0.5) {
+        sr = preBlurredBackdrop(uvR, preBlur, lodR);
+        sb = preBlurredBackdrop(uvB, preBlur, lodB);
+    }
+
+    float causticMix = causticShade * 0.18;
+    if (causticMix > 0.001 && causticBlur > preBlur && uSolidBg.a <= 0.5) {
+        sg = lerp(sg, softBackdrop(uvG, causticBlur), causticMix);
+        if (disp > 0.02) {
+            sr = lerp(sr, softBackdrop(uvR, causticBlur), causticMix);
+            sb = lerp(sb, softBackdrop(uvB, causticBlur), causticMix);
+        } else {
+            sr = sg;
+            sb = sg;
+        }
+    }
+    float3 transmitted = float3(sr.r, sg.g, sb.b);
+
+    // 2. Transmitted vibrancy saturation boost (before reflections so highlights stay neutral)
+    float tLum = luminance(transmitted);
+    transmitted = saturate(lerp(float3(tLum, tLum, tLum), transmitted, uOptics3.z));
+
+    // Subtle body luminance balance + Beer-Lambert optical thickness absorption
+    float3 bodyTarget = lerp(float3(0.030, 0.032, 0.040), float3(0.94, 0.95, 0.97),
+                             smoothstep(0.58, 0.82, tLum));
+    transmitted = lerp(transmitted, bodyTarget,
+                       clamp(uOptics1.z * (0.034 + edgeCurve * 0.012), 0.0, 0.11));
+    transmitted = lerp(float3(luminance(transmitted), luminance(transmitted), luminance(transmitted)),
+                       transmitted, 1.0 - uOptics1.z * 0.045);
+
+    float opticalPath = 0.26 + sqrt(depth) * 0.74;
+    transmitted *= exp(-float3(0.018, 0.011, 0.004) * opticalPath * 2.4 * uOptics1.w);
+
+    // Adaptive bright-media dimming for clear dark-mode legibility (Apple HIG 35% dimming rule)
+    float brightDim = smoothstep(0.55, 0.88, luminance(transmitted)) * 0.24 * (1.0 - uExtra.y);
+
+    // 3. Coherent component-level tint glaze (honors Regular/Clear/Tinted/ProminentLight variants)
+    float tintAmt = clamp(uTint.a + brightDim * (1.0 - uTint.a), 0.0, 0.96);
+    float3 color = lerp(transmitted, uTint.rgb, tintAmt * (0.90 + depth * 0.10));
+
+    // Subtle vertical optical depth sheen inside the glass volume
+    float vFrac = saturate((pt.y - (center.y - hs.y)) / max(hs.y * 2.0, 1.0));
+    color += float3(1.0, 1.0, 1.0) * (1.0 - vFrac) * 0.022 * (1.0 - uExtra.y);
+
+    // 4. Real-backdrop environment rim reflection + Strictly VERTICAL Top & Bottom Specular Arcs + Echo
+    float mask = 1.0 - smoothstep(-0.35 * edgeAA, 1.05 * edgeAA, d);
+    float thinRim = exp(-pow((d + 0.65 * dpr) / (1.45 * dpr), 2.0));
+    float innerRim = exp(-pow((d + 6.2 * dpr) / (3.8 * dpr), 2.0));
+    float fresnel = pow(clamp(edgeCurve, 0.0, 1.0), 0.72);
+    float2 lightDir = normalize(uLightCaustic.xy + float2(0.0, -1e-6));
+    float hoverBoost = 1.0 + uShapeParams.z * 0.38;
+
+    // Strictly vertical top (`-nrm.y`) & bottom (`+nrm.y`) alignment tapering smoothly to quiet sides (`nrm.y == 0`)
+    // Calibrated to iPadOS 26 reference (~46:1 top/bottom vs left/right specular contrast, zero diagonal bias!)
+    float topAlign = max(dot(nrm, lightDir), 0.0);
+    float botAlign = max(dot(nrm, -lightDir), 0.0);
+    float keyArc = pow(topAlign, 4.0) * (thinRim * 0.62 + fresnel * 0.56);
+    float oppArc = pow(botAlign, 4.0) * (innerRim * 0.52 + thinRim * 0.54 + fresnel * 0.26);
+
+    // Modulate rim reflection strongly by |nrm.y| so vertical sides remain quiet while top & bottom gleam
+    float vertWeight = 0.14 + 0.86 * pow(max(topAlign, botAlign), 1.6);
+    float rimMix = clamp((thinRim * 0.40 + innerRim * 0.16 + fresnel * 0.10)
+                         * uOptics2.x * uOptics2.y * hoverBoost * vertWeight, 0.0, 0.72);
+    if (rimMix > 0.0005 && uSolidBg.a <= 0.5) {
+        float3 refl = softBackdrop((pt + nrm * (8.0 * dpr + refr * 0.17)) / res,
+                                   max(5.2 * dpr, preBlur));
+        float3 adaptiveRim = refl * 1.45 + float3(0.06, 0.04, 0.08);
+        adaptiveRim = lerp(adaptiveRim, float3(0.96, 0.97, 1.0), 0.26);
+        adaptiveRim = lerp(adaptiveRim, float3(0.035, 0.028, 0.045),
+                           smoothstep(0.78, 0.98, luminance(refl)) * 0.48);
+        color = lerp(color, adaptiveRim, rimMix);
+    } else if (rimMix > 0.0005) {
+        color = lerp(color, float3(0.84, 0.87, 0.94), rimMix * 0.34);
+    }
+
+    // Strictly vertical TOP primary specular arc + symmetric BOTTOM reflection bounce arc
+    color += float3(1.0, 0.99, 1.0) * keyArc * 0.48 * uOptics2.x * uOptics2.z * hoverBoost;
+    color += float3(0.95, 0.98, 1.0) * oppArc * 0.36 * uOptics2.x * uOptics2.z * uExtra.z * hoverBoost;
+
+    // Internal reflection echo
+    float echoMix = exp(-pow((d + 11.0 * dpr) / (5.5 * dpr), 2.0)) * 0.075 * uOptics2.x * uOptics2.w;
+    if (echoMix > 0.0005 && uSolidBg.a <= 0.5) {
+        float3 echoCol = preBlurredBackdrop(echoUv, preBlur, echoLod);
+        color = lerp(color, echoCol * 1.14, echoMix);
+    }
+
+    // Interactive pointer-tracking optical caustic glow on hover / press
+    if (uExtra.x > 0.005) {
+        float cRad = max(hs.x, hs.y) * 2.1 + 12.0 * dpr;
+        float distC = length(pt - uLightCaustic.zw) / max(cRad, 1.0);
+        float cGlow = pow(saturate(1.0 - distC), 2.2) * uExtra.x;
+        color += float3(1.0, 0.98, 1.0) * cGlow * (0.72 + 0.28 * fresnel);
+    }
+
+    // 5. Per-pixel Adaptive Contrast Interface Hairline + Strictly VERTICAL Top & Bottom Specular Rim
+    float lineWidth = lerp(0.45, 1.18, clamp(uOptics3.y, 0.0, 1.0)) * dpr;
+    float strokeDist = abs(d + 0.15 * dpr) - lineWidth * 0.5;
+    float hairline = 1.0 - smoothstep(-edgeAA * 0.72, edgeAA * 0.72, strokeDist);
+    // Whisper-quiet vertical sides (`~0.08..0.11`), gleaming top & bottom specular arcs (`~0.68..0.88`)
+    float baseHairAlpha = clamp(hairline * uOptics3.x * (0.06 + uOptics2.x * 0.06) * hoverBoost, 0.0, 1.0);
+    float hairAlpha = baseHairAlpha;
+    float3 hairColor = float3(0.0, 0.0, 0.0);
+    if (hairline > 0.001) {
+        hairColor = interfaceColor(pt, nrm, preBlur);
+        // Top & bottom rims transition hairline smoothly to crisp specular white; left/right stay quiet
+        float arcKey = clamp(pow(topAlign, 3.4) * uOptics2.z * 2.15 * (0.65 + uOptics2.x * 0.65), 0.0, 0.98);
+        float arcOpp = clamp(pow(botAlign, 3.6) * uOptics2.z * 1.72 * uExtra.z * (0.65 + uOptics2.x * 0.60), 0.0, 0.90);
+        float rimLit = max(arcKey, arcOpp);
+        hairColor = lerp(hairColor, float3(0.99, 0.995, 1.0), rimLit);
+        hairAlpha = clamp(baseHairAlpha + hairline * rimLit * 0.64 * hoverBoost, 0.0, 0.98);
+    }
+
+    // 6. Premultiplied composition with sub-LSB triangular dither & exterior drop shadow
+    color = saturate(color + dither);
+    hairColor = saturate(hairColor);
+
+    float glassA = hairAlpha + mask * (1.0 - hairAlpha);
+    float3 glassPremul = hairColor * hairAlpha + color * mask * (1.0 - hairAlpha);
+
+    // Shadow sits strictly outside/behind glass silhouette
+    float totalA = glassA + shadowA * (1.0 - glassA);
+    return float4(glassPremul, totalA);
+}
+"#;
+
+/// 32-bit float HLSL + zero-mean Interleaved Gradient Noise (IGN) Triangular-PDF (TPDF) spatial
+/// dither shader eliminating 8-bit & 6-bit+FRC staircase banding on:
+/// - Mode 0: Left Sidebar & Solid Custom Background gradients + smooth Gaussian artwork ambient orbs
+/// - Mode 1: Album-click expanding multi-lobe album-color backdrop wash
+/// - Mode 2: Airy rounded-rectangle SDF elevation shadow for Lyrics / Hero album covers
+const HLSL_PS_AMBIENT_BACKDROP: &str = r#"
+cbuffer AmbientCB : register(b0) {
+    float4 uRectInfo;     // xy = surface size px, z = mode (0=ambient/sidebar, 1=album_expand, 2=cover_shadow), w = dpr
+    float4 uBaseTop;      // rgb = top base color, a = base opacity / tint weight
+    float4 uBaseBot;      // rgb = bottom base color, a = unused
+    float4 uOrbPos[4];    // xy = center px, zw = radius xy px
+    float4 uOrbCol[4];    // rgb = orb color, a = peak alpha
+    float4 uSheen;        // x = top sheen height px (or maxPad px in mode 2), y = top sheen alpha, z = dither amp LSB, w = global alpha
+    float4 uExpandGeom;   // xy = origin center px, zw = origin halfSize px
+    float4 uExpandParams; // x = expand_t, y = radius_px, z = spread_px, w = vertical_fade_strength
+};
+
+float ign(float2 p) {
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+float tpdfDither(float2 px) {
+    float u1 = ign(px);
+    float u2 = ign(px.yx + float2(37.0, 17.0));
+    return u1 + u2 - 1.0; // zero-mean triangular PDF in [-1.0, +1.0]
+}
+
+float sdRoundBoxAmb(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 main(PSIn i) : SV_Target {
+    float2 sz = max(uRectInfo.xy, float2(1.0, 1.0));
+    float2 px = i.uv * sz;
+    int mode = (int)(uRectInfo.z + 0.5);
+    float dither = tpdfDither(floor(px)) * (max(uSheen.z, 0.0) / 255.0);
+
+    // Mode 2: Soft dithered rounded-rect elevation shadow (used beneath Lyrics album cover;
+    // directional vertical bias guarantees 0.0% halo above top edge while softly lifting bottom!)
+    if (mode == 2) {
+        float2 hs = max(uExpandGeom.zw, float2(4.0, 4.0));
+        float rad = min(uExpandParams.y, min(hs.x, hs.y));
+        float sd = sdRoundBoxAmb(px - uExpandGeom.xy, hs, rad);
+        float spread = max(uExpandParams.z, 2.0);
+        float maxPad = max(uSheen.x, spread * 2.6);
+        float dPos = max(sd, 0.0);
+        float gFar = exp(-0.5 * (dPos * dPos) / (spread * spread));
+        float sigClose = max(spread * 0.34, 1.5);
+        float gClose = exp(-0.5 * (dPos * dPos) / (sigClose * sigClose)) * 0.42;
+        float win = 1.0 - smoothstep(maxPad * 0.52, maxPad, dPos);
+        // Smoothly suppress upward bleed above the cover's top rim (matches iPadOS 26 0.0% top halo!)
+        float topY = uExpandGeom.y - hs.y;
+        float dirBias = smoothstep(topY - spread * 0.15, topY + hs.y * 0.45, px.y);
+        float shA = clamp((gFar + gClose) * win * dirBias * saturate(uSheen.w), 0.0, 0.55);
+        if (shA > 0.002) {
+            shA = saturate(shA + dither * 0.85);
+        }
+        return float4(0.0, 0.0, 0.0, shA);
+    }
+
+    // Mode 1: Album-click expanding rounded-rectangle velvet album-color sheet
+    // Matches iPadOS 26 Zoom Transition: rounded sheet expands cleanly from clicked cover rect
+    // to full bleed (`r: 14 -> 26 -> 0 DIP`), with zero-banding FP32 velvet gradient + radial glow!
+    if (mode == 1) {
+        float t01 = saturate(uExpandParams.x);
+        float alpha = saturate(uSheen.w);
+        if (alpha <= 0.001 || t01 <= 0.001) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        float dpr = max(uRectInfo.w, 1.0);
+        float2 sheetC = uExpandGeom.xy;
+        float2 sheetH = max(uExpandGeom.zw, float2(4.0, 4.0));
+        float rad = min(max(uExpandParams.y, 0.0), min(sheetH.x, sheetH.y));
+        float sd = sdRoundBoxAmb(px - sheetC, sheetH, rad);
+        float aa = max(fwidth(sd), 0.75);
+        float sheetMask = 1.0 - smoothstep(-0.45 * aa, 0.85 * aa, sd);
+
+        // Soft floating elevation halo ONLY while sheet is mid-transition (vanishes at full bleed!)
+        float roundFrac = saturate(rad / max(18.0 * dpr, 1.0));
+        float shSpread = max(11.0 * dpr, 6.0);
+        float dPos = max(sd, 0.0);
+        float extShadow = exp(-0.5 * (dPos * dPos) / (shSpread * shSpread))
+            * 0.24 * roundFrac * alpha * smoothstep(-0.2, 1.0, sd);
+        if (sd > 2.0 * aa) {
+            float sa = (extShadow > 0.002) ? saturate(extShadow + dither * 0.65) : 0.0;
+            return float4(0.0, 0.0, 0.0, sa);
+        }
+
+        // Local vertical fraction inside the expanding sheet
+        float vLocal = saturate((px.y - (sheetC.y - sheetH.y)) / max(sheetH.y * 2.0, 1.0));
+        float3 col = lerp(uBaseTop.rgb, uBaseBot.rgb, smoothstep(0.0, 0.96, vLocal));
+
+        // 4 smooth Gaussian album-derived luminous lobes (32-bit float, zero Mach bands!)
+        [unroll]
+        for (int k = 0; k < 4; ++k) {
+            float oa = uOrbCol[k].a;
+            float2 orad = uOrbPos[k].zw;
+            if (oa > 0.0005 && orad.x > 0.5 && orad.y > 0.5) {
+                float2 d = (px - uOrbPos[k].xy) / orad;
+                float r2 = dot(d, d);
+                float g = exp(-2.40 * r2) * (1.0 - smoothstep(0.76, 1.06, sqrt(r2)));
+                col = lerp(col, uOrbCol[k].rgb, saturate(oa * g));
+            }
+        }
+
+        // Subtle luminous rim on rounded sheet while morphing (fades cleanly to 0 at full bleed)
+        if (roundFrac > 0.02) {
+            float rimStroke = 1.0 - smoothstep(0.0, 1.35 * dpr, abs(sd + 0.5 * dpr));
+            col += float3(1.0, 1.0, 1.0) * rimStroke * 0.09 * roundFrac;
+        }
+
+        // Subtle atmospheric top sheen
+        if (uSheen.x > 0.5 && uSheen.y > 0.0005) {
+            float s = saturate(1.0 - (px.y - (sheetC.y - sheetH.y)) / uSheen.x);
+            col += float3(1.0, 1.0, 1.0) * (s * s) * uSheen.y;
+        }
+
+        col = saturate(col + dither);
+        float bodyA = saturate(sheetMask * alpha);
+        float totalA = bodyA + extShadow * (1.0 - bodyA);
+        return float4(col * bodyA, totalA);
+    }
+
+    // Mode 0: Left Sidebar / Solid Custom Background / Zero-banding ambient wash
+    float vFrac = saturate(i.uv.y);
+    float3 col = lerp(uBaseTop.rgb, uBaseBot.rgb, vFrac);
+
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float oa = uOrbCol[k].a;
+        float2 orad = uOrbPos[k].zw;
+        if (oa > 0.0005 && orad.x > 0.5 && orad.y > 0.5) {
+            float2 d = (px - uOrbPos[k].xy) / orad;
+            float r2 = dot(d, d);
+            // Smooth C-infinity Gaussian falloff (zero piecewise Mach-band slope kinks!)
+            float g = exp(-2.55 * r2) * (1.0 - smoothstep(0.78, 1.06, sqrt(r2)));
+            col = lerp(col, uOrbCol[k].rgb, saturate(oa * g));
+        }
+    }
+
+    if (uSheen.x > 0.5 && uSheen.y > 0.0005) {
+        float s = saturate(1.0 - px.y / uSheen.x);
+        col += float3(1.0, 1.0, 1.0) * (s * s) * uSheen.y;
+    }
+
+    col = saturate(col + dither);
+    float outA = saturate(uSheen.w);
+    return float4(col * outA, outA);
+}
+"#;
+
+// ============================================================================
+// Constant Buffers (strictly 16-byte aligned)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DownCB {
+    texel: [f32; 2],
+    pad: [f32; 2],
+}
+
+/// Strictly vertical unit light direction in D3D11 screen space (`+Y` down):
+/// `[0.0, -1.0]` places the primary specular arc along the TOP rim and the symmetric reflection
+/// arc along the BOTTOM rim, tapering smoothly to quiet sides (`|nrm.y|` driven, zero diagonal bias).
+pub const LIGHT_DIR_VERTICAL: [f32; 2] = [0.0, -1.0];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlassCB {
+    tile_rect: [f32; 4],
+    backdrop_info: [f32; 4],
+    shape_geom: [f32; 4],
+    shape_params: [f32; 4],
+    optics0: [f32; 4],
+    optics1: [f32; 4],
+    optics2: [f32; 4],
+    optics3: [f32; 4],
+    tint: [f32; 4],
+    light_caustic: [f32; 4],
+    shadow: [f32; 4],
+    solid_bg: [f32; 4],
+    extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AmbientCB {
+    rect_info: [f32; 4],
+    base_top: [f32; 4],
+    base_bot: [f32; 4],
+    orb_pos: [[f32; 4]; 4],
+    orb_col: [[f32; 4]; 4],
+    sheen: [f32; 4],
+    expand_geom: [f32; 4],
+    expand_params: [f32; 4],
+}
+
+fn hash_ambient_cb(w: u32, h: u32, cb: &AmbientCB) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, b: &[u8]| {
+        for &byte in b {
+            *h ^= byte as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, &w.to_le_bytes());
+    mix(&mut hash, &h.to_le_bytes());
+    let raw_bytes = unsafe {
+        std::slice::from_raw_parts(
+            cb as *const AmbientCB as *const u8,
+            std::mem::size_of::<AmbientCB>(),
+        )
+    };
+    mix(&mut hash, raw_bytes);
+    hash
+}
+
+/// Resolved per-surface optical parameters (pure Rust, unit-testable without GPU).
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedGlassOptics {
+    pub shape_kind: u32,
+    pub refraction_px: f32,
+    pub edge_reach: f32,
+    pub edge_width: f32,
+    pub dispersion: f32,
+    pub frost: f32,
+    pub backdrop_blur_px: f32,
+    pub body: f32,
+    pub absorption: f32,
+    pub rim: f32,
+    pub reflection: f32,
+    pub highlight: f32,
+    pub echo: f32,
+    pub hairline: f32,
+    pub hair_width: f32,
+    pub vibrancy_sat: f32,
+    pub tint_rgb: [f32; 3],
+    pub tint_opacity: f32,
+    pub dual_rim_arc: f32,
+}
+
+/// Resolves Apple HIG Clear vs Regular optical parameters calibrated to surface size, DPI,
+/// component role, and user `LiquidGlassTuning`.
+pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
+    let dpr = p.dpr.max(1.0);
+    let tuning = p.tuning.clamped();
+    let w = p.rect_px.w.max(2.0);
+    let h = p.rect_px.h.max(2.0);
+    let min_side = w.min(h);
+    let min_half = min_side * 0.5;
+    let rad = p.radius_px.clamp(0.0, min_half);
+
+    // 2 = circle, 1 = capsule/pill, 0 = rounded rect / sheet / popover
+    let shape_kind = if rad >= min_half * 0.90 && (w - h).abs() <= 2.5 * dpr {
+        2
+    } else if rad >= min_half * 0.90 {
+        1
+    } else {
+        0
+    };
+
+    // Determine Regular (text-heavy menu/modal/sidebar) vs Clear (floating bars/buttons/lyrics)
+    let is_regular_surface = match tuning.style {
+        LiquidGlassStyle::Clear => false,
+        LiquidGlassStyle::Frosted => true,
+        LiquidGlassStyle::Auto => !p.is_button && p.tint.a >= 0.36,
+    };
+
+    // Size-adaptive optical scale (matches Oliverrr V1 sizeAdaptation so 34px buttons, 62px pills,
+    // and 360px popovers all exhibit natural, distortion-free lens curvature)
+    let min_side_dip = min_side / dpr;
+    let size_scale = (min_side_dip / 62.0).clamp(0.46, 1.15);
+    let disp_size_scale = (min_side_dip / 56.0).clamp(0.42, 1.08);
+
+    let (base_refr_dip, base_reach, base_edge_w, base_disp, base_frost, base_blur_dip) =
+        if p.is_prominent_light {
+            (0.0, 0.0, 0.21, 0.0, 0.0, 0.0)
+        } else if is_regular_surface {
+            match tuning.style {
+                LiquidGlassStyle::Frosted => {
+                    if p.is_button || p.tint.a < 0.36 {
+                        (44.0, 0.135, 0.23, 1.55, 0.22, 5.2)
+                    } else {
+                        (46.0, 0.125, 0.22, 1.25, 0.28, 8.8)
+                    }
+                }
+                _ => (48.0, 0.13, 0.22, 1.35, 0.20, 6.8),
+            }
+        } else {
+            // Clear Liquid Glass (WebGL V2 calibrated for crisp live-media refraction)
+            match tuning.style {
+                LiquidGlassStyle::Clear => (70.0, 0.155, 0.22, 2.20, 0.025, 0.8),
+                _ => {
+                    if p.is_button {
+                        (56.0, 0.145, 0.24, 1.75, 0.045, 1.2)
+                    } else {
+                        // Floating MiniPlayer & Lyrics pills
+                        (66.0, 0.15, 0.22, 2.15, 0.055, 1.6)
+                    }
+                }
+            }
+        };
+
+    let refr_mul = tuning.refraction_strength;
+    let disp_mul = tuning.dispersion_strength;
+
+    let refraction_px = base_refr_dip * size_scale * dpr * refr_mul;
+    let edge_reach = (base_reach * (0.45 + 0.55 * refr_mul)).clamp(0.0, 0.30);
+    let edge_width = base_edge_w;
+    let dispersion =
+        (base_disp * disp_size_scale * disp_mul * (0.25 + 0.75 * refr_mul.min(1.2))).clamp(0.0, 4.5);
+
+    // Frosted preset & optional animation `blur_boost` (in DIPs, e.g. `0.0..=8.0` from iPadOS droplet
+    // morph!) soften backdrop; reduced `refraction_blend` gracefully transitions into matte frost.
+    let deg_t = (1.0 - p.refraction_blend.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let boost_dip = if p.blur_boost.is_finite() {
+        p.blur_boost.clamp(0.0, 12.0)
+    } else {
+        0.0
+    };
+    let boost_norm = (boost_dip / 8.0).clamp(0.0, 1.0);
+    let frost = (base_frost + deg_t * 0.25 + boost_norm * 0.22).clamp(0.0, 0.85);
+    let backdrop_blur_px = (base_blur_dip + deg_t * 4.0 + boost_dip) * dpr;
+
+    // Coherent tint opacity honors caller intent (`0.16..0.24` clear pills, `0.42..0.88` menus/modals)
+    let mut tint_opacity = if p.is_prominent_light {
+        (0.92 + p.hover_t * 0.05).min(0.98)
+    } else if is_regular_surface && tuning.style == LiquidGlassStyle::Frosted && p.tint.a < 0.36 {
+        (p.tint.a + 0.16).clamp(0.28, 0.56)
+    } else if tuning.style == LiquidGlassStyle::Clear && p.tint.a > 0.34 {
+        (p.tint.a * 0.78).clamp(0.26, 0.76)
+    } else {
+        p.tint.a.clamp(0.14, 0.90)
+    };
+    tint_opacity = (tint_opacity + deg_t * (0.76 - tint_opacity).max(0.0)).clamp(0.0, 0.96);
+
+    let rim_base = if p.is_prominent_light { 0.42 } else { 0.46 };
+    let rim = (rim_base * p.rim_mul.clamp(0.55, 1.45)).clamp(0.20, 0.85);
+
+    ResolvedGlassOptics {
+        shape_kind,
+        refraction_px,
+        edge_reach,
+        edge_width,
+        dispersion,
+        frost,
+        backdrop_blur_px,
+        body: if p.is_prominent_light { 0.0 } else { 0.68 },
+        absorption: if p.is_prominent_light { 0.0 } else { 0.52 },
+        rim,
+        reflection: if is_regular_surface { 0.38 } else { 0.48 },
+        highlight: if p.is_button { 0.56 } else { 0.48 },
+        echo: if is_regular_surface { 0.22 } else { 0.34 },
+        hairline: 0.95,
+        hair_width: if p.is_button { 0.56 } else { 0.52 },
+        vibrancy_sat: if is_regular_surface { 1.18 } else { 1.26 },
+        tint_rgb: [p.tint.r, p.tint.g, p.tint.b],
+        tint_opacity,
+        dual_rim_arc: 1.0,
+    }
+}
+
+// ============================================================================
+// D3D11 Runtime Shader Compiler (d3dcompiler_47.dll — zero extra Cargo deps)
+// ============================================================================
+
+type D3DCompileFn = unsafe extern "system" fn(
+    p_src_data: *const c_void,
+    src_data_size: usize,
+    p_source_name: *const u8,
+    p_defines: *const c_void,
+    p_include: *const c_void,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> HRESULT;
+
+fn load_d3d_compile() -> Option<(HMODULE, D3DCompileFn)> {
+    const CANDIDATES: &[&[u16]] = &[
+        &[
+            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
+            b'4' as u16, b'7' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ],
+        &[
+            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
+            b'4' as u16, b'6' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ],
+        &[
+            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
+            b'4' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ],
+    ];
+    unsafe {
+        for &wide in CANDIDATES {
+            if let Ok(hmod) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
+                if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr())) {
+                    let func: D3DCompileFn = std::mem::transmute(proc_ptr);
+                    return Some((hmod, func));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compile_hlsl(
+    compile_fn: D3DCompileFn,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+) -> Result<Vec<u8>, String> {
+    unsafe {
+        let mut code_raw: *mut c_void = std::ptr::null_mut();
+        let mut err_raw: *mut c_void = std::ptr::null_mut();
+        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
+        let hr = compile_fn(
+            source.as_ptr() as *const c_void,
+            source.len(),
+            name_nul.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            b"main\0".as_ptr(),
+            target_nul.as_ptr(),
+            1 << 15,
+            0,
+            &mut code_raw,
+            &mut err_raw,
+        );
+        let err_msg = if !err_raw.is_null() {
+            let err_blob = ID3DBlob::from_raw(err_raw);
+            let ptr = err_blob.GetBufferPointer() as *const u8;
+            let len = err_blob.GetBufferSize();
+            if !ptr.is_null() && len > 0 {
+                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if hr.is_err() || code_raw.is_null() {
+            return Err(format!(
+                "D3DCompile failed (hr={:#x}): {}",
+                hr.0 as u32,
+                err_msg.trim()
+            ));
+        }
+        let code_blob = ID3DBlob::from_raw(code_raw);
+        let ptr = code_blob.GetBufferPointer() as *const u8;
+        let len = code_blob.GetBufferSize();
+        if ptr.is_null() || len == 0 {
+            return Err("D3DCompile returned empty bytecode".to_string());
+        }
+        Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+    }
+}
+
+// ============================================================================
+// Mip Pyramid & Tile Atlas Resources
+// ============================================================================
+
+struct BackdropPyramid {
+    tex: ID3D11Texture2D,
+    full_srv: ID3D11ShaderResourceView,
+    mip_srvs: Vec<ID3D11ShaderResourceView>,
+    mip_rtvs: Vec<ID3D11RenderTargetView>,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    origin_x_px: f32,
+    origin_y_px: f32,
+}
+
+impl BackdropPyramid {
+    fn create(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
+        let w = width.max(2);
+        let h = height.max(2);
+        let max_dim = w.max(h);
+        let possible_mips = (32 - max_dim.leading_zeros()).max(1);
+        let mip_levels = possible_mips.min(5);
+
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: mip_levels,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                .map_err(|e| format!("CreateTexture2D backdrop pyramid: {e}"))?;
+            let tex = tex_opt.ok_or_else(|| "backdrop pyramid texture null".to_string())?;
+
+            let full_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: mip_levels,
+                    },
+                },
+            };
+            let mut full_srv_opt: Option<ID3D11ShaderResourceView> = None;
+            device
+                .CreateShaderResourceView(&tex, Some(&full_srv_desc), Some(&mut full_srv_opt))
+                .map_err(|e| format!("CreateShaderResourceView full: {e}"))?;
+            let full_srv = full_srv_opt.ok_or_else(|| "full_srv null".to_string())?;
+
+            let mut mip_srvs = Vec::with_capacity((mip_levels.saturating_sub(1)) as usize);
+            let mut mip_rtvs = Vec::with_capacity((mip_levels.saturating_sub(1)) as usize);
+            for m in 0..(mip_levels.saturating_sub(1)) {
+                let s_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: m,
+                            MipLevels: 1,
+                        },
+                    },
+                };
+                let mut s_opt: Option<ID3D11ShaderResourceView> = None;
+                device
+                    .CreateShaderResourceView(&tex, Some(&s_desc), Some(&mut s_opt))
+                    .map_err(|e| format!("CreateShaderResourceView mip {m}: {e}"))?;
+                mip_srvs.push(s_opt.ok_or_else(|| "mip_srv null".to_string())?);
+
+                let r_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_RTV { MipSlice: m + 1 },
+                    },
+                };
+                let mut r_opt: Option<ID3D11RenderTargetView> = None;
+                device
+                    .CreateRenderTargetView(&tex, Some(&r_desc), Some(&mut r_opt))
+                    .map_err(|e| format!("CreateRenderTargetView mip {}: {e}", m + 1))?;
+                mip_rtvs.push(r_opt.ok_or_else(|| "mip_rtv null".to_string())?);
+            }
+
+            Ok(Self {
+                tex,
+                full_srv,
+                mip_srvs,
+                mip_rtvs,
+                width: w,
+                height: h,
+                mip_levels,
+                origin_x_px: 0.0,
+                origin_y_px: 0.0,
+            })
+        }
+    }
+}
+
+struct TileAtlas {
+    _tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    d2d_bmp: ID2D1Bitmap1,
+    width: u32,
+    height: u32,
+    cursor_x: u32,
+    cursor_y: u32,
+    row_h: u32,
+    last_flush_seq: u64,
+}
+
+impl TileAtlas {
+    fn create(
+        device: &ID3D11Device,
+        dc: &ID2D1DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let w = width.clamp(512, 4096);
+        let h = height.clamp(512, 2048);
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                .map_err(|e| format!("CreateTexture2D tile atlas: {e}"))?;
+            let tex = tex_opt.ok_or_else(|| "tile atlas tex null".to_string())?;
+
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv_opt))
+                .map_err(|e| format!("CreateRenderTargetView tile atlas: {e}"))?;
+            let rtv = rtv_opt.ok_or_else(|| "tile atlas rtv null".to_string())?;
+
+            let surface: IDXGISurface = tex
+                .cast()
+                .map_err(|e| format!("tile atlas IDXGISurface cast: {e}"))?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let d2d_bmp = dc
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface tile atlas: {e}"))?;
+
+            Ok(Self {
+                _tex: tex,
+                rtv,
+                d2d_bmp,
+                width: w,
+                height: h,
+                cursor_x: 0,
+                cursor_y: 0,
+                row_h: 0,
+                last_flush_seq: u64::MAX,
+            })
+        }
+    }
+
+    fn reset_if_flushed(&mut self, flush_seq: u64) {
+        if self.last_flush_seq != flush_seq {
+            self.cursor_x = 0;
+            self.cursor_y = 0;
+            self.row_h = 0;
+            self.last_flush_seq = flush_seq;
+        }
+    }
+
+    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        const GUTTER: u32 = 2;
+        if w + GUTTER > self.width || h + GUTTER > self.height {
+            return None;
+        }
+        if self.cursor_x + w + GUTTER > self.width {
+            self.cursor_x = 0;
+            self.cursor_y = self.cursor_y.saturating_add(self.row_h + GUTTER);
+            self.row_h = 0;
+        }
+        if self.cursor_y + h + GUTTER > self.height {
+            return None;
+        }
+        let pos = (self.cursor_x, self.cursor_y);
+        self.cursor_x += w + GUTTER;
+        if h > self.row_h {
+            self.row_h = h;
+        }
+        Some(pos)
+    }
+}
+
+struct ContextStateGuard<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    ctx1: &'a ID3D11DeviceContext1,
+    prev: Option<ID3DDeviceContextState>,
+}
+
+impl<'a> ContextStateGuard<'a> {
+    unsafe fn enter(
+        ctx: &'a ID3D11DeviceContext,
+        ctx1: &'a ID3D11DeviceContext1,
+        glass_state: &ID3DDeviceContextState,
+    ) -> Self {
+        let mut prev: Option<ID3DDeviceContextState> = None;
+        ctx1.SwapDeviceContextState(glass_state, Some(&mut prev));
+        Self { ctx, ctx1, prev }
+    }
+}
+
+impl<'a> Drop for ContextStateGuard<'a> {
+    fn drop(&mut self) {
+        unsafe {
+            let empty_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            self.ctx.OMSetRenderTargets(Some(&empty_rtvs), None);
+            self.ctx.PSSetShaderResources(0, Some(&empty_srvs));
+            if let Some(ref prev) = self.prev {
+                self.ctx1.SwapDeviceContextState(prev, None);
+            }
+        }
+    }
+}
+
+struct CachedDitherSurface {
+    _tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    d2d_bmp: ID2D1Bitmap1,
+    width: u32,
+    height: u32,
+    last_hash: u64,
+    valid: bool,
+    written_at_flush_seq: u64,
+}
+
+impl CachedDitherSurface {
+    fn create(
+        device: &ID3D11Device,
+        dc: &ID2D1DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let w = width.clamp(2, 4096);
+        let h = height.clamp(2, 4096);
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                .map_err(|e| format!("CreateTexture2D dither surface: {e}"))?;
+            let tex = tex_opt.ok_or_else(|| "dither surface tex null".to_string())?;
+
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv_opt))
+                .map_err(|e| format!("CreateRenderTargetView dither surface: {e}"))?;
+            let rtv = rtv_opt.ok_or_else(|| "dither surface rtv null".to_string())?;
+
+            let surface: IDXGISurface = tex
+                .cast()
+                .map_err(|e| format!("dither surface IDXGISurface cast: {e}"))?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let d2d_bmp = dc
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface dither surface: {e}"))?;
+
+            Ok(Self {
+                _tex: tex,
+                rtv,
+                d2d_bmp,
+                width: w,
+                height: h,
+                last_hash: 0,
+                valid: false,
+                written_at_flush_seq: u64::MAX,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// LiquidGlassGpu Engine
+// ============================================================================
+
+pub struct LiquidGlassGpu {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    ctx1: ID3D11DeviceContext1,
+    ctx_state: ID3DDeviceContextState,
+    _compiler_mod: HMODULE,
+
+    vs_quad: ID3D11VertexShader,
+    ps_down: ID3D11PixelShader,
+    ps_glass: ID3D11PixelShader,
+    ps_ambient: ID3D11PixelShader,
+    cb_down: ID3D11Buffer,
+    cb_glass: ID3D11Buffer,
+    cb_ambient: ID3D11Buffer,
+    sampler_lin: ID3D11SamplerState,
+    blend_replace: ID3D11BlendState,
+    raster_scissor: ID3D11RasterizerState,
+
+    top_strip: Option<BackdropPyramid>,
+    bot_strip: Option<BackdropPyramid>,
+    full_window: Option<BackdropPyramid>,
+    local_region: Option<BackdropPyramid>,
+
+    atlas: Option<TileAtlas>,
+    sidebar_surface: Option<CachedDitherSurface>,
+    ambient_surface: Option<CachedDitherSurface>,
+    cover_shadow_surface: Option<CachedDitherSurface>,
+}
+
+impl LiquidGlassGpu {
+    /// Initializes the D3D11 HLSL Liquid Glass engine on an existing `ID3D11Device`.
+    /// Returns `Err(...)` cleanly if `ID3D11Device1` or `d3dcompiler_47.dll` is unavailable,
+    /// allowing `D2DRenderer` to fall back seamlessly to its built-in Direct2D path.
+    pub fn new(device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<Self, String> {
+        let (compiler_mod, compile_fn) =
+            load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
+
+        let vs_bc = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0")?;
+        let ps_down_bc = compile_hlsl(compile_fn, HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0")?;
+        let ps_glass_bc =
+            compile_hlsl(compile_fn, HLSL_PS_LIQUID_GLASS, b"glass_v2.hlsl\0", b"ps_4_0\0")?;
+        let ps_ambient_bc = compile_hlsl(
+            compile_fn,
+            HLSL_PS_AMBIENT_BACKDROP,
+            b"ambient_dither.hlsl\0",
+            b"ps_4_0\0",
+        )?;
+
+        unsafe {
+            let device1: ID3D11Device1 = device
+                .cast()
+                .map_err(|e| format!("ID3D11Device1 cast failed: {e}"))?;
+            let ctx = device
+                .GetImmediateContext()
+                .map_err(|e| format!("GetImmediateContext failed: {e}"))?;
+            let ctx1: ID3D11DeviceContext1 = ctx
+                .cast()
+                .map_err(|e| format!("ID3D11DeviceContext1 cast failed: {e}"))?;
+
+            let fl = device.GetFeatureLevel();
+            let fls = [fl];
+            let mut chosen_fl = D3D_FEATURE_LEVEL_11_0;
+            let mut ctx_state_opt: Option<ID3DDeviceContextState> = None;
+            device1
+                .CreateDeviceContextState(
+                    0,
+                    &fls,
+                    D3D11_SDK_VERSION,
+                    &ID3D11Device::IID,
+                    Some(&mut chosen_fl),
+                    Some(&mut ctx_state_opt),
+                )
+                .map_err(|e| format!("CreateDeviceContextState failed: {e}"))?;
+            let ctx_state = ctx_state_opt.ok_or_else(|| "ctx_state null".to_string())?;
+
+            let mut vs_opt: Option<ID3D11VertexShader> = None;
+            device
+                .CreateVertexShader(&vs_bc, None, Some(&mut vs_opt))
+                .map_err(|e| format!("CreateVertexShader failed: {e}"))?;
+            let vs_quad = vs_opt.ok_or_else(|| "vs_quad null".to_string())?;
+
+            let mut ps_down_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&ps_down_bc, None, Some(&mut ps_down_opt))
+                .map_err(|e| format!("CreatePixelShader ps_down failed: {e}"))?;
+            let ps_down = ps_down_opt.ok_or_else(|| "ps_down null".to_string())?;
+
+            let mut ps_glass_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&ps_glass_bc, None, Some(&mut ps_glass_opt))
+                .map_err(|e| format!("CreatePixelShader ps_glass failed: {e}"))?;
+            let ps_glass = ps_glass_opt.ok_or_else(|| "ps_glass null".to_string())?;
+
+            let mut ps_amb_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&ps_ambient_bc, None, Some(&mut ps_amb_opt))
+                .map_err(|e| format!("CreatePixelShader ps_ambient failed: {e}"))?;
+            let ps_ambient = ps_amb_opt.ok_or_else(|| "ps_ambient null".to_string())?;
+
+            let make_cb = |byte_w: u32| -> Result<ID3D11Buffer, String> {
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: (byte_w + 15) & !15,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                };
+                let mut buf_opt: Option<ID3D11Buffer> = None;
+                device
+                    .CreateBuffer(&desc, None, Some(&mut buf_opt))
+                    .map_err(|e| format!("CreateBuffer cb: {e}"))?;
+                buf_opt.ok_or_else(|| "cb null".to_string())
+            };
+            let cb_down = make_cb(std::mem::size_of::<DownCB>() as u32)?;
+            let cb_glass = make_cb(std::mem::size_of::<GlassCB>() as u32)?;
+            let cb_ambient = make_cb(std::mem::size_of::<AmbientCB>() as u32)?;
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+            };
+            let mut samp_opt: Option<ID3D11SamplerState> = None;
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut samp_opt))
+                .map_err(|e| format!("CreateSamplerState: {e}"))?;
+            let sampler_lin = samp_opt.ok_or_else(|| "sampler null".to_string())?;
+
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: false.into(),
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            };
+            let mut blend_opt: Option<ID3D11BlendState> = None;
+            device
+                .CreateBlendState(&blend_desc, Some(&mut blend_opt))
+                .map_err(|e| format!("CreateBlendState: {e}"))?;
+            let blend_replace = blend_opt.ok_or_else(|| "blend_replace null".to_string())?;
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                FrontCounterClockwise: false.into(),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: false.into(),
+                ScissorEnable: true.into(),
+                MultisampleEnable: false.into(),
+                AntialiasedLineEnable: false.into(),
+            };
+            let mut rast_opt: Option<ID3D11RasterizerState> = None;
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rast_opt))
+                .map_err(|e| format!("CreateRasterizerState: {e}"))?;
+            let raster_scissor = rast_opt.ok_or_else(|| "raster_scissor null".to_string())?;
+
+            // Initialize isolated context state once with our invariant pipeline bindings
+            {
+                let _guard = ContextStateGuard::enter(&ctx, &ctx1, &ctx_state);
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.IASetInputLayout(None);
+                ctx.VSSetShader(&vs_quad, None);
+                ctx.RSSetState(&raster_scissor);
+                ctx.OMSetBlendState(&blend_replace, None, 0xFFFF_FFFF);
+                let samps = [Some(sampler_lin.clone())];
+                ctx.PSSetSamplers(0, Some(&samps));
+            }
+
+            let atlas = TileAtlas::create(device, dc, 2048, 1024).ok();
+
+            Ok(Self {
+                device: device.clone(),
+                ctx,
+                ctx1,
+                ctx_state,
+                _compiler_mod: compiler_mod,
+                vs_quad,
+                ps_down,
+                ps_glass,
+                ps_ambient,
+                cb_down,
+                cb_glass,
+                cb_ambient,
+                sampler_lin,
+                blend_replace,
+                raster_scissor,
+                top_strip: None,
+                bot_strip: None,
+                full_window: None,
+                local_region: None,
+                atlas,
+                sidebar_surface: None,
+                ambient_surface: None,
+                cover_shadow_surface: None,
+            })
+        }
+    }
+
+    pub fn atlas_bitmap(&self) -> Option<&ID2D1Bitmap1> {
+        self.atlas.as_ref().map(|a| &a.d2d_bmp)
+    }
+
+    /// Releases cached backdrop pyramids (and optionally tile atlas & dithered ambient surfaces)
+    /// on aggressive memory trim or resize.
+    pub fn release_surfaces(&mut self, include_atlas: bool) {
+        self.top_strip = None;
+        self.bot_strip = None;
+        self.full_window = None;
+        self.local_region = None;
+        self.ambient_surface = None;
+        self.cover_shadow_surface = None;
+        if include_atlas {
+            self.atlas = None;
+            self.sidebar_surface = None;
+        }
+    }
+
+    pub fn release_ambient_expand_surface(&mut self) {
+        self.ambient_surface = None;
+    }
+
+    pub fn release_cover_shadow_surface(&mut self) {
+        self.cover_shadow_surface = None;
+    }
+
+    pub fn release_full_window_surface(&mut self) {
+        self.full_window = None;
+    }
+
+    pub fn snapshot_allocated_bytes(&self) -> u64 {
+        fn pyr_bytes(p: &Option<BackdropPyramid>) -> u64 {
+            let Some(pyr) = p.as_ref() else {
+                return 0;
+            };
+            let mut sum = 0u64;
+            let mut w = pyr.width.max(1);
+            let mut h = pyr.height.max(1);
+            for _ in 0..pyr.mip_levels.max(1) {
+                sum += (w as u64) * (h as u64) * 4;
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+            }
+            sum
+        }
+        pyr_bytes(&self.top_strip)
+            + pyr_bytes(&self.bot_strip)
+            + pyr_bytes(&self.full_window)
+            + pyr_bytes(&self.local_region)
+    }
+
+    pub fn strip_dims(&self) -> (u32, u32, u32, u32) {
+        let (tw, th) = self
+            .top_strip
+            .as_ref()
+            .map(|p| (p.width, p.height))
+            .unwrap_or((0, 0));
+        let (bw, bh) = self
+            .bot_strip
+            .as_ref()
+            .map(|p| (p.width, p.height))
+            .unwrap_or((0, 0));
+        (tw, th, bw, bh)
+    }
+
+    pub fn has_slot(&self, slot: GlassBackdropSlot) -> bool {
+        match slot {
+            GlassBackdropSlot::TopStrip => self.top_strip.is_some(),
+            GlassBackdropSlot::BottomStrip => self.bot_strip.is_some(),
+            GlassBackdropSlot::FullWindow => self.full_window.is_some(),
+            GlassBackdropSlot::LocalRegion => self.local_region.is_some(),
+            GlassBackdropSlot::SolidColor => true,
+        }
+    }
+
+    fn slot_mut(&mut self, slot: GlassBackdropSlot) -> Option<&mut Option<BackdropPyramid>> {
+        match slot {
+            GlassBackdropSlot::TopStrip => Some(&mut self.top_strip),
+            GlassBackdropSlot::BottomStrip => Some(&mut self.bot_strip),
+            GlassBackdropSlot::FullWindow => Some(&mut self.full_window),
+            GlassBackdropSlot::LocalRegion => Some(&mut self.local_region),
+            GlassBackdropSlot::SolidColor => None,
+        }
+    }
+
+    fn slot_ref(&self, slot: GlassBackdropSlot) -> Option<&BackdropPyramid> {
+        match slot {
+            GlassBackdropSlot::TopStrip => self.top_strip.as_ref(),
+            GlassBackdropSlot::BottomStrip => self.bot_strip.as_ref(),
+            GlassBackdropSlot::FullWindow => self.full_window.as_ref(),
+            GlassBackdropSlot::LocalRegion => self.local_region.as_ref(),
+            GlassBackdropSlot::SolidColor => None,
+        }
+    }
+
+    unsafe fn write_cb<T: Copy>(&self, buf: &ID3D11Buffer, data: &T) -> bool {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if self
+            .ctx
+            .Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .is_err()
+            || mapped.pData.is_null()
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data as *const T, mapped.pData as *mut T, 1);
+        self.ctx.Unmap(buf, 0);
+        true
+    }
+
+    /// Captures `[src_x..src_x+w, src_y..src_y+h]` from a DXGI-backed D2D render target directly
+    /// into Mip 0 of `slot`'s `BackdropPyramid` on GPU, then builds its 13-tap dual-filter mip
+    /// pyramid (`mip 1..mip_levels`). Caller must have flushed `dc` beforehand!
+    pub fn capture_and_build_pyramid(
+        &mut self,
+        slot: GlassBackdropSlot,
+        active_tgt: &ID2D1Bitmap1,
+        src_x: u32,
+        src_y: u32,
+        w: u32,
+        h: u32,
+    ) -> bool {
+        if w < 2 || h < 2 || matches!(slot, GlassBackdropSlot::SolidColor) {
+            return false;
+        }
+        unsafe {
+            let Ok(surface) = active_tgt.GetSurface() else {
+                return false;
+            };
+            let Ok(src_tex) = surface.cast::<ID3D11Texture2D>() else {
+                return false;
+            };
+            let Ok(src_res) = src_tex.cast::<ID3D11Resource>() else {
+                return false;
+            };
+
+            let device = self.device.clone();
+            let Some(slot_opt) = self.slot_mut(slot) else {
+                return false;
+            };
+            let need_realloc = match slot_opt {
+                Some(pyr) => pyr.width != w || pyr.height != h,
+                None => true,
+            };
+            if need_realloc {
+                match BackdropPyramid::create(&device, w, h) {
+                    Ok(pyr) => *slot_opt = Some(pyr),
+                    Err(_) => return false,
+                }
+            }
+            let Some(pyr) = slot_opt.as_mut() else {
+                return false;
+            };
+            pyr.origin_x_px = src_x as f32;
+            pyr.origin_y_px = src_y as f32;
+            let dst_tex = pyr.tex.clone();
+            let mip_levels = pyr.mip_levels;
+            let mip_srvs = pyr.mip_srvs.clone();
+            let mip_rtvs = pyr.mip_rtvs.clone();
+
+            let Ok(dst_res) = dst_tex.cast::<ID3D11Resource>() else {
+                return false;
+            };
+
+            let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
+            let src_box = D3D11_BOX {
+                left: src_x,
+                top: src_y,
+                front: 0,
+                right: src_x + w,
+                bottom: src_y + h,
+                back: 1,
+            };
+            self.ctx
+                .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
+
+            // Re-assert invariant state (defensive against driver quirks)
+            self.ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs_quad, None);
+            self.ctx.PSSetShader(&self.ps_down, None);
+            self.ctx.RSSetState(&self.raster_scissor);
+            self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
+            let samps = [Some(self.sampler_lin.clone())];
+            self.ctx.PSSetSamplers(0, Some(&samps));
+            let cbs = [Some(self.cb_down.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let mut prev_w = w;
+            let mut prev_h = h;
+            for m in 1..mip_levels {
+                let mw = (prev_w / 2).max(1);
+                let mh = (prev_h / 2).max(1);
+                let cb = DownCB {
+                    texel: [1.0 / (prev_w as f32), 1.0 / (prev_h as f32)],
+                    pad: [0.0, 0.0],
+                };
+                if !self.write_cb(&self.cb_down, &cb) {
+                    return false;
+                }
+                let rtv = [Some(mip_rtvs[(m - 1) as usize].clone())];
+                let srv = [Some(mip_srvs[(m - 1) as usize].clone())];
+                let vp = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: mw as f32,
+                    Height: mh as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                let sc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: mw as i32,
+                    bottom: mh as i32,
+                };
+                self.ctx.OMSetRenderTargets(Some(&rtv), None);
+                self.ctx.RSSetViewports(Some(&[vp]));
+                self.ctx.RSSetScissorRects(Some(&[sc]));
+                self.ctx.PSSetShaderResources(0, Some(&srv));
+                self.ctx.Draw(3, 0);
+
+                // Unbind SRV & RTV before next level reads `m` as SRV
+                let empty_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+                let empty_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
+                self.ctx.PSSetShaderResources(0, Some(&empty_srvs));
+                self.ctx.OMSetRenderTargets(Some(&empty_rtvs), None);
+
+                prev_w = mw;
+                prev_h = mh;
+            }
+            true
+        }
+    }
+
+    /// Renders a single Liquid Glass surface (refraction, RGB dispersion, variable pre-blur,
+    /// vibrancy, Beer-Lambert absorption, real-backdrop rim reflection, dual-arc specular
+    /// highlight, internal echo, adaptive contrast hairline, hover caustic, and exterior drop
+    /// shadow) into a disjoint tile of the shared DXGI/D2D atlas.
+    pub fn render_surface(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        slot: GlassBackdropSlot,
+        params: &GlassSurfaceParams,
+        dc_flush_seq: u64,
+    ) -> Result<RenderedGlassTile, GlassRenderError> {
+        let dpr = params.dpr.max(1.0);
+        let rw = params.rect_px.w.max(2.0);
+        let rh = params.rect_px.h.max(2.0);
+        let pad_xy = if params.shadow_close_a > 0.005 || params.shadow_far_a > 0.005 {
+            ((18.0 * dpr).ceil() as u32).clamp(10, 44)
+        } else {
+            ((3.0 * dpr).ceil() as u32).clamp(3, 8)
+        };
+        let extra_bot = if params.shadow_close_a > 0.005 || params.shadow_far_a > 0.005 {
+            ((params.shadow_dy_dip.max(0.0) * 1.45 * dpr).ceil() as u32).clamp(2, 24)
+        } else {
+            0
+        };
+        let tile_w = (rw.ceil() as u32).saturating_add(pad_xy * 2).max(4);
+        let tile_h = (rh.ceil() as u32)
+            .saturating_add(pad_xy * 2)
+            .saturating_add(extra_bot)
+            .max(4);
+        if tile_w > 4092 || tile_h > 2044 {
+            return Err(GlassRenderError::Unavailable);
+        }
+
+        // Ensure atlas exists and is large enough for this single tile
+        let need_new_atlas = match &self.atlas {
+            Some(a) => tile_w + 2 > a.width || tile_h + 2 > a.height,
+            None => true,
+        };
+        if need_new_atlas {
+            let new_w = (tile_w + 64).next_power_of_two().clamp(2048, 4096);
+            let new_h = (tile_h + 64).next_power_of_two().clamp(1024, 2048);
+            match TileAtlas::create(&self.device, dc, new_w, new_h) {
+                Ok(a) => self.atlas = Some(a),
+                Err(_) => return Err(GlassRenderError::Unavailable),
+            }
+        }
+
+        let (solid_mode, backdrop_srv, bg_ox, bg_oy, bg_w, bg_h, bg_mips) =
+            if let Some(sb) = params.solid_bg {
+                (Some(sb), None, 0.0f32, 0.0f32, 128.0f32, 128.0f32, 1.0f32)
+            } else {
+                let Some(pyr) = self.slot_ref(slot) else {
+                    return Err(GlassRenderError::Unavailable);
+                };
+                (
+                    None,
+                    Some(pyr.full_srv.clone()),
+                    pyr.origin_x_px,
+                    pyr.origin_y_px,
+                    pyr.width as f32,
+                    pyr.height as f32,
+                    pyr.mip_levels as f32,
+                )
+            };
+
+        let Some(atlas) = self.atlas.as_mut() else {
+            return Err(GlassRenderError::Unavailable);
+        };
+        atlas.reset_if_flushed(dc_flush_seq);
+        let Some((tx, ty)) = atlas.alloc(tile_w, tile_h) else {
+            return Err(GlassRenderError::AtlasFull);
+        };
+        let atlas_rtv = atlas.rtv.clone();
+
+        let dst_x = params.rect_px.x.floor() - (pad_xy as f32);
+        let dst_y = params.rect_px.y.floor() - (pad_xy as f32);
+        let tile_origin_local_x = dst_x - bg_ox;
+        let tile_origin_local_y = dst_y - bg_oy;
+        let shape_cx_local = params.rect_px.x + rw * 0.5 - bg_ox;
+        let shape_cy_local = params.rect_px.y + rh * 0.5 - bg_oy;
+
+        let opt = resolve_glass_optics(params);
+        // Strictly VERTICAL top & bottom specular highlight light direction (`[0.0, -1.0]` in +Y down)
+        let light_dir = LIGHT_DIR_VERTICAL;
+        let solid_vec = match solid_mode {
+            Some(c) => [c.r, c.g, c.b, 1.0],
+            None => [0.0, 0.0, 0.0, 0.0],
+        };
+
+        let cb = GlassCB {
+            tile_rect: [
+                tile_origin_local_x,
+                tile_origin_local_y,
+                tile_w as f32,
+                tile_h as f32,
+            ],
+            backdrop_info: [bg_w, bg_h, bg_mips, dpr],
+            shape_geom: [shape_cx_local, shape_cy_local, rw * 0.5, rh * 0.5],
+            shape_params: [
+                params.radius_px.clamp(0.0, rw.min(rh) * 0.5),
+                opt.shape_kind as f32,
+                params.hover_t.clamp(0.0, 1.0),
+                params.press_t.clamp(0.0, 1.0),
+            ],
+            optics0: [
+                opt.refraction_px,
+                opt.edge_reach,
+                opt.edge_width,
+                opt.dispersion,
+            ],
+            optics1: [
+                opt.frost,
+                opt.backdrop_blur_px,
+                opt.body,
+                opt.absorption,
+            ],
+            optics2: [opt.rim, opt.reflection, opt.highlight, opt.echo],
+            optics3: [
+                opt.hairline,
+                opt.hair_width,
+                opt.vibrancy_sat,
+                params.refraction_blend.clamp(0.0, 1.0),
+            ],
+            tint: [
+                opt.tint_rgb[0],
+                opt.tint_rgb[1],
+                opt.tint_rgb[2],
+                opt.tint_opacity,
+            ],
+            light_caustic: [
+                light_dir[0],
+                light_dir[1],
+                params.caustic_px.0 - bg_ox,
+                params.caustic_px.1 - bg_oy,
+            ],
+            shadow: [
+                params.shadow_close_a.clamp(0.0, 0.8),
+                params.shadow_far_a.clamp(0.0, 0.6),
+                params.shadow_dy_dip.max(0.0) * dpr,
+                (5.5 * dpr).max(2.0),
+            ],
+            solid_bg: solid_vec,
+            extra: [
+                params.caustic_strength.clamp(0.0, 0.45),
+                if params.is_prominent_light { 1.0 } else { 0.0 },
+                opt.dual_rim_arc,
+                pad_xy as f32,
+            ],
+        };
+
+        unsafe {
+            let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
+            if !self.write_cb(&self.cb_glass, &cb) {
+                return Err(GlassRenderError::Unavailable);
+            }
+
+            self.ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs_quad, None);
+            self.ctx.PSSetShader(&self.ps_glass, None);
+            self.ctx.RSSetState(&self.raster_scissor);
+            self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
+            let samps = [Some(self.sampler_lin.clone())];
+            self.ctx.PSSetSamplers(0, Some(&samps));
+            let cbs = [Some(self.cb_glass.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let rtvs = [Some(atlas_rtv)];
+            self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: tx as f32,
+                TopLeftY: ty as f32,
+                Width: tile_w as f32,
+                Height: tile_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = RECT {
+                left: tx as i32,
+                top: ty as i32,
+                right: (tx + tile_w) as i32,
+                bottom: (ty + tile_h) as i32,
+            };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.RSSetScissorRects(Some(&[sc]));
+
+            let srvs = [backdrop_srv];
+            self.ctx.PSSetShaderResources(0, Some(&srvs));
+            self.ctx.Draw(3, 0);
+        }
+
+        Ok(RenderedGlassTile {
+            src_px: RectF::new(tx as f32, ty as f32, tile_w as f32, tile_h as f32),
+            dst_px: RectF::new(dst_x, dst_y, tile_w as f32, tile_h as f32),
+        })
+    }
+
+    /// Renders a 32-bit float HLSL + zero-mean IGN TPDF spatial-dithered surface (left sidebar,
+    /// album-click expanding color backdrop, solid custom background, or airy cover shadow) into
+    /// a dedicated cached DXGI/D2D bitmap at exact 1:1 physical pixels.
+    ///
+    /// Returns the cached `ID2D1Bitmap1` immediately with **0 D3D11 work** when the content hash
+    /// and dimensions are unchanged! Returns `Err(GlassRenderError::AtlasFull)` if the same slot
+    /// would be overwritten within the same unflushed D2D batch so the caller can flush once first.
+    pub fn render_dithered_ambient(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        slot: DitherSurfaceSlot,
+        params: &DitherAmbientParams,
+        dc_flush_seq: u64,
+    ) -> Result<ID2D1Bitmap1, GlassRenderError> {
+        let w = params.width_px.clamp(2, 4096);
+        let h = params.height_px.clamp(2, 4096);
+        let cb = AmbientCB {
+            rect_info: [w as f32, h as f32, params.mode as f32, params.dpr.max(1.0)],
+            base_top: [
+                params.base_top.r,
+                params.base_top.g,
+                params.base_top.b,
+                params.base_top.a,
+            ],
+            base_bot: [
+                params.base_bot.r,
+                params.base_bot.g,
+                params.base_bot.b,
+                params.base_bot.a,
+            ],
+            orb_pos: params.orb_pos_rad,
+            orb_col: [
+                [params.orb_col[0].r, params.orb_col[0].g, params.orb_col[0].b, params.orb_col[0].a],
+                [params.orb_col[1].r, params.orb_col[1].g, params.orb_col[1].b, params.orb_col[1].a],
+                [params.orb_col[2].r, params.orb_col[2].g, params.orb_col[2].b, params.orb_col[2].a],
+                [params.orb_col[3].r, params.orb_col[3].g, params.orb_col[3].b, params.orb_col[3].a],
+            ],
+            sheen: [
+                params.top_sheen_h_px.max(0.0),
+                params.top_sheen_alpha.clamp(0.0, 1.0),
+                params.dither_amp_lsb.clamp(0.0, 3.0),
+                params.global_alpha.clamp(0.0, 1.0),
+            ],
+            expand_geom: params.origin_geom_px,
+            expand_params: params.expand_params,
+        };
+        let content_hash = hash_ambient_cb(w, h, &cb);
+
+        let slot_ref = match slot {
+            DitherSurfaceSlot::Sidebar => &mut self.sidebar_surface,
+            DitherSurfaceSlot::AmbientExpand => &mut self.ambient_surface,
+            DitherSurfaceSlot::CoverShadow => &mut self.cover_shadow_surface,
+        };
+        if let Some(ref s) = slot_ref {
+            if s.valid && s.width == w && s.height == h && s.last_hash == content_hash {
+                return Ok(s.d2d_bmp.clone());
+            }
+            if s.valid && s.written_at_flush_seq == dc_flush_seq {
+                // Signal caller to flush pending D2D commands referencing the previous texture
+                return Err(GlassRenderError::AtlasFull);
+            }
+        }
+
+        let need_alloc = match slot_ref {
+            Some(s) => s.width != w || s.height != h,
+            None => true,
+        };
+        if need_alloc {
+            let created = CachedDitherSurface::create(&self.device, dc, w, h)
+                .map_err(|_| GlassRenderError::Unavailable)?;
+            *slot_ref = Some(created);
+        }
+        let Some(surf) = slot_ref.as_mut() else {
+            return Err(GlassRenderError::Unavailable);
+        };
+        let rtv = surf.rtv.clone();
+        let out_bmp = surf.d2d_bmp.clone();
+        surf.last_hash = content_hash;
+        surf.valid = true;
+        surf.written_at_flush_seq = dc_flush_seq;
+
+        unsafe {
+            let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
+            if !self.write_cb(&self.cb_ambient, &cb) {
+                return Err(GlassRenderError::Unavailable);
+            }
+            self.ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs_quad, None);
+            self.ctx.PSSetShader(&self.ps_ambient, None);
+            self.ctx.RSSetState(&self.raster_scissor);
+            self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
+            let cbs = [Some(self.cb_ambient.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let rtvs = [Some(rtv)];
+            self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.RSSetScissorRects(Some(&[sc]));
+            self.ctx.Draw(3, 0);
+        }
+
+        Ok(out_bmp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_optics_distinguishes_shapes_variants_and_user_tuning() {
+        let base = GlassSurfaceParams {
+            rect_px: RectF::new(100.0, 20.0, 34.0, 34.0),
+            radius_px: 17.0,
+            dpr: 1.0,
+            sigma_dip: 14.0,
+            tint: Color::rgba(18, 20, 26, 0.22),
+            rim_mul: 1.0,
+            refraction_blend: 1.0,
+            hover_t: 0.0,
+            press_t: 0.0,
+            caustic_px: (117.0, 37.0),
+            caustic_strength: 0.0,
+            shadow_close_a: 0.18,
+            shadow_far_a: 0.09,
+            shadow_dy_dip: 1.8,
+            is_button: true,
+            is_prominent_light: false,
+            solid_bg: None,
+            blur_boost: 0.0,
+            tuning: LiquidGlassTuning::default(),
+        };
+        let btn_opt = resolve_glass_optics(&base);
+        assert_eq!(btn_opt.shape_kind, 2, "34x34 r=17 must resolve to Circle");
+        assert!(btn_opt.refraction_px > 18.0 && btn_opt.dispersion > 0.5);
+
+        let pill = GlassSurfaceParams {
+            rect_px: RectF::new(300.0, 790.0, 760.0, 62.0),
+            radius_px: 31.0,
+            is_button: false,
+            ..base
+        };
+        let pill_opt = resolve_glass_optics(&pill);
+        assert_eq!(pill_opt.shape_kind, 1, "760x62 r=31 must resolve to Capsule");
+        assert!(
+            pill_opt.frost < 0.10,
+            "Auto style MiniPlayer pill must use Clear low frost, got {}",
+            pill_opt.frost
+        );
+
+        let popover = GlassSurfaceParams {
+            rect_px: RectF::new(400.0, 120.0, 340.0, 420.0),
+            radius_px: 18.0,
+            tint: Color::rgba(22, 24, 30, 0.56),
+            is_button: false,
+            ..base
+        };
+        let pop_auto = resolve_glass_optics(&popover);
+        assert_eq!(pop_auto.shape_kind, 0, "340x420 r=18 must resolve to RoundedRect");
+        assert!(
+            pop_auto.backdrop_blur_px > pill_opt.backdrop_blur_px * 2.5,
+            "Auto style text-heavy popover must use Regular higher pre-blur than Clear pill"
+        );
+
+        let mut frosted = pill;
+        frosted.tuning.style = LiquidGlassStyle::Frosted;
+        let frost_opt = resolve_glass_optics(&frosted);
+        assert!(
+            frost_opt.backdrop_blur_px > pill_opt.backdrop_blur_px * 2.0,
+            "Frosted preset must raise MiniPlayer pre-blur"
+        );
+
+        let mut zero_disp = pill;
+        zero_disp.tuning.dispersion_strength = 0.0;
+        zero_disp.tuning.refraction_strength = 0.0;
+        let zero_opt = resolve_glass_optics(&zero_disp);
+        assert_eq!(zero_opt.refraction_px, 0.0);
+        assert_eq!(zero_opt.dispersion, 0.0);
+
+        let mut boosted = pill;
+        boosted.blur_boost = 8.0;
+        let boost_opt = resolve_glass_optics(&boosted);
+        assert!(boost_opt.backdrop_blur_px > pill_opt.backdrop_blur_px + 7.5);
+        assert!(boost_opt.frost > pill_opt.frost + 0.18);
+        assert_eq!(
+            LIGHT_DIR_VERTICAL,
+            [0.0, -1.0],
+            "Specular highlight light direction must stay strictly vertical"
+        );
+    }
+
+    #[test]
+    fn hlsl_shaders_compile_cleanly_on_d3dcompiler() {
+        let (_hmod, compile_fn) =
+            load_d3d_compile().expect("d3dcompiler_47.dll must be available on Windows");
+        let vs = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0")
+            .expect("VS_FULLSCREEN must compile");
+        let ps_down = compile_hlsl(compile_fn, HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0")
+            .expect("PS_DOWN must compile");
+        let ps_glass =
+            compile_hlsl(compile_fn, HLSL_PS_LIQUID_GLASS, b"glass_v2.hlsl\0", b"ps_4_0\0")
+                .expect("PS_LIQUID_GLASS must compile");
+        let ps_ambient = compile_hlsl(
+            compile_fn,
+            HLSL_PS_AMBIENT_BACKDROP,
+            b"ambient_dither.hlsl\0",
+            b"ps_4_0\0",
+        )
+        .expect("PS_AMBIENT_BACKDROP must compile");
+        assert!(
+            vs.len() > 64 && ps_down.len() > 64 && ps_glass.len() > 256 && ps_ambient.len() > 128
+        );
+    }
+}

@@ -203,6 +203,21 @@ pub struct VisualizerState {
     pub xp_sub_preset: u8, // 0 = WMP Fire, 1 = WMP Emerald, 2 = WMP Alchemy
     pub time_sec: f32,
     pub last_dt_sec: f32,
+    ambient_phase: f32,
+    silk_phase: f32,
+    ambient_blend: f32,
+    inertia_bass: f32,
+    inertia_mid: f32,
+    inertia_high: f32,
+    inertia_beat_pulse: f32,
+    inertia_groove: f32,
+    inertia_bpm_norm: f32,
+    inertia_spec_64: [f32; 64],
+    inertia_radial_120: [f32; 120],
+    inertia_spec_32: [f32; 32],
+    inertia_wave_l: [f32; 128],
+    inertia_wave_r: [f32; 128],
+    last_reduce_motion: bool,
     osu_rot: f32,
     emblem_scale: f32,
     emblem_vel: f32,
@@ -317,6 +332,21 @@ impl Default for VisualizerState {
             xp_sub_preset: 0,
             time_sec: 0.0,
             last_dt_sec: 1.0 / 60.0,
+            ambient_phase: 0.0,
+            silk_phase: 0.0,
+            ambient_blend: 0.0,
+            inertia_bass: 0.0,
+            inertia_mid: 0.0,
+            inertia_high: 0.0,
+            inertia_beat_pulse: 0.0,
+            inertia_groove: 0.0,
+            inertia_bpm_norm: 0.0,
+            inertia_spec_64: [0.0; 64],
+            inertia_radial_120: [0.0; 120],
+            inertia_spec_32: [0.0; 32],
+            inertia_wave_l: [0.0; 128],
+            inertia_wave_r: [0.0; 128],
+            last_reduce_motion: false,
             osu_rot: 0.0,
             emblem_scale: 1.0,
             emblem_vel: 0.0,
@@ -587,9 +617,74 @@ impl VisualizerState {
         (mean, max_z, var.sqrt())
     }
 
+    /// Continuous slow ambient phase in radians (`[0, 2π * 1024)`), advancing smoothly
+    /// during silence unless `snap.paused` or `reduce_motion` is active.
+    #[inline]
+    pub fn ambient_phase(&self) -> f32 {
+        self.ambient_phase
+    }
+
+    /// Continuous integrated phase for Silk Aurora ribbons (strictly forward-advancing,
+    /// smoothly decelerating from music tempo into serene ambient drift with zero reversal).
+    #[inline]
+    pub fn silk_phase(&self) -> f32 {
+        self.silk_phase
+    }
+
+    /// Smooth idle-to-ambient crossfade weight (`0.0..=1.0`).
+    #[inline]
+    pub fn ambient_blend(&self) -> f32 {
+        self.ambient_blend
+    }
+
+    /// Exponentially decaying audio inertia energies `(bass, mid, high, beat_pulse)`.
+    #[inline]
+    pub fn inertia_energies(&self) -> (f32, f32, f32, f32) {
+        (
+            self.inertia_bass,
+            self.inertia_mid,
+            self.inertia_high,
+            self.inertia_beat_pulse,
+        )
+    }
+
+    /// Exposes `(osu_rot_rad, emblem_scale, first_particle_dist_norm)` for continuity checks.
+    #[inline]
+    pub fn osu_motion_snapshot(&self) -> (f32, f32, f32) {
+        let p0 = self.particles.first().map(|p| p.dist_norm).unwrap_or(0.0);
+        (self.osu_rot, self.emblem_scale, p0)
+    }
+
+    /// Evaluates a subtle, organic, low-amplitude harmonic breathing floor at `u` in `0.0..=1.0`.
+    /// Returns `0.0` cleanly whenever `reduce_motion` is active.
+    #[inline]
+    pub fn eval_ambient_ripple(&self, u: f32) -> f32 {
+        if self.last_reduce_motion || self.ambient_blend <= 1e-5 {
+            return 0.0;
+        }
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+        let p = self.ambient_phase;
+        let w1 = (u * 4.0 * PI - p * 1.25).sin() * 0.5 + 0.5;
+        let w2 = (u * 7.0 * PI + p * 0.78).cos() * 0.5 + 0.5;
+        self.ambient_blend * (0.022 + 0.036 * w1 + 0.018 * w2)
+    }
+
+    /// Returns `true` when the active visualizer style should continue scheduling smooth ambient
+    /// frames even with zero audio and zero mouse movement (respecting `reduce_motion`).
+    #[inline]
+    pub fn wants_ambient_frame(&self, reduce_motion: bool) -> bool {
+        !reduce_motion
+    }
+
     pub fn has_settling_motion(&self) -> bool {
         match self.style {
-            VizStyle::AudioInspector => !self.soundstage_phosphor.is_empty(),
+            VizStyle::AudioInspector => {
+                !self.soundstage_phosphor.is_empty()
+                    || self.smooth_lvl_l > 0.006
+                    || self.smooth_lvl_r > 0.006
+                    || self.inertia_spec_32.iter().any(|&v| v > 0.008)
+                    || self.inertia_wave_l.iter().any(|&v| v.abs() > 0.008)
+            }
             VizStyle::ChernobylRods => {
                 if self.reactor_sub_style == 0 {
                     self.matrix_pillars
@@ -599,8 +694,30 @@ impl VisualizerState {
                     self.rods.iter().any(|r| r.z > 0.05 || r.vz.abs() > 0.25)
                 }
             }
-            VizStyle::WinXpRetro => self.xp_peaks.iter().any(|&p| p > 0.01),
-            _ => false,
+            VizStyle::OsuCircle => {
+                let ambient_rest = if self.last_reduce_motion {
+                    1.0
+                } else {
+                    1.0 + 0.014 * (self.ambient_phase * 0.92).sin() * self.ambient_blend
+                };
+                !self.ripples.is_empty()
+                    || (self.emblem_scale - ambient_rest).abs() > 0.006
+                    || self.inertia_groove > 0.003
+                    || self.inertia_bass > 0.006
+                    || self.inertia_beat_pulse > 0.006
+                    || self.inertia_radial_120.iter().any(|&v| v > 0.008)
+            }
+            VizStyle::WinXpRetro => {
+                self.xp_peaks.iter().any(|&p| p > 0.01)
+                    || self.inertia_spec_64.iter().any(|&v| v > 0.008)
+                    || self.inertia_wave_l.iter().any(|&v| v.abs() > 0.008)
+            }
+            VizStyle::SilkAurora => {
+                self.inertia_bass > 0.006
+                    || self.inertia_mid > 0.006
+                    || self.inertia_high > 0.006
+                    || self.inertia_spec_64.iter().any(|&v| v > 0.008)
+            }
         }
     }
 
@@ -624,17 +741,43 @@ impl VisualizerState {
         reduce_motion: bool,
         step_all_styles: bool,
     ) {
-        let dt = dt_sec.clamp(0.001, 0.05);
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.001, 0.05)
+        } else {
+            1.0 / 60.0
+        };
         self.last_dt_sec = dt;
+        self.last_reduce_motion = reduce_motion;
         if snap.paused {
             return;
         }
         self.time_sec = (self.time_sec + dt) % 10_000.0;
+        if !reduce_motion {
+            self.ambient_phase = (self.ambient_phase + dt * 0.85) % (2.0 * PI * 1024.0);
+        }
+
+        #[inline]
+        fn clean_unit(v: f32) -> f32 {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        #[inline]
+        fn clean_wave(v: f32) -> f32 {
+            if v.is_finite() {
+                v.clamp(-1.5, 1.5)
+            } else {
+                0.0
+            }
+        }
 
         let peak_db = snap.peak_db_l.max(snap.peak_db_r);
         let spec_peak = snap.spectrum_64[4..58]
             .iter()
             .copied()
+            .filter(|v| v.is_finite())
             .fold(0.0f32, f32::max);
         let is_audible = snap.active_signal
             && (peak_db > -64.0
@@ -643,12 +786,136 @@ impl VisualizerState {
                 || snap.mid_energy > 0.015
                 || snap.bass_energy > 0.015);
 
+        // Smooth exponential inertia envelopes (~1.8–2.2s release instead of instant drop on silence)
+        let atk_k = (1.0 - (-18.0 * dt).exp()).clamp(0.05, 1.0);
+        let rel_k = (1.0 - (-1.18 * dt).exp()).clamp(0.004, 1.0);
+        let smooth_follow = |cur: &mut f32, target: f32| {
+            let k = if target > *cur { atk_k } else { rel_k };
+            *cur += (target - *cur) * k;
+            if target == 0.0 && *cur < 1e-5 {
+                *cur = 0.0;
+            }
+        };
+
+        let in_bass = if is_audible {
+            clean_unit(snap.bass_energy)
+        } else {
+            0.0
+        };
+        let in_mid = if is_audible {
+            clean_unit(snap.mid_energy)
+        } else {
+            0.0
+        };
+        let in_high = if is_audible {
+            clean_unit(snap.high_energy)
+        } else {
+            0.0
+        };
+        let in_beat = if is_audible {
+            clean_unit(snap.beat_pulse)
+        } else {
+            0.0
+        };
+        let in_bpm_norm = if is_audible && snap.estimated_bpm.is_finite() {
+            ((snap.estimated_bpm - 70.0) / 110.0).clamp(0.0, 1.2)
+        } else {
+            0.0
+        };
+        smooth_follow(&mut self.inertia_bass, in_bass);
+        smooth_follow(&mut self.inertia_mid, in_mid);
+        smooth_follow(&mut self.inertia_high, in_high);
+        smooth_follow(&mut self.inertia_beat_pulse, in_beat);
+        smooth_follow(&mut self.inertia_bpm_norm, in_bpm_norm);
+
+        if !reduce_motion {
+            let flow = (self.inertia_bass + self.inertia_mid).clamp(0.0, 1.0);
+            self.silk_phase =
+                (self.silk_phase + dt * (1.05 + 1.15 * flow)) % (2.0 * PI * 1024.0);
+        }
+
+        // Crossfade subtle ambient breathing floor in over ~1.8s of silence, out smoothly on audio
+        if reduce_motion {
+            self.ambient_blend *= (-4.5 * dt).exp();
+            if self.ambient_blend < 1e-4 {
+                self.ambient_blend = 0.0;
+            }
+        } else if is_audible {
+            self.ambient_blend *= (-3.2 * dt).exp();
+            if self.ambient_blend < 1e-4 {
+                self.ambient_blend = 0.0;
+            }
+        } else {
+            let k_amb = (1.0 - (-0.95 * dt).exp()).clamp(0.004, 1.0);
+            self.ambient_blend =
+                (self.ambient_blend + (1.0 - self.ambient_blend) * k_amb).clamp(0.0, 1.0);
+        }
+
         let run_inspector = step_all_styles || self.style == VizStyle::AudioInspector;
         let run_osu = step_all_styles || self.style == VizStyle::OsuCircle;
         let run_reactor = step_all_styles || self.style == VizStyle::ChernobylRods;
         let run_matrix = step_all_styles || (run_reactor && self.reactor_sub_style == 0);
         let run_rods = step_all_styles || (run_reactor && self.reactor_sub_style != 0);
         let run_xp = step_all_styles || self.style == VizStyle::WinXpRetro;
+        let run_silk = step_all_styles || self.style == VizStyle::SilkAurora;
+
+        if run_inspector {
+            for i in 0..32 {
+                let target = if is_audible {
+                    clean_unit(snap.spectrum_32[i])
+                } else {
+                    0.0
+                };
+                smooth_follow(&mut self.inertia_spec_32[i], target);
+            }
+        }
+        if run_osu {
+            for i in 0..120 {
+                let target = if is_audible {
+                    clean_unit(snap.radial_120[i])
+                } else {
+                    0.0
+                };
+                smooth_follow(&mut self.inertia_radial_120[i], target);
+            }
+        }
+        if run_reactor || run_xp || run_silk {
+            for i in 0..64 {
+                let target = if is_audible {
+                    clean_unit(snap.spectrum_64[i])
+                } else {
+                    0.0
+                };
+                smooth_follow(&mut self.inertia_spec_64[i], target);
+            }
+        }
+        if run_inspector || run_xp {
+            if is_audible && snap.wave_l.len() >= 16 && snap.wave_r.len() >= 16 {
+                let n = snap.wave_l.len().min(snap.wave_r.len());
+                let denom = (n - 1).max(1) as f32;
+                let w_k = (1.0 - (-26.0 * dt).exp()).clamp(0.25, 1.0);
+                for i in 0..128 {
+                    let src_idx = (((i as f32) / 127.0) * denom).round() as usize;
+                    let idx = src_idx.min(n - 1);
+                    let tl = clean_wave(snap.wave_l[idx]);
+                    let tr = clean_wave(snap.wave_r[idx]);
+                    self.inertia_wave_l[i] += (tl - self.inertia_wave_l[i]) * w_k;
+                    self.inertia_wave_r[i] += (tr - self.inertia_wave_r[i]) * w_k;
+                }
+            } else {
+                let wave_decay = (-1.35 * dt).exp();
+                for i in 0..128 {
+                    self.inertia_wave_l[i] *= wave_decay;
+                    self.inertia_wave_r[i] *= wave_decay;
+                    if self.inertia_wave_l[i].abs() < 1e-4 {
+                        self.inertia_wave_l[i] = 0.0;
+                    }
+                    if self.inertia_wave_r[i].abs() < 1e-4 {
+                        self.inertia_wave_r[i] = 0.0;
+                    }
+                }
+            }
+        }
 
         if run_inspector {
             // Update adaptive spectrogram / FFT frequency ceiling (`24 kHz` default -> `48 kHz` / `96 kHz` on ultrasonic content)
@@ -661,8 +928,8 @@ impl VisualizerState {
                 snap.analyzed_frames,
             );
 
-            // 0. True Fixed-Coordinate CRT Phosphor Persistence (`声场图`)
-            let phos_decay = (-2.25 * dt).exp();
+            // 0. True Fixed-Coordinate CRT Phosphor Persistence (`声场图`) — smooth ~2.4s afterglow
+            let phos_decay = (-1.65 * dt).exp();
             for dot in &mut self.soundstage_phosphor {
                 dot.life *= phos_decay;
             }
@@ -739,13 +1006,14 @@ impl VisualizerState {
                     });
                 }
             } else {
-                let decay = (-10.0 * dt).exp();
+                // Smooth ~2.0s studio meter ballistics instead of abrupt 0.3s snap
+                let decay = (-2.35 * dt).exp();
                 self.smooth_lvl_l *= decay;
                 self.smooth_lvl_r *= decay;
-                if self.smooth_lvl_l < 0.004 {
+                if self.smooth_lvl_l < 0.003 {
                     self.smooth_lvl_l = 0.0;
                 }
-                if self.smooth_lvl_r < 0.004 {
+                if self.smooth_lvl_r < 0.003 {
                     self.smooth_lvl_r = 0.0;
                 }
             }
@@ -753,14 +1021,16 @@ impl VisualizerState {
 
         if run_osu {
             if reduce_motion {
-                self.emblem_scale = 1.0 + snap.bass_energy * 0.03;
+                self.emblem_scale = 1.0 + self.inertia_bass * 0.03;
+                self.emblem_vel = 0.0;
+                self.inertia_groove = 0.0;
+                self.ripples.clear();
             } else {
-                let bpm_norm = ((snap.estimated_bpm - 70.0) / 110.0).clamp(0.0, 1.2);
                 self.osu_rot = (self.osu_rot
-                    + dt * (0.11 + snap.bass_energy * 0.22 + bpm_norm * 0.06))
+                    + dt * (0.11 + self.inertia_bass * 0.22 + self.inertia_bpm_norm * 0.06))
                     % (2.0 * PI);
                 if snap.beat_triggered && is_audible {
-                    self.emblem_vel += 2.65 + snap.bass_energy * 1.45;
+                    self.emblem_vel += 2.65 + self.inertia_bass * 1.45;
                     if self.ripples.len() < 7 {
                         self.ripples.push(ShockwaveRing {
                             radius_extra: 0.0,
@@ -768,23 +1038,39 @@ impl VisualizerState {
                         });
                     }
                 }
-                let pll_groove = if is_audible {
+                let groove_target = if is_audible && snap.beat_phase.is_finite() {
                     (-snap.beat_phase.clamp(0.0, 1.0) * 5.4).exp() * 0.055
                 } else {
                     0.0
                 };
-                let target_scale = 1.0 + pll_groove + snap.bass_energy * 0.035;
+                if groove_target > self.inertia_groove {
+                    self.inertia_groove += (groove_target - self.inertia_groove) * atk_k;
+                } else {
+                    self.inertia_groove *= (-1.45 * dt).exp();
+                    if self.inertia_groove < 1e-5 {
+                        self.inertia_groove = 0.0;
+                    }
+                }
+                let ambient_breath =
+                    0.014 * (self.ambient_phase * 0.92).sin() * self.ambient_blend;
+                let target_scale =
+                    1.0 + self.inertia_groove + self.inertia_bass * 0.035 + ambient_breath;
                 let force = -205.0 * (self.emblem_scale - target_scale) - 19.0 * self.emblem_vel;
                 self.emblem_vel += force * dt;
                 self.emblem_scale = (self.emblem_scale + self.emblem_vel * dt).clamp(0.94, 1.28);
 
                 for rip in &mut self.ripples {
-                    rip.radius_extra += (155.0 + snap.bass_energy * 165.0) * dt;
-                    rip.alpha -= 0.78 * dt;
+                    rip.radius_extra += (145.0 + self.inertia_bass * 165.0) * dt;
+                    rip.alpha -= 0.68 * dt;
                 }
                 self.ripples.retain(|r| r.alpha > 0.01);
 
-                let energy_boost = 1.0 + snap.bass_energy * 2.6 + snap.beat_pulse * 1.9;
+                let ambient_drift =
+                    0.15 * (0.5 + 0.5 * (self.ambient_phase * 0.72).sin()) * self.ambient_blend;
+                let energy_boost = 0.85
+                    + self.inertia_bass * 2.6
+                    + self.inertia_beat_pulse * 1.9
+                    + ambient_drift;
                 for p in &mut self.particles {
                     p.dist_norm += p.speed * energy_boost * dt;
                     if p.dist_norm >= 1.0 {
@@ -1000,13 +1286,31 @@ impl VisualizerState {
                     }
                 }
             } else {
-                self.broadband_ema = 0.0;
-                self.bass_ema = 0.0;
-                self.mid_ema = 0.0;
-                self.high_ema = 0.0;
-                self.shockwave_strength = 0.0;
-                self.matrix_kick_cd = 0.0;
-                self.flux_cooldown_sec = 0.0;
+                // Smooth exponential EMA decay instead of snapping to zero on frame 1 of silence
+                let ema_decay = (-1.6 * dt).exp();
+                self.broadband_ema *= ema_decay;
+                self.bass_ema *= ema_decay;
+                self.mid_ema *= ema_decay;
+                self.high_ema *= ema_decay;
+                if self.broadband_ema < 1e-5 {
+                    self.broadband_ema = 0.0;
+                }
+                if self.bass_ema < 1e-5 {
+                    self.bass_ema = 0.0;
+                }
+                if self.mid_ema < 1e-5 {
+                    self.mid_ema = 0.0;
+                }
+                if self.high_ema < 1e-5 {
+                    self.high_ema = 0.0;
+                }
+                self.shockwave_radius += 1.45 * dt;
+                self.shockwave_strength *= (-2.6 * dt).exp();
+                if self.shockwave_strength < 1e-4 {
+                    self.shockwave_strength = 0.0;
+                }
+                self.matrix_kick_cd = (self.matrix_kick_cd - dt).max(0.0);
+                self.flux_cooldown_sec = (self.flux_cooldown_sec - dt).max(0.0);
                 if run_rods {
                     for rod in &mut self.rods {
                         if rod.z > 0.0 || rod.vz != 0.0 {
@@ -1045,16 +1349,13 @@ impl VisualizerState {
         if run_xp && !reduce_motion {
             for i in 0..48 {
                 let src_idx = (i * 64 / 48).min(63);
-                let val = if is_audible {
-                    snap.spectrum_64[src_idx]
-                } else {
-                    0.0
-                };
+                let val = self.inertia_spec_64[src_idx];
                 if val >= self.xp_peaks[i] && val > 0.0 {
                     self.xp_peaks[i] = val;
                     self.xp_peak_vel[i] = -0.04;
                 } else if self.xp_peaks[i] > 0.0 {
-                    let grav = if is_audible { 0.62 } else { 1.35 };
+                    // Consistent gentle float-down gravity instead of abrupt 2.2x slam on silence
+                    let grav = 0.58;
                     self.xp_peak_vel[i] += grav * dt;
                     self.xp_peaks[i] =
                         (self.xp_peaks[i] - self.xp_peak_vel[i].max(0.0) * dt).max(0.0);
@@ -2008,7 +2309,26 @@ impl VisualizerState {
                 }
             }
         } else {
-            r.fill_circle(cx, cy - 2.0, 1.8, SOUNDSTAGE_MONO_BLUE.with_alpha(0.58));
+            if !self.last_reduce_motion && self.ambient_blend > 0.01 {
+                let breath = 0.5 + 0.5 * (self.ambient_phase * 0.95).sin();
+                let glow_r = (rad * (0.14 + 0.08 * breath)).max(10.0);
+                r.fill_radial_glow(
+                    cx,
+                    cy - 2.0,
+                    glow_r,
+                    glow_r * 0.72,
+                    SOUNDSTAGE_MONO_BLUE.with_alpha((0.10 + 0.08 * breath) * self.ambient_blend),
+                    SOUNDSTAGE_MONO_BLUE.with_alpha(0.0),
+                );
+                r.fill_circle(
+                    cx,
+                    cy - 2.0,
+                    1.8 + 0.55 * breath * self.ambient_blend,
+                    SOUNDSTAGE_MONO_BLUE.with_alpha(0.56 + 0.24 * breath * self.ambient_blend),
+                );
+            } else {
+                r.fill_circle(cx, cy - 2.0, 1.8, SOUNDSTAGE_MONO_BLUE.with_alpha(0.58));
+            }
         }
 
         // Bottom Symmetric Left (`L`) & Right (`R`) Stereo Channel Level Bars!
@@ -2124,35 +2444,51 @@ impl VisualizerState {
             Color::rgba(255, 255, 255, 0.07),
             1.0,
         );
-        if snap.wave_l.len() >= 16 {
-            let n = snap.wave_l.len();
-            let step_i = if n >= 160 { 2 } else { 1 };
+        {
+            const N_WAVE: usize = 128;
             self.scratch_pts_a.clear();
             self.scratch_pts_b.clear();
-            let denom = (n - 1) as f32;
-            for i in (0..n).step_by(step_i) {
-                let x = inner.x + (i as f32 / denom) * inner.w;
-                self.scratch_pts_a
-                    .push((x, mid_y - snap.wave_l[i] * wave_h * 0.45));
-                self.scratch_pts_b
-                    .push((x, mid_y - snap.wave_r[i] * wave_h * 0.45));
+            let denom = (N_WAVE - 1) as f32;
+            let show_idle_trace = !self.last_reduce_motion && self.ambient_blend > 0.01;
+            let phase = self.ambient_phase;
+            for i in (0..N_WAVE).step_by(2) {
+                let u = (i as f32) / denom;
+                let x = inner.x + u * inner.w;
+                let idle_env = (u * PI).sin().max(0.0);
+                let idle_l = if show_idle_trace {
+                    (u * 4.0 * PI - phase * 1.15).sin() * 0.045 * idle_env * self.ambient_blend
+                } else {
+                    0.0
+                };
+                let idle_r = if show_idle_trace {
+                    (u * 4.0 * PI - phase * 1.15 + 0.65).sin()
+                        * 0.036
+                        * idle_env
+                        * self.ambient_blend
+                } else {
+                    0.0
+                };
+                let wl = (self.inertia_wave_l[i] + idle_l).clamp(-1.0, 1.0);
+                let wr = (self.inertia_wave_r[i] + idle_r).clamp(-1.0, 1.0);
+                self.scratch_pts_a.push((x, mid_y - wl * wave_h * 0.45));
+                self.scratch_pts_b.push((x, mid_y - wr * wave_h * 0.45));
             }
             r.draw_polyline(&self.scratch_pts_b, Theme::SIGNAL_CYAN.with_alpha(0.68), 1.3, false);
             r.draw_polyline(&self.scratch_pts_a, Theme::ACCENT_RED.with_alpha(0.90), 1.6, false);
         }
 
-        // Bottom sub-region: 32-band musical spectrum with peak-hold caps
+        // Bottom sub-region: 32-band musical spectrum with smooth inertia settle & peak-hold caps
         let step = inner.w / 32.0;
         let bw = (step * 0.68).max(2.5);
         let base_y = spec_y + spec_h;
         for i in 0..32 {
-            let v = snap.spectrum_32[i].clamp(0.0, 1.0);
+            let v = self.inertia_spec_32[i].clamp(0.0, 1.0);
             let bh = (v * spec_h).max(2.0);
             let bx = inner.x + (i as f32) * step + (step - bw) * 0.5;
             let bar_col = Theme::SIGNAL_CYAN.lerp(Theme::ACCENT_RED, (i as f32) / 31.0);
             r.fill_rounded_rect(RectF::new(bx, base_y - bh, bw, bh), 2.0, bar_col);
 
-            let pk = snap.peaks_32[i].clamp(0.0, 1.0);
+            let pk = snap.peaks_32[i].clamp(0.0, 1.0).max(v);
             if pk > 0.03 {
                 r.fill_rect(
                     RectF::new(bx, (base_y - pk * spec_h - 2.0).max(spec_y), bw, 2.0),
@@ -2182,13 +2518,23 @@ impl VisualizerState {
         let base_r = (min_dim * 0.215).clamp(58.0, 138.0);
         let pulse_r = base_r * self.emblem_scale;
 
-        // Ambient radial stage bloom reactive to bass & beat
+        // Ambient radial stage bloom reactive to inertia beat & calm idle breathing
+        let ambient_glow = if !self.last_reduce_motion {
+            0.035 * (0.5 + 0.5 * (self.ambient_phase * 0.85).sin()) * self.ambient_blend
+        } else {
+            0.0
+        };
         r.fill_radial_glow(
             cx,
             cy,
             pulse_r * 2.8,
             pulse_r * 2.8,
-            Color::rgba(250, 45, 72, 0.11 + snap.beat_pulse * 0.14),
+            Color::rgba(
+                250,
+                45,
+                72,
+                (0.11 + self.inertia_beat_pulse * 0.14 + ambient_glow).clamp(0.0, 0.34),
+            ),
             Color::rgba(16, 12, 28, 0.0),
         );
 
@@ -2226,7 +2572,8 @@ impl VisualizerState {
                 ((total_bars - i) as f32) / (half as f32)
             };
             let bin = ((mirror_t * 119.0).round() as usize).min(119);
-            let val = snap.radial_120[bin].clamp(0.0, 1.0);
+            let ambient_v = self.eval_ambient_ripple(mirror_t);
+            let val = self.inertia_radial_120[bin].max(ambient_v).clamp(0.0, 1.0);
             let len = 4.0 + val.powf(1.12) * max_bar_len;
 
             let ang = -PI * 0.5 + self.osu_rot + (i as f32 / total_bars as f32) * 2.0 * PI;
@@ -2279,9 +2626,15 @@ impl VisualizerState {
             );
         }
 
-        // Subtle BPM pill inside lower edge of emblem (with PLL beat-phase indicator dot)
+        // Subtle BPM pill inside lower edge of emblem (smoothly transitions to ambient breath on silence)
         let bpm_pill = RectF::new(cx - 48.0, cy + inner_r * 0.46, 96.0, 22.0);
-        let beat_flash = (-snap.beat_phase.clamp(0.0, 1.0) * 6.0).exp();
+        let beat_flash = if snap.active_signal {
+            (-snap.beat_phase.clamp(0.0, 1.0) * 6.0).exp()
+        } else if !self.last_reduce_motion {
+            (0.15 + 0.25 * (0.5 + 0.5 * (self.ambient_phase * 0.92).sin())) * self.ambient_blend
+        } else {
+            0.0
+        };
         r.fill_rounded_rect(bpm_pill, 11.0, Color::rgba(10, 10, 15, 0.76));
         r.stroke_rounded_rect(
             bpm_pill,
@@ -2310,7 +2663,7 @@ impl VisualizerState {
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
-        snap: &LiveVisualizerSnapshot,
+        _snap: &LiveVisualizerSnapshot,
         smtc: &SmtcState,
         artwork_key: Option<&str>,
     ) {
@@ -2346,7 +2699,13 @@ impl VisualizerState {
             .map(|p| p.z)
             .sum::<f32>()
             / (self.matrix_pillars.len().max(1) as f32);
-        let core_glow_energy = ((mean_z / 11.5) + snap.bass_energy * 0.52).clamp(0.16, 1.0);
+        let ambient_core_pulse = if !self.last_reduce_motion {
+            0.09 * (0.5 + 0.5 * (self.ambient_phase * 0.82).sin()) * self.ambient_blend
+        } else {
+            0.0
+        };
+        let core_glow_energy =
+            ((mean_z / 11.5) + self.inertia_bass * 0.52 + ambient_core_pulse).clamp(0.16, 1.0);
 
         // Soft ambient purple-magenta under-glow beneath the matrix floor
         r.fill_radial_glow(
@@ -2389,7 +2748,18 @@ impl VisualizerState {
             }
 
             let rest_dome = (-2.9 * d * d).exp() * (2.6 + p.seed * 2.4);
-            let h = (p.z * persp + rest_dome).clamp(0.5, 92.0);
+            let ambient_lift = if !self.last_reduce_motion {
+                let dome = (-1.95 * d * d).exp();
+                let wave =
+                    (d * 5.2 - self.ambient_phase * 1.15 + p.angle + p.seed * 3.1).sin() * 0.5
+                        + 0.5;
+                let tail = self.inertia_bass * 11.0 * dome * (0.65 + 0.35 * wave);
+                let breath = self.ambient_blend * dome * (1.2 + 2.9 * wave);
+                tail + breath
+            } else {
+                0.0
+            };
+            let h = (p.z * persp + rest_dome + ambient_lift).clamp(0.5, 92.0);
             let h_norm = (h / 54.0).clamp(0.0, 1.0);
             let core_prox = (1.0 - (d / 0.88).clamp(0.0, 1.0)).powf(1.55);
 
@@ -2563,10 +2933,15 @@ impl VisualizerState {
         // Ambient Cherenkov radiation under-glow beneath the RBMK core vessel
         let total_lift: f32 =
             self.rods.iter().map(|rd| rd.z).sum::<f32>() / (self.rods.len().max(1) as f32);
-        let cherenkov_intensity = if total_lift > 0.05 {
-            (total_lift / 22.0 + snap.bass_energy * 0.35).clamp(0.08, 1.0)
+        let idle_cherenkov = if !self.last_reduce_motion {
+            0.05 + 0.065 * (0.5 + 0.5 * (self.ambient_phase * 0.88).sin()) * self.ambient_blend
         } else {
             0.05
+        };
+        let cherenkov_intensity = if total_lift > 0.05 || self.inertia_bass > 0.01 {
+            (total_lift / 22.0 + self.inertia_bass * 0.35).clamp(idle_cherenkov, 1.0)
+        } else {
+            idle_cherenkov
         };
         let core_rx = (body.w.min(body.h * 1.65) * 0.42).clamp(150.0, 380.0);
         let core_ry = core_rx * 0.53;
@@ -2700,7 +3075,7 @@ impl VisualizerState {
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
-        snap: &LiveVisualizerSnapshot,
+        _snap: &LiveVisualizerSnapshot,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
@@ -2761,12 +3136,16 @@ impl VisualizerState {
         );
 
         if self.xp_sub_preset % 3 == 2 {
-            // Classic WMP "Alchemy / Battery" rotating neon spirograph ribbons!
+            // Classic WMP "Alchemy / Battery" rotating neon spirograph ribbons (smooth inertia + ambient drift!)
             let cx = inner.center_x();
             let cy = inner.center_y();
             let rx = inner.w * 0.38;
             let ry = inner.h * 0.42;
-            let t = self.time_sec;
+            let t = if self.last_reduce_motion {
+                0.0
+            } else {
+                self.ambient_phase * 0.92
+            };
 
             for layer in 0..4 {
                 let lf = layer as f32;
@@ -2774,11 +3153,11 @@ impl VisualizerState {
                 for i in 0..=128 {
                     let u = (i as f32) / 128.0;
                     let ang = u * 2.0 * PI * (2.0 + lf) + t * (0.9 + lf * 0.32);
-                    let w_idx = (i * snap.wave_l.len() / 129).min(snap.wave_l.len() - 1);
+                    let w_idx = (i * 127 / 128).min(127);
                     let mod_r = 0.42
-                        + snap.bass_energy * 0.35
-                        + snap.wave_l[w_idx] * 0.28
-                        + (u * 12.0 + t * 2.1).sin() * 0.12;
+                        + self.inertia_bass * 0.35
+                        + self.inertia_wave_l[w_idx] * 0.28
+                        + (u * 12.0 + t * 2.1).sin() * (0.09 + 0.04 * self.ambient_blend);
                     let px = cx + rx * mod_r * (ang + lf * 0.7).cos();
                     let py = cy + ry * mod_r * (ang * 1.5 - t * 0.6).sin();
                     pts.push((px, py));
@@ -2793,17 +3172,34 @@ impl VisualizerState {
             }
         } else {
             let is_fire = (self.xp_sub_preset % 3) == 0;
-            // Upper WMP Stereo Scope Ribbon
+            // Upper WMP Stereo Scope Ribbon (smooth exponential decay + gentle calm idle breathing wave)
             let scope_cy = inner.y + inner.h * 0.20;
             let scope_amp = inner.h * 0.16;
-            if snap.wave_l.len() >= 16 {
-                let n = snap.wave_l.len();
-                let mut wl = Vec::with_capacity(n);
-                let mut wr = Vec::with_capacity(n);
-                for i in 0..n {
-                    let x = inner.x + (i as f32 / (n - 1) as f32) * inner.w;
-                    wl.push((x, scope_cy - snap.wave_l[i] * scope_amp));
-                    wr.push((x, scope_cy - snap.wave_r[i] * scope_amp * 0.85 + 3.0));
+            {
+                const N_W: usize = 128;
+                let mut wl = Vec::with_capacity(N_W);
+                let mut wr = Vec::with_capacity(N_W);
+                let denom = (N_W - 1) as f32;
+                let idle_on = !self.last_reduce_motion && self.ambient_blend > 0.01;
+                let ph = self.ambient_phase;
+                for i in 0..N_W {
+                    let u = (i as f32) / denom;
+                    let x = inner.x + u * inner.w;
+                    let env = (u * PI).sin().max(0.0);
+                    let amb_l = if idle_on {
+                        (u * 4.0 * PI - ph * 1.4).sin() * 0.09 * env * self.ambient_blend
+                    } else {
+                        0.0
+                    };
+                    let amb_r = if idle_on {
+                        (u * 4.0 * PI - ph * 1.4 + 0.85).sin() * 0.075 * env * self.ambient_blend
+                    } else {
+                        0.0
+                    };
+                    let sl = (self.inertia_wave_l[i] + amb_l).clamp(-1.0, 1.0);
+                    let sr = (self.inertia_wave_r[i] + amb_r).clamp(-1.0, 1.0);
+                    wl.push((x, scope_cy - sl * scope_amp));
+                    wr.push((x, scope_cy - sr * scope_amp * 0.85 + 3.0));
                 }
                 let w_col1 = if is_fire {
                     Color::rgba(0, 225, 255, 0.85)
@@ -2842,7 +3238,8 @@ impl VisualizerState {
 
             for i in 0..48 {
                 let src = (i * 64 / 48).min(63);
-                let v = snap.spectrum_64[src].clamp(0.0, 1.0);
+                let amb_v = self.eval_ambient_ripple((i as f32) / 47.0);
+                let v = self.inertia_spec_64[src].max(amb_v).clamp(0.0, 1.0);
                 let bh = (v * bars_h).max(2.0);
                 let bx = inner.x + (i as f32) * step + (step - bw) * 0.5;
                 let br = RectF::new(bx, base_y - bh, bw, bh);
@@ -2867,7 +3264,7 @@ impl VisualizerState {
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
-        snap: &LiveVisualizerSnapshot,
+        _snap: &LiveVisualizerSnapshot,
     ) {
         r.fill_rounded_rect(body, 16.0, Color::rgb(9, 10, 16));
         r.stroke_rounded_rect(body, 16.0, Theme::SEPARATOR, 1.0);
@@ -2877,13 +3274,23 @@ impl VisualizerState {
         let cy = body.center_y();
         let amp_max = body.h * 0.36;
 
-        // Ambient silk aurora stage bloom
+        // Ambient silk aurora stage bloom (smooth inertia + calm breathing when silent)
+        let breath_l = if !self.last_reduce_motion {
+            0.035 * (0.5 + 0.5 * (self.ambient_phase * 0.76).sin()) * self.ambient_blend
+        } else {
+            0.0
+        };
+        let breath_r = if !self.last_reduce_motion {
+            0.035 * (0.5 + 0.5 * (self.ambient_phase * 0.76 + 1.8).cos()) * self.ambient_blend
+        } else {
+            0.0
+        };
         r.fill_radial_glow(
             cx - body.w * 0.16,
             cy,
             body.w * 0.44,
             body.h * 0.42,
-            Color::rgba(250, 45, 72, 0.10 + snap.bass_energy * 0.12),
+            Color::rgba(250, 45, 72, 0.10 + self.inertia_bass * 0.12 + breath_l),
             Color::rgba(9, 10, 16, 0.0),
         );
         r.fill_radial_glow(
@@ -2891,7 +3298,7 @@ impl VisualizerState {
             cy,
             body.w * 0.44,
             body.h * 0.42,
-            Color::rgba(50, 173, 230, 0.10 + snap.high_energy * 0.14),
+            Color::rgba(50, 173, 230, 0.10 + self.inertia_high * 0.14 + breath_r),
             Color::rgba(9, 10, 16, 0.0),
         );
 
@@ -2903,6 +3310,12 @@ impl VisualizerState {
             Color::rgba(255, 214, 10, 0.54),
         ];
 
+        let silk_t = if self.last_reduce_motion {
+            0.0
+        } else {
+            self.silk_phase
+        };
+
         for (layer, &col) in colors.iter().enumerate() {
             let lf = layer as f32;
             self.scratch_pts_a.clear();
@@ -2912,13 +3325,20 @@ impl VisualizerState {
                 // Guard `.max(0.0)` before `.powf()` so `(1.0 * PI).sin() == -8.7e-8` NEVER yields `NaN`!
                 let env = (u * PI).sin().max(0.0).powf(0.85);
                 let b_idx = ((u * 63.0) as usize).min(63);
-                let spec_e = snap.spectrum_64[b_idx].clamp(0.0, 1.0);
-                let phase1 = u * (5.0 + lf * 1.4) * PI + self.time_sec * (1.8 + lf * 0.45);
-                let phase2 = u * (9.0 - lf) * PI - self.time_sec * 1.25;
+                let spec_e = self.inertia_spec_64[b_idx]
+                    .max(self.eval_ambient_ripple(u))
+                    .clamp(0.0, 1.0);
+                let phase1 = u * (5.0 + lf * 1.4) * PI + silk_t * (1.1 + lf * 0.28);
+                let phase2 = u * (9.0 - lf) * PI - silk_t * 0.82;
+                let base_floor = if self.last_reduce_motion {
+                    0.10
+                } else {
+                    0.14 + 0.04 * self.ambient_blend
+                };
                 let disp = (phase1.sin() * 0.62 + phase2.cos() * 0.38)
                     * env
                     * amp_max
-                    * (0.14 + spec_e * 0.75 + snap.bass_energy * 0.35);
+                    * (base_floor + spec_e * 0.75 + self.inertia_bass * 0.35);
                 let y = cy + if disp.is_finite() { disp } else { 0.0 };
                 self.scratch_pts_a.push((x, y));
             }
@@ -2959,4 +3379,264 @@ fn matrix_core_heat_color(t: f32) -> Color {
 fn fmt_viz_mmss(sec: f64) -> String {
     let s = sec.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_ambient_motion_evolves_smoothly_across_180_frames_without_discontinuity() {
+        let mut viz = VisualizerState::default();
+        let silent = LiveVisualizerSnapshot::default();
+        let dt = 1.0 / 60.0;
+
+        let mut prev_amb_phase = viz.ambient_phase();
+        let mut prev_silk_phase = viz.silk_phase();
+        let mut prev_blend = viz.ambient_blend();
+        let mut prev_ripple = viz.eval_ambient_ripple(0.5);
+        let (mut prev_rot, mut prev_scale, mut prev_p0) = viz.osu_motion_snapshot();
+
+        let mut min_ripple_after_warmup = f32::INFINITY;
+        let mut max_ripple_after_warmup = 0.0f32;
+        let mut particle_advances = 0usize;
+
+        for frame in 1..=180 {
+            viz.step(&silent, dt, false);
+
+            let amb_phase = viz.ambient_phase();
+            let silk_phase = viz.silk_phase();
+            let blend = viz.ambient_blend();
+            let (rot, scale, p0) = viz.osu_motion_snapshot();
+            let (ib, im, ih, ibp) = viz.inertia_energies();
+
+            assert!(amb_phase.is_finite() && silk_phase.is_finite() && blend.is_finite());
+            assert!(rot.is_finite() && scale.is_finite() && p0.is_finite());
+            assert!(ib.is_finite() && im.is_finite() && ih.is_finite() && ibp.is_finite());
+
+            // Continuous strictly-forward phase drift with zero abrupt jump
+            let d_amb = amb_phase - prev_amb_phase;
+            let d_silk = silk_phase - prev_silk_phase;
+            assert!(
+                d_amb > 0.005 && d_amb < 0.04,
+                "frame {frame}: ambient_phase step out of smooth range: {d_amb}"
+            );
+            assert!(
+                d_silk > 0.008 && d_silk < 0.05,
+                "frame {frame}: silk_phase step out of smooth range: {d_silk}"
+            );
+
+            // Smooth monotonic ambient blend ramp with zero step discontinuity
+            let d_blend = blend - prev_blend;
+            assert!(
+                d_blend >= -1e-6 && d_blend <= 0.03,
+                "frame {frame}: ambient_blend discontinuity: prev={prev_blend}, cur={blend}"
+            );
+
+            // Smooth non-zero harmonic ripple floor across all u in [0, 1]
+            for &u in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let rv = viz.eval_ambient_ripple(u);
+                assert!(rv.is_finite() && (0.0..=0.15).contains(&rv));
+            }
+            let r_mid = viz.eval_ambient_ripple(0.5);
+            assert!(
+                (r_mid - prev_ripple).abs() <= 0.01,
+                "frame {frame}: ripple step jump: prev={prev_ripple}, cur={r_mid}"
+            );
+            if frame >= 60 {
+                min_ripple_after_warmup = min_ripple_after_warmup.min(r_mid);
+                max_ripple_after_warmup = max_ripple_after_warmup.max(r_mid);
+            }
+
+            // OsuCircle emblem rotation & particle drift remain continuously alive in silence
+            let d_rot = (rot - prev_rot).rem_euclid(2.0 * PI);
+            assert!(d_rot > 0.0005 && d_rot < 0.02, "frame {frame}: rot jump {d_rot}");
+            assert!(
+                (scale - prev_scale).abs() < 0.015,
+                "frame {frame}: emblem scale jump: prev={prev_scale}, cur={scale}"
+            );
+            let d_p0 = (p0 - prev_p0).rem_euclid(1.0);
+            if d_p0 > 0.0005 {
+                particle_advances += 1;
+            }
+
+            prev_amb_phase = amb_phase;
+            prev_silk_phase = silk_phase;
+            prev_blend = blend;
+            prev_ripple = r_mid;
+            prev_rot = rot;
+            prev_scale = scale;
+            prev_p0 = p0;
+        }
+
+        assert!(
+            viz.ambient_blend() > 0.85,
+            "ambient_blend should smoothly approach 1.0 after 3s silence: {}",
+            viz.ambient_blend()
+        );
+        assert!(
+            max_ripple_after_warmup > 0.03 && max_ripple_after_warmup > min_ripple_after_warmup + 0.005,
+            "ambient ripple must actively breathe over 180 silent frames: min={min_ripple_after_warmup}, max={max_ripple_after_warmup}"
+        );
+        assert_eq!(
+            particle_advances, 180,
+            "particles must drift on every single silent frame without stalling"
+        );
+
+        for &st in &VizStyle::ALL {
+            viz.style = st;
+            assert!(
+                viz.wants_ambient_frame(false),
+                "style {st:?} must report wants_ambient_frame(false) == true"
+            );
+            assert!(
+                !viz.wants_ambient_frame(true),
+                "style {st:?} must respect reduce_motion == true"
+            );
+            assert!(
+                !viz.has_settling_motion(),
+                "style {st:?} must report has_settling_motion() == false during pure silence so >72Hz power-cap engages"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_to_silence_transition_has_smooth_exponential_inertia_no_instant_drop() {
+        let mut viz = VisualizerState::default();
+        let mut loud = LiveVisualizerSnapshot {
+            active_signal: true,
+            rms_db: -14.0,
+            peak_db_l: -9.0,
+            peak_db_r: -9.0,
+            bass_energy: 0.85,
+            mid_energy: 0.72,
+            high_energy: 0.60,
+            beat_pulse: 0.90,
+            beat_triggered: true,
+            estimated_bpm: 128.0,
+            ..LiveVisualizerSnapshot::default()
+        };
+        loud.spectrum_64.fill(0.75);
+        loud.spectrum_32.fill(0.75);
+        loud.radial_120.fill(0.75);
+        loud.wave_l = (0..128).map(|i| ((i as f32) * 0.25).sin() * 0.7).collect();
+        loud.wave_r = (0..128).map(|i| ((i as f32) * 0.25).cos() * 0.7).collect();
+        loud.soundstage_lr = (0..128).map(|i| [loud.wave_l[i], loud.wave_r[i]]).collect();
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..30 {
+            viz.step(&loud, dt, false);
+        }
+        let (bass_before, mid_before, high_before, beat_before) = viz.inertia_energies();
+        let (_, lvl_l_before, _) = viz.soundstage_stats();
+        assert!(bass_before > 0.75 && mid_before > 0.65 && high_before > 0.50);
+        assert!(lvl_l_before > 0.65);
+
+        let silent = LiveVisualizerSnapshot::default();
+        let mut prev_silk = viz.silk_phase();
+        let mut prev_bass = bass_before;
+
+        // Frame 1 of silence: MUST NOT snap to 0, and active inertia styles report has_settling_motion() == true!
+        viz.step(&silent, dt, false);
+        for &st in &[
+            VizStyle::AudioInspector,
+            VizStyle::OsuCircle,
+            VizStyle::WinXpRetro,
+            VizStyle::SilkAurora,
+        ] {
+            viz.style = st;
+            assert!(
+                viz.has_settling_motion(),
+                "style {st:?} must report has_settling_motion() == true immediately after audio stops"
+            );
+        }
+        let (bass_f1, mid_f1, high_f1, beat_f1) = viz.inertia_energies();
+        assert!(
+            bass_f1 > bass_before * 0.92
+                && mid_f1 > mid_before * 0.92
+                && high_f1 > high_before * 0.92
+                && beat_f1 > beat_before * 0.92,
+            "frame 1 of silence must not snap energies down: before=({bass_before},{mid_before},{high_before}), f1=({bass_f1},{mid_f1},{high_f1})"
+        );
+
+        // Step through 120 silent frames (2.0 seconds) checking monotonic smooth decay & forward silk phase
+        for frame in 2..=120 {
+            viz.step(&silent, dt, false);
+            let (b, _, _, _) = viz.inertia_energies();
+            let sp = viz.silk_phase();
+            assert!(
+                sp > prev_silk,
+                "frame {frame}: silk_phase must never jump backward during decay: prev={prev_silk}, cur={sp}"
+            );
+            assert!(
+                b <= prev_bass + 1e-6 && (prev_bass - b) <= 0.04,
+                "frame {frame}: bass inertia discontinuity: prev={prev_bass}, cur={b}"
+            );
+            if frame == 30 {
+                // At 0.5s of silence: smooth graceful decay (~45-70% remaining)
+                assert!(
+                    b > bass_before * 0.40 && b < bass_before * 0.75,
+                    "at 0.5s bass should be mid-decay: b={b}, before={bass_before}"
+                );
+            }
+            if frame == 90 {
+                // At 1.5s of silence: gentle tail still settling (~10-30%) while ambient breathes in
+                assert!(
+                    b > bass_before * 0.08 && b < bass_before * 0.35,
+                    "at 1.5s bass should still have smooth inertia tail: b={b}, before={bass_before}"
+                );
+                assert!(
+                    viz.ambient_blend() > 0.55,
+                    "ambient_blend should smoothly crossfade in by 1.5s: {}",
+                    viz.ambient_blend()
+                );
+            }
+            prev_silk = sp;
+            prev_bass = b;
+        }
+    }
+
+    #[test]
+    fn reduce_motion_and_non_finite_inputs_stay_clean() {
+        let mut viz = VisualizerState::default();
+        let silent = LiveVisualizerSnapshot::default();
+        for _ in 0..60 {
+            viz.step(&silent, 1.0 / 60.0, true);
+        }
+        assert_eq!(viz.ambient_phase(), 0.0);
+        assert_eq!(viz.silk_phase(), 0.0);
+        assert_eq!(viz.ambient_blend(), 0.0);
+        assert_eq!(viz.eval_ambient_ripple(0.5), 0.0);
+        assert!(!viz.wants_ambient_frame(true));
+
+        // Hostile NaN/Inf inputs must never poison state
+        let mut bad = LiveVisualizerSnapshot {
+            active_signal: true,
+            rms_db: f32::NAN,
+            peak_db_l: f32::INFINITY,
+            peak_db_r: f32::NEG_INFINITY,
+            bass_energy: f32::NAN,
+            mid_energy: f32::INFINITY,
+            high_energy: f32::NEG_INFINITY,
+            beat_pulse: f32::NAN,
+            estimated_bpm: f32::NAN,
+            beat_phase: f32::NAN,
+            ..LiveVisualizerSnapshot::default()
+        };
+        bad.spectrum_64[0] = f32::NAN;
+        bad.spectrum_32[0] = f32::INFINITY;
+        bad.radial_120[0] = f32::NEG_INFINITY;
+        bad.wave_l = vec![f32::NAN; 32];
+        bad.wave_r = vec![f32::INFINITY; 32];
+        for _ in 0..10 {
+            viz.step(&bad, f32::NAN, false);
+        }
+        assert!(viz.ambient_phase().is_finite());
+        assert!(viz.silk_phase().is_finite());
+        assert!(viz.ambient_blend().is_finite());
+        let (b, m, h, bp) = viz.inertia_energies();
+        assert!(b.is_finite() && m.is_finite() && h.is_finite() && bp.is_finite());
+        let (rot, scale, p0) = viz.osu_motion_snapshot();
+        assert!(rot.is_finite() && scale.is_finite() && p0.is_finite());
+    }
 }

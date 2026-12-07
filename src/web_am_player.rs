@@ -2,7 +2,7 @@
 
 use crate::am_agent::{format_artwork_template, AgentTrackInput};
 use crate::audio_viz::WM_APP_AUDIO_WAKE;
-use crate::backends::WebAmStatus;
+use crate::backends::{RepeatMode, WebAmStatus};
 use crate::smtc::SmtcState;
 use crate::sync_guard::{LockFault, TrackedMutex};
 use base64::{engine::general_purpose, Engine as _};
@@ -2539,6 +2539,41 @@ pub fn get_saved_volume() -> f64 {
     f32::from_bits(DESIRED_VOLUME_BITS.load(std::sync::atomic::Ordering::Acquire)) as f64
 }
 
+static DESIRED_SHUFFLE: AtomicBool = AtomicBool::new(false);
+static DESIRED_REPEAT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_desired_shuffle(enabled: bool) {
+    DESIRED_SHUFFLE.store(enabled, Ordering::Release);
+}
+
+pub fn set_desired_repeat_mode(mode: RepeatMode) {
+    DESIRED_REPEAT_MODE.store(mode.to_u8(), Ordering::Release);
+}
+
+pub async fn set_shuffle(enabled: bool) -> Result<SmtcState, String> {
+    set_desired_shuffle(enabled);
+    let port = RUNTIME
+        .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::set_shuffle")
+        .map(|g| g.cdp_port)
+        .unwrap_or(0);
+    if port == 0 {
+        return Ok(read_cached_state());
+    }
+    control("shuffle", Some(if enabled { 1.0 } else { 0.0 })).await
+}
+
+pub async fn set_repeat_mode(mode: RepeatMode) -> Result<SmtcState, String> {
+    set_desired_repeat_mode(mode);
+    let port = RUNTIME
+        .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::set_repeat_mode")
+        .map(|g| g.cdp_port)
+        .unwrap_or(0);
+    if port == 0 {
+        return Ok(read_cached_state());
+    }
+    control("repeat", Some(mode.musickit_code() as f64)).await
+}
+
 pub async fn play_tracks(
     tracks: Vec<AgentTrackInput>,
     start_index: usize,
@@ -2568,12 +2603,18 @@ pub async fn play_tracks(
     idx = idx.min(ids.len() - 1);
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
     let desired_vol = get_saved_volume().clamp(0.0, 1.0);
+    let desired_shuf: u8 = if DESIRED_SHUFFLE.load(Ordering::Acquire) { 1 } else { 0 };
+    let desired_rep: u8 = RepeatMode::from_u8(DESIRED_REPEAT_MODE.load(Ordering::Acquire)).musickit_code();
     let js = format!(
         r#"(async () => {{
             const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
             if (!mk) return "NO_MK";
             mk.volume = {desired_vol:.3};
+            mk.shuffleMode = {desired_shuf};
+            mk.repeatMode = {desired_rep};
             await mk.setQueue({{ songs: {ids_json}, startWith: {idx}, startPlaying: true }});
+            mk.shuffleMode = {desired_shuf};
+            mk.repeatMode = {desired_rep};
             if (mk.playbackState !== 2) {{
                 try {{ await mk.play(); }} catch (e) {{}}
             }}
@@ -2603,12 +2644,15 @@ pub async fn play_container(
     let port = ensure_started(storefront, !hide_window).await?;
     let id_json = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string());
     let desired_vol = get_saved_volume().clamp(0.0, 1.0);
+    let desired_shuf: u8 = if DESIRED_SHUFFLE.load(Ordering::Acquire) { 1 } else { 0 };
+    let desired_rep: u8 = RepeatMode::from_u8(DESIRED_REPEAT_MODE.load(Ordering::Acquire)).musickit_code();
     let js = if kind.contains("station") {
         format!(
             r#"(async () => {{
                 const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
                 if (!mk) return "NO_MK";
                 mk.volume = {desired_vol:.3};
+                mk.repeatMode = {desired_rep};
                 if (typeof mk.setStationQueue === 'function') {{
                     await mk.setStationQueue({{ station: {id_json} }});
                 }} else {{
@@ -2624,7 +2668,11 @@ pub async fn play_container(
                 const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
                 if (!mk) return "NO_MK";
                 mk.volume = {desired_vol:.3};
+                mk.shuffleMode = {desired_shuf};
+                mk.repeatMode = {desired_rep};
                 await mk.setQueue({{ playlist: {id_json}, startPlaying: true }});
+                mk.shuffleMode = {desired_shuf};
+                mk.repeatMode = {desired_rep};
                 try {{ await mk.play(); }} catch (e) {{}}
                 return "OK";
             }})()"#
@@ -2635,7 +2683,11 @@ pub async fn play_container(
                 const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
                 if (!mk) return "NO_MK";
                 mk.volume = {desired_vol:.3};
+                mk.shuffleMode = {desired_shuf};
+                mk.repeatMode = {desired_rep};
                 await mk.setQueue({{ album: {id_json}, startPlaying: true }});
+                mk.shuffleMode = {desired_shuf};
+                mk.repeatMode = {desired_rep};
                 try {{ await mk.play(); }} catch (e) {{}}
                 return "OK";
             }})()"#
@@ -2660,17 +2712,30 @@ pub(crate) fn build_control_js(act: &str, value: Option<f64>) -> Result<String, 
     }
     let js = match act {
         "play" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.play(); return 'ok'; })()".to_string(),
-        "pause" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (mk.playbackState === 2) await mk.pause(); return 'ok'; })()".to_string(),
-        "toggle" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (mk.playbackState === 2) { await mk.pause(); } else { if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.play(); } return 'ok'; })()".to_string(),
-        "next" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.skipToNextItem(); return 'ok'; })()".to_string(),
-        "prev" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.skipToPreviousItem(); return 'ok'; })()".to_string(),
+        "pause" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (mk.playbackState === 1 || mk.playbackState === 2 || mk.playbackState === 8) await mk.pause(); return 'ok'; })()".to_string(),
+        "toggle" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (mk.playbackState === 1 || mk.playbackState === 2 || mk.playbackState === 8) { await mk.pause(); } else { if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.play(); } return 'ok'; })()".to_string(),
+        "next" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.skipToNextItem(); if (mk.playbackState !== 2) await mk.play(); return 'ok'; })()".to_string(),
+        "prev" | "previous" => "(async () => { const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.skipToPreviousItem(); if (mk.playbackState !== 2) await mk.play(); return 'ok'; })()".to_string(),
         "seek" => {
             let s = value.unwrap_or(0.0).max(0.0);
-            format!("(async () => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; await mk.seekToTime({s:.3}); return 'ok'; }})()")
+            format!("(async () => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; if (!mk.queue || mk.queue.isEmpty) return 'EMPTY'; const wasPlaying = mk.playbackState === 2 || mk.playbackState === 1 || mk.playbackState === 8; await mk.seekToTime({s:.3}); if (wasPlaying && mk.playbackState !== 2) await mk.play(); return 'ok'; }})()")
         }
         "volume" => {
             let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
             format!("(() => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; mk.volume = {v:.3}; return 'ok'; }})()")
+        }
+        "shuffle" => {
+            let mode: u8 = if value.unwrap_or(0.0) >= 0.5 { 1 } else { 0 };
+            format!("(() => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; mk.shuffleMode = {mode}; return 'ok'; }})()")
+        }
+        "repeat" => {
+            let raw = value.unwrap_or(0.0).round() as i64;
+            let mode: u8 = match raw {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            };
+            format!("(() => {{ const mk = window.MusicKit && window.MusicKit.getInstance && window.MusicKit.getInstance(); if (!mk) return 'NO_MK'; mk.repeatMode = {mode}; return 'ok'; }})()")
         }
         _ => "(() => 'ok')()".to_string(),
     };
@@ -2696,7 +2761,7 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<SmtcState, Stri
         set_saved_volume(v);
     }
     let js = build_control_js(&act, value)?;
-    let res = cdp_eval_on_port(port, &js, act != "volume").await?;
+    let res = cdp_eval_on_port(port, &js, !matches!(act.as_str(), "volume" | "shuffle" | "repeat")).await?;
     if res.as_str() == Some("NO_MK") {
         return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
     }
@@ -2737,6 +2802,138 @@ pub async fn poll_playback_state() -> Result<SmtcState, String> {
         }
     }
     Ok(st)
+}
+
+struct WebAmPollSnapshot {
+    state: SmtcState,
+    authorized: bool,
+    storefront: String,
+    user_token: String,
+    state_num: i64,
+}
+
+/// Minimum reported `currentPlaybackTime` (20ms) required before a MusicKit `Playing`
+/// (`state == 2`) poll snapshot is treated as audio-onset calibrated. MusicKit JS often
+/// flips `playbackState` to `2` at `pos == 0.0` while Widevine/HLS is still priming;
+/// keeping `position_is_calibrated = false` and `sampled_at = None` until `pos > 0.02`
+/// prevents false `0:00 -> 0:01` extrapolation followed by snap-back to `0:00`.
+const WEB_AM_ONSET_MIN_POS_SEC: f64 = 0.02;
+
+fn parse_web_am_poll_snapshot(parsed: &Value, sampled_at: Instant) -> Option<WebAmPollSnapshot> {
+    let ready = parsed.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    if !ready {
+        return None;
+    }
+
+    let authorized = parsed
+        .get("authorized")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let storefront = parsed
+        .get("storefront")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let user_token = parsed
+        .get("userToken")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let state_num = parsed.get("state").and_then(Value::as_i64).unwrap_or(0);
+    let status = match state_num {
+        2 => "Playing",
+        3 => "Paused",
+        1 | 8 => "Paused",
+        _ => "Stopped",
+    }
+    .to_string();
+    let pos = parsed
+        .get("pos")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let dur = parsed
+        .get("dur")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let vol = parsed
+        .get("vol")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let id = parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let title = parsed
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let artist = parsed
+        .get("artist")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let album = parsed
+        .get("album")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let art_raw = parsed
+        .get("artwork")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let artwork_url = if art_raw.starts_with("http://") || art_raw.starts_with("https://") {
+        Some(format_artwork_template(art_raw, 600))
+    } else {
+        None
+    };
+
+    let playing_at_startup_zero = state_num == 2 && pos <= WEB_AM_ONSET_MIN_POS_SEC;
+    let position_is_calibrated = state_num == 2 && !playing_at_startup_zero;
+
+    let state = SmtcState {
+        active: !title.is_empty() || state_num == 2 || state_num == 3,
+        app_id: "AMLight.WebAppleMusic".to_string(),
+        title,
+        artist,
+        album,
+        status,
+        position_sec: pos,
+        duration_sec: dur,
+        thumbnail_base64: None,
+        artwork_url,
+        backend_mode: "web-am".to_string(),
+        audio_quality: Some(if authorized {
+            "AAC 256kbps (网页 MusicKit)".to_string()
+        } else {
+            "网页试听 (未登录)".to_string()
+        }),
+        volume: Some(vol),
+        agent_pid: None,
+        adam_id: if id.is_empty() { None } else { Some(id) },
+        stream_specs: None,
+        sampled_at: if playing_at_startup_zero {
+            None
+        } else {
+            Some(sampled_at)
+        },
+        timeline_updated_univ: 0,
+        position_is_calibrated,
+    };
+
+    Some(WebAmPollSnapshot {
+        state,
+        authorized,
+        storefront,
+        user_token,
+        state_num,
+    })
 }
 
 async fn poll_playback_state_core(allow_auto_hide: bool) -> Result<(SmtcState, bool), String> {
@@ -2801,106 +2998,18 @@ async fn poll_playback_state_core(allow_auto_hide: bool) -> Result<(SmtcState, b
             return Err(e);
         }
     };
+    let sampled_at = Instant::now();
     let raw_str = val.as_str().unwrap_or("{}");
     let parsed: Value = serde_json::from_str(raw_str).unwrap_or(Value::Null);
-    let ready = parsed.get("ready").and_then(Value::as_bool).unwrap_or(false);
-    if !ready {
+    let Some(WebAmPollSnapshot {
+        state: st,
+        authorized,
+        storefront: sf,
+        user_token: utok,
+        state_num,
+    }) = parse_web_am_poll_snapshot(&parsed, sampled_at)
+    else {
         return Ok((SmtcState::default(), false));
-    }
-
-    let authorized = parsed
-        .get("authorized")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let sf = parsed
-        .get("storefront")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let utok = parsed
-        .get("userToken")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let state_num = parsed.get("state").and_then(Value::as_i64).unwrap_or(0);
-    let status = match state_num {
-        2 => "Playing",
-        3 => "Paused",
-        1 | 8 => "Paused",
-        _ => "Stopped",
-    }
-    .to_string();
-    let pos = parsed
-        .get("pos")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let dur = parsed
-        .get("dur")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let vol = parsed
-        .get("vol")
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0)
-        .clamp(0.0, 1.0);
-    let id = parsed
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let title = parsed
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let artist = parsed
-        .get("artist")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let album = parsed
-        .get("album")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let art_raw = parsed
-        .get("artwork")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    let artwork_url = if art_raw.starts_with("http://") || art_raw.starts_with("https://") {
-        Some(format_artwork_template(art_raw, 600))
-    } else {
-        None
-    };
-
-    let st = SmtcState {
-        active: !title.is_empty() || state_num == 2 || state_num == 3,
-        app_id: "AMLight.WebAppleMusic".to_string(),
-        title,
-        artist,
-        album,
-        status,
-        position_sec: pos,
-        duration_sec: dur,
-        thumbnail_base64: None,
-        artwork_url,
-        backend_mode: "web-am".to_string(),
-        audio_quality: Some(if authorized {
-            "AAC 256kbps (网页 MusicKit)".to_string()
-        } else {
-            "网页试听 (未登录)".to_string()
-        }),
-        volume: Some(vol),
-        agent_pid: None,
-        adam_id: if id.is_empty() { None } else { Some(id) },
-        stream_specs: None,
-        sampled_at: Some(Instant::now()),
-        timeline_updated_univ: 0,
-        position_is_calibrated: true,
     };
 
     let mut trigger_auto_switch = false;
@@ -4323,5 +4432,129 @@ mod tests {
                 .expect_err("stalled writer must time out");
             assert_eq!(err, CDP_WRITE_TIMEOUT_ERR);
         });
+    }
+
+    #[test]
+    fn control_js_resumes_after_skip_seek_and_pauses_while_buffering() {
+        let pause_js = build_control_js("pause", None).expect("pause js");
+        assert!(
+            pause_js.contains("mk.playbackState === 1 || mk.playbackState === 2 || mk.playbackState === 8"),
+            "pause must pause during loading/playing/waiting states: {pause_js}"
+        );
+
+        let toggle_js = build_control_js("toggle", None).expect("toggle js");
+        assert!(
+            toggle_js.contains("mk.playbackState === 1 || mk.playbackState === 2 || mk.playbackState === 8"),
+            "toggle must pause during loading/playing/waiting states: {toggle_js}"
+        );
+
+        for act in ["next", "prev", "previous"] {
+            let js = build_control_js(act, None).expect("skip js");
+            assert!(
+                js.contains("if (mk.playbackState !== 2) await mk.play();"),
+                "action '{act}' must resume playback after skip when not Playing: {js}"
+            );
+        }
+
+        let seek_js = build_control_js("seek", Some(42.5)).expect("seek js");
+        let capture_pos = seek_js
+            .find("const wasPlaying = mk.playbackState === 2 || mk.playbackState === 1 || mk.playbackState === 8;")
+            .expect("seek must capture wasPlaying before seekToTime");
+        let seek_pos = seek_js
+            .find("await mk.seekToTime(42.500);")
+            .expect("seek must call seekToTime");
+        let resume_pos = seek_js
+            .find("if (wasPlaying && mk.playbackState !== 2) await mk.play();")
+            .expect("seek must resume playback if wasPlaying");
+        assert!(capture_pos < seek_pos && seek_pos < resume_pos);
+    }
+
+    #[test]
+    fn poll_snapshot_marks_calibrated_only_when_playing_and_sets_sampled_at() {
+        let ts = Instant::now();
+        for (mk_state, expected_cal, expected_status) in [
+            (2, true, "Playing"),
+            (1, false, "Paused"),
+            (8, false, "Paused"),
+            (3, false, "Paused"),
+            (9, false, "Stopped"),
+        ] {
+            let payload = serde_json::json!({
+                "ready": true,
+                "authorized": true,
+                "storefront": "us",
+                "userToken": "",
+                "state": mk_state,
+                "pos": 45.25,
+                "dur": 210.0,
+                "vol": 0.8,
+                "id": "1440857781",
+                "title": "Song",
+                "artist": "Artist",
+                "album": "Album",
+                "artwork": ""
+            });
+            let snap = parse_web_am_poll_snapshot(&payload, ts).expect("ready snapshot");
+            assert_eq!(snap.state.status, expected_status);
+            assert_eq!(snap.state.sampled_at, Some(ts));
+            assert_eq!(
+                snap.state.position_is_calibrated, expected_cal,
+                "mk_state={mk_state} must have position_is_calibrated={expected_cal}"
+            );
+        }
+    }
+
+    #[test]
+    fn playing_at_zero_holds_uncalibrated_without_sampled_at_until_audio_advances() {
+        let ts = Instant::now();
+        for startup_pos in [0.0, 0.01, 0.02] {
+            let payload = serde_json::json!({
+                "ready": true,
+                "authorized": true,
+                "storefront": "us",
+                "userToken": "",
+                "state": 2,
+                "pos": startup_pos,
+                "dur": 210.0,
+                "vol": 0.8,
+                "id": "1440857781",
+                "title": "Song",
+                "artist": "Artist",
+                "album": "Album",
+                "artwork": ""
+            });
+            let snap = parse_web_am_poll_snapshot(&payload, ts).expect("ready snapshot");
+            assert_eq!(snap.state.status, "Playing");
+            assert!(
+                !snap.state.position_is_calibrated,
+                "Playing at startup pos={startup_pos} must stay uncalibrated until > 0.02s"
+            );
+            assert_eq!(
+                snap.state.sampled_at, None,
+                "Playing at startup pos={startup_pos} must emit sampled_at=None to block false 0:00->0:01 drift"
+            );
+        }
+
+        // Once MusicKit advances past 20ms, snapshot becomes calibrated with sampled_at=Some(ts).
+        let advancing_payload = serde_json::json!({
+            "ready": true,
+            "authorized": true,
+            "storefront": "us",
+            "userToken": "",
+            "state": 2,
+            "pos": 0.08,
+            "dur": 210.0,
+            "vol": 0.8,
+            "id": "1440857781",
+            "title": "Song",
+            "artist": "Artist",
+            "album": "Album",
+            "artwork": ""
+        });
+        let snap_live = parse_web_am_poll_snapshot(&advancing_payload, ts).expect("advancing snap");
+        assert_eq!(snap_live.state.status, "Playing");
+        assert!(snap_live.state.position_is_calibrated);
+        assert_eq!(snap_live.state.sampled_at, Some(ts));
+        assert!((snap_live.state.position_sec - 0.08).abs() < 1e-6);
     }
 }

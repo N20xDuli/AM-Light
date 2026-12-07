@@ -84,6 +84,8 @@ pub struct PlaybackCommandTable {
     pub stop: u32,
     pub skip_previous: u32,
     pub skip_next: u32,
+    pub set_shuffle_mode: u32,
+    pub set_repeat_mode: u32,
     pub set_position: u32,
     pub set_position_with_confirmation: u32,
     pub set_volume: u32,
@@ -101,6 +103,8 @@ impl PlaybackCommandTable {
         stop: 5003,
         skip_previous: 5006,
         skip_next: 5007,
+        set_shuffle_mode: 5008,
+        set_repeat_mode: 5009,
         set_position: 5010,
         set_position_with_confirmation: 5011,
         set_volume: 5013,
@@ -117,6 +121,8 @@ impl PlaybackCommandTable {
         stop: 5003,
         skip_previous: 5006,
         skip_next: 5007,
+        set_shuffle_mode: 5008,
+        set_repeat_mode: 5009,
         set_position: 5010,
         set_position_with_confirmation: 5011,
         set_volume: 5013,
@@ -158,6 +164,14 @@ impl PlaybackCommandTable {
                     table.skip_next = id;
                     matched += 1;
                 }
+                "SetShuffleMode" => {
+                    table.set_shuffle_mode = id;
+                    matched += 1;
+                }
+                "SetRepeatMode" => {
+                    table.set_repeat_mode = id;
+                    matched += 1;
+                }
                 "SetPosition" => {
                     table.set_position = id;
                     matched += 1;
@@ -193,7 +207,7 @@ impl PlaybackCommandTable {
     }
 
     pub fn diff_against(&self, baseline: &Self, baseline_name: &str) -> Vec<String> {
-        let pairs: [(&str, u32, u32); 13] = [
+        let pairs: [(&str, u32, u32); 15] = [
             (
                 "StartOrQueuePlayback",
                 self.start_or_queue_playback,
@@ -204,6 +218,16 @@ impl PlaybackCommandTable {
             ("Stop", self.stop, baseline.stop),
             ("SkipPrevious", self.skip_previous, baseline.skip_previous),
             ("SkipNext", self.skip_next, baseline.skip_next),
+            (
+                "SetShuffleMode",
+                self.set_shuffle_mode,
+                baseline.set_shuffle_mode,
+            ),
+            (
+                "SetRepeatMode",
+                self.set_repeat_mode,
+                baseline.set_repeat_mode,
+            ),
             ("SetPosition", self.set_position, baseline.set_position),
             (
                 "SetPositionWithConfirmation",
@@ -1156,7 +1180,7 @@ pub fn resolve_compat_report_from_parts(
                     CommandResolutionSource::VersionRegistry,
                     baseline_table,
                     vec![format!(
-                        "PE 仅匹配到 {matched_core}/13 核心指令，已回退至 {}",
+                        "PE 仅匹配到 {matched_core}/15 核心指令，已回退至 {}",
                         baseline_profile_id.as_str()
                     )],
                 )

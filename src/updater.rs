@@ -1225,7 +1225,7 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              【实验性 / 说明】\n\
              • 「多源上传资料库 / 虚拟歌单」与「Spotify 网页引擎」仍为实验性功能；「Apple Music 网页版」因音质上限为 AAC 256kbps 且依赖本机 Edge 进程，已标注为不推荐，建议优先使用 Apple Music 原生无损后端"
         ),
-        "0.2.17" | _ => format!(
+        "0.2.17" => format!(
             "AM Light v{ver} 更新概要 / What's New:\n\
              【新增内容】\n\
              • 新增界面无响应诊断与报错弹窗，异常卡顿时自动保存卡死日志并支持重试或退出\n\
@@ -1237,6 +1237,23 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 修复系统文件选择框、打开外部链接及本地/NAS 离线文件导致的界面假死\n\
              • 修复多播放后端切换、空间音频与动态封面释放及系统媒体控制偶发卡顿\n\
              • 修复关闭程序时后台引擎清理耗时过长导致退出卡住的问题"
+        ),
+        "0.3.0" | _ => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【新增内容】\n\
+             • 升级网易云、QQ 音乐、B 站音频与 Spotify 的主页、听歌记录、详情与歌词能力\n\
+             • 新增全音乐源侧边栏常驻「本地音乐」入口，支持启动自动识别歌词库与目录实时更新\n\
+             • 支持读取本地音频内嵌歌词、外置歌词库及 GBK 编码歌词文件\n\
+             • 新增 QQ 音乐扫码登录（支持 QQ 扫码与微信扫码）\n\
+             • 歌词设置与菜单新增「繁体歌词自动隐藏翻译」开关（默认开启，支持单曲临时展开）\n\
+             【Bug 修复】\n\
+             • 修复拖动进度条或点击上一首/下一首时偶发无声的问题\n\
+             • 修复暂停并恢复播放后，进度条与歌词出现延时或偏快的问题\n\
+             • 修复设置 QQ 音乐 Cookie 后部分直链曲目仍提示无版权的问题，并细化失败原因提示\n\
+             • 修复点击艺人主页过渡动画结束瞬间由方形回弹为圆形的问题\n\
+             【其他改动】\n\
+             • 优化界面无响应诊断触发时机与冷却策略，减少应用启动阶段误报弹窗\n\
+             • 优化歌词页流光背景渲染精度并加入抖动处理，改善暗部渐变色彩断层"
         ),
     }
 }
@@ -1404,5 +1421,20 @@ mod tests {
         assert!(s17.contains("本地/NAS 离线文件"));
         assert!(s17.contains("动态封面释放"));
         assert!(s17.contains("退出卡住"));
+    }
+
+    #[test]
+    fn embedded_changelog_summary_v030_covers_key_features() {
+        let s30 = embedded_changelog_summary("v0.3.0");
+        assert!(s30.contains("v0.3.0"));
+        assert!(s30.contains("新增内容"));
+        assert!(s30.contains("Bug 修复"));
+        assert!(s30.contains("其他改动"));
+        assert!(s30.contains("本地音乐"));
+        assert!(s30.contains("QQ 音乐扫码登录"));
+        assert!(s30.contains("繁体歌词自动隐藏翻译"));
+        assert!(s30.contains("拖动进度条"));
+        assert!(s30.contains("延时或偏快"));
+        assert!(s30.contains("色彩断层"));
     }
 }

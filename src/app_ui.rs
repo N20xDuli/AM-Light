@@ -9,18 +9,21 @@ use crate::am_import;
 use crate::amp_compat::{self, AmpCompatReport, AmpProfileId, CommandResolutionSource};
 use crate::audio_viz::{self, AudioOutputDevice, LiveVisualizerSnapshot};
 use crate::backends::{
-    self, merge_play_history_entries, BilibiliCdnPref, BilibiliQuality, HomePageData, HomeSection,
-    HomeSectionLayout, LibraryTabKind, LocalNasSource, LocalSourceKind, NetEaseQrState,
-    NetEaseQuality, PlayHistoryBundle, PlayHistoryEntry, PlayHistoryTab, PlayReportEvent,
-    PlaybackBackend, PlatformCard, PlatformDetail, PlatformReleaseSection, QQQuality,
-    ShelfMoreTarget, SpotifyQuality, WebAmStatus,
+    self, hot_disable_shuffle, hot_enable_shuffle, merge_play_history_entries, BilibiliCdnPref,
+    BilibiliQuality, HomePageData, HomeSection, HomeSectionLayout, LibraryTabKind, LocalNasSource,
+    LocalSourceKind, NetEaseQrState, NetEaseQuality, PlayHistoryBundle, PlayHistoryEntry,
+    PlayHistoryTab, PlayReportEvent, PlaybackBackend, PlatformCard, PlatformDetail,
+    PlatformReleaseSection, QQQuality, RepeatMode, ShelfMoreTarget, SpotifyQuality, WebAmStatus,
 };
 use crate::bilibili_api;
 use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
+use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
-    self, D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsLatinLetterSpacing, SfIcon,
-    TextAlign, BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
+    self, D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsAuroraPipeline,
+    LyricsLatinLetterSpacing, SfIcon, TextAlign, BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM,
+    BACKDROP_DIRTY_TOP,
 };
+use crate::liquid_glass_gpu::{LiquidGlassStyle, LiquidGlassTuning};
 use crate::downloads::{self, DownloadsOverview};
 use crate::drm_fix::{self, DrmDiagReport};
 use crate::i18n::{self, AppLanguage};
@@ -42,8 +45,9 @@ use crate::perf_policy::{
     CPU_AMPLE_CEILING_MIN_PCT, DROP_WINDOW_MAX_SEC, DROP_WINDOW_MIN_SEC,
     HW_LOAD_THRESHOLD_PRESETS, MEM_PRESSURE_THRESHOLD_MAX_PCT, MEM_PRESSURE_THRESHOLD_MIN_PCT,
 };
+use crate::playlist_export;
 use crate::qq_api;
-use crate::smtc::{self, SmtcState};
+use crate::smtc::{self, SmtcSessionFilter, SmtcState};
 use crate::spotify_api;
 use crate::spotify_player;
 use crate::theme::{Color, RectF, Theme};
@@ -64,6 +68,7 @@ pub const WM_APP_TRAY_RESTORE_WINDOW: u32 = 0x801F;
 
 static ACTIVE_PLAYBACK_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ACTIVE_PLAYING_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SMTC_POLL_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ACTIVE_AM_PENDING_PATHS: once_cell::sync::Lazy<std::sync::RwLock<HashMap<String, PathBuf>>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
 static ACTIVE_NE_COOKIE: once_cell::sync::Lazy<std::sync::RwLock<String>> =
@@ -89,7 +94,7 @@ static ACTIVE_SPOTIFY_TOKEN: once_cell::sync::Lazy<std::sync::RwLock<String>> =
 static ACTIVE_SPOTIFY_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<SpotifyQuality>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(SpotifyQuality::High256));
 static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
-    once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(4));
+    once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(8));
 static PENDING_SYNC_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PENDING_SYNC_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -458,6 +463,37 @@ fn default_playback_volume() -> f64 {
     0.75
 }
 
+fn default_liquid_glass_refraction() -> f32 {
+    1.0
+}
+
+fn default_liquid_glass_dispersion() -> f32 {
+    1.0
+}
+
+fn default_custom_bg_color() -> [u8; 3] {
+    [28, 74, 142]
+}
+
+fn default_custom_bg_dim() -> f32 {
+    0.36
+}
+
+fn default_custom_bg_blur() -> f32 {
+    0.0
+}
+
+const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
+    ([28, 74, 142], "深海蓝宝"),
+    ([76, 48, 136], "星云靛紫"),
+    ([128, 30, 62], "深红酒韵"),
+    ([22, 102, 86], "松林苍翠"),
+    ([22, 92, 122], "深海青岚"),
+    ([126, 72, 34], "暖木焦糖"),
+    ([104, 42, 92], "玫瑰梅紫"),
+    ([54, 58, 68], "深空石墨"),
+];
+
 pub const TOP_BAR_GUARD_H: f32 = 58.0;
 pub const AM_LIBRARY_ARTISTS_PATH: &str =
     "v1/me/library/artists?limit=100&include=catalog&l=zh-Hans-CN";
@@ -475,6 +511,24 @@ pub(crate) fn is_artist_media_kind(kind: &str) -> bool {
             | "bili-up"
             | "sp-artist"
     )
+}
+
+pub(crate) fn is_exportable_playlist_kind(kind: &str) -> bool {
+    kind.contains("playlist")
+        || matches!(
+            kind,
+            "ne-daily"
+                | "qq-liked"
+                | "sp-liked"
+                | "bili-fav"
+                | "bili-season"
+                | "bili-series"
+                | "bili-channel"
+                | "bili-toview"
+                | "bili-hires"
+                | "local-folder"
+                | "webdav-folder"
+        )
 }
 
 pub(crate) fn compute_cover_launch_radius(
@@ -563,6 +617,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub local_sources: Vec<LocalNasSource>,
     #[serde(default)]
+    pub lyrics_library_dirs: Vec<String>,
+    #[serde(default)]
     pub bili_cookie: String,
     #[serde(default)]
     pub bili_nickname: String,
@@ -602,6 +658,12 @@ pub struct AppSettings {
     pub liquid_glass_enabled: bool,
     #[serde(default)]
     pub liquid_glass_v2_migrated: bool,
+    #[serde(default)]
+    pub liquid_glass_style: LiquidGlassStyle,
+    #[serde(default = "default_liquid_glass_refraction")]
+    pub liquid_glass_refraction: f32,
+    #[serde(default = "default_liquid_glass_dispersion")]
+    pub liquid_glass_dispersion: f32,
     #[serde(default = "default_true")]
     pub page_cache_enabled: bool,
     #[serde(default = "default_true")]
@@ -642,7 +704,15 @@ pub struct AppSettings {
     pub reduce_transparency: bool,
     pub lyrics_free_blur: bool,
     #[serde(default)]
+    pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
+    #[serde(default)]
     pub lyrics_immersive_mode: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_auto_hide_trad_zh_translation: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_show_translation: bool,
+    #[serde(default)]
+    pub lyrics_font_style: d2d_renderer::LyricsFontStyle,
     #[serde(default)]
     pub language: AppLanguage,
     #[serde(default = "default_playback_volume")]
@@ -672,6 +742,21 @@ pub struct AppSettings {
     /// Last surfaced crash or hang diagnostic log mtime (Unix seconds) so startup banners fire once per incident.
     #[serde(default)]
     pub last_seen_diag_log_mtime: u64,
+    /// Custom application canvas background mode (`Default` / `SolidColor` / `CustomMedia`).
+    #[serde(default)]
+    pub custom_bg_mode: CustomBgMode,
+    /// Custom solid background RGB (`[r, g, b]`) used when `custom_bg_mode == SolidColor`.
+    #[serde(default = "default_custom_bg_color")]
+    pub custom_bg_color: [u8; 3],
+    /// Local path to custom background image, vector SVG, animated GIF/WebP/SVG, or looping video.
+    #[serde(default)]
+    pub custom_bg_path: String,
+    /// Custom background dimming scrim strength (`0.0..=0.85`) preserving foreground text readability.
+    #[serde(default = "default_custom_bg_dim")]
+    pub custom_bg_dim: f32,
+    /// Custom background Gaussian softness blur radius (`0.0..=24.0` DIP).
+    #[serde(default = "default_custom_bg_blur")]
+    pub custom_bg_blur: f32,
 }
 
 impl Default for AppSettings {
@@ -698,6 +783,7 @@ impl Default for AppSettings {
             qq_nickname: String::new(),
             qq_quality: QQQuality::Mp3_320,
             local_sources: Vec::new(),
+            lyrics_library_dirs: Vec::new(),
             bili_cookie: String::new(),
             bili_nickname: String::new(),
             bili_uid: 0,
@@ -720,6 +806,9 @@ impl Default for AppSettings {
             window_corner_radius: 12.0,
             liquid_glass_enabled: true,
             liquid_glass_v2_migrated: true,
+            liquid_glass_style: LiquidGlassStyle::Auto,
+            liquid_glass_refraction: default_liquid_glass_refraction(),
+            liquid_glass_dispersion: default_liquid_glass_dispersion(),
             page_cache_enabled: true,
             lyrics_left_enlarged: true,
             lyrics_center_axis: false,
@@ -741,7 +830,11 @@ impl Default for AppSettings {
             reduce_motion: false,
             reduce_transparency: false,
             lyrics_free_blur: false,
+            lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
             lyrics_immersive_mode: false,
+            lyrics_auto_hide_trad_zh_translation: true,
+            lyrics_show_translation: true,
+            lyrics_font_style: d2d_renderer::LyricsFontStyle::default(),
             language: AppLanguage::Auto,
             playback_volume: default_playback_volume(),
             hidden_sidebar_keys: Vec::new(),
@@ -754,6 +847,11 @@ impl Default for AppSettings {
             follow_system_default_output: true,
             preferred_output_device_id: String::new(),
             last_seen_diag_log_mtime: 0,
+            custom_bg_mode: CustomBgMode::Default,
+            custom_bg_color: default_custom_bg_color(),
+            custom_bg_path: String::new(),
+            custom_bg_dim: default_custom_bg_dim(),
+            custom_bg_blur: default_custom_bg_blur(),
         }
     }
 }
@@ -871,6 +969,26 @@ impl AppSettings {
 
     pub fn load_from_paths(paths: &[PathBuf]) -> Option<Self> {
         let mut s = Self::load_from_paths_raw(paths)?;
+        s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
+            s.liquid_glass_refraction.clamp(0.0, 1.8)
+        } else {
+            default_liquid_glass_refraction()
+        };
+        s.liquid_glass_dispersion = if s.liquid_glass_dispersion.is_finite() {
+            s.liquid_glass_dispersion.clamp(0.0, 2.0)
+        } else {
+            default_liquid_glass_dispersion()
+        };
+        s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
+            s.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        s.custom_bg_blur = if s.custom_bg_blur.is_finite() {
+            s.custom_bg_blur.clamp(0.0, 24.0)
+        } else {
+            default_custom_bg_blur()
+        };
         if !s.liquid_glass_v2_migrated {
             s.liquid_glass_enabled = true;
             s.liquid_glass_v2_migrated = true;
@@ -891,6 +1009,26 @@ impl AppSettings {
     pub fn load_fast() -> Self {
         let mut s = Self::load_from_paths_raw(&Self::config_paths()).unwrap_or_default();
         s.window_corner_radius = s.window_corner_radius.clamp(0.0, 28.0);
+        s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
+            s.liquid_glass_refraction.clamp(0.0, 1.8)
+        } else {
+            default_liquid_glass_refraction()
+        };
+        s.liquid_glass_dispersion = if s.liquid_glass_dispersion.is_finite() {
+            s.liquid_glass_dispersion.clamp(0.0, 2.0)
+        } else {
+            default_liquid_glass_dispersion()
+        };
+        s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
+            s.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        s.custom_bg_blur = if s.custom_bg_blur.is_finite() {
+            s.custom_bg_blur.clamp(0.0, 24.0)
+        } else {
+            default_custom_bg_blur()
+        };
         s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
         s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
         s.playback_volume = if s.playback_volume.is_finite() {
@@ -916,6 +1054,26 @@ impl AppSettings {
     pub fn load_with_official() -> (Self, am_api::OfficialClientAccountInfo) {
         let mut s = Self::load_from_paths_raw(&Self::config_paths()).unwrap_or_default();
         s.window_corner_radius = s.window_corner_radius.clamp(0.0, 28.0);
+        s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
+            s.liquid_glass_refraction.clamp(0.0, 1.8)
+        } else {
+            default_liquid_glass_refraction()
+        };
+        s.liquid_glass_dispersion = if s.liquid_glass_dispersion.is_finite() {
+            s.liquid_glass_dispersion.clamp(0.0, 2.0)
+        } else {
+            default_liquid_glass_dispersion()
+        };
+        s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
+            s.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        s.custom_bg_blur = if s.custom_bg_blur.is_finite() {
+            s.custom_bg_blur.clamp(0.0, 24.0)
+        } else {
+            default_custom_bg_blur()
+        };
         s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
         s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
         s.playback_volume = if s.playback_volume.is_finite() {
@@ -997,6 +1155,7 @@ pub enum PageRoute {
     LibSongs,
     LibForYou,
     LibDownloads,
+    LocalMusic,
     LibPlaylists,
     ContainerDetail {
         kind: String, // "albums", "playlists", "library-albums", "library-playlists"
@@ -1064,6 +1223,10 @@ pub enum ContextMenuTarget {
         subtitle: String,
         artwork_url: Option<String>,
         tracks: std::sync::Arc<[AgentTrackInput]>,
+    },
+    PlaylistCard {
+        backend: PlaybackBackend,
+        card: MediaCardItem,
     },
     NowPlaying,
 }
@@ -1455,8 +1618,15 @@ pub enum AsyncMsg {
         req_key: String,
         url: String,
         hero: bool,
+        priority: bool,
         req_epoch: u64,
         decoded: crate::d2d_renderer::DecodedArtworkCpu,
+    },
+    DetailPrefetched {
+        backend: PlaybackBackend,
+        req_kind: String,
+        expected_id: String,
+        res: Result<(ContainerDetailData, Option<DetailExtraMeta>), String>,
     },
     ArtworkFailed {
         req_key: String,
@@ -1545,7 +1715,20 @@ pub enum AsyncMsg {
         cookie: Option<String>,
     },
     QQAccountVerified(qq_api::QQAccountInfo),
+    QQQrSessionCreated(u64, Result<qq_api::QQQrSession, String>),
+    QQQrPolled(String, Result<qq_api::QQQrPollResult, String>),
     LocalHomeLoaded(local_media::LocalHomeBundle),
+    LocalCoversMatched(HashMap<String, String>),
+    PlayingLocalTrackCoverMatched {
+        track_id: String,
+        artwork_url: String,
+    },
+    LocalLibraryWatchTriggered(local_media::WatchEvent),
+    LyricsLibraryIndexed {
+        count: usize,
+        refetch_playing: bool,
+    },
+    LyricsLibraryDirPicked(PathBuf),
     LocalSourceTested {
         ok: bool,
         message: String,
@@ -1558,6 +1741,8 @@ pub enum AsyncMsg {
     },
     LocalLyricsFilePicked(PathBuf),
     LocalLyricsFileParsed(Result<ParsedLyrics, String>),
+    LyricsCustomFontImported(Result<(PathBuf, String), String>),
+    CustomBgFilePicked(PathBuf),
     AmUploadAudioFilesPicked {
         target_playlist_id: Option<String>,
         paths: Vec<PathBuf>,
@@ -1740,8 +1925,16 @@ pub enum ActiveDrag {
     BinauralWidth(RectF),
     BinauralRoom(RectF),
     WindowCornerRadius(RectF),
+    LiquidGlassRefraction(RectF),
+    LiquidGlassDispersion(RectF),
+    CustomBgRed(RectF),
+    CustomBgGreen(RectF),
+    CustomBgBlue(RectF),
+    CustomBgDim(RectF),
+    CustomBgBlur(RectF),
     VizCustomFps(RectF),
     LyricsCustomFps(RectF),
+    LyricsFontScale(RectF),
     PerfMemPressureThreshold(RectF),
     PerfCpuAmpleCeiling(RectF),
     SearchTextSelect,
@@ -1902,12 +2095,22 @@ pub enum UiAction {
     ToggleNetEaseScrobble,
     OpenWebNetEase,
     OpenWebQQMusic,
+    StartQQQrLogin(qq_api::QQQrLoginMode),
+    CancelQQQrLogin,
     PasteQQCookie,
     ClearQQAuth,
     SetQQQuality(QQQuality),
-    // Local / NAS source manager actions
+    // Local / NAS source manager & standalone Local Music actions
     PickLocalFolder,
+    PickLyricsLibraryDir,
+    RemoveLyricsLibraryDir(String),
     PickLocalAudioFiles,
+    SetLocalMusicSubTab(LocalMusicSubTab),
+    PlayLocalMusicShuffled,
+    FocusLocalFilter,
+    ClearLocalFilter,
+    ToggleLocalSourcesChips,
+    RevealLocalTrackInExplorer(String),
     ToggleNasEditor,
     SetNasEditorKind(LocalSourceKind),
     FocusNasField(u8),
@@ -1989,6 +2192,18 @@ pub enum UiAction {
     SetWindowCornerRadius(f32),
     ScrubWindowCornerRadius(RectF),
     ToggleLiquidGlass,
+    SetLiquidGlassStyle(LiquidGlassStyle),
+    ScrubLiquidGlassRefraction(RectF),
+    ScrubLiquidGlassDispersion(RectF),
+    SetCustomBgMode(CustomBgMode),
+    SetCustomBgColor([u8; 3]),
+    ScrubCustomBgRed(RectF),
+    ScrubCustomBgGreen(RectF),
+    ScrubCustomBgBlue(RectF),
+    ScrubCustomBgDim(RectF),
+    ScrubCustomBgBlur(RectF),
+    PickCustomBgFile,
+    ClearCustomBgFile,
     TogglePageCache,
     ClearPageCache,
     NudgeLyricsOffset(f64),
@@ -2032,7 +2247,16 @@ pub enum UiAction {
     ToggleLiveEqIconSpectrum,
     ToggleAggressiveMemoryRelease,
     ToggleLyricsBlurMode,
+    SetLyricsAuroraPipeline(LyricsAuroraPipeline),
+    ToggleLyricsAuroraPipeline,
     ToggleLyricsImmersiveMode,
+    ToggleLyricsAutoHideTradZhTranslation,
+    SetLyricsFontScale(f32),
+    ScrubLyricsFontScale(RectF),
+    SetLyricsFontWeight(d2d_renderer::LyricsFontWeightPreset),
+    ToggleLyricsFontItalic,
+    ImportLyricsCustomFont,
+    ResetLyricsCustomFont,
     ToggleReduceMotion,
     ToggleReduceTransparency,
     CloseNarrowSidebarOverlay,
@@ -2043,6 +2267,15 @@ pub enum UiAction {
     },
     OpenDetailContextMenu {
         anchor: RectF,
+    },
+    OpenPlaylistCardContextMenu {
+        card: MediaCardItem,
+        anchor: RectF,
+    },
+    ExportCurrentDetailJson,
+    ExportPlaylistCardJson {
+        backend: PlaybackBackend,
+        card: MediaCardItem,
     },
     CloseContextMenu,
     PlayNextTrack(AgentTrackInput),
@@ -2147,12 +2380,23 @@ pub struct CachedSearchEntry {
     pub last_used: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum LocalMusicSubTab {
+    #[default]
+    Songs,
+    Albums,
+    Artists,
+    Folders,
+    Playlists,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum TrackListSource {
     HomeSongs,
     SearchSongs,
     SearchLocalSongs,
     LibrarySongs,
+    LocalMusicSongs,
     DetailTracks,
 }
 
@@ -2339,6 +2583,7 @@ pub struct AppUi {
     /// Unified mixed-source queue for hybrid/virtual AM playlists & merged search so clicking Play/Shuffle
     /// never drops other-source tracks and Next/Prev/auto-advance seamlessly cross playback engines!
     pub hybrid_queue: Vec<AgentTrackInput>,
+    pub hybrid_original_queue: Vec<AgentTrackInput>,
     pub hybrid_queue_index: usize,
     pub hybrid_queue_active: bool,
     hybrid_queue_ver: u64,
@@ -2351,6 +2596,7 @@ pub struct AppUi {
     pub show_advanced_spatial: bool,
     pub shuffle_on: bool,
     pub repeat_on: bool,
+    pub repeat_mode: RepeatMode,
     pub show_lyrics_overlay: bool,
     pub show_queue_popover: bool,
     pub show_more_popover: bool,
@@ -2368,8 +2614,26 @@ pub struct AppUi {
     pub netease_qr_poll_in_flight: bool,
     pub netease_qr_last_poll: Instant,
     pub qq_account: qq_api::QQAccountInfo,
+    pub qq_qr_session: Option<qq_api::QQQrSession>,
+    pub qq_qr_poll_in_flight: bool,
+    pub qq_qr_last_poll: Instant,
+    pub qq_qr_art_key: Option<String>,
+    qq_qr_art_seq: u64,
+    qq_qr_create_seq: u64,
     pub local_home_summary: String,
     pub local_scanning: bool,
+    pub local_songs: Vec<AgentTrackInput>,
+    pub local_albums: Vec<MediaCardItem>,
+    pub local_artists: Vec<MediaCardItem>,
+    pub local_folders: Vec<MediaCardItem>,
+    pub local_playlists: Vec<MediaCardItem>,
+    pub local_filter_query: String,
+    pub local_filter_focused: bool,
+    pub local_filter_rect: RectF,
+    pub local_music_subtab: LocalMusicSubTab,
+    pub local_lyrics_indexed_count: usize,
+    pub local_lib_rev: u64,
+    pub local_sources_panel_open: bool,
     pub nas_editor: NasEditorState,
     pub bili_account: bilibili_api::BiliAccountInfo,
     pub bili_qr: Option<NetEaseQrState>,
@@ -2395,6 +2659,7 @@ pub struct AppUi {
         u64,
         crate::d2d_renderer::DecodedArtworkCpu,
     )>,
+    pending_art_bytes: std::collections::VecDeque<(String, bool, Vec<u8>)>,
     enriched_adam_ids: HashSet<String>,
     smtc_catalog_cache: HashMap<String, CachedSmtcEnrichment>,
 
@@ -2410,6 +2675,14 @@ pub struct AppUi {
     play_next_queue_ver: u64,
     cached_queue_sig: (u8, u64, u64, usize, u64, bool, u64, usize),
     cached_queue_tracks: std::sync::Arc<[AgentTrackInput]>,
+    // Zero-clone tracklist & precomputed lowercase local-search caches (O(1) Arc clone per frame!)
+    cached_lib_songs_hybrid: std::cell::RefCell<CachedLibSongsHybrid>,
+    cached_detail_tracks_hybrid: std::cell::RefCell<CachedDetailTracksHybrid>,
+    cached_local_search: std::cell::RefCell<LocalSearchCache>,
+    // Safe >=180ms hover album/playlist detail prefetch (aborted immediately on route change!)
+    hover_prefetch_candidate: Option<(String, String, String, Instant)>,
+    hover_prefetch_in_flight: Option<(String, tokio::task::AbortHandle)>,
+    hover_card_seen_this_frame: bool,
     last_home_scroll_at: Instant,
 
     // Transient feedback banner & click-to-play buffering state
@@ -2450,12 +2723,17 @@ pub struct AppUi {
     // Monotonic wall-clock playhead anchor, external SMTC phase/seek guards & lyrics duration guard
     playhead_anchor_sec: f64,
     playhead_anchor_inst: Instant,
+    playhead_startup_floor_sec: f64,
+    track_started_at: Option<Instant>,
+    pending_open_lyrics_after_minimal_exit: bool,
     pub last_smtc_timeline_univ: i64,
     smtc_stale_prev_univ: Option<i64>,
     smtc_anchor_calibrated: bool,
     pub smtc_optimistic_seek: Option<(f64, Instant)>,
     pub seek_antibounce_lock: Option<(f64, Instant)>,
     pub optimistic_pause_until: Option<Instant>,
+    pub post_resume_sync_until: Option<Instant>,
+    control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     smtc_seek_pre_univ: i64,
     pub lyrics_fetched_with_dur: f64,
     lyrics_req_seq: u64,
@@ -2488,6 +2766,14 @@ pub struct AppUi {
     last_sidebar_eq_rect: Option<RectF>,
     last_visible_playing_row_rect: Option<RectF>,
     last_detail_hero_rect: Option<RectF>,
+    last_detail_hero_radius: f32,
+    last_detail_hero_id: String,
+    last_detail_hero_kind: String,
+    last_detail_hero_artwork: Option<String>,
+    last_detail_hero_fallback_artwork: Option<String>,
+    last_detail_hero_is_artist: bool,
+    last_detail_dots_btn_rect: Option<(String, RectF)>,
+    live_ctx_anchor_this_frame: Option<RectF>,
     last_home_scene_fp: u64,
     settled_home_baseline_valid: bool,
     last_dirty_plan: DirtyFramePlan,
@@ -2517,11 +2803,13 @@ pub struct AppUi {
     pub playback_mismatch_unread_count: u32,
     pub recent_playback_mismatches: Vec<PlaybackMismatchEvent>,
     pub settings_scroll_to_compat_diag: bool,
+    pub settings_scroll_to_local_nas: bool,
     pub detail_req_seq: u64,
     pub albums_cover_flow: bool,
     pub cover_flow_index: f32,
     pub cover_flow_target: i32,
     pub cover_launch_anim: Option<CoverLaunchAnimState>,
+    pub cover_return_anim: Option<CoverReturnAnimState>,
     pub win_max_trans: f32,
     pub win_max_going_max: bool,
     last_mem_trim_at: Instant,
@@ -2569,12 +2857,33 @@ pub struct AppUi {
     pub last_user_interaction_at: Instant,
     has_active_glass_motion: bool,
     pub last_glass_refraction_blend: f32,
+    has_active_custom_bg_animation: bool,
+    last_custom_bg_active: bool,
     toggle_slide_anims: HashMap<u64, f32>,
     has_settling_toggle: bool,
-    context_menu_open_spring: lyrics::Spring1D,
-    queue_popover_open_spring: lyrics::Spring1D,
-    more_popover_open_spring: lyrics::Spring1D,
-    lt_modal_open_spring: lyrics::Spring1D,
+    pub queue_popover_anchor: RectF,
+    pub more_popover_anchor: RectF,
+    pub more_popover_rect: RectF,
+    pub lt_btn_anchor: RectF,
+    pub context_menu_open_spring: lyrics::Spring1D,
+    pub queue_popover_open_spring: lyrics::Spring1D,
+    pub more_popover_open_spring: lyrics::Spring1D,
+    pub lt_modal_open_spring: lyrics::Spring1D,
+    pub transfer_modal_open_spring: lyrics::Spring1D,
+    pub update_modal_open_spring: lyrics::Spring1D,
+    pub whats_new_modal_open_spring: lyrics::Spring1D,
+    pub artist_picker_modal_open_spring: lyrics::Spring1D,
+    pub close_prompt_open_spring: lyrics::Spring1D,
+    pub banner_toast_spring: lyrics::Spring1D,
+    closing_context_menu: Option<ContextMenuState>,
+    closing_transfer_modal: Option<PlaylistTransferState>,
+    closing_update_modal: Option<UpdateAvailableModalState>,
+    closing_whats_new_modal: Option<WhatsNewModalState>,
+    closing_artist_picker_modal: Option<ArtistPickerModal>,
+    closing_banner_toast: Option<(String, bool)>,
+    pub album_bg_expand: Option<AlbumBgExpandState>,
+    pub album_bg_expand_spring: lyrics::Spring1D,
+    in_window_max_transform: bool,
     backdrop_fp: BackdropFingerprint,
     // Collapsible Adaptive Performance Policy UI & Runtime State
     pub perf_policy_expanded: bool,
@@ -2601,7 +2910,7 @@ pub struct AppUi {
     pub output_device_scroll_target_y: f32,
     pub output_device_scroll_vel_y: f32,
     pub output_device_max_scroll_y: f32,
-    output_device_popover_open_spring: lyrics::Spring1D,
+    pub output_device_popover_open_spring: lyrics::Spring1D,
     last_devices_refreshed_at: Option<Instant>,
     // NetEase Infinite Personal FM rolling deduplication & auto-refill state
     pub netease_personal_fm_active: bool,
@@ -2617,6 +2926,91 @@ pub struct CadenceStats {
     pub home_video_frame_present_count: u64,
     pub home_non_video_playing_redraws: u64,
     pub home_dirty_rect_frames: u64,
+}
+
+type TrackSliceO1Sig = (u64, usize, usize, u64, u64);
+type PendingSyncO1Sig = (usize, usize, u64);
+
+#[inline]
+fn track_slice_o1_sig(tracks: &[AgentTrackInput], rev: u64) -> TrackSliceO1Sig {
+    let first_h = tracks
+        .first()
+        .map_or(0, |t| fnv1a_hover_key(&t.id, &t.name));
+    let last_h = tracks
+        .last()
+        .map_or(0, |t| fnv1a_hover_key(&t.id, &t.name));
+    (rev, tracks.len(), tracks.as_ptr() as usize, first_h, last_h)
+}
+
+#[inline]
+fn card_slice_o1_sig(cards: &[MediaCardItem], rev: u64) -> TrackSliceO1Sig {
+    let first_h = cards
+        .first()
+        .map_or(0, |c| fnv1a_hover_key(&c.id, &c.title));
+    let last_h = cards
+        .last()
+        .map_or(0, |c| fnv1a_hover_key(&c.id, &c.title));
+    (rev, cards.len(), cards.as_ptr() as usize, first_h, last_h)
+}
+
+#[inline]
+fn pending_sync_o1_sig(entries: &[am_import::AmPendingSyncEntry]) -> PendingSyncO1Sig {
+    let mut h = 0xcbf29ce484222325u64;
+    for e in entries.iter().take(4).chain(entries.iter().rev().take(4)) {
+        h ^= fnv1a_hover_key(&e.id, &e.staged_path);
+        h = h.rotate_left(7) ^ (e.target_playlists.len() as u64);
+    }
+    (entries.len(), entries.as_ptr() as usize, h)
+}
+
+struct CachedLibSongsHybrid {
+    sig: Option<(TrackSliceO1Sig, PendingSyncO1Sig, u8)>,
+    tracks: std::sync::Arc<[AgentTrackInput]>,
+}
+
+impl Default for CachedLibSongsHybrid {
+    fn default() -> Self {
+        Self {
+            sig: None,
+            tracks: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+        }
+    }
+}
+
+struct CachedDetailTracksHybrid {
+    sig: Option<(String, TrackSliceO1Sig, PendingSyncO1Sig, u8)>,
+    tracks: std::sync::Arc<[AgentTrackInput]>,
+}
+
+impl Default for CachedDetailTracksHybrid {
+    fn default() -> Self {
+        Self {
+            sig: None,
+            tracks: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+        }
+    }
+}
+
+struct LocalSearchCache {
+    index_sig: Option<TrackSliceO1Sig>,
+    haystack: Vec<String>,
+    songs_key: Option<(TrackSliceO1Sig, String)>,
+    songs_arc: std::sync::Arc<[AgentTrackInput]>,
+    cards_key: Option<(LocalMusicSubTab, TrackSliceO1Sig, String)>,
+    cards_arc: std::sync::Arc<[MediaCardItem]>,
+}
+
+impl Default for LocalSearchCache {
+    fn default() -> Self {
+        Self {
+            index_sig: None,
+            haystack: Vec::new(),
+            songs_key: None,
+            songs_arc: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+            cards_key: None,
+            cards_arc: std::sync::Arc::from(Vec::<MediaCardItem>::new()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -2711,6 +3105,162 @@ pub struct CoverLaunchAnimState {
     pub from_radius: f32,
     pub started_at: Instant,
     pub duration_sec: f32,
+    pub shown_loading_skeleton: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CoverReturnAnimState {
+    pub target_id: String,
+    pub target_kind: String,
+    pub artwork_url: Option<String>,
+    pub fallback_artwork_url: Option<String>,
+    pub is_artist: bool,
+    pub from_rect: RectF,
+    pub from_radius: f32,
+    pub to_rect: RectF,
+    pub to_radius: f32,
+    pub start_expand_t: f32,
+    pub started_at: Instant,
+    pub duration_sec: f32,
+    pub linked_album_expand: bool,
+    pub seen_target_card_this_frame: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AlbumBgExpandState {
+    pub target_id: String,
+    pub artwork_url: Option<String>,
+    pub origin_rect: RectF,
+    pub origin_radius: f32,
+    pub origin_from_card: bool,
+    pub palette: [Color; 4],
+    pub palette_resolved: bool,
+    pub is_closing: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PopoverMorphFrame {
+    pub rect: RectF,
+    pub radius: f32,
+    pub glass_alpha: f32,
+    pub content_alpha: f32,
+    pub blur_boost: f32,
+    pub shadow_scale: f32,
+    pub is_settled: bool,
+}
+
+#[inline]
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes the fluid iPadOS 26 trigger-origin droplet -> squircle morph geometry,
+/// uncapped spring overshoot (`+3..5%` width/height), separate glass vs content opacity
+/// (fast content fade-out during close suck-back), and dynamic blur boost.
+pub fn compute_popover_morph(
+    target: RectF,
+    anchor_rect: RectF,
+    target_radius: f32,
+    t: f32,
+    is_closing: bool,
+    is_modal: bool,
+) -> PopoverMorphFrame {
+    let tc = t.clamp(0.0, 1.0);
+    if !is_closing && (t - 1.0).abs() < 0.002 {
+        return PopoverMorphFrame {
+            rect: target,
+            radius: target_radius,
+            glass_alpha: 1.0,
+            content_alpha: 1.0,
+            blur_boost: 0.0,
+            shadow_scale: 1.0,
+            is_settled: true,
+        };
+    }
+    // Uncapped above 1.0 so spring overshoot expands width/height organically by +3..5%!
+    let u = t.max(0.0);
+    if is_modal {
+        let w = (target.w * (0.76 + 0.24 * u)).max(40.0);
+        let h = (target.h * (0.76 + 0.24 * u)).max(40.0);
+        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
+        let travel = smoothstep(0.0, 0.85, tc);
+        let cx = if has_anchor {
+            anchor_rect.center_x() + (target.center_x() - anchor_rect.center_x()) * travel
+        } else {
+            target.center_x()
+        };
+        let cy = if has_anchor {
+            anchor_rect.center_y() + (target.center_y() - anchor_rect.center_y()) * travel
+        } else {
+            target.center_y() + (1.0 - u) * 18.0
+        };
+        let rect = RectF::new(cx - w * 0.5, cy - h * 0.5, w, h);
+        let start_r = (target_radius + 14.0).min(w.min(h) * 0.5);
+        let radius = start_r + (target_radius - start_r) * smoothstep(0.25, 0.90, tc);
+        let glass_alpha = smoothstep(0.0, 0.18, t);
+        let content_alpha = if is_closing {
+            smoothstep(0.50, 0.90, t)
+        } else {
+            smoothstep(0.16, 0.62, t)
+        };
+        let blur_boost = (1.0 - tc).powf(1.4) * 6.0;
+        let shadow_scale = (0.40 + 0.60 * tc) * glass_alpha;
+        PopoverMorphFrame {
+            rect,
+            radius,
+            glass_alpha,
+            content_alpha,
+            blur_boost,
+            shadow_scale,
+            is_settled: false,
+        }
+    } else {
+        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
+        let (ax, ay, aw, ah) = if has_anchor {
+            (
+                anchor_rect.center_x(),
+                anchor_rect.center_y(),
+                anchor_rect.w,
+                anchor_rect.h,
+            )
+        } else {
+            (anchor_rect.x, anchor_rect.y, 34.0, 34.0)
+        };
+        let start_w = aw.clamp(28.0, (target.w * 0.34).max(28.0));
+        let start_h = ah.clamp(28.0, (target.h * 0.24).max(28.0));
+        let w = (start_w + (target.w - start_w) * u).max(16.0);
+        let h = (start_h + (target.h - start_h) * u).max(16.0);
+        let x0 = ax - start_w * 0.5;
+        let y0 = ay - start_h * 0.5;
+        let sign_y = if target.center_y() < ay { 1.0 } else { -1.0 };
+        let elastic_kick = (1.0 - tc) * (1.0 - tc) * sign_y * 6.0;
+        let x = x0 + (target.x - x0) * u;
+        let y = y0 + (target.y - y0) * u + elastic_kick;
+        let rect = RectF::new(x, y, w, h);
+        let pill_r = w.min(h) * 0.5;
+        let radius = pill_r + (target_radius - pill_r) * smoothstep(0.32, 0.90, tc);
+        let glass_alpha = smoothstep(0.0, 0.16, t);
+        let content_alpha = if is_closing {
+            smoothstep(0.58, 0.92, t)
+        } else {
+            smoothstep(0.32, 0.76, t)
+        };
+        let blur_boost = (1.0 - tc).powf(1.5) * 8.0;
+        let shadow_scale = (0.32 + 0.68 * tc) * glass_alpha;
+        PopoverMorphFrame {
+            rect,
+            radius,
+            glass_alpha,
+            content_alpha,
+            blur_boost,
+            shadow_scale,
+            is_settled: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -3181,6 +3731,8 @@ impl AppUi {
         lyrics_view.lift_distance = settings.lyrics_lift_distance;
         lyrics_view.animator.lift_distance_scale = settings.lyrics_lift_distance.scale();
         lyrics_view.animator.latin_by_word = settings.lyrics_latin_by_word;
+        lyrics_view.auto_hide_trad_zh_translation = settings.lyrics_auto_hide_trad_zh_translation;
+        lyrics_view.show_translation = settings.lyrics_show_translation;
 
         let init_sb = if settings.sidebar_collapsed { 0.0 } else { 1.0 };
         let now = Instant::now();
@@ -3218,14 +3770,18 @@ impl AppUi {
                 "未登录网易云账号（游客模式可浏览榜单并播放免费音源）".to_string()
             },
         };
+        let qq_cookie_diag = qq_api::inspect_qq_cookie(&settings.qq_cookie);
+        let qq_logged_in = !settings.qq_uin.is_empty() && qq_cookie_diag.has_keyst;
         let init_qq_account = qq_api::QQAccountInfo {
-            logged_in: !settings.qq_uin.is_empty() && !settings.qq_cookie.is_empty(),
+            logged_in: qq_logged_in,
             uin: settings.qq_uin.clone(),
             nickname: settings.qq_nickname.clone(),
-            message: if !settings.qq_uin.is_empty() && !settings.qq_cookie.is_empty() {
+            message: if qq_logged_in {
                 format!("已保存连接：{} (QQ {})", settings.qq_nickname, settings.qq_uin)
+            } else if !settings.qq_cookie.trim().is_empty() && !qq_cookie_diag.has_keyst {
+                "已保存的 QQ 音乐 Cookie 缺少 qm_keyst，请扫码登录或重新粘贴完整请求头 Cookie".to_string()
             } else {
-                "未配置 QQ 音乐 Cookie（游客模式可浏览全站并播放免费曲目）".to_string()
+                "未配置 QQ 音乐账号（游客模式可浏览全站并播放免费曲目）".to_string()
             },
         };
         let init_bili_account = bilibili_api::BiliAccountInfo {
@@ -3428,6 +3984,7 @@ impl AppUi {
             downloads_paused: false,
             playing_backend: None,
             hybrid_queue: Vec::new(),
+            hybrid_original_queue: Vec::new(),
             hybrid_queue_index: 0,
             hybrid_queue_active: false,
             hybrid_queue_ver: 0,
@@ -3442,6 +3999,7 @@ impl AppUi {
             show_advanced_spatial: false, // Strictly hidden by default!
             shuffle_on: false,
             repeat_on: false,
+            repeat_mode: RepeatMode::Off,
             show_lyrics_overlay: false,
             show_queue_popover: false,
             show_more_popover: false,
@@ -3458,8 +4016,26 @@ impl AppUi {
             netease_qr_poll_in_flight: false,
             netease_qr_last_poll: now,
             qq_account: init_qq_account,
+            qq_qr_session: None,
+            qq_qr_poll_in_flight: false,
+            qq_qr_last_poll: now,
+            qq_qr_art_key: None,
+            qq_qr_art_seq: 0,
+            qq_qr_create_seq: 0,
             local_home_summary: String::new(),
             local_scanning: false,
+            local_songs: Vec::new(),
+            local_albums: Vec::new(),
+            local_artists: Vec::new(),
+            local_folders: Vec::new(),
+            local_playlists: Vec::new(),
+            local_filter_query: String::new(),
+            local_filter_focused: false,
+            local_filter_rect: RectF::default(),
+            local_music_subtab: LocalMusicSubTab::Songs,
+            local_lyrics_indexed_count: 0,
+            local_lib_rev: 0,
+            local_sources_panel_open: false,
             nas_editor: init_nas_editor,
             bili_account: init_bili_account,
             bili_qr: None,
@@ -3477,6 +4053,7 @@ impl AppUi {
             art_attempted_dims: HashMap::with_capacity(64),
             art_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             pending_art_uploads: std::collections::VecDeque::with_capacity(16),
+            pending_art_bytes: std::collections::VecDeque::with_capacity(8),
             enriched_adam_ids: HashSet::new(),
             smtc_catalog_cache: HashMap::new(),
             settings_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3488,6 +4065,12 @@ impl AppUi {
             play_next_queue_ver: 0,
             cached_queue_sig: (u8::MAX, 0, 0, 0, 0, false, 0, 0),
             cached_queue_tracks: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+            cached_lib_songs_hybrid: std::cell::RefCell::new(CachedLibSongsHybrid::default()),
+            cached_detail_tracks_hybrid: std::cell::RefCell::new(CachedDetailTracksHybrid::default()),
+            cached_local_search: std::cell::RefCell::new(LocalSearchCache::default()),
+            hover_prefetch_candidate: None,
+            hover_prefetch_in_flight: None,
+            hover_card_seen_this_frame: false,
             last_home_scroll_at: now - std::time::Duration::from_secs(10),
             banner_text: None,
             banner_duration_ms: BANNER_DEFAULT_DURATION_MS,
@@ -3524,12 +4107,17 @@ impl AppUi {
             fps_window_start: now,
             playhead_anchor_sec: 0.0,
             playhead_anchor_inst: now,
+            playhead_startup_floor_sec: 0.0,
+            track_started_at: None,
+            pending_open_lyrics_after_minimal_exit: false,
             last_smtc_timeline_univ: 0,
             smtc_stale_prev_univ: None,
             smtc_anchor_calibrated: false,
             smtc_optimistic_seek: None,
             seek_antibounce_lock: None,
             optimistic_pause_until: None,
+            post_resume_sync_until: None,
+            control_dispatch_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             smtc_seek_pre_univ: 0,
             lyrics_fetched_with_dur: 0.0,
             lyrics_req_seq: 0,
@@ -3562,6 +4150,14 @@ impl AppUi {
             last_sidebar_eq_rect: None,
             last_visible_playing_row_rect: None,
             last_detail_hero_rect: None,
+            last_detail_hero_radius: 14.0,
+            last_detail_hero_id: String::new(),
+            last_detail_hero_kind: String::new(),
+            last_detail_hero_artwork: None,
+            last_detail_hero_fallback_artwork: None,
+            last_detail_hero_is_artist: false,
+            last_detail_dots_btn_rect: None,
+            live_ctx_anchor_this_frame: None,
             last_home_scene_fp: 0,
             settled_home_baseline_valid: false,
             last_dirty_plan: DirtyFramePlan::default(),
@@ -3593,11 +4189,13 @@ impl AppUi {
             playback_mismatch_unread_count: 0,
             recent_playback_mismatches: Vec::new(),
             settings_scroll_to_compat_diag: false,
+            settings_scroll_to_local_nas: false,
             detail_req_seq: 0,
             albums_cover_flow: false,
             cover_flow_index: 0.0,
             cover_flow_target: 0,
             cover_launch_anim: None,
+            cover_return_anim: None,
             win_max_trans: 1.0,
             win_max_going_max: false,
             last_mem_trim_at: now
@@ -3645,12 +4243,33 @@ impl AppUi {
             last_user_interaction_at: now,
             has_active_glass_motion: false,
             last_glass_refraction_blend: 1.0,
+            has_active_custom_bg_animation: false,
+            last_custom_bg_active: false,
             toggle_slide_anims: HashMap::with_capacity(24),
             has_settling_toggle: false,
-            context_menu_open_spring: lyrics::Spring1D::new(1.0, 1.0, 340.0, 26.5),
-            queue_popover_open_spring: lyrics::Spring1D::new(1.0, 1.0, 340.0, 27.0),
-            more_popover_open_spring: lyrics::Spring1D::new(1.0, 1.0, 340.0, 27.0),
-            lt_modal_open_spring: lyrics::Spring1D::new(1.0, 1.0, 320.0, 26.5),
+            queue_popover_anchor: RectF::default(),
+            more_popover_anchor: RectF::default(),
+            more_popover_rect: RectF::default(),
+            lt_btn_anchor: RectF::default(),
+            context_menu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            lt_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            transfer_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            update_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            whats_new_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            artist_picker_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            close_prompt_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            banner_toast_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 25.0),
+            closing_context_menu: None,
+            closing_transfer_modal: None,
+            closing_update_modal: None,
+            closing_whats_new_modal: None,
+            closing_artist_picker_modal: None,
+            closing_banner_toast: None,
+            album_bg_expand: None,
+            album_bg_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0),
+            in_window_max_transform: false,
             backdrop_fp: BackdropFingerprint::default(),
             perf_policy_expanded: false,
             perf_policy_engine: PerfPolicyEngine::new(),
@@ -3674,7 +4293,7 @@ impl AppUi {
             output_device_scroll_target_y: 0.0,
             output_device_scroll_vel_y: 0.0,
             output_device_max_scroll_y: 0.0,
-            output_device_popover_open_spring: lyrics::Spring1D::new(1.0, 1.0, 340.0, 27.0),
+            output_device_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
             last_devices_refreshed_at: None,
             netease_personal_fm_active: false,
             netease_personal_fm_seen_ids: std::collections::VecDeque::new(),
@@ -3817,6 +4436,51 @@ impl AppUi {
                 Self::post_ui_wake(hwnd_diag);
             }
         });
+
+        // Unconditionally initialize standalone local library scan, lyrics library index,
+        // and real-time directory watcher regardless of active streaming playback backend!
+        sync_backend_runtime_globals(&self.settings);
+        self.sync_local_library_watcher_and_lyrics_index();
+        if !self.settings.local_sources.is_empty() {
+            self.scan_local_library(false);
+        }
+    }
+
+    pub fn sync_local_library_watcher_and_lyrics_index(&self) {
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let sources = self.settings.local_sources.clone();
+        let lyrics_dirs = self.settings.lyrics_library_dirs.clone();
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let sources_idx = sources.clone();
+            let lyrics_idx = lyrics_dirs.clone();
+            let count = tokio::task::spawn_blocking(move || {
+                lyrics::refresh_lyrics_library_index(&sources_idx, &lyrics_idx)
+            })
+            .await
+            .unwrap_or(0);
+            let _ = tx.send(AsyncMsg::LyricsLibraryIndexed {
+                count,
+                refetch_playing: false,
+            });
+            Self::post_ui_wake(hwnd);
+
+            let tx_watch = tx.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                local_media::start_or_update_watcher(
+                    &sources,
+                    &lyrics_dirs,
+                    std::sync::Arc::new(move |ev| {
+                        let _ = tx_watch.send(AsyncMsg::LocalLibraryWatchTriggered(ev));
+                        Self::post_ui_wake(hwnd);
+                    }),
+                );
+            })
+            .await;
+        });
     }
 
     /// Cancels all active background playlist transfer & update download tasks on window exit.
@@ -3830,6 +4494,7 @@ impl AppUi {
         if let Some(mut mon) = self.perf_telemetry_monitor.take() {
             mon.stop();
         }
+        local_media::stop_watcher();
     }
 
     pub fn cancel_am_library_sync(&mut self, show_banner: bool) {
@@ -4586,13 +5251,15 @@ impl AppUi {
             self.verify_netease_account_async(self.settings.netease_cookie.clone());
         }
         if !self.settings.qq_cookie.is_empty() {
-            self.verify_qq_account_async(self.settings.qq_cookie.clone());
+            self.verify_qq_account_async(self.settings.qq_cookie.clone(), false);
         }
         if !self.settings.bili_cookie.is_empty() {
-            self.verify_bili_account_async(self.settings.bili_cookie.clone());
+            self.verify_bili_account_async(self.settings.bili_cookie.clone(), false);
         }
-        if !self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session() {
-            self.verify_spotify_account_async(self.settings.spotify_token.clone());
+        if self.settings.playback_backend == PlaybackBackend::Spotify
+            && (!self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session())
+        {
+            self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
         }
         match self.settings.playback_backend {
             PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
@@ -4637,8 +5304,16 @@ impl AppUi {
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
             let mut prev: Option<SmtcState> = None;
+            let mut last_active_be = get_active_playing_backend();
+            let mut last_reset_seq = SMTC_POLL_RESET_SEQ.load(std::sync::atomic::Ordering::Acquire);
             loop {
                 let active_be = get_active_playing_backend();
+                let cur_reset_seq = SMTC_POLL_RESET_SEQ.load(std::sync::atomic::Ordering::Acquire);
+                if active_be != last_active_be || cur_reset_seq != last_reset_seq {
+                    prev = None;
+                    last_active_be = active_be;
+                    last_reset_seq = cur_reset_seq;
+                }
                 let browse_be = get_active_playback_backend();
                 let sp_running = spotify_player::is_active() || spotify_player::get_status().running;
                 let mut status_pushed = false;
@@ -4811,9 +5486,18 @@ impl AppUi {
 
     #[inline]
     pub fn glass_off(&self) -> bool {
-        !self.settings.liquid_glass_enabled
-            || self.settings.reduce_transparency
-            || (self.route == PageRoute::Settings && !self.show_lyrics_overlay)
+        !self.settings.liquid_glass_enabled || self.settings.reduce_transparency
+    }
+
+    pub fn custom_bg_config(&self) -> CustomBgConfig {
+        CustomBgConfig {
+            mode: self.settings.custom_bg_mode,
+            color_rgb: self.settings.custom_bg_color,
+            media_path: self.settings.custom_bg_path.clone(),
+            dim: self.settings.custom_bg_dim,
+            blur_dip: self.settings.custom_bg_blur,
+        }
+        .sanitized()
     }
 
     pub fn attach_dxgi_device_manager(
@@ -5118,6 +5802,8 @@ impl AppUi {
         self.smtc.duration_sec.to_bits().hash(&mut h);
         self.shuffle_on.hash(&mut h);
         self.repeat_on.hash(&mut h);
+        self.repeat_mode.to_u8().hash(&mut h);
+        self.settings.lyrics_aurora_pipeline.hash(&mut h);
         self.search_focused.hash(&mut h);
         self.search_query.hash(&mut h);
         self.search_cursor.hash(&mut h);
@@ -5128,6 +5814,10 @@ impl AppUi {
         self.sidebar_playlists.len().hash(&mut h);
         self.settings.hidden_sidebar_keys.hash(&mut h);
         self.settings.liquid_glass_enabled.hash(&mut h);
+        self.settings.liquid_glass_style.as_u8().hash(&mut h);
+        (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut h);
+        self.custom_bg_config().fingerprint().hash(&mut h);
         ((r.glass_refraction_blend().clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         self.settings.reduce_transparency.hash(&mut h);
         self.settings.reduce_motion.hash(&mut h);
@@ -5183,10 +5873,14 @@ impl AppUi {
 
         let dynamic_dirty = r.has_active_artwork_fade()
             || !self.pending_art_uploads.is_empty()
+            || !self.pending_art_bytes.is_empty()
             || self.art_fading_until.is_some_and(|t| Instant::now() < t)
             || (!self.settings.reduce_motion && self.is_showing_loading_skeleton())
             || self.playlist_diff_anim.is_some()
             || self.cover_launch_anim.is_some()
+            || self.cover_return_anim.is_some()
+            || self.has_active_album_bg_motion()
+            || self.has_active_custom_bg_animation
             || self.route == PageRoute::Visualizer
             || lyr_open_t > 0.004
             || max_trans_active;
@@ -5214,6 +5908,12 @@ impl AppUi {
                 self.search_completed_query.hash(&mut rh);
                 self.search_filter.hash(&mut rh);
                 self.last_search_typed.is_some().hash(&mut rh);
+            }
+            PageRoute::LocalMusic => {
+                self.local_music_subtab.hash(&mut rh);
+                self.local_filter_query.hash(&mut rh);
+                self.local_filter_focused.hash(&mut rh);
+                self.local_sources_panel_open.hash(&mut rh);
             }
             PageRoute::LibAlbums => {
                 self.albums_cover_flow.hash(&mut rh);
@@ -5334,6 +6034,53 @@ impl AppUi {
                     .hash(&mut ch);
                 Self::hash_tracks_o1(&self.lib_songs, self.lib_songs_rev, scroll_y, win_h, &mut ch);
             }
+            PageRoute::LocalMusic => {
+                self.local_lib_rev.hash(&mut ch);
+                self.local_scanning.hash(&mut ch);
+                self.local_music_subtab.hash(&mut ch);
+                self.local_filter_query.hash(&mut ch);
+                self.local_filter_focused.hash(&mut ch);
+                self.local_lyrics_indexed_count.hash(&mut ch);
+                self.local_sources_panel_open.hash(&mut ch);
+                local_media::is_watcher_active().hash(&mut ch);
+                self.settings.local_sources.len().hash(&mut ch);
+                self.settings.lyrics_library_dirs.len().hash(&mut ch);
+                Self::hash_tracks_o1(
+                    &self.local_songs,
+                    self.local_lib_rev,
+                    scroll_y,
+                    win_h,
+                    &mut ch,
+                );
+                Self::hash_cards_o1(
+                    &self.local_albums,
+                    self.local_lib_rev,
+                    scroll_y,
+                    win_h,
+                    &mut ch,
+                );
+                Self::hash_cards_o1(
+                    &self.local_artists,
+                    self.local_lib_rev,
+                    scroll_y,
+                    win_h,
+                    &mut ch,
+                );
+                Self::hash_cards_o1(
+                    &self.local_folders,
+                    self.local_lib_rev,
+                    scroll_y,
+                    win_h,
+                    &mut ch,
+                );
+                Self::hash_cards_o1(
+                    &self.local_playlists,
+                    self.local_lib_rev,
+                    scroll_y,
+                    win_h,
+                    &mut ch,
+                );
+            }
             PageRoute::LibDownloads => {
                 self.downloads_rev.hash(&mut ch);
                 self.downloads_paused.hash(&mut ch);
@@ -5406,7 +6153,49 @@ impl AppUi {
                     }
                 }
             }
-            PageRoute::Settings | PageRoute::Visualizer => {}
+            PageRoute::Settings => {
+                self.settings.liquid_glass_enabled.hash(&mut ch);
+                self.settings.liquid_glass_style.as_u8().hash(&mut ch);
+                (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut ch);
+                (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut ch);
+                self.settings.reduce_transparency.hash(&mut ch);
+                self.settings.window_corner_radius.to_bits().hash(&mut ch);
+                std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
+                self.perf_policy_expanded.hash(&mut ch);
+                std::mem::discriminant(&self.settings.perf_policy.mode).hash(&mut ch);
+                self.settings.follow_system_default_output.hash(&mut ch);
+                self.settings.preferred_output_device_id.hash(&mut ch);
+                self.settings.page_cache_enabled.hash(&mut ch);
+                self.settings.aggressive_memory_release.hash(&mut ch);
+                self.settings.live_eq_icon_spectrum.hash(&mut ch);
+                self.settings.lyrics_free_blur.hash(&mut ch);
+                self.settings.lyrics_immersive_mode.hash(&mut ch);
+                self.settings.lyrics_blur_downsample.hash(&mut ch);
+                self.settings.lyrics_show_translation.hash(&mut ch);
+                self.settings.lyrics_auto_hide_trad_zh_translation.hash(&mut ch);
+                self.show_advanced_spatial.hash(&mut ch);
+                self.nas_editor.open.hash(&mut ch);
+                self.token_box_focused.hash(&mut ch);
+                self.has_settling_toggle.hash(&mut ch);
+                let mut tog_fold = self.toggle_slide_anims.len() as u64;
+                for (&k, &v) in &self.toggle_slide_anims {
+                    let q = (v.clamp(0.0, 1.0) * 255.0).round() as u64;
+                    tog_fold ^= k.rotate_left((q & 31) as u32) ^ (q << 40);
+                }
+                tog_fold.hash(&mut ch);
+            }
+            PageRoute::Visualizer => {}
+        }
+        self.custom_bg_config().fingerprint().hash(&mut ch);
+        if let Some(ref ab) = self.album_bg_expand {
+            ab.target_id.hash(&mut ch);
+            ab.palette_resolved.hash(&mut ch);
+            ab.is_closing.hash(&mut ch);
+            for c in ab.palette {
+                c.r.to_bits().hash(&mut ch);
+                c.g.to_bits().hash(&mut ch);
+                c.b.to_bits().hash(&mut ch);
+            }
         }
         self.smtc.status.hash(&mut ch);
         self.smtc.title.hash(&mut ch);
@@ -5419,13 +6208,37 @@ impl AppUi {
         self.am_virtual_playlists.len().hash(&mut ch);
         self.am_sync_running.hash(&mut ch);
         self.settings.language.hash(&mut ch);
+        self.settings
+            .lyrics_font_style
+            .lyrics_font_scale
+            .to_bits()
+            .hash(&mut ch);
+        self.settings
+            .lyrics_font_style
+            .lyrics_font_weight
+            .hash(&mut ch);
+        self.settings
+            .lyrics_font_style
+            .lyrics_font_italic
+            .hash(&mut ch);
+        self.settings
+            .lyrics_font_style
+            .lyrics_custom_font_path
+            .hash(&mut ch);
+        self.settings
+            .lyrics_font_style
+            .lyrics_custom_font_family
+            .hash(&mut ch);
         self.settings.motion_artwork_enabled.hash(&mut ch);
         self.settings.reduce_motion.hash(&mut ch);
         self.playback_loading.hash(&mut ch);
         self.playback_loading_track_id.hash(&mut ch);
         self.playback_loading_container_id.hash(&mut ch);
         self.playback_mismatch_unread_count.hash(&mut ch);
-        if self.playback_loading || (self.route == PageRoute::Search && self.search_loading) {
+        if self.playback_loading
+            || (self.route == PageRoute::Search && self.search_loading)
+            || (self.route == PageRoute::LocalMusic && self.local_scanning)
+        {
             ((self.spinner_phase * 256.0).round() as u32).hash(&mut ch);
         }
         let content_hash = ch.finish();
@@ -5637,25 +6450,221 @@ impl AppUi {
         if reduce_motion {
             spring.snap(1.0);
         } else {
-            spring.snap(0.0);
+            // Preserve partial progress if re-opening mid-close so reversal is continuous!
+            if spring.value <= 0.02 {
+                spring.snap(0.0);
+            }
             spring.target = 1.0;
         }
     }
 
     #[inline]
-    fn morph_popover_rect(target: RectF, origin_x: f32, origin_y: f32, t: f32) -> RectF {
-        let u = t.clamp(0.0, 1.0);
-        if u >= 0.996 {
-            return target;
+    fn step_overlay_spring(
+        spring: &mut lyrics::Spring1D,
+        want_open: bool,
+        open_k: f32,
+        open_c: f32,
+        close_k: f32,
+        close_c: f32,
+        dt: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        if reduce_motion {
+            spring.snap(if want_open { 1.0 } else { 0.0 });
+            return want_open;
         }
-        let sc = 0.88 + 0.12 * u;
-        let w = target.w * sc;
-        let h = target.h * sc;
-        let anchor_fx = ((origin_x - target.x) / target.w.max(1.0)).clamp(0.0, 1.0);
-        let anchor_fy = ((origin_y - target.y) / target.h.max(1.0)).clamp(0.0, 1.0);
-        let x = target.x + (target.w - w) * anchor_fx;
-        let y = target.y + (target.h - h) * anchor_fy + (1.0 - u) * 6.0;
-        RectF::new(x, y, w, h)
+        if want_open {
+            spring.mass = 1.0;
+            spring.stiffness = open_k;
+            spring.damping = open_c;
+            spring.target = 1.0;
+            if !spring.is_settled_norm() {
+                spring.step(dt);
+                if spring.is_settled_norm() {
+                    spring.snap(1.0);
+                }
+            }
+            true
+        } else if spring.value > 0.012 || spring.velocity.abs() > 0.015 {
+            spring.mass = 1.0;
+            spring.stiffness = close_k;
+            spring.damping = close_c;
+            spring.target = 0.0;
+            spring.step(dt);
+            if spring.value <= 0.012 && spring.velocity <= 0.02 {
+                spring.snap(0.0);
+                false
+            } else {
+                true
+            }
+        } else {
+            spring.snap(0.0);
+            false
+        }
+    }
+
+    #[inline]
+    fn overlay_spring_is_animating(
+        spring: &lyrics::Spring1D,
+        is_open: bool,
+        has_closing_snapshot: bool,
+        reduce_motion: bool,
+    ) -> bool {
+        if reduce_motion {
+            return false;
+        }
+        if is_open {
+            (spring.value - 1.0).abs() > 0.002 || spring.velocity.abs() > 0.012
+        } else {
+            has_closing_snapshot && (spring.value > 0.012 || spring.velocity.abs() > 0.015)
+        }
+    }
+
+    fn has_active_overlay_motion(&self) -> bool {
+        let rm = self.settings.reduce_motion;
+        Self::overlay_spring_is_animating(
+            &self.context_menu_open_spring,
+            self.context_menu.is_some(),
+            self.closing_context_menu.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.queue_popover_open_spring,
+            self.show_queue_popover,
+            true,
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.more_popover_open_spring,
+            self.show_more_popover,
+            true,
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.output_device_popover_open_spring,
+            self.show_output_device_popover,
+            true,
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.lt_modal_open_spring,
+            self.listen_together.modal_open,
+            true,
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.transfer_modal_open_spring,
+            self.transfer_modal.is_some(),
+            self.closing_transfer_modal.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.update_modal_open_spring,
+            self.update_modal.is_some(),
+            self.closing_update_modal.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.whats_new_modal_open_spring,
+            self.whats_new_modal.is_some(),
+            self.closing_whats_new_modal.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.artist_picker_modal_open_spring,
+            self.artist_picker_modal.is_some(),
+            self.closing_artist_picker_modal.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.close_prompt_open_spring,
+            self.close_prompt_open,
+            true,
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.banner_toast_spring,
+            self.banner_text.is_some(),
+            self.closing_banner_toast.is_some(),
+            rm,
+        )
+    }
+
+    fn has_active_album_bg_motion(&self) -> bool {
+        if self.settings.reduce_motion {
+            return false;
+        }
+        if let Some(ref st) = self.album_bg_expand {
+            Self::overlay_spring_is_animating(&self.album_bg_expand_spring, !st.is_closing, true, false)
+        } else {
+            false
+        }
+    }
+
+    fn has_any_visible_overlay_or_closing(&self) -> bool {
+        self.show_queue_popover
+            || self.queue_popover_open_spring.value > 0.012
+            || self.show_more_popover
+            || self.more_popover_open_spring.value > 0.012
+            || self.show_output_device_popover
+            || self.output_device_popover_open_spring.value > 0.012
+            || self.close_prompt_open
+            || self.close_prompt_open_spring.value > 0.012
+            || self.artist_picker_modal.is_some()
+            || self.closing_artist_picker_modal.is_some()
+            || self.context_menu.is_some()
+            || self.closing_context_menu.is_some()
+            || self.transfer_modal.is_some()
+            || self.closing_transfer_modal.is_some()
+            || self.listen_together.modal_open
+            || self.lt_modal_open_spring.value > 0.012
+            || self.update_modal.is_some()
+            || self.closing_update_modal.is_some()
+            || self.whats_new_modal.is_some()
+            || self.closing_whats_new_modal.is_some()
+            || self.banner_text.is_some()
+            || self.closing_banner_toast.is_some()
+    }
+
+    /// Pushes a single rounded-rectangle geometric clip + opacity layer matching `morph.radius`
+    /// plus an organic scale transform mapping `target -> morph.rect` while a popover/modal
+    /// is actively morphing (opening, overshooting, or closing) so ZERO text can spill outside
+    /// curved droplet corners! Returns `(pushed_rounded_layer, applied_transform)`.
+    fn begin_popover_morph_content(
+        &self,
+        r: &D2DRenderer,
+        target: RectF,
+        morph: &PopoverMorphFrame,
+    ) -> (bool, bool) {
+        if morph.is_settled {
+            return (false, false);
+        }
+        let pushed_layer = r.push_rounded_opacity_layer(
+            morph.rect,
+            morph.radius,
+            morph.content_alpha.clamp(0.0, 1.0),
+        );
+        let applied_xform = if !self.in_window_max_transform && target.w > 1.0 && target.h > 1.0 {
+            let sx = (morph.rect.w / target.w).clamp(0.25, 1.12);
+            let sy = (morph.rect.h / target.h).clamp(0.25, 1.12);
+            let su = (sx * 0.5 + sy * 0.5).clamp(0.30, 1.10);
+            let mx = sx * 0.35 + su * 0.65;
+            let my = sy * 0.35 + su * 0.65;
+            let tx = morph.rect.center_x() - target.center_x() * mx;
+            let ty = morph.rect.center_y() - target.center_y() * my;
+            r.set_transform(&windows_numerics::Matrix3x2 {
+                M11: mx,
+                M12: 0.0,
+                M21: 0.0,
+                M22: my,
+                M31: tx,
+                M32: ty,
+            });
+            true
+        } else {
+            false
+        };
+        (pushed_layer, applied_xform)
+    }
+
+    fn end_popover_morph_content(r: &D2DRenderer, guard: (bool, bool)) {
+        let (pushed_layer, applied_xform) = guard;
+        if applied_xform {
+            r.reset_transform();
+        }
+        if pushed_layer {
+            r.pop_layer();
+        }
     }
 
     const SWR_FRESH_TTL_SECS: u64 = 120;
@@ -5679,25 +6688,29 @@ impl AppUi {
     }
 
     pub fn is_detail_kind_compatible_with_backend(kind: &str, backend: PlaybackBackend) -> bool {
+        if kind.starts_with("local-")
+            || kind.starts_with("webdav-")
+            || kind.starts_with("subsonic-")
+        {
+            return true;
+        }
         match backend {
             PlaybackBackend::NetEase => kind.starts_with("ne-"),
             PlaybackBackend::QQMusic => kind.starts_with("qq-"),
-            PlaybackBackend::Local => {
-                kind.starts_with("local-")
-                    || kind.starts_with("subsonic-")
-                    || kind.starts_with("webdav-")
+            PlaybackBackend::Local => false,
+            PlaybackBackend::Bilibili => {
+                kind.starts_with("bili-")
+                    || kind == bilibili_api::BILI_HIRES_KIND
+                    || kind.eq_ignore_ascii_case("hires")
             }
-            PlaybackBackend::Bilibili => kind.starts_with("bili-"),
             PlaybackBackend::Spotify => kind.starts_with("sp-"),
             PlaybackBackend::AppleMusicNative
             | PlaybackBackend::AppleMusicWeb
             | PlaybackBackend::ExternalSmtc => {
                 !kind.starts_with("ne-")
                     && !kind.starts_with("qq-")
-                    && !kind.starts_with("local-")
-                    && !kind.starts_with("subsonic-")
-                    && !kind.starts_with("webdav-")
                     && !kind.starts_with("bili-")
+                    && !kind.eq_ignore_ascii_case("hires")
                     && !kind.starts_with("sp-")
             }
         }
@@ -5885,21 +6898,30 @@ impl AppUi {
             .map(|(data, _, ts)| (data, ts))
     }
 
-    fn get_detail_mem_cache_with_meta(
+    pub fn get_detail_mem_cache_arc_with_meta(
         &mut self,
         kind: &str,
         id: &str,
-    ) -> Option<(ContainerDetailData, Option<DetailExtraMeta>, Instant)> {
+    ) -> Option<(std::sync::Arc<ContainerDetailData>, Option<DetailExtraMeta>, Instant)> {
         let k = Self::detail_cache_key(self.settings.playback_backend, kind, id);
         if let Some((data, ts)) = self.detail_mem_cache.get(&k) {
             self.detail_mem_lru_seq = self.detail_mem_lru_seq.wrapping_add(1);
             let seq = self.detail_mem_lru_seq;
             let meta = self.detail_mem_meta_cache.get(&k).cloned();
-            let out = (data.as_ref().clone(), meta, *ts);
+            let out = (std::sync::Arc::clone(data), meta, *ts);
             self.detail_mem_lru.insert(k, seq);
             return Some(out);
         }
         None
+    }
+
+    fn get_detail_mem_cache_with_meta(
+        &mut self,
+        kind: &str,
+        id: &str,
+    ) -> Option<(ContainerDetailData, Option<DetailExtraMeta>, Instant)> {
+        self.get_detail_mem_cache_arc_with_meta(kind, id)
+            .map(|(data, meta, ts)| (data.as_ref().clone(), meta, ts))
     }
 
     pub fn clear_page_mem_cache(&mut self) {
@@ -5971,6 +6993,7 @@ impl AppUi {
                         .get("songs")
                         .is_some_and(|c| Self::is_counter_active(c))
             }
+            PageRoute::LocalMusic => self.local_songs.is_empty() && self.local_scanning,
             PageRoute::LibRecent => {
                 let has_local = !self.play_history_store.entries_for(be).is_empty();
                 let has_cloud = !self.recent_history_bundle.recent_tracks.is_empty()
@@ -6395,6 +7418,7 @@ impl AppUi {
             || self.playlist_diff_anim.is_some()
             || self.win_max_trans < 0.998
             || self.cover_launch_anim.is_some()
+            || self.cover_return_anim.is_some()
             || (self.last_glass_refraction_blend > 0.004
                 && self.last_glass_refraction_blend < 0.996)
             || (!self.settings.reduce_motion && self.is_showing_loading_skeleton())
@@ -6455,19 +7479,14 @@ impl AppUi {
         {
             return true;
         }
-        if (self.context_menu.is_some() && !self.context_menu_open_spring.is_settled_norm())
-            || (self.show_queue_popover && !self.queue_popover_open_spring.is_settled_norm())
-            || (self.show_more_popover && !self.more_popover_open_spring.is_settled_norm())
-            || (self.show_output_device_popover
-                && !self.output_device_popover_open_spring.is_settled_norm())
-            || (self.listen_together.modal_open && !self.lt_modal_open_spring.is_settled_norm())
-        {
+        if self.has_active_overlay_motion() || self.has_active_album_bg_motion() {
             return true;
         }
         if self
             .art_fading_until
             .is_some_and(|t| Instant::now() < t)
             || !self.pending_art_uploads.is_empty()
+            || !self.pending_art_bytes.is_empty()
         {
             return true;
         }
@@ -6509,7 +7528,14 @@ impl AppUi {
             return focused;
         }
         if self.route == PageRoute::Visualizer {
-            if !self.is_window_focused && self.settings.viz_fps_cap == FpsCap::VSync && mon > 72 {
+            let pure_silent_ambient = !audio_viz::is_audio_currently_active()
+                && self.smtc.status != "Playing"
+                && !self.viz_state.has_settling_motion()
+                && self.viz_state.ambient_blend() > 0.5;
+            if self.settings.viz_fps_cap == FpsCap::VSync
+                && mon > 72
+                && (!self.is_window_focused || pure_silent_ambient)
+            {
                 let adap_hz = resolve_adaptive_60_72_hz(mon);
                 return resolve_cap_sync_and_hz(FpsCap::Adaptive60_72, mon, adap_hz);
             }
@@ -6521,6 +7547,10 @@ impl AppUi {
         }
         if self.has_active_ui_motion() {
             return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
+        }
+        if self.has_active_custom_bg_animation {
+            let adap_hz = resolve_adaptive_60_72_hz(mon);
+            return resolve_cap_sync_and_hz(FpsCap::Adaptive60_72, mon, adap_hz);
         }
         if self.has_active_mini_player_marquee() {
             let adap_hz = resolve_adaptive_60_72_hz(mon);
@@ -6557,6 +7587,7 @@ impl AppUi {
             let needs_spinner_or_fx = self.playback_loading
                 || self.playlist_diff_anim.is_some()
                 || self.cover_launch_anim.is_some()
+                || self.cover_return_anim.is_some()
                 || (self.route == PageRoute::Search
                     && self.search_loading
                     && !self.settings.reduce_motion);
@@ -6658,6 +7689,7 @@ impl AppUi {
         if self.has_settling_hover
             || self.has_settling_toggle
             || self.has_active_glass_motion
+            || self.has_active_custom_bg_animation
             || self.has_settling_motion_fade
             || {
                 let ga = self.perf_policy_engine.glass_refraction_alpha();
@@ -6675,25 +7707,20 @@ impl AppUi {
         {
             return true;
         }
-        if (self.context_menu.is_some() && !self.context_menu_open_spring.is_settled_norm())
-            || (self.show_queue_popover && !self.queue_popover_open_spring.is_settled_norm())
-            || (self.show_more_popover && !self.more_popover_open_spring.is_settled_norm())
-            || (self.show_output_device_popover
-                && !self.output_device_popover_open_spring.is_settled_norm())
-            || (self.listen_together.modal_open && !self.lt_modal_open_spring.is_settled_norm())
-        {
+        if self.has_active_overlay_motion() || self.has_active_album_bg_motion() {
             return true;
         }
         if self
             .art_fading_until
             .is_some_and(|t| Instant::now() < t)
             || !self.pending_art_uploads.is_empty()
+            || !self.pending_art_bytes.is_empty()
         {
             return true;
         }
         if !self.show_lyrics_overlay
-            && self.route == PageRoute::Search
-            && self.search_loading
+            && ((self.route == PageRoute::Search && self.search_loading)
+                || (self.route == PageRoute::LocalMusic && self.local_scanning))
             && !self.settings.reduce_motion
         {
             return true;
@@ -6701,7 +7728,10 @@ impl AppUi {
         if self.smtc.status == "Playing" || self.eq_bars_smooth.iter().any(|&v| v > 0.015) {
             return true;
         }
-        if self.win_max_trans < 0.998 || self.cover_launch_anim.is_some() {
+        if self.win_max_trans < 0.998
+            || self.cover_launch_anim.is_some()
+            || self.cover_return_anim.is_some()
+        {
             return true;
         }
         if self.route == PageRoute::LibAlbums
@@ -6768,6 +7798,7 @@ impl AppUi {
             if self.latest_viz_snap.spectrum_32.iter().any(|&v| v > 0.008)
                 || self.latest_viz_snap.peaks_64.iter().any(|&v| v > 0.01)
                 || self.viz_state.has_settling_motion()
+                || self.viz_state.wants_ambient_frame(self.settings.reduce_motion)
             {
                 return true;
             }
@@ -6975,7 +8006,7 @@ impl AppUi {
             let became_logged_in = st.logged_in && !self.spotify_status.logged_in;
             self.spotify_status = st;
             if became_logged_in && self.wake_hwnd != 0 {
-                self.verify_spotify_account_async(self.settings.spotify_token.clone());
+                self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
                 if self.settings.playback_backend == PlaybackBackend::Spotify {
                     self.fetch_sidebar_playlists();
                     self.fetch_home_charts();
@@ -6993,20 +8024,19 @@ impl AppUi {
         // Immediate non-blocking snapshot pull on WinRT SMTC rollover / media events (only when playing AM Native or ExternalSmtc)
         let cur_smtc_seq = smtc::smtc_event_seq();
         if cur_smtc_seq != self.last_smtc_event_seq {
-            self.last_smtc_event_seq = cur_smtc_seq;
             let allow_smtc_pull = matches!(
                 playing_be,
                 PlaybackBackend::AppleMusicNative | PlaybackBackend::ExternalSmtc
             );
             let agent_active_now =
                 playing_be == PlaybackBackend::AppleMusicNative && am_agent::is_agent_active();
-            if allow_smtc_pull
-                && self.wake_hwnd != 0
-                && !agent_active_now
-                && !self
-                    .smtc_event_pull_in_flight
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            if !allow_smtc_pull || self.wake_hwnd == 0 || agent_active_now {
+                self.last_smtc_event_seq = cur_smtc_seq;
+            } else if !self
+                .smtc_event_pull_in_flight
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
             {
+                self.last_smtc_event_seq = cur_smtc_seq;
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 let inflight = self.smtc_event_pull_in_flight.clone();
@@ -7063,6 +8093,8 @@ impl AppUi {
             }
         }
 
+        let drain_start = Instant::now();
+        let mut drain_budget_hit = false;
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
@@ -7415,39 +8447,201 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::QQAccountVerified(info) => {
+                    let was_logged_in = self.qq_account.logged_in;
                     if info.logged_in {
                         self.settings.qq_uin = info.uin.clone();
                         self.settings.qq_nickname = info.nickname.clone();
+                        sync_backend_runtime_globals(&self.settings);
                         self.save_settings();
-                        if self.settings.playback_backend == PlaybackBackend::QQMusic {
-                            self.fetch_sidebar_playlists();
-                        }
                     }
                     self.qq_account = info;
+                    if self.qq_account.logged_in && !was_logged_in {
+                        self.detail_history_cache
+                            .retain(|(k, _, _)| !k.starts_with("QQMusic:"));
+                        self.search_cache.clear();
+                        if self.settings.playback_backend == PlaybackBackend::QQMusic {
+                            self.home_sections.clear();
+                            self.home_shelves.clear();
+                            self.home_songs.clear();
+                            self.detail_data = None;
+                            self.lib_cards.clear();
+                            self.recent_history_bundle = PlayHistoryBundle::default();
+                            self.clear_page_mem_cache();
+                            self.home_shelves_rev = self.home_shelves_rev.wrapping_add(1);
+                            self.home_fallback_rev = self.home_fallback_rev.wrapping_add(1);
+                            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                            self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                            self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                            self.fetch_sidebar_playlists();
+                            self.fetch_home_charts();
+                            self.fetch_radio_mixes();
+                            let cur_route = self.route.clone();
+                            if matches!(
+                                cur_route,
+                                PageRoute::LibRecent
+                                    | PageRoute::LibArtists
+                                    | PageRoute::LibAlbums
+                                    | PageRoute::LibSongs
+                                    | PageRoute::LibForYou
+                                    | PageRoute::LibPlaylists
+                            ) {
+                                self.fetch_library_route(&cur_route);
+                            }
+                        }
+                    } else if self.qq_account.logged_in
+                        && self.settings.playback_backend == PlaybackBackend::QQMusic
+                    {
+                        self.fetch_sidebar_playlists();
+                    }
+                }
+                AsyncMsg::QQQrSessionCreated(create_seq, res) => {
+                    if create_seq == self.qq_qr_create_seq {
+                        match res {
+                            Ok(session) => {
+                                self.qq_qr_art_seq = self.qq_qr_art_seq.wrapping_add(1);
+                                let art_key = format!("qq_qr://session_{}", self.qq_qr_art_seq);
+                                renderer.insert_artwork_bytes(
+                                    art_key.clone(),
+                                    &session.qr_png_bytes,
+                                    true,
+                                );
+                                self.qq_qr_art_key = Some(art_key);
+                                self.qq_qr_session = Some(session);
+                                self.qq_qr_poll_in_flight = false;
+                                self.qq_qr_last_poll = Instant::now();
+                                if self.wake_hwnd != 0 {
+                                    let hwnd = self.wake_hwnd;
+                                    self.rt.spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_millis(2050))
+                                            .await;
+                                        Self::post_ui_wake(hwnd);
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                self.qq_qr_session = None;
+                                self.qq_qr_art_key = None;
+                                self.qq_qr_poll_in_flight = false;
+                                self.set_banner(format!("生成 QQ 音乐二维码失败: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::QQQrPolled(qrsig, res) => {
+                    let matches_active = self
+                        .qq_qr_session
+                        .as_ref()
+                        .is_some_and(|s| s.qrsig == qrsig);
+                    if matches_active {
+                        self.qq_qr_poll_in_flight = false;
+                        match res {
+                            Ok(poll_res) => {
+                                if let Some(ref mut sess) = self.qq_qr_session {
+                                    sess.apply_poll_result(&poll_res);
+                                }
+                                self.qq_qr_last_poll = Instant::now();
+                                match poll_res.status {
+                                    qq_api::QQQrStatus::Confirmed => {
+                                        self.qq_qr_session = None;
+                                        self.qq_qr_art_key = None;
+                                        self.qq_qr_poll_in_flight = false;
+                                        if let Some(ck) =
+                                            poll_res.cookie.filter(|c| !c.trim().is_empty())
+                                        {
+                                            let (uin, _) = qq_api::parse_qq_cookie_fields(&ck);
+                                            self.settings.qq_cookie = ck.clone();
+                                            if !uin.is_empty() {
+                                                self.settings.qq_uin = uin;
+                                            }
+                                            if let Some(nick) =
+                                                poll_res.nickname.filter(|n| !n.trim().is_empty())
+                                            {
+                                                self.settings.qq_nickname = nick;
+                                            }
+                                            sync_backend_runtime_globals(&self.settings);
+                                            self.save_settings();
+                                            self.qq_account.logged_in = false;
+                                            self.qq_account.message =
+                                                "QQ 音乐扫码登录成功，正在同步账号与歌单..."
+                                                    .to_string();
+                                            self.verify_qq_account_async(ck, true);
+                                            self.set_banner(
+                                                "QQ 音乐扫码登录成功，已自动保存登录状态"
+                                                    .to_string(),
+                                                false,
+                                            );
+                                        } else {
+                                            self.set_banner(
+                                                "扫码已确认但未收到有效 QQ 音乐 Cookie，请重试或改用粘贴 Cookie"
+                                                    .to_string(),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    qq_api::QQQrStatus::Waiting | qq_api::QQQrStatus::Scanned => {
+                                        if self.wake_hwnd != 0 {
+                                            let hwnd = self.wake_hwnd;
+                                            self.rt.spawn(async move {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(2050),
+                                                )
+                                                .await;
+                                                Self::post_ui_wake(hwnd);
+                                            });
+                                        }
+                                    }
+                                    qq_api::QQQrStatus::Expired | qq_api::QQQrStatus::Error => {}
+                                }
+                            }
+                            Err(e) => {
+                                self.qq_qr_last_poll = Instant::now();
+                                if let Some(ref mut sess) = self.qq_qr_session {
+                                    sess.status_text = format!("轮询状态异常：{e}");
+                                }
+                                if self.wake_hwnd != 0 {
+                                    let hwnd = self.wake_hwnd;
+                                    self.rt.spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_millis(2500))
+                                            .await;
+                                        Self::post_ui_wake(hwnd);
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 AsyncMsg::LocalHomeLoaded(bundle) => {
                     self.local_scanning = false;
                     self.local_home_summary = bundle.summary_note;
+                    let albums: Vec<MediaCardItem> =
+                        bundle.albums.into_iter().map(local_card_to_media_card).collect();
+                    let artists: Vec<MediaCardItem> =
+                        bundle.artists.into_iter().map(local_card_to_media_card).collect();
+                    let folders: Vec<MediaCardItem> =
+                        bundle.folders.into_iter().map(local_card_to_media_card).collect();
+                    let playlists_raw: Vec<MediaCardItem> =
+                        bundle.playlists.into_iter().map(local_card_to_media_card).collect();
+                    let mut pls_and_folders = playlists_raw.clone();
+                    let mut seen_pf: HashSet<(String, String)> = pls_and_folders
+                        .iter()
+                        .map(|c| (c.kind.clone(), c.id.clone()))
+                        .collect();
+                    for fc in &folders {
+                        if seen_pf.insert((fc.kind.clone(), fc.id.clone())) {
+                            pls_and_folders.push(fc.clone());
+                        }
+                    }
+
+                    // Always update decoupled standalone Local Music collections regardless of active streaming backend!
+                    self.local_songs = bundle.songs.clone();
+                    self.local_albums = albums.clone();
+                    self.local_artists = artists.clone();
+                    self.local_folders = folders.clone();
+                    self.local_playlists = playlists_raw;
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+
                     if self.settings.playback_backend == PlaybackBackend::Local {
                         let now_ts = Instant::now();
-                        let albums: Vec<MediaCardItem> =
-                            bundle.albums.into_iter().map(local_card_to_media_card).collect();
-                        let artists: Vec<MediaCardItem> =
-                            bundle.artists.into_iter().map(local_card_to_media_card).collect();
-                        let mut pls_and_folders: Vec<MediaCardItem> =
-                            bundle.playlists.into_iter().map(local_card_to_media_card).collect();
-                        let folders: Vec<MediaCardItem> =
-                            bundle.folders.into_iter().map(local_card_to_media_card).collect();
-                        let mut seen_pf: HashSet<(String, String)> = pls_and_folders
-                            .iter()
-                            .map(|c| (c.kind.clone(), c.id.clone()))
-                            .collect();
-                        for fc in &folders {
-                            if seen_pf.insert((fc.kind.clone(), fc.id.clone())) {
-                                pls_and_folders.push(fc.clone());
-                            }
-                        }
-
                         self.home_sections = bundle
                             .shelves
                             .iter()
@@ -7491,9 +8685,117 @@ impl AppUi {
                                 now_ts,
                             );
                         }
-                        if !self.search_query.trim().is_empty() {
-                            self.refresh_local_search_matches();
+                    }
+                    if !self.search_query.trim().is_empty() {
+                        self.refresh_local_search_matches();
+                    }
+                    // Low-priority automatic online cover matching for coverless local tracks
+                    if self.wake_hwnd != 0
+                        && self.local_songs.iter().any(|t| t.artwork_url.is_none())
+                    {
+                        let tracks_for_match = self.local_songs.clone();
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.rt.spawn(async move {
+                            let matched =
+                                local_media::match_online_covers_for_tracks(&tracks_for_match, 32)
+                                    .await;
+                            if !matched.is_empty() {
+                                let _ = tx.send(AsyncMsg::LocalCoversMatched(matched));
+                                Self::post_ui_wake(hwnd);
+                            }
+                        });
+                    }
+                }
+                AsyncMsg::LocalCoversMatched(matched) => {
+                    self.apply_local_covers_matched(&matched);
+                }
+                AsyncMsg::PlayingLocalTrackCoverMatched {
+                    track_id,
+                    artwork_url,
+                } => {
+                    if self.smtc.adam_id.as_deref() == Some(track_id.as_str())
+                        && self.smtc.artwork_url.is_none()
+                    {
+                        self.smtc.artwork_url = Some(artwork_url.clone());
+                    }
+                    let mut one = HashMap::with_capacity(1);
+                    one.insert(track_id, artwork_url);
+                    self.apply_local_covers_matched(&one);
+                }
+                AsyncMsg::LyricsLibraryIndexed {
+                    count,
+                    refetch_playing,
+                } => {
+                    self.local_lyrics_indexed_count = count;
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    if refetch_playing {
+                        lyrics::invalidate_local_lyrics_cache();
+                        if !self.smtc.title.trim().is_empty() {
+                            let key = lyrics::make_lyrics_cache_key(
+                                self.smtc.adam_id.as_deref(),
+                                &self.smtc.title,
+                                &self.smtc.artist,
+                            );
+                            self.current_lyrics_key = key.clone();
+                            self.dispatch_lyrics_fetch(
+                                key,
+                                self.smtc.adam_id.clone(),
+                                self.smtc.title.clone(),
+                                self.smtc.artist.clone(),
+                                self.smtc.album.clone(),
+                                self.smtc.duration_sec,
+                                true,
+                            );
                         }
+                    }
+                }
+                AsyncMsg::LyricsLibraryDirPicked(path) => {
+                    let path_str = path.to_string_lossy().trim().to_string();
+                    if !path_str.is_empty() {
+                        if self
+                            .settings
+                            .lyrics_library_dirs
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&path_str))
+                        {
+                            self.set_banner("该歌词库目录已在列表中，正在刷新索引...".to_string(), false);
+                        } else {
+                            self.settings.lyrics_library_dirs.push(path_str);
+                            self.save_settings();
+                            self.set_banner("已添加歌词库目录，正在索引歌词...".to_string(), false);
+                        }
+                        lyrics::invalidate_local_lyrics_cache();
+                        self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                        self.sync_local_library_watcher_and_lyrics_index();
+                    }
+                }
+                AsyncMsg::LocalLibraryWatchTriggered(ev) => {
+                    if ev.audio_changed
+                        && !self.local_scanning
+                        && !self.settings.local_sources.is_empty()
+                    {
+                        self.scan_local_library(true);
+                    }
+                    if ev.lyrics_changed {
+                        let sources = self.settings.local_sources.clone();
+                        let lyrics_dirs = self.settings.lyrics_library_dirs.clone();
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.rt.spawn(async move {
+                            let count = tokio::task::spawn_blocking(move || {
+                                lyrics::refresh_lyrics_library_index(&sources, &lyrics_dirs)
+                            })
+                            .await
+                            .unwrap_or(0);
+                            // Wait for index rebuild to finish BEFORE invalidating cache and refetching
+                            // currently playing lyrics so newly added files are guaranteed to be indexed!
+                            let _ = tx.send(AsyncMsg::LyricsLibraryIndexed {
+                                count,
+                                refetch_playing: true,
+                            });
+                            Self::post_ui_wake(hwnd);
+                        });
                     }
                 }
                 AsyncMsg::LocalSourceTested { ok, message } => {
@@ -7528,6 +8830,7 @@ impl AppUi {
                             self.save_settings();
                             self.set_banner("已添加本地音乐文件夹，正在扫描曲库...".to_string(), false);
                         }
+                        self.sync_local_library_watcher_and_lyrics_index();
                         self.scan_local_library(true);
                     }
                 }
@@ -7561,25 +8864,31 @@ impl AppUi {
                             self.set_banner("所选文件中未包含支持的音频格式".to_string(), true);
                         }
                     } else {
-                        if !from_drop && self.settings.playback_backend != PlaybackBackend::Local {
-                            self.switch_playback_backend(PlaybackBackend::Local);
-                        }
                         let n = tracks.len();
-                        if from_drop {
-                            self.play_tracks_async_for_backend(
-                                tracks,
-                                0,
-                                None,
-                                Some(PlaybackBackend::Local),
-                            );
-                        } else {
-                            self.play_tracks_async(tracks, 0);
-                        }
+                        // Never force-switch `settings.playback_backend` when opening/dropping local audio:
+                        // play seamlessly via `PlaybackBackend::Local` while preserving the user's active source!
+                        self.play_tracks_async_for_backend(
+                            tracks,
+                            0,
+                            None,
+                            Some(PlaybackBackend::Local),
+                        );
                         self.set_banner(format!("正在播放所选的 {n} 首本地音频"), false);
                     }
                 }
                 AsyncMsg::LocalLyricsFilePicked(path) => {
                     let _ = self.import_lyrics_from_path(&path);
+                }
+                AsyncMsg::CustomBgFilePicked(path) => {
+                    let path_str = path.to_string_lossy().to_string();
+                    if !path_str.trim().is_empty() {
+                        self.settings.custom_bg_path = path_str;
+                        self.settings.custom_bg_mode = CustomBgMode::CustomMedia;
+                        if self.wake_hwnd != 0 {
+                            self.save_settings();
+                        }
+                        self.set_banner("已应用自定义背景文件".to_string(), false);
+                    }
                 }
                 AsyncMsg::LocalLyricsFileParsed(res) => match res {
                     Ok(parsed) => {
@@ -7591,7 +8900,7 @@ impl AppUi {
                         self.current_lyrics_key = key.clone();
                         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
                         lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
-                        self.current_lyrics = Some(parsed);
+                        self.attach_current_lyrics(Some(parsed));
                         self.lyrics_view.invalidate_layout_cache();
                         self.lyrics_loading = false;
                         self.show_lyrics_overlay = true;
@@ -7600,6 +8909,22 @@ impl AppUi {
                     }
                     Err(err_msg) => {
                         self.set_banner(err_msg, true);
+                    }
+                },
+                AsyncMsg::LyricsCustomFontImported(res) => match res {
+                    Ok((managed_path, family)) => {
+                        self.settings.lyrics_font_style.lyrics_custom_font_path =
+                            managed_path.to_string_lossy().to_string();
+                        self.settings.lyrics_font_style.lyrics_custom_font_family = family.clone();
+                        self.settings.lyrics_font_style =
+                            self.settings.lyrics_font_style.normalized();
+                        let _ = renderer.set_lyrics_font_style(&self.settings.lyrics_font_style);
+                        self.lyrics_view.invalidate_layout_cache();
+                        self.save_settings();
+                        self.set_banner(format!("已导入自定义歌词字体：{family}"), false);
+                    }
+                    Err(err_msg) => {
+                        self.set_banner(format!("导入歌词字体失败: {err_msg}"), true);
                     }
                 },
                 AsyncMsg::AmUploadAudioFilesPicked {
@@ -7668,7 +8993,7 @@ impl AppUi {
                             self.bili_account.message =
                                 "B 站扫码登录成功，正在同步账号与收藏夹...".to_string();
                             self.save_settings();
-                            self.verify_bili_account_async(ck);
+                            self.verify_bili_account_async(ck, true);
                             self.set_banner(
                                 "B 站扫码登录成功，已自动保存登录状态并同步收藏夹".to_string(),
                                 false,
@@ -7750,7 +9075,7 @@ impl AppUi {
                     self.spotify_status = st;
                     if became_logged_in && self.wake_hwnd != 0 {
                         if !triggered_verify {
-                            self.verify_spotify_account_async(self.settings.spotify_token.clone());
+                            self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
                         }
                         if self.settings.playback_backend == PlaybackBackend::Spotify {
                             self.fetch_sidebar_playlists();
@@ -7834,8 +9159,23 @@ impl AppUi {
                             self.save_playlist_cache_async();
                             self.sidebar_playlists = cards.clone();
                         }
+                        // Pre-warm top 24 visible cards' artwork immediately into decode/GPU pipeline
+                        let prewarm_urls: Vec<String> = cards
+                            .iter()
+                            .take(24)
+                            .filter_map(|c| c.artwork_url.clone())
+                            .filter(|u| {
+                                !u.is_empty()
+                                    && (self.wake_hwnd != 0
+                                        || u.starts_with("http://127.0.0.1")
+                                        || u.starts_with("local-art://"))
+                            })
+                            .collect();
                         self.lib_cards.insert(route_key, cards);
                         self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                        for u in &prewarm_urls {
+                            self.request_artwork_sized_ex(renderer, u, false, 384, true);
+                        }
                         if !self.search_query.trim().is_empty() {
                             self.refresh_local_search_matches();
                         }
@@ -8136,32 +9476,79 @@ impl AppUi {
                 AsyncMsg::ArtworkBytes { url, hero, bytes } => {
                     let stem = am_api::artwork_canonical_stem(&url);
                     self.pending_art.remove(&format!("{hero}:{stem}"));
-                    if renderer.insert_artwork_bytes(url, &bytes, hero)
-                        && renderer.has_fading_artwork()
-                    {
-                        self.art_fading_until =
-                            Some(Instant::now() + std::time::Duration::from_millis(210));
+                    // Defer synchronous WIC decoding into a bounded queue (max 4/frame) so startup
+                    // or album-grid bursts never stall `UiStage::Drain`.
+                    if hero {
+                        self.pending_art_bytes.push_front((url, hero, bytes));
+                    } else {
+                        self.pending_art_bytes.push_back((url, hero, bytes));
                     }
                 }
                 AsyncMsg::ArtworkDecoded {
                     req_key,
                     url,
                     hero,
+                    priority,
                     req_epoch,
                     decoded,
                 } => {
                     self.pending_art.remove(&req_key);
                     let cur_epoch = self.art_epoch.load(std::sync::atomic::Ordering::Acquire);
-                    if !hero && req_epoch != cur_epoch {
+                    let keep_clicked_stem = !hero
+                        && req_epoch != cur_epoch
+                        && self.pending_detail_artwork.as_deref().is_some_and(|pa| {
+                            !pa.is_empty()
+                                && am_api::artwork_canonical_stem_ref(pa)
+                                    == am_api::artwork_canonical_stem_ref(&url)
+                        });
+                    if !hero && req_epoch != cur_epoch && !keep_clicked_stem {
                         continue;
                     }
-                    // Queue GPU texture upload so drain_messages budgets max 4 uploads/frame (eliminates 6-25ms upload spikes!)
-                    if hero {
+                    let upload_epoch = if keep_clicked_stem { cur_epoch } else { req_epoch };
+                    // Prioritize hero & visible viewport covers ahead of offscreen lookahead decodes!
+                    if hero || priority || keep_clicked_stem {
                         self.pending_art_uploads
-                            .push_front((req_key, url, hero, req_epoch, decoded));
+                            .push_front((req_key, url, hero, upload_epoch, decoded));
                     } else {
                         self.pending_art_uploads
-                            .push_back((req_key, url, hero, req_epoch, decoded));
+                            .push_back((req_key, url, hero, upload_epoch, decoded));
+                    }
+                }
+                AsyncMsg::DetailPrefetched {
+                    backend,
+                    req_kind,
+                    expected_id,
+                    res,
+                } => {
+                    let key = Self::detail_cache_key(backend, &req_kind, &expected_id);
+                    if self
+                        .hover_prefetch_in_flight
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == key)
+                    {
+                        self.hover_prefetch_in_flight = None;
+                    }
+                    if let Ok((data, extra_meta)) = res {
+                        if backend == self.settings.playback_backend && self.settings.page_cache_enabled
+                        {
+                            let shared = std::sync::Arc::new(data);
+                            self.put_detail_mem_cache_arc_with_meta(
+                                backend,
+                                &shared.kind.clone(),
+                                &shared.id.clone(),
+                                std::sync::Arc::clone(&shared),
+                                extra_meta.clone(),
+                            );
+                            if req_kind != shared.kind || expected_id != shared.id {
+                                self.put_detail_mem_cache_arc_with_meta(
+                                    backend,
+                                    &req_kind,
+                                    &expected_id,
+                                    shared,
+                                    extra_meta,
+                                );
+                            }
+                        }
                     }
                 }
                 AsyncMsg::ArtworkFailed { req_key } => {
@@ -8324,7 +9711,7 @@ impl AppUi {
                 AsyncMsg::LyricsFetched { key, seq, lyrics } => {
                     if key == self.current_lyrics_key && seq == self.lyrics_req_seq {
                         self.lyrics_loading = false;
-                        self.current_lyrics = lyrics;
+                        self.attach_current_lyrics(lyrics);
                         self.lyrics_view.invalidate_layout_cache();
                         if self.lyrics_fetched_with_dur <= 1.0
                             && self.smtc.duration_sec > 5.0
@@ -8389,7 +9776,10 @@ impl AppUi {
                     id,
                     name,
                 } => {
-                    if backend == self.settings.playback_backend {
+                    let is_local_detail = kind.starts_with("local-")
+                        || kind.starts_with("webdav-")
+                        || kind.starts_with("subsonic-");
+                    if backend == self.settings.playback_backend || is_local_detail {
                         if self.show_lyrics_overlay {
                             self.show_lyrics_overlay = false;
                             self.update_viz_subscription();
@@ -8414,7 +9804,10 @@ impl AppUi {
                     id,
                     name,
                 } => {
-                    if backend == self.settings.playback_backend {
+                    let is_local_detail = kind.starts_with("local-")
+                        || kind.starts_with("webdav-")
+                        || kind.starts_with("subsonic-");
+                    if backend == self.settings.playback_backend || is_local_detail {
                         if self.show_lyrics_overlay {
                             self.show_lyrics_overlay = false;
                             self.update_viz_subscription();
@@ -9118,13 +10511,71 @@ impl AppUi {
                     }
                 }
             }
+            // Enforce a 10ms per-frame soft budget after processing at least 1 message so heavy
+            // async bursts never hold `UiStage::Drain` across frames.
+            if drain_start.elapsed() >= std::time::Duration::from_millis(10) {
+                drain_budget_hit = true;
+                break;
+            }
+        }
+        if drain_budget_hit && self.wake_hwnd != 0 {
+            Self::post_ui_wake(self.wake_hwnd);
         }
 
-        // Budget GPU artwork texture uploads to max 4/frame (hero prioritized at front of deque)
-        // and discard stale off-route non-hero decodes before wasting GPU upload bandwidth!
+        // Budget synchronous WIC decoding for `ArtworkBytes` to max 4 decodes/frame (hero prioritized)
+        let mut sync_art_decodes = 0usize;
+        while sync_art_decodes < 4 {
+            if sync_art_decodes > 0
+                && drain_start.elapsed() >= std::time::Duration::from_millis(10)
+            {
+                break;
+            }
+            let Some((url, hero, bytes)) = self.pending_art_bytes.pop_front() else {
+                break;
+            };
+            sync_art_decodes += 1;
+            changed = true;
+            if renderer.insert_artwork_bytes(url, &bytes, hero) && renderer.has_fading_artwork() {
+                self.art_fading_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(210));
+            }
+        }
+        if !self.pending_art_bytes.is_empty() && self.wake_hwnd != 0 {
+            Self::post_ui_wake(self.wake_hwnd);
+        }
+
+        // Poll active QQ / WeChat QR login session every ~2s while awaiting confirmation
+        if self.wake_hwnd != 0 && !self.qq_qr_poll_in_flight {
+            if let Some(ref sess) = self.qq_qr_session {
+                if matches!(
+                    sess.status,
+                    qq_api::QQQrStatus::Waiting | qq_api::QQQrStatus::Scanned
+                ) && self.qq_qr_last_poll.elapsed() >= std::time::Duration::from_secs(2)
+                {
+                    self.qq_qr_poll_in_flight = true;
+                    self.qq_qr_last_poll = Instant::now();
+                    let sess_clone = sess.clone();
+                    let qrsig = sess.qrsig.clone();
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = qq_api::poll_qq_qr_session(&sess_clone).await;
+                        let _ = tx.send(AsyncMsg::QQQrPolled(qrsig, res));
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+        }
+
+        // Time-budgeted GPU artwork texture upload burst: at least 4/frame, up to 12/frame while
+        // elapsed upload time stays under 3.5ms (drains visible 24-card grids in ~2 frames!)
         let cur_art_epoch = self.art_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let upload_budget_start = Instant::now();
         let mut uploads_this_frame = 0usize;
-        while uploads_this_frame < 4 {
+        while uploads_this_frame < 12
+            && (uploads_this_frame < 4
+                || upload_budget_start.elapsed() < std::time::Duration::from_micros(3500))
+        {
             let Some((req_key, url, hero, req_epoch, decoded)) =
                 self.pending_art_uploads.pop_front()
             else {
@@ -9311,6 +10762,44 @@ impl AppUi {
         }
     }
 
+    pub fn reset_playhead_startup_floor(&mut self, arm_now: bool) {
+        self.playhead_startup_floor_sec = 0.0;
+        self.track_started_at = arm_now.then(Instant::now);
+    }
+
+    pub fn apply_playhead_startup_monotonic_floor(
+        &mut self,
+        incoming_pos: f64,
+        is_playing: bool,
+    ) -> f64 {
+        let pos = if incoming_pos.is_finite() {
+            incoming_pos.max(0.0)
+        } else {
+            0.0
+        };
+        if !is_playing {
+            return pos;
+        }
+        let Some(started) = self.track_started_at else {
+            return pos;
+        };
+        if started.elapsed() >= std::time::Duration::from_millis(3500) {
+            self.track_started_at = None;
+            self.playhead_startup_floor_sec = 0.0;
+            return pos;
+        }
+        if pos < self.playhead_startup_floor_sec
+            && (self.playhead_startup_floor_sec - pos) < 1.8
+        {
+            self.playhead_startup_floor_sec
+        } else {
+            if pos > self.playhead_startup_floor_sec {
+                self.playhead_startup_floor_sec = pos;
+            }
+            pos
+        }
+    }
+
     pub fn begin_optimistic_playback_loading(
         &mut self,
         track: Option<&AgentTrackInput>,
@@ -9323,6 +10812,8 @@ impl AppUi {
         self.smtc_optimistic_seek = None;
         self.seek_antibounce_lock = None;
         self.optimistic_pause_until = None;
+        self.post_resume_sync_until = None;
+        self.reset_playhead_startup_floor(true);
         if let Some(tr) = track {
             let aid = if tr.id.starts_with("ne:")
                 || tr.id.starts_with("qq:")
@@ -9414,6 +10905,9 @@ impl AppUi {
         if self.optimistic_pause_until.is_some_and(|u| now_entry >= u) {
             self.optimistic_pause_until = None;
         }
+        if self.post_resume_sync_until.is_some_and(|u| now_entry >= u) {
+            self.post_resume_sync_until = None;
+        }
         let prev_mk = smtc_meta_key(&self.smtc.title, &self.smtc.artist);
         let cur_mk = smtc_meta_key(&st.title, &st.artist);
         let track_meta_changed =
@@ -9421,6 +10915,7 @@ impl AppUi {
         let same_song = !track_meta_changed && !self.smtc.title.is_empty() && cur_mk == prev_mk;
         if track_meta_changed {
             self.optimistic_pause_until = None;
+            self.post_resume_sync_until = None;
         }
 
         let live_agent = if active_be == PlaybackBackend::AppleMusicNative {
@@ -9473,7 +10968,7 @@ impl AppUi {
                         && st.status == "Playing");
                 if got_match
                     && st.status == "Playing"
-                    && (st.position_sec > 0.005 || st.position_is_calibrated)
+                    && (st.position_sec > 0.02 || st.position_is_calibrated)
                 {
                     self.playback_loading = false;
                     self.playback_loading_started = None;
@@ -9484,7 +10979,7 @@ impl AppUi {
                     return;
                 }
             } else if st.status == "Playing"
-                && (st.position_sec > 0.005 || st.position_is_calibrated)
+                && (st.position_sec > 0.02 || st.position_is_calibrated)
             {
                 self.playback_loading = false;
                 self.playback_loading_started = None;
@@ -9575,18 +11070,31 @@ impl AppUi {
 
         // Unified multi-source hybrid queue auto-advance across playback engines!
         if self.hybrid_queue_active && natural_eof {
-            if self.advance_hybrid_queue(1) {
+            if self.repeat_mode.is_one() {
+                if self.hybrid_queue_index < self.hybrid_queue.len() {
+                    self.play_single_hybrid_track_at(self.hybrid_queue_index, None);
+                    return;
+                }
+            } else if self.advance_hybrid_queue(1) {
                 return;
             }
         }
 
-        // Repeat queue/track support when natural end of playback is reached
-        // (`native_player` handles repeat internally on its audio thread; hybrid queue handles repeat above!)
+        // Repeat queue/track fallback when natural end of playback is reached
+        // (`native_player` and `spotify_player` handle repeat internally; hybrid queue handles repeat above!)
+        let effective_repeat = if self.repeat_mode != RepeatMode::Off {
+            self.repeat_mode
+        } else if self.repeat_on {
+            RepeatMode::All
+        } else {
+            RepeatMode::Off
+        };
         if !sleep_end_of_track_fired
             && self.optimistic_pause_until.is_none()
             && !self.hybrid_queue_active
-            && self.repeat_on
+            && effective_repeat.is_active()
             && !active_be.uses_native_stream_player()
+            && active_be != PlaybackBackend::Spotify
             && self.smtc.status == "Playing"
             && st.status != "Playing"
             && !self.smtc.title.is_empty()
@@ -9596,7 +11104,10 @@ impl AppUi {
         {
             if near_end_cur {
                 self.last_repeat_trigger = Some(Instant::now());
-                if active_be == PlaybackBackend::AppleMusicNative {
+                if effective_repeat.is_one() {
+                    self.control_player("seek", Some(0.0));
+                    self.control_player("play", None);
+                } else if active_be == PlaybackBackend::AppleMusicNative {
                     let q = am_agent::get_queue_tracks();
                     if !q.is_empty() && (am_agent::is_agent_active() || am_agent::is_agent_connected()) {
                         self.play_tracks_async_for_backend(q, 0, None, Some(active_be));
@@ -9624,21 +11135,21 @@ impl AppUi {
         );
         let is_external_smtc = live_agent.is_none() && !is_managed_backend;
 
-        // Preprocess external SMTC sample age & clamp stale previous-track timeline BEFORE catalog/lyrics lookup!
+        // Compensate sample age accurately across BOTH managed backends (`native_player`,
+        // `spotify_player`, `web_am_player`, `agent`) and external SMTC whenever playing & calibrated.
+        if let Some(sampled) = st.sampled_at.take() {
+            if st.status == "Playing" && (st.position_is_calibrated || st.position_sec > 0.02) {
+                let age = sampled.elapsed().as_secs_f64().clamp(0.0, 2.0);
+                st.position_sec += age;
+                if st.duration_sec > 0.0 {
+                    st.position_sec = st.position_sec.min(st.duration_sec);
+                }
+            }
+        }
+
+        // Clamp stale previous-track external SMTC timeline BEFORE catalog/lyrics lookup!
         let mut is_stale_prev_timeline = false;
         if is_external_smtc {
-            if let Some(sampled) = st.sampled_at.take() {
-                if st.status == "Playing" {
-                    let age = sampled.elapsed().as_secs_f64().clamp(0.0, 2.0);
-                    st.position_sec += age;
-                    if st.duration_sec > 0.0 {
-                        st.position_sec = st.position_sec.min(st.duration_sec);
-                    }
-                }
-            } else {
-                st.sampled_at = None;
-            }
-
             if track_meta_changed {
                 self.smtc_optimistic_seek = None;
                 self.smtc_anchor_calibrated = false;
@@ -9670,8 +11181,6 @@ impl AppUi {
                 st.position_is_calibrated = false;
                 is_stale_prev_timeline = true;
             }
-        } else {
-            st.sampled_at = None;
         }
 
         // Enrich HLS stream specs & high-res artwork automatically when playing via built-in AM service
@@ -9807,6 +11316,44 @@ impl AppUi {
                 st.duration_sec,
                 false,
             );
+            let is_local_coverless = st.artwork_url.is_none()
+                && (st.backend_mode == "local"
+                    || st.adam_id.as_deref().is_some_and(|id| {
+                        id.starts_with("local:")
+                            || id.starts_with("webdav:")
+                            || id.starts_with("subsonic:")
+                    }));
+            if is_local_coverless && self.wake_hwnd != 0 {
+                let tid = st
+                    .adam_id
+                    .clone()
+                    .unwrap_or_else(|| format!("local:{}", smtc_meta_key(&st.title, &st.artist)));
+                let cover_tag = format!("local_cover:{tid}");
+                if self.enriched_adam_ids.len() >= 2048 {
+                    self.enriched_adam_ids.clear();
+                }
+                if self.enriched_adam_ids.insert(cover_tag) {
+                    let tt = st.title.clone();
+                    let ar = st.artist.clone();
+                    let al = st.album.clone();
+                    let dur = st.duration_sec;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        if let Some(url) = local_media::match_online_cover_for_local_track(
+                            &tid, &tt, &ar, &al, dur,
+                        )
+                        .await
+                        {
+                            let _ = tx.send(AsyncMsg::PlayingLocalTrackCoverMatched {
+                                track_id: tid,
+                                artwork_url: url,
+                            });
+                            Self::post_ui_wake(hwnd);
+                        }
+                    });
+                }
+            }
             self.abort_pending_track_motion_probe();
             let allow_track_motion = active_be.supports_motion_artwork()
                 || (active_be == PlaybackBackend::ExternalSmtc
@@ -9851,7 +11398,7 @@ impl AppUi {
             }
             if let Some(existing) = saved_same_song_lyrics {
                 if self.current_lyrics.is_none() {
-                    self.current_lyrics = Some(existing);
+                    self.attach_current_lyrics(Some(existing));
                 }
             }
         } else if !self.lyrics_loading
@@ -9977,6 +11524,13 @@ impl AppUi {
                         st.position_sec = clamped_pos;
                         self.playhead_anchor_sec = clamped_pos;
                         self.playhead_anchor_inst = now;
+                    } else if st.status == "Paused" {
+                        // Backend has settled into authoritative Paused — accept exact paused playhead
+                        // instead of suppressing <= 1.50s deltas (eliminates pause/resume cumulative drift).
+                        self.optimistic_pause_until = None;
+                        st.position_sec = live_pos;
+                        self.playhead_anchor_sec = live_pos;
+                        self.playhead_anchor_inst = now;
                     } else if (live_pos - self.playhead_anchor_sec).abs() <= 1.50 {
                         st.position_sec = self.playhead_anchor_sec;
                     } else {
@@ -10054,52 +11608,70 @@ impl AppUi {
                     st.status = "Paused".to_string();
                     st.position_sec = self.playhead_anchor_sec;
                 } else if same_song && st.status == "Playing" && self.smtc.status == "Playing" {
-                    let pred =
-                        self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64();
-                    let pred_clamped = if st.duration_sec > 0.0 {
-                        pred.min(st.duration_sec)
-                    } else {
-                        pred
-                    };
-                    if st.timeline_updated_univ != 0
-                        && st.timeline_updated_univ == self.last_smtc_timeline_univ
+                    if st.position_sec <= 0.02
+                        && !st.position_is_calibrated
+                        && (self.playback_loading
+                            || (!self.smtc_anchor_calibrated && self.playhead_anchor_sec <= 0.02))
                     {
-                        // Identical SMTC timeline timestamp across polls -> leave monotonic anchor untouched (zero 420ms sawtooth!)
-                        st.position_sec = pred_clamped;
+                        // Startup buffering snapshot at `0.0s` before calibrated audio onset:
+                        // hold playhead & anchor cleanly at `0.0` without wall-clock extrapolation.
+                        st.position_sec = 0.0;
+                        self.playhead_anchor_sec = 0.0;
+                        self.playhead_anchor_inst = now;
+                        self.smtc_anchor_calibrated = false;
                     } else {
-                        let err = st.position_sec - pred;
-                        if st.position_is_calibrated {
-                            if !self.smtc_anchor_calibrated {
-                                self.playhead_anchor_sec = st.position_sec;
-                                self.playhead_anchor_inst = now;
-                                self.smtc_anchor_calibrated = true;
-                            } else if err.abs() <= 0.08 {
+                        let pred =
+                            self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64();
+                        let pred_clamped = if st.duration_sec > 0.0 {
+                            pred.min(st.duration_sec)
+                        } else {
+                            pred
+                        };
+                        if st.timeline_updated_univ != 0
+                            && st.timeline_updated_univ == self.last_smtc_timeline_univ
+                        {
+                            // Identical SMTC timeline timestamp across polls -> leave monotonic anchor untouched (zero 420ms sawtooth!)
+                            st.position_sec = pred_clamped;
+                        } else {
+                            let err = st.position_sec - pred;
+                            if st.position_is_calibrated {
+                                let post_resume_active =
+                                    self.post_resume_sync_until.is_some_and(|u| now < u);
+                                if !self.smtc_anchor_calibrated || post_resume_active {
+                                    self.playhead_anchor_sec = st.position_sec;
+                                    self.playhead_anchor_inst = now;
+                                    self.smtc_anchor_calibrated = true;
+                                    self.post_resume_sync_until = None;
+                                } else if err.abs() <= 0.035 {
+                                    st.position_sec = pred_clamped;
+                                } else if err.abs() <= 0.65 {
+                                    let nudged = (pred + err * 0.45)
+                                        .clamp(pred - 0.12, pred + 0.12)
+                                        .max(0.0);
+                                    st.position_sec = nudged;
+                                    self.playhead_anchor_sec = nudged;
+                                    self.playhead_anchor_inst = now;
+                                } else {
+                                    self.playhead_anchor_sec = st.position_sec;
+                                    self.playhead_anchor_inst = now;
+                                }
+                            } else if self.smtc_anchor_calibrated && err.abs() <= 1.50 {
                                 st.position_sec = pred_clamped;
-                            } else if err.abs() <= 0.65 {
-                                let nudged = (pred + err * 0.35).max(pred - 0.015).max(0.0);
+                            } else if err.abs() <= 0.50 {
+                                st.position_sec = pred_clamped;
+                            } else if err.abs() <= 1.35 {
+                                let nudged = (pred + err * 0.25).max(0.0);
                                 st.position_sec = nudged;
                                 self.playhead_anchor_sec = nudged;
                                 self.playhead_anchor_inst = now;
                             } else {
                                 self.playhead_anchor_sec = st.position_sec;
                                 self.playhead_anchor_inst = now;
+                                self.smtc_anchor_calibrated = false;
                             }
-                        } else if self.smtc_anchor_calibrated && err.abs() <= 1.50 {
-                            st.position_sec = pred_clamped;
-                        } else if err.abs() <= 0.50 {
-                            st.position_sec = pred_clamped;
-                        } else if err.abs() <= 1.35 {
-                            let nudged = (pred + err * 0.25).max(pred).max(0.0);
-                            st.position_sec = nudged;
-                            self.playhead_anchor_sec = nudged;
-                            self.playhead_anchor_inst = now;
-                        } else {
-                            self.playhead_anchor_sec = st.position_sec;
-                            self.playhead_anchor_inst = now;
-                            self.smtc_anchor_calibrated = false;
-                        }
-                        if st.timeline_updated_univ != 0 {
-                            self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                            if st.timeline_updated_univ != 0 {
+                                self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                            }
                         }
                     }
                 } else if same_song && self.smtc.status == "Playing" && st.status != "Playing" {
@@ -10126,32 +11698,50 @@ impl AppUi {
                         && (st.position_sec - self.playhead_anchor_sec).abs() <= 1.15
                     {
                         st.position_sec = self.playhead_anchor_sec;
+                        self.post_resume_sync_until =
+                            Some(now + std::time::Duration::from_millis(2500));
+                    } else if st.position_is_calibrated {
+                        self.playhead_anchor_sec = st.position_sec;
+                        self.smtc_anchor_calibrated = true;
+                        self.post_resume_sync_until = None;
                     } else {
                         self.playhead_anchor_sec = st.position_sec;
-                        self.smtc_anchor_calibrated = st.position_is_calibrated;
+                        self.smtc_anchor_calibrated = false;
+                        self.post_resume_sync_until =
+                            Some(now + std::time::Duration::from_millis(2500));
                     }
                     self.playhead_anchor_inst = now;
                     if st.timeline_updated_univ != 0 {
                         self.last_smtc_timeline_univ = st.timeline_updated_univ;
                     }
                 } else if same_song && st.status != "Playing" && self.smtc.status != "Playing" {
-                    let delta = st.position_sec - self.playhead_anchor_sec;
-                    let same_smtc_univ = self.last_smtc_timeline_univ != 0
-                        && st.timeline_updated_univ == self.last_smtc_timeline_univ;
-                    let small_backward_during_pause_confirm =
-                        self.optimistic_pause_until.is_some()
-                            && delta <= 0.0
-                            && (-delta) <= pause_back_tol;
-                    if same_smtc_univ
-                        || delta.abs() <= 1.50
-                        || small_backward_during_pause_confirm
-                    {
-                        st.position_sec = self.playhead_anchor_sec;
-                    } else {
+                    if is_managed_backend && st.status == "Paused" {
+                        // Managed backends (`native_player`, `spotify_player`, `web_am_player`) publish
+                        // authoritative settled paused timestamps (e.g. WASAPI `played_src_frames - cur_padding`,
+                        // Spotify `sync_authoritative_pause`) — accept directly so pause/resume never drifts.
                         self.optimistic_pause_until = None;
                         self.playhead_anchor_sec = st.position_sec;
                         self.playhead_anchor_inst = now;
                         self.smtc_anchor_calibrated = st.position_is_calibrated;
+                    } else {
+                        let delta = st.position_sec - self.playhead_anchor_sec;
+                        let same_smtc_univ = self.last_smtc_timeline_univ != 0
+                            && st.timeline_updated_univ == self.last_smtc_timeline_univ;
+                        let small_backward_during_pause_confirm =
+                            self.optimistic_pause_until.is_some()
+                                && delta <= 0.0
+                                && (-delta) <= pause_back_tol;
+                        if same_smtc_univ
+                            || delta.abs() <= 1.50
+                            || small_backward_during_pause_confirm
+                        {
+                            st.position_sec = self.playhead_anchor_sec;
+                        } else {
+                            self.optimistic_pause_until = None;
+                            self.playhead_anchor_sec = st.position_sec;
+                            self.playhead_anchor_inst = now;
+                            self.smtc_anchor_calibrated = st.position_is_calibrated;
+                        }
                     }
                     if st.timeline_updated_univ != 0 {
                         self.last_smtc_timeline_univ = st.timeline_updated_univ;
@@ -10160,9 +11750,25 @@ impl AppUi {
                     self.playhead_anchor_sec = st.position_sec;
                     self.playhead_anchor_inst = now;
                     self.smtc_anchor_calibrated = st.position_is_calibrated;
+                    self.reset_playhead_startup_floor(st.position_sec <= 1.5);
+                    if st.position_sec > 0.0 && st.position_sec <= 1.5 {
+                        self.playhead_startup_floor_sec = st.position_sec;
+                    }
                     if st.timeline_updated_univ != 0 {
                         self.last_smtc_timeline_univ = st.timeline_updated_univ;
                     }
+                }
+            }
+            if !handled_by_seek_guard
+                && !handled_by_unified_seek_lock
+                && self.smtc_optimistic_seek.is_none()
+                && st.status == "Playing"
+            {
+                let floored = self.apply_playhead_startup_monotonic_floor(st.position_sec, true);
+                if floored > st.position_sec {
+                    st.position_sec = floored;
+                    self.playhead_anchor_sec = floored;
+                    self.playhead_anchor_inst = now;
                 }
             }
         }
@@ -10184,6 +11790,9 @@ impl AppUi {
                     || st.adam_id.is_none()
                     || self.smtc.adam_id == st.adam_id));
         let status_changed = self.smtc.status != st.status;
+        if same_song && (self.smtc.status == "Playing") != (st.status == "Playing") {
+            self.lyrics_view.reset_on_pause_resume();
+        }
         if !queue_same_song || status_changed || self.last_queue_backend != Some(active_be) {
             self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
             self.last_queue_backend = Some(active_be);
@@ -10492,6 +12101,13 @@ impl AppUi {
         }
     }
 
+    fn attach_current_lyrics(&mut self, lyrics_opt: Option<ParsedLyrics>) {
+        self.lyrics_view.current_lyrics_is_redundant_trad_zh = lyrics_opt
+            .as_ref()
+            .is_some_and(lyrics::has_redundant_trad_zh_translation);
+        self.current_lyrics = lyrics_opt;
+    }
+
     fn dispatch_lyrics_fetch(
         &mut self,
         cache_key: String,
@@ -10515,14 +12131,14 @@ impl AppUi {
             && (adam_id.as_deref().is_some_and(|s| !s.trim().is_empty()) || duration_sec > 5.0);
         if can_use_cache {
             if let Some(Some(parsed)) = lyrics::get_cached_lyrics(&scoped_cache_key) {
-                self.current_lyrics = Some(parsed);
+                self.attach_current_lyrics(Some(parsed));
                 self.lyrics_view.invalidate_layout_cache();
                 self.lyrics_loading = false;
                 return;
             }
         }
         if !(bypass_cache && self.current_lyrics.is_some()) {
-            self.current_lyrics = None;
+            self.attach_current_lyrics(None);
         }
         if self.wake_hwnd == 0 {
             self.lyrics_loading = false;
@@ -10613,6 +12229,16 @@ impl AppUi {
     }
 
     pub fn request_artwork(&mut self, renderer: &D2DRenderer, url: &str, hero: bool) {
+        self.request_artwork_with_priority(renderer, url, hero, true);
+    }
+
+    pub fn request_artwork_with_priority(
+        &mut self,
+        renderer: &D2DRenderer,
+        url: &str,
+        hero: bool,
+        visible_priority: bool,
+    ) {
         let max_dim = if hero {
             if self.settings.aggressive_memory_release { 512u32 } else { 720u32 }
         } else if self.settings.aggressive_memory_release {
@@ -10620,7 +12246,7 @@ impl AppUi {
         } else {
             384u32
         };
-        self.request_artwork_sized(renderer, url, hero, max_dim);
+        self.request_artwork_sized_ex(renderer, url, hero, max_dim, visible_priority);
     }
 
     pub fn request_artwork_sized(
@@ -10629,6 +12255,17 @@ impl AppUi {
         url: &str,
         hero: bool,
         target_dim: u32,
+    ) {
+        self.request_artwork_sized_ex(renderer, url, hero, target_dim, true);
+    }
+
+    pub fn request_artwork_sized_ex(
+        &mut self,
+        renderer: &D2DRenderer,
+        url: &str,
+        hero: bool,
+        target_dim: u32,
+        visible_priority: bool,
     ) {
         if url.is_empty() || url.starts_with("smtc://") {
             return;
@@ -10722,6 +12359,7 @@ impl AppUi {
                             req_key,
                             url: key_url,
                             hero,
+                            priority: visible_priority,
                             req_epoch,
                             decoded,
                         });
@@ -10800,8 +12438,98 @@ impl AppUi {
             && self.wake_hwnd != 0
         {
             self.rt.spawn(async {
-                let _ = tokio::task::spawn_blocking(|| smtc::control_playback("pause", None)).await;
+                let _ = tokio::task::spawn_blocking(|| {
+                    smtc::control_playback_for(SmtcSessionFilter::AnyExternal, "pause", None)
+                })
+                .await;
             });
+        }
+    }
+
+    /// Hot-switches shuffle mode across all engines and the live hybrid queue without
+    /// interrupting the currently playing track.
+    pub fn apply_shuffle_mode(&mut self, enabled: bool) {
+        self.shuffle_on = enabled;
+        native_player::set_shuffle(enabled);
+        spotify_player::set_shuffle(enabled);
+        am_agent::set_desired_shuffle(enabled);
+        web_am_player::set_desired_shuffle(enabled);
+
+        if self.hybrid_queue_active && self.hybrid_queue.len() > 1 {
+            if enabled {
+                let seed = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64)
+                    ^ self.hybrid_queue_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                self.hybrid_queue_index = hot_enable_shuffle(
+                    &mut self.hybrid_queue,
+                    &mut self.hybrid_original_queue,
+                    self.hybrid_queue_index,
+                    seed,
+                );
+            } else {
+                self.hybrid_queue_index = hot_disable_shuffle(
+                    &mut self.hybrid_queue,
+                    &mut self.hybrid_original_queue,
+                    self.hybrid_queue_index,
+                    |a, b| {
+                        (!a.id.is_empty() && a.id == b.id)
+                            || (a.name == b.name && a.artist_name == b.artist_name)
+                    },
+                );
+            }
+            self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
+        }
+
+        if self.wake_hwnd != 0 {
+            let playing_be = self.effective_playing_backend();
+            if playing_be == PlaybackBackend::AppleMusicNative
+                && (am_agent::is_agent_active() || am_agent::is_agent_connected())
+            {
+                self.rt.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || am_agent::set_shuffle_mode(enabled))
+                        .await;
+                });
+            } else if playing_be == PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
+                self.rt.spawn(async move {
+                    let _ = web_am_player::set_shuffle(enabled).await;
+                });
+            }
+        }
+    }
+
+    /// Hot-switches 3-state repeat mode (`Off -> All -> One`) across all engines and
+    /// the live hybrid queue without interrupting playback.
+    pub fn apply_repeat_mode(&mut self, mode: RepeatMode) {
+        self.repeat_mode = mode;
+        self.repeat_on = mode.is_active();
+        let engine_mode = if self.hybrid_queue_active {
+            RepeatMode::Off
+        } else {
+            mode
+        };
+        native_player::set_repeat_mode(engine_mode);
+        spotify_player::set_repeat_mode(engine_mode);
+        am_agent::set_desired_repeat_mode(engine_mode);
+        web_am_player::set_desired_repeat_mode(engine_mode);
+
+        if self.wake_hwnd != 0 {
+            let playing_be = self.effective_playing_backend();
+            if playing_be == PlaybackBackend::AppleMusicNative
+                && (am_agent::is_agent_active() || am_agent::is_agent_connected())
+            {
+                self.rt.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        am_agent::set_repeat_mode(engine_mode)
+                    })
+                    .await;
+                });
+            } else if playing_be == PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
+                self.rt.spawn(async move {
+                    let _ = web_am_player::set_repeat_mode(engine_mode).await;
+                });
+            }
         }
     }
 
@@ -10819,12 +12547,22 @@ impl AppUi {
         }
         self.playing_backend = Some(target);
         set_active_playing_backend(target);
+        if target == PlaybackBackend::ExternalSmtc {
+            smtc::disable_publisher();
+            self.smtc_pub_thumb_key.clear();
+            smtc::reset_consumer_session();
+            SMTC_POLL_RESET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         if !preserve_hybrid_queue {
             self.hybrid_queue_active = false;
             self.hybrid_queue.clear();
+            self.hybrid_original_queue.clear();
             self.hybrid_queue_index = 0;
             self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
-            native_player::set_repeat(self.repeat_on);
+            native_player::set_repeat_mode(self.repeat_mode);
+            spotify_player::set_repeat_mode(self.repeat_mode);
+            am_agent::set_desired_repeat_mode(self.repeat_mode);
+            web_am_player::set_desired_repeat_mode(self.repeat_mode);
         }
         if prev != target {
             if !preserve_hybrid_queue {
@@ -10834,6 +12572,7 @@ impl AppUi {
             self.smtc_optimistic_seek = None;
             self.seek_antibounce_lock = None;
             self.optimistic_pause_until = None;
+            self.post_resume_sync_until = None;
             self.last_agent_seq = am_agent::state_seq();
             self.last_native_seq = native_player::state_seq();
         }
@@ -10925,29 +12664,64 @@ impl AppUi {
 
     pub fn switch_playback_backend(&mut self, next: PlaybackBackend) {
         let prev = self.settings.playback_backend;
-        if prev == next {
+        let prev_playing = self.effective_playing_backend();
+        if prev == next
+            && !(next == PlaybackBackend::ExternalSmtc
+                && prev_playing != PlaybackBackend::ExternalSmtc)
+        {
             return;
         }
-        // Seamless source switching: if a track is loaded or playing, NEVER interrupt audio,
-        // lyrics, progress bar, or the existing playlist queue — keep `playing_backend` pinned
-        // to the active engine until the user clicks Play in the newly selected music source!
-        let keep_playing = self.has_active_playback()
-            || self.playback_loading
-            || am_agent::is_agent_active()
-            || native_player::is_active()
-            || web_am_player::is_active()
-            || spotify_player::is_active();
-        let prev_playing = self.effective_playing_backend();
+        // Switching into External SMTC must ALWAYS take over immediately: stop internal engines,
+        // disable AM-Light's own SMTC publisher, clear any Apple-only consumer session, and poll
+        // any external media player right away instead of staying pinned to the old engine!
+        let takeover_external = next == PlaybackBackend::ExternalSmtc;
+        if takeover_external {
+            self.stop_other_playback_engines(PlaybackBackend::ExternalSmtc);
+        }
+        // Seamless source switching for managed sources: if a track is loaded or playing, NEVER
+        // interrupt audio, lyrics, progress bar, or the existing playlist queue — keep
+        // `playing_backend` pinned to the active engine until the user clicks Play in the new source!
+        let keep_playing = !takeover_external
+            && (self.has_active_playback()
+                || self.playback_loading
+                || am_agent::is_agent_active()
+                || native_player::is_active()
+                || web_am_player::is_active()
+                || spotify_player::is_active());
 
         let saved_vol = self.settings.playback_volume.clamp(0.0, 1.0);
+        self.cover_return_anim = None;
         self.settings.playback_backend = next;
         sync_backend_runtime_globals(&self.settings);
         if keep_playing {
             self.playing_backend = Some(prev_playing);
             set_active_playing_backend(prev_playing);
         } else {
-            self.playing_backend = None;
+            self.playing_backend = if takeover_external {
+                Some(PlaybackBackend::ExternalSmtc)
+            } else {
+                None
+            };
             set_active_playing_backend(next);
+        }
+        if takeover_external {
+            smtc::disable_publisher();
+            self.smtc_pub_thumb_key.clear();
+            smtc::reset_consumer_session();
+            SMTC_POLL_RESET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+            if self.wake_hwnd != 0 {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let snap = tokio::task::spawn_blocking(|| {
+                        smtc::get_smtc_state_for(SmtcSessionFilter::AnyExternal)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = tx.send(AsyncMsg::PlaybackUpdated(snap));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
         }
         if self.wake_hwnd != 0 {
             self.save_settings();
@@ -10976,6 +12750,10 @@ impl AppUi {
             });
         }
         self.netease_qr = None;
+        self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+        self.qq_qr_session = None;
+        self.qq_qr_art_key = None;
+        self.qq_qr_poll_in_flight = false;
         self.bili_qr = None;
         self.nas_editor.focused_field = None;
         self.context_menu = None;
@@ -11003,7 +12781,8 @@ impl AppUi {
             self.smtc_optimistic_seek = None;
             self.seek_antibounce_lock = None;
             self.optimistic_pause_until = None;
-            self.current_lyrics = None;
+            self.post_resume_sync_until = None;
+            self.attach_current_lyrics(None);
             self.current_lyrics_key.clear();
             self.latched_lyrics_clarity_track_key.clear();
             self.lyrics_loading = false;
@@ -11014,8 +12793,13 @@ impl AppUi {
             self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
             self.hybrid_queue_active = false;
             self.hybrid_queue.clear();
+            self.hybrid_original_queue.clear();
             self.hybrid_queue_index = 0;
             self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
+            native_player::set_repeat_mode(self.repeat_mode);
+            spotify_player::set_repeat_mode(self.repeat_mode);
+            am_agent::set_desired_repeat_mode(self.repeat_mode);
+            web_am_player::set_desired_repeat_mode(self.repeat_mode);
         }
 
         // Clear catalog caches so pages cleanly reload with the new backend's content
@@ -11070,6 +12854,7 @@ impl AppUi {
         self.failed_art.clear();
         self.art_attempted_dims.clear();
         self.pending_art_uploads.clear();
+        self.pending_art_bytes.clear();
         self.smtc_catalog_cache.clear();
         self.enriched_adam_ids.clear();
         self.track_motion_urls.clear();
@@ -11133,12 +12918,12 @@ impl AppUi {
             }
             PlaybackBackend::QQMusic => {
                 if !self.settings.qq_cookie.is_empty() {
-                    self.verify_qq_account_async(self.settings.qq_cookie.clone());
+                    self.verify_qq_account_async(self.settings.qq_cookie.clone(), false);
                 }
             }
             PlaybackBackend::Bilibili => {
                 if !self.settings.bili_cookie.is_empty() {
-                    self.verify_bili_account_async(self.settings.bili_cookie.clone());
+                    self.verify_bili_account_async(self.settings.bili_cookie.clone(), false);
                 }
             }
             PlaybackBackend::AppleMusicWeb => {
@@ -11147,7 +12932,7 @@ impl AppUi {
             PlaybackBackend::Spotify => {
                 self.spotify_status = spotify_player::get_status();
                 if !self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session() {
-                    self.verify_spotify_account_async(self.settings.spotify_token.clone());
+                    self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
                 }
             }
             PlaybackBackend::AppleMusicNative => {
@@ -11173,13 +12958,26 @@ impl AppUi {
         });
     }
 
-    pub fn verify_qq_account_async(&self, cookie: String) {
+    pub fn verify_qq_account_async(&self, cookie: String, show_error_banner: bool) {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            if let Ok(info) = qq_api::verify_account(&cookie).await {
-                let _ = tx.send(AsyncMsg::QQAccountVerified(info));
-                Self::post_ui_wake(hwnd);
+            match qq_api::verify_account(&cookie).await {
+                Ok(info) => {
+                    let _ = tx.send(AsyncMsg::QQAccountVerified(info));
+                    Self::post_ui_wake(hwnd);
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::QQAccountVerified(qq_api::QQAccountInfo {
+                        logged_in: false,
+                        message: e.clone(),
+                        ..Default::default()
+                    }));
+                    if show_error_banner {
+                        let _ = tx.send(AsyncMsg::BannerError(format!("验证 QQ 音乐账号失败: {e}")));
+                    }
+                    Self::post_ui_wake(hwnd);
+                }
             }
         });
     }
@@ -11204,21 +13002,33 @@ impl AppUi {
         if trimmed.is_empty() {
             return false;
         }
-        let (uin, _) = qq_api::parse_qq_cookie_fields(trimmed);
-        if uin.is_empty() && !trimmed.contains("qm_keyst") && !trimmed.contains("qqmusic_key") {
+        let diag = qq_api::inspect_qq_cookie(trimmed);
+        if !diag.has_keyst {
+            self.set_banner(
+                "Cookie 缺少 HttpOnly 的 qm_keyst / qqmusic_key（document.cookie 会省略该字段），请改用「QQ/微信扫码登录」或从 DevTools Network 复制完整 Cookie 请求头".to_string(),
+                true,
+            );
             return false;
         }
+        let (uin, _) = qq_api::parse_qq_cookie_fields(trimmed);
         self.settings.qq_cookie = trimmed.to_string();
         if !uin.is_empty() {
             self.settings.qq_uin = uin;
         }
+        sync_backend_runtime_globals(&self.settings);
+        self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+        self.qq_qr_session = None;
+        self.qq_qr_art_key = None;
+        self.qq_qr_poll_in_flight = false;
+        self.qq_account.logged_in = false;
+        self.qq_account.message = "已保存 QQ 音乐 Cookie，正在验证账号并同步歌单...".to_string();
         self.save_settings();
-        self.verify_qq_account_async(trimmed.to_string());
+        self.verify_qq_account_async(trimmed.to_string(), true);
         self.set_banner("已保存 QQ 音乐 Cookie，正在同步个人歌单...".to_string(), false);
         true
     }
 
-    pub fn verify_bili_account_async(&self, cookie: String) {
+    pub fn verify_bili_account_async(&self, cookie: String, show_error_banner: bool) {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
@@ -11228,7 +13038,14 @@ impl AppUi {
                     Self::post_ui_wake(hwnd);
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::BannerError(format!("验证 B 站账号失败: {e}")));
+                    let _ = tx.send(AsyncMsg::BiliAccountVerified(bilibili_api::BiliAccountInfo {
+                        logged_in: false,
+                        message: e.clone(),
+                        ..Default::default()
+                    }));
+                    if show_error_banner {
+                        let _ = tx.send(AsyncMsg::BannerError(format!("验证 B 站账号失败: {e}")));
+                    }
                     Self::post_ui_wake(hwnd);
                 }
             }
@@ -11247,7 +13064,7 @@ impl AppUi {
         self.bili_qr = None;
         self.bili_account.message = "已保存 B 站 Cookie，正在验证账号并同步收藏夹...".to_string();
         self.save_settings();
-        self.verify_bili_account_async(trimmed.to_string());
+        self.verify_bili_account_async(trimmed.to_string(), true);
         self.set_banner("已保存 B 站 Cookie，正在验证账号并同步收藏夹...".to_string(), false);
         true
     }
@@ -11270,7 +13087,7 @@ impl AppUi {
         s.trim().to_string()
     }
 
-    pub fn verify_spotify_account_async(&self, token: String) {
+    pub fn verify_spotify_account_async(&self, token: String, show_error_banner: bool) {
         let parsed = spotify_api::parse_spotify_credential(&token);
         let has_dpapi = spotify_api::has_saved_session();
         let tx = self.tx.clone();
@@ -11301,7 +13118,9 @@ impl AppUi {
                             ..Default::default()
                         },
                     ));
-                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    if show_error_banner {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
                     Self::post_ui_wake(hwnd);
                 }
             }
@@ -11377,7 +13196,7 @@ impl AppUi {
             self.save_settings();
         }
         if self.wake_hwnd != 0 {
-            self.verify_spotify_account_async(clean);
+            self.verify_spotify_account_async(clean, true);
         }
         self.set_banner(msg.to_string(), false);
         true
@@ -11407,7 +13226,7 @@ impl AppUi {
                 self.save_settings();
             }
             if self.wake_hwnd != 0 {
-                self.verify_spotify_account_async(clean);
+                self.verify_spotify_account_async(clean, false);
             }
             return true;
         }
@@ -11417,7 +13236,7 @@ impl AppUi {
         self.settings.spotify_token = clean.clone();
         self.save_settings();
         if self.wake_hwnd != 0 {
-            self.verify_spotify_account_async(clean);
+            self.verify_spotify_account_async(clean, false);
         }
         true
     }
@@ -11427,8 +13246,17 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.local_scanning = true;
-        let g_home = InFlightGuard::acquire(&self.home_in_flight, hwnd);
-        let g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
+        let is_local_backend = self.settings.playback_backend == PlaybackBackend::Local;
+        let g_home = if is_local_backend {
+            Some(InFlightGuard::acquire(&self.home_in_flight, hwnd))
+        } else {
+            None
+        };
+        let g_browse = if is_local_backend {
+            Some(InFlightGuard::acquire(&self.browse_in_flight, hwnd))
+        } else {
+            None
+        };
         self.rt.spawn(async move {
             let (_gh, _gb) = (g_home, g_browse);
             match local_media::scan_and_fetch_home(&sources, force_rescan).await {
@@ -11441,6 +13269,243 @@ impl AppUi {
             }
             Self::post_ui_wake(hwnd);
         });
+    }
+
+    /// Patches coverless local library tracks, cards, and active detail/now-playing views using
+    /// automatic online cover matches (`track_id -> artwork_url`), returning how many records updated.
+    pub fn apply_local_covers_matched(&mut self, matched: &HashMap<String, String>) -> usize {
+        if matched.is_empty() {
+            return 0;
+        }
+        let mut updated = 0usize;
+        let mut album_art: HashMap<String, String> = HashMap::new();
+        let mut artist_art: HashMap<String, String> = HashMap::new();
+        let mut folder_art: HashMap<String, String> = HashMap::new();
+
+        for tr in &mut self.local_songs {
+            if let Some(url) = matched.get(&tr.id) {
+                if tr.artwork_url.is_none() {
+                    tr.artwork_url = Some(url.clone());
+                    updated += 1;
+                }
+                let alb = tr.album_name.trim().to_lowercase();
+                if !alb.is_empty() {
+                    album_art.entry(alb).or_insert_with(|| url.clone());
+                }
+                let art = tr.artist_name.trim().to_lowercase();
+                if !art.is_empty() {
+                    artist_art.entry(art).or_insert_with(|| url.clone());
+                }
+                if let Some(path_str) = tr.id.strip_prefix("local:") {
+                    if let Some(parent) = std::path::Path::new(path_str)
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                    {
+                        let fk = parent.trim().to_lowercase();
+                        if !fk.is_empty() {
+                            folder_art.entry(fk).or_insert_with(|| url.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let patch_cards = |cards: &mut [MediaCardItem], map: &HashMap<String, String>| -> usize {
+            let mut n = 0usize;
+            for c in cards.iter_mut() {
+                if c.artwork_url.is_none() {
+                    let k = c.title.trim().to_lowercase();
+                    if let Some(u) = map.get(&k).or_else(|| matched.get(&c.id)) {
+                        c.artwork_url = Some(u.clone());
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        updated += patch_cards(&mut self.local_albums, &album_art);
+        updated += patch_cards(&mut self.local_artists, &artist_art);
+        updated += patch_cards(&mut self.local_folders, &folder_art);
+        updated += patch_cards(&mut self.local_playlists, &album_art);
+
+        if let Some(aid) = self.smtc.adam_id.as_deref() {
+            if self.smtc.artwork_url.is_none() {
+                if let Some(u) = matched.get(aid) {
+                    self.smtc.artwork_url = Some(u.clone());
+                    updated += 1;
+                }
+            }
+        }
+
+        let mut lib_songs_touched = false;
+        for tr in &mut self.lib_songs {
+            if tr.artwork_url.is_none() {
+                if let Some(u) = matched.get(&tr.id) {
+                    tr.artwork_url = Some(u.clone());
+                    lib_songs_touched = true;
+                    updated += 1;
+                }
+            }
+        }
+        for tr in &mut self.home_songs {
+            if tr.artwork_url.is_none() {
+                if let Some(u) = matched.get(&tr.id) {
+                    tr.artwork_url = Some(u.clone());
+                    updated += 1;
+                }
+            }
+        }
+
+        let mut lib_cards_touched = false;
+        if self.settings.playback_backend == PlaybackBackend::Local {
+            if patch_cards(&mut self.home_albums, &album_art) > 0 {
+                self.home_fallback_rev = self.home_fallback_rev.wrapping_add(1);
+                lib_cards_touched = true;
+            }
+            if patch_cards(&mut self.home_playlists, &folder_art) > 0 {
+                self.home_fallback_rev = self.home_fallback_rev.wrapping_add(1);
+                lib_cards_touched = true;
+            }
+            let _ = patch_cards(&mut self.sidebar_playlists, &folder_art);
+            for (rk, cards) in &mut self.lib_cards {
+                let map = match rk.as_str() {
+                    "artists" => &artist_art,
+                    "playlists" | "foryou" => &folder_art,
+                    _ => &album_art,
+                };
+                if patch_cards(cards, map) > 0 {
+                    lib_cards_touched = true;
+                }
+            }
+        }
+
+        if let Some(ref mut det) = self.detail_data {
+            let mut det_touched = false;
+            for tr in &mut det.tracks {
+                if tr.artwork_url.is_none() {
+                    if let Some(u) = matched.get(&tr.id) {
+                        tr.artwork_url = Some(u.clone());
+                        det_touched = true;
+                        updated += 1;
+                    }
+                }
+            }
+            if det.artwork_url.is_none() {
+                if let Some(u) = det.tracks.iter().find_map(|t| t.artwork_url.clone()) {
+                    det.artwork_url = Some(u);
+                    det_touched = true;
+                    updated += 1;
+                }
+            }
+            if det_touched {
+                self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            }
+        }
+
+        if updated > 0 {
+            self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+        }
+        if lib_songs_touched {
+            self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+        }
+        if lib_cards_touched {
+            self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+        }
+        updated
+    }
+
+    /// Zero-clone cached filtered local songs (`Arc<[AgentTrackInput]>`), backed by a lazily
+    /// precomputed lowercase search haystack keyed by `(local_lib_rev, len, ptr, endpoints)`.
+    pub fn filtered_local_songs_arc(&self) -> std::sync::Arc<[AgentTrackInput]> {
+        let sig = track_slice_o1_sig(&self.local_songs, self.local_lib_rev);
+        let q = self.local_filter_query.trim().to_lowercase();
+        let mut cache = self.cached_local_search.borrow_mut();
+        if let Some((ref cached_sig, ref cached_q)) = cache.songs_key {
+            if *cached_sig == sig && *cached_q == q {
+                return std::sync::Arc::clone(&cache.songs_arc);
+            }
+        }
+        let filtered: std::sync::Arc<[AgentTrackInput]> = if q.is_empty() {
+            std::sync::Arc::from(self.local_songs.as_slice())
+        } else {
+            if cache.index_sig != Some(sig) {
+                cache.haystack.clear();
+                cache.haystack.reserve(self.local_songs.len());
+                for t in &self.local_songs {
+                    let mut hay = String::with_capacity(
+                        t.name.len() + t.artist_name.len() + t.album_name.len() + 2,
+                    );
+                    hay.push_str(&t.name.to_lowercase());
+                    hay.push('\0');
+                    hay.push_str(&t.artist_name.to_lowercase());
+                    hay.push('\0');
+                    hay.push_str(&t.album_name.to_lowercase());
+                    cache.haystack.push(hay);
+                }
+                cache.index_sig = Some(sig);
+            }
+            let out: Vec<AgentTrackInput> = self
+                .local_songs
+                .iter()
+                .zip(cache.haystack.iter())
+                .filter(|(_, hay)| hay.contains(&q))
+                .map(|(t, _)| t.clone())
+                .collect();
+            std::sync::Arc::from(out)
+        };
+        cache.songs_key = Some((sig, q));
+        cache.songs_arc = std::sync::Arc::clone(&filtered);
+        filtered
+    }
+
+    pub fn filtered_local_songs(&self) -> Vec<AgentTrackInput> {
+        self.filtered_local_songs_arc().to_vec()
+    }
+
+    pub fn filtered_local_cards_arc(
+        &self,
+        tab: LocalMusicSubTab,
+        cards: &[MediaCardItem],
+    ) -> std::sync::Arc<[MediaCardItem]> {
+        let sig = card_slice_o1_sig(cards, self.local_lib_rev);
+        let q = self.local_filter_query.trim().to_lowercase();
+        let mut cache = self.cached_local_search.borrow_mut();
+        if let Some((cached_tab, cached_sig, ref cached_q)) = cache.cards_key {
+            if cached_tab == tab && cached_sig == sig && *cached_q == q {
+                return std::sync::Arc::clone(&cache.cards_arc);
+            }
+        }
+        let filtered: std::sync::Arc<[MediaCardItem]> = if q.is_empty() {
+            std::sync::Arc::from(cards)
+        } else {
+            let out: Vec<MediaCardItem> = cards
+                .iter()
+                .filter(|c| {
+                    c.title.to_lowercase().contains(&q) || c.subtitle.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            std::sync::Arc::from(out)
+        };
+        cache.cards_key = Some((tab, sig, q));
+        cache.cards_arc = std::sync::Arc::clone(&filtered);
+        filtered
+    }
+
+    pub fn filtered_local_cards(&self, cards: &[MediaCardItem]) -> Vec<MediaCardItem> {
+        let q = self.local_filter_query.trim().to_lowercase();
+        if q.is_empty() {
+            return cards.to_vec();
+        }
+        cards
+            .iter()
+            .filter(|c| {
+                c.title.to_lowercase().contains(&q) || c.subtitle.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
     }
 
     fn current_sleep_track_key(&self) -> String {
@@ -14239,7 +16304,10 @@ impl AppUi {
             let meta = DetailExtraMeta::from_platform_detail(&det);
             return Ok((platform_detail_to_container(det), Some(meta)));
         }
-        if kind.starts_with("bili-") {
+        if kind.starts_with("bili-")
+            || kind == bilibili_api::BILI_HIRES_KIND
+            || kind.eq_ignore_ascii_case("hires")
+        {
             let ck = active_bili_cookie();
             let det = bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref()).await?;
             let meta = DetailExtraMeta::from_platform_detail(&det);
@@ -14288,7 +16356,10 @@ impl AppUi {
                     let det = local_media::fetch_detail(&sources, &kind, &id).await?;
                     return Ok(local_detail_to_container(det));
                 }
-                if kind.starts_with("bili-") {
+                if kind.starts_with("bili-")
+                    || kind == bilibili_api::BILI_HIRES_KIND
+                    || kind.eq_ignore_ascii_case("hires")
+                {
                     let ck = active_bili_cookie();
                     let det = bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref()).await?;
                     return Ok(platform_detail_to_container(det));
@@ -14782,13 +16853,28 @@ impl AppUi {
             return;
         }
         self.cache_current_detail_for_history();
+        self.abort_hover_detail_prefetch();
         if !matches!(&next, PageRoute::ContainerDetail { .. }) {
             self.abort_pending_detail_fetch();
             self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
             self.cover_launch_anim = None;
+            self.cover_return_anim = None;
             self.artist_release_tab = 0;
+            if let Some(ref mut ab) = self.album_bg_expand {
+                if !self.settings.reduce_motion && self.album_bg_expand_spring.value > 0.02 {
+                    ab.is_closing = true;
+                    self.album_bg_expand_spring.mass = 1.0;
+                    self.album_bg_expand_spring.stiffness = 380.0;
+                    self.album_bg_expand_spring.damping = 39.0;
+                    self.album_bg_expand_spring.target = 0.0;
+                } else {
+                    self.album_bg_expand = None;
+                    self.album_bg_expand_spring.snap(0.0);
+                }
+            }
         } else if let PageRoute::ContainerDetail { ref id, .. } = next {
             self.artist_release_tab = 0;
+            self.cover_return_anim = None;
             if self
                 .cover_launch_anim
                 .as_ref()
@@ -14796,21 +16882,84 @@ impl AppUi {
             {
                 self.cover_launch_anim = None;
             }
+            if self
+                .album_bg_expand
+                .as_ref()
+                .is_none_or(|a| &a.target_id != id || a.is_closing)
+            {
+                let sb_w = if self.settings.sidebar_collapsed
+                    || self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
+                {
+                    0.0
+                } else {
+                    Theme::SIDEBAR_WIDTH
+                };
+                self.album_bg_expand = Some(AlbumBgExpandState {
+                    target_id: id.clone(),
+                    artwork_url: self.pending_detail_artwork.clone(),
+                    origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
+                    origin_radius: 14.0,
+                    origin_from_card: false,
+                    palette: [
+                        Color::rgb(44, 34, 54),
+                        Color::rgb(64, 44, 78),
+                        Color::rgb(30, 26, 40),
+                        Color::rgb(82, 54, 96),
+                    ],
+                    palette_resolved: false,
+                    is_closing: false,
+                });
+                if self.settings.reduce_motion {
+                    self.album_bg_expand_spring.snap(1.0);
+                } else {
+                    self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
+                    self.album_bg_expand_spring.target = 1.0;
+                }
+            }
         }
         if next != PageRoute::LibAlbums {
             self.albums_cover_flow = false;
         }
         if next != PageRoute::Settings {
             self.settings_scroll_to_compat_diag = false;
+            self.settings_scroll_to_local_nas = false;
+        }
+        if next != PageRoute::LocalMusic {
+            self.local_filter_focused = false;
         }
         if self.is_aggressive_memory_trim_enabled() {
             self.pending_route_mem_trim = true;
         }
-        self.art_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        // Drop stale off-route non-hero decodes immediately instead of uploading them on the new page!
-        self.pending_art_uploads
-            .retain(|(_, _, hero, _, _)| *hero);
+        let new_art_epoch = self
+            .art_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        let keep_stem = self
+            .pending_detail_artwork
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(|u| am_api::artwork_canonical_stem_ref(u).to_string());
+        // Drop stale off-route non-hero decodes immediately, while preserving clicked-card artwork
+        // across route switches so non-AM album/playlist transitions never flash blank!
+        self.pending_art_uploads.retain_mut(|(_, u, hero, ep, _)| {
+            if *hero {
+                true
+            } else if keep_stem
+                .as_deref()
+                .is_some_and(|ks| am_api::artwork_canonical_stem_ref(u) == ks)
+            {
+                *ep = new_art_epoch;
+                true
+            } else {
+                false
+            }
+        });
+        self.pending_art_bytes.retain(|(u, hero, _)| {
+            *hero
+                || keep_stem
+                    .as_deref()
+                    .is_some_and(|ks| am_api::artwork_canonical_stem_ref(u) == ks)
+        });
         self.last_visible_playing_row_rect = None;
         self.last_detail_hero_rect = None;
         let prev_scroll_y = self.scroll_y.max(0.0);
@@ -14948,6 +17097,14 @@ impl AppUi {
             PageRoute::LibDownloads => {
                 self.fetch_library_route(&next);
                 self.refresh_am_auto_add_pending_count_async();
+            }
+            PageRoute::LocalMusic => {
+                if self.local_songs.is_empty()
+                    && !self.settings.local_sources.is_empty()
+                    && !self.local_scanning
+                {
+                    self.scan_local_library(false);
+                }
             }
             PageRoute::ContainerDetail {
                 kind,
@@ -15502,6 +17659,23 @@ impl AppUi {
             }
             return false;
         }
+        if self.route == PageRoute::LocalMusic && self.local_filter_focused {
+            if ch == '\u{1b}' || ch == '\r' || ch == '\n' {
+                self.local_filter_focused = false;
+                return true;
+            }
+            if ch == '\u{08}' {
+                self.local_filter_query.pop();
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                return true;
+            }
+            if !ch.is_control() && self.local_filter_query.len() < 256 {
+                self.local_filter_query.push(ch);
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                return true;
+            }
+            return false;
+        }
         if !self.search_focused {
             // Global shortcuts when not typing in search box
             match ch {
@@ -15632,7 +17806,7 @@ impl AppUi {
                 self.current_lyrics_key = key.clone();
                 self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
                 lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
-                self.current_lyrics = Some(parsed);
+                self.attach_current_lyrics(Some(parsed));
                 self.lyrics_view.invalidate_layout_cache();
                 self.lyrics_loading = false;
                 self.set_banner("已从剪贴板载入同步歌词".to_string(), false);
@@ -15642,6 +17816,14 @@ impl AppUi {
         let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
         if clean.is_empty() {
             return false;
+        }
+        if self.route == PageRoute::LocalMusic && self.local_filter_focused {
+            let trimmed = clean.trim();
+            if !trimmed.is_empty() && self.local_filter_query.len() + trimmed.len() <= 256 {
+                self.local_filter_query.push_str(trimmed);
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            }
+            return true;
         }
         if self.has_nas_editor_focus() {
             let trimmed = clean.trim();
@@ -15850,6 +18032,41 @@ impl AppUi {
                     self.apply_drag_at(x, false);
                     return true;
                 }
+                UiAction::ScrubLiquidGlassRefraction(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LiquidGlassRefraction(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLiquidGlassDispersion(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LiquidGlassDispersion(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgRed(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgRed(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgGreen(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgGreen(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgBlue(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgBlue(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgDim(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgDim(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgBlur(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgBlur(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
                 UiAction::ScrubVizCustomFps(bar_r) => {
                     self.active_drag = Some(ActiveDrag::VizCustomFps(bar_r));
                     self.apply_drag_at(x, false);
@@ -15857,6 +18074,11 @@ impl AppUi {
                 }
                 UiAction::ScrubLyricsCustomFps(bar_r) => {
                     self.active_drag = Some(ActiveDrag::LyricsCustomFps(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLyricsFontScale(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsFontScale(bar_r));
                     self.apply_drag_at(x, false);
                     return true;
                 }
@@ -15881,6 +18103,7 @@ impl AppUi {
         let was_search = self.search_focused;
         let was_tok = self.token_box_focused;
         let was_nas = self.nas_editor.focused_field;
+        let was_local_filter = self.local_filter_focused;
         let in_search = self.search_box_rect.contains(x, y);
         let in_search_clear = in_search
             && !self.search_query.is_empty()
@@ -15888,6 +18111,8 @@ impl AppUi {
         self.search_focused = in_search;
         self.token_box_focused =
             self.route == PageRoute::Settings && self.token_box_rect.contains(x, y);
+        self.local_filter_focused =
+            self.route == PageRoute::LocalMusic && self.local_filter_rect.contains(x, y);
         if self.route == PageRoute::Settings && self.nas_editor.open {
             self.nas_editor.focused_field = self
                 .nas_editor
@@ -15921,6 +18146,7 @@ impl AppUi {
         was_search != self.search_focused
             || was_tok != self.token_box_focused
             || was_nas != self.nas_editor.focused_field
+            || was_local_filter != self.local_filter_focused
     }
 
     pub fn on_mouse_up(&mut self, x: f32, y: f32) -> bool {
@@ -16071,10 +18297,12 @@ impl AppUi {
                     self.smtc.position_sec = sec;
                     self.playhead_anchor_sec = sec;
                     self.playhead_anchor_inst = Instant::now();
+                    self.reset_playhead_startup_floor(false);
                     // P2-7: Immediately fold manual wheel scroll offset & release 3.2s scroll lock on progress seek.
                     self.lyrics_view.release_user_scroll_for_seek();
                     self.lyrics_view.animator.reset_word_clamps();
-                    if commit || self.last_drag_ipc.elapsed() >= std::time::Duration::from_millis(240) {
+                    // Coalesce scrubber drag: preview only while dragging; dispatch backend seek ONLY on release!
+                    if commit {
                         self.last_drag_ipc = Instant::now();
                         self.control_player("seek", Some(sec));
                     }
@@ -16118,6 +18346,62 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            ActiveDrag::LiquidGlassRefraction(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 1.8) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_refraction = v.clamp(0.0, 1.8);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LiquidGlassDispersion(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 2.0) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_dispersion = v.clamp(0.0, 2.0);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgRed(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[0] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgGreen(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[1] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgBlue(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[2] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgDim(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 0.85) * 100.0).round() / 100.0;
+                self.settings.custom_bg_dim = v.clamp(0.0, 0.85);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgBlur(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (t * 24.0).round();
+                self.settings.custom_bg_blur = v.clamp(0.0, 24.0);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             ActiveDrag::VizCustomFps(bar) => {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
                 let fps = (30.0 + t * 330.0).round() as u32;
@@ -16132,6 +18416,21 @@ impl AppUi {
                 let fps = (30.0 + t * 330.0).round() as u32;
                 self.settings.lyrics_custom_fps = fps.clamp(30, 360);
                 self.settings.lyrics_fps_cap = FpsCap::Custom;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LyricsFontScale(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = d2d_renderer::LYRICS_FONT_SCALE_MIN
+                    + t * (d2d_renderer::LYRICS_FONT_SCALE_MAX
+                        - d2d_renderer::LYRICS_FONT_SCALE_MIN);
+                let snapped = (raw * 20.0).round() / 20.0;
+                self.settings.lyrics_font_style.lyrics_font_scale = snapped.clamp(
+                    d2d_renderer::LYRICS_FONT_SCALE_MIN,
+                    d2d_renderer::LYRICS_FONT_SCALE_MAX,
+                );
+                self.lyrics_view.invalidate_layout_cache();
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
                 }
@@ -16224,7 +18523,7 @@ impl AppUi {
             LyricsHitAction::CycleLyricsSource => {
                 self.lyrics_view.source_pref = self.lyrics_view.source_pref.next();
                 self.lyrics_view.sync_offset_sec = 0.0;
-                self.current_lyrics = None;
+                self.attach_current_lyrics(None);
                 self.lyrics_view.invalidate_layout_cache();
                 let lbl = self.lyrics_view.source_pref.label();
                 if !self.smtc.title.is_empty() {
@@ -16257,7 +18556,12 @@ impl AppUi {
                 self.lyrics_view.sync_offset_sec = 0.0;
             }
             LyricsHitAction::ToggleTranslation => {
-                self.lyrics_view.show_translation = !self.lyrics_view.show_translation;
+                if self.lyrics_view.toggle_translation_from_button() {
+                    self.settings.lyrics_show_translation = self.lyrics_view.show_translation;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
             }
             LyricsHitAction::ToggleFreeBlur => {
                 self.lyrics_view.music_free_blur = !self.lyrics_view.music_free_blur;
@@ -16393,23 +18697,54 @@ impl AppUi {
         });
     }
 
+    fn spawn_pick_custom_bg_dialog(&self) {
+        self.spawn_sta_file_dialog(|tx, _hwnd| {
+            if let Some(path) = pick_custom_bg_file_dialog() {
+                let _ = tx.send(AsyncMsg::CustomBgFilePicked(path));
+            }
+        });
+    }
+
     pub fn import_lyrics_from_path(&mut self, path: &std::path::Path) -> bool {
         if path.as_os_str().is_empty() {
             return false;
         }
         let path_owned = path.to_path_buf();
+        let title = self.smtc.title.clone();
+        let artist = self.smtc.artist.clone();
+        let sources = self.settings.local_sources.clone();
+        let lyrics_dirs = self.settings.lyrics_library_dirs.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                let txt = fs::read_to_string(&path_owned)
-                    .map_err(|_| "读取本地歌词文件失败".to_string())?;
-                lyrics::parse_any_lyrics_file(&txt)
-                    .ok_or_else(|| "无法解析该歌词文件格式".to_string())
+            let (res, indexed_opt) = tokio::task::spawn_blocking(move || {
+                let bytes = match fs::read(&path_owned) {
+                    Ok(b) => b,
+                    Err(_) => return (Err("读取本地歌词文件失败".to_string()), None),
+                };
+                let txt = lyrics::decode_sidecar_lyrics_bytes(&bytes);
+                let parsed = match lyrics::parse_any_lyrics_file(&txt) {
+                    Some(p) => p,
+                    None => return (Err("无法解析该歌词文件格式".to_string()), None),
+                };
+                let mut idx_cnt = None;
+                if !title.trim().is_empty()
+                    && lyrics::persist_imported_lyrics_to_library(&title, &artist, &path_owned)
+                        .is_some()
+                {
+                    idx_cnt = Some(lyrics::refresh_lyrics_library_index(&sources, &lyrics_dirs));
+                }
+                (Ok(parsed), idx_cnt)
             })
             .await
-            .unwrap_or_else(|_| Err("读取本地歌词文件失败".to_string()));
+            .unwrap_or_else(|_| (Err("读取本地歌词文件失败".to_string()), None));
             let _ = tx.send(AsyncMsg::LocalLyricsFileParsed(res));
+            if let Some(cnt) = indexed_opt {
+                let _ = tx.send(AsyncMsg::LyricsLibraryIndexed {
+                    count: cnt,
+                    refetch_playing: false,
+                });
+            }
             Self::post_ui_wake(hwnd);
         });
         true
@@ -16515,11 +18850,18 @@ impl AppUi {
                 self.set_minimal_mode(!self.minimal_mode);
             }
             UiAction::ExitMinimalModeAndOpenLyrics => {
+                let exiting_from_narrow = self.minimal_mode && self.last_win_w < 640.0;
                 if self.minimal_mode {
                     self.set_minimal_mode(false);
                 }
+                self.pending_open_lyrics_after_minimal_exit = exiting_from_narrow;
                 if !self.show_lyrics_overlay {
                     self.execute_action(UiAction::ToggleLyricsOverlay);
+                }
+                if self.pending_open_lyrics_after_minimal_exit {
+                    // Hold the visual expand animation at 0.0 until the Win32 restore resize widens
+                    // the window to `>= 640` DIP so no squished minimal-mode Lyrics frame paints.
+                    self.lyrics_open_spring.snap(0.0);
                 }
             }
             UiAction::ToggleMinimalSectionDiscover => {
@@ -16578,17 +18920,42 @@ impl AppUi {
                 self.pending_detail_title = title_hint.clone();
                 self.pending_detail_artwork = artwork_url.clone();
                 self.pending_detail_motion_url = motion_video_url;
+                self.cover_return_anim = None;
                 if !self.settings.reduce_motion && card_rect.w > 10.0 && card_rect.h > 10.0 {
                     self.cover_launch_anim = Some(CoverLaunchAnimState {
                         target_id: id.clone(),
-                        artwork_url,
+                        artwork_url: artwork_url.clone(),
                         from_rect: card_rect,
                         from_radius: card_radius,
                         started_at: Instant::now(),
                         duration_sec: 0.38,
+                        shown_loading_skeleton: false,
                     });
                 } else {
                     self.cover_launch_anim = None;
+                }
+                if card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    self.album_bg_expand = Some(AlbumBgExpandState {
+                        target_id: id.clone(),
+                        artwork_url,
+                        origin_rect: card_rect,
+                        origin_radius: card_radius,
+                        origin_from_card: true,
+                        palette: [
+                            Color::rgb(44, 34, 54),
+                            Color::rgb(64, 44, 78),
+                            Color::rgb(30, 26, 40),
+                            Color::rgb(82, 54, 96),
+                        ],
+                        palette_resolved: false,
+                        is_closing: false,
+                    });
+                    if self.settings.reduce_motion {
+                        self.album_bg_expand_spring.snap(1.0);
+                    } else {
+                        self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
+                        self.album_bg_expand_spring.target = 1.0;
+                    }
                 }
                 self.navigate_to(PageRoute::ContainerDetail {
                     kind,
@@ -16632,21 +18999,194 @@ impl AppUi {
                     self.cache_current_detail_for_history();
                     self.abort_pending_detail_fetch();
                     self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
-                    self.cover_launch_anim = None;
+                    let leaving_detail = match &self.route {
+                        PageRoute::ContainerDetail { id, kind, .. } => {
+                            Some((id.clone(), kind.clone()))
+                        }
+                        _ => None,
+                    };
+                    let active_launch = self.cover_launch_anim.take();
+                    self.cover_return_anim = None;
+                    if !matches!(&entry.route, PageRoute::ContainerDetail { .. }) {
+                        let start_expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                        let mut linked_retract = false;
+                        let return_target_meta = self.album_bg_expand.as_ref().and_then(|ab| {
+                            if ab.origin_from_card
+                                && ab.origin_rect.w > 10.0
+                                && ab.origin_rect.h > 10.0
+                                && leaving_detail
+                                    .as_ref()
+                                    .is_some_and(|(lid, _)| lid == &ab.target_id)
+                            {
+                                Some((
+                                    ab.target_id.clone(),
+                                    ab.origin_rect,
+                                    ab.origin_radius,
+                                    ab.artwork_url.clone(),
+                                ))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(ref mut ab) = self.album_bg_expand {
+                            if !self.settings.reduce_motion && start_expand_t > 0.02 {
+                                ab.is_closing = true;
+                                self.album_bg_expand_spring.mass = 1.0;
+                                self.album_bg_expand_spring.stiffness = 380.0;
+                                self.album_bg_expand_spring.damping = 39.0;
+                                self.album_bg_expand_spring.target = 0.0;
+                                linked_retract = true;
+                            } else {
+                                self.album_bg_expand = None;
+                                self.album_bg_expand_spring.snap(0.0);
+                            }
+                        }
+                        // Arm smooth reverse flying cover animation (`detail hero -> origin card`)!
+                        if !self.settings.reduce_motion {
+                            if let (
+                                Some((leaving_id, leaving_kind)),
+                                Some((target_id, origin_rect, origin_radius, ab_art)),
+                            ) = (leaving_detail, return_target_meta)
+                            {
+                                let sb_w = if self.settings.sidebar_collapsed
+                                    || self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
+                                {
+                                    0.0
+                                } else {
+                                    Theme::SIDEBAR_WIDTH
+                                };
+                                let default_hero = RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0);
+                                let hero_rect = self
+                                    .last_detail_hero_rect
+                                    .filter(|hr| hr.w > 10.0 && hr.h > 10.0)
+                                    .unwrap_or(default_hero);
+                                let is_artist = is_artist_media_kind(&leaving_kind)
+                                    || (self.last_detail_hero_id == leaving_id
+                                        && self.last_detail_hero_is_artist)
+                                    || self
+                                        .detail_data
+                                        .as_ref()
+                                        .is_some_and(|d| d.id == leaving_id && is_artist_media_kind(&d.kind));
+                                let hero_rad = if self.last_detail_hero_id == leaving_id
+                                    && self.last_detail_hero_radius > 0.0
+                                {
+                                    self.last_detail_hero_radius
+                                } else if is_artist {
+                                    hero_rect.w * 0.5
+                                } else {
+                                    14.0
+                                };
+                                // If Back was pressed while the forward launch was still mid-flight,
+                                // seamlessly reverse from the cover's current interpolated position!
+                                let (from_rect, from_radius) = if let Some(ref la) = active_launch {
+                                    if la.target_id == leaving_id {
+                                        let ease = if linked_retract {
+                                            start_expand_t
+                                        } else {
+                                            let rt = (la.started_at.elapsed().as_secs_f32()
+                                                / la.duration_sec)
+                                                .clamp(0.0, 1.0);
+                                            1.0 - (1.0 - rt).powi(4)
+                                        };
+                                        let mid_r = RectF::new(
+                                            la.from_rect.x + (hero_rect.x - la.from_rect.x) * ease,
+                                            la.from_rect.y + (hero_rect.y - la.from_rect.y) * ease,
+                                            la.from_rect.w + (hero_rect.w - la.from_rect.w) * ease,
+                                            la.from_rect.h + (hero_rect.h - la.from_rect.h) * ease,
+                                        );
+                                        let mid_rad = compute_cover_launch_radius(
+                                            la.from_radius,
+                                            hero_rect.w,
+                                            is_artist,
+                                            ease,
+                                        );
+                                        (mid_r, mid_rad)
+                                    } else {
+                                        (hero_rect, hero_rad)
+                                    }
+                                } else {
+                                    (hero_rect, hero_rad)
+                                };
+                                let primary_art = self
+                                    .detail_data
+                                    .as_ref()
+                                    .filter(|d| d.id == leaving_id)
+                                    .and_then(|d| d.artwork_url.clone())
+                                    .or_else(|| {
+                                        (self.last_detail_hero_id == leaving_id)
+                                            .then(|| self.last_detail_hero_artwork.clone())
+                                            .flatten()
+                                    })
+                                    .or_else(|| ab_art.clone())
+                                    .or_else(|| {
+                                        (self.pending_detail_id == leaving_id)
+                                            .then(|| self.pending_detail_artwork.clone())
+                                            .flatten()
+                                    });
+                                let fallback_art = ab_art.or_else(|| {
+                                    (self.last_detail_hero_id == leaving_id)
+                                        .then(|| self.last_detail_hero_fallback_artwork.clone())
+                                        .flatten()
+                                });
+                                self.cover_return_anim = Some(CoverReturnAnimState {
+                                    target_id,
+                                    target_kind: leaving_kind,
+                                    artwork_url: primary_art,
+                                    fallback_artwork_url: fallback_art,
+                                    is_artist,
+                                    from_rect,
+                                    from_radius,
+                                    to_rect: origin_rect,
+                                    to_radius: origin_radius,
+                                    start_expand_t: start_expand_t.max(0.05),
+                                    started_at: Instant::now(),
+                                    duration_sec: 0.34,
+                                    linked_album_expand: linked_retract,
+                                    seen_target_card_this_frame: false,
+                                });
+                            }
+                        }
+                    } else if let PageRoute::ContainerDetail { ref id, .. } = entry.route {
+                        let art_hint = restored_detail
+                            .as_ref()
+                            .and_then(|(d, _)| d.artwork_url.clone());
+                        self.album_bg_expand = Some(AlbumBgExpandState {
+                            target_id: id.clone(),
+                            artwork_url: art_hint,
+                            origin_rect: RectF::new(Theme::SIDEBAR_WIDTH + 32.0, 62.0, 228.0, 228.0),
+                            origin_radius: 14.0,
+                            origin_from_card: false,
+                            palette: [
+                                Color::rgb(44, 34, 54),
+                                Color::rgb(64, 44, 78),
+                                Color::rgb(30, 26, 40),
+                                Color::rgb(82, 54, 96),
+                            ],
+                            palette_resolved: false,
+                            is_closing: false,
+                        });
+                        self.album_bg_expand_spring.snap(1.0);
+                    }
                     self.artist_release_tab = 0;
                     if entry.route != PageRoute::LibAlbums {
                         self.albums_cover_flow = false;
                     }
                     if entry.route != PageRoute::Settings {
                         self.settings_scroll_to_compat_diag = false;
+                        self.settings_scroll_to_local_nas = false;
+                    }
+                    if entry.route != PageRoute::LocalMusic {
+                        self.local_filter_focused = false;
                     }
                     if self.is_aggressive_memory_trim_enabled() {
                         self.pending_route_mem_trim = true;
                     }
                     self.art_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.abort_hover_detail_prefetch();
                     self.pending_art_uploads
                         .retain(|(_, _, hero, _, _)| *hero);
+                    self.pending_art_bytes.retain(|(_, hero, _)| *hero);
                     self.last_visible_playing_row_rect = None;
                     self.last_detail_hero_rect = None;
                     let restored_scroll = entry.scroll_y.max(0.0);
@@ -16805,19 +19345,21 @@ impl AppUi {
                 // Pure local virtual playlist or hybrid Apple Music playlist with pending entries:
                 // play via the unified mixed-source hybrid queue so zero tracks are dropped!
                 if kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&id) {
-                    let mut list =
+                    let list =
                         am_import::merge_hybrid_tracks(&[], &self.am_pending_sync, Some(&id));
                     if list.is_empty() {
                         self.set_banner("该虚拟歌单暂无可播曲目".to_string(), false);
                         return;
                     }
-                    if (shuffle || self.shuffle_on) && list.len() > 1 {
-                        if shuffle {
-                            self.shuffle_on = true;
-                        }
-                        shuffle_slice_from(&mut list, 0);
+                    if shuffle {
+                        self.apply_shuffle_mode(true);
                     }
-                    self.play_tracklist_unified(list, 0, Some(id));
+                    let start_idx = if (shuffle || self.shuffle_on) && list.len() > 1 {
+                        random_start_index(list.len())
+                    } else {
+                        0
+                    };
+                    self.play_tracklist_unified(list, start_idx, Some(id));
                     return;
                 }
                 if self.settings.playback_backend.is_apple_music()
@@ -16825,15 +19367,17 @@ impl AppUi {
                 {
                     if let Some(ref det) = self.detail_data {
                         if det.id == id {
-                            let mut list = self.detail_tracks_with_hybrid();
+                            let list = self.detail_tracks_with_hybrid();
                             if !list.is_empty() {
-                                if (shuffle || self.shuffle_on) && list.len() > 1 {
-                                    if shuffle {
-                                        self.shuffle_on = true;
-                                    }
-                                    shuffle_slice_from(&mut list, 0);
+                                if shuffle {
+                                    self.apply_shuffle_mode(true);
                                 }
-                                self.play_tracklist_unified(list, 0, Some(id));
+                                let start_idx = if (shuffle || self.shuffle_on) && list.len() > 1 {
+                                    random_start_index(list.len())
+                                } else {
+                                    0
+                                };
+                                self.play_tracklist_unified(list, start_idx, Some(id));
                                 return;
                             }
                         }
@@ -16845,7 +19389,7 @@ impl AppUi {
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
                     let ck = non_empty_opt(&self.settings.netease_cookie);
-                    self.shuffle_on = shuffle && !is_personal_fm;
+                    self.apply_shuffle_mode(shuffle && !is_personal_fm);
                     self.activate_playing_backend(PlaybackBackend::NetEase);
                     let fm_gen = if is_personal_fm {
                         self.netease_personal_fm_seen_ids.clear();
@@ -16902,21 +19446,23 @@ impl AppUi {
                             return;
                         }
                         match tracks_res {
-                            Ok(mut tracks) if !tracks.is_empty() => {
-                                let fm_initial_tracks = if is_personal_fm {
-                                    Some(tracks.clone())
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let (fm_initial_tracks, start_idx) = if is_personal_fm {
+                                    (Some(tracks.clone()), 0)
                                 } else {
-                                    if shuffle && tracks.len() > 1 {
-                                        shuffle_slice_from(&mut tracks, 0);
-                                    }
-                                    None
+                                    let si = if shuffle && tracks.len() > 1 {
+                                        random_start_index(tracks.len())
+                                    } else {
+                                        0
+                                    };
+                                    (None, si)
                                 };
-                                let first = tracks[0].clone();
+                                let first = tracks[start_idx].clone();
                                 match tokio::time::timeout(
                                     std::time::Duration::from_secs(25),
                                     resolve_and_start_native_track(
                                         "netease",
-                                        Some((tracks, 0)),
+                                        Some((tracks, start_idx)),
                                         None,
                                         &first,
                                         Some(transition_gen),
@@ -17006,7 +19552,7 @@ impl AppUi {
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
                     let ck = non_empty_opt(&self.settings.qq_cookie);
-                    self.shuffle_on = shuffle;
+                    self.apply_shuffle_mode(shuffle);
                     self.activate_playing_backend(PlaybackBackend::QQMusic);
                     let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -17034,16 +19580,18 @@ impl AppUi {
                             return;
                         }
                         match tracks_res {
-                            Ok(mut tracks) if !tracks.is_empty() => {
-                                if shuffle && tracks.len() > 1 {
-                                    shuffle_slice_from(&mut tracks, 0);
-                                }
-                                let first = tracks[0].clone();
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let start_idx = if shuffle && tracks.len() > 1 {
+                                    random_start_index(tracks.len())
+                                } else {
+                                    0
+                                };
+                                let first = tracks[start_idx].clone();
                                 match tokio::time::timeout(
                                     std::time::Duration::from_secs(25),
                                     resolve_and_start_native_track(
                                         "qqmusic",
-                                        Some((tracks, 0)),
+                                        Some((tracks, start_idx)),
                                         None,
                                         &first,
                                         Some(transition_gen),
@@ -17102,7 +19650,7 @@ impl AppUi {
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
                     let sources = self.settings.local_sources.clone();
-                    self.shuffle_on = shuffle;
+                    self.apply_shuffle_mode(shuffle);
                     self.activate_playing_backend(PlaybackBackend::Local);
                     let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -17131,16 +19679,18 @@ impl AppUi {
                             return;
                         }
                         match tracks_res {
-                            Ok(mut tracks) if !tracks.is_empty() => {
-                                if shuffle && tracks.len() > 1 {
-                                    shuffle_slice_from(&mut tracks, 0);
-                                }
-                                let first = tracks[0].clone();
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let start_idx = if shuffle && tracks.len() > 1 {
+                                    random_start_index(tracks.len())
+                                } else {
+                                    0
+                                };
+                                let first = tracks[start_idx].clone();
                                 match tokio::time::timeout(
                                     std::time::Duration::from_secs(25),
                                     resolve_and_start_native_track(
                                         "local",
-                                        Some((tracks, 0)),
+                                        Some((tracks, start_idx)),
                                         None,
                                         &first,
                                         Some(transition_gen),
@@ -17187,15 +19737,17 @@ impl AppUi {
                     });
                     return;
                 }
-                // Bilibili audio containers (`bili-video`, `bili-fav`, `bili-up`, `bili-season`, `bili-channel`, `bili-radio`, `bili-song`)
+                // Bilibili audio containers (`bili-video`, `bili-fav`, `bili-up`, `bili-season`, `bili-channel`, `bili-radio`, `bili-hires`, `bili-song`)
                 if kind.starts_with("bili-")
+                    || kind == bilibili_api::BILI_HIRES_KIND
+                    || kind.eq_ignore_ascii_case("hires")
                     || id.starts_with("bili:")
                     || self.settings.playback_backend == PlaybackBackend::Bilibili
                 {
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
                     let ck = non_empty_opt(&self.settings.bili_cookie);
-                    self.shuffle_on = shuffle;
+                    self.apply_shuffle_mode(shuffle);
                     self.activate_playing_backend(PlaybackBackend::Bilibili);
                     let transition_gen = native_player::begin_track_transition_gen();
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -17220,16 +19772,18 @@ impl AppUi {
                             return;
                         }
                         match tracks_res {
-                            Ok(mut tracks) if !tracks.is_empty() => {
-                                if shuffle && tracks.len() > 1 {
-                                    shuffle_slice_from(&mut tracks, 0);
-                                }
-                                let first = tracks[0].clone();
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let start_idx = if shuffle && tracks.len() > 1 {
+                                    random_start_index(tracks.len())
+                                } else {
+                                    0
+                                };
+                                let first = tracks[start_idx].clone();
                                 match tokio::time::timeout(
                                     std::time::Duration::from_secs(25),
                                     resolve_and_start_native_track(
                                         "bilibili",
-                                        Some((tracks, 0)),
+                                        Some((tracks, start_idx)),
                                         None,
                                         &first,
                                         Some(transition_gen),
@@ -17292,7 +19846,7 @@ impl AppUi {
                     }
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
-                    self.shuffle_on = shuffle;
+                    self.apply_shuffle_mode(shuffle);
                     self.activate_playing_backend(PlaybackBackend::Spotify);
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
@@ -17321,13 +19875,15 @@ impl AppUi {
                             return;
                         }
                         match tracks_res {
-                            Ok(mut tracks) if !tracks.is_empty() => {
-                                if shuffle && tracks.len() > 1 {
-                                    shuffle_slice_from(&mut tracks, 0);
-                                }
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let start_idx = if shuffle && tracks.len() > 1 {
+                                    random_start_index(tracks.len())
+                                } else {
+                                    0
+                                };
                                 match tokio::time::timeout(
                                     std::time::Duration::from_secs(25),
-                                    spotify_player::play_tracks(tracks, 0, tok_opt),
+                                    spotify_player::play_tracks(tracks, start_idx, tok_opt),
                                 )
                                 .await
                                 {
@@ -17380,7 +19936,7 @@ impl AppUi {
                     let hide_w = self.settings.web_am_hide_window;
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;
-                    self.shuffle_on = shuffle;
+                    self.apply_shuffle_mode(shuffle);
                     self.activate_playing_backend(PlaybackBackend::AppleMusicWeb);
                     self.begin_optimistic_playback_loading(None, Some(id.clone()));
                     self.rt.spawn(async move {
@@ -17463,7 +20019,7 @@ impl AppUi {
                 let utok = non_empty_opt(&self.settings.user_token);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
-                self.shuffle_on = shuffle;
+                self.apply_shuffle_mode(shuffle);
                 self.activate_playing_backend(PlaybackBackend::AppleMusicNative);
                 self.begin_optimistic_playback_loading(None, Some(id.clone()));
                 self.rt.spawn(async move {
@@ -17504,31 +20060,32 @@ impl AppUi {
                     return;
                 };
                 let det_id = detail.id.clone();
-                let mut list = self.detail_tracks_with_hybrid();
+                let list = self.detail_tracks_with_hybrid();
                 if list.is_empty() {
                     return;
                 }
-                let mut idx = start_index.min(list.len() - 1);
-                if (shuffle || self.shuffle_on) && list.len() > 1 {
-                    if shuffle {
-                        self.shuffle_on = true;
-                    }
-                    list.swap(0, idx);
-                    shuffle_slice_from(&mut list, 1);
-                    idx = 0;
+                if shuffle {
+                    self.apply_shuffle_mode(true);
                 }
+                let idx = if shuffle && list.len() > 1 {
+                    random_start_index(list.len())
+                } else {
+                    start_index.min(list.len() - 1)
+                };
                 self.play_tracklist_unified(list, idx, Some(det_id));
             }
             UiAction::PlayTrackList { source, index } => {
-                let mut list = match source {
+                let is_local_music_source = matches!(source, TrackListSource::LocalMusicSongs);
+                let list = match source {
                     TrackListSource::HomeSongs => self.home_songs.clone(),
                     TrackListSource::SearchSongs => self.search_songs.clone(),
                     TrackListSource::SearchLocalSongs => self.search_local_songs.clone(),
                     TrackListSource::LibrarySongs => self.lib_songs_with_hybrid(),
+                    TrackListSource::LocalMusicSongs => self.filtered_local_songs(),
                     TrackListSource::DetailTracks => self.detail_tracks_with_hybrid(),
                 };
                 if !list.is_empty() {
-                    let mut idx = index.min(list.len() - 1);
+                    let idx = index.min(list.len() - 1);
                     let clicked = list[idx].clone();
                     // Check NetEase availability / VIP trial notice before starting playback
                     if clicked.id.starts_with("ne:") {
@@ -17558,12 +20115,16 @@ impl AppUi {
                             netease_api::NePlayAccess::Full => {}
                         }
                     }
-                    if self.shuffle_on && list.len() > 2 {
-                        list.swap(0, idx);
-                        shuffle_slice_from(&mut list, 1);
-                        idx = 0;
+                    if is_local_music_source {
+                        self.play_tracks_async_for_backend(
+                            list,
+                            idx,
+                            None,
+                            Some(PlaybackBackend::Local),
+                        );
+                    } else {
+                        self.play_tracklist_unified(list, idx, None);
                     }
-                    self.play_tracklist_unified(list, idx, None);
                 }
             }
             UiAction::PlaySingleTrack(tr) => {
@@ -17645,7 +20206,7 @@ impl AppUi {
                                 .map_err(|e| e.to_string())
                                 .and_then(|r| r)
                         }
-                        PlaybackBackend::ExternalSmtc => Ok(SmtcState::default()),
+                        PlaybackBackend::ExternalSmtc => return,
                     };
                     if let Ok(st) = res {
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
@@ -17670,16 +20231,21 @@ impl AppUi {
                 self.execute_action(UiAction::AdjustBinauralRoom(t * 0.80));
             }
             UiAction::ToggleShuffleMode => {
-                self.shuffle_on = !self.shuffle_on;
+                self.apply_shuffle_mode(!self.shuffle_on);
             }
             UiAction::ToggleRepeatMode => {
-                self.repeat_on = !self.repeat_on;
-                let rep = self.repeat_on && !self.hybrid_queue_active;
-                native_player::set_repeat(rep);
-                spotify_player::set_repeat_one(rep);
+                self.apply_repeat_mode(self.repeat_mode.cycle());
             }
             UiAction::ToggleLyricsOverlay => {
                 self.show_lyrics_overlay = !self.show_lyrics_overlay;
+                if self.show_lyrics_overlay
+                    && self.current_lyrics.is_none()
+                    && !self.lyrics_loading
+                    && !self.lyrics_view.show_queue
+                {
+                    // Snap centered cover layout immediately on idle Lyrics open (no diagonal slide jump!)
+                    self.lyrics_view.center_layout_spring.snap(1.0);
+                }
                 self.show_queue_popover = false;
                 self.show_more_popover = false;
                 self.show_output_device_popover = false;
@@ -17820,6 +20386,10 @@ impl AppUi {
                         self.fetch_radio_mixes();
                         self.fetch_sidebar_playlists();
                         self.refresh_devices_and_prefs(false);
+                    }
+                    PageRoute::LocalMusic => {
+                        self.scan_local_library(true);
+                        self.sync_local_library_watcher_and_lyrics_index();
                     }
                     other => self.fetch_library_route(&other),
                 }
@@ -18098,7 +20668,7 @@ impl AppUi {
                     );
                 } else {
                     self.set_banner("正在验证 Spotify 账号状态...".to_string(), false);
-                    self.verify_spotify_account_async(self.settings.spotify_token.clone());
+                    self.verify_spotify_account_async(self.settings.spotify_token.clone(), true);
                 }
             }
             UiAction::ShutdownSpotify => {
@@ -18263,10 +20833,40 @@ impl AppUi {
             UiAction::OpenWebQQMusic => {
                 open_external_browser("https://y.qq.com/");
             }
+            UiAction::StartQQQrLogin(mode) => {
+                self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+                let create_seq = self.qq_qr_create_seq;
+                self.qq_qr_session = None;
+                self.qq_qr_art_key = None;
+                self.qq_qr_poll_in_flight = false;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner(
+                    match mode {
+                        qq_api::QQQrLoginMode::QQ => "正在生成 QQ 扫码登录二维码...",
+                        qq_api::QQQrLoginMode::WeChat => "正在生成微信扫码登录二维码...",
+                    }
+                    .to_string(),
+                    false,
+                );
+                self.rt.spawn(async move {
+                    let res = qq_api::create_qq_qr_session(mode).await;
+                    let _ = tx.send(AsyncMsg::QQQrSessionCreated(create_seq, res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::CancelQQQrLogin => {
+                self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+                self.qq_qr_session = None;
+                self.qq_qr_art_key = None;
+                self.qq_qr_poll_in_flight = false;
+            }
             UiAction::PasteQQCookie => {
                 if let Some(clip) = read_clipboard_unicode_text() {
-                    if !self.apply_pasted_qq_cookie(&clip) {
-                        self.set_banner("剪贴板中未检测到包含 uin / qm_keyst 的 QQ 音乐 Cookie".to_string(), true);
+                    if clip.trim().is_empty() {
+                        self.set_banner("剪贴板为空或无法读取".to_string(), true);
+                    } else {
+                        let _ = self.apply_pasted_qq_cookie(&clip);
                     }
                 } else {
                     self.set_banner("剪贴板为空或无法读取".to_string(), true);
@@ -18276,7 +20876,12 @@ impl AppUi {
                 self.settings.qq_cookie.clear();
                 self.settings.qq_uin.clear();
                 self.settings.qq_nickname.clear();
+                sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
+                self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+                self.qq_qr_session = None;
+                self.qq_qr_art_key = None;
+                self.qq_qr_poll_in_flight = false;
                 self.qq_account = qq_api::QQAccountInfo {
                     logged_in: false,
                     message: "已清除 QQ 音乐登录 Cookie".to_string(),
@@ -18296,6 +20901,87 @@ impl AppUi {
                 self.spawn_sta_file_dialog(|tx, _hwnd| {
                     if let Some(folder) = pick_local_folder_dialog() {
                         let _ = tx.send(AsyncMsg::LocalFolderPicked(folder));
+                    }
+                });
+            }
+            UiAction::PickLyricsLibraryDir => {
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    if let Some(folder) = pick_local_folder_dialog() {
+                        let _ = tx.send(AsyncMsg::LyricsLibraryDirPicked(folder));
+                    }
+                });
+            }
+            UiAction::RemoveLyricsLibraryDir(dir) => {
+                let prev_len = self.settings.lyrics_library_dirs.len();
+                self.settings
+                    .lyrics_library_dirs
+                    .retain(|d| !d.eq_ignore_ascii_case(&dir));
+                if self.settings.lyrics_library_dirs.len() != prev_len {
+                    self.save_settings();
+                    lyrics::invalidate_local_lyrics_cache();
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    self.sync_local_library_watcher_and_lyrics_index();
+                    self.set_banner("已移除歌词库目录".to_string(), false);
+                }
+            }
+            UiAction::SetLocalMusicSubTab(tab) => {
+                if self.local_music_subtab != tab {
+                    self.local_music_subtab = tab;
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::PlayLocalMusicShuffled => {
+                let list = self.filtered_local_songs();
+                if !list.is_empty() {
+                    self.apply_shuffle_mode(true);
+                    let idx = if list.len() > 1 {
+                        random_start_index(list.len())
+                    } else {
+                        0
+                    };
+                    self.play_tracks_async_for_backend(
+                        list,
+                        idx,
+                        None,
+                        Some(PlaybackBackend::Local),
+                    );
+                }
+            }
+            UiAction::FocusLocalFilter => {
+                self.local_filter_focused = true;
+                self.search_focused = false;
+                self.token_box_focused = false;
+                self.nas_editor.focused_field = None;
+            }
+            UiAction::ClearLocalFilter => {
+                self.local_filter_query.clear();
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            }
+            UiAction::ToggleLocalSourcesChips => {
+                self.local_sources_panel_open = !self.local_sources_panel_open;
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            }
+            UiAction::RevealLocalTrackInExplorer(track_id) => {
+                self.context_menu = None;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let Some(path) = local_media::find_local_track_path(&track_id) else {
+                            return Err("未找到该本地曲目对应的磁盘文件".to_string());
+                        };
+                        let p_str = path.to_string_lossy().to_string();
+                        downloads::reveal_in_explorer(&p_str)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    if let Err(e) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        Self::post_ui_wake(hwnd);
                     }
                 });
             }
@@ -18392,6 +21078,7 @@ impl AppUi {
                 self.nas_editor.password.clear();
                 self.nas_editor.test_result = None;
                 self.set_banner("已保存网络源，正在扫描曲库...".to_string(), false);
+                self.sync_local_library_watcher_and_lyrics_index();
                 self.scan_local_library(true);
             }
             UiAction::RemoveLocalSource(id) => {
@@ -18401,19 +21088,26 @@ impl AppUi {
                     sync_backend_runtime_globals(&self.settings);
                     self.save_settings();
                     self.clear_page_mem_cache();
-                    if self.settings.local_sources.is_empty()
-                        && self.settings.playback_backend == PlaybackBackend::Local
-                    {
-                        self.home_shelves.clear();
-                        self.browse_shelves.clear();
-                        self.home_albums.clear();
-                        self.home_playlists.clear();
-                        self.home_songs.clear();
-                        self.lib_cards.clear();
-                        self.lib_songs.clear();
-                        self.sidebar_playlists.clear();
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    if self.settings.local_sources.is_empty() {
+                        self.local_songs.clear();
+                        self.local_albums.clear();
+                        self.local_artists.clear();
+                        self.local_folders.clear();
+                        self.local_playlists.clear();
                         self.local_home_summary.clear();
+                        if self.settings.playback_backend == PlaybackBackend::Local {
+                            self.home_shelves.clear();
+                            self.browse_shelves.clear();
+                            self.home_albums.clear();
+                            self.home_playlists.clear();
+                            self.home_songs.clear();
+                            self.lib_cards.clear();
+                            self.lib_songs.clear();
+                            self.sidebar_playlists.clear();
+                        }
                     }
+                    self.sync_local_library_watcher_and_lyrics_index();
                     self.set_banner("已移除音乐源".to_string(), false);
                     if !self.settings.local_sources.is_empty() {
                         self.scan_local_library(true);
@@ -18426,11 +21120,13 @@ impl AppUi {
                 } else {
                     self.clear_page_mem_cache();
                     self.set_banner("正在重新扫描本地与 NAS 音乐库...".to_string(), false);
+                    self.sync_local_library_watcher_and_lyrics_index();
                     self.scan_local_library(true);
                 }
             }
             UiAction::OpenSettingsForLocalNas => {
                 self.navigate_to(PageRoute::Settings);
+                self.settings_scroll_to_local_nas = true;
                 self.nas_editor.open = true;
                 if self.nas_editor.kind == LocalSourceKind::LocalFolder {
                     self.nas_editor.kind = LocalSourceKind::SmbShare;
@@ -18494,7 +21190,7 @@ impl AppUi {
                     self.set_banner("请先扫码登录或粘贴 B 站 Cookie".to_string(), true);
                 } else {
                     self.set_banner("正在验证 B 站账号状态...".to_string(), false);
-                    self.verify_bili_account_async(self.settings.bili_cookie.clone());
+                    self.verify_bili_account_async(self.settings.bili_cookie.clone(), true);
                 }
             }
             UiAction::ClearBiliAuth => {
@@ -18591,14 +21287,8 @@ impl AppUi {
                 };
                 let tracks = sec_opt.map(resolve_section_tracks).unwrap_or_default();
                 if !tracks.is_empty() {
-                    let mut list = tracks;
-                    let mut idx = track_index.min(list.len() - 1);
-                    if self.shuffle_on && list.len() > 2 {
-                        list.swap(0, idx);
-                        shuffle_slice_from(&mut list, 1);
-                        idx = 0;
-                    }
-                    self.play_tracklist_unified(list, idx, None);
+                    let idx = track_index.min(tracks.len() - 1);
+                    self.play_tracklist_unified(tracks, idx, None);
                 }
             }
             UiAction::SetPlayHistoryTab(tab) => {
@@ -18624,15 +21314,10 @@ impl AppUi {
                     PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time.clone(),
                     PlayHistoryTab::RecentContainers => Vec::new(),
                 };
-                let mut list: Vec<AgentTrackInput> =
+                let list: Vec<AgentTrackInput> =
                     entries.into_iter().map(|e| e.track).collect();
                 if !list.is_empty() {
-                    let mut idx = index.min(list.len() - 1);
-                    if self.shuffle_on && list.len() > 2 {
-                        list.swap(0, idx);
-                        shuffle_slice_from(&mut list, 1);
-                        idx = 0;
-                    }
+                    let idx = index.min(list.len() - 1);
                     self.play_tracklist_unified(list, idx, None);
                 }
             }
@@ -19050,7 +21735,7 @@ impl AppUi {
                     return;
                 }
                 self.clear_netease_personal_fm();
-                self.shuffle_on = false;
+                self.apply_shuffle_mode(false);
                 self.activate_playing_backend(PlaybackBackend::NetEase);
                 let transition_gen = native_player::begin_track_transition_gen();
                 self.begin_optimistic_playback_loading(None, playlist_id.clone());
@@ -19268,6 +21953,96 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::SetLiquidGlassStyle(style) => {
+                self.settings.liquid_glass_style = style;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLiquidGlassRefraction(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 1.8) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_refraction = v.clamp(0.0, 1.8);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLiquidGlassDispersion(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 2.0) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_dispersion = v.clamp(0.0, 2.0);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetCustomBgMode(mode) => {
+                self.settings.custom_bg_mode = mode;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetCustomBgColor(rgb) => {
+                self.settings.custom_bg_color = rgb;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgRed(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[0] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgGreen(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[1] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgBlue(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[2] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgDim(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 0.85) * 100.0).round() / 100.0;
+                self.settings.custom_bg_dim = v.clamp(0.0, 0.85);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgBlur(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (t * 24.0).round();
+                self.settings.custom_bg_blur = v.clamp(0.0, 24.0);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::PickCustomBgFile => {
+                if self.wake_hwnd != 0 {
+                    self.spawn_pick_custom_bg_dialog();
+                }
+            }
+            UiAction::ClearCustomBgFile => {
+                self.settings.custom_bg_path.clear();
+                if self.settings.custom_bg_mode == CustomBgMode::CustomMedia {
+                    self.settings.custom_bg_mode = CustomBgMode::Default;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.set_banner("已恢复默认背景".to_string(), false);
+            }
             UiAction::TogglePageCache => {
                 self.settings.page_cache_enabled = !self.settings.page_cache_enabled;
                 if !self.settings.page_cache_enabled {
@@ -19304,6 +22079,98 @@ impl AppUi {
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
+            }
+            UiAction::ToggleLyricsAutoHideTradZhTranslation => {
+                self.settings.lyrics_auto_hide_trad_zh_translation =
+                    !self.settings.lyrics_auto_hide_trad_zh_translation;
+                self.lyrics_view.auto_hide_trad_zh_translation =
+                    self.settings.lyrics_auto_hide_trad_zh_translation;
+                self.lyrics_view.translation_track_override = None;
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsFontScale(scale) => {
+                let snapped = (scale * 20.0).round() / 20.0;
+                self.settings.lyrics_font_style.lyrics_font_scale = snapped.clamp(
+                    d2d_renderer::LYRICS_FONT_SCALE_MIN,
+                    d2d_renderer::LYRICS_FONT_SCALE_MAX,
+                );
+                self.settings.lyrics_font_style = self.settings.lyrics_font_style.normalized();
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLyricsFontScale(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = d2d_renderer::LYRICS_FONT_SCALE_MIN
+                    + t * (d2d_renderer::LYRICS_FONT_SCALE_MAX
+                        - d2d_renderer::LYRICS_FONT_SCALE_MIN);
+                self.execute_action(UiAction::SetLyricsFontScale(raw));
+            }
+            UiAction::SetLyricsFontWeight(preset) => {
+                self.settings.lyrics_font_style.set_weight_preset(preset);
+                self.settings.lyrics_font_style = self.settings.lyrics_font_style.normalized();
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsFontItalic => {
+                self.settings.lyrics_font_style.lyrics_font_italic =
+                    !self.settings.lyrics_font_style.lyrics_font_italic;
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ImportLyricsCustomFont => {
+                if FILE_DIALOG_OPEN
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let picked = tokio::task::spawn_blocking(move || {
+                        let res = d2d_renderer::pick_custom_font_file(hwnd);
+                        restore_foreground_window_best_effort(hwnd);
+                        res
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                    let Some(src_path) = picked else {
+                        return;
+                    };
+                    let imported = tokio::task::spawn_blocking(move || {
+                        d2d_renderer::import_custom_font_file(&src_path)
+                    })
+                    .await
+                    .map_err(|e| format!("字体导入任务异常: {e}"))
+                    .and_then(|r| r);
+                    let _ = tx.send(AsyncMsg::LyricsCustomFontImported(imported));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ResetLyricsCustomFont => {
+                self.settings.lyrics_font_style.lyrics_custom_font_path.clear();
+                self.settings.lyrics_font_style.lyrics_custom_font_family.clear();
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.set_banner("已恢复默认歌词字体".to_string(), false);
             }
             UiAction::CycleLyricsSourceFromMenu => {
                 self.handle_lyrics_action(LyricsHitAction::CycleLyricsSource);
@@ -19723,6 +22590,22 @@ impl AppUi {
                 self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
                 self.save_settings();
             }
+            UiAction::SetLyricsAuroraPipeline(pipeline) => {
+                if self.settings.lyrics_aurora_pipeline != pipeline {
+                    self.settings.lyrics_aurora_pipeline = pipeline;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::ToggleLyricsAuroraPipeline => {
+                self.settings.lyrics_aurora_pipeline =
+                    self.settings.lyrics_aurora_pipeline.toggle();
+                self.context_menu = None;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::ToggleLyricsImmersiveMode => {
                 self.settings.lyrics_immersive_mode = !self.settings.lyrics_immersive_mode;
                 self.lyrics_view.immersive_mode = self.settings.lyrics_immersive_mode;
@@ -19803,6 +22686,36 @@ impl AppUi {
                         self.settings.reduce_motion,
                     );
                 }
+            }
+            UiAction::OpenPlaylistCardContextMenu { card, anchor } => {
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                let backend = Self::infer_backend_for_container_kind(
+                    &card.kind,
+                    self.settings.playback_backend,
+                );
+                self.context_menu = Some(ContextMenuState {
+                    anchor,
+                    target: ContextMenuTarget::PlaylistCard { backend, card },
+                    show_playlist_submenu: false,
+                    show_artist_submenu: false,
+                    from_lyrics: false,
+                    scroll_y: 0.0,
+                    max_scroll_y: 0.0,
+                    menu_rect: RectF::default(),
+                });
+                Self::trigger_open_spring(
+                    &mut self.context_menu_open_spring,
+                    self.settings.reduce_motion,
+                );
+            }
+            UiAction::ExportCurrentDetailJson => {
+                self.context_menu = None;
+                self.export_current_detail_json_async();
+            }
+            UiAction::ExportPlaylistCardJson { backend, card } => {
+                self.context_menu = None;
+                self.export_playlist_card_json_async(backend, card);
             }
             UiAction::CloseContextMenu => {
                 self.context_menu = None;
@@ -19997,10 +22910,22 @@ impl AppUi {
                             .await
                         }
                         PlaybackBackend::QQMusic => {
+                            let qq_track_id = if !track.id.trim().is_empty() {
+                                track.id.clone()
+                            } else {
+                                track.catalog_id.clone().unwrap_or_default()
+                            };
                             if qq_cookie.trim().is_empty() {
                                 Err("请先在设置中粘贴 QQ 音乐 Cookie 后再收藏至歌单".to_string())
-                            } else if playlist_id == "liked" || playlist_id == "201" {
-                                qq_api::like_or_unlike_song(&track.id, true, &qq_cookie)
+                            } else if qq_track_id.trim().is_empty()
+                                || qq_api::is_qq_foreign_track_id(&qq_track_id)
+                            {
+                                Err("当前曲目非 QQ 音乐曲源，无法直接写入 QQ 歌单".to_string())
+                            } else if playlist_id == "liked"
+                                || playlist_id == "201"
+                                || playlist_name.starts_with("我喜欢")
+                            {
+                                qq_api::like_or_unlike_song(&qq_track_id, true, &qq_cookie)
                                     .await
                                     .map(|_| ())
                             } else {
@@ -20011,7 +22936,7 @@ impl AppUi {
                                     qq_api::add_or_remove_playlist_tracks(
                                         0,
                                         tid,
-                                        &[track.id.clone()],
+                                        &[qq_track_id],
                                         true,
                                         &qq_cookie,
                                     )
@@ -20122,6 +23047,7 @@ impl AppUi {
                 album_name,
                 artist_name,
             } => {
+                let is_local_ctx = self.is_current_nav_context_local();
                 self.context_menu = None;
                 self.show_more_popover = false;
                 let clean_alb = album_name.trim().to_string();
@@ -20129,7 +23055,11 @@ impl AppUi {
                     self.set_banner("当前歌曲未包含专辑信息".to_string(), false);
                     return;
                 }
-                let backend = self.settings.playback_backend;
+                let backend = if is_local_ctx {
+                    PlaybackBackend::Local
+                } else {
+                    self.settings.playback_backend
+                };
                 let sf = self.settings.storefront.clone();
                 let utok = non_empty_opt(&self.settings.user_token);
                 let ne_ck = non_empty_opt(&self.settings.netease_cookie);
@@ -21389,18 +24319,73 @@ impl AppUi {
                 .iter()
                 .any(|t| track_playback_backend(t, fallback_be) != first_be);
         if is_mixed {
+            self.hybrid_original_queue.clear();
             self.hybrid_queue = list;
             self.hybrid_queue_index = clamped;
+            if self.shuffle_on && self.hybrid_queue.len() > 1 {
+                let seed = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64)
+                    ^ self.hybrid_queue_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                self.hybrid_queue_index = hot_enable_shuffle(
+                    &mut self.hybrid_queue,
+                    &mut self.hybrid_original_queue,
+                    self.hybrid_queue_index,
+                    seed,
+                );
+            }
             self.hybrid_queue_active = true;
             self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
-            native_player::set_repeat(false);
-            self.play_single_hybrid_track_at(clamped, container_id);
+            native_player::set_repeat_mode(RepeatMode::Off);
+            spotify_player::set_repeat_mode(RepeatMode::Off);
+            am_agent::set_desired_repeat_mode(RepeatMode::Off);
+            web_am_player::set_desired_repeat_mode(RepeatMode::Off);
+            let play_idx = self.hybrid_queue_index;
+            self.play_single_hybrid_track_at(play_idx, container_id);
         } else {
             self.play_tracks_async_for_backend(list, clamped, container_id, None);
         }
     }
 
+    fn is_current_nav_context_local(&self) -> bool {
+        let is_local_id = |id: &str| {
+            id.starts_with("local:") || id.starts_with("webdav:") || id.starts_with("subsonic:")
+        };
+        let is_local_kind = |kind: &str| {
+            kind.starts_with("local-")
+                || kind.starts_with("webdav-")
+                || kind.starts_with("subsonic-")
+        };
+        if self.route == PageRoute::LocalMusic {
+            return true;
+        }
+        if matches!(&self.route, PageRoute::ContainerDetail { kind, .. } if is_local_kind(kind)) {
+            return true;
+        }
+        if let Some(ref cm) = self.context_menu {
+            match &cm.target {
+                ContextMenuTarget::Track(tr) if is_local_id(&tr.id) => return true,
+                ContextMenuTarget::Container { kind, .. } if is_local_kind(kind) => return true,
+                ContextMenuTarget::PlaylistCard { card, .. } if is_local_kind(&card.kind) => {
+                    return true;
+                }
+                ContextMenuTarget::NowPlaying
+                    if self.smtc.adam_id.as_deref().is_some_and(is_local_id) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.show_lyrics_overlay && self.smtc.adam_id.as_deref().is_some_and(is_local_id) {
+            return true;
+        }
+        false
+    }
+
     fn navigate_to_artist_exact(&mut self, artist_name: String) {
+        let is_local_ctx = self.is_current_nav_context_local();
         self.context_menu = None;
         self.show_more_popover = false;
         self.artist_picker_modal = None;
@@ -21408,7 +24393,11 @@ impl AppUi {
         if clean.is_empty() {
             return;
         }
-        let backend = self.settings.playback_backend;
+        let backend = if is_local_ctx {
+            PlaybackBackend::Local
+        } else {
+            self.settings.playback_backend
+        };
         let sf = self.settings.storefront.clone();
         let utok = non_empty_opt(&self.settings.user_token);
         let ne_ck = non_empty_opt(&self.settings.netease_cookie);
@@ -21488,7 +24477,7 @@ impl AppUi {
         if next_raw >= 0 && next_raw < len {
             self.play_single_hybrid_track_at(next_raw as usize, None);
             true
-        } else if self.repeat_on {
+        } else if self.repeat_mode.is_active() || self.repeat_on {
             let wrapped = next_raw.rem_euclid(len) as usize;
             self.play_single_hybrid_track_at(wrapped, None);
             true
@@ -21839,6 +24828,8 @@ impl AppUi {
 
         if effective_act.eq_ignore_ascii_case("seek") {
             self.optimistic_pause_until = None;
+            self.post_resume_sync_until = None;
+            self.reset_playhead_startup_floor(false);
             if let Some(sec) = seek_sec {
                 let clamped = sec.max(0.0);
                 if backend == PlaybackBackend::AppleMusicNative {
@@ -21856,8 +24847,10 @@ impl AppUi {
             }
         } else if is_next || is_prev {
             self.optimistic_pause_until = None;
+            self.post_resume_sync_until = None;
             self.seek_antibounce_lock = None;
             self.smtc_optimistic_seek = None;
+            self.reset_playhead_startup_floor(false);
             // On native streaming backends, check queue occupancy BEFORE entering buffering state
             // so idle/empty or single-track non-repeating queues never stick the loading spinner!
             if backend.uses_native_stream_player() {
@@ -21957,6 +24950,10 @@ impl AppUi {
                 }
             }
             self.optimistic_pause_until = Some(now + std::time::Duration::from_millis(600));
+            self.post_resume_sync_until = None;
+            if was_playing {
+                self.lyrics_view.reset_on_pause_resume();
+            }
             if backend == PlaybackBackend::AppleMusicNative {
                 am_agent::notify_optimistic_pause();
             }
@@ -21965,6 +24962,13 @@ impl AppUi {
             || effective_act.eq_ignore_ascii_case("stop")
         {
             self.optimistic_pause_until = None;
+            if effective_act.eq_ignore_ascii_case("play") && self.smtc.status != "Playing" {
+                self.post_resume_sync_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(2500));
+                self.lyrics_view.reset_on_pause_resume();
+            } else if effective_act.eq_ignore_ascii_case("stop") {
+                self.post_resume_sync_until = None;
+            }
             if backend == PlaybackBackend::AppleMusicNative {
                 am_agent::clear_optimistic_pause();
             }
@@ -21995,12 +24999,24 @@ impl AppUi {
             return;
         }
         let act = effective_act.to_string();
+        let dispatch_seq = self
+            .control_dispatch_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let dispatch_seq_arc = self.control_dispatch_seq.clone();
+        let coalesce_nav_or_seek = is_next || is_prev || act.eq_ignore_ascii_case("seek");
+        let is_seek_cmd = act.eq_ignore_ascii_case("seek");
         let suppress_native_nav_snapshot = backend.uses_native_stream_player() && (is_next || is_prev);
         let builtin = self.settings.use_builtin_service;
         let sp_tok = non_empty_opt(&self.settings.spotify_token);
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
+            if is_seek_cmd
+                && dispatch_seq_arc.load(std::sync::atomic::Ordering::Acquire) != dispatch_seq
+            {
+                return;
+            }
             let act_for_log = act.clone();
             let tx_inner = tx.clone();
             let timed = tokio::time::timeout(std::time::Duration::from_secs(12), async move {
@@ -22023,7 +25039,11 @@ impl AppUi {
                         r
                     }
                     PlaybackBackend::ExternalSmtc => tokio::task::spawn_blocking(move || {
-                        smtc::control_playback(&act, seek_sec)?;
+                        smtc::control_playback_for(
+                            SmtcSessionFilter::AnyExternal,
+                            &act,
+                            seek_sec,
+                        )?;
                         Ok(unified_playback_snapshot())
                     })
                     .await
@@ -22036,7 +25056,11 @@ impl AppUi {
                         {
                             am_agent::control(&act, seek_sec)
                         } else {
-                            smtc::control_playback(&act, seek_sec)?;
+                            smtc::control_playback_for(
+                                SmtcSessionFilter::AppleMusicOnly,
+                                &act,
+                                seek_sec,
+                            )?;
                             Ok(unified_playback_snapshot())
                         }
                     })
@@ -22067,7 +25091,12 @@ impl AppUi {
                     }
                 }
                 Ok(Ok(st)) => {
-                    let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                    if !coalesce_nav_or_seek
+                        || dispatch_seq_arc.load(std::sync::atomic::Ordering::Acquire)
+                            == dispatch_seq
+                    {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                    }
                 }
                 Ok(Err(e)) => {
                     let _ = tx.send(AsyncMsg::BannerError(e));
@@ -22158,15 +25187,81 @@ impl AppUi {
         if paths.is_empty() {
             return;
         }
+        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths.into_iter().partition(|p| p.is_dir());
+
+        if self.route == PageRoute::LocalMusic {
+            let mut added_dirs = 0usize;
+            for dir in dirs {
+                let path_str = dir.to_string_lossy().trim().to_string();
+                if path_str.is_empty() {
+                    continue;
+                }
+                let id = local_media::make_source_id(LocalSourceKind::LocalFolder, &path_str);
+                if self.settings.local_sources.iter().any(|s| s.id == id) {
+                    continue;
+                }
+                let name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| path_str.clone());
+                self.settings.local_sources.push(LocalNasSource {
+                    id,
+                    name,
+                    kind: LocalSourceKind::LocalFolder,
+                    path_or_url: path_str,
+                    username: String::new(),
+                    password: String::new(),
+                    enabled: true,
+                    recursive: true,
+                });
+                added_dirs += 1;
+            }
+            if added_dirs > 0 {
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                self.sync_local_library_watcher_and_lyrics_index();
+                self.scan_local_library(true);
+                self.set_banner(
+                    format!("已添加 {added_dirs} 个本地音乐文件夹，正在扫描曲库..."),
+                    false,
+                );
+            }
+            if !files.is_empty() {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let tracks = tokio::task::spawn_blocking(move || {
+                        local_media::tracks_from_local_file_paths(&files)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = tx.send(AsyncMsg::LocalAudioTracksResolved {
+                        tracks,
+                        from_drop: true,
+                    });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            return;
+        }
+
+        // Non-LocalMusic routes: ignore directories safely and preserve existing audio-file drop behavior.
+        if files.is_empty() {
+            return;
+        }
         if self.settings.playback_backend.is_apple_music() {
-            self.upload_local_audio_files_to_am_library(paths);
+            self.upload_local_audio_files_to_am_library(files);
             return;
         }
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
             let tracks = tokio::task::spawn_blocking(move || {
-                local_media::tracks_from_local_file_paths(&paths)
+                local_media::tracks_from_local_file_paths(&files)
             })
             .await
             .unwrap_or_default();
@@ -22471,13 +25566,470 @@ impl AppUi {
         }
     }
 
+    /// Filters sidebar playlists for the context-menu "Add to playlist" submenu.
+    /// For QQ Music, excludes read-only collected playlists (`badge == "收藏歌单"`) so only writable
+    /// owned playlists (`"我喜欢"` / `"自建歌单"`) are shown and count toward the 8-item cap.
+    pub fn filter_writable_context_playlists(
+        backend: PlaybackBackend,
+        playlists: Vec<MediaCardItem>,
+    ) -> Vec<MediaCardItem> {
+        playlists
+            .into_iter()
+            .filter(|pl| {
+                backend != PlaybackBackend::QQMusic
+                    || pl.kind == "qq-liked"
+                    || pl.badge.as_deref() != Some("收藏歌单")
+            })
+            .take(8)
+            .collect()
+    }
+
+    /// Infers the owning backend for a container kind (falls back to `fallback_backend`).
+    pub fn infer_backend_for_container_kind(
+        kind: &str,
+        fallback_backend: PlaybackBackend,
+    ) -> PlaybackBackend {
+        if kind.starts_with("ne-") {
+            PlaybackBackend::NetEase
+        } else if kind.starts_with("qq-") {
+            PlaybackBackend::QQMusic
+        } else if kind.starts_with("bili-") || kind.eq_ignore_ascii_case("hires") {
+            PlaybackBackend::Bilibili
+        } else if kind.starts_with("sp-") {
+            PlaybackBackend::Spotify
+        } else if kind.starts_with("local-")
+            || kind.starts_with("webdav-")
+            || kind.starts_with("subsonic-")
+        {
+            PlaybackBackend::Local
+        } else {
+            fallback_backend
+        }
+    }
+
+    /// Builds a schema v1 [`playlist_export::PlaylistExportDocument`] from container detail + tracks.
+    pub fn build_playlist_export_document(
+        backend: PlaybackBackend,
+        det: &ContainerDetailData,
+        tracks: &[AgentTrackInput],
+        creator_name: Option<&str>,
+    ) -> playlist_export::PlaylistExportDocument {
+        let effective_be = Self::infer_backend_for_container_kind(&det.kind, backend);
+        let source_backend = playlist_export::backend_export_id(effective_be);
+        playlist_export::PlaylistExportDocument::from_input(playlist_export::PlaylistExportInput {
+            source_backend,
+            id: &det.id,
+            kind: &det.kind,
+            title: &det.title,
+            subtitle: &det.subtitle,
+            description: &det.description,
+            creator_name,
+            artwork_url: det.artwork_url.as_deref(),
+            tracks,
+        })
+    }
+
+    fn spawn_save_playlist_json_dialog(&self, doc: playlist_export::PlaylistExportDocument) {
+        if FILE_DIALOG_OPEN
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        let default_name = doc.default_filename();
+        let track_count = doc.tracks.len();
+        self.rt.spawn(async move {
+            let picked = tokio::task::spawn_blocking(move || {
+                let res = playlist_export::pick_export_json_path(hwnd, &default_name);
+                restore_foreground_window_best_effort(hwnd);
+                res
+            })
+            .await
+            .ok()
+            .flatten();
+            FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+            let Some(path) = picked else {
+                // Silent on user cancel
+                return;
+            };
+            let write_path = path.clone();
+            let write_res = tokio::task::spawn_blocking(move || {
+                playlist_export::write_playlist_json_atomic(&write_path, &doc)
+            })
+            .await
+            .map_err(|e| format!("导出任务异常: {e}"))
+            .and_then(|r| r);
+            match write_res {
+                Ok(()) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("playlist.json");
+                    let _ = tx.send(AsyncMsg::BannerNotice(format!(
+                        "已导出歌单 JSON（{track_count} 首）：{fname}"
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::BannerError(format!("导出歌单 JSON 失败: {e}")));
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    fn export_current_detail_json_async(&mut self) {
+        let tracks = self.detail_tracks_with_hybrid();
+        let Some(ref det) = self.detail_data else {
+            self.set_banner("当前没有可导出的歌单内容".to_string(), false);
+            return;
+        };
+        if tracks.is_empty() {
+            self.set_banner("该歌单暂无可导出的曲目".to_string(), false);
+            return;
+        }
+        let creator = self.detail_creator.as_ref().map(|(name, _, _)| name.as_str());
+        let doc = Self::build_playlist_export_document(
+            self.settings.playback_backend,
+            det,
+            &tracks,
+            creator,
+        );
+        self.spawn_save_playlist_json_dialog(doc);
+    }
+
+    fn export_playlist_card_json_async(&mut self, backend: PlaybackBackend, card: MediaCardItem) {
+        let effective_be = Self::infer_backend_for_container_kind(&card.kind, backend);
+        let is_virtual_pl =
+            card.kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&card.id);
+
+        // 1. Virtual Apple Music playlist: immediately available in local ledger
+        if is_virtual_pl {
+            let tracks = am_import::merge_hybrid_tracks(&[], &self.am_pending_sync, Some(&card.id));
+            if tracks.is_empty() {
+                self.set_banner("该虚拟歌单暂无可导出的曲目".to_string(), false);
+                return;
+            }
+            let det = ContainerDetailData {
+                id: card.id.clone(),
+                kind: "am-virtual-playlist".to_string(),
+                title: card.title.clone(),
+                subtitle: card.subtitle.clone(),
+                description: card.description.clone(),
+                artwork_url: card.artwork_url.clone(),
+                motion_video_url: None,
+                tracks: Vec::new(),
+                related_albums: Vec::new(),
+                release_sections: Vec::new(),
+            };
+            let doc = Self::build_playlist_export_document(effective_be, &det, &tracks, None);
+            self.spawn_save_playlist_json_dialog(doc);
+            return;
+        }
+
+        // 2. Active open detail page match (zero network calls)
+        if let Some(ref det) = self.detail_data {
+            if det.id == card.id && (det.kind == card.kind || card.kind.is_empty()) {
+                let tracks = self.detail_tracks_with_hybrid();
+                if !tracks.is_empty() {
+                    let creator = self.detail_creator.as_ref().map(|(name, _, _)| name.as_str());
+                    let doc = Self::build_playlist_export_document(effective_be, det, &tracks, creator);
+                    self.spawn_save_playlist_json_dialog(doc);
+                    return;
+                }
+            }
+        }
+
+        // 3. In-memory detail SWR cache match (zero network calls)
+        let mem_key = Self::detail_cache_key(effective_be, &card.kind, &card.id);
+        if let Some((cached_arc, _)) = self.detail_mem_cache.get(&mem_key) {
+            let tracks = if effective_be.is_apple_music()
+                && self.pending_sync_count_for_playlist(&cached_arc.id) > 0
+            {
+                am_import::merge_hybrid_tracks(
+                    &cached_arc.tracks,
+                    &self.am_pending_sync,
+                    Some(&cached_arc.id),
+                )
+            } else {
+                cached_arc.tracks.clone()
+            };
+            if !tracks.is_empty() {
+                let creator = self
+                    .detail_mem_meta_cache
+                    .get(&mem_key)
+                    .and_then(|m| m.creator.as_ref().map(|(n, _, _)| n.as_str()));
+                let doc =
+                    Self::build_playlist_export_document(effective_be, cached_arc, &tracks, creator);
+                self.spawn_save_playlist_json_dialog(doc);
+                return;
+            }
+        }
+
+        // 4. Schema-current disk playlist cache match (zero network calls)
+        if self.playlist_cache.schema_version >= PLAYLIST_CACHE_SCHEMA_VERSION {
+            if let Some(cached) = self
+                .playlist_cache
+                .details
+                .get(&card.id)
+                .filter(|c| c.kind == card.kind && !c.tracks.is_empty())
+            {
+                let det = cached.to_detail();
+                let tracks = if effective_be.is_apple_music()
+                    && self.pending_sync_count_for_playlist(&det.id) > 0
+                {
+                    am_import::merge_hybrid_tracks(
+                        &det.tracks,
+                        &self.am_pending_sync,
+                        Some(&det.id),
+                    )
+                } else {
+                    det.tracks.clone()
+                };
+                if !tracks.is_empty() {
+                    let doc = Self::build_playlist_export_document(effective_be, &det, &tracks, None);
+                    self.spawn_save_playlist_json_dialog(doc);
+                    return;
+                }
+            }
+        }
+
+        // 5. Async fetch tracks for that backend, then open Win32 Save-As dialog and atomically write JSON
+        if FILE_DIALOG_OPEN
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.set_banner("正在获取歌单曲目以导出 JSON...".to_string(), false);
+        let sf = self.settings.storefront.clone();
+        let utok = non_empty_opt(&self.settings.user_token);
+        let pending_snap = if effective_be.is_apple_music() {
+            self.am_pending_sync.clone()
+        } else {
+            Vec::new()
+        };
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let fetched = Self::fetch_container_detail_with_meta(
+                sf,
+                utok,
+                card.kind.clone(),
+                card.id.clone(),
+                card.title.clone(),
+            )
+            .await;
+            let (det, meta) = match fetched {
+                Ok(pair) => pair,
+                Err(e) => {
+                    FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = tx.send(AsyncMsg::BannerError(format!("获取歌单曲目失败: {e}")));
+                    Self::post_ui_wake(hwnd);
+                    return;
+                }
+            };
+            let tracks = if effective_be.is_apple_music() && !pending_snap.is_empty() {
+                am_import::merge_hybrid_tracks(&det.tracks, &pending_snap, Some(&det.id))
+            } else {
+                det.tracks.clone()
+            };
+            if tracks.is_empty() {
+                FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                let _ = tx.send(AsyncMsg::BannerError("该歌单暂无可导出的曲目".to_string()));
+                Self::post_ui_wake(hwnd);
+                return;
+            }
+            let creator = meta
+                .as_ref()
+                .and_then(|m| m.creator.as_ref().map(|(n, _, _)| n.as_str()));
+            let doc = Self::build_playlist_export_document(effective_be, &det, &tracks, creator);
+            let default_name = doc.default_filename();
+            let track_count = doc.tracks.len();
+            let picked = tokio::task::spawn_blocking(move || {
+                let res = playlist_export::pick_export_json_path(hwnd, &default_name);
+                restore_foreground_window_best_effort(hwnd);
+                res
+            })
+            .await
+            .ok()
+            .flatten();
+            FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+            let Some(path) = picked else {
+                return;
+            };
+            let write_path = path.clone();
+            let write_res = tokio::task::spawn_blocking(move || {
+                playlist_export::write_playlist_json_atomic(&write_path, &doc)
+            })
+            .await
+            .map_err(|e| format!("导出任务异常: {e}"))
+            .and_then(|r| r);
+            match write_res {
+                Ok(()) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("playlist.json");
+                    let _ = tx.send(AsyncMsg::BannerNotice(format!(
+                        "已导出歌单 JSON（{track_count} 首）：{fname}"
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::BannerError(format!("导出歌单 JSON 失败: {e}")));
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    fn abort_hover_detail_prefetch(&mut self) {
+        self.hover_prefetch_candidate = None;
+        if let Some((_, handle)) = self.hover_prefetch_in_flight.take() {
+            handle.abort();
+        }
+    }
+
+    fn maybe_dispatch_hover_detail_prefetch(&mut self) {
+        if !self.settings.page_cache_enabled || self.has_active_scroll_or_drag() {
+            return;
+        }
+        if !self.hover_card_seen_this_frame {
+            self.hover_prefetch_candidate = None;
+            return;
+        }
+        let Some((kind, id, title, since)) = self.hover_prefetch_candidate.clone() else {
+            return;
+        };
+        if since.elapsed() < std::time::Duration::from_millis(180) {
+            return;
+        }
+        let backend = self.settings.playback_backend;
+        if !Self::is_detail_kind_compatible_with_backend(&kind, backend) {
+            return;
+        }
+        let cache_key = Self::detail_cache_key(backend, &kind, &id);
+        if let Some((_, fetched_at)) = self.detail_mem_cache.get(&cache_key) {
+            if fetched_at.elapsed().as_secs() < Self::SWR_FRESH_TTL_SECS {
+                return;
+            }
+        }
+        if self
+            .hover_prefetch_in_flight
+            .as_ref()
+            .is_some_and(|(k, _)| *k == cache_key)
+        {
+            return;
+        }
+        // Skip external network prefetch in offline unit tests (`wake_hwnd == 0`) unless local
+        if self.wake_hwnd == 0
+            && !kind.starts_with("local-")
+            && !kind.starts_with("webdav-")
+            && !kind.starts_with("subsonic-")
+        {
+            return;
+        }
+        if let Some((_, prev)) = self.hover_prefetch_in_flight.take() {
+            prev.abort();
+        }
+        let sf = self.settings.storefront.clone();
+        let utok = non_empty_opt(&self.settings.user_token);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        let req_kind = kind.clone();
+        let expected_id = id.clone();
+        let handle = self.rt.spawn(async move {
+            let res = Self::fetch_container_detail_with_meta(sf, utok, kind, id, title).await;
+            let _ = tx.send(AsyncMsg::DetailPrefetched {
+                backend,
+                req_kind,
+                expected_id,
+                res,
+            });
+            Self::post_ui_wake(hwnd);
+        });
+        self.hover_prefetch_in_flight = Some((cache_key, handle.abort_handle()));
+    }
+
+    /// Zero-clone cached detail tracks (`Arc<[AgentTrackInput]>`), merging pending Apple Music
+    /// hybrid entries only when invalidated by `(id, tracks_sig, pending_sig, backend)`.
+    pub fn detail_tracks_with_hybrid_arc_for(
+        &self,
+        det: &ContainerDetailData,
+    ) -> std::sync::Arc<[AgentTrackInput]> {
+        let is_virtual_pl =
+            det.kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&det.id);
+        let t_sig = track_slice_o1_sig(&det.tracks, self.detail_data_rev);
+        let p_sig = pending_sync_o1_sig(&self.am_pending_sync);
+        let be_u8 = backend_to_u8(self.settings.playback_backend);
+        let mut cache = self.cached_detail_tracks_hybrid.borrow_mut();
+        if let Some((ref cid, c_tsig, c_psig, c_be)) = cache.sig {
+            if cid == &det.id && c_tsig == t_sig && c_psig == p_sig && c_be == be_u8 {
+                return std::sync::Arc::clone(&cache.tracks);
+            }
+        }
+        let merged: std::sync::Arc<[AgentTrackInput]> = if self.settings.playback_backend.is_apple_music()
+            && (is_virtual_pl || self.pending_sync_count_for_playlist(&det.id) > 0)
+        {
+            std::sync::Arc::from(am_import::merge_hybrid_tracks(
+                &det.tracks,
+                &self.am_pending_sync,
+                Some(&det.id),
+            ))
+        } else {
+            std::sync::Arc::from(det.tracks.as_slice())
+        };
+        cache.sig = Some((det.id.clone(), t_sig, p_sig, be_u8));
+        cache.tracks = std::sync::Arc::clone(&merged);
+        merged
+    }
+
+    pub fn detail_tracks_with_hybrid_arc(&self) -> std::sync::Arc<[AgentTrackInput]> {
+        let Some(ref det) = self.detail_data else {
+            return std::sync::Arc::from(Vec::<AgentTrackInput>::new());
+        };
+        self.detail_tracks_with_hybrid_arc_for(det)
+    }
+
+    /// Zero-clone cached Library -> Songs slice (`Arc<[AgentTrackInput]>`), eliminating O(N)
+    /// per-frame deep clones on 10k–20k+ song libraries!
+    pub fn lib_songs_with_hybrid_arc(&self) -> std::sync::Arc<[AgentTrackInput]> {
+        let t_sig = track_slice_o1_sig(&self.lib_songs, self.lib_songs_rev);
+        let p_sig = pending_sync_o1_sig(&self.am_pending_sync);
+        let be_u8 = backend_to_u8(self.settings.playback_backend);
+        let mut cache = self.cached_lib_songs_hybrid.borrow_mut();
+        if cache.sig == Some((t_sig, p_sig, be_u8)) {
+            return std::sync::Arc::clone(&cache.tracks);
+        }
+        let merged: std::sync::Arc<[AgentTrackInput]> =
+            if self.settings.playback_backend.is_apple_music() && !self.am_pending_sync.is_empty() {
+                std::sync::Arc::from(am_import::merge_hybrid_tracks(
+                    &self.lib_songs,
+                    &self.am_pending_sync,
+                    None,
+                ))
+            } else {
+                std::sync::Arc::from(self.lib_songs.as_slice())
+            };
+        cache.sig = Some((t_sig, p_sig, be_u8));
+        cache.tracks = std::sync::Arc::clone(&merged);
+        merged
+    }
+
     /// Returns Library -> Songs merged with any pending unsynced external/local library tracks.
     pub fn lib_songs_with_hybrid(&self) -> Vec<AgentTrackInput> {
-        if self.settings.playback_backend.is_apple_music() && !self.am_pending_sync.is_empty() {
-            am_import::merge_hybrid_tracks(&self.lib_songs, &self.am_pending_sync, None)
-        } else {
-            self.lib_songs.clone()
-        }
+        self.lib_songs_with_hybrid_arc().to_vec()
     }
 
     pub fn refresh_am_auto_add_pending_count_async(&self) {
@@ -23492,11 +27044,13 @@ impl AppUi {
         live_resize_no_vsync: bool,
     ) {
         let perf_frame_start = Instant::now();
+        let _ = r.set_lyrics_font_style(&self.settings.lyrics_font_style);
         let dt = dt_sec.clamp(0.001, 0.08);
         self.frame_dt = dt;
         self.visited_hover_keys.clear();
         self.has_settling_hover = false;
         self.has_settling_toggle = false;
+        self.hover_card_seen_this_frame = false;
         self.check_sleep_timer_tick();
 
         // Part II: Adaptive Performance Policy runtime integration (1 Hz VRAM poll + lock-free telemetry tick)
@@ -23592,8 +27146,15 @@ impl AppUi {
         } else {
             perf_d.glass_refraction_alpha
         });
+        r.set_liquid_glass_tuning(LiquidGlassTuning {
+            style: self.settings.liquid_glass_style,
+            refraction_strength: self.settings.liquid_glass_refraction,
+            dispersion_strength: self.settings.liquid_glass_dispersion,
+        });
         self.last_glass_refraction_blend = r.glass_refraction_blend();
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
+        r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
+        self.lyrics_view.repeat_mode = self.repeat_mode;
 
         r.step_glass_animations(if self.settings.reduce_motion { 1.0 } else { dt });
         // P1-6: Update cache-cap flag directly WITHOUT triggering synchronous SetProcessWorkingSetSize /
@@ -23677,8 +27238,11 @@ impl AppUi {
             self.fps_frames = 0;
         }
 
-        // Advance loading / sync spinner phase & safety-expire stuck buffering after 14s
-        if self.playback_loading || self.am_sync_running {
+        // Advance loading / sync / local-scan spinner phase & safety-expire stuck buffering after 14s
+        if self.playback_loading
+            || self.am_sync_running
+            || (self.route == PageRoute::LocalMusic && self.local_scanning)
+        {
             self.spinner_phase = (self.spinner_phase + dt * 1.35) % 100.0;
         }
         if self.playback_loading
@@ -23696,6 +27260,13 @@ impl AppUi {
         let win_h = r.logical_height();
         let win_rect = RectF::new(0.0, 0.0, win_w, win_h);
         self.last_win_w = win_w;
+        if self.pending_open_lyrics_after_minimal_exit
+            && (!self.show_lyrics_overlay || win_w >= 640.0)
+        {
+            self.pending_open_lyrics_after_minimal_exit = false;
+        }
+        let defer_lyrics_paint_for_minimal_restore =
+            self.pending_open_lyrics_after_minimal_exit && win_w < 640.0;
         let is_narrow = win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
         if !is_narrow {
             self.narrow_sidebar_overlay_open = false;
@@ -23736,8 +27307,13 @@ impl AppUi {
         // Advance nonlinear page transition, Lyrics expand/collapse spring & full Sidebar springs!
         if self.settings.reduce_motion {
             self.route_trans = 1.0;
-            self.lyrics_open_spring
-                .snap(if self.show_lyrics_overlay { 1.0 } else { 0.0 });
+            self.lyrics_open_spring.snap(
+                if self.show_lyrics_overlay && !defer_lyrics_paint_for_minimal_restore {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
             self.sidebar_open_spring.snap(want_sb);
             self.sec_library_spring.snap(want_lib);
             self.sec_playlists_spring.snap(want_pls);
@@ -23749,19 +27325,18 @@ impl AppUi {
             self.sidebar_sel_y_spring.snap(self.sidebar_sel_y_spring.target);
             self.sidebar_sel_alpha_spring
                 .snap(self.sidebar_sel_alpha_spring.target);
-            self.context_menu_open_spring.snap(1.0);
-            self.queue_popover_open_spring.snap(1.0);
-            self.more_popover_open_spring.snap(1.0);
-            self.output_device_popover_open_spring.snap(1.0);
-            self.lt_modal_open_spring.snap(1.0);
         } else {
             if self.route_trans < 1.0 {
                 self.route_trans = (self.route_trans + dt / 0.25).min(1.0);
             }
-            self.lyrics_open_spring.target = if self.show_lyrics_overlay { 1.0 } else { 0.0 };
-            self.lyrics_open_spring.step(dt);
-            if self.lyrics_open_spring.is_settled_norm() {
-                self.lyrics_open_spring.snap(self.lyrics_open_spring.target);
+            if defer_lyrics_paint_for_minimal_restore {
+                self.lyrics_open_spring.snap(0.0);
+            } else {
+                self.lyrics_open_spring.target = if self.show_lyrics_overlay { 1.0 } else { 0.0 };
+                self.lyrics_open_spring.step(dt);
+                if self.lyrics_open_spring.is_settled_norm() {
+                    self.lyrics_open_spring.snap(self.lyrics_open_spring.target);
+                }
             }
             self.sidebar_open_spring.target = want_sb;
             self.sidebar_open_spring.step(dt);
@@ -23815,37 +27390,201 @@ impl AppUi {
                 self.sidebar_sel_alpha_spring
                     .snap(self.sidebar_sel_alpha_spring.target);
             }
-            if self.context_menu.is_some() && !self.context_menu_open_spring.is_settled_norm() {
-                self.context_menu_open_spring.step(dt);
-                if self.context_menu_open_spring.is_settled_norm() {
-                    self.context_menu_open_spring.snap(1.0);
+        }
+        // Unified iPadOS 26 Open (+4.8% overshoot) & Close (225ms suck-back, 0 bounce) springs
+        // across ALL popovers, context menus, floating modals, banner toast, and album-color backdrop!
+        let rm = self.settings.reduce_motion;
+        if let Some(ref cm) = self.context_menu {
+            self.closing_context_menu = Some(cm.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.context_menu_open_spring,
+            self.context_menu.is_some(),
+            280.0,
+            23.0,
+            420.0,
+            40.0,
+            dt,
+            rm,
+        ) {
+            self.closing_context_menu = None;
+        }
+        let _ = Self::step_overlay_spring(
+            &mut self.queue_popover_open_spring,
+            self.show_queue_popover,
+            280.0,
+            23.0,
+            420.0,
+            40.0,
+            dt,
+            rm,
+        );
+        let _ = Self::step_overlay_spring(
+            &mut self.more_popover_open_spring,
+            self.show_more_popover,
+            280.0,
+            23.0,
+            420.0,
+            40.0,
+            dt,
+            rm,
+        );
+        let _ = Self::step_overlay_spring(
+            &mut self.output_device_popover_open_spring,
+            self.show_output_device_popover && self.route == PageRoute::Settings,
+            280.0,
+            23.0,
+            420.0,
+            40.0,
+            dt,
+            rm,
+        );
+        let _ = Self::step_overlay_spring(
+            &mut self.lt_modal_open_spring,
+            self.listen_together.modal_open,
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        );
+        if let Some(ref tm) = self.transfer_modal {
+            self.closing_transfer_modal = Some(tm.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.transfer_modal_open_spring,
+            self.transfer_modal.is_some(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        ) {
+            self.closing_transfer_modal = None;
+        }
+        if let Some(ref um) = self.update_modal {
+            self.closing_update_modal = Some(um.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.update_modal_open_spring,
+            self.update_modal.is_some() && self.whats_new_modal.is_none(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        ) {
+            self.closing_update_modal = None;
+        }
+        if let Some(ref wn) = self.whats_new_modal {
+            self.closing_whats_new_modal = Some(wn.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.whats_new_modal_open_spring,
+            self.whats_new_modal.is_some(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        ) {
+            self.closing_whats_new_modal = None;
+        }
+        if let Some(ref ap) = self.artist_picker_modal {
+            self.closing_artist_picker_modal = Some(ap.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.artist_picker_modal_open_spring,
+            self.artist_picker_modal.is_some(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        ) {
+            self.closing_artist_picker_modal = None;
+        }
+        let _ = Self::step_overlay_spring(
+            &mut self.close_prompt_open_spring,
+            self.close_prompt_open,
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        );
+        if let Some((ref msg, is_err, _)) = self.banner_text {
+            self.closing_banner_toast = Some((msg.clone(), is_err));
+        }
+        if !Self::step_overlay_spring(
+            &mut self.banner_toast_spring,
+            self.banner_text.is_some(),
+            320.0,
+            25.0,
+            400.0,
+            39.0,
+            dt,
+            rm,
+        ) {
+            self.closing_banner_toast = None;
+        }
+        // Step Album Click -> Expanding Album-Color Background spring (320/34 open, 380/39 close)
+        if let Some(ref ab) = self.album_bg_expand {
+            let want_ab = !ab.is_closing;
+            let ab_id = ab.target_id.clone();
+            let keep = Self::step_overlay_spring(
+                &mut self.album_bg_expand_spring,
+                want_ab,
+                320.0,
+                34.0,
+                380.0,
+                39.0,
+                dt,
+                rm,
+            );
+            if !keep {
+                self.album_bg_expand = None;
+                if self
+                    .cover_return_anim
+                    .as_ref()
+                    .is_some_and(|c| c.linked_album_expand)
+                {
+                    self.cover_return_anim = None;
+                }
+            } else if want_ab && self.album_bg_expand_spring.value >= 0.992 {
+                // Keep `cover_launch_anim` synchronized with `album_bg_expand_spring` settle!
+                if self
+                    .cover_launch_anim
+                    .as_ref()
+                    .is_some_and(|c| c.target_id == ab_id)
+                {
+                    self.cover_launch_anim = None;
                 }
             }
-            if self.show_queue_popover && !self.queue_popover_open_spring.is_settled_norm() {
-                self.queue_popover_open_spring.step(dt);
-                if self.queue_popover_open_spring.is_settled_norm() {
-                    self.queue_popover_open_spring.snap(1.0);
-                }
-            }
-            if self.show_more_popover && !self.more_popover_open_spring.is_settled_norm() {
-                self.more_popover_open_spring.step(dt);
-                if self.more_popover_open_spring.is_settled_norm() {
-                    self.more_popover_open_spring.snap(1.0);
-                }
-            }
-            if self.show_output_device_popover
-                && !self.output_device_popover_open_spring.is_settled_norm()
+        } else {
+            self.album_bg_expand_spring.snap(0.0);
+            if self
+                .cover_return_anim
+                .as_ref()
+                .is_some_and(|c| c.linked_album_expand)
             {
-                self.output_device_popover_open_spring.step(dt);
-                if self.output_device_popover_open_spring.is_settled_norm() {
-                    self.output_device_popover_open_spring.snap(1.0);
-                }
+                self.cover_return_anim = None;
             }
-            if self.listen_together.modal_open && !self.lt_modal_open_spring.is_settled_norm() {
-                self.lt_modal_open_spring.step(dt);
-                if self.lt_modal_open_spring.is_settled_norm() {
-                    self.lt_modal_open_spring.snap(1.0);
-                }
+        }
+        if self.settings.reduce_motion {
+            self.cover_return_anim = None;
+        } else if let Some(ref mut cra) = self.cover_return_anim {
+            cra.seen_target_card_this_frame = false;
+            if !cra.linked_album_expand
+                && cra.started_at.elapsed().as_secs_f32() >= cra.duration_sec
+            {
+                self.cover_return_anim = None;
             }
         }
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
@@ -23927,23 +27666,37 @@ impl AppUi {
                                 } else {
                                     live_pos
                                 }
+                            } else if agent_status == "Paused" {
+                                self.optimistic_pause_until = None;
+                                live_pos
                             } else if (live_pos - self.playhead_anchor_sec).abs() <= 1.50 {
                                 self.playhead_anchor_sec
                             } else {
                                 self.optimistic_pause_until = None;
                                 live_pos
                             };
+                            let was_playing = self.smtc.status == "Playing";
                             self.smtc.status = agent_status.clone();
                             self.smtc.position_sec = clamped_pos;
                             self.playhead_anchor_sec = clamped_pos;
                             self.playhead_anchor_inst = now_live;
+                            if was_playing {
+                                self.lyrics_view.reset_on_pause_resume();
+                            }
                         } else {
+                            let was_playing = self.smtc.status == "Playing";
                             self.smtc.status = agent_status.clone();
-                            self.smtc.position_sec = live_pos;
-                            self.playhead_anchor_sec = live_pos;
+                            let floored_pos =
+                                self.apply_playhead_startup_monotonic_floor(live_pos, true);
+                            self.smtc.position_sec = floored_pos;
+                            self.playhead_anchor_sec = floored_pos;
                             self.playhead_anchor_inst = Instant::now();
+                            if !was_playing && self.smtc.status == "Playing" {
+                                self.post_resume_sync_until = None;
+                                self.lyrics_view.reset_on_pause_resume();
+                            }
                             if self.playback_loading
-                                && (live_pos > 0.005
+                                && (live_pos > 0.02
                                     || am_agent::get_playback_state().position_is_calibrated)
                             {
                                 self.playback_loading = false;
@@ -23954,13 +27707,24 @@ impl AppUi {
                         }
                     }
                 } else if self.smtc.status == "Playing" {
-                    let live = self.playhead_anchor_sec
-                        + self.playhead_anchor_inst.elapsed().as_secs_f64();
-                    self.smtc.position_sec = if self.smtc.duration_sec > 0.0 {
-                        live.min(self.smtc.duration_sec)
+                    if self.playback_loading
+                        || (!self.smtc_anchor_calibrated && self.playhead_anchor_sec <= 0.02)
+                    {
+                        // Hold at `playhead_anchor_sec` (typically `0.0s`) during startup buffering
+                        // until calibrated audio onset arrives — prevents premature `0:00 -> 0:01`
+                        // wall-clock drift and prevents poisoning `playhead_startup_floor_sec`.
+                        self.smtc.position_sec = self.playhead_anchor_sec;
                     } else {
-                        live
-                    };
+                        let live = self.playhead_anchor_sec
+                            + self.playhead_anchor_inst.elapsed().as_secs_f64();
+                        let clamped_live = if self.smtc.duration_sec > 0.0 {
+                            live.min(self.smtc.duration_sec)
+                        } else {
+                            live
+                        };
+                        self.smtc.position_sec =
+                            self.apply_playhead_startup_monotonic_floor(clamped_live, true);
+                    }
                 }
             }
         }
@@ -24175,6 +27939,20 @@ impl AppUi {
             self.motion_art.sync_prefetch_urls(&[]);
         }
 
+        // Sync custom background animation state (drives smooth 60/72Hz ticks for animated SVG/GIF/WebP/video
+        // when visible and pauses cleanly at 0% CPU when minimized!)
+        let custom_bg_cfg = self.custom_bg_config();
+        let custom_bg_active_now = custom_bg_cfg.is_active();
+        if !custom_bg_active_now && self.last_custom_bg_active {
+            r.release_custom_bg_resources();
+        }
+        self.last_custom_bg_active = custom_bg_active_now;
+        self.has_active_custom_bg_animation = !self.is_window_minimized
+            && !self.show_lyrics_overlay
+            && self.route != PageRoute::Visualizer
+            && custom_bg_active_now
+            && r.has_active_custom_bg_animation(&custom_bg_cfg, self.settings.reduce_motion);
+
         // Pre-compute layout geometry needed by R4 Cadence Alignment & Dirty-Rect Plan
         let sb_open_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
         let sb_layout_w = if is_narrow {
@@ -24210,17 +27988,7 @@ impl AppUi {
 
         let is_playing_now = self.smtc.status == "Playing";
         let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
-        let has_overlay_popup = self.show_queue_popover
-            || self.show_more_popover
-            || self.show_output_device_popover
-            || self.close_prompt_open
-            || self.artist_picker_modal.is_some()
-            || self.context_menu.is_some()
-            || self.transfer_modal.is_some()
-            || self.listen_together.modal_open
-            || self.update_modal.is_some()
-            || self.whats_new_modal.is_some()
-            || self.banner_text.is_some();
+        let has_overlay_popup = self.has_any_visible_overlay_or_closing();
         let eq_in_home_content = self.home_shelves.is_empty() && !self.home_songs.is_empty();
         let eq_decaying = !is_playing_now && self.eq_bars_smooth.iter().any(|&v| v > 0.008);
         let has_active_home_motion = motion_on
@@ -24245,10 +28013,12 @@ impl AppUi {
             && lyr_open_t <= 0.004
             && self.settled_home_baseline_valid
             && !ui_motion_other_than_fade
+            && !self.has_active_custom_bg_animation
             && !pending_home_settle
             && !r.has_active_artwork_fade()
             && self.win_max_trans >= 0.998
             && self.cover_launch_anim.is_none()
+            && self.cover_return_anim.is_none()
             && !has_overlay_popup
             && !eq_in_home_content
             && !eq_decaying
@@ -24463,6 +28233,7 @@ impl AppUi {
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
             self.hit_regions.clear();
+            self.live_ctx_anchor_this_frame = None;
             self.search_box_rect = RectF::default();
             self.sidebar_nav_rect = RectF::default();
             let min_plan = DirtyFramePlan::full();
@@ -24471,22 +28242,44 @@ impl AppUi {
                 return;
             }
             self.draw_minimal_mode_window(r, win_rect);
-            if self.context_menu.is_some() {
+            if self.context_menu.is_some()
+                || (self.closing_context_menu.is_some()
+                    && self.context_menu_open_spring.value > 0.012)
+            {
                 self.draw_context_menu(r, win_rect);
             }
-            if self.update_modal.is_some() && self.whats_new_modal.is_none() {
+            if (self.update_modal.is_some()
+                || (self.closing_update_modal.is_some()
+                    && self.update_modal_open_spring.value > 0.012))
+                && self.whats_new_modal.is_none()
+            {
                 self.draw_update_available_modal(r, win_rect);
             }
-            if self.whats_new_modal.is_some() {
+            if self.whats_new_modal.is_some()
+                || (self.closing_whats_new_modal.is_some()
+                    && self.whats_new_modal_open_spring.value > 0.012)
+            {
                 self.draw_whats_new_modal(r, win_rect);
             }
-            if let Some((ref msg, is_err, _)) = self.banner_text.clone() {
-                self.draw_banner_toast(r, win_rect, msg, is_err);
+            if let Some((msg, is_err)) = self
+                .banner_text
+                .as_ref()
+                .map(|(m, e, _)| (m.clone(), *e))
+                .or_else(|| {
+                    (self.banner_toast_spring.value > 0.012)
+                        .then(|| self.closing_banner_toast.clone())
+                        .flatten()
+                })
+            {
+                self.draw_banner_toast(r, win_rect, &msg, is_err);
             }
-            if self.artist_picker_modal.is_some() {
+            if self.artist_picker_modal.is_some()
+                || (self.closing_artist_picker_modal.is_some()
+                    && self.artist_picker_modal_open_spring.value > 0.012)
+            {
                 self.draw_artist_picker_modal(r, win_rect);
             }
-            if self.close_prompt_open {
+            if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
             if !self.hover_alphas.is_empty() {
@@ -24560,6 +28353,7 @@ impl AppUi {
             if !r.begin_draw_dirty(Theme::BG_PRIMARY, &lyr_plan) {
                 return;
             }
+            self.live_ctx_anchor_this_frame = None;
             let lyr_key = self.current_lyrics_key.clone();
             let glass_off = self.glass_off();
             self.lyrics_view.draw(
@@ -24589,25 +28383,47 @@ impl AppUi {
                 1.0,
                 lyrics_motion_frame.as_ref(),
             );
-            if self.context_menu.is_some() {
+            if self.context_menu.is_some()
+                || (self.closing_context_menu.is_some()
+                    && self.context_menu_open_spring.value > 0.012)
+            {
                 self.draw_context_menu(r, win_rect);
             }
-            if self.listen_together.modal_open {
+            if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
                 self.draw_listen_together_modal(r, win_rect);
             }
-            if self.update_modal.is_some() && self.whats_new_modal.is_none() {
+            if (self.update_modal.is_some()
+                || (self.closing_update_modal.is_some()
+                    && self.update_modal_open_spring.value > 0.012))
+                && self.whats_new_modal.is_none()
+            {
                 self.draw_update_available_modal(r, win_rect);
             }
-            if self.whats_new_modal.is_some() {
+            if self.whats_new_modal.is_some()
+                || (self.closing_whats_new_modal.is_some()
+                    && self.whats_new_modal_open_spring.value > 0.012)
+            {
                 self.draw_whats_new_modal(r, win_rect);
             }
-            if let Some((ref msg, is_err, _)) = self.banner_text.clone() {
-                self.draw_banner_toast(r, win_rect, msg, is_err);
+            if let Some((msg, is_err)) = self
+                .banner_text
+                .as_ref()
+                .map(|(m, e, _)| (m.clone(), *e))
+                .or_else(|| {
+                    (self.banner_toast_spring.value > 0.012)
+                        .then(|| self.closing_banner_toast.clone())
+                        .flatten()
+                })
+            {
+                self.draw_banner_toast(r, win_rect, &msg, is_err);
             }
-            if self.artist_picker_modal.is_some() {
+            if self.artist_picker_modal.is_some()
+                || (self.closing_artist_picker_modal.is_some()
+                    && self.artist_picker_modal_open_spring.value > 0.012)
+            {
                 self.draw_artist_picker_modal(r, win_rect);
             }
-            if self.close_prompt_open {
+            if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
             self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
@@ -24656,6 +28472,7 @@ impl AppUi {
             return;
         }
         self.hit_regions.clear();
+        self.live_ctx_anchor_this_frame = None;
         self.has_settling_motion_fade = false;
 
         // Pre-bakeAdded/Removed playlist diff rows into offscreen GPU bitmaps at clip/layer depth == 0!
@@ -24757,6 +28574,7 @@ impl AppUi {
         // 1. LAYER 1: Content Layer with smooth nonlinear page-transition entrance!
         // Plus subtle window maximize/restore centered scale transition (when reduce_motion is OFF)!
         let max_trans_active = self.win_max_trans < 0.998 && !self.settings.reduce_motion;
+        self.in_window_max_transform = max_trans_active;
         if max_trans_active {
             let t = self.win_max_trans.clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - t).powi(3);
@@ -24776,8 +28594,73 @@ impl AppUi {
                 M32: cy * (1.0 - sc),
             });
         }
-        self.draw_main_content_layer(r, content_area);
+        // Resolve album backdrop palette early so full-window backdrop spans `0..win_w` seamlessly!
+        self.update_album_bg_expand_palette(r);
+
+        // Pre-compute docked sidebar geometry & whether its base backdrop can sit at Z=0
+        // beneath the full-window expanding/retracting album-color sheet (no vertical wall at `x = sb_w`!).
+        let docked_sb_visible = !is_narrow && sb_open_t > 0.003;
+        let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
+        let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
+        let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
+        let docked_sb_backdrop_at_z0 =
+            docked_sb_visible && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
+
+        if docked_sb_backdrop_at_z0 {
+            self.draw_docked_sidebar_backdrop_surface(r, docked_sb_rect);
+        }
+
+        // Full-window Open / Settled Album-Color Velvet Backdrop (spans ENTIRE `win_rect` 0..win_w,
+        // flowing uninterrupted behind the sidebar icons & items!)
+        let mut pre_drew_custom_bg = false;
+        let album_open_active = self
+            .album_bg_expand
+            .as_ref()
+            .is_some_and(|ab| !ab.is_closing)
+            && matches!(self.route, PageRoute::ContainerDetail { .. });
+        if album_open_active {
+            let custom_bg_cfg = self.custom_bg_config();
+            if custom_bg_cfg.is_active() {
+                r.push_clip(content_area);
+                pre_drew_custom_bg =
+                    r.draw_custom_background(content_area, &custom_bg_cfg, self.settings.reduce_motion);
+                r.pop_clip();
+            }
+            if let Some(ref ab) = self.album_bg_expand {
+                let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                if expand_t > 0.004 {
+                    let backdrop_alpha = if pre_drew_custom_bg { 0.88 } else { 1.0 };
+                    r.draw_album_expand_color_backdrop(
+                        win_rect,
+                        ab.origin_rect,
+                        expand_t,
+                        ab.palette,
+                        backdrop_alpha,
+                    );
+                }
+            }
+        }
+
+        self.draw_main_content_layer(r, content_area, win_rect, pre_drew_custom_bg);
         clip_hit_regions_below_topbar(&mut self.hit_regions, TOP_BAR_GUARD_H);
+
+        // Full-window Retracting Album-Color Velvet Sheet on NavigateBack (shrinks from 0..win_w
+        // seamlessly across the sidebar boundary back into the origin card while sidebar UI stays on top!)
+        if let Some(ref ab) = self.album_bg_expand {
+            if ab.is_closing {
+                let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                if expand_t > 0.008 {
+                    let retract_alpha = smoothstep(0.0, 0.35, expand_t) * 0.92;
+                    r.draw_album_expand_color_backdrop(
+                        win_rect,
+                        ab.origin_rect,
+                        expand_t,
+                        ab.palette,
+                        retract_alpha,
+                    );
+                }
+            }
+        }
 
         // Immediately sync URL-keyed viewport motion slots & scroll-active prefetch window right after drawing Home!
         // - Already-cached MP4s & warm-paused slots activate IMMEDIATELY (0ms debounce) even while fast scrolling!
@@ -24843,25 +28726,26 @@ impl AppUi {
             r.fill_rounded_rect(grip, 2.0, Color::rgba(255, 255, 255, 0.30 * tb_guard_a));
         }
 
-        // 2. LAYER 2: Docked Sidebar (wide windows), Unified Top Bar, Floating MiniPlayer
-        if !is_narrow && sb_open_t > 0.003 {
-            let sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
-            let sb_rect = RectF::new(sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
-            let sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
-            let pushed_sb = if sb_alpha < 0.995 && r.width_px < 1920 {
-                r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), sb_alpha)
+        // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
+        if docked_sb_visible {
+            let pushed_sb = if docked_sb_alpha < 0.995 && r.width_px < 1920 {
+                r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), docked_sb_alpha)
             } else {
                 false
             };
-            self.draw_ipad_sidebar(r, sb_rect, !pushed_sb);
+            self.draw_ipad_sidebar(r, docked_sb_rect, !pushed_sb, docked_sb_backdrop_at_z0);
             if pushed_sb {
                 r.pop_layer();
             }
         }
 
+        // Reverse Cover Return Animation (`detail hero -> origin card`) rendered cleanly above the
+        // retracting full-window album backdrop & sidebar edge, below floating Top Bar & MiniPlayer!
+        self.draw_cover_return_overlay(r);
+
         let nav_sb_t = if is_narrow { 0.0 } else { sb_open_t };
-        // Single per-frame GPU backdrop snapshot shared by floating top-bar buttons + MiniPlayer!
-        // Completely skipped on Settings (or whenever Liquid Glass is disabled) for 0 GPU blur cost!
+        // Single per-frame GPU backdrop snapshot shared by floating top-bar buttons + MiniPlayer
+        // across ALL main pages including Settings (refracting scrolling Settings cards & custom background in real time!).
         let glass_off_now = self.glass_off();
         if !glass_off_now {
             let has_hero_launch = self.cover_launch_anim.is_some()
@@ -24908,12 +28792,15 @@ impl AppUi {
             let top_bar_solid_bg = if !self.show_lyrics_overlay
                 && !is_narrow
                 && !grip_overlaps_btn
+                && !custom_bg_active_now
+                && self.album_bg_expand.is_none()
                 && self.route != PageRoute::Visualizer
                 && self.route != PageRoute::Settings
                 && self.scroll_y <= 2.0
                 && trans_dy.abs() < 0.5
                 && !max_trans_active
                 && self.cover_launch_anim.is_none()
+                && self.cover_return_anim.is_none()
                 && self.sidebar_open_spring.is_settled_norm()
             {
                 if tb_guard_a > 0.006 {
@@ -24975,38 +28862,61 @@ impl AppUi {
             });
             let sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
             let sb_rect = RectF::new(sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
-            self.draw_ipad_sidebar(r, sb_rect, true);
+            self.draw_ipad_sidebar(r, sb_rect, true, false);
         }
 
-        if self.show_queue_popover {
+        if self.show_queue_popover || self.queue_popover_open_spring.value > 0.012 {
             self.draw_queue_popover(r, content_area);
         }
-        if self.show_more_popover {
+        if self.show_more_popover || self.more_popover_open_spring.value > 0.012 {
             self.draw_more_popover(r, content_area);
         }
-        if self.show_output_device_popover && self.route == PageRoute::Settings {
+        if (self.show_output_device_popover || self.output_device_popover_open_spring.value > 0.012)
+            && self.route == PageRoute::Settings
+        {
             self.draw_output_device_popover(r, win_rect);
         }
-        if self.context_menu.is_some() {
+        if self.context_menu.is_some()
+            || (self.closing_context_menu.is_some() && self.context_menu_open_spring.value > 0.012)
+        {
             self.draw_context_menu(r, win_rect);
         }
-        if self.transfer_modal.is_some() {
+        if self.transfer_modal.is_some()
+            || (self.closing_transfer_modal.is_some()
+                && self.transfer_modal_open_spring.value > 0.012)
+        {
             self.draw_playlist_transfer_modal(r, win_rect);
         }
-        if self.listen_together.modal_open {
+        if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
             self.draw_listen_together_modal(r, win_rect);
         }
-        if self.update_modal.is_some() && self.whats_new_modal.is_none() {
+        if (self.update_modal.is_some()
+            || (self.closing_update_modal.is_some() && self.update_modal_open_spring.value > 0.012))
+            && self.whats_new_modal.is_none()
+        {
             self.draw_update_available_modal(r, win_rect);
         }
-        if self.whats_new_modal.is_some() {
+        if self.whats_new_modal.is_some()
+            || (self.closing_whats_new_modal.is_some()
+                && self.whats_new_modal_open_spring.value > 0.012)
+        {
             self.draw_whats_new_modal(r, win_rect);
         }
-        if let Some((ref msg, is_err, _)) = self.banner_text.clone() {
-            self.draw_banner_toast(r, content_area, msg, is_err);
+        if let Some((msg, is_err)) = self
+            .banner_text
+            .as_ref()
+            .map(|(m, e, _)| (m.clone(), *e))
+            .or_else(|| {
+                (self.banner_toast_spring.value > 0.012)
+                    .then(|| self.closing_banner_toast.clone())
+                    .flatten()
+            })
+        {
+            self.draw_banner_toast(r, content_area, &msg, is_err);
         }
         if max_trans_active {
             r.reset_transform();
+            self.in_window_max_transform = false;
         }
 
         // Decay any hover entries whose items scrolled offscreen so `hover_alphas` reaches empty!
@@ -25126,12 +29036,16 @@ impl AppUi {
             }
         }
 
-        if self.artist_picker_modal.is_some() {
+        if self.artist_picker_modal.is_some()
+            || (self.closing_artist_picker_modal.is_some()
+                && self.artist_picker_modal_open_spring.value > 0.012)
+        {
             self.draw_artist_picker_modal(r, win_rect);
         }
-        if self.close_prompt_open {
+        if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
             self.draw_close_prompt_modal(r, win_rect);
         }
+        self.maybe_dispatch_hover_detail_prefetch();
 
         // Never combine Present(1..=4, 0) VBlank block with explicit hr_timer wait!
         self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
@@ -25190,6 +29104,8 @@ impl AppUi {
                 && !r.has_active_artwork_fade()
                 && self.win_max_trans >= 0.998
                 && self.cover_launch_anim.is_none()
+                && self.cover_return_anim.is_none()
+                && self.album_bg_expand.is_none()
                 && !has_overlay_popup
                 && !eq_in_home_content;
         } else {
@@ -25207,65 +29123,276 @@ impl AppUi {
         self.sidebar_header_hover_allowed() && rect.contains(self.mouse_pos.0, self.mouse_pos.1)
     }
 
+    /// Resolves and smoothly tracks the 4-quadrant artwork palette for `album_bg_expand`
+    /// BEFORE rendering layers so the full-window backdrop (`0..win_w`) stays in sync!
+    fn update_album_bg_expand_palette(&mut self, r: &mut D2DRenderer) {
+        let Some(mut ab) = self.album_bg_expand.take() else {
+            return;
+        };
+        if !ab.is_closing && matches!(self.route, PageRoute::ContainerDetail { .. }) {
+            let candidate_url = self
+                .detail_data
+                .as_ref()
+                .and_then(|d| d.artwork_url.clone())
+                .or_else(|| ab.artwork_url.clone())
+                .or_else(|| self.pending_detail_artwork.clone());
+            if let Some(ref u) = candidate_url {
+                if !u.is_empty() {
+                    if !r.has_artwork(u, true) && !r.has_artwork(u, false) {
+                        self.request_artwork(r, u, true);
+                    }
+                    if let Some(pal) = r.get_artwork_palette(u) {
+                        if !ab.palette_resolved {
+                            ab.palette = pal;
+                            ab.palette_resolved = true;
+                        } else {
+                            let k = (1.0 - (-10.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
+                            for i in 0..4 {
+                                ab.palette[i] = ab.palette[i].lerp(pal[i], k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.album_bg_expand = Some(ab);
+    }
+
+    /// Draws ONLY the docked sidebar base backdrop surface (no right hairline yet) so it can sit
+    /// cleanly at Z=0 beneath a full-window expanding/retracting album-color sheet.
+    fn draw_docked_sidebar_backdrop_surface(&self, r: &mut D2DRenderer, sb: RectF) {
+        if !self.glass_off() {
+            let p0 = self.lyrics_view.smooth_palette[0];
+            let p1 = self.lyrics_view.smooth_palette[1];
+            let sb_base = if self.settings.custom_bg_mode == CustomBgMode::SolidColor {
+                let c = Color::rgb(
+                    self.settings.custom_bg_color[0],
+                    self.settings.custom_bg_color[1],
+                    self.settings.custom_bg_color[2],
+                );
+                Theme::SIDEBAR_GLASS.lerp(c, 0.14)
+            } else {
+                Theme::SIDEBAR_GLASS
+            };
+            r.draw_dithered_sidebar_backdrop_ex(sb, sb_base, p0, p1, false);
+        } else {
+            r.fill_rect(sb, Theme::SIDEBAR_OPAQUE);
+        }
+    }
+
+    /// Tracks the live destination card rect/radius during a reverse cover-return flight.
+    /// Returns `true` when the card's static cover should be hidden while the returning cover flies in.
+    #[inline]
+    fn track_cover_return_card_slot(
+        &mut self,
+        item_id: &str,
+        card_rect: RectF,
+        card_radius: f32,
+    ) -> bool {
+        if item_id.is_empty() || card_rect.w <= 10.0 || card_rect.h <= 10.0 {
+            return false;
+        }
+        if let Some(ref mut anim) = self.cover_return_anim {
+            if anim.target_id == item_id {
+                anim.to_rect = card_rect;
+                anim.to_radius = card_radius;
+                anim.seen_target_card_this_frame = true;
+                if let Some(ref mut ab) = self.album_bg_expand {
+                    if ab.is_closing && ab.target_id == item_id {
+                        ab.origin_rect = card_rect;
+                        ab.origin_radius = card_radius;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Renders the reverse flying cover (`detail hero -> origin card`) on `NavigateBack`.
+    fn draw_cover_return_overlay(&mut self, r: &mut D2DRenderer) {
+        let Some(anim) = self.cover_return_anim.clone() else {
+            return;
+        };
+        if self.settings.reduce_motion {
+            self.cover_return_anim = None;
+            return;
+        }
+        let linked_ab = anim.linked_album_expand
+            && self
+                .album_bg_expand
+                .as_ref()
+                .is_some_and(|ab| ab.is_closing && ab.target_id == anim.target_id);
+        let (done, ease) = if linked_ab {
+            let et = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+            let p = (1.0 - (et / anim.start_expand_t.max(0.05))).clamp(0.0, 1.0);
+            (et <= 0.012 || p >= 0.992, p)
+        } else {
+            let raw_t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_sec.max(0.05))
+                .clamp(0.0, 1.0);
+            (raw_t >= 0.996, 1.0 - (1.0 - raw_t).powi(4))
+        };
+        if done {
+            self.cover_return_anim = None;
+            return;
+        }
+        let cur_r = RectF::new(
+            anim.from_rect.x + (anim.to_rect.x - anim.from_rect.x) * ease,
+            anim.from_rect.y + (anim.to_rect.y - anim.from_rect.y) * ease,
+            (anim.from_rect.w + (anim.to_rect.w - anim.from_rect.w) * ease).max(8.0),
+            (anim.from_rect.h + (anim.to_rect.h - anim.from_rect.h) * ease).max(8.0),
+        );
+        let cur_rad = if anim.is_artist {
+            cur_r.w.min(cur_r.h) * 0.5
+        } else {
+            (anim.from_radius + (anim.to_radius - anim.from_radius) * ease)
+                .clamp(0.0, cur_r.w.min(cur_r.h) * 0.5)
+        };
+        let shadow_a = 0.20 * (1.0 - ease * 0.55);
+        r.draw_soft_cover_shadow(cur_r, cur_rad, 8.0 * (1.0 - ease * 0.4), 12.0 * (1.0 - ease * 0.4), shadow_a);
+        let primary = anim.artwork_url.as_deref();
+        let fallback = anim.fallback_artwork_url.as_deref();
+        if let Some(u) = primary.filter(|s| !s.is_empty()) {
+            self.request_artwork(r, u, true);
+        } else if let Some(fb) = fallback.filter(|s| !s.is_empty()) {
+            self.request_artwork(r, fb, false);
+        }
+        let drew = r.draw_rounded_artwork_with_underlay(primary, fallback, true, cur_r, cur_rad, 1.0);
+        if !drew {
+            r.fill_rounded_rect(cur_r, cur_rad, Theme::BG_ELEVATED);
+            r.draw_icon(
+                if anim.is_artist {
+                    SfIcon::PersonSquare
+                } else {
+                    SfIcon::Albums
+                },
+                cur_r.inset(cur_r.w * 0.32, cur_r.h * 0.32),
+                Theme::TEXT_MUTED,
+            );
+        }
+        r.stroke_rounded_rect(
+            cur_r,
+            cur_rad,
+            Color::rgba(255, 255, 255, 0.18 * (1.0 - ease * 0.45)),
+            1.0,
+        );
+    }
+
+    /// Resolves the trigger button's LIVE absolute window coordinates for context menu open/close
+    /// animations so closing ALWAYS returns to where the trigger button is RIGHT NOW (e.g. after
+    /// Lyrics view auto-expands from centered layout to split layout, scrolling a track/playlist
+    /// list, or resizing the window).
+    pub(crate) fn resolve_live_context_menu_anchor(&self, cm: &ContextMenuState) -> RectF {
+        match &cm.target {
+            ContextMenuTarget::NowPlaying => {
+                if cm.from_lyrics
+                    && self.lyrics_view.last_draw_dots_btn_rect.w > 4.0
+                    && self.lyrics_view.last_draw_dots_btn_rect.h > 4.0
+                {
+                    return self.lyrics_view.last_draw_dots_btn_rect;
+                }
+            }
+            ContextMenuTarget::Container { id, .. } => {
+                if let Some((ref det_id, rect)) = self.last_detail_dots_btn_rect {
+                    if det_id == id && rect.w > 4.0 && rect.h > 4.0 {
+                        return rect;
+                    }
+                }
+            }
+            ContextMenuTarget::Track(_) | ContextMenuTarget::PlaylistCard { .. } => {
+                if let Some(rect) = self.live_ctx_anchor_this_frame {
+                    if rect.w > 4.0 && rect.h > 4.0 {
+                        return rect;
+                    }
+                }
+            }
+        }
+        cm.anchor
+    }
+
+    #[inline]
+    fn maybe_record_live_track_ctx_anchor(&mut self, tr: &AgentTrackInput, dots_rect: RectF) {
+        let active_cm = self.context_menu.as_ref().or(self.closing_context_menu.as_ref());
+        if let Some(cm) = active_cm {
+            if let ContextMenuTarget::Track(ref target_tr) = cm.target {
+                let tr_eff = tr.effective_adam_id_str();
+                let tgt_eff = target_tr.effective_adam_id_str();
+                let matched = (!tr_eff.is_empty() && tr_eff == tgt_eff)
+                    || (!tr.id.is_empty() && tr.id == target_tr.id)
+                    || (tr.name == target_tr.name && tr.artist_name == target_tr.artist_name);
+                if matched {
+                    self.live_ctx_anchor_this_frame = Some(dots_rect);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_record_live_playlist_ctx_anchor(&mut self, card_id: &str, dots_rect: RectF) {
+        if card_id.is_empty() {
+            return;
+        }
+        let active_cm = self.context_menu.as_ref().or(self.closing_context_menu.as_ref());
+        if let Some(cm) = active_cm {
+            if let ContextMenuTarget::PlaylistCard { ref card, .. } = cm.target {
+                if card.id == card_id {
+                    self.live_ctx_anchor_this_frame = Some(dots_rect);
+                }
+            }
+        }
+    }
+
     // ========================================================================
     // iPadOS Apple Music Left Sidebar (`media_1794844113582_e39fc57c.jpg`)
     // ========================================================================
-    fn draw_ipad_sidebar(&mut self, r: &mut D2DRenderer, sb: RectF, allow_live_glass: bool) {
+    fn draw_ipad_sidebar(
+        &mut self,
+        r: &mut D2DRenderer,
+        sb: RectF,
+        allow_live_glass: bool,
+        skip_backdrop: bool,
+    ) {
         self.last_sidebar_eq_rect = None;
         let is_floating = self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
         if !self.glass_off() && allow_live_glass && is_floating {
-            // Narrow-window floating sidebar drawer refracts live album covers underneath!
-            r.draw_liquid_glass(
+            // Narrow-window floating sidebar drawer refracts live album covers underneath with unified clear glass!
+            let sb_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
+            let sb_alpha = smoothstep(0.0, 0.25, sb_t);
+            let sb_blur_boost = (1.0 - sb_t).powf(1.5) * 6.0;
+            r.draw_liquid_glass_ex(
                 sb,
                 16.0,
                 24.0,
-                Color::rgba(22, 22, 28, 0.42),
+                Theme::GLASS_REGULAR_FILL,
                 Theme::GLASS_RIM_LIGHT,
+                sb_alpha,
+                sb_alpha,
+                sb_blur_boost,
                 false,
             );
         } else if !self.glass_off() {
-            // Docked macOS Tahoe / iPadOS 26 tinted translucent glass sidebar with soft ambient artwork hue
-            r.fill_rect(sb, Theme::SIDEBAR_GLASS);
-            r.push_clip(sb);
-            let p0 = self.lyrics_view.smooth_palette[0];
-            let p1 = self.lyrics_view.smooth_palette[1];
-            r.fill_radial_glow(
-                sb.x + sb.w * 0.20,
-                sb.y + sb.h * 0.14,
-                sb.w * 1.15,
-                sb.h * 0.38,
-                p0.with_alpha(0.14),
-                p0.with_alpha(0.0),
-            );
-            r.fill_radial_glow(
-                sb.x + sb.w * 0.85,
-                sb.y + sb.h * 0.82,
-                sb.w * 1.10,
-                sb.h * 0.40,
-                p1.with_alpha(0.11),
-                p1.with_alpha(0.0),
-            );
-            r.fill_linear_gradient_rect(
-                RectF::new(sb.x, sb.y, sb.w, 84.0),
-                0.0,
-                sb.x,
-                sb.y,
-                sb.x,
-                sb.y + 84.0,
-                Color::rgba(255, 255, 255, 0.045),
-                Color::rgba(255, 255, 255, 0.0),
-            );
-            r.pop_clip();
+            if !skip_backdrop {
+                self.draw_docked_sidebar_backdrop_surface(r, sb);
+            } else if self.album_bg_expand.is_some() {
+                // Whisper-thin neutral glass sheen on top of the full-window album color wave
+                // so the wave flows seamlessly across 0..win_w with zero sidebar cutoff!
+                let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                if expand_t > 0.01 {
+                    r.fill_rect(sb, Color::rgba(255, 255, 255, 0.025 * expand_t));
+                }
+            }
             r.draw_line(
                 sb.right() - 0.5,
                 sb.y,
                 sb.right() - 0.5,
                 sb.bottom(),
-                Color::rgba(255, 255, 255, 0.13),
+                Color::rgba(255, 255, 255, 0.12),
                 1.0,
             );
         } else {
-            r.fill_rect(sb, Theme::SIDEBAR_OPAQUE);
+            if !skip_backdrop {
+                r.fill_rect(sb, Theme::SIDEBAR_OPAQUE);
+            }
             r.draw_line(sb.right(), sb.y, sb.right(), sb.bottom(), Theme::SEPARATOR, 1.0);
         }
         self.hit_regions.push(HitRegion {
@@ -25575,6 +29702,7 @@ impl AppUi {
                 ("lib_albums", "专辑", SfIcon::Albums, PageRoute::LibAlbums),
                 ("lib_songs", "歌曲", SfIcon::MusicNote, PageRoute::LibSongs),
                 ("lib_foryou", foryou_lbl, SfIcon::PersonSquare, PageRoute::LibForYou),
+                ("lib_local", "本地音乐", SfIcon::Folder, PageRoute::LocalMusic),
                 ("lib_dl", "已下载", SfIcon::DownloadCircle, PageRoute::LibDownloads),
             ];
             let mut full_lib_h = 0.0f32;
@@ -25772,12 +29900,20 @@ impl AppUi {
 
                         let pl_pending = self.settings.playback_backend.is_apple_music()
                             && self.pending_sync_count_for_playlist(&pl.id) > 0;
+                        let show_sb_dots = pl_t > 0.55 && hov_t > 0.08;
+                        let right_reserve = if show_sb_dots && pl_pending {
+                            76.0
+                        } else if show_sb_dots || pl_pending {
+                            64.0
+                        } else {
+                            46.0
+                        };
                         r.draw_text(
                             &pl.title,
                             RectF::new(
                                 row.x + 40.0,
                                 row.y,
-                                row.w - if pl_pending { 60.0 } else { 46.0 },
+                                (row.w - right_reserve).max(40.0),
                                 row.h,
                             ),
                             13.8,
@@ -25788,7 +29924,11 @@ impl AppUi {
                             false,
                         );
                         if pl_pending {
-                            let dot_x = row.right() - 12.0;
+                            let dot_x = if show_sb_dots {
+                                row.right() - 34.0
+                            } else {
+                                row.right() - 12.0
+                            };
                             let dot_y = row.center_y();
                             r.fill_circle(
                                 dot_x,
@@ -25803,6 +29943,27 @@ impl AppUi {
                                 Theme::ACCENT_RED.with_alpha(row_alpha),
                             );
                         }
+                        let sb_dots_r = RectF::new(row.right() - 26.0, row.y + 6.0, 24.0, 24.0);
+                        self.maybe_record_live_playlist_ctx_anchor(&pl.id, sb_dots_r);
+                        if show_sb_dots {
+                            let d_hov = sb_dots_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            if d_hov {
+                                r.fill_rounded_rect(
+                                    sb_dots_r,
+                                    12.0,
+                                    Color::rgba(255, 255, 255, 0.14 * row_alpha),
+                                );
+                            }
+                            r.draw_icon(
+                                SfIcon::MoreDots,
+                                sb_dots_r.inset(4.5, 4.5),
+                                if d_hov {
+                                    Theme::TEXT_PRIMARY.with_alpha(row_alpha)
+                                } else {
+                                    Theme::TEXT_SECONDARY.with_alpha(hov_t * row_alpha)
+                                },
+                            );
+                        }
                         if pl_t > 0.55 {
                             if let Some(clipped) = intersect_rect(row, active_clip) {
                                 self.hit_regions.push(HitRegion {
@@ -25813,6 +29974,17 @@ impl AppUi {
                                         title_hint: pl.title.clone(),
                                     }),
                                 });
+                            }
+                            if show_sb_dots {
+                                if let Some(d_clip) = intersect_rect(sb_dots_r, active_clip) {
+                                    self.hit_regions.push(HitRegion {
+                                        rect: d_clip,
+                                        action: UiAction::OpenPlaylistCardContextMenu {
+                                            card: pl.clone(),
+                                            anchor: sb_dots_r,
+                                        },
+                                    });
+                                }
                             }
                         }
                     }
@@ -26128,6 +30300,14 @@ impl AppUi {
                 | PageRoute::LibPlaylists => {
                     self.fetch_library_route(&target_route);
                 }
+                PageRoute::LocalMusic => {
+                    if self.local_songs.is_empty()
+                        && !self.settings.local_sources.is_empty()
+                        && !self.local_scanning
+                    {
+                        self.scan_local_library(false);
+                    }
+                }
                 PageRoute::ContainerDetail {
                     kind,
                     id,
@@ -26221,6 +30401,7 @@ impl AppUi {
                 _ => "专属推荐".to_string(),
             },
             PageRoute::LibDownloads => "已下载".to_string(),
+            PageRoute::LocalMusic => "本地音乐".to_string(),
             PageRoute::LibPlaylists => "播放列表".to_string(),
             PageRoute::ContainerDetail { id, title_hint, .. } => {
                 if let Some(ref d) = self.detail_data {
@@ -26593,6 +30774,7 @@ impl AppUi {
                 ("lib_albums", "专辑", SfIcon::Albums, PageRoute::LibAlbums),
                 ("lib_songs", "歌曲", SfIcon::MusicNote, PageRoute::LibSongs),
                 ("lib_foryou", foryou_lbl, SfIcon::PersonSquare, PageRoute::LibForYou),
+                ("lib_local", "本地音乐", SfIcon::Folder, PageRoute::LocalMusic),
                 ("lib_dl", "已下载", SfIcon::DownloadCircle, PageRoute::LibDownloads),
             ];
             let full_h = (lib_items.len() as f32) * 33.0;
@@ -27233,6 +31415,57 @@ impl AppUi {
                 }
                 (total as f32) * row_stride + 12.0
             }
+            PageRoute::LocalMusic => {
+                let origin_y = clip.y + 6.0;
+                let y0 = origin_y - self.minimal_scroll_y;
+                let songs = self.filtered_local_songs();
+                let row_stride = 40.0f32;
+                let total = songs.len();
+                if total == 0 {
+                    let empty_lbl = if self.local_scanning {
+                        "正在扫描本地音乐..."
+                    } else {
+                        "暂无本地音乐"
+                    };
+                    r.draw_text(
+                        empty_lbl,
+                        RectF::new(14.0, clip.y + 24.0, clip.w - 28.0, 26.0),
+                        12.2,
+                        400,
+                        Theme::TEXT_MUTED,
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    return 64.0;
+                }
+                let first_vis = (((clip.y - y0) / row_stride).floor().max(0.0) as usize).min(total);
+                let last_vis =
+                    ((((clip.bottom() - y0) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
+                let cur_title = self.smtc.title.clone();
+                for idx in first_vis..last_vis {
+                    let tr = &songs[idx];
+                    let ry = y0 + (idx as f32) * row_stride;
+                    let is_act = !cur_title.is_empty() && tr.name == cur_title;
+                    let rk = format!("lm_{idx}_{}", tr.id);
+                    let _ = self.draw_minimal_media_row(
+                        r,
+                        clip,
+                        ry,
+                        &rk,
+                        &tr.name,
+                        &tr.artist_name,
+                        tr.artwork_url.as_deref(),
+                        is_act,
+                        false,
+                        UiAction::PlayTrackList {
+                            source: TrackListSource::LocalMusicSongs,
+                            index: idx,
+                        },
+                    );
+                }
+                (total as f32) * row_stride + 12.0
+            }
             _ => {
                 let key = match route {
                     PageRoute::LibRecent => "recent",
@@ -27414,18 +31647,19 @@ impl AppUi {
             action: UiAction::ExitMinimalModeAndOpenLyrics,
         });
 
-        // Sleek bottom progress hairline with click-to-seek
+        // Sleek bottom progress hairline with unified loading shimmer & zero-flicker smooth fill
         let pb = RectF::new(bar.x + 12.0, bar.bottom() - 5.5, (bar.w - 24.0).max(20.0), 2.5);
-        r.fill_rounded_rect(pb, 1.25, Color::rgba(255, 255, 255, 0.14));
-        if self.smtc.duration_sec > 0.5 {
+        r.fill_rounded_rect(pb, 1.25, crate::lyrics_view::PROGRESS_TRACK_BG_COLOR);
+        if self.playback_loading {
+            let (seg_r, seg_a) = crate::lyrics_view::eval_loading_progress_segment(
+                pb,
+                self.spinner_phase,
+                self.settings.reduce_motion,
+            );
+            r.fill_rounded_rect(seg_r, pb.h * 0.5, Color::rgba(255, 255, 255, seg_a));
+        } else if self.smtc.duration_sec > 0.5 {
             let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
-            if frac > 0.002 {
-                r.fill_rounded_rect(
-                    RectF::new(pb.x, pb.y, (pb.w * frac).max(3.0), pb.h),
-                    1.25,
-                    Theme::ACCENT_RED,
-                );
-            }
+            crate::lyrics_view::draw_smooth_progress_fill(r, pb, frac, Theme::ACCENT_RED);
             let seek_hit = RectF::new(pb.x, pb.y - 5.0, pb.w, 11.0);
             if seek_hit.contains(self.mouse_pos.0, self.mouse_pos.1) {
                 let ratio = ((self.mouse_pos.0 - pb.x) / pb.w).clamp(0.0, 1.0) as f64;
@@ -27712,6 +31946,7 @@ impl AppUi {
         let min_mode_r = RectF::new(more_r.x - 8.0 - bh, ty, bh, bh);
         if let Some((lt_active, _)) = self.build_listen_together_pill_info() {
             let lt_r = RectF::new(min_mode_r.x - 8.0 - bh, ty, bh, bh);
+            self.lt_btn_anchor = lt_r;
             let lt_hov = lt_r.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_floating_button(
                 lt_r,
@@ -27850,30 +32085,33 @@ impl AppUi {
         let mut cx = pill.x + 26.0;
         let shuf_r = RectF::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
         let shuf_hov = shuf_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if shuf_hov || self.shuffle_on {
+        if shuf_hov {
             r.draw_liquid_glass_button(
                 shuf_r,
                 14.0,
-                if self.shuffle_on {
-                    GlassBtnVariant::Tinted(Theme::ACCENT_RED)
-                } else {
-                    GlassBtnVariant::Subtle
-                },
-                shuf_hov,
+                GlassBtnVariant::Subtle,
+                true,
                 self.mouse_down,
                 self.mouse_pos,
                 self.glass_off(),
             );
         }
-        r.draw_icon(
-            SfIcon::Shuffle,
-            shuf_r.inset(6.5, 6.5),
-            if self.shuffle_on || shuf_hov {
-                Theme::TEXT_PRIMARY
-            } else {
-                Theme::TEXT_SECONDARY
-            },
-        );
+        let shuf_col = if self.shuffle_on {
+            Color::rgb(255, 255, 255)
+        } else if shuf_hov {
+            Color::rgba(255, 255, 255, 0.88)
+        } else {
+            Color::rgba(255, 255, 255, 0.58)
+        };
+        r.draw_icon(SfIcon::Shuffle, shuf_r.inset(5.5, 5.5), shuf_col);
+        if self.shuffle_on {
+            r.fill_circle(
+                shuf_r.center_x(),
+                shuf_r.bottom() + 2.0,
+                1.8,
+                Color::rgba(255, 255, 255, 0.94),
+            );
+        }
         self.hit_regions.push(HitRegion {
             rect: shuf_r,
             action: UiAction::ToggleShuffleMode,
@@ -27954,30 +32192,42 @@ impl AppUi {
 
         let rep_r = RectF::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
         let rep_hov = rep_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if rep_hov || self.repeat_on {
+        let rep_active = self.repeat_mode.is_active() || self.repeat_on;
+        if rep_hov {
             r.draw_liquid_glass_button(
                 rep_r,
                 14.0,
-                if self.repeat_on {
-                    GlassBtnVariant::Tinted(Theme::ACCENT_RED)
-                } else {
-                    GlassBtnVariant::Subtle
-                },
-                rep_hov,
+                GlassBtnVariant::Subtle,
+                true,
                 self.mouse_down,
                 self.mouse_pos,
                 self.glass_off(),
             );
         }
+        let rep_col = if rep_active {
+            Color::rgb(255, 255, 255)
+        } else if rep_hov {
+            Color::rgba(255, 255, 255, 0.88)
+        } else {
+            Color::rgba(255, 255, 255, 0.58)
+        };
         r.draw_icon(
-            SfIcon::Repeat,
-            rep_r.inset(6.5, 6.5),
-            if self.repeat_on || rep_hov {
-                Theme::TEXT_PRIMARY
+            if self.repeat_mode.is_one() {
+                SfIcon::RepeatOne
             } else {
-                Theme::TEXT_SECONDARY
+                SfIcon::Repeat
             },
+            rep_r.inset(5.5, 5.5),
+            rep_col,
         );
+        if rep_active {
+            r.fill_circle(
+                rep_r.center_x(),
+                rep_r.bottom() + 2.0,
+                1.8,
+                Color::rgba(255, 255, 255, 0.94),
+            );
+        }
         self.hit_regions.push(HitRegion {
             rect: rep_r,
             action: UiAction::ToggleRepeatMode,
@@ -28102,25 +32352,22 @@ impl AppUi {
         );
         if pb.w > 40.0 {
             if self.playback_loading {
-                r.fill_rounded_rect(pb, 1.5, Color::rgba(255, 255, 255, 0.16));
-                let sweep = ((self.spinner_phase * 0.95).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                let seg_w = (pb.w * 0.28).max(28.0);
-                let seg_x = pb.x + (pb.w - seg_w) * sweep;
-                r.fill_rounded_rect(
-                    RectF::new(seg_x, pb.y, seg_w, pb.h),
-                    1.5,
-                    Color::rgba(255, 255, 255, 0.90),
+                r.fill_rounded_rect(pb, 1.5, crate::lyrics_view::PROGRESS_TRACK_BG_COLOR);
+                let (seg_r, seg_a) = crate::lyrics_view::eval_loading_progress_segment(
+                    pb,
+                    self.spinner_phase,
+                    self.settings.reduce_motion,
                 );
+                r.fill_rounded_rect(seg_r, pb.h * 0.5, Color::rgba(255, 255, 255, seg_a));
             } else if self.smtc.duration_sec > 0.5 {
-                r.fill_rounded_rect(pb, 1.5, Color::rgba(255, 255, 255, 0.14));
+                r.fill_rounded_rect(pb, 1.5, crate::lyrics_view::PROGRESS_TRACK_BG_COLOR);
                 let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
-                if frac > 0.002 {
-                    r.fill_rounded_rect(
-                        RectF::new(pb.x, pb.y, (pb.w * frac).max(3.0), pb.h),
-                        1.5,
-                        Color::rgba(255, 255, 255, 0.82),
-                    );
-                }
+                crate::lyrics_view::draw_smooth_progress_fill(
+                    r,
+                    pb,
+                    frac,
+                    Color::rgba(255, 255, 255, 0.86),
+                );
                 let seek_hit = RectF::new(pb.x, pill.bottom() - 13.0, pb.w, 13.0);
                 self.hit_regions.push(HitRegion {
                     rect: seek_hit,
@@ -28171,6 +32418,11 @@ impl AppUi {
         {
             let bx = right_cluster_start + (i as f32) * 36.0;
             let br = RectF::new(bx, cy - 16.0, 32.0, 32.0);
+            if i == 0 {
+                self.more_popover_anchor = br;
+            } else if i == 2 {
+                self.queue_popover_anchor = br;
+            }
             let bhov = br.contains(self.mouse_pos.0, self.mouse_pos.1);
             if active || bhov {
                 r.draw_liquid_glass_button(
@@ -28198,22 +32450,30 @@ impl AppUi {
     // ========================================================================
     // Content Layer Router (Home, Browse, Radio, Detail, Search, Library, Visualizer, Settings)
     // ========================================================================
-    fn draw_main_content_layer(&mut self, r: &mut D2DRenderer, area: RectF) {
+    fn draw_main_content_layer(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        win_rect: RectF,
+        pre_drew_custom_bg: bool,
+    ) {
         self.last_visible_playing_row_rect = None;
         self.last_detail_hero_rect = None;
+        self.last_detail_dots_btn_rect = None;
+        self.local_filter_rect = RectF::default();
         // Nonlinear quintic ease-out page transition (`1 - (1 - t)^4`) across ALL routes!
-        // When a Hero Cover Launch zoom animation is flying into `ContainerDetail`, keep `art_rect`
-        // stationary and let `draw_container_detail_page` fade the detail page in behind the flying cover!
+        // Keep `art_rect` / destination cards rock-steady during Hero Cover Launch or Cover Return flights!
         let has_hero_launch = self.cover_launch_anim.is_some()
             && matches!(self.route, PageRoute::ContainerDetail { .. });
+        let has_hero_return = self.cover_return_anim.is_some();
         let trans_t = self.route_trans.clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - trans_t).powi(4);
-        let trans_dy = if self.settings.reduce_motion || has_hero_launch {
+        let trans_dy = if self.settings.reduce_motion || has_hero_launch || has_hero_return {
             0.0
         } else {
             (1.0 - ease) * 18.0 * self.route_trans_dir
         };
-        let trans_alpha = if has_hero_launch {
+        let trans_alpha = if has_hero_launch || has_hero_return {
             1.0
         } else {
             (0.20 + 0.80 * ease).clamp(0.0, 1.0)
@@ -28262,9 +32522,32 @@ impl AppUi {
         }
 
         r.push_clip(area);
-        if self.route == PageRoute::Settings {
-            // Pure dark iPadOS Settings canvas (`#08080A`) — crisp high-contrast flat backdrop!
+        let custom_bg_cfg = self.custom_bg_config();
+        let drew_custom_bg = if pre_drew_custom_bg {
+            true
+        } else if custom_bg_cfg.is_active() {
+            r.draw_custom_background(area, &custom_bg_cfg, self.settings.reduce_motion)
+        } else {
+            false
+        };
+        if !drew_custom_bg && self.route == PageRoute::Settings {
+            // Crisp dark iPadOS obsidian canvas (`#08080A`) when custom background is Default
             r.fill_rect(area, Color::rgb(8, 8, 10));
+        }
+
+        // Compute expanding rounded-sheet clip aligned 1:1 with the full-window `win_rect` velvet backdrop!
+        let mut album_sheet_clip_opt: Option<(RectF, f32)> = None;
+        if let Some(ref ab) = self.album_bg_expand {
+            if !ab.is_closing && matches!(self.route, PageRoute::ContainerDetail { .. }) {
+                let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                if !self.settings.reduce_motion && expand_t < 0.992 {
+                    album_sheet_clip_opt = Some(D2DRenderer::compute_album_expand_sheet_rect(
+                        win_rect,
+                        ab.origin_rect,
+                        expand_t,
+                    ));
+                }
+            }
         }
         let pad_x = 32.0;
         let start_y = 62.0 - self.scroll_y + trans_dy;
@@ -28404,11 +32687,23 @@ impl AppUi {
                 }
             }
             PageRoute::ContainerDetail { .. } => {
-                self.draw_container_detail_page(r, x0, start_y, inner_w)
+                // Clip ALL detail header/title/tracklist strictly inside the expanding rounded
+                // velvet sheet during the open zoom transition so ZERO text or thumbs bleed onto black!
+                let pushed_sheet_clip = if let Some((sr, srad)) = album_sheet_clip_opt {
+                    r.push_rounded_clip(sr, srad)
+                } else {
+                    false
+                };
+                let out_y = self.draw_container_detail_page(r, x0, start_y, inner_w);
+                if pushed_sheet_clip {
+                    r.pop_layer();
+                }
+                out_y
             }
             PageRoute::Search => self.draw_search_page(r, x0, start_y, inner_w),
             PageRoute::LibSongs => self.draw_library_songs_page(r, x0, start_y, inner_w),
             PageRoute::LibDownloads => self.draw_downloads_page(r, x0, start_y, inner_w),
+            PageRoute::LocalMusic => self.draw_local_music_page(r, x0, start_y, inner_w),
             PageRoute::LibRecent => self.draw_recent_history_page(r, x0, start_y, inner_w),
             PageRoute::LibAlbums => {
                 let c = self.lib_cards.remove("albums").unwrap_or_default();
@@ -28652,15 +32947,19 @@ impl AppUi {
             let cy = center_y + (abs_rel.min(1.0) * 8.0);
             let rect = RectF::new(cx - sleeve_sz * 0.5, cy - sleeve_sz * 0.5, sleeve_sz, sleeve_sz);
             let item = &albums[idx as usize];
-            r.draw_cover_flow_sleeve(
-                item.artwork_url.as_deref(),
-                rect,
-                tilt_skew,
-                sx,
-                dim_a,
-                refl_a,
-                is_center,
-            );
+            let hide_for_return = idx == center_idx
+                && self.track_cover_return_card_slot(&item.id, rect, 12.0);
+            if !hide_for_return {
+                r.draw_cover_flow_sleeve(
+                    item.artwork_url.as_deref(),
+                    rect,
+                    tilt_skew,
+                    sx,
+                    dim_a,
+                    refl_a,
+                    is_center,
+                );
+            }
 
             let vis_w = sleeve_sz * sx;
             let hit_r = RectF::new(cx - vis_w * 0.5, rect.y, vis_w, sleeve_sz);
@@ -28798,14 +33097,43 @@ impl AppUi {
                     .as_ref()
                     .is_some_and(|d| is_artist_media_kind(&d.kind)));
         let pending_rad = if is_route_artist { art_sz * 0.5 } else { 14.0 };
+        self.last_detail_hero_radius = pending_rad;
+        self.last_detail_hero_id = route_id.clone();
+        self.last_detail_hero_kind = route_kind.clone();
+        self.last_detail_hero_is_artist = is_route_artist;
+        self.last_detail_hero_artwork = self
+            .detail_data
+            .as_ref()
+            .filter(|d| d.id == route_id)
+            .and_then(|d| d.artwork_url.clone())
+            .or_else(|| {
+                (self.pending_detail_id == route_id)
+                    .then(|| self.pending_detail_artwork.clone())
+                    .flatten()
+            });
+        self.last_detail_hero_fallback_artwork = (self.pending_detail_id == route_id)
+            .then(|| self.pending_detail_artwork.clone())
+            .flatten();
         let mut launch_anim_frame: Option<(RectF, f32, Option<String>, f32)> = None;
         if let Some(anim) = self.cover_launch_anim.clone() {
             if anim.target_id == route_id && !self.settings.reduce_motion {
-                let raw_t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_sec).clamp(0.0, 1.0);
-                if raw_t >= 0.998 {
+                // Lock cover launch directly to `album_bg_expand_spring` so the flying cover
+                // and expanding velvet color sheet ALWAYS move as one unified physical object!
+                let linked_ab = self
+                    .album_bg_expand
+                    .as_ref()
+                    .is_some_and(|ab| ab.target_id == route_id && !ab.is_closing);
+                let (done, ease) = if linked_ab {
+                    let et = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                    (et >= 0.992, et)
+                } else {
+                    let raw_t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_sec)
+                        .clamp(0.0, 1.0);
+                    (raw_t >= 0.998, 1.0 - (1.0 - raw_t).powi(4))
+                };
+                if done {
                     self.cover_launch_anim = None;
                 } else {
-                    let ease = 1.0 - (1.0 - raw_t).powi(4);
                     let cur_r = RectF::new(
                         anim.from_rect.x + (art_rect.x - anim.from_rect.x) * ease,
                         anim.from_rect.y + (art_rect.y - anim.from_rect.y) * ease,
@@ -28814,8 +33142,11 @@ impl AppUi {
                     );
                     let cur_rad =
                         compute_cover_launch_radius(anim.from_radius, art_sz, is_route_artist, ease);
-                    let behind_a = ((raw_t - 0.10) / 0.90).clamp(0.0, 1.0);
-                    let behind_smooth = behind_a * behind_a * (3.0 - 2.0 * behind_a);
+                    let behind_smooth = if anim.shown_loading_skeleton {
+                        1.0
+                    } else {
+                        0.62 + 0.38 * smoothstep(0.0, 0.88, ease)
+                    };
                     launch_anim_frame = Some((cur_r, cur_rad, anim.artwork_url, behind_smooth));
                 }
             } else {
@@ -28827,34 +33158,16 @@ impl AppUi {
                                  r: &mut D2DRenderer,
                                  cur_r: RectF,
                                  cur_rad: f32,
-                                 art_opt: Option<&str>| {
-            let (shadow_r, shadow_rad) = if is_route_artist {
-                let sw = (cur_r.w - 10.0).max(1.0);
-                let sh = (cur_r.h - 10.0).max(1.0);
-                (
-                    RectF::new(cur_r.x + 5.0, cur_r.y + 8.0, sw, sh),
-                    cur_rad.min(sw.min(sh) * 0.5),
-                )
-            } else {
-                (
-                    RectF::new(
-                        cur_r.x + 5.0,
-                        cur_r.y + 10.0,
-                        (cur_r.w - 10.0).max(1.0),
-                        cur_r.h,
-                    ),
-                    cur_rad,
-                )
-            };
-            r.fill_rounded_rect(shadow_r, shadow_rad, Color::rgba(0, 0, 0, 0.48));
-            let mut drew_fly = false;
-            if let Some(u) = art_opt {
-                if !u.is_empty() {
-                    this.request_artwork(r, u, true);
-                    drew_fly = r.draw_rounded_artwork(u, true, cur_r, cur_rad, 1.0)
-                        || r.draw_rounded_artwork(u, false, cur_r, cur_rad, 1.0);
-                }
+                                 primary: Option<&str>,
+                                 fallback: Option<&str>| {
+            r.draw_soft_cover_shadow(cur_r, cur_rad, 8.0, 12.0, 0.18);
+            if let Some(u) = primary.filter(|s| !s.is_empty()) {
+                this.request_artwork(r, u, true);
+            } else if let Some(fb) = fallback.filter(|s| !s.is_empty()) {
+                this.request_artwork(r, fb, false);
             }
+            let drew_fly =
+                r.draw_rounded_artwork_with_underlay(primary, fallback, true, cur_r, cur_rad, 1.0);
             if !drew_fly {
                 r.fill_rounded_rect(cur_r, cur_rad, Theme::BG_ELEVATED);
                 r.draw_icon(
@@ -28873,6 +33186,9 @@ impl AppUi {
         let motion_on = self.settings.motion_artwork_enabled && !self.settings.reduce_motion;
 
         if self.detail_loading {
+            if let Some(ref mut anim) = self.cover_launch_anim {
+                anim.shown_loading_skeleton = true;
+            }
             let rx = art_rect.right() + 28.0;
             let rw = (x0 + w - rx).max(140.0);
             let pending_title = if !self.pending_detail_title.is_empty() && self.pending_detail_id == route_id {
@@ -28900,6 +33216,7 @@ impl AppUi {
                     cur_r,
                     cur_rad,
                     fly_art.as_deref().or(pending_art.as_deref()),
+                    pending_art.as_deref(),
                 );
             } else {
                 let mf = if motion_on && !is_route_artist {
@@ -28912,25 +33229,16 @@ impl AppUi {
                 if let (Some(u), Some(ref frame)) = (pending_vid.as_deref(), mf) {
                     let smooth_a = self.advance_detail_motion_crossfade(u);
                     if smooth_a < 0.995 {
-                        draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref());
+                        draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref(), None);
                     } else {
-                        let (shadow_r, shadow_rad) = if is_route_artist {
-                            let s = (art_sz - 10.0).max(1.0);
-                            (RectF::new(art_rect.x + 5.0, art_rect.y + 8.0, s, s), s * 0.5)
-                        } else {
-                            (
-                                RectF::new(art_rect.x + 4.0, art_rect.y + 8.0, art_sz - 8.0, art_sz),
-                                pending_rad,
-                            )
-                        };
-                        r.fill_rounded_rect(shadow_r, shadow_rad, Color::rgba(0, 0, 0, 0.45));
+                        r.draw_soft_cover_shadow(art_rect, pending_rad, 8.0, 12.0, 0.18);
                     }
                     if smooth_a > 0.005 {
                         let _ = r.draw_motion_artwork(frame, art_rect, pending_rad, smooth_a);
                         r.stroke_rounded_rect(art_rect, pending_rad, Color::rgba(255, 255, 255, 0.14), 1.0);
                     }
                 } else {
-                    draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref());
+                    draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref(), None);
                 }
             }
 
@@ -28997,7 +33305,7 @@ impl AppUi {
                 false,
             );
             if let Some((cur_r, cur_rad, ref fly_art, _)) = launch_anim_frame {
-                draw_flying_cover(self, r, cur_r, cur_rad, fly_art.as_deref());
+                draw_flying_cover(self, r, cur_r, cur_rad, fly_art.as_deref(), None);
             }
             return y + art_sz + 80.0;
         };
@@ -29009,24 +33317,20 @@ impl AppUi {
         let pushed_behind = if is_launching && behind_alpha < 0.995 {
             r.push_opacity_layer(
                 RectF::new(x0 - 16.0, y - 16.0, w + 32.0, (r.logical_height() - y + 64.0).max(400.0)),
-                behind_alpha.max(0.02),
+                behind_alpha.clamp(0.62, 1.0),
             )
         } else {
             false
         };
+        let fallback_pending_art = if self.pending_detail_id == detail.id {
+            self.pending_detail_artwork.clone()
+        } else {
+            None
+        };
 
         // Hero Artwork Slot (supports animated editorialVideo motion covers on Albums & Playlists!)
         if !is_launching {
-            let (shadow_r, shadow_rad) = if is_artist {
-                let s = (art_sz - 10.0).max(1.0);
-                (RectF::new(art_rect.x + 5.0, art_rect.y + 8.0, s, s), s * 0.5)
-            } else {
-                (
-                    RectF::new(art_rect.x + 4.0, art_rect.y + 8.0, art_sz - 8.0, art_sz),
-                    hero_rad,
-                )
-            };
-            r.fill_rounded_rect(shadow_r, shadow_rad, Color::rgba(0, 0, 0, 0.45));
+            r.draw_soft_cover_shadow(art_rect, hero_rad, 8.0, 12.0, 0.18);
 
             let detail_mf = if motion_on && !is_artist {
                 detail
@@ -29040,23 +33344,36 @@ impl AppUi {
                 (Some(u), Some(_)) => self.advance_detail_motion_crossfade(u),
                 _ => 0.0,
             };
-            let mut drew_hero = false;
             if let Some(ref u) = detail.artwork_url {
                 self.request_artwork(r, u, true);
-                if detail_fade_a < 0.995 {
-                    drew_hero = r.draw_rounded_artwork(u, true, art_rect, hero_rad, 1.0)
-                        || r.draw_rounded_artwork(u, false, art_rect, hero_rad, 1.0);
-                }
+            } else if let Some(ref fb) = fallback_pending_art {
+                self.request_artwork(r, fb, false);
             }
+            let mut drew_hero = if detail_fade_a < 0.995 {
+                r.draw_rounded_artwork_with_underlay(
+                    detail.artwork_url.as_deref(),
+                    fallback_pending_art.as_deref(),
+                    true,
+                    art_rect,
+                    hero_rad,
+                    1.0,
+                )
+            } else {
+                false
+            };
             if let Some(ref mf) = detail_mf {
                 if detail_fade_a > 0.005 {
                     if r.draw_motion_artwork(mf, art_rect, hero_rad, detail_fade_a) {
                         drew_hero = true;
                     } else if !drew_hero {
-                        if let Some(ref u) = detail.artwork_url {
-                            drew_hero = r.draw_rounded_artwork(u, true, art_rect, hero_rad, 1.0)
-                                || r.draw_rounded_artwork(u, false, art_rect, hero_rad, 1.0);
-                        }
+                        drew_hero = r.draw_rounded_artwork_with_underlay(
+                            detail.artwork_url.as_deref(),
+                            fallback_pending_art.as_deref(),
+                            true,
+                            art_rect,
+                            hero_rad,
+                            1.0,
+                        );
                     }
                 }
             }
@@ -29330,7 +33647,11 @@ impl AppUi {
         }
         let is_virtual_pl =
             detail.kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&detail.id);
-        if !detail.kind.starts_with("library-") && !is_virtual_pl && !is_artist {
+        if !detail.kind.starts_with("library-")
+            && !is_virtual_pl
+            && !is_artist
+            && detail.kind != bilibili_api::BILI_HIRES_KIND
+        {
             let add_btn = place_hero_btn(42.0, 10.0);
             let add_hov = allow_page_hov && add_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
@@ -29352,13 +33673,16 @@ impl AppUi {
             });
         }
 
-        let hybrid_tracks = if self.settings.playback_backend.is_apple_music()
+        let hybrid_arc_opt = if self.settings.playback_backend.is_apple_music()
             && (is_virtual_pl || self.pending_sync_count_for_playlist(&detail.id) > 0)
         {
-            am_import::merge_hybrid_tracks(&detail.tracks, &self.am_pending_sync, Some(&detail.id))
+            Some(self.detail_tracks_with_hybrid_arc_for(&detail))
         } else {
-            detail.tracks.clone()
+            None
         };
+        let hybrid_tracks: &[AgentTrackInput] = hybrid_arc_opt
+            .as_deref()
+            .unwrap_or(detail.tracks.as_slice());
         let pending_pl_cnt = if self.settings.playback_backend.is_apple_music() {
             self.pending_sync_count_for_playlist(&detail.id)
         } else {
@@ -29391,6 +33715,33 @@ impl AppUi {
             self.hit_regions.push(HitRegion {
                 rect: tr_btn,
                 action: UiAction::OpenPlaylistTransferModal,
+            });
+
+            // Universal Playlist JSON Export pill (`导出 JSON`)
+            let exp_btn = place_hero_btn(100.0, 10.0);
+            let exp_hov = allow_page_hov && exp_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.draw_liquid_glass_button(
+                exp_btn,
+                21.0,
+                GlassBtnVariant::Regular,
+                exp_hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+            r.draw_text(
+                "导出 JSON",
+                exp_btn,
+                13.2,
+                if exp_hov { 600 } else { 500 },
+                Theme::TEXT_PRIMARY,
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: exp_btn,
+                action: UiAction::ExportCurrentDetailJson,
             });
         }
 
@@ -29481,6 +33832,7 @@ impl AppUi {
 
         // Unified Detail Page `•••` Context Menu Button
         let more_btn = place_hero_btn(42.0, 0.0);
+        self.last_detail_dots_btn_rect = Some((detail.id.clone(), more_btn));
         let more_hov = allow_page_hov && more_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             more_btn,
@@ -29523,6 +33875,8 @@ impl AppUi {
             out_y += 28.0;
             let rel_heading = if detail.kind == "bili-up" {
                 "投稿合集与系列"
+            } else if detail.kind == bilibili_api::BILI_HIRES_KIND {
+                "更多 Hi-Res 分类"
             } else if is_artist {
                 "专辑与单曲"
             } else {
@@ -29683,11 +34037,14 @@ impl AppUi {
             r.pop_layer();
         }
         if let Some((cur_r, cur_rad, ref fly_art, _)) = launch_anim_frame {
-            let best_art = detail
-                .artwork_url
-                .as_deref()
-                .or(fly_art.as_deref());
-            draw_flying_cover(self, r, cur_r, cur_rad, best_art);
+            draw_flying_cover(
+                self,
+                r,
+                cur_r,
+                cur_rad,
+                detail.artwork_url.as_deref(),
+                fly_art.as_deref().or(fallback_pending_art.as_deref()),
+            );
         }
         self.detail_data = Some(detail);
         out_y
@@ -29865,6 +34222,47 @@ impl AppUi {
                     false,
                 );
                 title_right_limit = badge_r.x - 8.0;
+            }
+        } else if tr.id.starts_with("bili:")
+            || tr.kind.as_deref().is_some_and(|k| k.starts_with("bili-"))
+        {
+            if let Some(badge_lbl) = bilibili_api::bili_audio_badge_from_traits(&tr.audio_traits) {
+                let badge_w = (badge_lbl.chars().count() as f32 * 8.4 + 14.0).clamp(42.0, 74.0);
+                if title_right_limit - title_x > badge_w + 54.0 {
+                    let badge_r = RectF::new(
+                        title_right_limit - badge_w,
+                        ry + (row_h - 19.0) * 0.5,
+                        badge_w,
+                        19.0,
+                    );
+                    let (bg_col, fg_col) = match badge_lbl {
+                        "Hi-Res" => (
+                            Color::rgba(255, 214, 10, 0.18),
+                            Color::rgb(255, 214, 10),
+                        ),
+                        "FLAC" => (
+                            Color::rgba(48, 209, 192, 0.16),
+                            Color::rgb(64, 224, 208),
+                        ),
+                        _ => (
+                            Color::rgba(148, 178, 255, 0.18),
+                            Color::rgb(176, 198, 255),
+                        ),
+                    };
+                    r.fill_rounded_rect(badge_r, 6.0, bg_col);
+                    r.stroke_rounded_rect(badge_r, 6.0, fg_col.with_alpha(0.36), 0.75);
+                    r.draw_text(
+                        badge_lbl,
+                        badge_r,
+                        10.2,
+                        600,
+                        fg_col,
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    title_right_limit = badge_r.x - 8.0;
+                }
             }
         }
 
@@ -30063,6 +34461,7 @@ impl AppUi {
                             self.last_visible_playing_row_rect = Some(row);
                         }
                         let dots = RectF::new(x0 + w - 28.0, ry + 14.0, 28.0, 28.0);
+                        self.maybe_record_live_track_ctx_anchor(tr, dots);
                         let is_hov =
                             allow_page_hov && row.contains(self.mouse_pos.0, self.mouse_pos.1);
                         let dots_hov =
@@ -30167,6 +34566,7 @@ impl AppUi {
                     .is_some_and(|tid| !tid.is_empty() && (tid == eff_id || tid == tr.id));
             let is_hov = allow_page_hov && row.contains(self.mouse_pos.0, self.mouse_pos.1);
             let dots = RectF::new(x0 + w - 28.0, ry + 14.0, 28.0, 28.0);
+            self.maybe_record_live_track_ctx_anchor(tr, dots);
             let dots_hov = allow_page_hov && dots.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_key = fnv1a_hover_key(
                 match source {
@@ -30174,6 +34574,7 @@ impl AppUi {
                     TrackListSource::SearchSongs => "tr_srch",
                     TrackListSource::SearchLocalSongs => "tr_srch_loc",
                     TrackListSource::LibrarySongs => "tr_lib",
+                    TrackListSource::LocalMusicSongs => "tr_loc_music",
                     TrackListSource::DetailTracks => "tr_det",
                 },
                 if eff_id.is_empty() { &tr.name } else { eff_id },
@@ -30475,7 +34876,7 @@ impl AppUi {
                     }
                 }
                 y += 28.0;
-                if !sec.subtitle.is_empty() {
+                if !sec.subtitle.is_empty() && !self.settings.playback_backend.is_apple_music() {
                     r.draw_text(
                         &sec.subtitle,
                         RectF::new(x0, y, w, 18.0),
@@ -30563,16 +34964,23 @@ impl AppUi {
                             (Some(u), Some(_)) => self.advance_motion_crossfade(u),
                             _ => 0.0,
                         };
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, card_r, 16.0);
                         let mut drew = false;
-                        if fade_a < 0.995 && !art_u.is_empty() {
-                            drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
-                        }
-                        if let Some(ref mf) = pick_mf {
-                            if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
-                                    drew = true;
-                                } else if !drew && !art_u.is_empty() {
-                                    drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(card_r, 16.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                            drew = true;
+                        } else {
+                            if fade_a < 0.995 && !art_u.is_empty() {
+                                drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
+                            }
+                            if let Some(ref mf) = pick_mf {
+                                if fade_a > 0.005 {
+                                    if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
+                                        drew = true;
+                                    } else if !drew && !art_u.is_empty() {
+                                        drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -30808,10 +35216,16 @@ impl AppUi {
                                 false,
                             );
                         }
-                        let drew =
-                            !art_u.is_empty() && r.draw_rounded_artwork(art_u, true, art_r, 12.0, 1.0);
-                        if !drew {
-                            r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED);
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, art_r, 12.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                        } else {
+                            let drew = !art_u.is_empty()
+                                && r.draw_rounded_artwork(art_u, true, art_r, 12.0, 1.0);
+                            if !drew {
+                                r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED);
+                            }
                         }
                         r.stroke_rounded_rect(
                             art_r,
@@ -30960,16 +35374,23 @@ impl AppUi {
                             (Some(u), Some(_)) => self.advance_motion_crossfade(u),
                             _ => 0.0,
                         };
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, card_r, 14.0);
                         let mut drew = false;
-                        if fade_a < 0.995 && !art_u.is_empty() {
-                            drew = r.draw_rounded_artwork(art_u, true, card_r, 14.0, 1.0);
-                        }
-                        if let Some(ref mf) = hero_mf {
-                            if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, card_r, 14.0, fade_a) {
-                                    drew = true;
-                                } else if !drew && !art_u.is_empty() {
-                                    drew = r.draw_rounded_artwork(art_u, true, card_r, 14.0, 1.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(card_r, 14.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                            drew = true;
+                        } else {
+                            if fade_a < 0.995 && !art_u.is_empty() {
+                                drew = r.draw_rounded_artwork(art_u, true, card_r, 14.0, 1.0);
+                            }
+                            if let Some(ref mf) = hero_mf {
+                                if fade_a > 0.005 {
+                                    if r.draw_motion_artwork(mf, card_r, 14.0, fade_a) {
+                                        drew = true;
+                                    } else if !drew && !art_u.is_empty() {
+                                        drew = r.draw_rounded_artwork(art_u, true, card_r, 14.0, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -31504,11 +35925,17 @@ impl AppUi {
                             1.0,
                         );
                         let art_r = RectF::new(cx + 9.0, cy + 9.0, 48.0, 48.0);
-                        let drew = !art_u.is_empty()
-                            && r.draw_rounded_artwork(art_u, false, art_r, 8.0, 1.0);
-                        if !drew {
-                            r.fill_rounded_rect(art_r, 8.0, accent.with_alpha(0.22));
-                            r.draw_icon(SfIcon::Sparkles, art_r.inset(12.0, 12.0), accent);
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, art_r, 8.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(art_r, 8.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                        } else {
+                            let drew = !art_u.is_empty()
+                                && r.draw_rounded_artwork(art_u, false, art_r, 8.0, 1.0);
+                            if !drew {
+                                r.fill_rounded_rect(art_r, 8.0, accent.with_alpha(0.22));
+                                r.draw_icon(SfIcon::Sparkles, art_r.inset(12.0, 12.0), accent);
+                            }
                         }
                         let tx = art_r.right() + 12.0;
                         let tw = (card_r.right() - tx - 12.0).max(50.0);
@@ -31617,15 +36044,21 @@ impl AppUi {
                             );
                         }
                         let rad = card_w * 0.5;
-                        let drew =
-                            !art_u.is_empty() && r.draw_rounded_artwork(art_u, false, art_r, rad, 1.0);
-                        if !drew {
-                            r.fill_rounded_rect(art_r, rad, Theme::BG_ELEVATED);
-                            r.draw_icon(
-                                SfIcon::PersonSquare,
-                                art_r.inset(card_w * 0.30, card_w * 0.30),
-                                Theme::TEXT_MUTED,
-                            );
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, art_r, rad);
+                        if hide_for_return {
+                            r.fill_rounded_rect(art_r, rad, Theme::BG_ELEVATED.with_alpha(0.28));
+                        } else {
+                            let drew = !art_u.is_empty()
+                                && r.draw_rounded_artwork(art_u, false, art_r, rad, 1.0);
+                            if !drew {
+                                r.fill_rounded_rect(art_r, rad, Theme::BG_ELEVATED);
+                                r.draw_icon(
+                                    SfIcon::PersonSquare,
+                                    art_r.inset(card_w * 0.30, card_w * 0.30),
+                                    Theme::TEXT_MUTED,
+                                );
+                            }
                         }
                         r.stroke_rounded_rect(
                             art_r,
@@ -31744,17 +36177,24 @@ impl AppUi {
                             (Some(u), Some(_)) => self.advance_motion_crossfade(u),
                             _ => 0.0,
                         };
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, art_r, card_rad);
                         let mut drew = false;
-                        if fade_a < 0.995 && !art_u.is_empty() {
-                            drew = r.draw_rounded_artwork(art_u, false, art_r, card_rad, 1.0);
-                        }
-                        if let Some(ref mf) = sq_mf {
-                            if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, art_r, card_rad, fade_a) {
-                                    drew = true;
-                                } else if !drew && !art_u.is_empty() {
-                                    drew =
-                                        r.draw_rounded_artwork(art_u, false, art_r, card_rad, 1.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(art_r, card_rad, Theme::BG_ELEVATED.with_alpha(0.28));
+                            drew = true;
+                        } else {
+                            if fade_a < 0.995 && !art_u.is_empty() {
+                                drew = r.draw_rounded_artwork(art_u, false, art_r, card_rad, 1.0);
+                            }
+                            if let Some(ref mf) = sq_mf {
+                                if fade_a > 0.005 {
+                                    if r.draw_motion_artwork(mf, art_r, card_rad, fade_a) {
+                                        drew = true;
+                                    } else if !drew && !art_u.is_empty() {
+                                        drew =
+                                            r.draw_rounded_artwork(art_u, false, art_r, card_rad, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -32597,16 +37037,23 @@ impl AppUi {
                             (Some(u), Some(_)) => self.advance_motion_crossfade(u),
                             _ => 0.0,
                         };
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, card_r, 16.0);
                         let mut drew = false;
-                        if fade_a < 0.995 && !it.artwork_url.is_empty() {
-                            drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 16.0, 1.0);
-                        }
-                        if let Some(ref mf) = pick_mf {
-                            if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
-                                    drew = true;
-                                } else if !drew && !it.artwork_url.is_empty() {
-                                    drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 16.0, 1.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(card_r, 16.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                            drew = true;
+                        } else {
+                            if fade_a < 0.995 && !it.artwork_url.is_empty() {
+                                drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 16.0, 1.0);
+                            }
+                            if let Some(ref mf) = pick_mf {
+                                if fade_a > 0.005 {
+                                    if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
+                                        drew = true;
+                                    } else if !drew && !it.artwork_url.is_empty() {
+                                        drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 16.0, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -32824,10 +37271,16 @@ impl AppUi {
                                 false,
                             );
                         }
-                        let drew = !it.artwork_url.is_empty()
-                            && r.draw_rounded_artwork(&it.artwork_url, true, art_r, 12.0, 1.0);
-                        if !drew {
-                            r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED);
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, art_r, 12.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                        } else {
+                            let drew = !it.artwork_url.is_empty()
+                                && r.draw_rounded_artwork(&it.artwork_url, true, art_r, 12.0, 1.0);
+                            if !drew {
+                                r.fill_rounded_rect(art_r, 12.0, Theme::BG_ELEVATED);
+                            }
                         }
                         r.stroke_rounded_rect(
                             art_r,
@@ -32957,16 +37410,23 @@ impl AppUi {
                             (Some(u), Some(_)) => self.advance_motion_crossfade(u),
                             _ => 0.0,
                         };
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, card_r, 14.0);
                         let mut drew = false;
-                        if fade_a < 0.995 && !it.artwork_url.is_empty() {
-                            drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 14.0, 1.0);
-                        }
-                        if let Some(ref mf) = hero_mf {
-                            if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, card_r, 14.0, fade_a) {
-                                    drew = true;
-                                } else if !drew && !it.artwork_url.is_empty() {
-                                    drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 14.0, 1.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(card_r, 14.0, Theme::BG_ELEVATED.with_alpha(0.28));
+                            drew = true;
+                        } else {
+                            if fade_a < 0.995 && !it.artwork_url.is_empty() {
+                                drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 14.0, 1.0);
+                            }
+                            if let Some(ref mf) = hero_mf {
+                                if fade_a > 0.005 {
+                                    if r.draw_motion_artwork(mf, card_r, 14.0, fade_a) {
+                                        drew = true;
+                                    } else if !drew && !it.artwork_url.is_empty() {
+                                        drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 14.0, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -33278,16 +37738,23 @@ impl AppUi {
                             (Some(u), Some(_)) => self.advance_motion_crossfade(u),
                             _ => 0.0,
                         };
+                        let hide_for_return =
+                            self.track_cover_return_card_slot(&it.id, art_r, art_rad);
                         let mut drew = false;
-                        if fade_a < 0.995 && !it.artwork_url.is_empty() {
-                            drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
-                        }
-                        if let Some(ref mf) = sq_mf {
-                            if fade_a > 0.005 {
-                                if r.draw_motion_artwork(mf, art_r, art_rad, fade_a) {
-                                    drew = true;
-                                } else if !drew && !it.artwork_url.is_empty() {
-                                    drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
+                        if hide_for_return {
+                            r.fill_rounded_rect(art_r, art_rad, Theme::BG_ELEVATED.with_alpha(0.28));
+                            drew = true;
+                        } else {
+                            if fade_a < 0.995 && !it.artwork_url.is_empty() {
+                                drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
+                            }
+                            if let Some(ref mf) = sq_mf {
+                                if fade_a > 0.005 {
+                                    if r.draw_motion_artwork(mf, art_r, art_rad, fade_a) {
+                                        drew = true;
+                                    } else if !drew && !it.artwork_url.is_empty() {
+                                        drew = r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -33669,9 +38136,13 @@ impl AppUi {
         let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
         let card_h = card_w + 48.0;
         let win_h = r.logical_height();
-        let pre_top = if self.scroll_vel_y < -40.0 { -960.0 } else { -360.0 };
+        let pre_top = if self.scroll_vel_y < -40.0 {
+            -(560.0 + self.scroll_vel_y.abs() * 0.65).min(2200.0)
+        } else {
+            -360.0
+        };
         let pre_bot = if self.scroll_vel_y > 40.0 {
-            win_h + 1080.0
+            win_h + (560.0 + self.scroll_vel_y * 0.65).min(2200.0)
         } else {
             win_h + 560.0
         };
@@ -33692,6 +38163,8 @@ impl AppUi {
         let start_i = (start_row * cols).min(items.len());
         let end_i = (end_row * cols).min(items.len());
 
+        // Pass 1 (Visible-First Scheduling): enqueue and render ALL visible viewport cards FIRST
+        // so offscreen lookahead cards NEVER starve visible covers in WIC decode or GPU upload queues!
         for i in start_i..end_i {
             let item = &items[i];
             let col = i % cols;
@@ -33699,20 +38172,39 @@ impl AppUi {
             let cx = x0 + (col as f32) * (card_w + gap);
             let cy = y + (row_idx as f32) * row_pitch;
 
-            if cy + card_h >= pre_top && cy <= pre_bot {
-                if let Some(ref u) = item.artwork_url {
-                    self.request_artwork(r, u, false);
-                }
-            }
-
             if cy + card_h < 0.0 || cy > win_h {
                 continue;
+            }
+            if let Some(ref u) = item.artwork_url {
+                self.request_artwork_with_priority(r, u, false, true);
             }
 
             let art_r = RectF::new(cx, cy, card_w, card_w);
             let full_r = RectF::new(cx, cy, card_w, card_h);
             let is_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
                 && full_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let is_artist = is_artist_media_kind(&item.kind);
+            if is_hov {
+                self.hover_card_seen_this_frame = true;
+                if self.settings.page_cache_enabled
+                    && !is_artist
+                    && !matches!(item.kind.as_str(), "stations" | "station" | "songs" | "ne-station" | "am-virtual-playlist")
+                    && !am_import::is_virtual_playlist_id(&item.id)
+                {
+                    let same = self
+                        .hover_prefetch_candidate
+                        .as_ref()
+                        .is_some_and(|(ck, cid, _, _)| ck == &item.kind && cid == &item.id);
+                    if !same {
+                        self.hover_prefetch_candidate = Some((
+                            item.kind.clone(),
+                            item.id.clone(),
+                            item.title.clone(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+            }
             let hov_t = self.eval_hover_alpha(
                 fnv1a_hover_key("card", &item.id) ^ ((i as u64) << 32),
                 is_hov,
@@ -33726,24 +38218,28 @@ impl AppUi {
                 );
             }
 
-            let is_artist = is_artist_media_kind(&item.kind);
             let art_rad = if is_artist { card_w * 0.5 } else { 11.0 };
+            let hide_for_return = self.track_cover_return_card_slot(&item.id, art_r, art_rad);
 
-            let mut drew = false;
-            if let Some(ref u) = item.artwork_url {
-                drew = r.draw_rounded_artwork(u, false, art_r, art_rad, 1.0);
-            }
-            if !drew {
-                r.fill_rounded_rect(art_r, art_rad, Theme::BG_ELEVATED);
-                r.draw_icon(
-                    if is_artist {
-                        SfIcon::PersonSquare
-                    } else {
-                        SfIcon::Albums
-                    },
-                    art_r.inset(card_w * 0.34, card_w * 0.34),
-                    Theme::TEXT_MUTED,
-                );
+            if hide_for_return {
+                r.fill_rounded_rect(art_r, art_rad, Theme::BG_ELEVATED.with_alpha(0.28));
+            } else {
+                let mut drew = false;
+                if let Some(ref u) = item.artwork_url {
+                    drew = r.draw_rounded_artwork(u, false, art_r, art_rad, 1.0);
+                }
+                if !drew {
+                    r.fill_rounded_rect(art_r, art_rad, Theme::BG_ELEVATED);
+                    r.draw_icon(
+                        if is_artist {
+                            SfIcon::PersonSquare
+                        } else {
+                            SfIcon::Albums
+                        },
+                        art_r.inset(card_w * 0.34, card_w * 0.34),
+                        Theme::TEXT_MUTED,
+                    );
+                }
             }
             r.stroke_rounded_rect(
                 art_r,
@@ -33754,6 +38250,11 @@ impl AppUi {
 
             // Liquid Glass Play button overlay in bottom-right corner of artwork (zero per-card PushLayer!)
             let play_circle = RectF::new(art_r.right() - 40.0, art_r.bottom() - 40.0, 32.0, 32.0);
+            let exportable_pl_card = is_exportable_playlist_kind(&item.kind);
+            let card_dots_circle = RectF::new(art_r.right() - 36.0, art_r.y + 8.0, 28.0, 28.0);
+            if exportable_pl_card {
+                self.maybe_record_live_playlist_ctx_anchor(&item.id, card_dots_circle);
+            }
             if hov_t > 0.08 {
                 let pc_hov = play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
@@ -33770,6 +38271,23 @@ impl AppUi {
                     play_circle.inset(8.0, 8.0),
                     Theme::TEXT_PRIMARY.with_alpha(hov_t),
                 );
+                if exportable_pl_card {
+                    let cd_hov = card_dots_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    r.draw_liquid_glass_button(
+                        card_dots_circle,
+                        14.0,
+                        GlassBtnVariant::Regular,
+                        cd_hov,
+                        self.mouse_down,
+                        self.mouse_pos,
+                        self.glass_off(),
+                    );
+                    r.draw_icon(
+                        SfIcon::MoreDots,
+                        card_dots_circle.inset(6.0, 6.0),
+                        Theme::TEXT_PRIMARY.with_alpha(hov_t),
+                    );
+                }
             }
 
             r.draw_text(
@@ -33821,6 +38339,30 @@ impl AppUi {
                     shuffle: false,
                 },
             });
+            if exportable_pl_card && hov_t > 0.08 {
+                self.hit_regions.push(HitRegion {
+                    rect: card_dots_circle,
+                    action: UiAction::OpenPlaylistCardContextMenu {
+                        card: item.clone(),
+                        anchor: card_dots_circle,
+                    },
+                });
+            }
+        }
+
+        // Pass 2 (Directional Offscreen Lookahead): schedule offscreen cards AFTER all visible
+        // viewport cards have been enqueued, with lower (`visible_priority = false`) upload priority.
+        for i in start_i..end_i {
+            let row_idx = i / cols;
+            let cy = y + (row_idx as f32) * row_pitch;
+            if cy + card_h >= 0.0 && cy <= win_h {
+                continue;
+            }
+            if cy + card_h >= pre_top && cy <= pre_bot {
+                if let Some(ref u) = items[i].artwork_url {
+                    self.request_artwork_with_priority(r, u, false, false);
+                }
+            }
         }
 
         let rows = (items.len() + cols - 1) / cols;
@@ -34181,7 +38723,7 @@ impl AppUi {
         }
         y += 48.0;
 
-        let songs = self.lib_songs_with_hybrid();
+        let songs = self.lib_songs_with_hybrid_arc();
         if self.settings.playback_backend.is_apple_music()
             && self.settings.user_token.is_empty()
             && songs.is_empty()
@@ -34220,6 +38762,918 @@ impl AppUi {
         self.draw_tracklist_rows(r, x0, y, w, &songs, TrackListSource::LibrarySongs)
     }
 
+    fn draw_local_music_page(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+    ) -> f32 {
+        let acc = PlaybackBackend::Local.accent_color();
+        self.local_filter_rect = RectF::default();
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+        let is_compact = w < 680.0;
+        let has_library = !self.local_songs.is_empty()
+            || !self.local_albums.is_empty()
+            || !self.local_folders.is_empty()
+            || !self.local_playlists.is_empty();
+
+        // 1. Signature Hero Summary Strip: 2×2 Local Artwork Mosaic Medallion + Telemetry + Primary Play CTA
+        let mosaic_sz = if is_compact { 64.0f32 } else { 84.0f32 };
+        let mosaic_r = RectF::new(x0, y, mosaic_sz, mosaic_sz);
+        let mosaic_rad = 14.0f32;
+        let mut mosaic_urls: Vec<String> = Vec::with_capacity(4);
+        for c in &self.local_albums {
+            if let Some(ref u) = c.artwork_url {
+                if !u.is_empty() && !mosaic_urls.iter().any(|x| x == u) {
+                    mosaic_urls.push(u.clone());
+                    if mosaic_urls.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        if mosaic_urls.len() < 4 {
+            for tr in &self.local_songs {
+                if let Some(ref u) = tr.artwork_url {
+                    if !u.is_empty() && !mosaic_urls.iter().any(|x| x == u) {
+                        mosaic_urls.push(u.clone());
+                        if mosaic_urls.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        r.fill_rounded_rect(
+            RectF::new(mosaic_r.x + 2.0, mosaic_r.y + 6.0, mosaic_r.w - 4.0, mosaic_r.h),
+            mosaic_rad,
+            Color::rgba(0, 0, 0, 0.42),
+        );
+        r.fill_rounded_rect(mosaic_r, mosaic_rad, Theme::BG_ELEVATED);
+        if mosaic_urls.is_empty() {
+            r.fill_rounded_rect(mosaic_r, mosaic_rad, acc.with_alpha(0.14));
+            r.draw_icon(
+                SfIcon::Folder,
+                mosaic_r.inset(mosaic_sz * 0.28, mosaic_sz * 0.28),
+                acc,
+            );
+        } else if mosaic_urls.len() == 1 {
+            let u = &mosaic_urls[0];
+            self.request_artwork_sized(r, u, false, 160);
+            if !r.draw_rounded_artwork(u, false, mosaic_r, mosaic_rad, 1.0) {
+                r.fill_rounded_rect(mosaic_r, mosaic_rad, acc.with_alpha(0.14));
+                r.draw_icon(
+                    SfIcon::Folder,
+                    mosaic_r.inset(mosaic_sz * 0.28, mosaic_sz * 0.28),
+                    acc,
+                );
+            }
+        } else {
+            let gutter = 2.0f32;
+            let pad = 2.0f32;
+            let tile_sz = ((mosaic_sz - pad * 2.0 - gutter) * 0.5).max(16.0);
+            for qi in 0..4usize {
+                let col = (qi % 2) as f32;
+                let row = (qi / 2) as f32;
+                let tile_r = RectF::new(
+                    mosaic_r.x + pad + col * (tile_sz + gutter),
+                    mosaic_r.y + pad + row * (tile_sz + gutter),
+                    tile_sz,
+                    tile_sz,
+                );
+                let u = &mosaic_urls[qi % mosaic_urls.len()];
+                self.request_artwork_sized(r, u, false, 160);
+                if !r.draw_rounded_artwork(u, false, tile_r, 5.0, 1.0) {
+                    r.fill_rounded_rect(tile_r, 5.0, Theme::BG_TERTIARY);
+                }
+            }
+        }
+        r.stroke_rounded_rect(mosaic_r, mosaic_rad, acc.with_alpha(0.32), 1.0);
+
+        let tx = mosaic_r.right() + if is_compact { 14.0 } else { 18.0 };
+        let tw = (x0 + w - tx).max(160.0);
+
+        // Right-aligned collapsible drawer toggle: `管理目录 (N) ▾` / `›`
+        let src_count = self.settings.local_sources.len();
+        let lyr_dir_count = self.settings.lyrics_library_dirs.len();
+        let total_dirs = src_count + lyr_dir_count;
+        let drawer_lbl = if total_dirs > 0 {
+            if self.local_sources_panel_open {
+                format!("管理目录 ({total_dirs}) ▾")
+            } else {
+                format!("管理目录 ({total_dirs}) ›")
+            }
+        } else if self.local_sources_panel_open {
+            "管理目录 ▾".to_string()
+        } else {
+            "管理目录 ›".to_string()
+        };
+        let drawer_tr = i18n::translate_ui_text(&drawer_lbl);
+        let drawer_w = (r
+            .measure_single_line_text_width(drawer_tr.as_ref(), 12.2, 600)
+            .ceil()
+            + 28.0)
+            .clamp(96.0, (tw * 0.44).clamp(132.0, 224.0));
+        let drawer_r = RectF::new(x0 + w - drawer_w, y + 4.0, drawer_w, 30.0);
+        self.draw_ipad_pill_btn(
+            r,
+            drawer_r,
+            &drawer_lbl,
+            None,
+            false,
+            Some(UiAction::ToggleLocalSourcesChips),
+        );
+
+        // Title + live watcher / scanning badge (measured in active locale for zero EN/JA/KO overlap)
+        let title_tr = i18n::translate_ui_text("本地音乐");
+        let measured_title_w = r
+            .measure_single_line_text_width(title_tr.as_ref(), 28.0, 700)
+            .ceil();
+        let max_title_w = (drawer_r.x - tx - 12.0).max(96.0);
+        let title_w = (measured_title_w + 4.0).min(max_title_w);
+        r.draw_text(
+            "本地音乐",
+            RectF::new(tx, y, title_w, 36.0),
+            28.0,
+            700,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        let badge_x = tx + title_w + 10.0;
+        let badge_y = y + 6.0;
+        let scan_tr = i18n::translate_ui_text("扫描中...");
+        let watch_tr = i18n::translate_ui_text("实时监听中");
+        let scan_pill_w = (r
+            .measure_single_line_text_width(scan_tr.as_ref(), 11.5, 600)
+            .ceil()
+            + 36.0)
+            .clamp(88.0, 176.0);
+        let watch_pill_w = (r
+            .measure_single_line_text_width(watch_tr.as_ref(), 11.5, 600)
+            .ceil()
+            + 32.0)
+            .clamp(92.0, 188.0);
+        let mut drew_status_badge = false;
+        if !is_compact {
+            if self.local_scanning && badge_x + scan_pill_w <= drawer_r.x - 10.0 {
+                let scan_pill = RectF::new(badge_x, badge_y, scan_pill_w, 24.0);
+                r.fill_rounded_rect(scan_pill, 12.0, Theme::SIGNAL_AMBER.with_alpha(0.18));
+                r.stroke_rounded_rect(scan_pill, 12.0, Theme::SIGNAL_AMBER.with_alpha(0.42), 1.0);
+                r.draw_loading_spinner(
+                    scan_pill.x + 14.0,
+                    scan_pill.center_y(),
+                    5.5,
+                    self.spinner_phase,
+                    Theme::SIGNAL_AMBER,
+                );
+                r.draw_text(
+                    "扫描中...",
+                    RectF::new(scan_pill.x + 24.0, scan_pill.y, scan_pill.w - 30.0, 24.0),
+                    11.5,
+                    600,
+                    Theme::SIGNAL_AMBER,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                drew_status_badge = true;
+            } else if local_media::is_watcher_active() && badge_x + watch_pill_w <= drawer_r.x - 10.0
+            {
+                let watch_pill = RectF::new(badge_x, badge_y, watch_pill_w, 24.0);
+                r.fill_rounded_rect(watch_pill, 12.0, Theme::SIGNAL_GREEN.with_alpha(0.16));
+                r.stroke_rounded_rect(watch_pill, 12.0, Theme::SIGNAL_GREEN.with_alpha(0.40), 1.0);
+                r.fill_rounded_rect(
+                    RectF::new(watch_pill.x + 10.0, watch_pill.y + 9.0, 6.0, 6.0),
+                    3.0,
+                    Theme::SIGNAL_GREEN,
+                );
+                r.draw_text(
+                    "实时监听中",
+                    RectF::new(watch_pill.x + 20.0, watch_pill.y, watch_pill.w - 26.0, 24.0),
+                    11.5,
+                    600,
+                    Theme::SIGNAL_GREEN,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                drew_status_badge = true;
+            }
+        }
+
+        // Row 2: Live telemetry line
+        let telemetry_txt = if self.local_scanning && !drew_status_badge {
+            format!(
+                "{} 首歌曲 · {} 张专辑 · 歌词库 {} 份 · 扫描中...",
+                self.local_songs.len(),
+                self.local_albums.len(),
+                self.local_lyrics_indexed_count
+            )
+        } else if local_media::is_watcher_active() && !drew_status_badge {
+            format!(
+                "{} 首歌曲 · {} 张专辑 · 歌词库 {} 份 · 实时监听中",
+                self.local_songs.len(),
+                self.local_albums.len(),
+                self.local_lyrics_indexed_count
+            )
+        } else {
+            format!(
+                "{} 首歌曲 · {} 张专辑 · {} 位艺人 · 歌词库 {} 份",
+                self.local_songs.len(),
+                self.local_albums.len(),
+                self.local_artists.len(),
+                self.local_lyrics_indexed_count
+            )
+        };
+        r.draw_text(
+            &telemetry_txt,
+            RectF::new(tx, y + 36.0, tw, 20.0),
+            12.8,
+            500,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        // Row 3: Primary Hero Play CTA (`#FFFFFF` / `#0A0A0D` = 19.77:1) + Shuffle + Folder + Rescan
+        if !self.local_songs.is_empty() {
+            let mut ax = if is_compact { x0 } else { tx };
+            let mut ay = if is_compact { mosaic_r.bottom() + 12.0 } else { y + 60.0 };
+            let row_limit = x0 + w;
+
+            // Hero `▶ 播放` CTA (locale-measured width)
+            let play_tr = i18n::translate_ui_text("播放");
+            let play_w = (r
+                .measure_single_line_text_width(play_tr.as_ref(), 12.8, 700)
+                .ceil()
+                + 52.0)
+                .clamp(88.0, 156.0);
+            let play_r = RectF::new(ax, ay, play_w, 32.0);
+            let play_hov = allow_hov && play_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let play_bg = if play_hov && self.mouse_down {
+                Color::rgba(255, 255, 255, 0.80)
+            } else if play_hov {
+                Color::rgba(255, 255, 255, 0.92)
+            } else {
+                Theme::HERO_PLAY_BG
+            };
+            r.fill_rounded_rect(play_r, 16.0, play_bg);
+            r.draw_icon(
+                SfIcon::Play,
+                RectF::new(play_r.x + 17.0, play_r.y + 9.0, 14.0, 14.0),
+                Theme::HERO_PLAY_FG,
+            );
+            r.draw_text(
+                "播放",
+                RectF::new(play_r.x + 35.0, play_r.y, play_r.w - 43.0, play_r.h),
+                12.8,
+                700,
+                Theme::HERO_PLAY_FG,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: play_r,
+                action: UiAction::PlayTrackList {
+                    source: TrackListSource::LocalMusicSongs,
+                    index: 0,
+                },
+            });
+            ax += play_w + 8.0;
+
+            // Secondary `⇄ 随机播放` button (locale-measured width)
+            let shuf_tr = i18n::translate_ui_text("随机播放");
+            let shuf_w = (r
+                .measure_single_line_text_width(shuf_tr.as_ref(), 12.6, 600)
+                .ceil()
+                + 48.0)
+                .clamp(96.0, 176.0);
+            if ax > x0 && ax + shuf_w > row_limit {
+                ax = if is_compact { x0 } else { tx };
+                ay += 38.0;
+            }
+            let shuf_r = RectF::new(ax, ay, shuf_w, 32.0);
+            let shuf_hov = allow_hov && shuf_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.fill_rounded_rect(
+                shuf_r,
+                16.0,
+                if shuf_hov { Color::rgb(48, 48, 56) } else { Theme::BG_TERTIARY },
+            );
+            r.stroke_rounded_rect(shuf_r, 16.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+            r.draw_icon(
+                SfIcon::Shuffle,
+                RectF::new(shuf_r.x + 13.0, shuf_r.y + 9.0, 14.0, 14.0),
+                Theme::TEXT_PRIMARY,
+            );
+            r.draw_text(
+                "随机播放",
+                RectF::new(shuf_r.x + 32.0, shuf_r.y, shuf_r.w - 40.0, shuf_r.h),
+                12.6,
+                600,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: shuf_r,
+                action: UiAction::PlayLocalMusicShuffled,
+            });
+            ax += shuf_w + 8.0;
+
+            // Utility `+ 添加文件夹` (locale-measured width)
+            let add_tr = i18n::translate_ui_text("+ 添加文件夹");
+            let add_w = (r
+                .measure_single_line_text_width(add_tr.as_ref(), 12.2, 600)
+                .ceil()
+                + 28.0)
+                .clamp(104.0, 196.0);
+            if ax > x0 && ax + add_w > row_limit {
+                ax = if is_compact { x0 } else { tx };
+                ay += 38.0;
+            }
+            self.draw_ipad_pill_btn(
+                r,
+                RectF::new(ax, ay, add_w, 32.0),
+                "+ 添加文件夹",
+                None,
+                false,
+                Some(UiAction::PickLocalFolder),
+            );
+            ax += add_w + 8.0;
+
+            // Utility `重新扫描` (locale-measured width)
+            let scan_lbl_tr = i18n::translate_ui_text("重新扫描");
+            let scan_w = (r
+                .measure_single_line_text_width(scan_lbl_tr.as_ref(), 12.4, 500)
+                .ceil()
+                + 44.0)
+                .clamp(88.0, 168.0);
+            if ax > x0 && ax + scan_w > row_limit {
+                ax = if is_compact { x0 } else { tx };
+                ay += 38.0;
+            }
+            let scan_r = RectF::new(ax, ay, scan_w, 32.0);
+            let scan_hov = allow_hov && scan_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.fill_rounded_rect(
+                scan_r,
+                16.0,
+                if scan_hov { Color::rgb(48, 48, 56) } else { Theme::BG_TERTIARY },
+            );
+            r.stroke_rounded_rect(scan_r, 16.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+            if self.local_scanning {
+                r.draw_loading_spinner(
+                    scan_r.x + 17.0,
+                    scan_r.center_y(),
+                    5.8,
+                    self.spinner_phase,
+                    Theme::SIGNAL_AMBER,
+                );
+            } else {
+                r.draw_icon(
+                    SfIcon::Refresh,
+                    RectF::new(scan_r.x + 11.0, scan_r.y + 9.0, 14.0, 14.0),
+                    Theme::TEXT_PRIMARY,
+                );
+            }
+            r.draw_text(
+                "重新扫描",
+                RectF::new(scan_r.x + 29.0, scan_r.y, scan_r.w - 35.0, scan_r.h),
+                12.4,
+                500,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: scan_r,
+                action: UiAction::RescanLocalLibrary,
+            });
+            y = (ay + 32.0).max(mosaic_r.bottom()) + 16.0;
+        } else {
+            y = mosaic_r.bottom() + 16.0;
+        }
+
+        // 2. Collapsible Opaque `#1A1A1F` Source & Lyrics Management Drawer (default closed!)
+        if self.local_sources_panel_open {
+            let sources_snap = self.settings.local_sources.clone();
+            let lyr_dirs_snap = self.settings.lyrics_library_dirs.clone();
+            let pad_x = 16.0f32;
+            let pad_y = 14.0f32;
+            let lbl_src_w = r
+                .measure_single_line_text_width(i18n::translate_ui_text("音乐来源").as_ref(), 12.0, 600)
+                .ceil();
+            let lbl_lyr_w = r
+                .measure_single_line_text_width(i18n::translate_ui_text("歌词库目录").as_ref(), 12.0, 600)
+                .ceil();
+            let lbl_w = (lbl_src_w.max(lbl_lyr_w) + 16.0).clamp(78.0, 132.0);
+            let chip_area_x = x0 + pad_x + lbl_w;
+            let chip_area_max_x = x0 + w - pad_x;
+            let chip_h = 28.0f32;
+            let chip_row_step = 34.0f32;
+
+            // Pre-layout chips & footer so the opaque `#1A1A1F` drawer wraps cleanly with zero clipping
+            let mut src_chips: Vec<(RectF, String, String)> = Vec::with_capacity(sources_snap.len());
+            let mut cx_c = chip_area_x;
+            let mut cy_c = y + pad_y;
+            for src in &sources_snap {
+                let chip_txt = format!("{} · {}", src.kind.label(), src.name);
+                let chip_tr = i18n::translate_ui_text(&chip_txt);
+                let chip_w = (r
+                    .measure_single_line_text_width(chip_tr.as_ref(), 11.8, 500)
+                    .ceil()
+                    + 48.0)
+                    .clamp(104.0, (chip_area_max_x - chip_area_x).max(120.0).min(310.0));
+                if cx_c > chip_area_x && cx_c + chip_w > chip_area_max_x {
+                    cx_c = chip_area_x;
+                    cy_c += chip_row_step;
+                }
+                src_chips.push((RectF::new(cx_c, cy_c, chip_w, chip_h), chip_txt, src.id.clone()));
+                cx_c += chip_w + 8.0;
+            }
+            let src_row_end = cy_c + chip_h;
+            let div1_y = src_row_end + 10.0;
+
+            let lyr_row_start = div1_y + 11.0;
+            let mut lyr_chips: Vec<(RectF, String, String)> = Vec::with_capacity(lyr_dirs_snap.len());
+            cx_c = chip_area_x;
+            cy_c = lyr_row_start;
+            for dir in &lyr_dirs_snap {
+                let leaf = std::path::Path::new(dir)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(dir);
+                let chip_txt = format!("歌词库 · {leaf}");
+                let chip_tr = i18n::translate_ui_text(&chip_txt);
+                let chip_w = (r
+                    .measure_single_line_text_width(chip_tr.as_ref(), 11.8, 500)
+                    .ceil()
+                    + 48.0)
+                    .clamp(108.0, (chip_area_max_x - chip_area_x).max(120.0).min(310.0));
+                if cx_c > chip_area_x && cx_c + chip_w > chip_area_max_x {
+                    cx_c = chip_area_x;
+                    cy_c += chip_row_step;
+                }
+                lyr_chips.push((RectF::new(cx_c, cy_c, chip_w, chip_h), chip_txt, dir.clone()));
+                cx_c += chip_w + 8.0;
+            }
+            let lyr_row_end = cy_c + chip_h;
+            let div2_y = lyr_row_end + 10.0;
+
+            let foot_start_y = div2_y + 11.0;
+            let drawer_actions: [(&str, UiAction); 4] = [
+                ("添加本地文件夹", UiAction::PickLocalFolder),
+                ("添加歌词库目录", UiAction::PickLyricsLibraryDir),
+                ("打开音频文件", UiAction::PickLocalAudioFiles),
+                ("配置 NAS", UiAction::OpenSettingsForLocalNas),
+            ];
+            let mut foot_btns: Vec<(RectF, &str, UiAction)> = Vec::with_capacity(4);
+            let mut fx = x0 + pad_x;
+            let mut fy = foot_start_y;
+            for (lbl, act) in drawer_actions {
+                let lbl_tr = i18n::translate_ui_text(lbl);
+                let bw = (r
+                    .measure_single_line_text_width(lbl_tr.as_ref(), 12.2, 600)
+                    .ceil()
+                    + 28.0)
+                    .clamp(84.0, 210.0);
+                if fx > x0 + pad_x && fx + bw > chip_area_max_x {
+                    fx = x0 + pad_x;
+                    fy += 36.0;
+                }
+                foot_btns.push((RectF::new(fx, fy, bw, 30.0), lbl, act));
+                fx += bw + 8.0;
+            }
+            let drawer_h = (fy + 30.0 + pad_y - y).max(120.0);
+            let drawer_box = RectF::new(x0, y, w, drawer_h);
+
+            // Opaque `#1A1A1F` container (never glass in content layer)
+            r.fill_rounded_rect(drawer_box, 14.0, Theme::BG_ELEVATED);
+            r.stroke_rounded_rect(drawer_box, 14.0, Theme::SEPARATOR, 1.0);
+
+            // Sub-row A: 音乐来源
+            r.draw_text(
+                "音乐来源",
+                RectF::new(x0 + pad_x, y + pad_y, lbl_w - 8.0, chip_h),
+                12.0,
+                600,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            if src_chips.is_empty() {
+                r.draw_text(
+                    "尚未添加音乐目录",
+                    RectF::new(chip_area_x, y + pad_y, chip_area_max_x - chip_area_x, chip_h),
+                    12.0,
+                    400,
+                    Theme::TEXT_MUTED,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            } else {
+                for (chip_r, chip_txt, src_id) in src_chips {
+                    r.fill_rounded_rect(chip_r, 14.0, Theme::BG_TERTIARY);
+                    r.stroke_rounded_rect(chip_r, 14.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+                    r.draw_text(
+                        &chip_txt,
+                        RectF::new(chip_r.x + 12.0, chip_r.y, (chip_r.w - 44.0).max(24.0), chip_r.h),
+                        11.8,
+                        500,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let rm_r = RectF::new(chip_r.right() - 26.0, chip_r.y + 2.0, 24.0, 24.0);
+                    let rm_hov = allow_hov && rm_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    r.draw_text(
+                        "×",
+                        rm_r,
+                        14.0,
+                        600,
+                        if rm_hov { Theme::ACCENT_RED } else { Theme::TEXT_SECONDARY },
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: rm_r,
+                        action: UiAction::RemoveLocalSource(src_id),
+                    });
+                }
+            }
+
+            // Hairline divider A -> B
+            r.fill_rect(
+                RectF::new(x0 + pad_x, div1_y, (w - pad_x * 2.0).max(1.0), 1.0),
+                Theme::SEPARATOR,
+            );
+
+            // Sub-row B: 歌词库目录
+            r.draw_text(
+                "歌词库目录",
+                RectF::new(x0 + pad_x, lyr_row_start, lbl_w - 8.0, chip_h),
+                12.0,
+                600,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            if lyr_chips.is_empty() {
+                r.draw_text(
+                    "尚未添加歌词库目录",
+                    RectF::new(
+                        chip_area_x,
+                        lyr_row_start,
+                        chip_area_max_x - chip_area_x,
+                        chip_h,
+                    ),
+                    12.0,
+                    400,
+                    Theme::TEXT_MUTED,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            } else {
+                for (chip_r, chip_txt, dir) in lyr_chips {
+                    r.fill_rounded_rect(chip_r, 14.0, Theme::BG_TERTIARY);
+                    r.fill_rounded_rect(chip_r, 14.0, acc.with_alpha(0.14));
+                    r.stroke_rounded_rect(chip_r, 14.0, acc.with_alpha(0.32), 1.0);
+                    r.draw_text(
+                        &chip_txt,
+                        RectF::new(chip_r.x + 12.0, chip_r.y, (chip_r.w - 44.0).max(24.0), chip_r.h),
+                        11.8,
+                        500,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let rm_r = RectF::new(chip_r.right() - 26.0, chip_r.y + 2.0, 24.0, 24.0);
+                    let rm_hov = allow_hov && rm_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    r.draw_text(
+                        "×",
+                        rm_r,
+                        14.0,
+                        600,
+                        if rm_hov { Theme::ACCENT_RED } else { Theme::TEXT_SECONDARY },
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: rm_r,
+                        action: UiAction::RemoveLyricsLibraryDir(dir),
+                    });
+                }
+            }
+
+            // Hairline divider B -> Footer actions
+            r.fill_rect(
+                RectF::new(x0 + pad_x, div2_y, (w - pad_x * 2.0).max(1.0), 1.0),
+                Theme::SEPARATOR,
+            );
+            for (br, lbl, act) in foot_btns {
+                self.draw_ipad_pill_btn(r, br, lbl, None, false, Some(act));
+            }
+            y = drawer_box.bottom() + 16.0;
+        }
+
+        // 3. 5-Segment Sub-Tab Bar (歌曲 / 专辑 / 艺人 / 文件夹 / 歌单) + Live Inline Search Row
+        let mut max_seg_w = 56.0f32;
+        for lbl in ["歌曲", "专辑", "艺人", "文件夹", "歌单"] {
+            let tr = i18n::translate_ui_text(lbl);
+            let sw = r.measure_single_line_text_width(tr.as_ref(), 12.6, 600).ceil() + 20.0;
+            if sw > max_seg_w {
+                max_seg_w = sw;
+            }
+        }
+        let ideal_tab_w = (max_seg_w * 5.0 + 8.0).clamp(300.0, 480.0);
+        let tab_w = if is_compact {
+            w.min(460.0)
+        } else {
+            ideal_tab_w.min((w - 196.0).max(300.0))
+        };
+        let tab_items: [(&str, bool, UiAction); 5] = [
+            (
+                "歌曲",
+                self.local_music_subtab == LocalMusicSubTab::Songs,
+                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Songs),
+            ),
+            (
+                "专辑",
+                self.local_music_subtab == LocalMusicSubTab::Albums,
+                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Albums),
+            ),
+            (
+                "艺人",
+                self.local_music_subtab == LocalMusicSubTab::Artists,
+                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Artists),
+            ),
+            (
+                "文件夹",
+                self.local_music_subtab == LocalMusicSubTab::Folders,
+                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Folders),
+            ),
+            (
+                "歌单",
+                self.local_music_subtab == LocalMusicSubTab::Playlists,
+                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Playlists),
+            ),
+        ];
+        self.draw_ipad_segmented(r, RectF::new(x0, y, tab_w, 34.0), tab_items, 12.6, false);
+
+        let filter_r = if !is_compact && tab_w + 16.0 + 180.0 <= w {
+            let filter_w = (w - tab_w - 16.0).clamp(180.0, 300.0);
+            RectF::new(x0 + w - filter_w, y, filter_w, 34.0)
+        } else {
+            y += 42.0;
+            RectF::new(x0, y, w, 34.0)
+        };
+        self.local_filter_rect = filter_r;
+        let filter_hov = allow_hov && filter_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.fill_rounded_rect(
+            filter_r,
+            10.0,
+            if self.local_filter_focused || filter_hov {
+                Theme::BG_TERTIARY
+            } else {
+                Theme::BG_ELEVATED
+            },
+        );
+        r.stroke_rounded_rect(
+            filter_r,
+            10.0,
+            if self.local_filter_focused {
+                acc
+            } else {
+                Color::rgba(255, 255, 255, 0.12)
+            },
+            if self.local_filter_focused { 1.4 } else { 1.0 },
+        );
+        r.draw_icon(
+            SfIcon::Search,
+            RectF::new(filter_r.x + 11.0, filter_r.y + 10.0, 14.0, 14.0),
+            Theme::TEXT_SECONDARY,
+        );
+        let placeholder = match self.local_music_subtab {
+            LocalMusicSubTab::Songs => "筛选本地歌曲、艺人或专辑...",
+            LocalMusicSubTab::Albums => "筛选本地专辑...",
+            LocalMusicSubTab::Artists => "筛选本地艺人...",
+            LocalMusicSubTab::Folders => "筛选本地文件夹...",
+            LocalMusicSubTab::Playlists => "筛选本地歌单...",
+        };
+        let has_q = !self.local_filter_query.is_empty();
+        let filter_txt = if !has_q {
+            if self.local_filter_focused {
+                "|".to_string()
+            } else {
+                placeholder.to_string()
+            }
+        } else if self.local_filter_focused {
+            format!("{}|", self.local_filter_query)
+        } else {
+            self.local_filter_query.clone()
+        };
+        r.draw_text(
+            &filter_txt,
+            RectF::new(
+                filter_r.x + 31.0,
+                filter_r.y,
+                (filter_r.w - if has_q { 62.0 } else { 40.0 }).max(40.0),
+                filter_r.h,
+            ),
+            12.6,
+            if has_q { 500 } else { 400 },
+            if has_q { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY },
+            TextAlign::Left,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: filter_r,
+            action: UiAction::FocusLocalFilter,
+        });
+        if has_q {
+            let clr_r = RectF::new(filter_r.right() - 31.0, filter_r.y + 3.0, 28.0, 28.0);
+            let clr_hov = allow_hov && clr_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            if clr_hov {
+                r.fill_rounded_rect(clr_r, 14.0, Color::rgba(255, 255, 255, 0.10));
+            }
+            r.draw_text(
+                "×",
+                clr_r,
+                14.5,
+                600,
+                if clr_hov { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: clr_r,
+                action: UiAction::ClearLocalFilter,
+            });
+        }
+
+        y += 46.0;
+
+        // 4. Content body
+        if !has_library {
+            if self.local_scanning {
+                return self.draw_skeleton_track_rows(r, x0, y, w, 10);
+            }
+            return self.draw_local_nas_empty_prompt(r, x0, y, w);
+        }
+
+        let draw_filtered_empty = |this: &mut Self, r: &mut D2DRenderer, msg: &str, y0: f32| -> f32 {
+            r.draw_text(
+                msg,
+                RectF::new(x0, y0 + 16.0, w, 26.0),
+                14.5,
+                500,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            if !this.local_filter_query.trim().is_empty() {
+                this.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(x0, y0 + 50.0, 96.0, 30.0),
+                    "清除筛选",
+                    None,
+                    false,
+                    Some(UiAction::ClearLocalFilter),
+                );
+                return y0 + 96.0;
+            }
+            y0 + 72.0
+        };
+
+        match self.local_music_subtab {
+            LocalMusicSubTab::Songs => {
+                let songs = self.filtered_local_songs_arc();
+                if has_q {
+                    r.draw_text(
+                        &format!("匹配 {} 项", songs.len()),
+                        RectF::new(x0, y - 8.0, w, 20.0),
+                        11.8,
+                        500,
+                        Theme::TEXT_SECONDARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    y += 18.0;
+                }
+                if songs.is_empty() {
+                    return draw_filtered_empty(self, r, "未找到匹配的本地歌曲", y);
+                }
+                self.draw_tracklist_rows(r, x0, y, w, &songs, TrackListSource::LocalMusicSongs)
+            }
+            LocalMusicSubTab::Albums => {
+                let cards = self.filtered_local_cards_arc(LocalMusicSubTab::Albums, &self.local_albums);
+                if has_q {
+                    r.draw_text(
+                        &format!("匹配 {} 项", cards.len()),
+                        RectF::new(x0, y - 8.0, w, 20.0),
+                        11.8,
+                        500,
+                        Theme::TEXT_SECONDARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    y += 18.0;
+                }
+                if cards.is_empty() {
+                    return draw_filtered_empty(self, r, "未找到匹配的本地专辑", y);
+                }
+                self.draw_media_card_grid(r, x0, y, w, &cards)
+            }
+            LocalMusicSubTab::Artists => {
+                let cards = self.filtered_local_cards_arc(LocalMusicSubTab::Artists, &self.local_artists);
+                if has_q {
+                    r.draw_text(
+                        &format!("匹配 {} 项", cards.len()),
+                        RectF::new(x0, y - 8.0, w, 20.0),
+                        11.8,
+                        500,
+                        Theme::TEXT_SECONDARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    y += 18.0;
+                }
+                if cards.is_empty() {
+                    return draw_filtered_empty(self, r, "未找到匹配的本地艺人", y);
+                }
+                self.draw_media_card_grid(r, x0, y, w, &cards)
+            }
+            LocalMusicSubTab::Folders => {
+                let cards = self.filtered_local_cards_arc(LocalMusicSubTab::Folders, &self.local_folders);
+                if has_q {
+                    r.draw_text(
+                        &format!("匹配 {} 项", cards.len()),
+                        RectF::new(x0, y - 8.0, w, 20.0),
+                        11.8,
+                        500,
+                        Theme::TEXT_SECONDARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    y += 18.0;
+                }
+                if cards.is_empty() {
+                    return draw_filtered_empty(self, r, "未找到匹配的本地文件夹", y);
+                }
+                self.draw_media_card_grid(r, x0, y, w, &cards)
+            }
+            LocalMusicSubTab::Playlists => {
+                let cards =
+                    self.filtered_local_cards_arc(LocalMusicSubTab::Playlists, &self.local_playlists);
+                if has_q {
+                    r.draw_text(
+                        &format!("匹配 {} 项", cards.len()),
+                        RectF::new(x0, y - 8.0, w, 20.0),
+                        11.8,
+                        500,
+                        Theme::TEXT_SECONDARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    y += 18.0;
+                }
+                if cards.is_empty() {
+                    let msg = if self.local_playlists.is_empty() && !has_q {
+                        "暂无本地歌单"
+                    } else {
+                        "未找到匹配的本地歌单"
+                    };
+                    return draw_filtered_empty(self, r, msg, y);
+                }
+                self.draw_media_card_grid(r, x0, y, w, &cards)
+            }
+        }
+    }
+
     fn draw_local_nas_empty_prompt(
         &mut self,
         r: &mut D2DRenderer,
@@ -34227,14 +39681,46 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card = RectF::new(x0, y + 12.0, w.min(620.0), 164.0);
+        let card_w = w.min(680.0);
+        let pad = 28.0f32;
         let acc = PlaybackBackend::Local.accent_color();
-        r.fill_rounded_rect(card, 16.0, Theme::BG_ELEVATED);
-        r.stroke_rounded_rect(card, 16.0, Theme::SEPARATOR, 1.0);
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+
+        let actions: [(&str, f32, bool, UiAction); 4] = [
+            ("添加本地文件夹", 132.0, true, UiAction::PickLocalFolder),
+            ("添加歌词库目录", 126.0, false, UiAction::PickLyricsLibraryDir),
+            ("打开音频文件", 110.0, false, UiAction::PickLocalAudioFiles),
+            ("配置 NAS 源", 104.0, false, UiAction::OpenSettingsForLocalNas),
+        ];
+        let mut bx = x0 + pad;
+        let mut by = y + 12.0 + pad + 82.0;
+        let max_bx = x0 + card_w - pad;
+        let mut placed: Vec<(RectF, &str, bool, UiAction)> = Vec::with_capacity(4);
+        for (lbl, bw, primary, act) in actions {
+            if bx > x0 + pad && bx + bw > max_bx {
+                bx = x0 + pad;
+                by += 42.0;
+            }
+            placed.push((RectF::new(bx, by, bw, 34.0), lbl, primary, act));
+            bx += bw + 10.0;
+        }
+        let card_h = (by + 34.0 + pad - (y + 12.0)).max(176.0);
+        let card = RectF::new(x0, y + 12.0, card_w, card_h);
+
+        r.fill_rounded_rect(card, 18.0, Theme::BG_ELEVATED);
+        r.stroke_rounded_rect(card, 18.0, acc.with_alpha(0.28), 1.0);
+
+        let badge = RectF::new(card.x + pad, card.y + pad, 56.0, 56.0);
+        r.fill_rounded_rect(badge, 14.0, acc.with_alpha(0.16));
+        r.stroke_rounded_rect(badge, 14.0, acc.with_alpha(0.32), 1.0);
+        r.draw_icon(SfIcon::Folder, badge.inset(14.0, 14.0), acc);
+
+        let text_x = badge.right() + 18.0;
+        let text_w = (card.right() - pad - text_x).max(140.0);
         r.draw_text(
-            "开始聆听本地与 NAS 音乐",
-            RectF::new(card.x + 22.0, card.y + 20.0, card.w - 44.0, 26.0),
-            17.5,
+            "构建你的本地与 NAS 音乐库",
+            RectF::new(text_x, card.y + pad, text_w, 26.0),
+            18.0,
             700,
             Theme::TEXT_PRIMARY,
             TextAlign::Left,
@@ -34242,8 +39728,8 @@ impl AppUi {
             false,
         );
         r.draw_text(
-            "添加本机音乐文件夹、直接打开音频文件，或连接家中的 SMB / WebDAV / Subsonic NAS 曲库。",
-            RectF::new(card.x + 22.0, card.y + 52.0, card.w - 44.0, 42.0),
+            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · 支持 SMB / WebDAV / Subsonic 与拖放导入",
+            RectF::new(text_x, card.y + pad + 30.0, text_w, 40.0),
             13.2,
             400,
             Theme::TEXT_SECONDARY,
@@ -34251,16 +39737,35 @@ impl AppUi {
             false,
             true,
         );
-        let mut bx = card.x + 22.0;
-        let by = card.bottom() - 48.0;
-        for (lbl, bw, tint, act) in [
-            ("添加本地文件夹", 124.0f32, Some(acc), UiAction::PickLocalFolder),
-            ("打开音频文件", 112.0, None, UiAction::PickLocalAudioFiles),
-            ("配置 NAS 源", 104.0, None, UiAction::OpenSettingsForLocalNas),
-        ] {
-            let br = RectF::new(bx, by, bw, 32.0);
-            self.draw_ipad_pill_btn(r, br, lbl, tint, false, Some(act));
-            bx += bw + 10.0;
+
+        for (br, lbl, primary, act) in placed {
+            if primary {
+                let hov = allow_hov && br.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let bg = if hov && self.mouse_down {
+                    Color::rgba(255, 255, 255, 0.80)
+                } else if hov {
+                    Color::rgba(255, 255, 255, 0.92)
+                } else {
+                    Theme::HERO_PLAY_BG
+                };
+                r.fill_rounded_rect(br, 10.0, bg);
+                r.draw_text(
+                    lbl,
+                    br,
+                    12.8,
+                    700,
+                    Theme::HERO_PLAY_FG,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: br,
+                    action: act,
+                });
+            } else {
+                self.draw_ipad_pill_btn(r, br, lbl, None, false, Some(act));
+            }
         }
         card.bottom() + 24.0
     }
@@ -35415,7 +40920,7 @@ impl AppUi {
     }
 
     // ========================================================================
-    // Settings Page (Authentic Dark iPadOS 26 Inset-Grouped Flat UI — 0 Glass)
+    // Settings Page (Authentic Dark iPadOS 26 Inset-Grouped UI + Live Liquid Glass Chrome)
     // ========================================================================
     fn draw_ipad_section_header(
         r: &mut D2DRenderer,
@@ -35424,12 +40929,23 @@ impl AppUi {
         cw: f32,
         title: &str,
     ) -> f32 {
+        let tr = RectF::new(cx + 18.0, y, cw - 36.0, 20.0);
         r.draw_text(
             title,
-            RectF::new(cx + 18.0, y, cw - 36.0, 20.0),
+            RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
             12.5,
             600,
-            Color::rgba(255, 255, 255, 0.50),
+            Color::rgba(0, 0, 0, 0.42),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            title,
+            tr,
+            12.5,
+            600,
+            Color::rgba(255, 255, 255, 0.72),
             TextAlign::Left,
             true,
             false,
@@ -35445,12 +40961,23 @@ impl AppUi {
         text: &str,
         box_h: f32,
     ) -> f32 {
+        let tr = RectF::new(cx + 18.0, y + 6.0, cw - 36.0, box_h);
         r.draw_text(
             text,
-            RectF::new(cx + 18.0, y + 6.0, cw - 36.0, box_h),
+            RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
             11.8,
             400,
-            Color::rgba(255, 255, 255, 0.44),
+            Color::rgba(0, 0, 0, 0.38),
+            TextAlign::Left,
+            false,
+            true,
+        );
+        r.draw_text(
+            text,
+            tr,
+            11.8,
+            400,
+            Color::rgba(255, 255, 255, 0.64),
             TextAlign::Left,
             false,
             true,
@@ -35460,8 +40987,8 @@ impl AppUi {
 
     fn draw_ipad_card_box(r: &mut D2DRenderer, rect: RectF, single_row: bool) {
         let rad = if single_row { 18.0 } else { 16.0 };
-        r.fill_rounded_rect(rect, rad, Color::rgb(28, 28, 30));
-        r.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.065), 1.0);
+        r.fill_rounded_rect(rect, rad, Color::rgba(26, 26, 30, 0.90));
+        r.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.09), 1.0);
     }
 
     fn draw_ipad_divider(r: &mut D2DRenderer, cx: f32, cw: f32, div_y: f32) {
@@ -35496,7 +41023,13 @@ impl AppUi {
             } else {
                 0.86
             };
-            (acc.with_alpha(a), Color::rgb(255, 255, 255), 600)
+            // WCAG 2.1 AA luminance-aware foreground (>= 4.5:1 on bright accents like Teal #14B8A6 / Green #1ED760)
+            let fg_col = if acc.relative_luminance() > 0.34 {
+                Theme::HERO_PLAY_FG
+            } else {
+                Color::rgb(255, 255, 255)
+            };
+            (acc.with_alpha(a), fg_col, 600)
         } else if destructive {
             let a = if pressed {
                 0.28
@@ -35633,6 +41166,27 @@ impl AppUi {
         is_dragging: bool,
         action: UiAction,
     ) {
+        self.draw_ipad_slider_tinted(
+            r,
+            bar,
+            hit,
+            norm,
+            is_dragging,
+            Color::rgb(10, 132, 255),
+            action,
+        );
+    }
+
+    fn draw_ipad_slider_tinted(
+        &mut self,
+        r: &mut D2DRenderer,
+        bar: RectF,
+        hit: RectF,
+        norm: f32,
+        is_dragging: bool,
+        fill_color: Color,
+        action: UiAction,
+    ) {
         let n = norm.clamp(0.0, 1.0);
         let hov = is_dragging
             || (self.mouse_pos.1 >= TOP_BAR_GUARD_H
@@ -35642,7 +41196,7 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(bar.x, bar.y, (bar.w * n).max(bar.h), bar.h),
                 bar.h * 0.5,
-                Color::rgb(10, 132, 255),
+                fill_color,
             );
         }
         let cx = bar.x + bar.w * n;
@@ -35911,6 +41465,405 @@ impl AppUi {
                 "系统默认输出设备".to_string()
             }
         }
+    }
+
+    fn draw_local_nas_and_lyrics_settings_section(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        y: f32,
+        start_y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        if self.settings_scroll_to_local_nas {
+            self.settings_scroll_to_local_nas = false;
+            self.scroll_target_y = (y - start_y - 16.0).max(0.0);
+        }
+        let be_accent = PlaybackBackend::Local.accent_color();
+        let editor_open = self.nas_editor.open;
+        let has_test_msg = editor_open && self.nas_editor.test_result.is_some();
+        let editor_h = if editor_open {
+            if has_test_msg { 258.0f32 } else { 236.0f32 }
+        } else {
+            0.0f32
+        };
+        let src_count = self.settings.local_sources.len();
+        let lyr_count = self.settings.lyrics_library_dirs.len();
+        let sources_h = if src_count > 0 {
+            (src_count as f32) * 50.0 + 4.0
+        } else {
+            0.0f32
+        };
+        let lyrics_dirs_h = if lyr_count > 0 {
+            (lyr_count as f32) * 50.0 + 4.0
+        } else {
+            0.0f32
+        };
+        let card_h = 104.0 + editor_h + sources_h + lyrics_dirs_h;
+        let foot_h = 34.0f32;
+        let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
+        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "本地音乐、NAS 与歌词库");
+            let card = RectF::new(cx, cy, cw, card_h);
+            Self::draw_ipad_card_box(r, card, false);
+
+            // Row 1: Library scan + watcher + lyrics library summary
+            r.draw_text(
+                "本地曲库与歌词目录",
+                RectF::new(cx + 18.0, cy + 8.0, 180.0, 22.0),
+                14.5,
+                500,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let watcher_suffix = if local_media::is_watcher_active() {
+                " · 实时监听中"
+            } else {
+                ""
+            };
+            let summary_txt: String = if self.local_scanning {
+                "正在扫描本地与 NAS 音乐库...".to_string()
+            } else if !self.local_home_summary.is_empty() {
+                format!(
+                    "{} · 歌词库 {} 份{}",
+                    self.local_home_summary, self.local_lyrics_indexed_count, watcher_suffix
+                )
+            } else if src_count == 0 && lyr_count == 0 {
+                format!(
+                    "尚未添加音乐源（歌词库已索引 {} 份）",
+                    self.local_lyrics_indexed_count
+                )
+            } else {
+                format!(
+                    "已配置 {} 个音乐源 · {} 个歌词库目录（{} 份歌词）{}",
+                    src_count, lyr_count, self.local_lyrics_indexed_count, watcher_suffix
+                )
+            };
+            r.draw_text(
+                &summary_txt,
+                RectF::new(cx + 18.0, cy + 31.0, cw - 36.0, 20.0),
+                12.2,
+                400,
+                if self.local_scanning {
+                    Theme::SIGNAL_AMBER
+                } else if src_count > 0 || self.local_lyrics_indexed_count > 0 {
+                    Theme::SIGNAL_GREEN
+                } else {
+                    Color::rgba(255, 255, 255, 0.52)
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+            Self::draw_ipad_divider(r, cx, cw, cy + 56.0);
+
+            // Row 2: Action pills
+            let mut lx = cx + 18.0;
+            for (lbl, bw, acc, act) in [
+                ("添加本地文件夹", 112.0f32, Some(be_accent), UiAction::PickLocalFolder),
+                ("添加歌词库目录", 112.0, None, UiAction::PickLyricsLibraryDir),
+                ("打开音频文件", 100.0, None, UiAction::PickLocalAudioFiles),
+                (
+                    "添加网络源",
+                    92.0,
+                    if editor_open { Some(be_accent) } else { None },
+                    UiAction::ToggleNasEditor,
+                ),
+                ("重新扫描曲库", 100.0, None, UiAction::RescanLocalLibrary),
+            ] {
+                let br = RectF::new(lx, cy + 67.0, bw, 28.0);
+                self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
+                lx += bw + 8.0;
+            }
+
+            let mut cur_y = cy + 104.0;
+
+            // Optional Inline NAS Source Editor
+            if editor_open {
+                Self::draw_ipad_divider(r, cx, cw, cur_y);
+                cur_y += 10.0;
+                let nas_kinds: [(&str, bool, UiAction); 3] = [
+                    (
+                        "SMB / 共享",
+                        self.nas_editor.kind == LocalSourceKind::SmbShare,
+                        UiAction::SetNasEditorKind(LocalSourceKind::SmbShare),
+                    ),
+                    (
+                        "WebDAV",
+                        self.nas_editor.kind == LocalSourceKind::WebDav,
+                        UiAction::SetNasEditorKind(LocalSourceKind::WebDav),
+                    ),
+                    (
+                        "Subsonic / Navidrome",
+                        self.nas_editor.kind == LocalSourceKind::Subsonic,
+                        UiAction::SetNasEditorKind(LocalSourceKind::Subsonic),
+                    ),
+                ];
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + 18.0, cur_y, cw - 36.0, 32.0),
+                    nas_kinds,
+                    12.0,
+                    false,
+                );
+                cur_y += 42.0;
+
+                let path_ph = match self.nas_editor.kind {
+                    LocalSourceKind::SmbShare | LocalSourceKind::LocalFolder => {
+                        "路径或共享地址，例如 \\\\192.168.1.10\\music 或 Z:\\Music"
+                    }
+                    LocalSourceKind::WebDav => {
+                        "WebDAV 服务器地址，例如 https://nas.local:5006/music"
+                    }
+                    LocalSourceKind::Subsonic => {
+                        "Subsonic / Navidrome 地址，例如 http://192.168.1.10:4533"
+                    }
+                };
+                let fields_spec: [(u8, &str, String, bool); 3] = [
+                    (0, path_ph, self.nas_editor.path_or_url.clone(), false),
+                    (
+                        1,
+                        "用户名（可选，点击输入或按 Ctrl+V 粘贴）",
+                        self.nas_editor.username.clone(),
+                        false,
+                    ),
+                    (
+                        2,
+                        "密码（可选，点击输入或按 Ctrl+V 粘贴）",
+                        self.nas_editor.password.clone(),
+                        true,
+                    ),
+                ];
+                for (f_idx, placeholder, val, is_secret) in fields_spec {
+                    let fr = RectF::new(cx + 18.0, cur_y, cw - 36.0, 34.0);
+                    self.nas_editor.field_rects[f_idx as usize] = fr;
+                    let focused = self.nas_editor.focused_field == Some(f_idx);
+                    let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                        && fr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    r.fill_rounded_rect(
+                        fr,
+                        9.0,
+                        if hov || focused {
+                            Color::rgb(22, 22, 26)
+                        } else {
+                            Color::rgb(16, 16, 18)
+                        },
+                    );
+                    r.stroke_rounded_rect(
+                        fr,
+                        9.0,
+                        if focused {
+                            be_accent
+                        } else if hov {
+                            Color::rgba(255, 255, 255, 0.24)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.10)
+                        },
+                        if focused || hov { 1.3 } else { 1.0 },
+                    );
+                    let shown = if val.is_empty() {
+                        placeholder.to_string()
+                    } else if is_secret {
+                        let dots: String = "•".repeat(val.chars().count().min(32));
+                        if focused {
+                            format!("{dots}|")
+                        } else {
+                            dots
+                        }
+                    } else if focused {
+                        format!("{val}|")
+                    } else {
+                        val.clone()
+                    };
+                    r.draw_mono_text(
+                        &shown,
+                        fr.inset(12.0, 0.0),
+                        12.0,
+                        if val.is_empty() { 400 } else { 500 },
+                        if !val.is_empty() {
+                            Theme::TEXT_PRIMARY
+                        } else if focused || hov {
+                            Color::rgba(255, 255, 255, 0.72)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.44)
+                        },
+                        TextAlign::Left,
+                        true,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: fr,
+                        action: UiAction::FocusNasField(f_idx),
+                    });
+                    cur_y += 42.0;
+                }
+
+                // Action buttons for inline NAS form
+                let test_lbl = if self.nas_editor.testing {
+                    "测试中..."
+                } else {
+                    "测试连接"
+                };
+                let mut fx = cx + 18.0;
+                for (lbl, bw, acc, act) in [
+                    (test_lbl, 86.0f32, None, UiAction::TestNasConnection),
+                    ("保存并扫描", 98.0, Some(be_accent), UiAction::SaveNasSource),
+                    ("取消", 62.0, None, UiAction::ToggleNasEditor),
+                ] {
+                    let br = RectF::new(fx, cur_y + 2.0, bw, 28.0);
+                    self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
+                    fx += bw + 8.0;
+                }
+                cur_y += 38.0;
+                if let Some((ok, ref msg)) = self.nas_editor.test_result {
+                    r.draw_text(
+                        msg,
+                        RectF::new(cx + 18.0, cur_y, cw - 36.0, 18.0),
+                        11.8,
+                        500,
+                        if ok {
+                            Theme::SIGNAL_GREEN
+                        } else {
+                            Theme::ACCENT_RED
+                        },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    cur_y += 22.0;
+                }
+                cur_y += 20.0;
+            }
+
+            // Configured Local / NAS sources list
+            if src_count > 0 {
+                let sources_snap = self.settings.local_sources.clone();
+                for src in sources_snap {
+                    Self::draw_ipad_divider(r, cx, cw, cur_y);
+                    let badge = src.kind.label();
+                    let badge_w = (badge.chars().count() as f32 * 9.5 + 18.0).clamp(56.0, 112.0);
+                    let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, badge_w, 20.0);
+                    r.fill_rounded_rect(badge_r, 6.0, be_accent.with_alpha(0.20));
+                    r.stroke_rounded_rect(badge_r, 6.0, be_accent.with_alpha(0.45), 1.0);
+                    r.draw_text(
+                        badge,
+                        badge_r,
+                        10.6,
+                        600,
+                        be_accent,
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+
+                    let text_x = badge_r.right() + 10.0;
+                    let del_w = 56.0f32;
+                    let text_w = (cx + cw - 18.0 - del_w - 10.0 - text_x).max(100.0);
+                    r.draw_text(
+                        &src.name,
+                        RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
+                        13.5,
+                        500,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        &src.path_or_url,
+                        RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
+                        11.4,
+                        400,
+                        Color::rgba(255, 255, 255, 0.48),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let del_r = RectF::new(cx + cw - 18.0 - del_w, cur_y + 11.0, del_w, 28.0);
+                    self.draw_ipad_pill_btn(
+                        r,
+                        del_r,
+                        "删除",
+                        None,
+                        true,
+                        Some(UiAction::RemoveLocalSource(src.id)),
+                    );
+                    cur_y += 50.0;
+                }
+            }
+
+            // Configured Lyrics Library Directories list
+            if lyr_count > 0 {
+                let lyr_snap = self.settings.lyrics_library_dirs.clone();
+                for dir in lyr_snap {
+                    Self::draw_ipad_divider(r, cx, cw, cur_y);
+                    let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, 62.0, 20.0);
+                    r.fill_rounded_rect(badge_r, 6.0, Color::rgba(10, 132, 255, 0.20));
+                    r.stroke_rounded_rect(badge_r, 6.0, Color::rgba(10, 132, 255, 0.45), 1.0);
+                    r.draw_text(
+                        "歌词库",
+                        badge_r,
+                        10.6,
+                        600,
+                        Color::rgb(64, 156, 255),
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    let leaf = std::path::Path::new(&dir)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&dir)
+                        .to_string();
+                    let text_x = badge_r.right() + 10.0;
+                    let del_w = 56.0f32;
+                    let text_w = (cx + cw - 18.0 - del_w - 10.0 - text_x).max(100.0);
+                    r.draw_text(
+                        &leaf,
+                        RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
+                        13.5,
+                        500,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        &dir,
+                        RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
+                        11.4,
+                        400,
+                        Color::rgba(255, 255, 255, 0.48),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let del_r = RectF::new(cx + cw - 18.0 - del_w, cur_y + 11.0, del_w, 28.0);
+                    self.draw_ipad_pill_btn(
+                        r,
+                        del_r,
+                        "删除",
+                        None,
+                        true,
+                        Some(UiAction::RemoveLyricsLibraryDir(dir)),
+                    );
+                    cur_y += 50.0;
+                }
+            }
+
+            Self::draw_ipad_section_footer(
+                r,
+                cx,
+                cy + card_h,
+                cw,
+                "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录；后台实时监听文件增删并自动读取内嵌/GBK/TTML 歌词。",
+                foot_h,
+            );
+        }
+        y + sec_h
     }
 
     fn draw_settings_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
@@ -36354,8 +42307,9 @@ impl AppUi {
                 y += sec_h;
             }
             PlaybackBackend::QQMusic => {
-                let card_h = 158.0f32;
-                let foot_h = 32.0f32;
+                let has_qr = self.qq_qr_session.is_some();
+                let card_h = if has_qr { 326.0f32 } else { 158.0f32 };
+                let foot_h = 34.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
                     let cy = Self::draw_ipad_section_header(r, cx, y, cw, "QQ 音乐账号与音质");
@@ -36390,7 +42344,21 @@ impl AppUi {
 
                     let mut qbx = cx + 18.0;
                     for (lbl, bw, acc, dest, act) in [
-                        ("粘贴 Cookie", 92.0f32, Some(be_accent), false, UiAction::PasteQQCookie),
+                        (
+                            "QQ 扫码登录",
+                            96.0f32,
+                            Some(be_accent),
+                            false,
+                            UiAction::StartQQQrLogin(qq_api::QQQrLoginMode::QQ),
+                        ),
+                        (
+                            "微信扫码登录",
+                            100.0,
+                            Some(Color::rgb(7, 193, 96)),
+                            false,
+                            UiAction::StartQQQrLogin(qq_api::QQQrLoginMode::WeChat),
+                        ),
+                        ("粘贴 Cookie", 90.0, None, false, UiAction::PasteQQCookie),
                         ("打开 y.qq.com", 98.0, None, false, UiAction::OpenWebQQMusic),
                         ("清除", 56.0, None, true, UiAction::ClearQQAuth),
                     ] {
@@ -36398,11 +42366,96 @@ impl AppUi {
                         self.draw_ipad_pill_btn(r, br, lbl, acc, dest, Some(act));
                         qbx += bw + 8.0;
                     }
-                    Self::draw_ipad_divider(r, cx, cw, cy + 106.0);
+
+                    let mut q_row_y = cy + 106.0;
+                    let mut qr_btn_origin: Option<(f32, f32, qq_api::QQQrLoginMode)> = None;
+                    if let Some(ref sess) = self.qq_qr_session {
+                        Self::draw_ipad_divider(r, cx, cw, q_row_y);
+                        let qr_box = RectF::new(cx + 22.0, q_row_y + 12.0, 144.0, 144.0);
+                        r.fill_rounded_rect(qr_box, 10.0, Color::rgba(255, 255, 255, 0.98));
+                        if let Some(ref art_key) = self.qq_qr_art_key {
+                            let _ = r.draw_rounded_artwork(
+                                art_key,
+                                true,
+                                qr_box.inset(8.0, 8.0),
+                                6.0,
+                                1.0,
+                            );
+                        }
+                        let info_x = qr_box.right() + 18.0;
+                        let info_w = (cx + cw - 18.0 - info_x).max(160.0);
+                        let scan_title = match sess.mode {
+                            qq_api::QQQrLoginMode::QQ => "打开手机「QQ」扫一扫",
+                            qq_api::QQQrLoginMode::WeChat => "打开手机「微信」扫一扫",
+                        };
+                        r.draw_text(
+                            scan_title,
+                            RectF::new(info_x, q_row_y + 18.0, info_w, 22.0),
+                            14.5,
+                            600,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let status_col = match sess.status {
+                            qq_api::QQQrStatus::Scanned | qq_api::QQQrStatus::Confirmed => {
+                                Theme::SIGNAL_GREEN
+                            }
+                            qq_api::QQQrStatus::Expired | qq_api::QQQrStatus::Error => {
+                                Theme::ACCENT_RED
+                            }
+                            qq_api::QQQrStatus::Waiting => Theme::SIGNAL_AMBER,
+                        };
+                        r.draw_text(
+                            &sess.status_text,
+                            RectF::new(info_x, q_row_y + 46.0, info_w, 22.0),
+                            12.8,
+                            500,
+                            status_col,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_text(
+                            "扫码确认后自动获取完整登录凭证并同步个人「我喜欢」与歌单。",
+                            RectF::new(info_x, q_row_y + 74.0, info_w, 36.0),
+                            11.6,
+                            400,
+                            Color::rgba(255, 255, 255, 0.50),
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        qr_btn_origin = Some((info_x, q_row_y + 120.0, sess.mode));
+                        q_row_y += 168.0;
+                    }
+                    if let Some((bx0, by0, mode)) = qr_btn_origin {
+                        let ref_btn = RectF::new(bx0, by0, 96.0, 28.0);
+                        self.draw_ipad_pill_btn(
+                            r,
+                            ref_btn,
+                            "刷新二维码",
+                            None,
+                            false,
+                            Some(UiAction::StartQQQrLogin(mode)),
+                        );
+                        let cls_btn = RectF::new(ref_btn.right() + 8.0, by0, 68.0, 28.0);
+                        self.draw_ipad_pill_btn(
+                            r,
+                            cls_btn,
+                            "收起",
+                            None,
+                            false,
+                            Some(UiAction::CancelQQQrLogin),
+                        );
+                    }
+
+                    Self::draw_ipad_divider(r, cx, cw, q_row_y);
 
                     r.draw_text(
                         "QQ 音乐音质",
-                        RectF::new(cx + 18.0, cy + 106.0, 120.0, 52.0),
+                        RectF::new(cx + 18.0, q_row_y, 120.0, 52.0),
                         14.5,
                         400,
                         Theme::TEXT_PRIMARY,
@@ -36421,7 +42474,7 @@ impl AppUi {
                     let q_seg_w = (cw - 146.0).min(476.0).max(280.0);
                     self.draw_ipad_segmented(
                         r,
-                        RectF::new(cx + cw - 18.0 - q_seg_w, cy + 116.0, q_seg_w, 32.0),
+                        RectF::new(cx + cw - 18.0 - q_seg_w, q_row_y + 10.0, q_seg_w, 32.0),
                         qq_q_items,
                         11.0,
                         false,
@@ -36432,305 +42485,14 @@ impl AppUi {
                         cx,
                         cy + card_h,
                         cw,
-                        "粘贴包含 uin 与 qm_keyst 的浏览器 Cookie 可同步个人「我喜欢」与歌单；若选高音质无权限会自动平滑降级播放。",
+                        "推荐使用 QQ / 微信扫码登录；若手动粘贴，需从 F12 → Network 复制包含 qm_keyst 的完整 Cookie 请求头。",
                         foot_h,
                     );
                 }
                 y += sec_h;
             }
             PlaybackBackend::Local => {
-                let editor_open = self.nas_editor.open;
-                let has_test_msg = editor_open && self.nas_editor.test_result.is_some();
-                let editor_h = if editor_open {
-                    if has_test_msg { 258.0f32 } else { 236.0f32 }
-                } else {
-                    0.0f32
-                };
-                let src_count = self.settings.local_sources.len();
-                let sources_h = if src_count > 0 {
-                    (src_count as f32) * 50.0 + 4.0
-                } else {
-                    0.0f32
-                };
-                let card_h = 104.0 + editor_h + sources_h;
-                let foot_h = 34.0f32;
-                let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
-                if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                    let cy = Self::draw_ipad_section_header(r, cx, y, cw, "本地与 NAS 音乐源");
-                    let card = RectF::new(cx, cy, cw, card_h);
-                    Self::draw_ipad_card_box(r, card, false);
-
-                    // Row 1: Library scan summary
-                    r.draw_text(
-                        "曲库源管理",
-                        RectF::new(cx + 18.0, cy + 8.0, 140.0, 22.0),
-                        14.5,
-                        500,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    let summary_txt: String = if self.local_scanning {
-                        "正在扫描本地与 NAS 音乐库...".to_string()
-                    } else if !self.local_home_summary.is_empty() {
-                        self.local_home_summary.clone()
-                    } else if src_count == 0 {
-                        "尚未添加音乐源（点击下方按钮添加本地文件夹或 NAS）".to_string()
-                    } else {
-                        format!("已配置 {src_count} 个音乐源")
-                    };
-                    r.draw_text(
-                        &summary_txt,
-                        RectF::new(cx + 18.0, cy + 31.0, cw - 36.0, 20.0),
-                        12.2,
-                        400,
-                        if self.local_scanning {
-                            Theme::SIGNAL_AMBER
-                        } else if src_count > 0 {
-                            Theme::SIGNAL_GREEN
-                        } else {
-                            Color::rgba(255, 255, 255, 0.52)
-                        },
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    Self::draw_ipad_divider(r, cx, cw, cy + 56.0);
-
-                    // Row 2: 4 Action pills
-                    let mut lx = cx + 18.0;
-                    for (lbl, bw, acc, act) in [
-                        ("添加本地文件夹", 112.0f32, Some(be_accent), UiAction::PickLocalFolder),
-                        ("打开音频文件", 100.0, None, UiAction::PickLocalAudioFiles),
-                        (
-                            "添加网络源",
-                            92.0,
-                            if editor_open { Some(be_accent) } else { None },
-                            UiAction::ToggleNasEditor,
-                        ),
-                        ("重新扫描曲库", 100.0, None, UiAction::RescanLocalLibrary),
-                    ] {
-                        let br = RectF::new(lx, cy + 67.0, bw, 28.0);
-                        self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
-                        lx += bw + 8.0;
-                    }
-
-                    let mut cur_y = cy + 104.0;
-
-                    // Optional Inline NAS Source Editor
-                    if editor_open {
-                        Self::draw_ipad_divider(r, cx, cw, cur_y);
-                        cur_y += 10.0;
-                        let nas_kinds: [(&str, bool, UiAction); 3] = [
-                            (
-                                "SMB / 共享",
-                                self.nas_editor.kind == LocalSourceKind::SmbShare,
-                                UiAction::SetNasEditorKind(LocalSourceKind::SmbShare),
-                            ),
-                            (
-                                "WebDAV",
-                                self.nas_editor.kind == LocalSourceKind::WebDav,
-                                UiAction::SetNasEditorKind(LocalSourceKind::WebDav),
-                            ),
-                            (
-                                "Subsonic / Navidrome",
-                                self.nas_editor.kind == LocalSourceKind::Subsonic,
-                                UiAction::SetNasEditorKind(LocalSourceKind::Subsonic),
-                            ),
-                        ];
-                        self.draw_ipad_segmented(
-                            r,
-                            RectF::new(cx + 18.0, cur_y, cw - 36.0, 32.0),
-                            nas_kinds,
-                            12.0,
-                            false,
-                        );
-                        cur_y += 42.0;
-
-                        let path_ph = match self.nas_editor.kind {
-                            LocalSourceKind::SmbShare | LocalSourceKind::LocalFolder => {
-                                "路径或共享地址，例如 \\\\192.168.1.10\\music 或 Z:\\Music"
-                            }
-                            LocalSourceKind::WebDav => {
-                                "WebDAV 服务器地址，例如 https://nas.local:5006/music"
-                            }
-                            LocalSourceKind::Subsonic => {
-                                "Subsonic / Navidrome 地址，例如 http://192.168.1.10:4533"
-                            }
-                        };
-                        let fields_spec: [(u8, &str, String, bool); 3] = [
-                            (0, path_ph, self.nas_editor.path_or_url.clone(), false),
-                            (1, "用户名（可选，点击输入或按 Ctrl+V 粘贴）", self.nas_editor.username.clone(), false),
-                            (2, "密码（可选，点击输入或按 Ctrl+V 粘贴）", self.nas_editor.password.clone(), true),
-                        ];
-                        for (f_idx, placeholder, val, is_secret) in fields_spec {
-                            let fr = RectF::new(cx + 18.0, cur_y, cw - 36.0, 34.0);
-                            self.nas_editor.field_rects[f_idx as usize] = fr;
-                            let focused = self.nas_editor.focused_field == Some(f_idx);
-                            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
-                                && fr.contains(self.mouse_pos.0, self.mouse_pos.1);
-                            r.fill_rounded_rect(
-                                fr,
-                                9.0,
-                                if hov || focused {
-                                    Color::rgb(22, 22, 26)
-                                } else {
-                                    Color::rgb(16, 16, 18)
-                                },
-                            );
-                            r.stroke_rounded_rect(
-                                fr,
-                                9.0,
-                                if focused {
-                                    be_accent
-                                } else if hov {
-                                    Color::rgba(255, 255, 255, 0.24)
-                                } else {
-                                    Color::rgba(255, 255, 255, 0.10)
-                                },
-                                if focused || hov { 1.3 } else { 1.0 },
-                            );
-                            let shown = if val.is_empty() {
-                                placeholder.to_string()
-                            } else if is_secret {
-                                let dots: String = "•".repeat(val.chars().count().min(32));
-                                if focused {
-                                    format!("{dots}|")
-                                } else {
-                                    dots
-                                }
-                            } else if focused {
-                                format!("{val}|")
-                            } else {
-                                val.clone()
-                            };
-                            r.draw_mono_text(
-                                &shown,
-                                fr.inset(12.0, 0.0),
-                                12.0,
-                                if val.is_empty() { 400 } else { 500 },
-                                if !val.is_empty() {
-                                    Theme::TEXT_PRIMARY
-                                } else if focused || hov {
-                                    Color::rgba(255, 255, 255, 0.72)
-                                } else {
-                                    Color::rgba(255, 255, 255, 0.44)
-                                },
-                                TextAlign::Left,
-                                true,
-                            );
-                            self.hit_regions.push(HitRegion {
-                                rect: fr,
-                                action: UiAction::FocusNasField(f_idx),
-                            });
-                            cur_y += 42.0;
-                        }
-
-                        // Action buttons for inline NAS form
-                        let test_lbl = if self.nas_editor.testing {
-                            "测试中..."
-                        } else {
-                            "测试连接"
-                        };
-                        let mut fx = cx + 18.0;
-                        for (lbl, bw, acc, act) in [
-                            (test_lbl, 86.0f32, None, UiAction::TestNasConnection),
-                            ("保存并扫描", 98.0, Some(be_accent), UiAction::SaveNasSource),
-                            ("取消", 62.0, None, UiAction::ToggleNasEditor),
-                        ] {
-                            let br = RectF::new(fx, cur_y + 2.0, bw, 28.0);
-                            self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
-                            fx += bw + 8.0;
-                        }
-                        cur_y += 38.0;
-                        if let Some((ok, ref msg)) = self.nas_editor.test_result {
-                            r.draw_text(
-                                msg,
-                                RectF::new(cx + 18.0, cur_y, cw - 36.0, 18.0),
-                                11.8,
-                                500,
-                                if ok {
-                                    Theme::SIGNAL_GREEN
-                                } else {
-                                    Theme::ACCENT_RED
-                                },
-                                TextAlign::Left,
-                                true,
-                                false,
-                            );
-                            cur_y += 22.0;
-                        }
-                        cur_y += 20.0;
-                    }
-
-                    // Configured Local / NAS sources list
-                    if src_count > 0 {
-                        let sources_snap = self.settings.local_sources.clone();
-                        for src in sources_snap {
-                            Self::draw_ipad_divider(r, cx, cw, cur_y);
-                            let badge = src.kind.label();
-                            let badge_w = (badge.chars().count() as f32 * 9.5 + 18.0).clamp(56.0, 112.0);
-                            let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, badge_w, 20.0);
-                            r.fill_rounded_rect(badge_r, 6.0, be_accent.with_alpha(0.20));
-                            r.stroke_rounded_rect(badge_r, 6.0, be_accent.with_alpha(0.45), 1.0);
-                            r.draw_text(
-                                badge,
-                                badge_r,
-                                10.6,
-                                600,
-                                be_accent,
-                                TextAlign::Center,
-                                true,
-                                false,
-                            );
-
-                            let text_x = badge_r.right() + 10.0;
-                            let del_w = 56.0f32;
-                            let text_w = (cx + cw - 18.0 - del_w - 10.0 - text_x).max(100.0);
-                            r.draw_text(
-                                &src.name,
-                                RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
-                                13.5,
-                                500,
-                                Theme::TEXT_PRIMARY,
-                                TextAlign::Left,
-                                true,
-                                false,
-                            );
-                            r.draw_text(
-                                &src.path_or_url,
-                                RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
-                                11.4,
-                                400,
-                                Color::rgba(255, 255, 255, 0.48),
-                                TextAlign::Left,
-                                true,
-                                false,
-                            );
-                            let del_r = RectF::new(cx + cw - 18.0 - del_w, cur_y + 11.0, del_w, 28.0);
-                            self.draw_ipad_pill_btn(
-                                r,
-                                del_r,
-                                "删除",
-                                None,
-                                true,
-                                Some(UiAction::RemoveLocalSource(src.id)),
-                            );
-                            cur_y += 50.0;
-                        }
-                    }
-
-                    Self::draw_ipad_section_footer(
-                        r,
-                        cx,
-                        cy + card_h,
-                        cw,
-                        "支持本机硬盘、SMB/UNC 共享、WebDAV 与 Subsonic/Navidrome，原生直出解码并自动读取内嵌封面与同目录 .lrc/.ttml 歌词。",
-                        foot_h,
-                    );
-                }
-                y += sec_h;
+                y = self.draw_local_nas_and_lyrics_settings_section(r, cx, y, start_y, cw, view_h);
             }
             PlaybackBackend::Bilibili => {
                 let has_qr = self.bili_qr.is_some();
@@ -38003,6 +43765,10 @@ impl AppUi {
             y += sec_h;
         }
 
+        if active_be != PlaybackBackend::Local {
+            y = self.draw_local_nas_and_lyrics_settings_section(r, cx, y, start_y, cw, view_h);
+        }
+
         // --------------------------------------------------------------------
         // Section 3: 音频 (Authentic iPadOS Settings -> Music Audio Group)
         // --------------------------------------------------------------------
@@ -38194,11 +43960,24 @@ impl AppUi {
         }
 
         // --------------------------------------------------------------------
-        // Section 4: 外观与显示 (Liquid Glass, Transparency, Motion, Corner Radius, Close Action)
+        // Section 4: 外观与显示 (Liquid Glass, Style & Optics, Transparency, Motion, Custom Background, Corner Radius, Close Action)
         // --------------------------------------------------------------------
         {
-            let card_h = 48.0 * 3.0 + 82.0 + 52.0;
-            let foot_h = 32.0f32;
+            let show_glass_tuning =
+                self.settings.liquid_glass_enabled && !self.settings.reduce_transparency;
+            let glass_tuning_h = if show_glass_tuning {
+                52.0 + 62.0 + 62.0
+            } else {
+                0.0
+            };
+            let custom_bg_detail_h = match self.settings.custom_bg_mode {
+                CustomBgMode::Default => 0.0,
+                CustomBgMode::SolidColor => 76.0 + 126.0 + 60.0,
+                CustomBgMode::CustomMedia => 76.0 + 60.0 + 60.0,
+            };
+            let custom_bg_h = 52.0 + custom_bg_detail_h;
+            let card_h = 48.0 * 3.0 + glass_tuning_h + custom_bg_h + 82.0 + 52.0;
+            let foot_h = 34.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "外观与显示");
@@ -38217,6 +43996,114 @@ impl AppUi {
                 );
                 py += 48.0;
                 Self::draw_ipad_divider(r, cx, cw, py);
+
+                if show_glass_tuning {
+                    // Row 1b: Liquid Glass optical style preset (`自适应` / `清澈通透` / `柔和磨砂`)
+                    r.draw_text(
+                        "液态玻璃风格",
+                        RectF::new(cx + 18.0, py, 156.0, 52.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let style_seg_w = (cw - 190.0).clamp(220.0, 326.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - style_seg_w, py + 10.0, style_seg_w, 32.0),
+                        [
+                            (
+                                "自适应",
+                                self.settings.liquid_glass_style == LiquidGlassStyle::Auto,
+                                UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Auto),
+                            ),
+                            (
+                                "清澈通透",
+                                self.settings.liquid_glass_style == LiquidGlassStyle::Clear,
+                                UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Clear),
+                            ),
+                            (
+                                "柔和磨砂",
+                                self.settings.liquid_glass_style == LiquidGlassStyle::Frosted,
+                                UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Frosted),
+                            ),
+                        ],
+                        11.8,
+                        false,
+                    );
+                    py += 52.0;
+                    Self::draw_ipad_divider(r, cx, cw, py);
+
+                    // Row 1c: Optical refraction & edge-capture strength slider (`0%..=180%`)
+                    let cur_refr = self.settings.liquid_glass_refraction.clamp(0.0, 1.8);
+                    r.draw_text(
+                        "光学折射强度",
+                        RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
+                        14.0,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_mono_text(
+                        &format!("{:.0}%", cur_refr * 100.0),
+                        RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
+                        12.8,
+                        500,
+                        Color::rgba(255, 255, 255, 0.56),
+                        TextAlign::Right,
+                        true,
+                    );
+                    let refr_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
+                    let refr_hit = RectF::new(refr_bar.x - 6.0, py + 28.0, refr_bar.w + 12.0, 30.0);
+                    self.draw_ipad_slider(
+                        r,
+                        refr_bar,
+                        refr_hit,
+                        cur_refr / 1.8,
+                        matches!(self.active_drag, Some(ActiveDrag::LiquidGlassRefraction(_))),
+                        UiAction::ScrubLiquidGlassRefraction(refr_bar),
+                    );
+                    py += 62.0;
+                    Self::draw_ipad_divider(r, cx, cw, py);
+
+                    // Row 1d: Edge RGB chromatic dispersion strength slider (`0%..=200%`)
+                    let cur_disp = self.settings.liquid_glass_dispersion.clamp(0.0, 2.0);
+                    r.draw_text(
+                        "边缘色散强度",
+                        RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
+                        14.0,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_mono_text(
+                        &format!("{:.0}%", cur_disp * 100.0),
+                        RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
+                        12.8,
+                        500,
+                        Color::rgba(255, 255, 255, 0.56),
+                        TextAlign::Right,
+                        true,
+                    );
+                    let disp_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
+                    let disp_hit = RectF::new(disp_bar.x - 6.0, py + 28.0, disp_bar.w + 12.0, 30.0);
+                    self.draw_ipad_slider(
+                        r,
+                        disp_bar,
+                        disp_hit,
+                        cur_disp / 2.0,
+                        matches!(self.active_drag, Some(ActiveDrag::LiquidGlassDispersion(_))),
+                        UiAction::ScrubLiquidGlassDispersion(disp_bar),
+                    );
+                    py += 62.0;
+                    Self::draw_ipad_divider(r, cx, cw, py);
+                }
 
                 self.draw_ipad_toggle_row(
                     r,
@@ -38241,6 +44128,406 @@ impl AppUi {
                 );
                 py += 48.0;
                 Self::draw_ipad_divider(r, cx, cw, py);
+
+                // Row 3b: Custom Background Mode (`应用背景`: 默认深黑 / 纯色背景 / 图片与矢量)
+                r.draw_text(
+                    "应用背景",
+                    RectF::new(cx + 18.0, py, 148.0, 52.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let bg_seg_w = (cw - 184.0).clamp(236.0, 340.0);
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + cw - 18.0 - bg_seg_w, py + 10.0, bg_seg_w, 32.0),
+                    [
+                        (
+                            "默认深黑",
+                            self.settings.custom_bg_mode == CustomBgMode::Default,
+                            UiAction::SetCustomBgMode(CustomBgMode::Default),
+                        ),
+                        (
+                            "纯色背景",
+                            self.settings.custom_bg_mode == CustomBgMode::SolidColor,
+                            UiAction::SetCustomBgMode(CustomBgMode::SolidColor),
+                        ),
+                        (
+                            "图片 / 矢量",
+                            self.settings.custom_bg_mode == CustomBgMode::CustomMedia,
+                            UiAction::SetCustomBgMode(CustomBgMode::CustomMedia),
+                        ),
+                    ],
+                    11.8,
+                    false,
+                );
+                py += 52.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                match self.settings.custom_bg_mode {
+                    CustomBgMode::Default => {}
+                    CustomBgMode::SolidColor => {
+                        let [cr, cg, cb] = self.settings.custom_bg_color;
+                        let preview_col = Color::rgb(cr, cg, cb);
+                        let hex_str = format!("#{cr:02X}{cg:02X}{cb:02X}");
+
+                        // Swatches + live color preview pill & #RRGGBB readout (76px)
+                        r.draw_text(
+                            "预设与自定义颜色",
+                            RectF::new(cx + 18.0, py + 9.0, 210.0, 22.0),
+                            13.6,
+                            500,
+                            Color::rgba(255, 255, 255, 0.86),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let pill_w = 104.0f32;
+                        let pill_r = RectF::new(cx + cw - 18.0 - pill_w, py + 8.0, pill_w, 24.0);
+                        r.fill_rounded_rect(pill_r, 12.0, Color::rgba(255, 255, 255, 0.08));
+                        r.stroke_rounded_rect(pill_r, 12.0, Color::rgba(255, 255, 255, 0.14), 1.0);
+                        r.fill_circle(pill_r.x + 13.0, pill_r.center_y(), 7.0, preview_col);
+                        r.stroke_rounded_rect(
+                            RectF::new(pill_r.x + 6.0, pill_r.center_y() - 7.0, 14.0, 14.0),
+                            7.0,
+                            Color::rgba(255, 255, 255, 0.40),
+                            1.0,
+                        );
+                        r.draw_mono_text(
+                            &hex_str,
+                            RectF::new(pill_r.x + 24.0, pill_r.y, pill_r.w - 30.0, pill_r.h),
+                            11.5,
+                            600,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Center,
+                            true,
+                        );
+
+                        let sw_sz = 26.0f32;
+                        let sw_gap = 12.0f32;
+                        let sw_y = py + 41.0;
+                        let mut sx = cx + 18.0;
+                        for (rgb, _name) in CUSTOM_BG_SWATCHES {
+                            let sr = RectF::new(sx, sw_y, sw_sz, sw_sz);
+                            let selected = self.settings.custom_bg_color == rgb;
+                            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                                && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            let col = Color::rgb(rgb[0], rgb[1], rgb[2]);
+                            if selected {
+                                r.fill_circle(
+                                    sr.center_x(),
+                                    sr.center_y(),
+                                    sw_sz * 0.5 + 2.5,
+                                    Color::rgba(255, 255, 255, 0.92),
+                                );
+                                r.fill_circle(
+                                    sr.center_x(),
+                                    sr.center_y(),
+                                    sw_sz * 0.5 + 0.5,
+                                    Color::rgb(26, 26, 30),
+                                );
+                            }
+                            r.fill_circle(
+                                sr.center_x(),
+                                sr.center_y(),
+                                sw_sz * 0.5 - if selected { 1.5 } else { 0.0 },
+                                col,
+                            );
+                            r.stroke_rounded_rect(
+                                sr,
+                                sw_sz * 0.5,
+                                if hov && !selected {
+                                    Color::rgba(255, 255, 255, 0.65)
+                                } else {
+                                    Color::rgba(255, 255, 255, 0.22)
+                                },
+                                1.0,
+                            );
+                            self.hit_regions.push(HitRegion {
+                                rect: sr.inset(-3.0, -3.0),
+                                action: UiAction::SetCustomBgColor(rgb),
+                            });
+                            sx += sw_sz + sw_gap;
+                        }
+                        py += 76.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+
+                        // R / G / B sliders (3 * 40.0 + 6.0 = 126px)
+                        let rgb_specs: [(&str, u8, Color, bool, fn(RectF) -> UiAction); 3] = [
+                            (
+                                "R",
+                                cr,
+                                Color::rgb(255, 69, 58),
+                                matches!(self.active_drag, Some(ActiveDrag::CustomBgRed(_))),
+                                UiAction::ScrubCustomBgRed,
+                            ),
+                            (
+                                "G",
+                                cg,
+                                Color::rgb(48, 209, 88),
+                                matches!(self.active_drag, Some(ActiveDrag::CustomBgGreen(_))),
+                                UiAction::ScrubCustomBgGreen,
+                            ),
+                            (
+                                "B",
+                                cb,
+                                Color::rgb(10, 132, 255),
+                                matches!(self.active_drag, Some(ActiveDrag::CustomBgBlue(_))),
+                                UiAction::ScrubCustomBgBlue,
+                            ),
+                        ];
+                        let mut ry = py + 3.0;
+                        for (lbl, val, tint, dragging, mk_act) in rgb_specs {
+                            r.draw_mono_text(
+                                lbl,
+                                RectF::new(cx + 18.0, ry, 24.0, 40.0),
+                                12.8,
+                                700,
+                                tint,
+                                TextAlign::Left,
+                                true,
+                            );
+                            let bar_x = cx + 48.0;
+                            let bar_w = (cw - 114.0).max(100.0);
+                            let bar = RectF::new(bar_x, ry + 18.0, bar_w, 4.0);
+                            let hit = RectF::new(bar.x - 6.0, ry + 5.0, bar.w + 12.0, 30.0);
+                            self.draw_ipad_slider_tinted(
+                                r,
+                                bar,
+                                hit,
+                                (val as f32) / 255.0,
+                                dragging,
+                                tint,
+                                mk_act(bar),
+                            );
+                            r.draw_mono_text(
+                                &format!("{val:>3}"),
+                                RectF::new(cx + cw - 58.0, ry, 40.0, 40.0),
+                                12.2,
+                                500,
+                                Color::rgba(255, 255, 255, 0.72),
+                                TextAlign::Right,
+                                true,
+                            );
+                            ry += 40.0;
+                        }
+                        py += 126.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+
+                        // Dimming scrim slider (60px)
+                        let cur_dim = self.settings.custom_bg_dim.clamp(0.0, 0.85);
+                        r.draw_text(
+                            "背景压暗强度",
+                            RectF::new(cx + 18.0, py + 8.0, 220.0, 22.0),
+                            13.8,
+                            400,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_mono_text(
+                            &format!("{:.0}%", cur_dim * 100.0),
+                            RectF::new(cx + cw - 92.0, py + 8.0, 74.0, 22.0),
+                            12.6,
+                            500,
+                            Color::rgba(255, 255, 255, 0.62),
+                            TextAlign::Right,
+                            true,
+                        );
+                        let dim_bar = RectF::new(cx + 22.0, py + 40.0, (cw - 44.0).max(120.0), 4.0);
+                        let dim_hit = RectF::new(dim_bar.x - 6.0, py + 27.0, dim_bar.w + 12.0, 30.0);
+                        self.draw_ipad_slider(
+                            r,
+                            dim_bar,
+                            dim_hit,
+                            cur_dim / 0.85,
+                            matches!(self.active_drag, Some(ActiveDrag::CustomBgDim(_))),
+                            UiAction::ScrubCustomBgDim(dim_bar),
+                        );
+                        py += 60.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+                    }
+                    CustomBgMode::CustomMedia => {
+                        // File Picker + filename + media kind badge + Clear (76px)
+                        let trimmed_path = self.settings.custom_bg_path.trim().to_string();
+                        let has_file = !trimmed_path.is_empty();
+                        let loaded_kind = r.loaded_custom_bg_media_kind();
+                        let kind = if loaded_kind != CustomBgMediaKind::None {
+                            loaded_kind
+                        } else if has_file {
+                            custom_bg::detect_media_kind_from_path(&trimmed_path)
+                        } else {
+                            CustomBgMediaKind::None
+                        };
+                        let (kind_lbl, kind_col) = match kind {
+                            CustomBgMediaKind::StaticImage => ("位图", ios_blue),
+                            CustomBgMediaKind::AnimatedImage => ("动图", Color::rgb(48, 209, 88)),
+                            CustomBgMediaKind::StaticSvg => ("矢量 SVG", Color::rgb(175, 82, 222)),
+                            CustomBgMediaKind::AnimatedSvg => ("动态 SVG", Color::rgb(255, 159, 10)),
+                            CustomBgMediaKind::Video => ("视频", Theme::ACCENT_RED),
+                            CustomBgMediaKind::None => ("", Theme::TEXT_MUTED),
+                        };
+
+                        r.draw_text(
+                            "背景文件",
+                            RectF::new(cx + 18.0, py + 11.0, 110.0, 24.0),
+                            14.0,
+                            500,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if !kind_lbl.is_empty() {
+                            let bw = 72.0f32;
+                            let br = RectF::new(cx + 110.0, py + 13.0, bw, 20.0);
+                            r.fill_rounded_rect(br, 10.0, kind_col.with_alpha(0.22));
+                            r.stroke_rounded_rect(br, 10.0, kind_col.with_alpha(0.55), 1.0);
+                            r.draw_text(
+                                kind_lbl,
+                                br.inset(4.0, 0.0),
+                                10.8,
+                                600,
+                                kind_col.lerp(Theme::TEXT_PRIMARY, 0.35),
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                        }
+
+                        let pick_w = 88.0f32;
+                        let clr_w = 64.0f32;
+                        let right_edge = cx + cw - 18.0;
+                        if has_file {
+                            let clr_r = RectF::new(right_edge - clr_w, py + 10.0, clr_w, 28.0);
+                            let pick_r = RectF::new(clr_r.x - 8.0 - pick_w, py + 10.0, pick_w, 28.0);
+                            self.draw_ipad_pill_btn(
+                                r,
+                                pick_r,
+                                "选择文件",
+                                Some(ios_blue),
+                                false,
+                                Some(UiAction::PickCustomBgFile),
+                            );
+                            self.draw_ipad_pill_btn(
+                                r,
+                                clr_r,
+                                "清除",
+                                None,
+                                true,
+                                Some(UiAction::ClearCustomBgFile),
+                            );
+                        } else {
+                            let pick_r = RectF::new(right_edge - pick_w, py + 10.0, pick_w, 28.0);
+                            self.draw_ipad_pill_btn(
+                                r,
+                                pick_r,
+                                "选择文件",
+                                Some(ios_blue),
+                                false,
+                                Some(UiAction::PickCustomBgFile),
+                            );
+                        }
+
+                        let file_disp = if has_file {
+                            std::path::Path::new(&trimmed_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&trimmed_path)
+                                .to_string()
+                        } else {
+                            "支持 PNG / JPG / WebP / GIF / 静态与动态 SVG / MP4".to_string()
+                        };
+                        r.draw_text(
+                            &file_disp,
+                            RectF::new(cx + 18.0, py + 44.0, cw - 36.0, 20.0),
+                            11.8,
+                            400,
+                            if has_file {
+                                Color::rgba(255, 255, 255, 0.72)
+                            } else {
+                                Color::rgba(255, 255, 255, 0.50)
+                            },
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        py += 76.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+
+                        // Dimming scrim slider (60px)
+                        let cur_dim = self.settings.custom_bg_dim.clamp(0.0, 0.85);
+                        r.draw_text(
+                            "背景压暗强度",
+                            RectF::new(cx + 18.0, py + 8.0, 220.0, 22.0),
+                            13.8,
+                            400,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_mono_text(
+                            &format!("{:.0}%", cur_dim * 100.0),
+                            RectF::new(cx + cw - 92.0, py + 8.0, 74.0, 22.0),
+                            12.6,
+                            500,
+                            Color::rgba(255, 255, 255, 0.62),
+                            TextAlign::Right,
+                            true,
+                        );
+                        let dim_bar = RectF::new(cx + 22.0, py + 40.0, (cw - 44.0).max(120.0), 4.0);
+                        let dim_hit = RectF::new(dim_bar.x - 6.0, py + 27.0, dim_bar.w + 12.0, 30.0);
+                        self.draw_ipad_slider(
+                            r,
+                            dim_bar,
+                            dim_hit,
+                            cur_dim / 0.85,
+                            matches!(self.active_drag, Some(ActiveDrag::CustomBgDim(_))),
+                            UiAction::ScrubCustomBgDim(dim_bar),
+                        );
+                        py += 60.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+
+                        // Background softness blur slider (60px)
+                        let cur_blur = self.settings.custom_bg_blur.clamp(0.0, 24.0);
+                        r.draw_text(
+                            "背景柔和模糊",
+                            RectF::new(cx + 18.0, py + 8.0, 220.0, 22.0),
+                            13.8,
+                            400,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_mono_text(
+                            &format!("{:.0} px", cur_blur),
+                            RectF::new(cx + cw - 92.0, py + 8.0, 74.0, 22.0),
+                            12.6,
+                            500,
+                            Color::rgba(255, 255, 255, 0.62),
+                            TextAlign::Right,
+                            true,
+                        );
+                        let blur_bar = RectF::new(cx + 22.0, py + 40.0, (cw - 44.0).max(120.0), 4.0);
+                        let blur_hit = RectF::new(blur_bar.x - 6.0, py + 27.0, blur_bar.w + 12.0, 30.0);
+                        self.draw_ipad_slider(
+                            r,
+                            blur_bar,
+                            blur_hit,
+                            cur_blur / 24.0,
+                            matches!(self.active_drag, Some(ActiveDrag::CustomBgBlur(_))),
+                            UiAction::ScrubCustomBgBlur(blur_bar),
+                        );
+                        py += 60.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+                    }
+                }
 
                 // Row 4: Window Corner Radius presets + flat slider
                 let cur_rad = self.settings.window_corner_radius.clamp(0.0, 28.0);
@@ -38331,7 +44618,7 @@ impl AppUi {
                     cx,
                     cy + card_h,
                     cw,
-                    "液态玻璃默认开启，作用于侧栏与浮层控件；设置页始终使用纯黑静态界面以节省 GPU 资源。",
+                    "液态玻璃默认开启，在主界面与设置页的侧栏和浮层控件上实时折射背景；支持自定义纯色、图片、矢量 SVG 与动态背景。",
                     foot_h,
                 );
             }
@@ -38883,8 +45170,8 @@ impl AppUi {
         // Section 6: 歌词显示与动效
         // --------------------------------------------------------------------
         {
-            let card_h = 82.0 + lyr_extra + 48.0 * 10.0 + 52.0 + 52.0 + 52.0;
-            let foot_h = 32.0f32;
+            let card_h = 82.0 + lyr_extra + 48.0 * 11.0 + 52.0 * 4.0 + 56.0 + 78.0 + 48.0 + 54.0;
+            let foot_h = 44.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "歌词显示与动效");
@@ -39039,6 +45326,12 @@ impl AppUi {
                         self.settings.lyrics_blur_downsample,
                         UiAction::ToggleLyricsBlurDownsample,
                     ),
+                    (
+                        411,
+                        "繁体歌词自动隐藏翻译",
+                        self.settings.lyrics_auto_hide_trad_zh_translation,
+                        UiAction::ToggleLyricsAutoHideTradZhTranslation,
+                    ),
                 ] {
                     Self::draw_ipad_divider(r, cx, cw, ry);
                     self.draw_ipad_toggle_row(r, RectF::new(cx, ry, cw, 48.0), k, title, "", on, act);
@@ -39168,13 +45461,249 @@ impl AppUi {
                     11.5,
                     false,
                 );
+                ry += 52.0;
+
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                r.draw_text(
+                    "歌词背景渲染管线",
+                    RectF::new(cx + 18.0, ry, 210.0, 52.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let pipe_w = (cw - 246.0).min(280.0).max(196.0);
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + cw - 18.0 - pipe_w, ry + 10.0, pipe_w, 32.0),
+                    [
+                        (
+                            "新版高精度",
+                            self.settings.lyrics_aurora_pipeline
+                                == LyricsAuroraPipeline::HighPrecision,
+                            UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::HighPrecision),
+                        ),
+                        (
+                            "经典轻量",
+                            self.settings.lyrics_aurora_pipeline == LyricsAuroraPipeline::Legacy,
+                            UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::Legacy),
+                        ),
+                    ],
+                    11.8,
+                    false,
+                );
+                ry += 52.0;
+
+                // Lyrics Font Size (`75% - 150%`)
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                let cur_scale = self
+                    .settings
+                    .lyrics_font_style
+                    .lyrics_font_scale
+                    .clamp(
+                        d2d_renderer::LYRICS_FONT_SCALE_MIN,
+                        d2d_renderer::LYRICS_FONT_SCALE_MAX,
+                    );
+                r.draw_text(
+                    "歌词字体大小",
+                    RectF::new(cx + 18.0, ry, 140.0, 56.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let scale_dec_x = cx + 164.0;
+                let scale_dec_r = RectF::new(scale_dec_x, ry + 15.0, 28.0, 26.0);
+                self.draw_ipad_pill_btn(
+                    r,
+                    scale_dec_r,
+                    "-",
+                    None,
+                    false,
+                    Some(UiAction::SetLyricsFontScale(
+                        (cur_scale - 0.05).max(d2d_renderer::LYRICS_FONT_SCALE_MIN),
+                    )),
+                );
+                let scale_val_w = 54.0f32;
+                let scale_inc_r = RectF::new(
+                    cx + cw - 18.0 - scale_val_w - 8.0 - 28.0,
+                    ry + 15.0,
+                    28.0,
+                    26.0,
+                );
+                let scale_bar_x = scale_dec_r.right() + 10.0;
+                let scale_bar_w = (scale_inc_r.x - 10.0 - scale_bar_x).max(80.0);
+                let scale_bar = RectF::new(scale_bar_x, ry + 26.0, scale_bar_w, 4.0);
+                let scale_hit = RectF::new(scale_bar_x - 6.0, ry + 12.0, scale_bar_w + 12.0, 32.0);
+                let scale_t = ((cur_scale - d2d_renderer::LYRICS_FONT_SCALE_MIN)
+                    / (d2d_renderer::LYRICS_FONT_SCALE_MAX
+                        - d2d_renderer::LYRICS_FONT_SCALE_MIN))
+                    .clamp(0.0, 1.0);
+                self.draw_ipad_slider(
+                    r,
+                    scale_bar,
+                    scale_hit,
+                    scale_t,
+                    matches!(self.active_drag, Some(ActiveDrag::LyricsFontScale(_))),
+                    UiAction::ScrubLyricsFontScale(scale_bar),
+                );
+                self.draw_ipad_pill_btn(
+                    r,
+                    scale_inc_r,
+                    "+",
+                    None,
+                    false,
+                    Some(UiAction::SetLyricsFontScale(
+                        (cur_scale + 0.05).min(d2d_renderer::LYRICS_FONT_SCALE_MAX),
+                    )),
+                );
+                r.draw_mono_text(
+                    &format!("{}%", (cur_scale * 100.0).round() as u32),
+                    RectF::new(scale_inc_r.right() + 8.0, ry + 15.0, scale_val_w, 26.0),
+                    12.4,
+                    500,
+                    Color::rgba(255, 255, 255, 0.72),
+                    TextAlign::Right,
+                    true,
+                );
+                ry += 56.0;
+
+                // Lyrics Font Weight (`Light / Regular / Medium / SemiBold / Bold / ExtraBold`)
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                let cur_weight = self.settings.lyrics_font_style.weight_preset();
+                r.draw_text(
+                    "歌词字体粗细",
+                    RectF::new(cx + 18.0, ry + 9.0, 180.0, 22.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_mono_text(
+                    &format!("{}", cur_weight.as_u16()),
+                    RectF::new(cx + cw - 78.0, ry + 10.0, 60.0, 20.0),
+                    11.8,
+                    500,
+                    Color::rgba(255, 255, 255, 0.50),
+                    TextAlign::Right,
+                    true,
+                );
+                let weight_items: [(&str, bool, UiAction); 6] = std::array::from_fn(|i| {
+                    let preset = d2d_renderer::LyricsFontWeightPreset::ALL[i];
+                    (
+                        preset.label_zh(),
+                        cur_weight == preset,
+                        UiAction::SetLyricsFontWeight(preset),
+                    )
+                });
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + 18.0, ry + 37.0, cw - 36.0, 32.0),
+                    weight_items,
+                    11.6,
+                    false,
+                );
+                ry += 78.0;
+
+                // Lyrics Font Italic Toggle
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, ry, cw, 48.0),
+                    412,
+                    "歌词斜体显示",
+                    "",
+                    self.settings.lyrics_font_style.lyrics_font_italic,
+                    UiAction::ToggleLyricsFontItalic,
+                );
+                ry += 48.0;
+
+                // Custom Lyrics Font Import & Reset
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                let has_custom_font = self.settings.lyrics_font_style.has_custom_font();
+                let custom_font_lbl = if has_custom_font {
+                    if self
+                        .settings
+                        .lyrics_font_style
+                        .lyrics_custom_font_family
+                        .trim()
+                        .is_empty()
+                    {
+                        std::path::Path::new(
+                            &self.settings.lyrics_font_style.lyrics_custom_font_path,
+                        )
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("自定义字体")
+                        .to_string()
+                    } else {
+                        self.settings
+                            .lyrics_font_style
+                            .lyrics_custom_font_family
+                            .clone()
+                    }
+                } else {
+                    "系统默认".to_string()
+                };
+                let reset_w = if has_custom_font { 82.0f32 } else { 0.0f32 };
+                let import_w = 96.0f32;
+                let btns_total_w = import_w + if has_custom_font { reset_w + 8.0 } else { 0.0 };
+                r.draw_text(
+                    "自定义歌词字体",
+                    RectF::new(cx + 18.0, ry + 7.0, (cw - btns_total_w - 48.0).max(120.0), 22.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    &custom_font_lbl,
+                    RectF::new(cx + 18.0, ry + 29.0, (cw - btns_total_w - 48.0).max(120.0), 18.0),
+                    11.8,
+                    500,
+                    if has_custom_font {
+                        Theme::ACCENT_RED.with_alpha(0.92)
+                    } else {
+                        Theme::TEXT_SECONDARY
+                    },
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let import_x = cx + cw - 18.0 - btns_total_w;
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(import_x, ry + 12.0, import_w, 30.0),
+                    "导入字体...",
+                    None,
+                    false,
+                    Some(UiAction::ImportLyricsCustomFont),
+                );
+                if has_custom_font {
+                    self.draw_ipad_pill_btn(
+                        r,
+                        RectF::new(import_x + import_w + 8.0, ry + 12.0, reset_w, 30.0),
+                        "恢复默认",
+                        None,
+                        false,
+                        Some(UiAction::ResetLyricsCustomFont),
+                    );
+                }
 
                 Self::draw_ipad_section_footer(
                     r,
                     cx,
                     cy + card_h,
                     cw,
-                    "沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；开启降采样可将未唱行景深降至 0.75× 节能。",
+                    "沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；旧显卡或核显卡顿时可将背景渲染管线切为「经典轻量」即时降载。",
                     foot_h,
                 );
             }
@@ -39709,10 +46238,19 @@ impl AppUi {
     // Floating Popovers (Up Next Queue & Volume/Output Quick Popover) + Banner
     // ========================================================================
     fn draw_queue_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
+        let is_closing = !self.show_queue_popover;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.queue_popover_open_spring.value
+        };
+        if open_t <= 0.012 {
+            return;
+        }
         let q = self.active_queue_tracks_cached();
         let pop_w = 336.0;
         let pop_h = 368.0f32.min((area.h - 140.0).max(220.0));
-        let pop = RectF::new(
+        let computed_pop = RectF::new(
             (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w)
                 .min(area.right() - pop_w - 18.0),
             area.bottom()
@@ -39723,40 +46261,45 @@ impl AppUi {
             pop_w,
             pop_h,
         );
-        self.queue_popover_rect = pop;
-        // Swallow background clicks on popover glass so they never click underlying rows!
-        self.hit_regions.push(HitRegion {
-            rect: pop,
-            action: UiAction::SwallowClick,
-        });
-        let open_t = if self.settings.reduce_motion {
-            1.0
+        let pop = if is_closing && self.queue_popover_rect.w > 10.0 && self.queue_popover_rect.h > 10.0
+        {
+            self.queue_popover_rect
         } else {
-            self.queue_popover_open_spring.value.clamp(0.0, 1.0)
+            self.queue_popover_rect = computed_pop;
+            computed_pop
         };
-        let anim_pop = Self::morph_popover_rect(pop, pop.right() - 28.0, pop.bottom(), open_t);
-        if self.glass_off() {
-            r.fill_rounded_rect(
-                RectF::new(anim_pop.x + 2.0, anim_pop.y + 6.0, anim_pop.w - 4.0, anim_pop.h),
-                18.0,
-                Color::rgba(0, 0, 0, 0.38 * open_t),
-            );
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            // Swallow background clicks on popover glass so they never click underlying rows!
+            self.hit_regions.push(HitRegion {
+                rect: pop,
+                action: UiAction::SwallowClick,
+            });
         }
-        r.draw_liquid_glass(
-            anim_pop,
-            18.0,
+        let anchor = if self.queue_popover_anchor.w > 4.0 && self.queue_popover_anchor.h > 4.0 {
+            self.queue_popover_anchor
+        } else {
+            RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
+        };
+        let morph = compute_popover_morph(pop, anchor, 18.0, open_t, is_closing, false);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             20.0,
-            Color::rgba(22, 24, 30, 0.44 * open_t),
-            Theme::GLASS_RIM_LIGHT.with_alpha(Theme::GLASS_RIM_LIGHT.a * open_t),
+            Theme::GLASS_REGULAR_FILL,
+            Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
-        let pushed_pop_alpha = if open_t < 0.992 {
-            r.push_clip(anim_pop);
-            r.push_opacity_layer(anim_pop, (open_t * 1.25).clamp(0.0, 1.0))
-        } else {
-            false
-        };
-        let pushed_pop_clip = open_t < 0.992;
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, pop, &morph);
         let playing_be = self.effective_playing_backend();
         let queue_hdr = if self.hybrid_queue_active {
             format!("待播清单（混合队列 · {}）", q.len())
@@ -39791,11 +46334,9 @@ impl AppUi {
                 true,
                 false,
             );
-            if pushed_pop_alpha {
-                r.pop_layer();
-            }
-            if pushed_pop_clip {
-                r.pop_clip();
+            Self::end_popover_morph_content(r, morph_guard);
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
             }
             return;
         }
@@ -39897,15 +46438,22 @@ impl AppUi {
                 Color::rgba(255, 255, 255, 0.36),
             );
         }
-        if pushed_pop_alpha {
-            r.pop_layer();
-        }
-        if pushed_pop_clip {
-            r.pop_clip();
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
         }
     }
 
     fn draw_more_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
+        let is_closing = !self.show_more_popover;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.more_popover_open_spring.value
+        };
+        if open_t <= 0.012 {
+            return;
+        }
         let has_track = !self.smtc.title.trim().is_empty();
         let parsed_artists =
             backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title));
@@ -39927,45 +46475,51 @@ impl AppUi {
             + sleep_sec_h
             + (extra_rows as f32) * 34.0
             + if extra_rows > 0 { 8.0 } else { 0.0 };
-        let pop = RectF::new(
+        let computed_pop = RectF::new(
             (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
                 .min(area.right() - pop_w - 24.0),
             area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN - pop_h - 10.0,
             pop_w,
             pop_h,
         );
-        self.hit_regions.push(HitRegion {
-            rect: pop,
-            action: UiAction::SwallowClick,
-        });
-        let open_t = if self.settings.reduce_motion {
-            1.0
+        let pop = if is_closing && self.more_popover_rect.w > 10.0 && self.more_popover_rect.h > 10.0
+        {
+            self.more_popover_rect
         } else {
-            self.more_popover_open_spring.value.clamp(0.0, 1.0)
+            self.more_popover_rect = computed_pop;
+            computed_pop
         };
-        let anim_pop = Self::morph_popover_rect(pop, pop.right() - 28.0, pop.bottom(), open_t);
-        if self.glass_off() {
-            r.fill_rounded_rect(
-                RectF::new(anim_pop.x + 2.0, anim_pop.y + 6.0, anim_pop.w - 4.0, anim_pop.h),
-                18.0,
-                Color::rgba(0, 0, 0, 0.38 * open_t),
-            );
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: pop,
+                action: UiAction::SwallowClick,
+            });
         }
-        r.draw_liquid_glass(
-            anim_pop,
-            18.0,
+        let anchor = if self.more_popover_anchor.w > 4.0 && self.more_popover_anchor.h > 4.0 {
+            self.more_popover_anchor
+        } else {
+            RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
+        };
+        let morph = compute_popover_morph(pop, anchor, 18.0, open_t, is_closing, false);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             20.0,
-            Color::rgba(22, 24, 30, 0.56 * open_t),
-            Theme::GLASS_RIM_LIGHT.with_alpha(Theme::GLASS_RIM_LIGHT.a * open_t),
+            Theme::GLASS_REGULAR_FILL,
+            Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
-        let pushed_more_clip = open_t < 0.992;
-        let pushed_more_alpha = if pushed_more_clip {
-            r.push_clip(anim_pop);
-            r.push_opacity_layer(anim_pop, (open_t * 1.25).clamp(0.0, 1.0))
-        } else {
-            false
-        };
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, pop, &morph);
 
         let vol = self
             .smtc
@@ -40178,15 +46732,22 @@ impl AppUi {
             rect: set_btn,
             action: UiAction::Navigate(PageRoute::Settings),
         });
-        if pushed_more_alpha {
-            r.pop_layer();
-        }
-        if pushed_more_clip {
-            r.pop_clip();
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
         }
     }
 
     fn draw_output_device_popover(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let is_closing = !self.show_output_device_popover;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.output_device_popover_open_spring.value
+        };
+        if open_t <= 0.012 {
+            return;
+        }
         let ios_blue = Color::rgb(10, 132, 255);
         let pop_w = 376.0f32.min((win_rect.w - 32.0).max(260.0));
         let follow_h = 52.0f32;
@@ -40223,47 +46784,61 @@ impl AppUi {
             ((win_rect.y + 132.0).clamp(min_y, max_y), true)
         };
 
-        let pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
-        self.output_device_popover_rect = pop;
-
-        // Outside-click dismiss scrim (pushed before popover SwallowClick so reverse hit-test prefers popover!)
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::CloseOutputDevicePopover,
-        });
-        self.hit_regions.push(HitRegion {
-            rect: pop,
-            action: UiAction::SwallowClick,
-        });
-
-        let open_t = if self.settings.reduce_motion {
-            1.0
+        let computed_pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
+        let pop = if is_closing
+            && self.output_device_popover_rect.w > 10.0
+            && self.output_device_popover_rect.h > 10.0
+        {
+            self.output_device_popover_rect
         } else {
-            self.output_device_popover_open_spring.value.clamp(0.0, 1.0)
+            self.output_device_popover_rect = computed_pop;
+            computed_pop
         };
-        let morph_y = if opened_below { pop.y } else { pop.bottom() };
-        let anim_pop = Self::morph_popover_rect(pop, pop.right() - 24.0, morph_y, open_t);
 
-        r.fill_rounded_rect(
-            RectF::new(anim_pop.x + 3.0, anim_pop.y + 8.0, anim_pop.w - 6.0, anim_pop.h),
-            18.0,
-            Color::rgba(0, 0, 0, 0.48 * open_t),
-        );
-        r.draw_liquid_glass(
-            anim_pop,
-            18.0,
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            // Outside-click dismiss scrim (pushed before popover SwallowClick so reverse hit-test prefers popover!)
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::CloseOutputDevicePopover,
+            });
+            self.hit_regions.push(HitRegion {
+                rect: pop,
+                action: UiAction::SwallowClick,
+            });
+        }
+
+        let morph_y = if opened_below { pop.y } else { pop.bottom() };
+        let eff_anchor = if anchor.w > 4.0 && anchor.h > 4.0 {
+            // True live absolute window coordinates of the Settings output-device row trigger
+            RectF::new(
+                (anchor.right() - 48.0).max(anchor.x),
+                anchor.center_y() - 16.0,
+                44.0,
+                32.0,
+            )
+        } else {
+            RectF::new(pop.right() - 44.0, morph_y - 16.0, 36.0, 32.0)
+        };
+        let morph = compute_popover_morph(pop, eff_anchor, 18.0, open_t, is_closing, false);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             20.0,
-            Color::rgba(24, 26, 34, 0.86 * open_t),
-            Theme::GLASS_RIM_LIGHT.with_alpha(Theme::GLASS_RIM_LIGHT.a * open_t),
+            Theme::GLASS_REGULAR_FILL,
+            Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
-        let pushed_pop_clip = open_t < 0.992;
-        let pushed_pop_alpha = if pushed_pop_clip {
-            r.push_clip(anim_pop);
-            r.push_opacity_layer(anim_pop, (open_t * 1.25).clamp(0.0, 1.0))
-        } else {
-            false
-        };
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, pop, &morph);
 
         r.draw_text(
             "选择音频输出设备",
@@ -40490,18 +47065,32 @@ impl AppUi {
             );
         }
 
-        if pushed_pop_alpha {
-            r.pop_layer();
-        }
-        if pushed_pop_clip {
-            r.pop_clip();
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
         }
     }
 
     fn draw_context_menu(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        let Some(mut cm) = self.context_menu.take() else {
+        let is_closing = self.context_menu.is_none();
+        let Some(mut cm) = (if is_closing {
+            self.closing_context_menu.take()
+        } else {
+            self.context_menu.take()
+        }) else {
             return;
         };
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.context_menu_open_spring.value
+        };
+        if open_t <= 0.012 {
+            if !is_closing {
+                self.context_menu = Some(cm);
+            }
+            return;
+        }
 
         enum CtxMenuItem {
             Action {
@@ -40660,12 +47249,23 @@ impl AppUi {
                         });
                         items.push(CtxMenuItem::Divider);
                     }
+                    let is_local_track = tr.id.starts_with("local:")
+                        || tr.id.starts_with("webdav:")
+                        || tr.id.starts_with("subsonic:");
                     items.push(CtxMenuItem::Action {
                         label: "下一首播放".to_string(),
                         action: UiAction::PlayNextTrack(tr.clone()),
                         accent: false,
                         toggle_state: None,
                     });
+                    if tr.id.starts_with("local:") {
+                        items.push(CtxMenuItem::Action {
+                            label: "在资源管理器中显示".to_string(),
+                            action: UiAction::RevealLocalTrackInExplorer(tr.id.clone()),
+                            accent: false,
+                            toggle_state: None,
+                        });
+                    }
                     if is_ne_in_am {
                         items.push(CtxMenuItem::Action {
                             label: "转码并上传至 Apple Music 资料库".to_string(),
@@ -40677,22 +47277,24 @@ impl AppUi {
                             toggle_state: None,
                         });
                     }
-                    items.push(CtxMenuItem::Action {
-                        label: if is_ne_in_am {
-                            if cm.show_playlist_submenu {
-                                "添加到 Apple Music 歌单 ▾".to_string()
+                    if !is_local_track {
+                        items.push(CtxMenuItem::Action {
+                            label: if is_ne_in_am {
+                                if cm.show_playlist_submenu {
+                                    "添加到 Apple Music 歌单 ▾".to_string()
+                                } else {
+                                    "添加到 Apple Music 歌单 ›".to_string()
+                                }
+                            } else if cm.show_playlist_submenu {
+                                "添加到歌单 ▾".to_string()
                             } else {
-                                "添加到 Apple Music 歌单 ›".to_string()
-                            }
-                        } else if cm.show_playlist_submenu {
-                            "添加到歌单 ▾".to_string()
-                        } else {
-                            "添加到歌单 ›".to_string()
-                        },
-                        action: UiAction::ToggleContextPlaylistSubmenu,
-                        accent: false,
-                        toggle_state: None,
-                    });
+                                "添加到歌单 ›".to_string()
+                            },
+                            action: UiAction::ToggleContextPlaylistSubmenu,
+                            accent: false,
+                            toggle_state: None,
+                        });
+                    }
                     let eff_id = tr.effective_adam_id();
                     if !is_ne_in_am
                         && !eff_id.is_empty()
@@ -40804,6 +47406,12 @@ impl AppUi {
                             accent: true,
                             toggle_state: None,
                         });
+                        items.push(CtxMenuItem::Action {
+                            label: "导出歌单为 JSON".to_string(),
+                            action: UiAction::ExportCurrentDetailJson,
+                            accent: false,
+                            toggle_state: None,
+                        });
                     }
                 }
                 if is_virtual_pl {
@@ -40813,7 +47421,13 @@ impl AppUi {
                         accent: true,
                         toggle_state: None,
                     });
-                } else if !kind.starts_with("library-") && !is_artist {
+                } else if !kind.starts_with("library-")
+                    && !kind.starts_with("local-")
+                    && !kind.starts_with("webdav-")
+                    && !kind.starts_with("subsonic-")
+                    && kind != bilibili_api::BILI_HIRES_KIND
+                    && !is_artist
+                {
                     items.push(CtxMenuItem::Action {
                         label: "添加到资料库".to_string(),
                         action: UiAction::AddContainerToLibrary {
@@ -40853,6 +47467,58 @@ impl AppUi {
                             toggle_state: None,
                         });
                     }
+                }
+            }
+            ContextMenuTarget::PlaylistCard { backend, card } => {
+                let is_virtual_pl = card.kind == "am-virtual-playlist"
+                    || am_import::is_virtual_playlist_id(&card.id);
+                items.push(CtxMenuItem::Action {
+                    label: "打开歌单".to_string(),
+                    action: UiAction::Navigate(PageRoute::ContainerDetail {
+                        kind: card.kind.clone(),
+                        id: card.id.clone(),
+                        title_hint: card.title.clone(),
+                    }),
+                    accent: false,
+                    toggle_state: None,
+                });
+                items.push(CtxMenuItem::Action {
+                    label: "立即播放全部".to_string(),
+                    action: UiAction::PlayContainer {
+                        kind: card.kind.clone(),
+                        id: card.id.clone(),
+                        shuffle: false,
+                    },
+                    accent: false,
+                    toggle_state: None,
+                });
+                items.push(CtxMenuItem::Action {
+                    label: "随机播放".to_string(),
+                    action: UiAction::PlayContainer {
+                        kind: card.kind.clone(),
+                        id: card.id.clone(),
+                        shuffle: true,
+                    },
+                    accent: false,
+                    toggle_state: None,
+                });
+                items.push(CtxMenuItem::Divider);
+                items.push(CtxMenuItem::Action {
+                    label: "导出歌单为 JSON".to_string(),
+                    action: UiAction::ExportPlaylistCardJson {
+                        backend: *backend,
+                        card: card.clone(),
+                    },
+                    accent: true,
+                    toggle_state: None,
+                });
+                if is_virtual_pl {
+                    items.push(CtxMenuItem::Action {
+                        label: "删除虚拟歌单".to_string(),
+                        action: UiAction::DeleteVirtualPlaylist(card.id.clone()),
+                        accent: true,
+                        toggle_state: None,
+                    });
                 }
             }
             ContextMenuTarget::NowPlaying => {
@@ -40909,7 +47575,21 @@ impl AppUi {
                     });
                     had_track_rows = true;
                 }
-                if playlist_track_opt.is_some() {
+                let np_is_local = self.smtc.adam_id.as_deref().is_some_and(|id| {
+                    id.starts_with("local:")
+                        || id.starts_with("webdav:")
+                        || id.starts_with("subsonic:")
+                });
+                if let Some(aid) = self.smtc.adam_id.clone().filter(|s| s.starts_with("local:")) {
+                    items.push(CtxMenuItem::Action {
+                        label: "在资源管理器中显示".to_string(),
+                        action: UiAction::RevealLocalTrackInExplorer(aid),
+                        accent: false,
+                        toggle_state: None,
+                    });
+                    had_track_rows = true;
+                }
+                if playlist_track_opt.is_some() && !np_is_local {
                     items.push(CtxMenuItem::Action {
                         label: if cm.show_playlist_submenu {
                             "添加到歌单 ▾".to_string()
@@ -40951,6 +47631,12 @@ impl AppUi {
                     accent: false,
                     toggle_state: Some(self.settings.lyrics_center_axis),
                 });
+                items.push(CtxMenuItem::Action {
+                    label: "繁体歌词自动隐藏翻译".to_string(),
+                    action: UiAction::ToggleLyricsAutoHideTradZhTranslation,
+                    accent: false,
+                    toggle_state: Some(self.settings.lyrics_auto_hide_trad_zh_translation),
+                });
                 items.push(CtxMenuItem::Divider);
                 // 4 Consolidated Bottom-Right Controls
                 items.push(CtxMenuItem::Action {
@@ -40966,6 +47652,15 @@ impl AppUi {
                         "背景风格：柔焦".to_string()
                     },
                     action: UiAction::ToggleLyricsBlurMode,
+                    accent: false,
+                    toggle_state: None,
+                });
+                items.push(CtxMenuItem::Action {
+                    label: match self.settings.lyrics_aurora_pipeline {
+                        LyricsAuroraPipeline::HighPrecision => "背景管线：新版高精度".to_string(),
+                        LyricsAuroraPipeline::Legacy => "背景管线：经典轻量".to_string(),
+                    },
+                    action: UiAction::ToggleLyricsAuroraPipeline,
                     accent: false,
                     toggle_state: None,
                 });
@@ -40986,10 +47681,10 @@ impl AppUi {
 
         let pls_shown: Vec<MediaCardItem> =
             if cm.show_playlist_submenu && playlist_track_opt.is_some() {
-                self.sidebar_playlists_with_virtual()
-                    .into_iter()
-                    .take(8)
-                    .collect()
+                Self::filter_writable_context_playlists(
+                    self.settings.playback_backend,
+                    self.sidebar_playlists_with_virtual(),
+                )
             } else {
                 Vec::new()
             };
@@ -41052,56 +47747,52 @@ impl AppUi {
             win_rect.y + 12.0,
             (win_rect.bottom() - menu_h - 12.0).max(win_rect.y + 12.0),
         );
-        let menu_r = RectF::new(mx, my, menu_w, menu_h);
-        cm.menu_rect = menu_r;
-
-        // Fullscreen click-outside catcher so clicking anywhere outside cleanly dismisses the menu
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::CloseContextMenu,
-        });
-        self.hit_regions.push(HitRegion {
-            rect: menu_r,
-            action: UiAction::SwallowClick,
-        });
-
-        let open_t = if self.settings.reduce_motion {
-            1.0
+        let computed_menu_r = RectF::new(mx, my, menu_w, menu_h);
+        let menu_r = if is_closing && cm.menu_rect.w > 10.0 && cm.menu_rect.h > 10.0 {
+            cm.menu_rect
         } else {
-            self.context_menu_open_spring.value.clamp(0.0, 1.0)
+            computed_menu_r
         };
-        let anim_menu_r = Self::morph_popover_rect(
-            menu_r,
-            cm.anchor.center_x(),
-            cm.anchor.center_y(),
-            open_t,
-        );
-        r.fill_rounded_rect(
-            RectF::new(
-                anim_menu_r.x + 2.0,
-                anim_menu_r.y + 6.0,
-                anim_menu_r.w - 4.0,
-                anim_menu_r.h,
-            ),
-            16.0,
-            Color::rgba(0, 0, 0, 0.44 * open_t),
-        );
-        r.draw_liquid_glass(
-            anim_menu_r,
-            16.0,
+        if !is_closing {
+            cm.menu_rect = menu_r;
+        }
+        let live_anchor = self.resolve_live_context_menu_anchor(&cm);
+
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            // Fullscreen click-outside catcher so clicking anywhere outside cleanly dismisses the menu
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::CloseContextMenu,
+            });
+            self.hit_regions.push(HitRegion {
+                rect: menu_r,
+                action: UiAction::SwallowClick,
+            });
+        }
+
+        let morph = compute_popover_morph(menu_r, live_anchor, 16.0, open_t, is_closing, false);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             18.0,
-            Color::rgba(22, 24, 32, 0.72 * open_t),
-            Theme::GLASS_RIM_LIGHT.with_alpha(Theme::GLASS_RIM_LIGHT.a * open_t),
+            Theme::GLASS_REGULAR_FILL,
+            Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
-
-        let pushed_cm_clip = open_t < 0.992;
-        let pushed_cm_alpha = if pushed_cm_clip {
-            r.push_clip(anim_menu_r);
-            r.push_opacity_layer(anim_menu_r, (open_t * 1.25).clamp(0.0, 1.0))
-        } else {
-            false
-        };
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_context_menu = Some(cm);
+            } else {
+                self.context_menu = Some(cm);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, menu_r, &morph);
         let clip_r = menu_r.inset(0.0, 4.0);
         let clipped = cm.max_scroll_y > 0.5;
         let right_pad = if clipped { 14.0 } else { 8.0 };
@@ -41472,30 +48163,50 @@ impl AppUi {
                 Color::rgba(255, 255, 255, 0.36),
             );
         }
-        if pushed_cm_alpha {
-            r.pop_layer();
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+            self.closing_context_menu = Some(cm);
+        } else {
+            self.context_menu = Some(cm);
         }
-        if pushed_cm_clip {
-            r.pop_clip();
-        }
-        self.context_menu = Some(cm);
     }
 
     fn draw_playlist_transfer_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        let Some(tm) = self.transfer_modal.take() else {
+        let is_closing = self.transfer_modal.is_none();
+        let Some(tm) = (if is_closing {
+            self.closing_transfer_modal.take()
+        } else {
+            self.transfer_modal.take()
+        }) else {
             return;
         };
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.transfer_modal_open_spring.value
+        };
+        if open_t <= 0.012 {
+            if !is_closing {
+                self.transfer_modal = Some(tm);
+            }
+            return;
+        }
+        let scrim_a = open_t.clamp(0.0, 1.0);
+        let hit_mark = self.hit_regions.len();
 
         // Backdrop dimming scrim
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.56));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: if tm.running {
-                UiAction::SwallowClick
-            } else {
-                UiAction::ClosePlaylistTransferModal
-            },
-        });
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.56 * scrim_a));
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: if tm.running {
+                    UiAction::SwallowClick
+                } else {
+                    UiAction::ClosePlaylistTransferModal
+                },
+            });
+        }
 
         let is_am_target = tm.target_backend.is_apple_music();
         let mw = 560.0f32.min(win_rect.w - 40.0);
@@ -41506,23 +48217,34 @@ impl AppUi {
             mw,
             mh,
         );
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
-        r.fill_rounded_rect(
-            RectF::new(modal.x + 4.0, modal.y + 10.0, modal.w - 8.0, modal.h),
-            20.0,
-            Color::rgba(0, 0, 0, 0.52),
-        );
-        r.draw_liquid_glass(
-            modal,
-            20.0,
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: modal,
+                action: UiAction::SwallowClick,
+            });
+        }
+        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             22.0,
-            Color::rgba(20, 22, 30, 0.78),
+            Color::rgba(24, 26, 34, 0.28),
             Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_transfer_modal = Some(tm);
+            } else {
+                self.transfer_modal = Some(tm);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         let px = modal.x + 24.0;
         let pw = modal.w - 48.0;
@@ -41927,27 +48649,53 @@ impl AppUi {
                 action: UiAction::StartPlaylistTransfer,
             });
         }
-        self.transfer_modal = Some(tm);
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+            self.closing_transfer_modal = Some(tm);
+        } else {
+            self.transfer_modal = Some(tm);
+        }
     }
 
     // ========================================================================
     // Apple-Style Update Available & Post-Update What's New (更新概要) Modals
     // ========================================================================
     fn draw_update_available_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        let Some(modal_st) = self.update_modal.take() else {
+        let is_closing = self.update_modal.is_none();
+        let Some(modal_st) = (if is_closing {
+            self.closing_update_modal.take()
+        } else {
+            self.update_modal.take()
+        }) else {
             return;
         };
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.update_modal_open_spring.value
+        };
+        if open_t <= 0.012 {
+            if !is_closing {
+                self.update_modal = Some(modal_st);
+            }
+            return;
+        }
+        let scrim_a = open_t.clamp(0.0, 1.0);
+        let hit_mark = self.hit_regions.len();
 
         // Backdrop dimming scrim
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: if modal_st.downloading {
-                UiAction::SwallowClick
-            } else {
-                UiAction::CloseUpdateModal
-            },
-        });
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58 * scrim_a));
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: if modal_st.downloading {
+                    UiAction::SwallowClick
+                } else {
+                    UiAction::CloseUpdateModal
+                },
+            });
+        }
 
         let mw = 516.0f32.min(win_rect.w - 40.0);
         let mh = 376.0f32.min(win_rect.h - 48.0).max(310.0);
@@ -41957,23 +48705,34 @@ impl AppUi {
             mw,
             mh,
         );
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
-        r.fill_rounded_rect(
-            RectF::new(modal.x + 4.0, modal.y + 10.0, modal.w - 8.0, modal.h),
-            20.0,
-            Color::rgba(0, 0, 0, 0.54),
-        );
-        r.draw_liquid_glass(
-            modal,
-            20.0,
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: modal,
+                action: UiAction::SwallowClick,
+            });
+        }
+        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             22.0,
-            Color::rgba(20, 22, 30, 0.84),
+            Color::rgba(24, 26, 34, 0.28),
             Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_update_modal = Some(modal_st);
+            } else {
+                self.update_modal = Some(modal_st);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         let ios_blue = Color::rgb(10, 132, 255);
         let px = modal.x + 24.0;
@@ -42191,20 +48950,46 @@ impl AppUi {
             });
         }
 
-        self.update_modal = Some(modal_st);
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+            self.closing_update_modal = Some(modal_st);
+        } else {
+            self.update_modal = Some(modal_st);
+        }
     }
 
     fn draw_whats_new_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        let Some(wn) = self.whats_new_modal.take() else {
+        let is_closing = self.whats_new_modal.is_none();
+        let Some(wn) = (if is_closing {
+            self.closing_whats_new_modal.take()
+        } else {
+            self.whats_new_modal.take()
+        }) else {
             return;
         };
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.whats_new_modal_open_spring.value
+        };
+        if open_t <= 0.012 {
+            if !is_closing {
+                self.whats_new_modal = Some(wn);
+            }
+            return;
+        }
+        let scrim_a = open_t.clamp(0.0, 1.0);
+        let hit_mark = self.hit_regions.len();
 
         // Backdrop dimming scrim (clicking outside dismisses cleanly)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::DismissWhatsNewModal,
-        });
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58 * scrim_a));
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::DismissWhatsNewModal,
+            });
+        }
 
         let line_n = wn.summary_lines.len().clamp(1, 8) as f32;
         let mw = 488.0f32.min(win_rect.w - 40.0);
@@ -42215,23 +49000,34 @@ impl AppUi {
             mw,
             mh,
         );
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
-        r.fill_rounded_rect(
-            RectF::new(modal.x + 4.0, modal.y + 10.0, modal.w - 8.0, modal.h),
-            20.0,
-            Color::rgba(0, 0, 0, 0.54),
-        );
-        r.draw_liquid_glass(
-            modal,
-            20.0,
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: modal,
+                action: UiAction::SwallowClick,
+            });
+        }
+        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             22.0,
-            Color::rgba(20, 22, 30, 0.84),
+            Color::rgba(24, 26, 34, 0.28),
             Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_whats_new_modal = Some(wn);
+            } else {
+                self.whats_new_modal = Some(wn);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         let ios_blue = Color::rgb(10, 132, 255);
         let px = modal.x + 24.0;
@@ -42319,44 +49115,82 @@ impl AppUi {
             action: UiAction::DismissWhatsNewModal,
         });
 
-        self.whats_new_modal = Some(wn);
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+            self.closing_whats_new_modal = Some(wn);
+        } else {
+            self.whats_new_modal = Some(wn);
+        }
     }
 
     fn draw_artist_picker_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        let Some(mut ap) = self.artist_picker_modal.take() else {
+        let is_closing = self.artist_picker_modal.is_none();
+        let Some(mut ap) = (if is_closing {
+            self.closing_artist_picker_modal.take()
+        } else {
+            self.artist_picker_modal.take()
+        }) else {
             return;
         };
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.artist_picker_modal_open_spring.value
+        };
+        if open_t <= 0.012 {
+            if !is_closing {
+                self.artist_picker_modal = Some(ap);
+            }
+            return;
+        }
+        let scrim_a = open_t.clamp(0.0, 1.0);
+        let hit_mark = self.hit_regions.len();
+
         let has_subtitle = !ap.source_title.trim().is_empty();
         let layout = compute_artist_picker_modal_layout(win_rect, ap.artists.len(), has_subtitle);
         ap.max_scroll_y = layout.max_scroll_y;
         ap.scroll_y = ap.scroll_y.clamp(0.0, ap.max_scroll_y);
 
         // Backdrop dimming scrim (clicking outside dismisses cleanly)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::CloseArtistPicker,
-        });
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58 * scrim_a));
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::CloseArtistPicker,
+            });
+        }
 
         let modal = layout.modal;
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: modal,
+                action: UiAction::SwallowClick,
+            });
+        }
 
-        r.fill_rounded_rect(
-            RectF::new(modal.x + 4.0, modal.y + 10.0, modal.w - 8.0, modal.h),
-            20.0,
-            Color::rgba(0, 0, 0, 0.54),
-        );
-        r.draw_liquid_glass(
-            modal,
-            20.0,
+        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             22.0,
-            Color::rgba(20, 22, 30, 0.86),
+            Color::rgba(24, 26, 34, 0.28),
             Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_artist_picker_modal = Some(ap);
+            } else {
+                self.artist_picker_modal = Some(ap);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         r.draw_text(
             "选择要前往的艺人",
@@ -42557,21 +49391,37 @@ impl AppUi {
             action: UiAction::CloseArtistPicker,
         });
 
-        self.artist_picker_modal = Some(ap);
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+            self.closing_artist_picker_modal = Some(ap);
+        } else {
+            self.artist_picker_modal = Some(ap);
+        }
     }
 
     fn draw_close_prompt_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
-        if !self.close_prompt_open {
+        let is_closing = !self.close_prompt_open;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.close_prompt_open_spring.value
+        };
+        if open_t <= 0.012 {
             return;
         }
+        let scrim_a = open_t.clamp(0.0, 1.0);
+        let hit_mark = self.hit_regions.len();
         let ios_blue = Color::rgb(10, 132, 255);
 
         // Backdrop dimming scrim (clicking outside cancels cleanly)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.60));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::ClosePromptCancel,
-        });
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.60 * scrim_a));
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::ClosePromptCancel,
+            });
+        }
 
         let mw = if win_rect.w >= 312.0 {
             442.0f32.min(win_rect.w - 32.0)
@@ -42589,24 +49439,32 @@ impl AppUi {
             mw,
             mh,
         );
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: modal,
+                action: UiAction::SwallowClick,
+            });
+        }
 
-        r.fill_rounded_rect(
-            RectF::new(modal.x + 4.0, modal.y + 10.0, modal.w - 8.0, modal.h),
-            20.0,
-            Color::rgba(0, 0, 0, 0.56),
-        );
-        r.draw_liquid_glass(
-            modal,
-            20.0,
+        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             22.0,
-            Color::rgba(20, 22, 30, 0.88),
+            Color::rgba(24, 26, 34, 0.28),
             Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         let pad_x = if mw < 340.0 { 14.0 } else { 24.0 };
         let px = modal.x + pad_x;
@@ -42750,6 +49608,10 @@ impl AppUi {
             rect: tray_btn,
             action: UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray),
         });
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+        }
     }
 
     // ========================================================================
@@ -43344,17 +50206,25 @@ impl AppUi {
     }
 
     fn draw_listen_together_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let is_closing = !self.listen_together.modal_open;
         let open_t = if self.settings.reduce_motion {
-            1.0
+            if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.lt_modal_open_spring.value.clamp(0.0, 1.0)
+            self.lt_modal_open_spring.value
         };
+        if open_t <= 0.012 {
+            return;
+        }
+        let scrim_a = open_t.clamp(0.0, 1.0);
+        let hit_mark = self.hit_regions.len();
         // Backdrop scrim (click outside to dismiss)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.56 * open_t));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::CloseListenTogetherModal,
-        });
+        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.56 * scrim_a));
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::CloseListenTogetherModal,
+            });
+        }
 
         let mw = 584.0f32.min(win_rect.w - 40.0);
         let mh = 528.0f32.min(win_rect.h - 40.0);
@@ -43365,38 +50235,39 @@ impl AppUi {
             mh,
         );
         self.listen_together.modal_rect = modal;
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: modal,
+                action: UiAction::SwallowClick,
+            });
+        }
 
-        let anim_modal =
-            Self::morph_popover_rect(modal, modal.center_x(), modal.center_y(), open_t);
-        r.fill_rounded_rect(
-            RectF::new(
-                anim_modal.x + 4.0,
-                anim_modal.y + 10.0,
-                anim_modal.w - 8.0,
-                anim_modal.h,
-            ),
+        let morph = compute_popover_morph(
+            modal,
+            self.lt_btn_anchor,
             20.0,
-            Color::rgba(0, 0, 0, 0.52 * open_t),
+            open_t,
+            is_closing,
+            true,
         );
-        r.draw_liquid_glass(
-            anim_modal,
-            20.0,
+        r.draw_liquid_glass_ex(
+            morph.rect,
+            morph.radius,
             22.0,
-            Color::rgba(20, 22, 30, 0.88 * open_t),
-            Theme::GLASS_RIM_LIGHT.with_alpha(Theme::GLASS_RIM_LIGHT.a * open_t),
+            Color::rgba(24, 26, 34, 0.28),
+            Theme::GLASS_RIM_LIGHT,
+            morph.glass_alpha,
+            morph.shadow_scale,
+            morph.blur_boost,
             self.glass_off(),
         );
-        let pushed_lt_clip = open_t < 0.992;
-        let pushed_lt_alpha = if pushed_lt_clip {
-            r.push_clip(anim_modal);
-            r.push_opacity_layer(anim_modal, (open_t * 1.25).clamp(0.0, 1.0))
-        } else {
-            false
-        };
+        if morph.content_alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         let px = modal.x + 24.0;
         let pw = modal.w - 48.0;
@@ -43509,11 +50380,9 @@ impl AppUi {
                 rect: go_btn,
                 action: UiAction::Navigate(PageRoute::Settings),
             });
-            if pushed_lt_alpha {
-                r.pop_layer();
-            }
-            if pushed_lt_clip {
-                r.pop_clip();
+            Self::end_popover_morph_content(r, morph_guard);
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
             }
             return;
         }
@@ -44300,41 +51169,71 @@ impl AppUi {
                 Color::rgba(255, 255, 255, 0.34),
             );
         }
-        if pushed_lt_alpha {
-            r.pop_layer();
-        }
-        if pushed_lt_clip {
-            r.pop_clip();
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
         }
     }
 
     fn draw_banner_toast(&mut self, r: &mut D2DRenderer, area: RectF, msg: &str, is_err: bool) {
+        let is_closing = self.banner_text.is_none();
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.banner_toast_spring.value
+        };
+        if open_t <= 0.012 {
+            return;
+        }
+        let u = open_t.max(0.0);
+        let tc = open_t.clamp(0.0, 1.0);
         let bw = banner_toast_width_for_area(area.w, msg);
-        let toast = RectF::new(area.center_x() - bw * 0.5, 16.0, bw, 36.0);
-        r.fill_rounded_rect(
+        let cur_w = (bw * (0.78 + 0.22 * u)).max(84.0);
+        let cur_h = (36.0 * (0.82 + 0.18 * u)).max(24.0);
+        let cur_y = -24.0 + (16.0 - (-24.0)) * u;
+        let toast = RectF::new(area.center_x() - cur_w * 0.5, cur_y, cur_w, cur_h);
+        let rad = cur_h * 0.5;
+        let glass_alpha = smoothstep(0.0, 0.22, open_t);
+        let content_alpha = if is_closing {
+            smoothstep(0.45, 0.90, open_t)
+        } else {
+            smoothstep(0.18, 0.65, open_t)
+        };
+        let blur_boost = (1.0 - tc).powf(1.4) * 5.0;
+        let tint = if is_err {
+            Color::rgba(195, 36, 54, 0.82)
+        } else {
+            Theme::GLASS_REGULAR_FILL
+        };
+        r.draw_liquid_glass_ex(
             toast,
-            18.0,
-            if is_err {
-                Color::rgba(195, 36, 54, 0.94)
-            } else {
-                Color::rgba(42, 42, 48, 0.94)
-            },
+            rad,
+            16.0,
+            tint,
+            Theme::GLASS_RIM_LIGHT,
+            glass_alpha,
+            0.75 * glass_alpha,
+            blur_boost,
+            self.glass_off(),
         );
-        r.stroke_rounded_rect(toast, 18.0, Theme::GLASS_RIM_LIGHT, 1.0);
-        r.draw_text(
-            msg,
-            toast.inset(16.0, 0.0),
-            12.8,
-            500,
-            Theme::TEXT_PRIMARY,
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: toast,
-            action: UiAction::DismissBanner,
-        });
+        if content_alpha > 0.015 {
+            r.draw_text(
+                msg,
+                toast.inset(16.0, 0.0),
+                12.8,
+                500,
+                Theme::TEXT_PRIMARY.with_alpha(content_alpha),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: toast,
+                action: UiAction::DismissBanner,
+            });
+        }
     }
 }
 
@@ -44541,23 +51440,18 @@ fn smtc_meta_key(title: &str, artist: &str) -> String {
     format!("{}\x1f{}", title.trim().to_lowercase(), artist.trim().to_lowercase())
 }
 
-fn shuffle_slice_from<T>(slice: &mut [T], start: usize) {
-    if slice.len() <= start + 1 {
-        return;
+fn random_start_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
     }
-    let mut state = std::time::SystemTime::now()
+    let state = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos() as u64
-        ^ ((slice.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    for i in ((start + 1)..slice.len()).rev() {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let span = (i - start + 1) as u64;
-        let j = start + ((state >> 32) % span) as usize;
-        slice.swap(i, j);
-    }
+        .as_nanos() as u64)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
+        ^ ((len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    ((state >> 32) % (len as u64)) as usize
 }
 
 fn intersect_rect(a: RectF, b: RectF) -> Option<RectF> {
@@ -45082,14 +51976,14 @@ fn unified_playback_snapshot() -> SmtcState {
             return SmtcState::default();
         }
         PlaybackBackend::ExternalSmtc => {
-            return smtc::get_smtc_state();
+            return smtc::get_smtc_state_for(SmtcSessionFilter::AnyExternal);
         }
         PlaybackBackend::AppleMusicNative => {}
     }
     if am_agent::is_agent_active() {
         return am_agent::get_playback_state();
     }
-    let os = smtc::get_smtc_state();
+    let os = smtc::get_smtc_state_for(SmtcSessionFilter::AppleMusicOnly);
     if os.active {
         return os;
     }
@@ -45246,11 +52140,12 @@ async fn resolve_and_start_native_track(
             .await
             .map_err(|e| e.to_string())?;
         }
-        let local_path = native_player::download_stream_to_cache_keyed(
+        let local_path = native_player::download_stream_to_cache_keyed_for_gen(
             &stream,
             "local",
             &track.id,
             &stream.quality_label,
+            expected_gen,
         )
         .await?;
         return tokio::task::spawn_blocking(move || {
@@ -45342,9 +52237,14 @@ async fn resolve_and_start_native_track(
     }
 
     let tag_str = if is_ne { "netease" } else { "qqmusic" };
-    let local_path =
-        native_player::download_stream_to_cache_keyed(&stream, tag_str, &track.id, &quality_tag)
-            .await?;
+    let local_path = native_player::download_stream_to_cache_keyed_for_gen(
+        &stream,
+        tag_str,
+        &track.id,
+        &quality_tag,
+        expected_gen,
+    )
+    .await?;
     let tag_s = tag_str.to_string();
     tokio::task::spawn_blocking(move || {
         native_player::start_playback_file_for_gen(
@@ -45832,7 +52732,21 @@ fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ShutdownSpotify => "ShutdownSpotify",
         UiAction::LogoutSpotify => "LogoutSpotify",
         UiAction::PickLocalFolder => "PickLocalFolder",
+        UiAction::PickLyricsLibraryDir => "PickLyricsLibraryDir",
+        UiAction::RemoveLyricsLibraryDir(_) => "RemoveLyricsLibraryDir",
         UiAction::PickLocalAudioFiles => "PickLocalAudioFiles",
+        UiAction::SetLocalMusicSubTab(_) => "SetLocalMusicSubTab",
+        UiAction::PlayLocalMusicShuffled => "PlayLocalMusicShuffled",
+        UiAction::FocusLocalFilter | UiAction::ClearLocalFilter => "LocalFilter",
+        UiAction::ToggleLocalSourcesChips => "ToggleLocalSourcesChips",
+        UiAction::RevealLocalTrackInExplorer(_) => "RevealLocalTrackInExplorer",
+        UiAction::StartQQQrLogin(_) | UiAction::CancelQQQrLogin => "QQQrLogin",
+        UiAction::ToggleLyricsAutoHideTradZhTranslation => "ToggleLyricsAutoHideTradZhTranslation",
+        UiAction::SetLyricsFontScale(_) | UiAction::ScrubLyricsFontScale(_) => "LyricsFontScale",
+        UiAction::SetLyricsFontWeight(_) => "SetLyricsFontWeight",
+        UiAction::ToggleLyricsFontItalic => "ToggleLyricsFontItalic",
+        UiAction::ImportLyricsCustomFont => "ImportLyricsCustomFont",
+        UiAction::ResetLyricsCustomFont => "ResetLyricsCustomFont",
         UiAction::RescanLocalLibrary => "RescanLocalLibrary",
         UiAction::SelectOutputDevice(_) | UiAction::SelectFollowSystemDefaultOutput => {
             "SelectOutputDevice"
@@ -45850,12 +52764,24 @@ fn ui_action_label(act: &UiAction) -> &'static str {
         }
         UiAction::CancelAmLibrarySync => "CancelAmLibrarySync",
         UiAction::StartPlaylistTransfer => "StartPlaylistTransfer",
+        UiAction::OpenPlaylistCardContextMenu { .. } => "OpenPlaylistCardContextMenu",
+        UiAction::ExportCurrentDetailJson => "ExportCurrentDetailJson",
+        UiAction::ExportPlaylistCardJson { .. } => "ExportPlaylistCardJson",
         UiAction::ImportTrackToAmLibrary { .. } => "ImportTrackToAmLibrary",
         UiAction::ImportLocalLyricsFromMenu => "ImportLocalLyricsFromMenu",
         UiAction::ToggleBinauralEnabled
         | UiAction::ToggleBinauralBypass
         | UiAction::SetBinauralPreset(_) => "BinauralConfig",
         UiAction::CheckForUpdates | UiAction::StartAutoUpdateNow => "Updater",
+        UiAction::SetCustomBgMode(_)
+        | UiAction::SetCustomBgColor(_)
+        | UiAction::ScrubCustomBgRed(_)
+        | UiAction::ScrubCustomBgGreen(_)
+        | UiAction::ScrubCustomBgBlue(_)
+        | UiAction::ScrubCustomBgDim(_)
+        | UiAction::ScrubCustomBgBlur(_)
+        | UiAction::PickCustomBgFile
+        | UiAction::ClearCustomBgFile => "CustomBackground",
         UiAction::DismissBanner => "DismissBanner",
         _ => "UiAction",
     }
@@ -45871,6 +52797,39 @@ fn pick_local_lyrics_file_dialog() -> Option<PathBuf> {
 
         let mut file_buf = [0u16; 520];
         let filter: Vec<u16> = "歌词文件 (*.ttml;*.lrc;*.yrc)\0*.ttml;*.lrc;*.yrc\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: HWND::default(),
+            lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+            nMaxFile: file_buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])));
+            }
+        }
+        None
+    }
+}
+
+fn pick_custom_bg_file_dialog() -> Option<PathBuf> {
+    unsafe {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+
+        let mut file_buf = [0u16; 1024];
+        let filter: Vec<u16> = "背景图片、矢量与动态文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.svg;*.mp4;*.webm;*.mov)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.svg;*.mp4;*.webm;*.mov\0图片与动图 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0矢量 SVG (*.svg)\0*.svg\0视频 (*.mp4;*.webm;*.mov)\0*.mp4;*.webm;*.mov\0所有文件 (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
 
@@ -48246,11 +55205,12 @@ mod tests {
         assert_eq!(ui.smtc.status, "Paused");
         assert!((ui.smtc.position_sec - frozen_early).abs() < 1e-6);
 
-        // Confirming `Paused` poll at `0.55s` (`<= 1.2s`!) must NOT trigger false natural_eof/repeat_on
-        // and must NOT snap backward even with `position_is_calibrated == true` and `timeline_updated_univ == 0`!
+        // Confirming managed `Paused` poll at `0.55s` (`<= 1.2s`!) must NOT trigger false natural_eof/repeat_on,
+        // and settles cleanly to the authoritative managed paused timestamp (clearing optimistic_pause_until).
         ui.on_playback_state_changed(make_state("Paused", 0.55, true, 0));
         assert_eq!(ui.smtc.status, "Paused");
-        assert!((ui.smtc.position_sec - frozen_early).abs() < 1e-6);
+        assert!((ui.smtc.position_sec - 0.55).abs() < 1e-6);
+        assert!(ui.optimistic_pause_until.is_none());
         assert_eq!(ui.play_next_queue.len(), 1, "must not pop play_next_queue on <1.2s pause");
         assert!(ui.last_repeat_trigger.is_none(), "must not trigger repeat rewind on <1.2s pause");
 
@@ -48276,30 +55236,37 @@ mod tests {
         assert_eq!(ui.play_next_queue.len(), 1, "external pause near 0:00 must not fire natural_eof");
         assert!(ui.last_repeat_trigger.is_none(), "external pause near 0:00 must not fire repeat_on");
 
-        // 3. Mid-song `Playing -> Paused` & `Paused -> Paused` anti-backward clamps + genuine >1.5s seek acceptance
-        ui.settings.playback_backend = PlaybackBackend::Local;
-        ui.playing_backend = Some(PlaybackBackend::Local);
+        // 3. External SMTC mid-song `Playing -> Paused` & `Paused -> Paused` anti-backward clamps + genuine >1.5s seek acceptance
+        let make_smtc = |status: &str, pos: f64, calibrated: bool, univ: i64| {
+            let mut s = make_state(status, pos, calibrated, univ);
+            s.backend_mode = "smtc".to_string();
+            s
+        };
         ui.optimistic_pause_until = None;
-        ui.on_playback_state_changed(make_state("Playing", 42.0, true, 0));
+        ui.on_playback_state_changed(make_smtc("Playing", 42.0, true, 0));
         assert_eq!(ui.smtc.status, "Playing");
         assert!((ui.smtc.position_sec - 42.0).abs() < 0.05);
 
         // Calibrated `Playing -> Paused` with 0.90s backward drop holds >= 42.0
-        ui.on_playback_state_changed(make_state("Paused", 41.10, true, 0));
+        ui.on_playback_state_changed(make_smtc("Paused", 41.10, true, 0));
         assert_eq!(ui.smtc.status, "Paused");
         let held_mid = ui.smtc.position_sec;
         assert!(held_mid >= 42.0, "expected held playhead >= 42.0, got {held_mid}");
 
-        // `Paused -> Paused` jitter within <= 1.50s (both backward & forward, with `timeline_updated_univ == 0`) stays frozen
-        ui.on_playback_state_changed(make_state("Paused", held_mid - 1.10, true, 0));
+        // External SMTC `Paused -> Paused` jitter within <= 1.50s (both backward & forward) stays frozen
+        ui.on_playback_state_changed(make_smtc("Paused", held_mid - 1.10, true, 0));
         assert!((ui.smtc.position_sec - held_mid).abs() < 1e-6);
-        ui.on_playback_state_changed(make_state("Paused", held_mid + 0.95, true, 12345));
+        ui.on_playback_state_changed(make_smtc("Paused", held_mid + 0.95, true, 12345));
         assert!((ui.smtc.position_sec - held_mid).abs() < 1e-6);
 
         // Genuine external seek > 1.50s while paused IS accepted
-        ui.on_playback_state_changed(make_state("Paused", 95.0, true, 12346));
+        ui.on_playback_state_changed(make_smtc("Paused", 95.0, true, 12346));
         assert!((ui.smtc.position_sec - 95.0).abs() < 1e-6);
         assert!((ui.playhead_anchor_sec - 95.0).abs() < 1e-6);
+
+        // Switch back to managed Local backend for post-seek pause check
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
 
         // Pausing shortly after a seek freezes `seek_antibounce_lock` at elapsed playhead (no snapback)
         ui.on_playback_state_changed(make_state("Playing", 60.0, true, 0));
@@ -48383,6 +55350,7 @@ mod tests {
             from_radius: 12.0,
             started_at: Instant::now(),
             duration_sec: 0.25,
+            shown_loading_skeleton: false,
         });
         assert!(ui.has_active_ui_motion_excluding_motion_fade());
         ui.cover_launch_anim = None;
@@ -49117,5 +56085,1495 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn drag_seek_coalesces_until_commit_only() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.smtc = SmtcState {
+            active: true,
+            status: "Playing".to_string(),
+            title: "Track Seek".to_string(),
+            artist: "Artist Seek".to_string(),
+            duration_sec: 200.0,
+            position_sec: 10.0,
+            backend_mode: "local".to_string(),
+            ..Default::default()
+        };
+        let bar = RectF::new(100.0, 500.0, 200.0, 8.0);
+        ui.active_drag = Some(ActiveDrag::MiniPlayerSeek(bar));
+        // Even if last_drag_ipc is older than 240ms, dragging with commit == false must NOT dispatch seek!
+        ui.last_drag_ipc = Instant::now() - std::time::Duration::from_secs(2);
+        ui.seek_antibounce_lock = None;
+        let seq_before = ui
+            .control_dispatch_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        ui.apply_drag_at(150.0, false); // 25% -> 50.0s preview
+        assert!((ui.smtc.position_sec - 50.0).abs() < 0.05);
+        assert!(
+            ui.seek_antibounce_lock.is_none(),
+            "non-commit drag must only update preview, not call control_player(seek)"
+        );
+        assert_eq!(
+            ui.control_dispatch_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+            seq_before
+        );
+
+        ui.apply_drag_at(200.0, false); // 50% -> 100.0s preview
+        assert!((ui.smtc.position_sec - 100.0).abs() < 0.05);
+        assert!(ui.seek_antibounce_lock.is_none());
+
+        // Mouse release (`commit == true`) commits seek once!
+        ui.apply_drag_at(250.0, true); // 75% -> 150.0s commit
+        assert!((ui.smtc.position_sec - 150.0).abs() < 0.05);
+        assert!(
+            ui.seek_antibounce_lock
+                .is_some_and(|(sec, _)| (sec - 150.0).abs() < 0.05),
+            "commit == true must dispatch seek and arm seek_antibounce_lock"
+        );
+    }
+
+    #[test]
+    fn pause_resume_symmetric_convergence_sample_age_and_lyrics_clamp_reset() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+
+        let make_state = |status: &str, pos: f64, cal: bool| SmtcState {
+            active: true,
+            status: status.to_string(),
+            title: "Sync Song".to_string(),
+            artist: "Sync Artist".to_string(),
+            adam_id: Some("local:sync-1".to_string()),
+            position_sec: pos,
+            duration_sec: 240.0,
+            backend_mode: "local".to_string(),
+            position_is_calibrated: cal,
+            ..Default::default()
+        };
+
+        // 1. Initial Playing state establishes calibrated anchor at 50.0s
+        ui.on_playback_state_changed(make_state("Playing", 50.0, true));
+        assert!((ui.playhead_anchor_sec - 50.0).abs() < 0.05);
+
+        // 2. Symmetric convergence: steady-state backend timestamp 0.40s BEHIND pred pulls backward
+        //    by ~0.12s (clamped symmetric step), not throttled to -0.015s!
+        ui.playhead_anchor_sec = 50.0;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.on_playback_state_changed(make_state("Playing", 49.60, true));
+        assert!(
+            ui.playhead_anchor_sec < 49.92 && ui.playhead_anchor_sec >= 49.85,
+            "symmetric convergence should pull back up to 0.12s (got {})",
+            ui.playhead_anchor_sec
+        );
+
+        // 3. Managed backend `sampled_at` sample-age compensation is preserved (not stripped!)
+        ui.playhead_anchor_sec = 60.0;
+        ui.playhead_anchor_inst = Instant::now();
+        let mut aged = make_state("Playing", 60.0, true);
+        aged.sampled_at = Some(Instant::now() - std::time::Duration::from_millis(250));
+        ui.post_resume_sync_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+        ui.on_playback_state_changed(aged);
+        assert!(
+            ui.playhead_anchor_sec >= 60.20 && ui.playhead_anchor_sec <= 60.45,
+            "managed backend sampled_at should compensate elapsed age (~60.25s, got {})",
+            ui.playhead_anchor_sec
+        );
+        assert!(
+            ui.post_resume_sync_until.is_none(),
+            "post_resume_sync_until should clear after snapping to fresh calibrated timestamp"
+        );
+
+        // 4. Playing -> Paused -> Playing resets lyrics_view pause/resume clamps!
+        let reset_before = ui.lyrics_view.animator.clamp_reset_seq();
+        ui.on_playback_state_changed(make_state("Paused", 60.25, true));
+        let reset_after_pause = ui.lyrics_view.animator.clamp_reset_seq();
+        assert!(
+            reset_after_pause > reset_before,
+            "Playing -> Paused must call lyrics_view.reset_on_pause_resume()"
+        );
+        // Uncalibrated resume arms post_resume_sync_until (2.5s window), and first calibrated Playing snaps
+        ui.on_playback_state_changed(make_state("Playing", 60.25, false));
+        assert!(ui.post_resume_sync_until.is_some());
+        assert!(ui.lyrics_view.animator.clamp_reset_seq() > reset_after_pause);
+
+        ui.on_playback_state_changed(make_state("Playing", 60.62, true));
+        assert!(
+            (ui.playhead_anchor_sec - 60.62).abs() < 0.05,
+            "post_resume_sync_until window must snap to first calibrated backend timestamp (got {})",
+            ui.playhead_anchor_sec
+        );
+        assert!(ui.post_resume_sync_until.is_none());
+    }
+
+    #[test]
+    fn detail_kind_compatibility_allows_local_under_all_backends() {
+        let all_backends = [
+            PlaybackBackend::AppleMusicNative,
+            PlaybackBackend::AppleMusicWeb,
+            PlaybackBackend::NetEase,
+            PlaybackBackend::QQMusic,
+            PlaybackBackend::Local,
+            PlaybackBackend::Bilibili,
+            PlaybackBackend::Spotify,
+            PlaybackBackend::ExternalSmtc,
+        ];
+        for be in all_backends {
+            for kind in [
+                "local-album",
+                "local-artist",
+                "local-folder",
+                "local-playlist",
+                "webdav-folder",
+                "subsonic-album",
+            ] {
+                assert!(
+                    AppUi::is_detail_kind_compatible_with_backend(kind, be),
+                    "expected kind {kind:?} to be compatible with backend {be:?}"
+                );
+            }
+        }
+        assert!(!AppUi::is_detail_kind_compatible_with_backend(
+            "ne-playlist",
+            PlaybackBackend::Spotify
+        ));
+        assert!(!AppUi::is_detail_kind_compatible_with_backend(
+            "albums",
+            PlaybackBackend::Local
+        ));
+    }
+
+    #[test]
+    fn community_feedback_settings_defaults_qq_cookie_diag_and_trad_zh_toggles() {
+        // 1. Legacy JSON missing new fields deserializes with expected defaults
+        let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"us"}"#)
+            .expect("legacy AppSettings JSON should deserialize");
+        assert!(legacy.lyrics_library_dirs.is_empty());
+        assert!(legacy.lyrics_auto_hide_trad_zh_translation);
+        assert!(legacy.lyrics_show_translation);
+
+        // 2. apply_pasted_qq_cookie rejects incomplete document.cookie missing qm_keyst/qqmusic_key
+        let mut ui = AppUi::new(0);
+        let ok = ui.apply_pasted_qq_cookie("uin=o123456789; pgv_pvid=987654321");
+        assert!(!ok, "document.cookie without qm_keyst must be rejected");
+        assert!(ui.settings.qq_cookie.is_empty());
+        assert!(!ui.qq_account.logged_in);
+        assert!(
+            ui.banner_text
+                .as_ref()
+                .is_some_and(|(msg, is_err, _)| *is_err && msg.contains("qm_keyst")),
+            "must show explicit diagnostic banner error mentioning qm_keyst"
+        );
+
+        // 3. Trad-ZH auto-hide toggle & translation button sync cleanly with settings & lyrics_view
+        assert!(ui.settings.lyrics_auto_hide_trad_zh_translation);
+        assert!(ui.lyrics_view.auto_hide_trad_zh_translation);
+        assert!(ui.settings.lyrics_show_translation);
+        assert!(ui.lyrics_view.show_translation);
+
+        ui.execute_action(UiAction::ToggleLyricsAutoHideTradZhTranslation);
+        assert!(!ui.settings.lyrics_auto_hide_trad_zh_translation);
+        assert!(!ui.lyrics_view.auto_hide_trad_zh_translation);
+
+        ui.handle_lyrics_action(LyricsHitAction::ToggleTranslation);
+        assert!(!ui.lyrics_view.show_translation);
+        assert!(!ui.settings.lyrics_show_translation);
+    }
+
+    #[test]
+    fn managed_settled_paused_sync_and_qq_qr_seq_poll_race_guards() {
+        // 1. Finding #3: Managed backends (`local`, `spotify`, `web-am`) accept exact settled `Paused`
+        //    positions even within <= 1.50s (clearing `optimistic_pause_until`), while external SMTC stays clamped.
+        let mut ui = AppUi::new(0);
+        for (be, mode) in [
+            (PlaybackBackend::Local, "local"),
+            (PlaybackBackend::Spotify, "spotify"),
+            (PlaybackBackend::AppleMusicWeb, "web-am"),
+        ] {
+            ui.settings.playback_backend = be;
+            ui.playing_backend = Some(be);
+            ui.smtc = SmtcState {
+                active: true,
+                status: "Paused".to_string(),
+                title: "Exact Pause".to_string(),
+                artist: "Artist".to_string(),
+                position_sec: 42.40,
+                duration_sec: 200.0,
+                backend_mode: mode.to_string(),
+                ..Default::default()
+            };
+            ui.playhead_anchor_sec = 42.40;
+            ui.playhead_anchor_inst = Instant::now();
+            ui.optimistic_pause_until =
+                Some(Instant::now() + std::time::Duration::from_millis(500));
+
+            let settled = SmtcState {
+                active: true,
+                status: "Paused".to_string(),
+                title: "Exact Pause".to_string(),
+                artist: "Artist".to_string(),
+                position_sec: 42.12, // 0.28s exact WASAPI/Spotify pause offset (<= 1.50s!)
+                duration_sec: 200.0,
+                backend_mode: mode.to_string(),
+                position_is_calibrated: true,
+                ..Default::default()
+            };
+            ui.on_playback_state_changed(settled);
+            assert!(
+                (ui.smtc.position_sec - 42.12).abs() < 1e-6,
+                "{mode} settled Paused must accept exact position 42.12 (got {})",
+                ui.smtc.position_sec
+            );
+            assert!((ui.playhead_anchor_sec - 42.12).abs() < 1e-6);
+            assert!(ui.optimistic_pause_until.is_none());
+        }
+
+        // 2. Finding #5: Stale `QQQrSessionCreated` after Cancel/Switch/Paste is ignored, and stale
+        //    `QQQrPolled` does not clear the active session's `qq_qr_poll_in_flight` flag.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("AMLightQrRaceTest"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden test hwnd")
+        };
+        let mut renderer = D2DRenderer::new(hwnd, 64, 64, 1.0).expect("D2DRenderer::new");
+
+        let mut qr_ui = AppUi::new(0);
+        // Simulate StartQQQrLogin -> create_seq = 1, then user immediately clicks CancelQQQrLogin -> create_seq = 2
+        qr_ui.qq_qr_create_seq = 1;
+        qr_ui.execute_action(UiAction::CancelQQQrLogin);
+        assert_eq!(qr_ui.qq_qr_create_seq, 2);
+
+        let stale_sess = qq_api::QQQrSession {
+            qrsig: "stale-sig-1".to_string(),
+            qr_png_bytes: Vec::new(),
+            mode: qq_api::QQQrLoginMode::QQ,
+            status: qq_api::QQQrStatus::Waiting,
+            status_text: "等待扫码".to_string(),
+            last_code: None,
+        };
+        let _ = qr_ui
+            .tx
+            .send(AsyncMsg::QQQrSessionCreated(1, Ok(stale_sess)));
+        qr_ui.drain_messages(&mut renderer);
+        assert!(
+            qr_ui.qq_qr_session.is_none(),
+            "stale QQQrSessionCreated after CancelQQQrLogin must not reopen QR session"
+        );
+
+        // Valid session for current create_seq (2) opens cleanly
+        let active_sess = qq_api::QQQrSession {
+            qrsig: "active-sig-2".to_string(),
+            qr_png_bytes: Vec::new(),
+            mode: qq_api::QQQrLoginMode::WeChat,
+            status: qq_api::QQQrStatus::Waiting,
+            status_text: "等待微信扫码".to_string(),
+            last_code: None,
+        };
+        let _ = qr_ui
+            .tx
+            .send(AsyncMsg::QQQrSessionCreated(2, Ok(active_sess)));
+        qr_ui.drain_messages(&mut renderer);
+        assert_eq!(
+            qr_ui.qq_qr_session.as_ref().map(|s| s.qrsig.as_str()),
+            Some("active-sig-2")
+        );
+
+        // Stale poll for old qrsig must NOT clear `qq_qr_poll_in_flight` on active session!
+        qr_ui.qq_qr_poll_in_flight = true;
+        let _ = qr_ui.tx.send(AsyncMsg::QQQrPolled(
+            "stale-sig-1".to_string(),
+            Ok(qq_api::QQQrPollResult {
+                status: qq_api::QQQrStatus::Waiting,
+                message: "stale".to_string(),
+                cookie: None,
+                nickname: None,
+                next_last_code: None,
+            }),
+        ));
+        qr_ui.drain_messages(&mut renderer);
+        assert!(
+            qr_ui.qq_qr_poll_in_flight,
+            "stale QQQrPolled must NOT clear active session's qq_qr_poll_in_flight"
+        );
+
+        // Active poll for active-sig-2 clears `qq_qr_poll_in_flight` and updates status
+        let _ = qr_ui.tx.send(AsyncMsg::QQQrPolled(
+            "active-sig-2".to_string(),
+            Ok(qq_api::QQQrPollResult {
+                status: qq_api::QQQrStatus::Scanned,
+                message: "已扫码，请在手机确认".to_string(),
+                cookie: None,
+                nickname: None,
+                next_last_code: Some(404),
+            }),
+        ));
+        qr_ui.drain_messages(&mut renderer);
+        assert!(!qr_ui.qq_qr_poll_in_flight);
+        assert_eq!(
+            qr_ui.qq_qr_session.as_ref().map(|s| s.status),
+            Some(qq_api::QQQrStatus::Scanned)
+        );
+        assert_eq!(
+            qr_ui.qq_qr_session.as_ref().and_then(|s| s.last_code),
+            Some(404)
+        );
+
+        // 3. Finding #4: `LyricsLibraryIndexed { count, refetch_playing: true }` updates count and dispatches refetch
+        qr_ui.smtc.title = "Local Song".to_string();
+        qr_ui.smtc.artist = "Local Artist".to_string();
+        let req_before = qr_ui.lyrics_req_seq;
+        let _ = qr_ui.tx.send(AsyncMsg::LyricsLibraryIndexed {
+            count: 7,
+            refetch_playing: true,
+        });
+        qr_ui.drain_messages(&mut renderer);
+        assert_eq!(qr_ui.local_lyrics_indexed_count, 7);
+        assert!(
+            qr_ui.lyrics_req_seq > req_before,
+            "LyricsLibraryIndexed(refetch_playing=true) must trigger lyrics refetch after rebuild"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn external_smtc_takeover_and_hot_shuffle_repeat_and_aurora_pipeline_toggle() {
+        let mut ui = AppUi::new(0);
+
+        // 1. Legacy AppSettings JSON without `lyrics_aurora_pipeline` defaults to HighPrecision
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+        assert_eq!(
+            legacy.lyrics_aurora_pipeline,
+            LyricsAuroraPipeline::HighPrecision
+        );
+        assert_eq!(
+            ui.settings.lyrics_aurora_pipeline,
+            LyricsAuroraPipeline::HighPrecision
+        );
+        ui.execute_action(UiAction::SetLyricsAuroraPipeline(
+            LyricsAuroraPipeline::Legacy,
+        ));
+        assert_eq!(
+            ui.settings.lyrics_aurora_pipeline,
+            LyricsAuroraPipeline::Legacy
+        );
+        ui.execute_action(UiAction::ToggleLyricsAuroraPipeline);
+        assert_eq!(
+            ui.settings.lyrics_aurora_pipeline,
+            LyricsAuroraPipeline::HighPrecision
+        );
+
+        // 2. Switching to ExternalSmtc while another internal backend is active MUST take over
+        //    immediately instead of remaining pinned to the old playing backend!
+        ui.settings.playback_backend = PlaybackBackend::NetEase;
+        ui.playing_backend = Some(PlaybackBackend::NetEase);
+        ui.smtc.active = true;
+        ui.smtc.status = "Playing".to_string();
+        ui.smtc.title = "Old Internal Song".to_string();
+        ui.switch_playback_backend(PlaybackBackend::ExternalSmtc);
+        assert_eq!(
+            ui.settings.playback_backend,
+            PlaybackBackend::ExternalSmtc
+        );
+        assert_eq!(
+            ui.effective_playing_backend(),
+            PlaybackBackend::ExternalSmtc,
+            "switching to ExternalSmtc must immediately release previous internal playing_backend"
+        );
+        assert!(
+            ui.smtc.title.is_empty(),
+            "stale internal track metadata must be cleared on ExternalSmtc takeover"
+        );
+
+        // 3. 3-state RepeatMode cycles Off -> All -> One -> Off and syncs engines
+        let prev_rep = native_player::get_repeat_mode();
+        let prev_shuf = native_player::get_shuffle();
+        assert_eq!(ui.repeat_mode, RepeatMode::Off);
+        assert!(!ui.repeat_on);
+        ui.execute_action(UiAction::ToggleRepeatMode);
+        assert_eq!(ui.repeat_mode, RepeatMode::All);
+        assert!(ui.repeat_on);
+        assert_eq!(native_player::get_repeat_mode(), RepeatMode::All);
+        assert_eq!(spotify_player::get_repeat_mode(), RepeatMode::All);
+        assert_eq!(am_agent::get_desired_repeat_mode(), RepeatMode::All);
+        ui.execute_action(UiAction::ToggleRepeatMode);
+        assert_eq!(ui.repeat_mode, RepeatMode::One);
+        assert!(ui.repeat_on);
+        assert_eq!(native_player::get_repeat_mode(), RepeatMode::One);
+        assert_eq!(spotify_player::get_repeat_mode(), RepeatMode::One);
+        assert_eq!(am_agent::get_desired_repeat_mode(), RepeatMode::One);
+        ui.execute_action(UiAction::ToggleRepeatMode);
+        assert_eq!(ui.repeat_mode, RepeatMode::Off);
+        assert!(!ui.repeat_on);
+        assert_eq!(native_player::get_repeat_mode(), RepeatMode::Off);
+
+        // 4. Hot ToggleShuffleMode on an active hybrid_queue preserves current track and restores order
+        let mk = |id: &str| AgentTrackInput {
+            id: id.to_string(),
+            name: id.to_string(),
+            artist_name: "Artist".to_string(),
+            ..Default::default()
+        };
+        ui.hybrid_queue = vec![
+            mk("ne:1"),
+            mk("qq:2"),
+            mk("ne:3"),
+            mk("qq:4"),
+            mk("local:5"),
+            mk("ne:6"),
+        ];
+        ui.hybrid_original_queue.clear();
+        ui.hybrid_queue_index = 2;
+        ui.hybrid_queue_active = true;
+        let ver_before = ui.hybrid_queue_ver;
+
+        ui.execute_action(UiAction::ToggleShuffleMode);
+        assert!(ui.shuffle_on);
+        assert_eq!(ui.hybrid_queue_index, 0);
+        assert_eq!(ui.hybrid_queue[0].id, "ne:3");
+        assert_eq!(ui.hybrid_original_queue.len(), 6);
+        assert!(ui.hybrid_queue_ver > ver_before);
+
+        ui.execute_action(UiAction::ToggleShuffleMode);
+        assert!(!ui.shuffle_on);
+        assert_eq!(ui.hybrid_queue_index, 2);
+        let restored_ids: Vec<&str> = ui.hybrid_queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            restored_ids,
+            vec!["ne:1", "qq:2", "ne:3", "qq:4", "local:5", "ne:6"]
+        );
+
+        // Restore global engine flags so sibling tests see clean defaults
+        native_player::set_repeat_mode(prev_rep);
+        spotify_player::set_repeat_mode(prev_rep);
+        am_agent::set_desired_repeat_mode(prev_rep);
+        web_am_player::set_desired_repeat_mode(prev_rep);
+        native_player::set_shuffle(prev_shuf);
+        spotify_player::set_shuffle(prev_shuf);
+        am_agent::set_desired_shuffle(prev_shuf);
+        web_am_player::set_desired_shuffle(prev_shuf);
+    }
+
+    #[test]
+    fn wave2_startup_silence_playhead_floor_viz_ambient_local_font_qq_bili_and_caches() {
+        // 1. Startup with non-Spotify backend & expired/invalid Spotify token emits ZERO BannerError
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.settings.spotify_token = "invalid_expired_token_value".to_string();
+        ui.banner_text = None;
+        // Passive silent verification must NEVER emit BannerError
+        ui.verify_spotify_account_async("Bearer expired_dummy_token_1234567890".to_string(), false);
+        ui.verify_qq_account_async("uin=o000000; qm_keyst=expired".to_string(), false);
+        assert!(
+            ui.banner_text.is_none(),
+            "passive startup verification must never immediately raise an error banner"
+        );
+        // Verify startup gating: non-Spotify backend does not trigger Spotify error banners
+        assert_ne!(ui.settings.playback_backend, PlaybackBackend::Spotify);
+
+        // Passive captured Spotify token verification MUST also never show error banner
+        let _ = ui.apply_captured_spotify_token("sp_dc=AQ_passive_captured_cookie_token_1234567890");
+        assert!(
+            ui.banner_text.is_none(),
+            "passive apply_captured_spotify_token must not pop error banner"
+        );
+
+        // 2. Startup buffering onset guard (`Playing + pos=0.0 + !calibrated` -> zero drift, zero floor poison)
+        ui.settings.playback_backend = PlaybackBackend::Spotify;
+        ui.playback_loading = true;
+        ui.playback_loading_track_id = Some("sp:buffering-1".to_string());
+        ui.playback_loading_started = Some(Instant::now());
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            status: "Playing".to_string(),
+            title: "Buffering Song".to_string(),
+            artist: "Buffer Artist".to_string(),
+            adam_id: Some("sp:buffering-1".to_string()),
+            backend_mode: "spotify".to_string(),
+            position_sec: 0.0,
+            duration_sec: 210.0,
+            position_is_calibrated: false,
+            sampled_at: None,
+            ..Default::default()
+        });
+        assert!(
+            ui.playback_loading,
+            "playback_loading must stay true at pos=0.0 before calibrated onset"
+        );
+        assert!(
+            ui.smtc.position_sec.abs() < 1e-6 && ui.playhead_startup_floor_sec.abs() < 1e-6,
+            "uncalibrated 0.0s buffering must not advance position or poison startup floor"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        // Second buffering poll at 0.015s (<= 0.02s jitter threshold) must STILL keep loading & 0.0s
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            status: "Playing".to_string(),
+            title: "Buffering Song".to_string(),
+            artist: "Buffer Artist".to_string(),
+            adam_id: Some("sp:buffering-1".to_string()),
+            backend_mode: "spotify".to_string(),
+            position_sec: 0.015,
+            duration_sec: 210.0,
+            position_is_calibrated: false,
+            sampled_at: None,
+            ..Default::default()
+        });
+        assert!(
+            ui.playback_loading && ui.smtc.position_sec <= 0.02 && ui.playhead_startup_floor_sec <= 0.02,
+            "sub-20ms uncalibrated jitter must not clear loading or drift playhead: loading={} pos={} floor={}",
+            ui.playback_loading,
+            ui.smtc.position_sec,
+            ui.playhead_startup_floor_sec
+        );
+        // Calibrated audio onset clears loading cleanly
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            status: "Playing".to_string(),
+            title: "Buffering Song".to_string(),
+            artist: "Buffer Artist".to_string(),
+            adam_id: Some("sp:buffering-1".to_string()),
+            backend_mode: "spotify".to_string(),
+            position_sec: 0.05,
+            duration_sec: 210.0,
+            position_is_calibrated: true,
+            sampled_at: Some(Instant::now()),
+            ..Default::default()
+        });
+        assert!(
+            !ui.playback_loading && ui.smtc_anchor_calibrated,
+            "calibrated onset must clear playback_loading and mark anchor calibrated"
+        );
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+
+        // 2b. Unified loading progress bar & 3.5s startup monotonic floor blocks 0:01 -> 0:00 bounce
+        let pb = RectF::new(0.0, 0.0, 240.0, 3.0);
+        let (seg_a, alpha_a) =
+            crate::lyrics_view::eval_loading_progress_segment(pb, 1.2, false);
+        let (seg_b, alpha_b) =
+            crate::lyrics_view::eval_loading_progress_segment(pb, 1.2, true);
+        assert!(seg_a.w >= 24.0 && seg_a.w <= pb.w && (alpha_a - 0.88).abs() < 0.01);
+        assert!((seg_b.center_x() - pb.center_x()).abs() < 0.5 && (alpha_b - 0.72).abs() < 0.01);
+        assert!(
+            crate::lyrics_view::eval_smooth_progress_fill(
+                pb,
+                0.001,
+                Color::rgb(255, 255, 255)
+            )
+            .is_none()
+        );
+        let smooth_small = crate::lyrics_view::eval_smooth_progress_fill(
+            pb,
+            0.005,
+            Color::rgb(255, 255, 255),
+        )
+        .expect("smooth ramp should draw partial alpha without pop-in");
+        assert!(smooth_small.2.a < 0.99);
+
+        ui.reset_playhead_startup_floor(true);
+        assert!((ui.apply_playhead_startup_monotonic_floor(1.08, true) - 1.08).abs() < 1e-6);
+        // Simulated backend snap-back from 0:01 (1.08s) -> 0:00 (0.12s) must be blocked!
+        let guarded = ui.apply_playhead_startup_monotonic_floor(0.12, true);
+        assert!(
+            guarded >= 1.08,
+            "startup monotonic floor must block 0:01 -> 0:00 bounce, got {guarded}"
+        );
+        // Explicit reset (seek/prev) allows immediate jump back to 0.0
+        ui.reset_playhead_startup_floor(false);
+        assert!((ui.apply_playhead_startup_monotonic_floor(0.0, true) - 0.0).abs() < 1e-6);
+
+        // 3. Visualizer ambient idle cadence: animates when silent & !reduce_motion, stops under reduce_motion
+        ui.route = PageRoute::Visualizer;
+        ui.show_lyrics_overlay = false;
+        ui.is_window_minimized = false;
+        ui.smtc.status = "Paused".to_string();
+        ui.latest_viz_snap = LiveVisualizerSnapshot::default();
+        ui.settings.reduce_motion = false;
+        ui.current_monitor_hz = 144;
+        ui.settings.viz_fps_cap = FpsCap::VSync;
+        assert!(
+            ui.needs_continuous_animation(),
+            "Visualizer must stay continuously animating in silent ambient mode when !reduce_motion"
+        );
+        // Step silent frames until steady ambient crossfade engages (> 0.5)
+        for _ in 0..100 {
+            ui.viz_state.step(&ui.latest_viz_snap, 0.016, false);
+        }
+        assert!(
+            ui.viz_state.ambient_blend() > 0.5,
+            "silent frames must engage steady ambient_blend"
+        );
+        let (_, ambient_hz, _) = ui.effective_frame_pacing();
+        assert!(
+            ambient_hz <= 72,
+            "silent ambient Visualizer on 144Hz monitor should cap to 60-72Hz, got {ambient_hz}"
+        );
+        ui.settings.reduce_motion = true;
+        ui.viz_state.style = VizStyle::ChernobylRods;
+        assert!(
+            !ui.viz_state.wants_ambient_frame(true),
+            "wants_ambient_frame must respect reduce_motion"
+        );
+        ui.settings.reduce_motion = false;
+
+        // 4. Local Music 5th tab Playlists, collapsed-by-default drawer & LocalCoversMatched patching
+        assert!(!ui.local_sources_panel_open);
+        ui.execute_action(UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Playlists));
+        assert_eq!(ui.local_music_subtab, LocalMusicSubTab::Playlists);
+
+        ui.local_songs = vec![AgentTrackInput {
+            id: "local:C:\\Music\\AlbumA\\01.flac".to_string(),
+            name: "Track One".to_string(),
+            artist_name: "Artist Alpha".to_string(),
+            album_name: "Album Alpha".to_string(),
+            duration_sec: 210.0,
+            artwork_url: None,
+            ..Default::default()
+        }];
+        ui.local_albums = vec![MediaCardItem {
+            id: "alb-alpha".to_string(),
+            kind: "local-album".to_string(),
+            title: "Album Alpha".to_string(),
+            subtitle: "Artist Alpha".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }];
+        ui.local_artists = vec![MediaCardItem {
+            id: "art-alpha".to_string(),
+            kind: "local-artist".to_string(),
+            title: "Artist Alpha".to_string(),
+            subtitle: "1 首歌曲".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }];
+        ui.local_folders = vec![MediaCardItem {
+            id: "fld-alpha".to_string(),
+            kind: "local-folder".to_string(),
+            title: "AlbumA".to_string(),
+            subtitle: "1 首歌曲".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }];
+        ui.local_playlists = vec![MediaCardItem {
+            id: "pl-alpha".to_string(),
+            kind: "local-playlist".to_string(),
+            title: "Album Alpha".to_string(),
+            subtitle: "M3U".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }];
+        ui.smtc.adam_id = Some("local:C:\\Music\\AlbumA\\01.flac".to_string());
+        ui.smtc.artwork_url = None;
+
+        let rev_before = ui.local_lib_rev;
+        let mut matched = HashMap::new();
+        matched.insert(
+            "local:C:\\Music\\AlbumA\\01.flac".to_string(),
+            "https://is1-ssl.mzstatic.com/image/thumb/cover/600x600bb.jpg".to_string(),
+        );
+        let patched = ui.apply_local_covers_matched(&matched);
+        assert!(patched >= 5, "expected tracks + cards + smtc patched, got {patched}");
+        assert!(ui.local_lib_rev > rev_before);
+        assert!(ui.local_songs[0].artwork_url.is_some());
+        assert!(ui.local_albums[0].artwork_url.is_some());
+        assert!(ui.local_artists[0].artwork_url.is_some());
+        assert!(ui.local_folders[0].artwork_url.is_some());
+        assert!(ui.local_playlists[0].artwork_url.is_some());
+        assert!(ui.smtc.artwork_url.is_some());
+
+        // 5. LyricsFontStyle serde backwards compatibility & UI actions
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+        assert_eq!(legacy.lyrics_font_style, d2d_renderer::LyricsFontStyle::default());
+        ui.execute_action(UiAction::SetLyricsFontScale(1.25));
+        assert!((ui.settings.lyrics_font_style.lyrics_font_scale - 1.25).abs() < 1e-4);
+        ui.execute_action(UiAction::SetLyricsFontWeight(
+            d2d_renderer::LyricsFontWeightPreset::SemiBold,
+        ));
+        assert_eq!(ui.settings.lyrics_font_style.lyrics_font_weight, 600);
+        ui.execute_action(UiAction::ToggleLyricsFontItalic);
+        assert!(ui.settings.lyrics_font_style.lyrics_font_italic);
+        ui.settings.lyrics_font_style.lyrics_custom_font_path = "C:\\fonts\\custom.ttf".to_string();
+        ui.settings.lyrics_font_style.lyrics_custom_font_family = "Custom Sans".to_string();
+        ui.execute_action(UiAction::ResetLyricsCustomFont);
+        assert!(!ui.settings.lyrics_font_style.has_custom_font());
+
+        // 6. Bilibili Hi-Res route & detail kind compatibility
+        assert!(AppUi::is_detail_kind_compatible_with_backend(
+            bilibili_api::BILI_HIRES_KIND,
+            PlaybackBackend::Bilibili
+        ));
+        assert!(!AppUi::is_detail_kind_compatible_with_backend(
+            bilibili_api::BILI_HIRES_KIND,
+            PlaybackBackend::AppleMusicNative
+        ));
+        let hires_route = PageRoute::ContainerDetail {
+            kind: bilibili_api::BILI_HIRES_KIND.to_string(),
+            id: bilibili_api::BILI_HIRES_DEFAULT_ID.to_string(),
+            title_hint: "Hi-Res 无损专区".to_string(),
+        };
+        assert!(AppUi::is_route_compatible_with_backend(
+            &hires_route,
+            PlaybackBackend::Bilibili
+        ));
+        assert!(!AppUi::is_route_compatible_with_backend(
+            &hires_route,
+            PlaybackBackend::NetEase
+        ));
+
+        // 7. QQ read-only collected playlist filter & foreign track guard
+        let qq_pls = vec![
+            MediaCardItem {
+                id: "201".to_string(),
+                kind: "qq-liked".to_string(),
+                title: "我喜欢".to_string(),
+                subtitle: String::new(),
+                description: String::new(),
+                artwork_url: None,
+                badge: Some("我喜欢".to_string()),
+                track_input: None,
+            },
+            MediaCardItem {
+                id: "9001".to_string(),
+                kind: "qq-playlist".to_string(),
+                title: "官方精选收藏".to_string(),
+                subtitle: String::new(),
+                description: String::new(),
+                artwork_url: None,
+                badge: Some("收藏歌单".to_string()),
+                track_input: None,
+            },
+            MediaCardItem {
+                id: "9002".to_string(),
+                kind: "qq-playlist".to_string(),
+                title: "我的自建歌单".to_string(),
+                subtitle: String::new(),
+                description: String::new(),
+                artwork_url: None,
+                badge: Some("自建歌单".to_string()),
+                track_input: None,
+            },
+        ];
+        let writable = AppUi::filter_writable_context_playlists(PlaybackBackend::QQMusic, qq_pls);
+        let writable_ids: Vec<&str> = writable.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(writable_ids, vec!["201", "9002"]);
+        assert!(qq_api::is_qq_foreign_track_id("ne:12345"));
+        assert!(qq_api::is_qq_foreign_track_id("local:C:\\a.flac"));
+        assert!(!qq_api::is_qq_foreign_track_id("qq:001abc"));
+
+        // 8. Universal Playlist JSON Export document builder across backends
+        let det_sample = ContainerDetailData {
+            id: "pl-export-1".to_string(),
+            kind: "ne-playlist".to_string(),
+            title: "深夜 Hi-Fi".to_string(),
+            subtitle: "网易云歌单".to_string(),
+            description: "测试导出".to_string(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: ui.local_songs.clone(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        };
+        let doc = AppUi::build_playlist_export_document(
+            PlaybackBackend::AppleMusicNative,
+            &det_sample,
+            &det_sample.tracks,
+            Some("Curator"),
+        );
+        assert_eq!(doc.source_backend, "netease");
+        assert_eq!(doc.playlist.title, "深夜 Hi-Fi");
+        assert_eq!(doc.playlist.creator_name.as_deref(), Some("Curator"));
+        assert_eq!(doc.tracks.len(), 1);
+
+        // 9. Zero-clone Arc<[AgentTrackInput]> caches reuse exact Arc pointer across repeated reads
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.lib_songs = (0..64)
+            .map(|i| AgentTrackInput {
+                id: format!("song-{i}"),
+                name: format!("Song {i}"),
+                artist_name: format!("Artist {}", i % 5),
+                album_name: format!("Album {}", i % 3),
+                duration_sec: 180.0,
+                ..Default::default()
+            })
+            .collect();
+        let lib_a = ui.lib_songs_with_hybrid_arc();
+        let lib_b = ui.lib_songs_with_hybrid_arc();
+        assert!(std::sync::Arc::ptr_eq(&lib_a, &lib_b));
+
+        ui.detail_data = Some(det_sample);
+        let det_a = ui.detail_tracks_with_hybrid_arc();
+        let det_b = ui.detail_tracks_with_hybrid_arc();
+        assert!(std::sync::Arc::ptr_eq(&det_a, &det_b));
+
+        ui.local_filter_query = "track one".to_string();
+        let loc_a = ui.filtered_local_songs_arc();
+        let loc_b = ui.filtered_local_songs_arc();
+        assert_eq!(loc_a.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&loc_a, &loc_b));
+        ui.local_filter_query = "nonexistent".to_string();
+        let loc_c = ui.filtered_local_songs_arc();
+        assert!(loc_c.is_empty());
+
+        // 10. Idle Lyrics open snaps center_layout_spring to 1.0 immediately
+        ui.current_lyrics = None;
+        ui.lyrics_loading = false;
+        ui.lyrics_view.show_queue = false;
+        ui.lyrics_view.center_layout_spring.snap(0.0);
+        ui.show_lyrics_overlay = false;
+        ui.execute_action(UiAction::ToggleLyricsOverlay);
+        assert!(ui.show_lyrics_overlay);
+        assert!((ui.lyrics_view.center_layout_spring.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wave2_offscreen_d2d_visual_verification_renders_cleanly() {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+
+        let make_cover = |c0: [u8; 3], c1: [u8; 3], accent: [u8; 3]| -> d2d_renderer::DecodedArtworkCpu {
+            let w = 128u32;
+            let h = 128u32;
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = (x as f32) / ((w - 1) as f32);
+                    let fy = (y as f32) / ((h - 1) as f32);
+                    let dx = fx - 0.5;
+                    let dy = fy - 0.5;
+                    let ring = (dx * dx + dy * dy).sqrt();
+                    let mix = ((fx * 0.65 + fy * 0.35)).clamp(0.0, 1.0);
+                    let glow = (1.0 - (ring * 2.2).clamp(0.0, 1.0)).powi(2) * 0.55;
+                    let r = ((c0[0] as f32) * (1.0 - mix) + (c1[0] as f32) * mix) * (1.0 - glow)
+                        + (accent[0] as f32) * glow;
+                    let g = ((c0[1] as f32) * (1.0 - mix) + (c1[1] as f32) * mix) * (1.0 - glow)
+                        + (accent[1] as f32) * glow;
+                    let b = ((c0[2] as f32) * (1.0 - mix) + (c1[2] as f32) * mix) * (1.0 - glow)
+                        + (accent[2] as f32) * glow;
+                    let idx = ((y * w + x) * 4) as usize;
+                    pixels[idx] = b.clamp(0.0, 255.0) as u8;
+                    pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                    pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                    pixels[idx + 3] = 255;
+                }
+            }
+            d2d_renderer::DecodedArtworkCpu {
+                pixels,
+                width: w,
+                height: h,
+                palette: [
+                    Color::rgb(c0[0], c0[1], c0[2]),
+                    Color::rgb(c1[0], c1[1], c1[2]),
+                    Color::rgb(accent[0], accent[1], accent[2]),
+                    Color::rgb(28, 30, 38),
+                ],
+            }
+        };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("AMLightWave2Shot"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen test hwnd")
+        };
+        let mut renderer = D2DRenderer::new(hwnd, 1280, 800, 1.0).expect("D2DRenderer::new");
+        let dump_dir = std::env::var_os("AMLIGHT_DUMP_WAVE2_SHOTS").map(PathBuf::from);
+
+        let cover_urls = [
+            "local-art://shot-cover-1",
+            "local-art://shot-cover-2",
+            "local-art://shot-cover-3",
+            "local-art://shot-cover-4",
+        ];
+        let palettes = [
+            ([20, 184, 166], [14, 116, 144], [153, 246, 228]),
+            ([236, 72, 153], [126, 34, 206], [251, 207, 232]),
+            ([245, 158, 11], [180, 83, 9], [254, 240, 138]),
+            ([59, 130, 246], [30, 58, 138], [191, 219, 254]),
+        ];
+        for (u, (c0, c1, ac)) in cover_urls.iter().zip(palettes.iter()) {
+            let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), false);
+            let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), true);
+        }
+
+        // Shot 1: Redesigned Local Music view (2x2 mosaic + 5 tabs + Hero Play CTA + populated tracks)
+        let mut ui = AppUi::new(0);
+        ui.settings.language = AppLanguage::ZhCn;
+        i18n::set_active_language(AppLanguage::ZhCn);
+        ui.settings.reduce_motion = true;
+        ui.route = PageRoute::LocalMusic;
+        ui.local_sources_panel_open = false;
+        ui.local_lyrics_indexed_count = 310;
+        ui.settings.local_sources.push(LocalNasSource {
+            id: "src-1".to_string(),
+            name: "Hi-Fi Library".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "D:\\Music\\Lossless".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        });
+        ui.local_albums = (0..4)
+            .map(|i| MediaCardItem {
+                id: format!("loc-alb-{i}"),
+                kind: "local-album".to_string(),
+                title: format!("Studio Master Vol. {}", i + 1),
+                subtitle: format!("Ensemble {}", i + 1),
+                description: String::new(),
+                artwork_url: Some(cover_urls[i].to_string()),
+                badge: None,
+                track_input: None,
+            })
+            .collect();
+        ui.local_artists = vec![MediaCardItem {
+            id: "loc-art-1".to_string(),
+            kind: "local-artist".to_string(),
+            title: "Midnight Quartet".to_string(),
+            subtitle: "12 首歌曲".to_string(),
+            description: String::new(),
+            artwork_url: Some(cover_urls[0].to_string()),
+            badge: None,
+            track_input: None,
+        }];
+        ui.local_playlists = vec![MediaCardItem {
+            id: "loc-pl-1".to_string(),
+            kind: "local-playlist".to_string(),
+            title: "Late Night FLAC".to_string(),
+            subtitle: "M3U8 · 24 首".to_string(),
+            description: String::new(),
+            artwork_url: Some(cover_urls[2].to_string()),
+            badge: None,
+            track_input: None,
+        }];
+        ui.local_songs = (0..8)
+            .map(|i| AgentTrackInput {
+                id: format!("local:D:\\Music\\track_{i}.flac"),
+                name: match i {
+                    0 => "Midnight Resonance (24-bit/96kHz)".to_string(),
+                    1 => "Ocean Glass Nocturne".to_string(),
+                    2 => "Velvet Rain in Kyoto".to_string(),
+                    3 => "Amber Horizon Suite".to_string(),
+                    4 => "Silver Transit".to_string(),
+                    _ => format!("Lossless Session #{}", i + 1),
+                },
+                artist_name: format!("Ensemble {}", (i % 4) + 1),
+                album_name: format!("Studio Master Vol. {}", (i % 4) + 1),
+                duration_sec: 215.0 + (i as f64) * 18.0,
+                artwork_url: Some(cover_urls[i % 4].to_string()),
+                ..Default::default()
+            })
+            .collect();
+        ui.smtc.active = true;
+        ui.smtc.status = "Playing".to_string();
+        ui.smtc.title = "Midnight Resonance (24-bit/96kHz)".to_string();
+        ui.smtc.artist = "Ensemble 1".to_string();
+        ui.smtc.album = "Studio Master Vol. 1".to_string();
+        ui.smtc.duration_sec = 242.0;
+        ui.smtc.position_sec = 88.0;
+        ui.smtc.artwork_url = Some(cover_urls[0].to_string());
+        ui.shuffle_on = true;
+        ui.repeat_mode = RepeatMode::One;
+        ui.repeat_on = true;
+
+        // Render several frames so artwork fade-ins reach full opacity
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            ui.step_and_render_ex(&mut renderer, 0.06, false);
+        }
+        if let Some(ref dir) = dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+            renderer
+                .save_backbuffer_to_png(&dir.join("local_music_redesign.png"))
+                .expect("save local_music_redesign.png");
+        }
+
+        // Shot 2: Floating Mini-Player showing Shuffle On + Repeat One (zero red fill!)
+        ui.route = PageRoute::LocalMusic;
+        ui.local_music_subtab = LocalMusicSubTab::Albums;
+        ui.shuffle_on = true;
+        ui.repeat_mode = RepeatMode::One;
+        ui.repeat_on = true;
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        if let Some(ref dir) = dump_dir {
+            renderer
+                .save_backbuffer_to_png(&dir.join("mini_player_shuffle_repeat.png"))
+                .expect("save mini_player_shuffle_repeat.png");
+        }
+
+        // Shot 3: Idle Lyrics View (no song playing, zero icon clipping!)
+        ui.smtc = SmtcState::default();
+        ui.current_lyrics = None;
+        ui.lyrics_loading = false;
+        ui.lyrics_view.show_queue = false;
+        ui.shuffle_on = false;
+        ui.repeat_mode = RepeatMode::Off;
+        ui.repeat_on = false;
+        ui.show_lyrics_overlay = false;
+        ui.execute_action(UiAction::ToggleLyricsOverlay);
+        ui.lyrics_open_spring.snap(1.0);
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        if let Some(ref dir) = dump_dir {
+            renderer
+                .save_backbuffer_to_png(&dir.join("idle_lyrics_view.png"))
+                .expect("save idle_lyrics_view.png");
+        }
+
+        // Verify live render loop does NOT extrapolate `0.0 + elapsed` during uncalibrated startup buffering
+        ui.show_lyrics_overlay = false;
+        ui.lyrics_open_spring.snap(0.0);
+        ui.settings.playback_backend = PlaybackBackend::Spotify;
+        ui.playback_loading = true;
+        ui.smtc_anchor_calibrated = false;
+        ui.playhead_anchor_sec = 0.0;
+        ui.playhead_anchor_inst = Instant::now() - std::time::Duration::from_millis(600);
+        ui.playhead_startup_floor_sec = 0.0;
+        ui.smtc.active = true;
+        ui.smtc.status = "Playing".to_string();
+        ui.smtc.position_sec = 0.0;
+        ui.smtc.duration_sec = 200.0;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        assert!(
+            ui.smtc.position_sec.abs() < 1e-6 && ui.playhead_startup_floor_sec.abs() < 1e-6,
+            "step_and_render_ex must hold 0.0s with zero floor poisoning during startup buffering, got pos={} floor={}",
+            ui.smtc.position_sec,
+            ui.playhead_startup_floor_sec
+        );
+
+        // Shot 4: English-locale Local Music redesign with Scanning badge (proves zero EN title/badge/button overlap)
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.settings.language = AppLanguage::En;
+        i18n::set_active_language(AppLanguage::En);
+        ui.route = PageRoute::LocalMusic;
+        ui.local_music_subtab = LocalMusicSubTab::Songs;
+        ui.local_sources_panel_open = false;
+        ui.local_scanning = true;
+        ui.playback_loading = false;
+        ui.smtc.status = "Paused".to_string();
+        ui.smtc.position_sec = 88.0;
+        ui.smtc.artwork_url = Some(cover_urls[0].to_string());
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        if let Some(ref dir) = dump_dir {
+            renderer
+                .save_backbuffer_to_png(&dir.join("local_music_redesign_en.png"))
+                .expect("save local_music_redesign_en.png");
+        }
+        i18n::set_active_language(AppLanguage::ZhCn);
+
+        drop(ui);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            if com_init {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn popover_morph_physics_overshoot_close_suckback_and_reduce_motion() {
+        let target = RectF::new(500.0, 260.0, 336.0, 368.0);
+        let anchor = RectF::new(804.0, 646.0, 32.0, 32.0);
+
+        // 1. Launch starts near trigger button as a circular/oval liquid droplet with boosted blur
+        let f_launch = compute_popover_morph(target, anchor, 18.0, 0.12, false, false);
+        assert!(!f_launch.is_settled);
+        assert!(f_launch.rect.w < target.w * 0.45);
+        assert!(f_launch.rect.h < target.h * 0.40);
+        assert!(f_launch.radius > 18.0, "early droplet radius must exceed target squircle");
+        assert!(f_launch.blur_boost > 5.0);
+        assert!(f_launch.glass_alpha > 0.5);
+        assert!(f_launch.content_alpha < 0.05);
+
+        // 2. Spring overshoot peak (+4.8%) expands width & height past target (NOT clamped to 1.0!)
+        let mut sp = lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0);
+        sp.target = 1.0;
+        let mut peak = 0.0f32;
+        for _ in 0..45 {
+            sp.step(1.0 / 60.0);
+            peak = peak.max(sp.value);
+        }
+        assert!(
+            peak >= 1.03 && peak <= 1.07,
+            "open spring 280/23 must peak at +3..7% overshoot, got {peak}"
+        );
+        let f_over = compute_popover_morph(target, anchor, 18.0, peak, false, false);
+        assert!(f_over.rect.w > target.w * 1.02);
+        assert!(f_over.rect.h > target.h * 1.02);
+        assert!((f_over.content_alpha - 1.0).abs() < 1e-4);
+
+        // 3. Settled frame locks exactly to target rect & radius
+        let f_done = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
+        assert!(f_done.is_settled);
+        assert_eq!(f_done.rect, target);
+        assert_eq!(f_done.radius, 18.0);
+        assert_eq!(f_done.blur_boost, 0.0);
+
+        // 4. Closing suck-back (420/40): fast content fade-out in first ~80ms, zero undershoot
+        let f_close_mid = compute_popover_morph(target, anchor, 18.0, 0.52, true, false);
+        assert!(
+            f_close_mid.content_alpha <= 0.001,
+            "content must already be gone by t=0.52 during close suck-back"
+        );
+        assert!(
+            f_close_mid.glass_alpha >= 0.99,
+            "empty liquid glass droplet must remain visible while retracting"
+        );
+        let mut sp_close = lyrics::Spring1D::new(1.0, 1.0, 420.0, 40.0);
+        sp_close.target = 0.0;
+        let mut min_val = 1.0f32;
+        let mut settled_frames = 0usize;
+        for frame in 1..=30 {
+            sp_close.step(1.0 / 60.0);
+            min_val = min_val.min(sp_close.value);
+            if sp_close.value <= 0.012 && settled_frames == 0 {
+                settled_frames = frame;
+            }
+        }
+        assert!(min_val >= -0.005, "close spring must have zero negative overshoot, got {min_val}");
+        assert!(
+            settled_frames > 0 && settled_frames <= 20,
+            "close spring should settle <= 0.012 within ~333ms (got {settled_frames} frames)"
+        );
+    }
+
+    #[test]
+    fn settings_liquid_glass_enabled_album_bg_expand_and_custom_bg_settings_roundtrip() {
+        let mut ui = AppUi::new(0);
+        ui.settings.liquid_glass_enabled = true;
+        ui.settings.reduce_transparency = false;
+        ui.route = PageRoute::Settings;
+        ui.show_lyrics_overlay = false;
+
+        // 1. Settings page now runs live dynamic Liquid Glass!
+        assert!(
+            !ui.glass_off(),
+            "Settings page must NOT disable Liquid Glass when enabled"
+        );
+        ui.settings.reduce_transparency = true;
+        assert!(ui.glass_off());
+        ui.settings.reduce_transparency = false;
+        ui.settings.liquid_glass_enabled = false;
+        assert!(ui.glass_off());
+        ui.settings.liquid_glass_enabled = true;
+        assert!(!ui.glass_off());
+
+        // 2. Legacy settings JSON without custom_bg_* fields deserializes cleanly via #[serde(default)]
+        let legacy_json = r#"{"storefront":"us","liquid_glass_enabled":true}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy AppSettings");
+        assert_eq!(parsed.custom_bg_mode, CustomBgMode::Default);
+        assert_eq!(parsed.custom_bg_color, [28, 74, 142]);
+        assert!(parsed.custom_bg_path.is_empty());
+        assert!((parsed.custom_bg_dim - 0.36).abs() < 1e-4);
+        assert!((parsed.custom_bg_blur - 0.0).abs() < 1e-4);
+
+        // 3. Custom background actions update state & fingerprint cleanly with zero disk pollution (wake_hwnd == 0)
+        let fp_def = ui.custom_bg_config().fingerprint();
+        ui.execute_action(UiAction::SetCustomBgColor([88, 24, 52]));
+        assert_eq!(ui.settings.custom_bg_mode, CustomBgMode::SolidColor);
+        assert_eq!(ui.settings.custom_bg_color, [88, 24, 52]);
+        assert!(ui.custom_bg_config().is_active());
+        assert_ne!(ui.custom_bg_config().fingerprint(), fp_def);
+
+        ui.settings.custom_bg_path = "C:\\wallpapers\\aurora.svg".to_string();
+        ui.execute_action(UiAction::SetCustomBgMode(CustomBgMode::CustomMedia));
+        assert_eq!(ui.settings.custom_bg_mode, CustomBgMode::CustomMedia);
+        assert!(ui.custom_bg_config().is_active());
+
+        ui.execute_action(UiAction::ClearCustomBgFile);
+        assert!(ui.settings.custom_bg_path.is_empty());
+        assert_eq!(ui.settings.custom_bg_mode, CustomBgMode::Default);
+        assert!(!ui.custom_bg_config().is_active());
+
+        // 4. Album click -> expanding album-color backdrop & smooth retract on NavigateBack
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        let card = RectF::new(320.0, 240.0, 176.0, 176.0);
+        ui.execute_action(UiAction::OpenContainerFromCard {
+            kind: "albums".to_string(),
+            id: "alb-99".to_string(),
+            title_hint: "Test Album".to_string(),
+            artwork_url: Some("https://example.com/alb.jpg".to_string()),
+            motion_video_url: None,
+            card_rect: card,
+            card_radius: 12.0,
+        });
+        let ab = ui.album_bg_expand.as_ref().expect("album_bg_expand armed");
+        assert_eq!(ab.target_id, "alb-99");
+        assert_eq!(ab.origin_rect, card);
+        assert!(!ab.is_closing);
+        assert!(ui.has_active_ui_motion());
+
+        // Simulate expansion settling, then NavigateBack -> enters smooth closing retract!
+        ui.album_bg_expand_spring.snap(1.0);
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, PageRoute::Home);
+        let ab_closing = ui
+            .album_bg_expand
+            .as_ref()
+            .expect("album_bg_expand must stay alive during smooth back retract");
+        assert!(ab_closing.is_closing);
+        assert_eq!(ui.album_bg_expand_spring.target, 0.0);
+        assert!(ui.has_active_ui_motion());
+
+        // With reduce_motion = true, NavigateBack snaps cleanly without lingering retract state
+        ui.settings.reduce_motion = true;
+        ui.execute_action(UiAction::OpenContainerFromCard {
+            kind: "albums".to_string(),
+            id: "alb-100".to_string(),
+            title_hint: "Test Album 2".to_string(),
+            artwork_url: None,
+            motion_video_url: None,
+            card_rect: card,
+            card_radius: 12.0,
+        });
+        assert!((ui.album_bg_expand_spring.value - 1.0).abs() < 1e-4);
+        ui.execute_action(UiAction::NavigateBack);
+        assert!(ui.album_bg_expand.is_none());
+        assert!((ui.album_bg_expand_spring.value - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cover_return_animation_arms_tracks_live_card_and_respects_reduce_motion() {
+        let mut ui = AppUi::new(0);
+        ui.settings.reduce_motion = false;
+        ui.last_win_w = 1400.0;
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+
+        let origin_card = RectF::new(520.0, 280.0, 180.0, 180.0);
+        ui.execute_action(UiAction::OpenContainerFromCard {
+            kind: "playlists".to_string(),
+            id: "pl-home-1".to_string(),
+            title_hint: "深夜歌单".to_string(),
+            artwork_url: Some("https://example.com/pl1.jpg".to_string()),
+            motion_video_url: None,
+            card_rect: origin_card,
+            card_radius: 14.0,
+        });
+        assert!(ui.cover_return_anim.is_none());
+
+        // Simulate settled detail page hero rect before navigating back
+        let hero_rect = RectF::new(280.0, 62.0, 228.0, 228.0);
+        ui.last_detail_hero_rect = Some(hero_rect);
+        ui.last_detail_hero_id = "pl-home-1".to_string();
+        ui.last_detail_hero_radius = 14.0;
+        ui.last_detail_hero_artwork = Some("https://example.com/pl1_hd.jpg".to_string());
+        ui.cover_launch_anim = None;
+        ui.album_bg_expand_spring.snap(1.0);
+
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.route, PageRoute::Home);
+        let cra = ui
+            .cover_return_anim
+            .as_ref()
+            .expect("NavigateBack from ContainerDetail must arm cover_return_anim");
+        assert_eq!(cra.target_id, "pl-home-1");
+        assert_eq!(cra.from_rect, hero_rect);
+        assert_eq!(cra.to_rect, origin_card);
+        assert!((cra.to_radius - 14.0).abs() < 1e-3);
+        assert!(cra.linked_album_expand);
+        assert!(ui.has_active_ui_motion());
+
+        // Live destination card tracking updates both cover_return_anim.to_rect and retracting origin_rect
+        let moved_card = RectF::new(560.0, 310.0, 192.0, 192.0);
+        assert!(!ui.track_cover_return_card_slot("other-id", moved_card, 12.0));
+        assert!(ui.track_cover_return_card_slot("pl-home-1", moved_card, 16.0));
+        let cra_live = ui.cover_return_anim.as_ref().unwrap();
+        assert_eq!(cra_live.to_rect, moved_card);
+        assert!((cra_live.to_radius - 16.0).abs() < 1e-3);
+        assert_eq!(ui.album_bg_expand.as_ref().unwrap().origin_rect, moved_card);
+
+        // Mid-launch interrupt reverses seamlessly from interpolated midpoint (zero teleport!)
+        ui.execute_action(UiAction::OpenContainerFromCard {
+            kind: "artists".to_string(),
+            id: "art-7".to_string(),
+            title_hint: "Artist".to_string(),
+            artwork_url: Some("https://example.com/art7.jpg".to_string()),
+            motion_video_url: None,
+            card_rect: origin_card,
+            card_radius: 90.0,
+        });
+        ui.last_detail_hero_rect = Some(hero_rect);
+        ui.last_detail_hero_id = "art-7".to_string();
+        ui.last_detail_hero_is_artist = true;
+        ui.album_bg_expand_spring.snap(0.5);
+        ui.execute_action(UiAction::NavigateBack);
+        let cra_mid = ui.cover_return_anim.as_ref().expect("mid-launch return");
+        assert!(cra_mid.is_artist);
+        let expected_mid_x = origin_card.x + (hero_rect.x - origin_card.x) * 0.5;
+        assert!(
+            (cra_mid.from_rect.x - expected_mid_x).abs() < 1.0,
+            "mid-launch interrupt must reverse from interpolated rect (got {}, expected {})",
+            cra_mid.from_rect.x,
+            expected_mid_x
+        );
+
+        // reduce_motion skips cover_return_anim cleanly
+        ui.settings.reduce_motion = true;
+        ui.execute_action(UiAction::OpenContainerFromCard {
+            kind: "albums".to_string(),
+            id: "alb-rm".to_string(),
+            title_hint: "RM".to_string(),
+            artwork_url: None,
+            motion_video_url: None,
+            card_rect: origin_card,
+            card_radius: 12.0,
+        });
+        ui.execute_action(UiAction::NavigateBack);
+        assert!(ui.cover_return_anim.is_none());
+    }
+
+    #[test]
+    fn context_menu_close_uses_live_absolute_anchor_when_trigger_moves() {
+        let mut ui = AppUi::new(0);
+
+        // 1. Lyrics `···` opens while centered (x=810, y=590), then lyrics auto-expand and move `···` to (460, 620)
+        let old_dots = RectF::new(810.0, 590.0, 32.0, 32.0);
+        let moved_dots = RectF::new(460.0, 620.0, 32.0, 32.0);
+        let open_menu_rect = RectF::new(580.0, 300.0, 260.0, 280.0);
+        let cm_lyrics = ContextMenuState {
+            anchor: old_dots,
+            target: ContextMenuTarget::NowPlaying,
+            show_playlist_submenu: false,
+            show_artist_submenu: false,
+            from_lyrics: true,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            menu_rect: open_menu_rect,
+        };
+        ui.lyrics_view.last_draw_dots_btn_rect = moved_dots;
+        let resolved = ui.resolve_live_context_menu_anchor(&cm_lyrics);
+        assert_eq!(resolved, moved_dots, "closing Lyrics `···` menu must resolve moved absolute button rect");
+
+        let closed_morph = compute_popover_morph(open_menu_rect, resolved, 16.0, 0.0, true, false);
+        assert!(
+            (closed_morph.rect.center_x() - moved_dots.center_x()).abs() < 2.0,
+            "closing morph must converge to live moved button center_x (got {}, expected {})",
+            closed_morph.rect.center_x(),
+            moved_dots.center_x()
+        );
+        assert!(
+            (closed_morph.rect.center_y() - moved_dots.center_y()).abs() < 10.0,
+            "closing morph must converge near live moved button center_y"
+        );
+        assert!(
+            (closed_morph.rect.center_x() - old_dots.center_x()).abs() > 250.0,
+            "closing morph must NOT return to stale old open-time anchor"
+        );
+
+        // 2. Detail page `···` live anchor tracking
+        let moved_detail_dots = RectF::new(690.0, 250.0, 42.0, 42.0);
+        ui.last_detail_dots_btn_rect = Some(("alb-42".to_string(), moved_detail_dots));
+        let cm_det = ContextMenuState {
+            anchor: RectF::new(500.0, 250.0, 42.0, 42.0),
+            target: ContextMenuTarget::Container {
+                kind: "albums".to_string(),
+                id: "alb-42".to_string(),
+                title: "Album".to_string(),
+                subtitle: "Artist".to_string(),
+                artwork_url: None,
+                tracks: std::sync::Arc::from([]),
+            },
+            show_playlist_submenu: false,
+            show_artist_submenu: false,
+            from_lyrics: false,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            menu_rect: open_menu_rect,
+        };
+        assert_eq!(ui.resolve_live_context_menu_anchor(&cm_det), moved_detail_dots);
+
+        // 3. Track row & Playlist card `···` live anchor tracking (e.g. after scrolling!)
+        let tr = AgentTrackInput {
+            id: "song-9".to_string(),
+            catalog_id: None,
+            kind: Some("songs".to_string()),
+            name: "Track".to_string(),
+            artist_name: "Singer".to_string(),
+            album_name: "Album".to_string(),
+            duration_sec: 200.0,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        };
+        let cm_track = ContextMenuState {
+            anchor: RectF::new(1100.0, 400.0, 28.0, 28.0),
+            target: ContextMenuTarget::Track(tr.clone()),
+            show_playlist_submenu: false,
+            show_artist_submenu: false,
+            from_lyrics: false,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            menu_rect: open_menu_rect,
+        };
+        ui.closing_context_menu = Some(cm_track.clone());
+        let scrolled_track_dots = RectF::new(1100.0, 260.0, 28.0, 28.0);
+        ui.maybe_record_live_track_ctx_anchor(&tr, scrolled_track_dots);
+        assert_eq!(ui.resolve_live_context_menu_anchor(&cm_track), scrolled_track_dots);
+
+        // 4. Full-window album sheet geometry sweeps continuously from origin card across sidebar to x=0
+        let win_rect = RectF::new(0.0, 0.0, 1400.0, 880.0);
+        let card_rect = RectF::new(620.0, 340.0, 180.0, 180.0);
+        let (s0, _) = D2DRenderer::compute_album_expand_sheet_rect(win_rect, card_rect, 0.0);
+        let (s70, _) = D2DRenderer::compute_album_expand_sheet_rect(win_rect, card_rect, 0.70);
+        let (s100, r100) = D2DRenderer::compute_album_expand_sheet_rect(win_rect, card_rect, 1.0);
+        assert_eq!(s0, card_rect);
+        assert!(
+            s70.x < Theme::SIDEBAR_WIDTH,
+            "full-window expanding sheet at t=0.70 must sweep seamlessly into sidebar region (x={})",
+            s70.x
+        );
+        assert_eq!(s100, win_rect);
+        assert!(r100 <= 0.01);
     }
 }

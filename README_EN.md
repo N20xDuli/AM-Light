@@ -71,19 +71,24 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 8 Playback Ba
 
 ## Key Features
 
-### What's New in v0.2.17 — Freeze Diagnostics, Playback Timeout Protection & Stability Fixes
+### What's New in v0.3.0 — Multi-Platform Overhaul, Standalone Local Music, QQ QR Login & Sync Fixes
 
 #### New Features
-- Add UI freeze diagnostics and an error dialog that automatically saves hang logs and lets you retry or exit
-- Add timeout protection for playback controls and track switching, restoring the UI with an error notice on timeout
-- Show a startup banner notification when a crash or freeze log from the previous session is detected
+- Upgrade Home, Play History, Details, and Lyrics across NetEase Cloud, QQ Music, Bilibili Audio, and Spotify
+- Add an always-visible "Local Music" sidebar entry across all sources with startup lyrics library auto-recognition and live folder updates
+- Support embedded audio lyrics, external lyrics library folders, and GBK-encoded `.lrc` files
+- Add QQ Music QR code sign-in (supports both QQ and WeChat QR codes)
+- Add an "Auto-hide translation for Traditional Chinese lyrics" toggle in Settings and the lyrics menu (enabled by default, with per-track quick toggle)
 
 #### Bug Fixes
-- Fix an application freeze when clicking Next or Previous before any track is playing and then selecting a track
-- Fix the play button spinner remaining stuck when skipping with nothing playing or at queue boundaries
-- Fix UI freezes caused by system file dialogs, opening external links, or offline local/NAS files
-- Fix occasional stutters during backend switching, spatial audio and motion cover teardown, and system media controls
-- Fix exit hangs caused by slow background playback engine cleanup when closing the app
+- Fix intermittent silence after seeking with the progress bar or clicking Previous/Next
+- Fix progress bar and lyrics lagging behind or running ahead after pausing and resuming playback
+- Fix QQ Music plaintext tracks reporting no copyright even with a configured Cookie, and clarify failure diagnostics
+- Fix the artist page transition animation snapping briefly from square back to circle at completion
+
+#### Other Changes
+- Adjust UI freeze diagnostic timing and cooldowns to reduce false popups during startup
+- Improve lyrics aurora background precision with spatial dithering to reduce dark gradient banding
 
 > **Experimental & Not Recommended Notice**: **Multi-Source Library Upload / Virtual Playlists** remains **Experimental** and may exhibit bugs, rate limits, or sync issues; the **Spotify** backend has been upgraded to the pure-Rust Pathfinder/spclient catalog + lightweight Widevine audio engine; **Apple Music Web** is marked **Not Recommended** (capped at AAC 256kbps and dependent on local Edge processes — prefer **Apple Music Native**). Please open a GitHub Issue or join QQ Group `1124966703` to report feedback.
 
@@ -158,8 +163,8 @@ If third-party iOS signing tools (e.g., Sideloadly) or broken folder ACLs cause 
 
 ### Step 2: Download & Install
 
-1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.2.17-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
-   - Silent install: `AM-Light-Setup-v0.2.17-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.3.0-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
+   - Silent install: `AM-Light-Setup-v0.3.0-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - Uninstall via Windows **Installed Apps** or `Uninstall-AM-Light.exe` inside the install folder.
 2. Launch AM Light and configure your preferred playback backend and UI language under **Settings**.
 
@@ -167,7 +172,7 @@ If third-party iOS signing tools (e.g., Sideloadly) or broken folder ACLs cause 
 
 - **Apple Music**: Sign in at https://music.apple.com, copy your `media-user-token` (or full Cookie string) from browser DevTools, then click **Paste & Save** and **Verify** in **Settings → Apple Music Account & Region** (or click **Sync Web Token** after signing in via the Apple Music Web backend, though the Native backend is recommended).
 - **NetEase Cloud**: Click **QR Login** under **Settings → NetEase Account & Quality** and scan with the mobile app to sync playlists, Daily Picks, and VIP audio quality.
-- **QQ Music**: Paste your browser Cookie (`uin` + `qm_keyst`) under **Settings → QQ Music Account & Quality**.
+- **QQ Music**: Sign in via **QQ / WeChat QR Code** or paste your full browser request `Cookie` header (`uin` + `qm_keyst`) under **Settings → QQ Music Account & Quality**.
 - **Privacy**: All credentials, tokens, and local caches are stored **strictly on your local machine**. Neither this repository nor any release binary contains personal sessions or tokens.
 
 ---
@@ -191,7 +196,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # Build main executable (Release)
 cargo build --release --bin AM-Light
 
-# Build Windows installer (outputs to dist\AM-Light-Setup-v0.2.17-x64.exe)
+# Build Windows installer (outputs to dist\AM-Light-Setup-v0.3.0-x64.exe)
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```

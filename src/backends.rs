@@ -3,6 +3,161 @@ use crate::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
 use crate::theme::Color;
 use serde::{Deserialize, Serialize};
 
+/// Three-state playback repeat mode shared across UI and all playback backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    #[inline]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::All => 1,
+            Self::One => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::All,
+            2 => Self::One,
+            _ => Self::Off,
+        }
+    }
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub const fn is_one(self) -> bool {
+        matches!(self, Self::One)
+    }
+
+    #[inline]
+    pub const fn is_all(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    #[inline]
+    pub const fn amp_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+
+    #[inline]
+    pub fn from_amp_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "all" => Some(Self::All),
+            "one" => Some(Self::One),
+            _ => None,
+        }
+    }
+
+    /// MusicKit JS v3 `repeatMode`: `0` = none, `1` = one, `2` = all.
+    #[inline]
+    pub const fn musickit_code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::One => 1,
+            Self::All => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn from_musickit_code(v: i64) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::One),
+            2 => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Live-shuffles `queue` in place without interrupting the currently playing track at `cur_idx`:
+/// saves the original unshuffled order into `original_queue` (if empty), moves the current track
+/// to index `0`, and Fisher-Yates shuffles all remaining tracks into `1..`, returning the new
+/// active index (`0`).
+pub fn hot_enable_shuffle<T: Clone>(
+    queue: &mut Vec<T>,
+    original_queue: &mut Vec<T>,
+    cur_idx: usize,
+    seed: u64,
+) -> usize {
+    if queue.len() <= 1 {
+        if original_queue.is_empty() && !queue.is_empty() {
+            *original_queue = queue.clone();
+        }
+        return cur_idx.min(queue.len().saturating_sub(1));
+    }
+    if original_queue.is_empty() {
+        *original_queue = queue.clone();
+    }
+    let clamped = cur_idx.min(queue.len() - 1);
+    if clamped != 0 {
+        queue.swap(0, clamped);
+    }
+    let mut s = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
+    let tail_len = queue.len() - 1;
+    if tail_len >= 2 {
+        for i in (2..queue.len()).rev() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let j = 1 + ((s as usize) % i);
+            queue.swap(i, j);
+        }
+    }
+    0
+}
+
+/// Restores `original_queue` into `queue` when disabling shuffle live while playing, locating the
+/// currently playing track via `is_same` so playback continues uninterrupted from its original index.
+pub fn hot_disable_shuffle<T: Clone, F: Fn(&T, &T) -> bool>(
+    queue: &mut Vec<T>,
+    original_queue: &mut Vec<T>,
+    cur_idx: usize,
+    is_same: F,
+) -> usize {
+    if original_queue.is_empty() {
+        return cur_idx.min(queue.len().saturating_sub(1));
+    }
+    let current = queue.get(cur_idx).cloned();
+    let restored = std::mem::take(original_queue);
+    *queue = restored;
+    if let Some(cur) = current {
+        if let Some(pos) = queue.iter().position(|item| is_same(item, &cur)) {
+            return pos;
+        }
+    }
+    cur_idx.min(queue.len().saturating_sub(1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum PlaybackBackend {
     /// Apple Music 原生内置播放服务 (`AMPLibraryAgent`) / 官方桌面端
@@ -80,7 +235,7 @@ impl PlaybackBackend {
             Self::AppleMusicNative => "通过本机 Apple Music 后台服务播放 Hi-Res / 无损 ALAC，主页与资料库同步官方目录",
             Self::AppleMusicWeb => "不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端",
             Self::NetEase => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为网易云曲库，支持内置扫码登录与 YRC 逐字歌词",
-            Self::QQMusic => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为 QQ 音乐巅峰榜与歌单，支持 Cookie 解锁高音质",
+            Self::QQMusic => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为 QQ 音乐巅峰榜与歌单，支持扫码登录与 Cookie 解锁高音质",
             Self::Local => "播放本机硬盘、SMB 共享 (\\\\nas\\share)、WebDAV 与 Subsonic/Navidrome 曲库，原生 MediaFoundation + WASAPI 直出",
             Self::Bilibili => "仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC",
             Self::Spotify => "纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制",
@@ -366,6 +521,7 @@ impl QQQuality {
     }
 
     /// Ordered plaintext fallback chain `(prefix, ext, label, nominal_kbps)` so VIP-gated qualities degrade smoothly.
+    /// Strictly plaintext streams only (never encrypted QMC `.mflac`/`.mgg`). Includes `RS02` trial as final fallback.
     pub fn fallback_chain(self) -> &'static [(&'static str, &'static str, &'static str, u32)] {
         match self {
             Self::HiRes => &[
@@ -373,27 +529,45 @@ impl QQQuality {
                 ("Q000", "flac", "Hi-Res FLAC", 1920),
                 ("F000", "flac", "SQ 无损 FLAC", 960),
                 ("M800", "mp3", "HQ 320k MP3", 320),
+                ("O800", "ogg", "HQ 320k OGG", 320),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
                 ("M500", "mp3", "标准 128k MP3", 128),
                 ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
             ],
             Self::Flac => &[
                 ("F000", "flac", "SQ 无损 FLAC", 960),
                 ("M800", "mp3", "HQ 320k MP3", 320),
+                ("O800", "ogg", "HQ 320k OGG", 320),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
                 ("M500", "mp3", "标准 128k MP3", 128),
                 ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
             ],
             Self::Mp3_320 => &[
                 ("M800", "mp3", "HQ 320k MP3", 320),
+                ("O800", "ogg", "HQ 320k OGG", 320),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
                 ("M500", "mp3", "标准 128k MP3", 128),
                 ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
             ],
             Self::Mp3_128 => &[
                 ("M500", "mp3", "标准 128k MP3", 128),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
                 ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
             ],
             Self::M4a => &[
+                ("C600", "m4a", "M4A 192k", 192),
                 ("C400", "m4a", "M4A 96k", 96),
                 ("M500", "mp3", "标准 128k MP3", 128),
+                ("O600", "ogg", "标准 192k OGG", 192),
+                ("RS02", "mp3", "试听 128k MP3", 128),
             ],
         }
     }
@@ -2265,9 +2439,23 @@ mod tests {
         );
         assert_eq!(QQQuality::ALL.len(), 5);
         assert_eq!(QQQuality::HiRes.label(), "Hi-Res 无损");
-        assert_eq!(QQQuality::HiRes.fallback_chain()[0].0, "AI00");
-        assert_eq!(QQQuality::HiRes.fallback_chain()[1].0, "Q000");
-        assert_eq!(QQQuality::HiRes.fallback_chain()[2].0, "F000");
+        let hi_chain = QQQuality::HiRes.fallback_chain();
+        assert_eq!(hi_chain[0].0, "AI00");
+        assert_eq!(hi_chain[1].0, "Q000");
+        assert_eq!(hi_chain[2].0, "F000");
+        assert!(hi_chain.iter().any(|t| t.0 == "C600" && t.1 == "m4a"));
+        assert!(hi_chain.iter().any(|t| t.0 == "O800" && t.1 == "ogg"));
+        assert!(hi_chain.iter().any(|t| t.0 == "O600" && t.1 == "ogg"));
+        assert_eq!(hi_chain.last().map(|t| t.0), Some("RS02"));
+        for q in QQQuality::ALL {
+            for &(prefix, ext, _, _) in q.fallback_chain() {
+                assert!(
+                    !matches!(ext, "mflac" | "mgg" | "qmc" | "mmp4"),
+                    "QQQuality fallback chain must stay strictly plaintext: {prefix}.{ext}"
+                );
+            }
+            assert_eq!(q.fallback_chain().last().map(|t| t.0), Some("RS02"));
+        }
 
         assert_eq!(SpotifyQuality::default(), SpotifyQuality::High256);
         assert_eq!(SpotifyQuality::Standard128.bitrate_kbps(), 128);
@@ -2706,5 +2894,39 @@ mod tests {
             split_artist_names("  Artist A ,  Artist B )  ", None),
             vec!["Artist A", "Artist B"]
         );
+    }
+
+    #[test]
+    fn repeat_mode_cycle_and_hot_shuffle_preserve_active_and_restore_order() {
+        assert_eq!(RepeatMode::default(), RepeatMode::Off);
+        assert_eq!(RepeatMode::Off.cycle(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.cycle(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.cycle(), RepeatMode::Off);
+
+        for m in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+            assert_eq!(RepeatMode::from_u8(m.to_u8()), m);
+            assert_eq!(RepeatMode::from_amp_str(m.amp_str()), Some(m));
+            assert_eq!(
+                RepeatMode::from_musickit_code(m.musickit_code() as i64),
+                Some(m)
+            );
+        }
+
+        let mut q = vec!["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+        let mut orig = Vec::new();
+        let new_idx = hot_enable_shuffle(&mut q, &mut orig, 4, 0xDEAD_BEEF_1234_5678);
+        assert_eq!(new_idx, 0);
+        assert_eq!(q[0], "t4", "active track must move to index 0");
+        assert_eq!(orig, vec!["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]);
+        let mut sorted = q.clone();
+        sorted.sort();
+        assert_eq!(sorted, orig, "shuffle must be a permutation with zero lost tracks");
+
+        // Advance to some track in shuffled queue (say q[2]) and disable shuffle:
+        let playing = q[2];
+        let restored_idx = hot_disable_shuffle(&mut q, &mut orig, 2, |a, b| a == b);
+        assert_eq!(q, vec!["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]);
+        assert_eq!(q[restored_idx], playing);
+        assert!(orig.is_empty());
     }
 }

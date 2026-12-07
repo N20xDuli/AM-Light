@@ -331,6 +331,399 @@ pub fn format_mmss_secs(total_sec: u64) -> String {
     format!("{}:{:02}", total_sec / 60, total_sec % 60)
 }
 
+/// Shared progress-bar background track color used across Lyrics view, Home mini-player,
+/// and Minimal mode playback bar.
+pub const PROGRESS_TRACK_BG_COLOR: Color = Color::rgba(255, 255, 255, 0.18);
+
+/// Evaluates the unified Apple-style sinusoidal ping-pong indeterminate loading bar segment
+/// `(segment_rect, alpha)` shared by Lyrics View, Home Mini-Player, and Minimal Bar while
+/// `playback_loading == true`.
+///
+/// - Smooth sinusoidal ease (`~3.45s` full cycle at `spinner_phase += dt * 1.35`) — zero sawtooth
+///   teleportation!
+/// - Under `reduce_motion`, holds a steady centered segment at softened alpha `0.72`.
+pub fn eval_loading_progress_segment(
+    track: RectF,
+    spinner_phase: f32,
+    reduce_motion: bool,
+) -> (RectF, f32) {
+    if track.w <= 0.0 || track.h <= 0.0 {
+        return (RectF::new(track.x, track.y, 0.0, track.h.max(0.0)), 0.0);
+    }
+    let seg_w = (track.w * 0.28)
+        .clamp(24.0, (track.w * 0.55).max(24.0))
+        .min(track.w);
+    let (sweep, alpha) = if reduce_motion {
+        (0.5f32, 0.72f32)
+    } else {
+        let phase = if spinner_phase.is_finite() {
+            spinner_phase
+        } else {
+            0.0
+        };
+        // Smooth Apple-style ping-pong (~3.45s full cycle at spinner_phase += dt * 1.35)
+        let s = ((phase * 1.35).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let ease = s * s * (3.0 - 2.0 * s);
+        (ease, 0.88f32)
+    };
+    let seg_x = track.x + (track.w - seg_w) * sweep;
+    (RectF::new(seg_x, track.y, seg_w, track.h), alpha)
+}
+
+/// Pure geometry/opacity evaluator for [`draw_smooth_progress_fill`]: eliminates the binary
+/// `ratio > 0.002` left-edge pop-in flicker by smoothly ramping BOTH width and alpha when
+/// `fill_w < track.h`, joining C1-continuously at `fill_w == track.h`.
+pub fn eval_smooth_progress_fill(
+    track: RectF,
+    ratio: f32,
+    fill_color: Color,
+) -> Option<(RectF, f32, Color)> {
+    if track.w <= 0.0 || track.h <= 0.0 || !ratio.is_finite() || fill_color.a <= 0.001 {
+        return None;
+    }
+    let r_clamped = ratio.clamp(0.0, 1.0);
+    let fill_w = track.w * r_clamped;
+    if fill_w <= 0.25 {
+        return None;
+    }
+    if fill_w < track.h {
+        let t = (fill_w / track.h).clamp(0.0, 1.0);
+        let smooth_t = t * t * (3.0 - 2.0 * t);
+        let draw_w = fill_w.max(track.h * smooth_t.sqrt()).min(track.w);
+        let rad = (draw_w * 0.5).min(track.h * 0.5);
+        let col = fill_color.with_alpha(fill_color.a * smooth_t);
+        if col.a <= 0.001 {
+            return None;
+        }
+        Some((RectF::new(track.x, track.y, draw_w, track.h), rad, col))
+    } else {
+        let draw_w = fill_w.min(track.w);
+        let rad = (draw_w * 0.5).min(track.h * 0.5);
+        Some((RectF::new(track.x, track.y, draw_w, track.h), rad, fill_color))
+    }
+}
+
+/// Renders a flicker-free rounded playback progress fill on `track` using
+/// [`eval_smooth_progress_fill`] so playback startup (`0:00..0:02`) ramps in smoothly instead of
+/// snapping a bright white dot on/off at the left edge.
+pub fn draw_smooth_progress_fill(r: &D2DRenderer, track: RectF, ratio: f32, fill_color: Color) {
+    if let Some((fill_rect, radius, color)) = eval_smooth_progress_fill(track, ratio, fill_color) {
+        r.fill_rounded_rect(fill_rect, radius, color);
+    }
+}
+
+const BR_PILL_BTN_SZ: f32 = 32.0;
+const BR_PILL_GAP: f32 = 6.0;
+const BR_PILL_PAD_H: f32 = 5.0;
+const BR_PILL_PAD_V: f32 = 5.0;
+const BR_PILL_W: f32 = BR_PILL_PAD_H * 2.0 + BR_PILL_BTN_SZ * 3.0 + BR_PILL_GAP * 2.0; // 118.0 DIP
+const BR_PILL_H: f32 = BR_PILL_BTN_SZ + BR_PILL_PAD_V * 2.0; // 42.0 DIP
+
+/// Computes the exact bounding rectangle of the bottom-right 3-icon floating glass controls capsule.
+#[inline]
+fn lyrics_br_pill_rect(win_rect: RectF) -> RectF {
+    RectF::new(
+        win_rect.right() - BR_PILL_W - 24.0,
+        win_rect.bottom() - BR_PILL_H - 18.0,
+        BR_PILL_W,
+        BR_PILL_H,
+    )
+}
+
+/// Complete resolved geometry for the Lyrics View left/centered stage (cover, title/artist/more,
+/// scrubber, timestamps, 5-button transport row, and volume slider).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricsStageLayout {
+    right_col: RectF,
+    ctrl_scale: f32,
+    cov_cx: f32,
+    cov_cy: f32,
+    scaled_cov: f32,
+    cov_rect: RectF,
+    cov_radius: f32,
+    placeholder_note_rect: RectF,
+    meta_x: f32,
+    meta_w: f32,
+    title_sz: f32,
+    artist_sz: f32,
+    title_rect: RectF,
+    dots_btn: RectF,
+    artist_rect: RectF,
+    prog_bar: RectF,
+    time_y: f32,
+    time_h: f32,
+    time_sz: f32,
+    elapsed_rect: RectF,
+    remaining_rect: RectF,
+    sz_sm: f32,
+    sz_md: f32,
+    sz_lg: f32,
+    transport_rects: [RectF; 5],
+    toggle_hover_radius: f32,
+    toggle_active_dot_cy: f32,
+    vol_spk_rect: RectF,
+    vol_bar_rect: RectF,
+    vol_hit_rect: RectF,
+    show_volume: bool,
+}
+
+/// Pure, deterministic layout solver for the Lyrics View stage across all window sizes,
+/// `left_enlarged` / `center_axis` preferences, and split (`center_t = 0.0`) vs centered
+/// (`center_t = 1.0`) idle/no-lyrics states.
+fn compute_lyrics_stage_layout(
+    win_rect: RectF,
+    left_enlarged: bool,
+    center_axis: bool,
+    center_t_raw: f32,
+    cover_scale: f32,
+) -> LyricsStageLayout {
+    let ui_scale = ((win_rect.w / 1180.0).min(win_rect.h / 760.0)).clamp(0.88, 1.80);
+    let pad_x = (36.0 * ui_scale).clamp(28.0, 76.0);
+    let center_t = center_t_raw.clamp(0.0, 1.0);
+    let br_pill = lyrics_br_pill_rect(win_rect);
+
+    // Reserve 68 DIP bottom guard when centered so the stack NEVER collides with `BR_PILL`
+    // (`win_h - 60`) or `bottom_pill_hotzone` (`win_h - 46`), while keeping 40 DIP in split mode.
+    let bottom_guard = 40.0 + 28.0 * center_t;
+    let left_col_h = (win_rect.h - 58.0 - bottom_guard).max(180.0);
+
+    let (left_col, right_col) = if center_axis {
+        let left_half_x = win_rect.x + pad_x;
+        let left_half_w = (win_rect.center_x() - 24.0 - left_half_x).max(220.0);
+        let lc = RectF::new(left_half_x, win_rect.y + 58.0, left_half_w, left_col_h);
+        let rc = RectF::new(
+            win_rect.center_x(),
+            win_rect.y + 54.0,
+            (win_rect.right() - win_rect.center_x() - pad_x * 0.75).max(240.0),
+            (win_rect.h - 108.0).max(200.0),
+        );
+        (lc, rc)
+    } else {
+        let left_w = if left_enlarged {
+            (win_rect.w * 0.46).clamp(340.0, 920.0)
+        } else {
+            (win_rect.w * 0.43).clamp(300.0, 860.0)
+        };
+        let lc = RectF::new(
+            win_rect.x + pad_x,
+            win_rect.y + 58.0,
+            (left_w - pad_x * 1.35).max(220.0),
+            left_col_h,
+        );
+        let rc = RectF::new(
+            win_rect.x + left_w + 8.0,
+            win_rect.y + 54.0,
+            (win_rect.w - left_w - pad_x * 0.85 - 8.0).max(260.0),
+            (win_rect.h - 108.0).max(200.0),
+        );
+        (lc, rc)
+    };
+
+    // Clamp `ctrl_scale` uniformly for BOTH `left_enlarged == true` and `false` (Defect 2E).
+    let avail_h = (left_col.h - 8.0).max(172.0);
+    let base_ctrl_scale = if left_enlarged {
+        (ui_scale * 1.14).clamp(0.84, 1.62)
+    } else {
+        ui_scale.clamp(0.82, 1.45)
+    };
+    let max_ctrl_scale = ((avail_h - 170.0) / 225.0).clamp(0.76, 1.62);
+    let ctrl_scale = base_ctrl_scale.min(max_ctrl_scale);
+
+    // Exact title / artist / scrubber / volume row heights (Defects 2B & 2C).
+    let title_sz = (19.5 * ctrl_scale).clamp(17.0, 28.0);
+    let artist_sz = (15.0 * ctrl_scale).clamp(13.5, 21.0);
+    let title_h = title_sz + 8.0;
+    let artist_h = artist_sz + 8.0;
+    let title_step = (title_h + 2.0).max(26.0 * ctrl_scale);
+    let artist_step = (artist_h + 6.0).max(28.0 * ctrl_scale);
+    let gap_below_cov = (20.0 * ctrl_scale).clamp(14.0, 32.0);
+
+    let prog_bar_h = (16.0 * ctrl_scale).clamp(14.0, 22.0);
+    let time_gap = (2.0 * ctrl_scale).max(2.0);
+    let time_h = (16.0 * ctrl_scale).clamp(14.0, 20.0);
+    let time_sz = (11.2 * ctrl_scale).clamp(11.0, 14.5);
+    let time_to_ctrl_gap = (6.0 * ctrl_scale).max(4.0);
+    let scrub_step = prog_bar_h + time_gap + time_h + time_to_ctrl_gap;
+
+    let spk_sz = (15.5 * ctrl_scale).clamp(14.0, 20.0);
+    let vol_row_h = (22.0 * ctrl_scale).clamp(20.0, 30.0);
+
+    // Upper-bound transport row height to derive `max_cov`, then refine exact row height.
+    let sz_sm_nom = (32.0 * ctrl_scale).clamp(26.0, 44.0);
+    let sz_lg_nom = (48.0 * ctrl_scale).clamp(40.0, 68.0);
+    let ctrl_row_top_pad = 4.0f32;
+    let ctrl_row_bot_pad = (6.0 * ctrl_scale).max(5.0);
+    let dot_off_nom = (sz_sm_nom * 0.53).max(sz_sm_nom * 0.44 + 3.2);
+    let ctrl_row_h_est = (ctrl_row_top_pad
+        + sz_lg_nom * 0.5
+        + (sz_lg_nom * 0.5).max(dot_off_nom + 2.5)
+        + ctrl_row_bot_pad)
+        .max(52.0 * ctrl_scale);
+
+    let controls_h_est =
+        gap_below_cov + title_step + artist_step + scrub_step + ctrl_row_h_est + vol_row_h;
+    let max_cov_for_h = (avail_h - controls_h_est).max(140.0);
+    let base_cov = if left_enlarged {
+        (left_col.w * 0.90)
+            .min(left_col.h * 0.62)
+            .clamp(160.0, 700.0)
+    } else {
+        (left_col.w * 0.86)
+            .min(left_col.h * 0.54)
+            .clamp(160.0, 620.0)
+    };
+    let cov_cx = left_col.center_x() * (1.0 - center_t) + win_rect.center_x() * center_t;
+    let max_cov_w = left_col.w * (1.0 - center_t) + (win_rect.w * 0.65) * center_t;
+    let mut max_cov = (base_cov * (1.0 + 0.07 * center_t))
+        .min(max_cov_for_h)
+        .min(max_cov_w.max(160.0));
+
+    // On ultra-short centered viewports where the stack could approach `br_pill.y`, also cap
+    // `max_cov` horizontally so the centered controls stay strictly left of `br_pill`.
+    if center_t > 0.5 && (left_col.y + 4.0 + max_cov + controls_h_est) > br_pill.y - 4.0 {
+        let horiz_cap = ((br_pill.x - 16.0 - cov_cx) * 2.0).max(140.0);
+        max_cov = max_cov.min(horiz_cap);
+    }
+
+    // Defect 2A: scale & bound the 5-button transport row strictly within `[meta_x, meta_x + meta_w]`.
+    let meta_w = max_cov;
+    let meta_x = cov_cx - meta_w * 0.5;
+    let row_fit = (meta_w / 248.0).clamp(0.74, 1.0);
+    let sz_sm = (32.0 * ctrl_scale * row_fit).clamp(24.0, 44.0);
+    let sz_md = (40.0 * ctrl_scale * row_fit).clamp(30.0, 56.0);
+    let sz_lg = (48.0 * ctrl_scale * row_fit).clamp(36.0, 68.0);
+
+    let max_outer = (meta_w * 0.5 - sz_sm * 0.5).max(0.0);
+    let min_outer_needed = sz_lg * 0.5 + sz_md + sz_sm * 0.5 + 8.0;
+    let outer_dx = if max_outer >= min_outer_needed {
+        (meta_w * 0.44).clamp(min_outer_needed, max_outer.min(210.0))
+    } else {
+        max_outer
+    };
+    let min_inner = sz_lg * 0.5 + sz_md * 0.5 + 3.0;
+    let max_inner = (outer_dx - sz_md * 0.5 - sz_sm * 0.5 - 3.0).max(min_inner);
+    let inner_dx = (outer_dx * 0.50).clamp(min_inner, max_inner);
+
+    // Defect 2D: hover glass circle (`sz_sm * 0.44`) stays strictly clear of active white dot.
+    let toggle_hover_radius = sz_sm * 0.44;
+    let toggle_dot_dy = (sz_sm * 0.53).max(toggle_hover_radius + 3.2);
+    let ctrl_half_top = sz_lg * 0.5;
+    let ctrl_half_bot = (sz_lg * 0.5).max(toggle_dot_dy + 2.5);
+    let ctrl_row_h =
+        (ctrl_row_top_pad + ctrl_half_top + ctrl_half_bot + ctrl_row_bot_pad).max(48.0 * ctrl_scale);
+
+    let exact_controls_h =
+        gap_below_cov + title_step + artist_step + scrub_step + ctrl_row_h + vol_row_h;
+    let total_stack_h = max_cov + exact_controls_h;
+    let stack_top = (left_col.center_y() - total_stack_h * 0.5).max(left_col.y + 4.0);
+    let cov_cy = stack_top + max_cov * 0.5;
+    let scaled_cov = max_cov * cover_scale;
+    let cov_radius = (16.0 * ctrl_scale).clamp(14.0, 24.0);
+    let cov_rect = RectF::new(
+        cov_cx - scaled_cov * 0.5,
+        cov_cy - scaled_cov * 0.5,
+        scaled_cov,
+        scaled_cov,
+    );
+
+    // Defect 2F: cap idle placeholder MusicNote size so strokes never turn hairline next to huge noteheads.
+    let note_sz = (scaled_cov * 0.34).clamp(44.0, 96.0);
+    let placeholder_note_rect = RectF::new(
+        cov_rect.center_x() - note_sz * 0.5,
+        cov_rect.center_y() - note_sz * 0.5,
+        note_sz,
+        note_sz,
+    );
+
+    let title_y = cov_cy + max_cov * 0.5 + gap_below_cov;
+    let dots_sz = (30.0 * ctrl_scale).clamp(28.0, 38.0);
+    let text_w = (meta_w - dots_sz - 10.0).max(40.0);
+    let title_rect = RectF::new(meta_x, title_y, text_w, title_h);
+    let artist_y = title_y + title_step;
+    let artist_rect = RectF::new(meta_x, artist_y, text_w, artist_h);
+    // Defect 2C: center `•••` button vertically against the title+artist block.
+    let dots_y = title_y + ((title_step + artist_h) - dots_sz) * 0.5;
+    let dots_btn = RectF::new(meta_x + meta_w - dots_sz, dots_y, dots_sz, dots_sz);
+
+    let prog_y = artist_y + artist_step;
+    let prog_bar = RectF::new(meta_x, prog_y, meta_w, prog_bar_h);
+    let time_y = prog_y + prog_bar_h + time_gap;
+    let time_bottom = time_y + time_h;
+    let time_box_w = (meta_w * 0.44).clamp(52.0, 84.0);
+    let elapsed_rect = RectF::new(meta_x, time_y, time_box_w, time_h);
+    let remaining_rect = RectF::new(meta_x + meta_w - time_box_w, time_y, time_box_w, time_h);
+
+    // Defect 2B: `Play` button strictly clears timestamps (`>= time_bottom + sz_lg * 0.5 + 4.0`).
+    let ctrl_cy = (time_bottom + ctrl_row_top_pad + ctrl_half_top)
+        .max(prog_y + scrub_step + ctrl_half_top);
+    let toggle_active_dot_cy = ctrl_cy + toggle_dot_dy;
+
+    let transport_rects = [
+        RectF::new(cov_cx - outer_dx - sz_sm * 0.5, ctrl_cy - sz_sm * 0.5, sz_sm, sz_sm),
+        RectF::new(cov_cx - inner_dx - sz_md * 0.5, ctrl_cy - sz_md * 0.5, sz_md, sz_md),
+        RectF::new(cov_cx - sz_lg * 0.5, ctrl_cy - sz_lg * 0.5, sz_lg, sz_lg),
+        RectF::new(cov_cx + inner_dx - sz_md * 0.5, ctrl_cy - sz_md * 0.5, sz_md, sz_md),
+        RectF::new(cov_cx + outer_dx - sz_sm * 0.5, ctrl_cy - sz_sm * 0.5, sz_sm, sz_sm),
+    ];
+
+    let vol_y = ctrl_cy + ctrl_half_bot + ctrl_row_bot_pad;
+    let vol_spk_rect = RectF::new(meta_x, vol_y + 2.0, spk_sz, spk_sz);
+    let vx = meta_x + spk_sz + 9.0;
+    let vw = (meta_w - spk_sz - 13.0).max(60.0);
+    let vh = (5.0 * ctrl_scale).clamp(4.0, 8.0);
+    let vol_bar_rect = RectF::new(vx, vol_y + spk_sz * 0.5 - vh * 0.5 + 2.0, vw, vh);
+    let vol_hit_rect = RectF::new(vx, vol_y - 2.0, vw, vol_row_h);
+    let show_volume = vol_hit_rect.bottom() <= win_rect.bottom() - bottom_guard + 10.0;
+
+    LyricsStageLayout {
+        right_col,
+        ctrl_scale,
+        cov_cx,
+        cov_cy,
+        scaled_cov,
+        cov_rect,
+        cov_radius,
+        placeholder_note_rect,
+        meta_x,
+        meta_w,
+        title_sz,
+        artist_sz,
+        title_rect,
+        dots_btn,
+        artist_rect,
+        prog_bar,
+        time_y,
+        time_h,
+        time_sz,
+        elapsed_rect,
+        remaining_rect,
+        sz_sm,
+        sz_md,
+        sz_lg,
+        transport_rects,
+        toggle_hover_radius,
+        toggle_active_dot_cy,
+        vol_spk_rect,
+        vol_bar_rect,
+        vol_hit_rect,
+        show_volume,
+    }
+}
+
+/// Evaluates whether an individual lyric line's translation should be rendered under the active
+/// global toggle and optional precomputed [`crate::lyrics::TradZhTranslationFilter`].
+#[inline]
+fn should_render_line_translation(
+    show_trans: bool,
+    trad_filter: Option<&crate::lyrics::TradZhTranslationFilter>,
+    line: &crate::lyrics::LyricLine,
+) -> bool {
+    if !show_trans || line.translation.is_none() {
+        return false;
+    }
+    !trad_filter.is_some_and(|f| f.should_hide_line(line))
+}
+
 /// Evaluates restrained, tightly localized CJK frontier wave motion `(center_lift_y, shear_m12)`
 /// for a CJK / ideographic character at sweep progress `prog` (`0.0..=1.0`).
 ///
@@ -695,6 +1088,108 @@ pub fn eval_immersive_corner_targets(
     ]
 }
 
+/// Resolved visual styling for the Lyrics view Shuffle & Repeat transport toggles.
+/// Enforces Apple Music's clean monochromatic aesthetic over the aurora backdrop:
+/// - NEVER uses `Theme::ACCENT_RED` or any red fill/tint on Shuffle or Repeat.
+/// - Inactive (`Off`) = muted gray icon.
+/// - Active (`Shuffle On`, `RepeatMode::All`, `RepeatMode::One`) = bright white (`#FFFFFF`) icon
+///   with a subtle white indicator dot underneath; hover adds a soft neutral white glass halo only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricsTransportToggleVisual {
+    icon: SfIcon,
+    icon_color: Color,
+    hover_glass_fill: Option<Color>,
+    hover_glass_rim: Option<Color>,
+    active_dot_color: Option<Color>,
+}
+
+#[inline]
+const fn effective_lyrics_repeat_mode(
+    repeat_mode: crate::backends::RepeatMode,
+    repeat_on: bool,
+) -> crate::backends::RepeatMode {
+    match repeat_mode {
+        crate::backends::RepeatMode::Off if repeat_on => crate::backends::RepeatMode::All,
+        other => other,
+    }
+}
+
+#[inline]
+const fn build_lyrics_transport_toggle_visual(
+    icon: SfIcon,
+    is_active: bool,
+    hovered: bool,
+    pressed: bool,
+) -> LyricsTransportToggleVisual {
+    const MUTED_GRAY_IDLE: Color = Color::rgba(255, 255, 255, 0.58);
+    const MUTED_GRAY_HOVER: Color = Color::rgba(255, 255, 255, 0.88);
+    const BRIGHT_WHITE_ACTIVE: Color = Color::rgb(255, 255, 255);
+    const ACTIVE_DOT_WHITE: Color = Color::rgba(255, 255, 255, 0.94);
+
+    let icon_color = if is_active {
+        BRIGHT_WHITE_ACTIVE
+    } else if hovered {
+        MUTED_GRAY_HOVER
+    } else {
+        MUTED_GRAY_IDLE
+    };
+
+    let (hover_glass_fill, hover_glass_rim) = if hovered {
+        let fill_alpha = match (is_active, pressed) {
+            (true, true) => 0.21,
+            (true, false) => 0.15,
+            (false, true) => 0.17,
+            (false, false) => 0.11,
+        };
+        let rim_alpha = if is_active { 0.18 } else { 0.14 };
+        (
+            Some(Color::rgba(255, 255, 255, fill_alpha)),
+            Some(Color::rgba(255, 255, 255, rim_alpha)),
+        )
+    } else {
+        (None, None)
+    };
+
+    let active_dot_color = if is_active {
+        Some(ACTIVE_DOT_WHITE)
+    } else {
+        None
+    };
+
+    LyricsTransportToggleVisual {
+        icon,
+        icon_color,
+        hover_glass_fill,
+        hover_glass_rim,
+        active_dot_color,
+    }
+}
+
+#[inline]
+const fn eval_lyrics_shuffle_visual(
+    shuffle_on: bool,
+    hovered: bool,
+    pressed: bool,
+) -> LyricsTransportToggleVisual {
+    build_lyrics_transport_toggle_visual(SfIcon::Shuffle, shuffle_on, hovered, pressed)
+}
+
+#[inline]
+const fn eval_lyrics_repeat_visual(
+    repeat_mode: crate::backends::RepeatMode,
+    repeat_on: bool,
+    hovered: bool,
+    pressed: bool,
+) -> LyricsTransportToggleVisual {
+    let mode = effective_lyrics_repeat_mode(repeat_mode, repeat_on);
+    let icon = if mode.is_one() {
+        SfIcon::RepeatOne
+    } else {
+        SfIcon::Repeat
+    };
+    build_lyrics_transport_toggle_visual(icon, mode.is_active(), hovered, pressed)
+}
+
 #[derive(Clone, Debug)]
 pub struct LyricsHitZone {
     pub rect: RectF,
@@ -835,7 +1330,7 @@ struct CachedLyricLineLayout {
     bg_word_cjk_sub_glyphs: Vec<Vec<SubGlyphCell>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct CachedLyricsLayoutKey {
     track_key: String,
     content_hash: u64,
@@ -843,7 +1338,10 @@ struct CachedLyricsLayoutKey {
     max_w_q: u16,
     font_sz_tenths: u16,
     show_trans: bool,
+    auto_hide_trad_zh: bool,
+    trad_manual_override_on: bool,
     latin_letter_spacing: LyricsLatinLetterSpacing,
+    lyrics_font_rev: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -894,8 +1392,17 @@ struct VisibleLineSlot {
 pub struct LyricsViewState {
     pub animator: LyricsAnimator,
     pub show_translation: bool,
+    /// When `true` (default), automatically suppresses redundant Simplified Chinese translations
+    /// on Traditional Chinese lyrics without mutating `ParsedLyrics` (lossless).
+    pub auto_hide_trad_zh_translation: bool,
+    /// Set by the host UI from `lyrics::has_redundant_trad_zh_translation` for the active lyrics.
+    pub current_lyrics_is_redundant_trad_zh: bool,
+    /// Optional per-track manual translation override `(track_key, show_translation)` so toggling
+    /// translation on an auto-suppressed Traditional Chinese song only affects that track.
+    pub translation_track_override: Option<(String, bool)>,
     pub show_lyrics: bool,
     pub show_queue: bool,
+    pub repeat_mode: crate::backends::RepeatMode,
     pub queue_tracks: Vec<crate::am_agent::AgentTrackInput>,
     pub queue_scroll_y: f32,
     pub queue_scroll_target_y: f32,
@@ -999,6 +1506,7 @@ pub struct LyricsViewState {
     last_draw_win_size: (i32, i32),
     last_draw_cover_rect: RectF,
     last_draw_title_rect: RectF,
+    pub last_draw_dots_btn_rect: RectF,
     last_draw_progress_area_rect: RectF,
     last_draw_right_col_rect: RectF,
     last_draw_had_motion_cover: bool,
@@ -1010,8 +1518,12 @@ impl Default for LyricsViewState {
         Self {
             animator: LyricsAnimator::default(),
             show_translation: true,
+            auto_hide_trad_zh_translation: true,
+            current_lyrics_is_redundant_trad_zh: false,
+            translation_track_override: None,
             show_lyrics: true,
             show_queue: false,
+            repeat_mode: crate::backends::RepeatMode::Off,
             queue_tracks: Vec::new(),
             queue_scroll_y: 0.0,
             queue_scroll_target_y: 0.0,
@@ -1102,6 +1614,7 @@ impl Default for LyricsViewState {
             last_draw_win_size: (0, 0),
             last_draw_cover_rect: RectF::default(),
             last_draw_title_rect: RectF::default(),
+            last_draw_dots_btn_rect: RectF::default(),
             last_draw_progress_area_rect: RectF::default(),
             last_draw_right_col_rect: RectF::default(),
             last_draw_had_motion_cover: false,
@@ -1529,6 +2042,68 @@ impl LyricsViewState {
         self.last_playing_acoustic_lat = None;
     }
 
+    /// Returns `true` when the user explicitly forced translations ON for the active track
+    /// via `translation_track_override`.
+    #[inline]
+    fn is_translation_manually_overridden_on(&self, lyrics_key: &str) -> bool {
+        self.translation_track_override
+            .as_ref()
+            .is_some_and(|(ov_key, ov_val)| {
+                *ov_val
+                    && (ov_key == &self.last_track_key
+                        || (!lyrics_key.is_empty() && ov_key == lyrics_key))
+            })
+    }
+
+    /// Returns whether translations should currently be laid out and rendered, respecting
+    /// per-track manual overrides first, then automatic Traditional-Chinese redundant-translation
+    /// suppression, and finally the global `show_translation` preference.
+    #[inline]
+    pub fn effective_show_translation(&self) -> bool {
+        if let Some((ref ov_key, ov_val)) = self.translation_track_override {
+            if ov_key == &self.last_track_key {
+                return ov_val;
+            }
+        }
+        if self.auto_hide_trad_zh_translation && self.current_lyrics_is_redundant_trad_zh {
+            return false;
+        }
+        self.show_translation
+    }
+
+    /// Handles a manual click on the Lyrics `SfIcon::Translate` pill button.
+    ///
+    /// - When the current track's translation is auto-suppressed as redundant Traditional Chinese
+    ///   (`auto_hide_trad_zh_translation && current_lyrics_is_redundant_trad_zh`), flips only
+    ///   `translation_track_override` for the active track and returns `false` (global
+    ///   `show_translation` unchanged).
+    /// - Otherwise toggles the global `show_translation` preference, clears any per-track
+    ///   override, and returns `true` if `show_translation` changed so callers can persist it.
+    pub fn toggle_translation_from_button(&mut self) -> bool {
+        let next = !self.effective_show_translation();
+        if self.auto_hide_trad_zh_translation && self.current_lyrics_is_redundant_trad_zh {
+            self.translation_track_override = Some((self.last_track_key.clone(), next));
+            false
+        } else {
+            let changed = self.show_translation != next;
+            self.show_translation = next;
+            self.translation_track_override = None;
+            changed
+        }
+    }
+
+    /// Resets forward-only lyric word/line clamps and stale playhead holds across a pause/resume
+    /// transition so post-pause audio clock corrections take effect immediately without being
+    /// frozen by the `< 0.80s` word clamp or `< 0.25s` / `< 1.5s` playhead holds.
+    pub fn reset_on_pause_resume(&mut self) {
+        self.animator.reset_word_clamps();
+        self.end_latched_playhead = None;
+        self.last_nonzero_playhead_sec = 0.0;
+        self.last_raw_playhead_sec = -1.0;
+        self.synced_playhead_sec = 0.0;
+        self.paused_frozen_acoustic_lat = None;
+    }
+
     #[inline]
     fn has_active_core_layout_or_pill_motion(&self) -> bool {
         let corner_settling = (0..4).any(|i| {
@@ -1575,8 +2150,7 @@ impl LyricsViewState {
     /// home-indicator pill hotzone so it never overlaps the left-column volume slider or the
     /// bottom-right floating glass controls capsule.
     fn compute_bottom_pill_guards(&self, win_rect: RectF) -> (f32, f32) {
-        const BR_PILL_W: f32 = 5.0 * 2.0 + 32.0 * 3.0 + 6.0 * 2.0; // 118.0 DIP
-        let right_capsule_left = win_rect.right() - BR_PILL_W - 24.0;
+        let right_capsule_left = lyrics_br_pill_rect(win_rect).x;
         let center_t = self.center_layout_spring.value.clamp(0.0, 1.0);
         let left_col_right = if center_t >= 0.5 {
             // Centered stage (no-lyrics / lyrics-hidden): volume slider sits centered above the bottom strip.
@@ -1802,6 +2376,19 @@ impl LyricsViewState {
                 self.paused_frozen_acoustic_lat = None;
                 self.last_playing_acoustic_lat = None;
                 self.marquee_start_time = std::time::Instant::now();
+                if self
+                    .translation_track_override
+                    .as_ref()
+                    .is_some_and(|(ov_key, _)| ov_key != track_key)
+                {
+                    self.translation_track_override = None;
+                }
+            } else if in_place_upgrade {
+                if let Some((ref mut ov_key, _)) = self.translation_track_override {
+                    if ov_key == prev {
+                        *ov_key = track_key.to_string();
+                    }
+                }
             }
             self.last_track_key = track_key.to_string();
             self.last_track_meta = self.current_track_meta.clone();
@@ -2160,14 +2747,18 @@ impl LyricsViewState {
             }
         }
 
+        if !lyrics_key.is_empty() && self.last_track_key.is_empty() {
+            self.last_track_key = lyrics_key.to_string();
+        }
+        let effective_show_trans = self.effective_show_translation();
         let (lyr_hash, is_lyrics_instrumental) = self.lyrics_meta_cached(lyrics);
-        let bmp_sig = (lyrics_key.len(), lyr_hash, self.show_translation);
+        let bmp_sig = (lyrics_key.len(), lyr_hash, effective_show_trans);
         if self.cached_bmp_track_sig != bmp_sig
             || !self.cached_bmp_track_tag.starts_with(lyrics_key)
         {
             self.cached_bmp_track_tag = format!(
                 "{}#h:{:016x}#tr:{}",
-                lyrics_key, lyr_hash, self.show_translation as u8
+                lyrics_key, lyr_hash, effective_show_trans as u8
             );
             self.cached_bmp_track_sig = bmp_sig;
         }
@@ -2198,50 +2789,16 @@ impl LyricsViewState {
         self.last_draw_bottom_pill_alpha = self.bottom_pill_alpha;
 
         if !drew_mesh {
-            let base_bg = self.smooth_palette[0].lerp(Color::rgb(8, 8, 12), 0.72);
-            r.fill_rect(win_rect, base_bg);
-
-            let w = win_rect.w;
-            let h = win_rect.h;
-            let p = self.mesh_phase;
-            let breath = 1.0 + bass_energy * 0.18;
-            let radius_mul = if self.music_free_blur { 0.56 } else { 0.88 };
-
-            let orbs = [
-                (
-                    w * (0.24 + 0.16 * (p * 0.7).cos()),
-                    h * (0.28 + 0.18 * (p * 0.5).sin()),
-                    w.max(h) * 0.62 * radius_mul * breath,
-                    self.smooth_palette[0].with_alpha(0.76),
-                ),
-                (
-                    w * (0.76 + 0.15 * (p * 0.55 + 1.4).sin()),
-                    h * (0.24 + 0.16 * (p * 0.8 + 0.7).cos()),
-                    w.max(h) * 0.58 * radius_mul,
-                    self.smooth_palette[1].with_alpha(0.68),
-                ),
-                (
-                    w * (0.32 + 0.18 * (p * 0.45 + 2.3).sin()),
-                    h * (0.78 + 0.14 * (p * 0.65).cos()),
-                    w.max(h) * 0.64 * radius_mul * breath,
-                    self.smooth_palette[2].with_alpha(0.64),
-                ),
-                (
-                    w * (0.74 + 0.14 * (p * 0.6 + 3.8).cos()),
-                    h * (0.76 + 0.16 * (p * 0.5 + 1.9).sin()),
-                    w.max(h) * 0.56 * radius_mul,
-                    self.smooth_palette[3].with_alpha(0.62),
-                ),
-            ];
-
-            for (ox, oy, orad, ocol) in orbs {
-                r.fill_radial_glow(ox, oy, orad, orad * 0.92, ocol, ocol.with_alpha(0.0));
-            }
+            // Fallback aurora orbs + dark contrast veil routed through the FP16 + TPDF dither
+            // pipeline (artwork mesh already folds the dark contrast veil into FP16 ColorMatrix).
+            r.draw_lyrics_fallback_aurora_bg(
+                win_rect,
+                self.mesh_phase,
+                bass_energy,
+                &self.smooth_palette,
+                self.music_free_blur,
+            );
         }
-
-        // Optical contrast veil so white glowing lyrics pop cleanly over vibrant covers
-        let veil_alpha = if self.music_free_blur { 0.24 } else { 0.34 };
-        r.fill_rect(win_rect, Color::rgba(7, 7, 12, veil_alpha));
 
         // Unified Top-Bar Geometry (`Y = 14.0`, `H = 34.0`, `R = 17.0` -> `center_y = 31.0`)
         let top_y = win_rect.y + Theme::TOP_BAR_Y;
@@ -2355,6 +2912,9 @@ impl LyricsViewState {
         // Collect top-bar control hit zones and append them at the very END of `draw()` so
         // top-bar controls ALWAYS take priority over lyric rows in `hit_test_click` (`.iter().rev()`).
         let mut top_bar_hit_zones: Vec<LyricsHitZone> = Vec::with_capacity(5);
+        // Airy micro-elevation for floating glass controls over Lyrics aurora (calibrated to iPadOS 26: ~0.26)
+        let prev_glass_sh_scale = r.glass_shadow_scale();
+        r.set_glass_shadow_scale(0.26);
 
         // Top-Left Close Chevron Circle (hidden cleanly in Immersive Mode until mouse nears top-left)
         if a_tl > 0.02 {
@@ -2489,50 +3049,19 @@ impl LyricsViewState {
                 r.pop_layer();
             }
         }
+        r.set_glass_shadow_scale(prev_glass_sh_scale);
 
-        // Responsive Viewport Scale (scales proportionally on large / maximized / 4K displays!)
-        let ui_scale = ((win_rect.w / 1180.0).min(win_rect.h / 760.0)).clamp(0.88, 1.80);
-        let pad_x = (36.0 * ui_scale).clamp(28.0, 76.0);
+        // Responsive stage layout (split view or centered idle/no-lyrics stage)
         let center_t = self.center_layout_spring.value.clamp(0.0, 1.0);
-
-        // Split View Layout: supports `left_enlarged` (default true) and `center_axis` (default false)
-        let (left_col, right_col) = if self.center_axis {
-            // Midline alignment: right column (lyrics / queue) left alignment line sits strictly on `win_rect.center_x()`
-            let left_half_x = win_rect.x + pad_x;
-            let left_half_w = (win_rect.center_x() - 24.0 - left_half_x).max(220.0);
-            let lc = RectF::new(
-                left_half_x,
-                win_rect.y + 58.0,
-                left_half_w,
-                (win_rect.h - 98.0).max(220.0),
-            );
-            let rc = RectF::new(
-                win_rect.center_x(),
-                win_rect.y + 54.0,
-                (win_rect.right() - win_rect.center_x() - pad_x * 0.75).max(240.0),
-                (win_rect.h - 108.0).max(200.0),
-            );
-            (lc, rc)
-        } else {
-            let left_w = if self.left_enlarged {
-                (win_rect.w * 0.46).clamp(340.0, 920.0)
-            } else {
-                (win_rect.w * 0.43).clamp(300.0, 860.0)
-            };
-            let lc = RectF::new(
-                win_rect.x + pad_x,
-                win_rect.y + 58.0,
-                (left_w - pad_x * 1.35).max(220.0),
-                (win_rect.h - 98.0).max(220.0),
-            );
-            let rc = RectF::new(
-                win_rect.x + left_w + 8.0,
-                win_rect.y + 54.0,
-                (win_rect.w - left_w - pad_x * 0.85 - 8.0).max(260.0),
-                (win_rect.h - 108.0).max(200.0),
-            );
-            (lc, rc)
-        };
+        let stage = compute_lyrics_stage_layout(
+            win_rect,
+            self.left_enlarged,
+            self.center_axis,
+            center_t,
+            self.cover_scale,
+        );
+        let right_col = stage.right_col;
+        let ctrl_scale = stage.ctrl_scale;
 
         if self.show_queue {
             self.queue_column_rect = right_col;
@@ -2547,68 +3076,17 @@ impl LyricsViewState {
         }
 
         // --- Draw Left Column (or Centered Stage when Lyrics Hidden / Instrumental): ---
-        let avail_h = (left_col.h - 12.0).max(240.0);
-        let mut ctrl_scale = if self.left_enlarged {
-            (ui_scale * 1.14).clamp(1.02, 1.62)
-        } else {
-            ui_scale.clamp(0.92, 1.45)
-        };
-        if self.left_enlarged {
-            let max_ctrl_scale = ((avail_h - 190.0) / 194.0).clamp(0.84, 1.62);
-            ctrl_scale = ctrl_scale.min(max_ctrl_scale);
-        }
-        let controls_h = 194.0 * ctrl_scale;
-        let max_cov_for_h = (avail_h - controls_h).max(160.0);
-        let base_cov = if self.left_enlarged {
-            (left_col.w * 0.90)
-                .min(left_col.h * 0.62)
-                .clamp(210.0, 700.0)
-        } else {
-            (left_col.w * 0.86)
-                .min(left_col.h * 0.54)
-                .clamp(180.0, 620.0)
-        };
-        let max_cov_w = left_col.w * (1.0 - center_t) + (win_rect.w * 0.65) * center_t;
-        let max_cov = (base_cov * (1.0 + 0.07 * center_t))
-            .min(max_cov_for_h)
-            .min(max_cov_w.max(180.0));
-        let cov_cx = left_col.center_x() * (1.0 - center_t) + win_rect.center_x() * center_t;
+        let cov_radius = stage.cov_radius;
+        let cov_rect = stage.cov_rect;
 
-        // Vertically center the [cover + title/artist + scrubber + transport + volume] stack!
-        let title_sz = (19.5 * ctrl_scale).clamp(18.0, 28.0);
-        let artist_sz = (15.0 * ctrl_scale).clamp(14.0, 21.0);
-        let gap_below_cov = 22.0 * ctrl_scale;
-        let title_step = 26.0 * ctrl_scale;
-        let artist_step = 28.0 * ctrl_scale;
-        let scrub_step = 42.0 * ctrl_scale;
-        let ctrl_row_h = 52.0 * ctrl_scale;
-        let vol_row_h = 24.0 * ctrl_scale;
-        let total_stack_h = max_cov
-            + gap_below_cov
-            + title_step
-            + artist_step
-            + scrub_step
-            + ctrl_row_h
-            + vol_row_h;
-        let stack_top = (left_col.center_y() - total_stack_h * 0.5).max(left_col.y + 6.0);
-        let cov_cy = stack_top + max_cov * 0.5;
-        let scaled_cov = max_cov * self.cover_scale;
-        let cov_radius = (16.0 * ctrl_scale).clamp(14.0, 24.0);
-        let cov_rect = RectF::new(
-            cov_cx - scaled_cov * 0.5,
-            cov_cy - scaled_cov * 0.5,
-            scaled_cov,
-            scaled_cov,
-        );
-
-        // Soft ambient drop shadow beneath album cover
-        r.fill_radial_glow(
-            cov_cx,
-            cov_cy + scaled_cov * 0.14,
-            scaled_cov * 0.70,
-            scaled_cov * 0.66,
-            Color::rgba(0, 0, 0, 0.56),
-            Color::rgba(0, 0, 0, 0.0),
+        // Airy rounded-rectangle SDF elevation shadow beneath album cover (zero muddy black halo,
+        // zero 8-bit banding — calibrated to iPadOS 26 ~10% peak below bottom edge, 0% by 22 DIP)
+        r.draw_soft_cover_shadow(
+            cov_rect,
+            cov_radius,
+            (7.5 * ctrl_scale).clamp(5.0, 11.0),
+            (11.5 * ctrl_scale).clamp(8.5, 16.0),
+            0.14 * sa,
         );
 
         let drew_motion = if !reduce_motion {
@@ -2633,15 +3111,14 @@ impl LyricsViewState {
             r.fill_rounded_rect(cov_rect, cov_radius, Color::rgba(255, 255, 255, 0.10));
             r.draw_icon(
                 SfIcon::MusicNote,
-                cov_rect.inset(scaled_cov * 0.30, scaled_cov * 0.30),
+                stage.placeholder_note_rect,
                 Color::rgba(255, 255, 255, 0.45),
             );
         }
         r.stroke_rounded_rect(cov_rect, cov_radius, Color::rgba(255, 255, 255, 0.16), 1.0);
 
-        let meta_x = cov_cx - max_cov * 0.5;
-        let meta_w = max_cov;
-        let mut my = cov_cy + max_cov * 0.5 + gap_below_cov;
+        let meta_x = stage.meta_x;
+        let meta_w = stage.meta_w;
 
         let title_owned;
         let title: &str = if smtc.title.is_empty() {
@@ -2657,13 +3134,7 @@ impl LyricsViewState {
         } else {
             &smtc.artist
         };
-        let dots_sz = (30.0 * ctrl_scale).clamp(28.0, 38.0);
-        let title_rect = RectF::new(
-            meta_x,
-            my,
-            (meta_w - dots_sz - 10.0).max(40.0),
-            title_sz + 8.0,
-        );
+        let title_rect = stage.title_rect;
         self.last_draw_title_rect = title_rect;
         if self.marquee_title_key != title {
             self.marquee_title_key.clear();
@@ -2671,7 +3142,7 @@ impl LyricsViewState {
             self.marquee_start_time = std::time::Instant::now();
         }
         self.marquee_reduce_motion = reduce_motion;
-        let measured_title_w = r.measure_single_line_text_width(title, title_sz, 700);
+        let measured_title_w = r.measure_single_line_text_width(title, stage.title_sz, 700);
         if measured_title_w > title_rect.w + 0.5 {
             self.marquee_overflow_dims = Some((measured_title_w, title_rect.w));
         } else {
@@ -2681,18 +3152,19 @@ impl LyricsViewState {
         let _ = r.draw_marquee_text(
             title,
             title_rect,
-            title_sz,
+            stage.title_sz,
             700,
             Theme::TEXT_PRIMARY,
             true,
             marquee_elapsed,
             reduce_motion,
         );
-        // Clean borderless `•••` icon aligned with title/artist (ZERO circular border!)
-        let dots_btn = RectF::new(meta_x + meta_w - dots_sz, my + 5.0 * ctrl_scale, dots_sz, dots_sz);
+        // Clean borderless `•••` icon centered vertically with title/artist block
+        let dots_btn = stage.dots_btn;
+        self.last_draw_dots_btn_rect = dots_btn;
         let dots_hov = dots_btn.contains(hovered_pt.0, hovered_pt.1);
         if dots_hov && mouse_down {
-            r.fill_rounded_rect(dots_btn, dots_sz * 0.5, Color::rgba(255, 255, 255, 0.12));
+            r.fill_rounded_rect(dots_btn, dots_btn.h * 0.5, Color::rgba(255, 255, 255, 0.12));
         }
         let dots_scale = if dots_hov && mouse_down {
             0.93
@@ -2701,7 +3173,7 @@ impl LyricsViewState {
         } else {
             1.0
         };
-        let dots_ic_sz = dots_sz * 0.54 * dots_scale;
+        let dots_ic_sz = dots_btn.w * 0.54 * dots_scale;
         let dots_ic_rect = RectF::new(
             dots_btn.center_x() - dots_ic_sz * 0.5,
             dots_btn.center_y() - dots_ic_sz * 0.5,
@@ -2723,29 +3195,32 @@ impl LyricsViewState {
             line_idx: None,
         });
 
-        my += title_step;
         r.draw_text(
             artist,
-            RectF::new(meta_x, my, meta_w - dots_sz - 10.0, artist_sz + 8.0),
-            artist_sz,
+            stage.artist_rect,
+            stage.artist_sz,
             500,
             Color::rgba(255, 255, 255, 0.66),
             TextAlign::Left,
             true,
             false,
         );
-        my += artist_step;
 
-        // Interactive Progress Scrubber
-        let prog_bar = RectF::new(meta_x, my, meta_w, 16.0 * ctrl_scale);
+        // Interactive Progress Scrubber (unified loading animation & flicker-free smooth fill)
+        let prog_bar = stage.prog_bar;
         let track_h = if prog_bar.contains(hovered_pt.0, hovered_pt.1) {
-            7.5 * ctrl_scale
+            (7.5 * ctrl_scale).clamp(6.0, 11.0)
         } else {
-            5.2 * ctrl_scale
+            (5.2 * ctrl_scale).clamp(4.2, 8.0)
         };
-        let track_r = RectF::new(meta_x, my + (prog_bar.h - track_h) * 0.5, meta_w, track_h);
+        let track_r = RectF::new(
+            meta_x,
+            prog_bar.y + (prog_bar.h - track_h) * 0.5,
+            meta_w,
+            track_h,
+        );
         self.progress_bar_rect = track_r;
-        r.fill_rounded_rect(track_r, track_h * 0.5, Color::rgba(255, 255, 255, 0.22));
+        r.fill_rounded_rect(track_r, track_h * 0.5, PROGRESS_TRACK_BG_COLOR);
         let dur = smtc.duration_sec.max(0.0);
         let pos = smtc.position_sec.clamp(0.0, dur.max(0.01));
         let ratio = if dur > 0.5 {
@@ -2754,19 +3229,17 @@ impl LyricsViewState {
             0.0
         };
         if playback_loading {
-            let shim_w = (track_r.w * 0.28).max(24.0);
-            let shim_x = track_r.x + (track_r.w - shim_w) * (spinner_phase.rem_euclid(1.0));
-            r.fill_rounded_rect(
-                RectF::new(shim_x, track_r.y, shim_w, track_r.h),
-                track_h * 0.5,
-                Color::rgba(255, 255, 255, 0.85),
-            );
-        } else if ratio > 0.002 {
-            r.fill_rounded_rect(
-                RectF::new(track_r.x, track_r.y, (track_r.w * ratio).max(track_h), track_r.h),
-                track_h * 0.5,
-                Color::rgba(255, 255, 255, 0.92),
-            );
+            let (seg_r, seg_a) =
+                eval_loading_progress_segment(track_r, spinner_phase, reduce_motion);
+            if seg_r.w > 0.0 && seg_a > 0.001 {
+                r.fill_rounded_rect(
+                    seg_r,
+                    (seg_r.w * 0.5).min(track_h * 0.5),
+                    Color::rgba(255, 255, 255, seg_a),
+                );
+            }
+        } else {
+            draw_smooth_progress_fill(r, track_r, ratio, Color::rgba(255, 255, 255, 0.92));
         }
         if dur > 0.5 {
             self.hit_zones.push(LyricsHitZone {
@@ -2775,19 +3248,17 @@ impl LyricsViewState {
                 line_idx: None,
             });
         }
-        my += 18.0 * ctrl_scale;
-        let time_sz = (11.2 * ctrl_scale).clamp(11.0, 14.5);
         self.last_draw_progress_area_rect = RectF::new(
             meta_x,
             prog_bar.y - 4.0,
             meta_w,
-            (my + 20.0 - (prog_bar.y - 4.0)).max(36.0),
+            (stage.time_y + stage.time_h + 2.0 - (prog_bar.y - 4.0)).max(34.0),
         );
         let (elapsed_sec, rem_sec, _) = compute_conserved_progress_secs(pos, dur);
         r.draw_mono_text_volatile(
             &format_mmss_secs(elapsed_sec),
-            RectF::new(meta_x, my, 76.0, 18.0),
-            time_sz,
+            stage.elapsed_rect,
+            stage.time_sz,
             500,
             Color::rgba(255, 255, 255, 0.54),
             TextAlign::Left,
@@ -2795,71 +3266,57 @@ impl LyricsViewState {
         );
         r.draw_mono_text_volatile(
             &format!("-{}", format_mmss_secs(rem_sec)),
-            RectF::new(meta_x + meta_w - 84.0, my, 84.0, 18.0),
-            time_sz,
+            stage.remaining_rect,
+            stage.time_sz,
             500,
             Color::rgba(255, 255, 255, 0.54),
             TextAlign::Right,
             true,
         );
-        my += 24.0 * ctrl_scale;
 
         // 5-Button Borderless Apple Music Transport Row: Shuffle / Prev / Play-Pause / Next / Repeat
         let is_playing = smtc.status == "Playing";
-        let ctrl_cy = my + 20.0 * ctrl_scale;
-        let outer_dx = (meta_w * 0.44).clamp(96.0, 210.0);
-        let inner_dx = (meta_w * 0.22).clamp(50.0, 104.0);
-        let sz_sm = (32.0 * ctrl_scale).clamp(32.0, 44.0);
-        let sz_md = (40.0 * ctrl_scale).clamp(40.0, 56.0);
-        let sz_lg = (48.0 * ctrl_scale).clamp(48.0, 68.0);
-
-        for (cx_pos, sz, ic, tint_active, is_center_play, act) in [
+        for (br, sz, ic, is_center_play, act) in [
             (
-                cov_cx - outer_dx,
-                sz_sm,
+                stage.transport_rects[0],
+                stage.sz_sm,
                 SfIcon::Shuffle,
-                shuffle_on,
                 false,
                 LyricsHitAction::ToggleShuffle,
             ),
             (
-                cov_cx - inner_dx,
-                sz_md,
+                stage.transport_rects[1],
+                stage.sz_md,
                 SfIcon::Prev,
-                false,
                 false,
                 LyricsHitAction::PrevTrack,
             ),
             (
-                cov_cx,
-                sz_lg,
+                stage.transport_rects[2],
+                stage.sz_lg,
                 if is_playing {
                     SfIcon::Pause
                 } else {
                     SfIcon::Play
                 },
-                false,
                 true,
                 LyricsHitAction::TogglePlayPause,
             ),
             (
-                cov_cx + inner_dx,
-                sz_md,
+                stage.transport_rects[3],
+                stage.sz_md,
                 SfIcon::Next,
-                false,
                 false,
                 LyricsHitAction::NextTrack,
             ),
             (
-                cov_cx + outer_dx,
-                sz_sm,
+                stage.transport_rects[4],
+                stage.sz_sm,
                 SfIcon::Repeat,
-                repeat_on,
                 false,
                 LyricsHitAction::ToggleRepeat,
             ),
         ] {
-            let br = RectF::new(cx_pos - sz * 0.5, ctrl_cy - sz * 0.5, sz, sz);
             let bhov = br.contains(hovered_pt.0, hovered_pt.1);
             let b_scale = if bhov && mouse_down {
                 0.93
@@ -2876,15 +3333,53 @@ impl LyricsViewState {
                     spinner_phase,
                     Theme::TEXT_PRIMARY,
                 );
+            } else if matches!(
+                act,
+                LyricsHitAction::ToggleShuffle | LyricsHitAction::ToggleRepeat
+            ) {
+                let vis = match act {
+                    LyricsHitAction::ToggleShuffle => {
+                        eval_lyrics_shuffle_visual(shuffle_on, bhov, mouse_down)
+                    }
+                    _ => eval_lyrics_repeat_visual(self.repeat_mode, repeat_on, bhov, mouse_down),
+                };
+                if let Some(hover_fill) = vis.hover_glass_fill {
+                    // Subtle soft white hover glass circle on hover only (NO red tint, clear of active dot!)
+                    r.fill_circle(
+                        br.center_x(),
+                        br.center_y(),
+                        stage.toggle_hover_radius,
+                        hover_fill,
+                    );
+                    if let Some(hover_rim) = vis.hover_glass_rim {
+                        r.stroke_circle(
+                            br.center_x(),
+                            br.center_y(),
+                            stage.toggle_hover_radius,
+                            hover_rim,
+                            0.85,
+                        );
+                    }
+                }
+                let ic_sz = sz * 0.58 * b_scale;
+                let ic_rect = RectF::new(
+                    br.center_x() - ic_sz * 0.5,
+                    br.center_y() - ic_sz * 0.5,
+                    ic_sz,
+                    ic_sz,
+                );
+                r.draw_icon(vis.icon, ic_rect, vis.icon_color);
+                if let Some(dot_col) = vis.active_dot_color {
+                    // Subtle 4px bright white active indicator dot underneath Shuffle / Repeat
+                    r.fill_circle(br.center_x(), stage.toggle_active_dot_cy, 2.0, dot_col);
+                }
             } else {
-                let ic_col = if tint_active || bhov {
+                let ic_col = if bhov {
                     Theme::TEXT_PRIMARY
                 } else if is_center_play {
                     Color::rgba(255, 255, 255, 0.94)
-                } else if sz > sz_sm + 2.0 {
-                    Color::rgba(255, 255, 255, 0.86)
                 } else {
-                    Color::rgba(255, 255, 255, 0.56)
+                    Color::rgba(255, 255, 255, 0.86)
                 };
                 let ic_sz = sz * 0.56 * b_scale;
                 let ic_rect = RectF::new(
@@ -2894,15 +3389,6 @@ impl LyricsViewState {
                     ic_sz,
                 );
                 r.draw_icon(ic, ic_rect, ic_col);
-                if tint_active {
-                    // Subtle 4px active indicator dot underneath Shuffle / Repeat (ZERO circular border!)
-                    r.fill_circle(
-                        cx_pos,
-                        ctrl_cy + sz * 0.44,
-                        2.0,
-                        Color::rgba(255, 255, 255, 0.92),
-                    );
-                }
             }
             self.hit_zones.push(LyricsHitZone {
                 rect: br,
@@ -2910,30 +3396,21 @@ impl LyricsViewState {
                 line_idx: None,
             });
         }
-        my += ctrl_row_h;
 
         // Interactive Volume Slider
-        if my + 16.0 < win_rect.bottom() - 16.0 {
+        if stage.show_volume {
             let vol = smtc.volume.unwrap_or(0.75).clamp(0.0, 1.0) as f32;
-            let spk_sz = (15.5 * ctrl_scale).clamp(15.0, 20.0);
             r.draw_icon(
                 SfIcon::Speaker,
-                RectF::new(meta_x, my + 2.0, spk_sz, spk_sz),
+                stage.vol_spk_rect,
                 Color::rgba(255, 255, 255, 0.52),
             );
-            let vx = meta_x + spk_sz + 9.0;
-            let vw = (meta_w - spk_sz - 13.0).max(60.0);
-            let vh = 5.0 * ctrl_scale;
-            let vbar = RectF::new(vx, my + spk_sz * 0.5 - vh * 0.5 + 2.0, vw, vh);
+            let vbar = stage.vol_bar_rect;
             self.volume_bar_rect = vbar;
-            r.fill_rounded_rect(vbar, vh * 0.5, Color::rgba(255, 255, 255, 0.20));
-            r.fill_rounded_rect(
-                RectF::new(vx, vbar.y, (vw * vol).max(vh), vbar.h),
-                vh * 0.5,
-                Color::rgba(255, 255, 255, 0.88),
-            );
+            r.fill_rounded_rect(vbar, vbar.h * 0.5, Color::rgba(255, 255, 255, 0.20));
+            draw_smooth_progress_fill(r, vbar, vol, Color::rgba(255, 255, 255, 0.88));
             self.hit_zones.push(LyricsHitZone {
-                rect: RectF::new(vx, my - 2.0, vw, 24.0 * ctrl_scale),
+                rect: stage.vol_hit_rect,
                 action: LyricsHitAction::ScrubVolumeBar(vbar),
                 line_idx: None,
             });
@@ -3283,6 +3760,11 @@ impl LyricsViewState {
     ) {
         let (lyr_hash, _) = self.lyrics_meta_cached(Some(lyr));
         let latin_spacing = self.latin_letter_spacing;
+        let show_trans = self.effective_show_translation();
+        let auto_hide_trad_zh = self.auto_hide_trad_zh_translation;
+        let trad_manual_override_on = self.is_translation_manually_overridden_on(lyrics_key);
+        let lyrics_font_rev = r.lyrics_font_revision();
+        let font_scale = r.lyrics_font_scale().clamp(0.75, 1.50);
         r.set_lyrics_latin_letter_spacing(latin_spacing);
         let key = CachedLyricsLayoutKey {
             track_key: lyrics_key.to_string(),
@@ -3290,16 +3772,33 @@ impl LyricsViewState {
             line_count: lyr.lines.len(),
             max_w_q,
             font_sz_tenths: (base_font_sz * 10.0).round() as u16,
-            show_trans: self.show_translation,
+            show_trans,
+            auto_hide_trad_zh,
+            trad_manual_override_on,
             latin_letter_spacing: latin_spacing,
+            lyrics_font_rev,
         };
         if self.cached_layout_key == key && self.cached_line_layouts.len() == lyr.lines.len() {
             return;
         }
+        let geometry_prefs_changed = self.cached_layout_key.lyrics_font_rev != lyrics_font_rev
+            || self.cached_layout_key.show_trans != show_trans
+            || self.cached_layout_key.auto_hide_trad_zh != auto_hide_trad_zh
+            || self.cached_layout_key.trad_manual_override_on != trad_manual_override_on;
         if !self.cached_line_layouts.is_empty() {
             r.clear_lyrics_line_cache();
         }
         self.glow_slot_cache = [LyricsGlowSlotCache::default(); 2];
+
+        // Per-line mixed-language Trad-ZH filter: hides redundant Trad->Simp lines while
+        // preserving genuine foreign->Chinese translations (and respects manual override ON!).
+        let trad_filter = if show_trans && auto_hide_trad_zh && !trad_manual_override_on {
+            Some(crate::lyrics::TradZhTranslationFilter::analyze(lyr))
+        } else {
+            None
+        };
+        let bg_top_gap = (LyricsAnimator::BG_VOCALS_TOP_SPACING * font_scale).clamp(4.0, 14.0);
+        let tr_top_gap = (8.0 * font_scale).clamp(5.0, 14.0);
 
         self.cached_line_layouts.clear();
         self.cached_line_layouts.reserve(lyr.lines.len());
@@ -3310,6 +3809,9 @@ impl LyricsViewState {
                 TextAlign::Left
             };
             let txt_ref = if line.text.is_empty() { " " } else { &line.text };
+            // NOTE: `create_lyrics_text_layout_with_spacing` applies `r.lyrics_font_scale()`,
+            // weight preset, italic, and custom font collection internally — pass unscaled
+            // `base_font_sz` / `bg_font_sz` / `trans_font_sz` so scale is NEVER double-applied!
             let Some((main_layout, main_h)) = r.create_lyrics_text_layout_with_spacing(
                 txt_ref,
                 base_font_sz,
@@ -3335,29 +3837,28 @@ impl LyricsViewState {
             } else {
                 None
             };
-            let trans_layout_opt = if self.show_translation {
-                if let Some(ref tr_t) = line.translation {
-                    r.create_lyrics_text_layout_with_spacing(
-                        tr_t,
-                        trans_font_sz,
-                        500,
-                        vocal_max_w,
-                        align,
-                        LyricsLatinLetterSpacing::Standard,
-                    )
+            let trans_layout_opt =
+                if should_render_line_translation(show_trans, trad_filter.as_ref(), line) {
+                    line.translation.as_deref().and_then(|tr_t| {
+                        r.create_lyrics_text_layout_with_spacing(
+                            tr_t,
+                            trans_font_sz,
+                            500,
+                            vocal_max_w,
+                            align,
+                            LyricsLatinLetterSpacing::Standard,
+                        )
+                    })
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             let mut total_h = main_h;
-            let bg_dy = total_h + LyricsAnimator::BG_VOCALS_TOP_SPACING;
+            let bg_dy = total_h + bg_top_gap;
             if let Some((_, bh)) = &bg_layout_opt {
                 total_h = bg_dy + *bh;
             }
-            let tr_dy = total_h + 8.0;
+            let tr_dy = total_h + tr_top_gap;
             if let Some((_, th)) = &trans_layout_opt {
                 total_h = tr_dy + *th;
             }
@@ -3375,8 +3876,8 @@ impl LyricsViewState {
                 total_h,
                 bg_dy,
                 tr_dy,
-                main_font_sz: base_font_sz,
-                bg_font_sz,
+                main_font_sz: (base_font_sz * font_scale).clamp(10.0, 120.0),
+                bg_font_sz: (bg_font_sz * font_scale).clamp(10.0, 120.0),
                 word_cells_measured: false,
                 char_cells_measured: false,
                 word_cjk_cells: Vec::new(),
@@ -3387,9 +3888,9 @@ impl LyricsViewState {
                 bg_word_cjk_sub_glyphs: Vec::new(),
             });
         }
-        // III.4: Silently snap `y_spring` on first-frame multi-line height backfill after track/lyrics change
-        // so wrapped multi-line lyrics align immediately with zero velocity and zero frame-1 micro-jump!
-        if self.animator.needs_initial_height_snap() {
+        // III.4: Silently snap `y_spring` on first-frame multi-line height backfill OR live lyrics
+        // font / translation filter updates so wrapped lines immediately reflow without overlap!
+        if self.animator.needs_initial_height_snap() || geometry_prefs_changed {
             self.animator.snap_y_layout_to_measured_heights(0.0);
         }
         self.cached_layout_key = key;
@@ -3503,10 +4004,11 @@ impl LyricsViewState {
             };
             let active_w = st.active_blend.value.clamp(0.0, 1.0);
             let line_t_sweep = st.clamped_word_time(t_sweep);
+            let effective_show_trans = self.effective_show_translation();
             let bmp_key = LyricsLineBmpKey {
                 line_idx: i,
                 max_w_q,
-                show_trans: self.show_translation,
+                show_trans: effective_show_trans,
             };
 
             let hit_pill = RectF::new(
@@ -3550,7 +4052,11 @@ impl LyricsViewState {
                         cl.align,
                         &cl.main_layout,
                         cl.bg_layout.as_ref().map(|l| (l, cl.bg_dy)),
-                        cl.trans_layout.as_ref().map(|l| (l, cl.tr_dy)),
+                        if effective_show_trans {
+                            cl.trans_layout.as_ref().map(|l| (l, cl.tr_dy))
+                        } else {
+                            None
+                        },
                     );
                     if r.prepare_lyrics_line_blurred(bmp_key, render_sigma) {
                         blur_bakes_this_frame += 1;
@@ -3859,13 +4365,15 @@ impl LyricsViewState {
                             Color::rgba(255, 255, 255, draw_a * 0.72),
                         );
                     }
-                    if let Some(ref tr_lay) = cl.trans_layout {
-                        r.draw_text_layout_subpixel(
-                            tr_lay,
-                            pl.origin_x,
-                            pl.screen_y + cl.tr_dy,
-                            Color::rgba(255, 255, 255, draw_a * 0.68),
-                        );
+                    if self.effective_show_translation() {
+                        if let Some(ref tr_lay) = cl.trans_layout {
+                            r.draw_text_layout_subpixel(
+                                tr_lay,
+                                pl.origin_x,
+                                pl.screen_y + cl.tr_dy,
+                                Color::rgba(255, 255, 255, draw_a * 0.68),
+                            );
+                        }
                     }
                 }
             } else {
@@ -3992,16 +4500,18 @@ impl LyricsViewState {
                 }
 
                 // Active Translation Line
-                if let Some(ref tr_lay) = cl.trans_layout {
-                    let tr_alpha =
-                        (inactive_base_alpha * 0.72 + (0.68 - inactive_base_alpha * 0.72) * pl.active_w)
-                            * line_vis_alpha;
-                    r.draw_text_layout_subpixel(
-                        tr_lay,
-                        pl.origin_x,
-                        pl.screen_y + cl.tr_dy,
-                        Color::rgba(255, 255, 255, tr_alpha),
-                    );
+                if self.effective_show_translation() {
+                    if let Some(ref tr_lay) = cl.trans_layout {
+                        let tr_alpha =
+                            (inactive_base_alpha * 0.72 + (0.68 - inactive_base_alpha * 0.72) * pl.active_w)
+                                * line_vis_alpha;
+                        r.draw_text_layout_subpixel(
+                            tr_lay,
+                            pl.origin_x,
+                            pl.screen_y + cl.tr_dy,
+                            Color::rgba(255, 255, 255, tr_alpha),
+                        );
+                    }
                 }
             }
 
@@ -4020,9 +4530,10 @@ impl LyricsViewState {
                 if credit_y < col_clip_rect.bottom() + 40.0 && credit_y + 60.0 > col_clip_rect.y {
                     let credit_txt = format!("词曲作者：{}", lyr.songwriters.join("、"));
                     let credit_x = right_col.x + if self.center_axis { 0.0 } else { 16.0 };
-                    r.draw_text(
+                    let credit_h = (48.0 * r.lyrics_font_scale()).clamp(40.0, 88.0);
+                    r.draw_lyrics_text(
                         &credit_txt,
-                        RectF::new(credit_x, credit_y, vocal_max_w, 48.0),
+                        RectF::new(credit_x, credit_y, vocal_max_w, credit_h),
                         (trans_font_sz * 0.92).clamp(13.5, 22.0),
                         500,
                         Color::rgba(255, 255, 255, 0.38 * col_alpha * reveal_opacity_mul),
@@ -5225,7 +5736,7 @@ impl LyricsViewState {
         let items: [(SfIcon, bool, LyricsHitAction); 3] = [
             (
                 SfIcon::Translate,
-                self.show_translation,
+                self.effective_show_translation(),
                 LyricsHitAction::ToggleTranslation,
             ),
             (
@@ -5240,21 +5751,13 @@ impl LyricsViewState {
             ),
         ];
 
-        let btn_w = 32.0f32;
-        let btn_h = 32.0f32;
-        let inner_gap = 6.0f32;
-        let pad_h = 5.0f32;
-        let pad_v = 5.0f32;
-        let total_w = pad_h * 2.0
-            + btn_w * (items.len() as f32)
-            + inner_gap * ((items.len() - 1) as f32);
-        let pill_h = btn_h + pad_v * 2.0;
-        let pill = RectF::new(
-            win_rect.right() - total_w - 24.0,
-            win_rect.bottom() - pill_h - 18.0,
-            total_w,
-            pill_h,
-        );
+        let pill = lyrics_br_pill_rect(win_rect);
+        let pill_h = pill.h;
+        let btn_w = BR_PILL_BTN_SZ;
+        let btn_h = BR_PILL_BTN_SZ;
+        let inner_gap = BR_PILL_GAP;
+        let pad_h = BR_PILL_PAD_H;
+        let pad_v = BR_PILL_PAD_V;
 
         let pushed_br = if corner_alpha < 0.995 {
             r.push_opacity_layer(pill.inset(-16.0, -16.0), corner_alpha)
@@ -5262,12 +5765,15 @@ impl LyricsViewState {
             false
         };
 
-        r.draw_liquid_glass(
+        r.draw_liquid_glass_ex(
             pill,
             pill_h * 0.5,
             14.0,
-            Color::rgba(22, 24, 30, 0.28),
+            Color::rgba(22, 24, 30, 0.21),
             Theme::GLASS_RIM_LIGHT,
+            1.0,
+            0.24,
+            0.0,
             glass_off,
         );
 
@@ -5394,16 +5900,16 @@ impl LyricsViewState {
                 ph,
             );
             let rad = ph * 0.5;
-            // Subtle dark ambient shadow + rim for crisp legibility over bright album artwork
+            // Airy dark ambient shadow + subtle rim for legibility over bright album artwork
             r.fill_rounded_rect(
                 RectF::new(pill.x - 1.0, pill.y + 0.5, pill.w + 2.0, pill.h + 1.5),
                 rad + 0.75,
-                Color::rgba(0, 0, 0, 0.28 * vis_alpha),
+                Color::rgba(0, 0, 0, 0.14 * vis_alpha),
             );
             r.stroke_rounded_rect(
                 pill.inset(-0.5, -0.5),
                 rad + 0.5,
-                Color::rgba(0, 0, 0, 0.20 * vis_alpha),
+                Color::rgba(0, 0, 0, 0.10 * vis_alpha),
                 0.75,
             );
             r.fill_rounded_rect(
@@ -5973,5 +6479,636 @@ mod lyrics_ux_polish_tests {
             true,
         );
         assert!(view.paused_frozen_acoustic_lat.is_none());
+    }
+
+    #[test]
+    fn trad_zh_translation_filter_and_per_track_override() {
+        let mut view = LyricsViewState::default();
+        assert!(view.show_translation);
+        assert!(view.auto_hide_trad_zh_translation);
+        assert!(!view.current_lyrics_is_redundant_trad_zh);
+        assert!(view.translation_track_override.is_none());
+        assert!(view.effective_show_translation());
+
+        // 1. Enter a Traditional Chinese track whose translation is redundant Simplified Chinese
+        view.sync_track_meta("晴天", "周杰倫");
+        view.current_lyrics_is_redundant_trad_zh = true;
+        view.step(
+            None,
+            false,
+            "meta:晴天|周杰倫",
+            0.0,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(
+            !view.effective_show_translation(),
+            "redundant Trad-ZH translation must be auto-hidden while keeping global show_translation=true"
+        );
+        assert!(view.show_translation);
+
+        // 2. Manual toggle on the auto-suppressed Trad-ZH track flips ONLY per-track override (returns false)
+        assert!(
+            !view.toggle_translation_from_button(),
+            "toggling on an auto-suppressed Trad-ZH track must NOT mutate global show_translation"
+        );
+        assert!(view.show_translation);
+        assert!(view.effective_show_translation());
+        assert_eq!(
+            view.translation_track_override,
+            Some(("meta:晴天|周杰倫".to_string(), true))
+        );
+
+        // 3. In-place track key upgrade (`meta:* -> id:*`) migrates the per-track override cleanly
+        view.step(
+            None,
+            false,
+            "id:trad_song_1",
+            1.0,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert_eq!(
+            view.translation_track_override,
+            Some(("id:trad_song_1".to_string(), true))
+        );
+        assert!(view.effective_show_translation());
+
+        // 4. Toggling again on the same track flips per-track override back to false without touching global pref
+        assert!(!view.toggle_translation_from_button());
+        assert!(view.show_translation);
+        assert!(!view.effective_show_translation());
+        assert_eq!(
+            view.translation_track_override,
+            Some(("id:trad_song_1".to_string(), false))
+        );
+
+        // 5. Switching to a regular foreign track clears stale override & restores global show_translation=true
+        view.sync_track_meta("Bohemian Rhapsody", "Queen");
+        view.current_lyrics_is_redundant_trad_zh = false;
+        view.step(
+            None,
+            false,
+            "id:foreign_song_2",
+            0.0,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(view.translation_track_override.is_none());
+        assert!(view.effective_show_translation());
+
+        // 6. Manual toggle on a regular track flips global show_translation and returns true
+        assert!(view.toggle_translation_from_button());
+        assert!(!view.show_translation);
+        assert!(!view.effective_show_translation());
+        assert!(view.toggle_translation_from_button());
+        assert!(view.show_translation);
+        assert!(view.effective_show_translation());
+
+        // 7. Disabling auto_hide_trad_zh_translation lets Trad-ZH tracks follow global preference
+        view.current_lyrics_is_redundant_trad_zh = true;
+        view.auto_hide_trad_zh_translation = false;
+        assert!(view.effective_show_translation());
+        assert!(view.toggle_translation_from_button());
+        assert!(!view.show_translation);
+        assert!(!view.effective_show_translation());
+    }
+
+    #[test]
+    fn reset_on_pause_resume_clears_clamps_and_stale_holds() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml">
+          <body>
+            <div>
+              <p begin="00:05.000" end="00:10.000">
+                <span begin="00:05.000" end="00:07.500">First</span>
+                <span begin="00:07.500" end="00:10.000">line</span>
+              </p>
+              <p begin="00:10.000" end="00:15.000">
+                <span begin="00:10.000" end="00:12.500">Second</span>
+                <span begin="00:12.500" end="00:15.000">line</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+        let lyr = crate::lyrics::parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        let mut view = LyricsViewState::default();
+
+        // Advance cleanly into line 1 at 10.10s so word clamps, line hysteresis, and nonzero holds are hot
+        view.step(
+            Some(&lyr),
+            false,
+            "id:resume_reset_1",
+            9.0,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        view.step(
+            Some(&lyr),
+            false,
+            "id:resume_reset_1",
+            10.10,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert_eq!(view.animator.anchor_idx(), 1);
+        assert!(view.animator.line_states[1].max_word_t > 10.10);
+        assert!((view.last_nonzero_playhead_sec - 10.10).abs() < 1e-6);
+        assert!((view.last_raw_playhead_sec - 10.10).abs() < 1e-6);
+
+        // Reset on pause/resume
+        view.reset_on_pause_resume();
+        assert!(view.animator.line_states[1].max_word_t < 0.0);
+        assert_eq!(view.last_nonzero_playhead_sec, 0.0);
+        assert!(view.last_raw_playhead_sec < 0.0);
+        assert_eq!(view.synced_playhead_sec, 0.0);
+        assert!(view.paused_frozen_acoustic_lat.is_none());
+
+        // Immediately apply a tiny -0.20s backward clock correction (smaller than BOTH <0.25s line
+        // hysteresis, <0.80s word clamp, and <1.5s paused nonzero hold): MUST take effect right away!
+        view.step(
+            Some(&lyr),
+            false,
+            "id:resume_reset_1",
+            9.90,
+            false,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(
+            view.synced_playhead_sec <= 9.90 + 1e-6 && view.synced_playhead_sec >= 9.80,
+            "paused post-reset clock correction must take effect immediately, got {}",
+            view.synced_playhead_sec
+        );
+        assert_eq!(
+            view.animator.anchor_idx(),
+            0,
+            "line hysteresis must not freeze anchor_idx at line 1 after reset_on_pause_resume"
+        );
+        assert!(
+            view.animator.line_states[1].max_word_t < 10.0,
+            "line 1 word clamp must stay reset after reset_on_pause_resume"
+        );
+
+        // Also verify resuming playback with a -0.20s correction (<0.25s line hysteresis & <0.80s
+        // word clamp) stays held BEFORE reset_on_pause_resume, and takes effect immediately AFTER!
+        view.step(
+            Some(&lyr),
+            false,
+            "id:resume_reset_1",
+            10.08,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert_eq!(view.animator.anchor_idx(), 1);
+        view.step(
+            Some(&lyr),
+            false,
+            "id:resume_reset_1",
+            9.88,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert_eq!(
+            view.animator.anchor_idx(),
+            1,
+            "without reset_on_pause_resume, -0.20s jitter is held by <0.25s line hysteresis"
+        );
+        view.reset_on_pause_resume();
+        view.step(
+            Some(&lyr),
+            false,
+            "id:resume_reset_1",
+            9.88,
+            true,
+            0.0,
+            None,
+            760.0,
+            1.0 / 60.0,
+            false,
+            true,
+        );
+        assert!(
+            view.synced_playhead_sec <= 9.88 + 1e-6 && view.synced_playhead_sec >= 9.80,
+            "resumed post-reset clock correction must take effect immediately, got {}",
+            view.synced_playhead_sec
+        );
+        assert_eq!(view.animator.anchor_idx(), 0);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_transport_visuals_use_bright_white_without_red_fill() {
+        use crate::backends::RepeatMode;
+
+        let is_not_red = |c: Color| -> bool {
+            // Ensure no crimson / ACCENT_RED tint (`r` significantly higher than `g`/`b`)
+            (c.r - c.g).abs() < 0.08 && (c.r - c.b).abs() < 0.08 && c != Theme::ACCENT_RED
+        };
+
+        // 1. Shuffle Off (idle vs hovered)
+        let shuf_off = eval_lyrics_shuffle_visual(false, false, false);
+        assert!(matches!(shuf_off.icon, SfIcon::Shuffle));
+        assert!(shuf_off.icon_color.a < 0.60, "Off shuffle must be muted gray");
+        assert!(is_not_red(shuf_off.icon_color));
+        assert!(shuf_off.hover_glass_fill.is_none());
+        assert!(shuf_off.active_dot_color.is_none());
+
+        let shuf_off_hov = eval_lyrics_shuffle_visual(false, true, false);
+        assert!(shuf_off_hov.icon_color.a > shuf_off.icon_color.a);
+        assert!(
+            shuf_off_hov.icon_color.a < 0.95,
+            "Hovered Off shuffle must lift subtly without looking fully active"
+        );
+        let hov_fill = shuf_off_hov
+            .hover_glass_fill
+            .expect("hovered button gets subtle soft white glass");
+        assert!(is_not_red(hov_fill) && hov_fill.a <= 0.20);
+        assert!(shuf_off_hov.active_dot_color.is_none());
+
+        // 2. Shuffle On (idle vs hovered/pressed)
+        let shuf_on = eval_lyrics_shuffle_visual(true, false, false);
+        assert!(matches!(shuf_on.icon, SfIcon::Shuffle));
+        assert_eq!(shuf_on.icon_color, Color::rgb(255, 255, 255));
+        assert!(shuf_on.hover_glass_fill.is_none(), "NO fill when unhovered");
+        assert!(is_not_red(shuf_on.active_dot_color.expect("active white dot")));
+
+        let shuf_on_press = eval_lyrics_shuffle_visual(true, true, true);
+        let press_fill = shuf_on_press
+            .hover_glass_fill
+            .expect("hovered/pressed active button gets subtle neutral white glass");
+        assert!(is_not_red(press_fill) && press_fill.a > hov_fill.a && press_fill.a <= 0.25);
+
+        // 3. Repeat 3-state: Off (muted gray Repeat), All (bright white Repeat), One (bright white RepeatOne)
+        let rep_off = eval_lyrics_repeat_visual(RepeatMode::Off, false, false, false);
+        assert!(matches!(rep_off.icon, SfIcon::Repeat));
+        assert!(rep_off.icon_color.a < 0.60);
+        assert!(is_not_red(rep_off.icon_color));
+        assert!(rep_off.hover_glass_fill.is_none());
+        assert!(rep_off.active_dot_color.is_none());
+
+        let rep_all = eval_lyrics_repeat_visual(RepeatMode::All, true, false, false);
+        assert!(matches!(rep_all.icon, SfIcon::Repeat));
+        assert_eq!(rep_all.icon_color, Color::rgb(255, 255, 255));
+        assert!(rep_all.hover_glass_fill.is_none());
+        assert!(is_not_red(rep_all.active_dot_color.expect("repeat all active dot")));
+
+        let rep_one = eval_lyrics_repeat_visual(RepeatMode::One, true, false, false);
+        assert!(matches!(rep_one.icon, SfIcon::RepeatOne));
+        assert_eq!(rep_one.icon_color, Color::rgb(255, 255, 255));
+        assert!(rep_one.hover_glass_fill.is_none());
+        assert!(is_not_red(rep_one.active_dot_color.expect("repeat one active dot")));
+
+        // Legacy repeat_on=true with RepeatMode::Off resolves cleanly to RepeatMode::All
+        let rep_legacy = eval_lyrics_repeat_visual(RepeatMode::Off, true, false, false);
+        assert!(matches!(rep_legacy.icon, SfIcon::Repeat));
+        assert_eq!(rep_legacy.icon_color, Color::rgb(255, 255, 255));
+        assert!(rep_legacy.active_dot_color.is_some());
+    }
+
+    #[test]
+    fn idle_stage_layout_has_zero_icon_overlaps_across_viewports_and_modes() {
+        let viewports = [
+            (780.0f32, 540.0f32),
+            (860.0, 560.0),
+            (960.0, 540.0),
+            (1024.0, 576.0),
+            (1280.0, 720.0),
+            (1440.0, 900.0),
+            (1920.0, 1080.0),
+        ];
+
+        for (w, h) in viewports {
+            let win = RectF::new(0.0, 0.0, w, h);
+            let br_pill = lyrics_br_pill_rect(win);
+            let bottom_pill_top = win.bottom() - 46.0;
+
+            for left_enlarged in [true, false] {
+                for center_axis in [false, true] {
+                    // Idle / no-lyrics centered state (`center_t = 1.0`, `cover_scale = 0.83`)
+                    // AND split lyrics state (`center_t = 0.0`, `cover_scale = 1.0`).
+                    for (center_t, cover_scale) in [(1.0f32, 0.83f32), (0.0f32, 1.0f32)] {
+                        let l = compute_lyrics_stage_layout(
+                            win,
+                            left_enlarged,
+                            center_axis,
+                            center_t,
+                            cover_scale,
+                        );
+                        let ctx = format!(
+                            "win={w}x{h} left_enlarged={left_enlarged} center_axis={center_axis} center_t={center_t}"
+                        );
+
+                        // Cover strictly below top bar (`48.0`) & MusicNote placeholder bounded (`44..=96`)
+                        assert!(l.cov_rect.y >= 54.0, "cover hits top bar ({ctx}): {:?}", l.cov_rect);
+                        assert!(
+                            l.placeholder_note_rect.w >= 44.0 && l.placeholder_note_rect.w <= 96.0,
+                            "placeholder note out of bounds ({ctx}): {:?}",
+                            l.placeholder_note_rect
+                        );
+                        assert!(
+                            l.placeholder_note_rect.x >= l.cov_rect.x
+                                && l.placeholder_note_rect.right() <= l.cov_rect.right(),
+                            "placeholder note overflows cover ({ctx})"
+                        );
+
+                        // Defect 2C: title & artist never overlap; `•••` button clears text horizontally & aligns vertically
+                        assert!(
+                            l.title_rect.bottom() <= l.artist_rect.y - 1.5,
+                            "title overlaps artist ({ctx}): title_bot={} artist_y={}",
+                            l.title_rect.bottom(),
+                            l.artist_rect.y
+                        );
+                        assert!(
+                            l.title_rect.right() <= l.dots_btn.x - 8.0,
+                            "title collides with dots_btn ({ctx})"
+                        );
+                        assert!(
+                            l.artist_rect.right() <= l.dots_btn.x - 8.0,
+                            "artist collides with dots_btn ({ctx})"
+                        );
+                        let text_mid_y = (l.title_rect.y + l.artist_rect.bottom()) * 0.5;
+                        assert!(
+                            (l.dots_btn.center_y() - text_mid_y).abs() < 1.5,
+                            "dots_btn not vertically centered on title+artist block ({ctx})"
+                        );
+
+                        // Scrubber & timestamps clear artist and each other
+                        assert!(
+                            l.artist_rect.bottom() <= l.prog_bar.y - 4.0,
+                            "artist overlaps progress bar ({ctx})"
+                        );
+                        assert!(
+                            l.prog_bar.bottom() <= l.elapsed_rect.y - 1.5,
+                            "progress bar overlaps timestamps ({ctx})"
+                        );
+                        assert!(
+                            l.elapsed_rect.right() <= l.remaining_rect.x - 4.0,
+                            "0:00 and -0:00 timestamps collide ({ctx})"
+                        );
+
+                        // Defect 2B: center Play button strictly below timestamps (`>= 3.5` DIP gap)
+                        let play_r = l.transport_rects[2];
+                        assert!(
+                            play_r.y >= l.elapsed_rect.bottom() + 3.5,
+                            "Play overlaps timestamps ({ctx}): play_y={} time_bot={}",
+                            play_r.y,
+                            l.elapsed_rect.bottom()
+                        );
+
+                        // Defect 2A: all 5 transport buttons stay inside `[meta_x, meta_x + meta_w]` with zero pairwise overlap
+                        assert!(
+                            l.transport_rects[0].x >= l.meta_x - 0.25,
+                            "Shuffle overflows meta_x ({ctx}): shuf_x={} meta_x={}",
+                            l.transport_rects[0].x,
+                            l.meta_x
+                        );
+                        assert!(
+                            l.transport_rects[4].right() <= l.meta_x + l.meta_w + 0.25,
+                            "Repeat overflows meta right ({ctx}): rep_r={} meta_r={}",
+                            l.transport_rects[4].right(),
+                            l.meta_x + l.meta_w
+                        );
+                        for k in 0..4 {
+                            assert!(
+                                l.transport_rects[k].right() <= l.transport_rects[k + 1].x - 1.5,
+                                "transport buttons {k} and {} overlap ({ctx}): {:?} vs {:?}",
+                                k + 1,
+                                l.transport_rects[k],
+                                l.transport_rects[k + 1]
+                            );
+                        }
+
+                        // Defect 2D: active white dot (`r = 2.0`) clears hover glass circle rim
+                        let ctrl_cy = l.transport_rects[0].center_y();
+                        let hover_bot = ctrl_cy + l.toggle_hover_radius;
+                        let dot_top = l.toggle_active_dot_cy - 2.0;
+                        let dot_bot = l.toggle_active_dot_cy + 2.0;
+                        assert!(
+                            dot_top >= hover_bot + 0.9,
+                            "active dot collides with hover circle ({ctx}): hover_bot={hover_bot} dot_top={dot_top}"
+                        );
+
+                        // Volume row stays strictly below Play & active dot, and strictly above `BR_PILL` & `bottom_pill_hotzone`
+                        assert!(l.show_volume, "volume slider unexpectedly hidden ({ctx})");
+                        assert!(
+                            l.vol_hit_rect.y >= play_r.bottom() + 2.0,
+                            "volume hit rect overlaps Play ({ctx})"
+                        );
+                        assert!(
+                            l.vol_hit_rect.y >= dot_bot + 1.5,
+                            "volume hit rect overlaps active dot ({ctx})"
+                        );
+                        if center_t > 0.5 {
+                            assert!(
+                                l.vol_hit_rect.bottom() <= br_pill.y + 0.5,
+                                "centered volume collides with BR_PILL ({ctx}): vol_bot={} br_y={}",
+                                l.vol_hit_rect.bottom(),
+                                br_pill.y
+                            );
+                            assert!(
+                                l.vol_hit_rect.bottom() <= bottom_pill_top,
+                                "centered volume enters bottom_pill_hotzone ({ctx}): vol_bot={} bp_y={bottom_pill_top}",
+                                l.vol_hit_rect.bottom()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unified_loading_progress_segment_and_smooth_fill_eliminate_flicker_and_teleport() {
+        let track = RectF::new(100.0, 400.0, 320.0, 6.0);
+
+        // 1. Unified loading progress segment: smooth sinusoidal ping-pong (zero sawtooth teleport)
+        let mut prev_x: Option<f32> = None;
+        let mut min_x = f32::INFINITY;
+        let mut max_right = f32::NEG_INFINITY;
+        for step in 0..160 {
+            let phase = (step as f32) * 0.05;
+            let (seg, alpha) = eval_loading_progress_segment(track, phase, false);
+            assert!(seg.w >= 24.0 && seg.w <= track.w);
+            assert!(
+                seg.x >= track.x - 1e-4 && seg.right() <= track.right() + 1e-4,
+                "loading segment escaped track bounds at step {step}: {seg:?}"
+            );
+            assert!((alpha - 0.88).abs() < 1e-5);
+            if let Some(px) = prev_x {
+                assert!(
+                    (seg.x - px).abs() < 26.0,
+                    "loading segment jumped abruptly (sawtooth teleport) at step {step}: {px} -> {}",
+                    seg.x
+                );
+            }
+            prev_x = Some(seg.x);
+            min_x = min_x.min(seg.x);
+            max_right = max_right.max(seg.right());
+        }
+        assert!(
+            min_x <= track.x + 1.0 && max_right >= track.right() - 1.0,
+            "ping-pong sweep must span full track width (min_x={min_x}, max_right={max_right})"
+        );
+
+        // Reduce-motion loading bar holds steady centered segment at alpha 0.72
+        let (rm_a, alpha_a) = eval_loading_progress_segment(track, 0.2, true);
+        let (rm_b, alpha_b) = eval_loading_progress_segment(track, 3.7, true);
+        assert_eq!(rm_a, rm_b);
+        assert!((alpha_a - 0.72).abs() < 1e-5 && (alpha_b - 0.72).abs() < 1e-5);
+        assert!((rm_a.center_x() - track.center_x()).abs() < 1e-3);
+
+        // NaN phase & zero-width tracks never panic or return non-finite rects
+        let (nan_seg, _) = eval_loading_progress_segment(track, f32::NAN, false);
+        assert!(nan_seg.x.is_finite() && nan_seg.w.is_finite());
+        let (zero_seg, zero_a) =
+            eval_loading_progress_segment(RectF::new(0.0, 0.0, 0.0, 6.0), 1.0, false);
+        assert_eq!(zero_seg.w, 0.0);
+        assert_eq!(zero_a, 0.0);
+
+        // 2. Smooth progress fill across `ratio = 0.0..=0.05` (no binary 0.002 pop-in!) and `0.05..=1.0`
+        let base_col = Color::rgba(255, 255, 255, 0.92);
+        assert!(eval_smooth_progress_fill(track, 0.0, base_col).is_none());
+        assert!(eval_smooth_progress_fill(track, -0.1, base_col).is_none());
+        assert!(eval_smooth_progress_fill(track, f32::NAN, base_col).is_none());
+
+        let mut prev_w = 0.0f32;
+        let mut prev_a = 0.0f32;
+        for step in 1..=100 {
+            let ratio = (step as f32) * 0.0005; // 0.0005 ..= 0.05
+            if let Some((fr, rad, col)) = eval_smooth_progress_fill(track, ratio, base_col) {
+                assert!(
+                    fr.w >= prev_w - 1e-4 && fr.w <= track.w + 1e-4,
+                    "fill width must ramp monotonically at ratio={ratio}: prev={prev_w} cur={}",
+                    fr.w
+                );
+                assert!(
+                    col.a >= prev_a - 1e-4 && col.a <= base_col.a + 1e-4,
+                    "fill alpha must ramp monotonically at ratio={ratio}: prev={prev_a} cur={}",
+                    col.a
+                );
+                assert!(
+                    col.a - prev_a < 0.16,
+                    "alpha jumped too abruptly at ratio={ratio}: {prev_a} -> {}",
+                    col.a
+                );
+                assert!(
+                    rad <= fr.w * 0.5 + 1e-4 && rad <= track.h * 0.5 + 1e-4,
+                    "corner radius must never exceed half-width or half-height at ratio={ratio}"
+                );
+                prev_w = fr.w;
+                prev_a = col.a;
+            }
+        }
+        assert!(prev_w > track.h && (prev_a - base_col.a).abs() < 1e-4);
+
+        let (full_r, full_rad, full_col) =
+            eval_smooth_progress_fill(track, 1.0, base_col).expect("full fill");
+        assert!((full_r.w - track.w).abs() < 1e-4);
+        assert!((full_rad - track.h * 0.5).abs() < 1e-4);
+        assert_eq!(full_col, base_col);
+    }
+
+    #[test]
+    fn per_line_trad_zh_filter_and_layout_key_track_font_rev_and_overrides() {
+        // Mixed-language track: Traditional Chinese lines have redundant Simplified mirrors,
+        // while English lines have genuine Chinese translations!
+        let mixed = parse_lrc_lyrics(
+            "[00:05.00]這是一個關於夢與愛的故事\n[00:10.00]Never gonna give you up tonight\n[00:15.00]聽見風聲吹過遙遠的歲月\n[00:20.00]Hold me closer in the fading light\n",
+            Some(
+                "[00:05.00]这是一个关于梦与爱的故事\n[00:10.00]今晚绝不放弃你\n[00:15.00]听见风声吹过遥远的岁月\n[00:20.00]在微光中抱紧我\n",
+            ),
+            "Mixed LRC",
+        )
+        .expect("parse mixed bilingual lyrics");
+
+        let trad_filter = crate::lyrics::TradZhTranslationFilter::analyze(&mixed);
+        assert!(
+            !trad_filter.hide_all,
+            "mixed track with real English->ZH translations must NOT suppress all translations"
+        );
+        assert!(
+            trad_filter.hide_redundant_lines,
+            "mixed track must activate per-line redundant Trad->Simp filtering"
+        );
+        // Trad-ZH mirror lines (0 & 2) hidden; English->ZH lines (1 & 3) preserved!
+        assert!(!should_render_line_translation(true, Some(&trad_filter), &mixed.lines[0]));
+        assert!(should_render_line_translation(true, Some(&trad_filter), &mixed.lines[1]));
+        assert!(!should_render_line_translation(true, Some(&trad_filter), &mixed.lines[2]));
+        assert!(should_render_line_translation(true, Some(&trad_filter), &mixed.lines[3]));
+
+        // Manual override ON bypasses `trad_filter` (`None`) so all 4 lines render
+        let mut view = LyricsViewState::default();
+        view.last_track_key = "id:mixed_song".to_string();
+        assert!(!view.is_translation_manually_overridden_on("id:mixed_song"));
+        view.translation_track_override = Some(("id:mixed_song".to_string(), true));
+        assert!(view.is_translation_manually_overridden_on("id:mixed_song"));
+        for line in &mixed.lines {
+            assert!(should_render_line_translation(true, None, line));
+        }
+
+        // `CachedLyricsLayoutKey` invalidates immediately on `lyrics_font_rev`, `auto_hide_trad_zh`,
+        // or `trad_manual_override_on` changes!
+        let base_key = CachedLyricsLayoutKey {
+            track_key: "id:mixed_song".to_string(),
+            content_hash: 42,
+            line_count: 4,
+            max_w_q: 600,
+            font_sz_tenths: 360,
+            show_trans: true,
+            auto_hide_trad_zh: true,
+            trad_manual_override_on: false,
+            latin_letter_spacing: LyricsLatinLetterSpacing::Standard,
+            lyrics_font_rev: 1,
+        };
+        let mut font_bumped = base_key.clone();
+        font_bumped.lyrics_font_rev = 2;
+        assert_ne!(base_key, font_bumped);
+
+        let mut auto_hide_toggled = base_key.clone();
+        auto_hide_toggled.auto_hide_trad_zh = false;
+        assert_ne!(base_key, auto_hide_toggled);
+
+        let mut override_toggled = base_key.clone();
+        override_toggled.trad_manual_override_on = true;
+        assert_ne!(base_key, override_toggled);
     }
 }

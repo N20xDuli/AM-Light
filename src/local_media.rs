@@ -5,7 +5,7 @@ use crate::am_api::{
 };
 use crate::backends::{LocalNasSource, LocalSourceKind, ResolvedAudioStream};
 use crate::listen_together::md5_hex;
-use crate::lyrics::register_local_track_path;
+use crate::lyrics::{register_local_track_path, sync_local_track_paths};
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
@@ -15,29 +15,56 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "alac", "mp4", "ogg", "opus", "wma", "m4b",
 ];
 
+pub const LOCAL_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yrc", "lrc"];
+
+const LYRICS_SUBFOLDER_NAMES: &[&str] = &["lyrics", "lrc", "歌词", "歌詞"];
+const MAX_EMBEDDED_LYRICS_TAG_BYTES: usize = 2 * 1024 * 1024;
+
 const SIDECAR_ARTWORK_NAMES: &[&str] = &[
     "cover.jpg",
     "cover.jpeg",
     "cover.png",
+    "cover.webp",
     "folder.jpg",
     "folder.jpeg",
     "folder.png",
+    "folder.webp",
     "front.jpg",
     "front.jpeg",
     "front.png",
+    "front.webp",
     "album.jpg",
     "album.jpeg",
     "album.png",
+    "album.webp",
+    "artwork.jpg",
+    "artwork.jpeg",
+    "artwork.png",
+    "artwork.webp",
+    "albumart.jpg",
+    "albumart.jpeg",
+    "albumart.png",
+    "albumart.webp",
 ];
+
+const SIDECAR_ARTWORK_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const DISK_INDEX_VERSION: u32 = 2;
+const LOCAL_COVER_CACHE_VERSION: u32 = 1;
+const LOCAL_COVER_CACHE_MAX_ENTRIES: usize = 4_000;
+const LOCAL_COVER_NEGATIVE_TTL_SECS: u64 = 7 * 24 * 3600;
+const LOCAL_COVER_POSITIVE_TTL_SECS: u64 = 180 * 24 * 3600;
+const ONLINE_COVER_MATCH_THRESHOLD: f32 = 0.72;
+const ONLINE_COVER_MATCH_NO_ARTIST_THRESHOLD: f32 = 0.80;
+const ONLINE_COVER_ALBUM_MATCH_THRESHOLD: f32 = 0.80;
 
 const MAX_LOCAL_SCAN_DEPTH: usize = 16;
 const MAX_LOCAL_FILES_PER_SOURCE: usize = 20_000;
@@ -139,6 +166,7 @@ struct TrackRecord {
     folder_id: String,
     folder_name: String,
     folder_kind: String, // "local-folder" or "webdav-folder"
+    album_from_tag: bool,
     local_path: Option<PathBuf>,
     webdav_url: Option<String>,
 }
@@ -187,6 +215,8 @@ struct DiskIndexEntry {
     codec: String,
     audio_traits: Vec<String>,
     artwork_url: Option<String>,
+    #[serde(default)]
+    album_from_tag: bool,
 }
 
 static LOCAL_TRACK_PATHS: Lazy<RwLock<HashMap<String, PathBuf>>> =
@@ -226,17 +256,113 @@ fn local_disk_index_path() -> Option<PathBuf> {
     Some(dir.join("local_library.json"))
 }
 
+#[cfg(test)]
+static TEST_LYRICS_DIR_OVERRIDE: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) fn set_test_lyrics_library_dir_override(dir: Option<PathBuf>) {
+    if let Ok(mut g) = TEST_LYRICS_DIR_OVERRIDE.lock() {
+        *g = dir;
+    }
+}
+
+/// Returns the default AM-Light local lyrics library directory (`%LOCALAPPDATA%\AMLight\lyrics`),
+/// creating it lazily when needed (sandbox-isolated under tests).
+pub fn default_lyrics_library_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(g) = TEST_LYRICS_DIR_OVERRIDE.lock() {
+        if let Some(ref custom) = *g {
+            let _ = fs::create_dir_all(custom);
+            return Some(custom.clone());
+        }
+    }
+    if is_test_sandbox() {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)?;
+    let dir = base.join("AMLight").join("lyrics");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+fn is_lyrics_subfolder_name(name: &str) -> bool {
+    let low = name.trim().to_lowercase();
+    LYRICS_SUBFOLDER_NAMES.iter().any(|&n| n == low)
+}
+
+/// Discovers sibling/child `Lyrics/` / `LRC/` / `歌词/` folders inside enabled `LocalFolder` sources.
+pub fn discover_lyrics_subfolders(sources: &[LocalNasSource]) -> Vec<PathBuf> {
+    const MAX_DISCOVERY_DEPTH: usize = 3;
+    const MAX_DIRS_PER_SOURCE: usize = 512;
+
+    let mut out = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for src in sources {
+        if !src.enabled || src.kind != LocalSourceKind::LocalFolder {
+            continue;
+        }
+        let root = normalize_local_or_smb_path(&src.path_or_url);
+        if !root.is_dir() {
+            continue;
+        }
+        let max_depth = if src.recursive { MAX_DISCOVERY_DEPTH } else { 1 };
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root, 0)];
+        let mut visited = 0usize;
+
+        while let Some((dir, depth)) = stack.pop() {
+            if visited >= MAX_DIRS_PER_SOURCE {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if should_skip_dir_name(name) {
+                    continue;
+                }
+                visited += 1;
+                if is_lyrics_subfolder_name(name) {
+                    let key = canonical_path_key(&path);
+                    if seen_keys.insert(key) {
+                        out.push(path);
+                    }
+                    continue;
+                }
+                if depth + 1 < max_depth && visited < MAX_DIRS_PER_SOURCE {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+    }
+
+    out.sort();
+    out
+}
+
 fn load_disk_index_from_path(path: &Path) -> DiskIndexFile {
     let Ok(text) = fs::read_to_string(path) else {
         return DiskIndexFile {
-            version: 1,
+            version: DISK_INDEX_VERSION,
             entries: HashMap::new(),
         };
     };
     match serde_json::from_str::<DiskIndexFile>(&text) {
-        Ok(idx) if idx.version == 1 => idx,
+        Ok(idx) if idx.version == DISK_INDEX_VERSION => idx,
         _ => DiskIndexFile {
-            version: 1,
+            version: DISK_INDEX_VERSION,
             entries: HashMap::new(),
         },
     }
@@ -500,6 +626,27 @@ fn looks_like_image_bytes(bytes: &[u8]) -> bool {
     false
 }
 
+/// Scans up to `max_scan` bytes for a known image magic header (JPEG/PNG/GIF/WebP/BMP).
+/// Used as a resilient fallback when ID3v2 APIC/PIC taggers write malformed description terminators.
+fn find_embedded_image_start(bytes: &[u8], max_scan: usize) -> Option<usize> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let limit = bytes.len().saturating_sub(16).min(max_scan);
+    for i in 0..=limit {
+        let s = &bytes[i..];
+        if (s[0] == 0xFF && s[1] == 0xD8 && s[2] == 0xFF)
+            || s.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            || s.starts_with(b"GIF87a")
+            || s.starts_with(b"GIF89a")
+            || (&s[0..4] == b"RIFF" && &s[8..12] == b"WEBP")
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 // ============================================================================
 // Pure-Rust Audio Tag, Duration & Artwork Parsers (Zero External Crates)
 // ============================================================================
@@ -709,20 +856,20 @@ fn decode_id3_text(enc: u8, bytes: &[u8]) -> String {
     }
 }
 
-/// Parses an ID3v2.3 or ID3v2.4 tag starting at byte 0 of `data`.
+/// Parses an ID3v2.2, ID3v2.3, or ID3v2.4 tag starting at byte 0 of `data`.
 /// Returns total ID3v2 tag byte length (including 10-byte header) if valid.
 fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Option<usize> {
     if data.len() < 10 || &data[0..3] != b"ID3" {
         return None;
     }
     let ver_major = data[3];
-    if ver_major != 3 && ver_major != 4 {
+    if ver_major != 2 && ver_major != 3 && ver_major != 4 {
         let tag_size = decode_synchsafe_u32([data[6], data[7], data[8], data[9]]) as usize;
         return Some(10 + tag_size);
     }
     let flags = data[5];
     let tag_unsync = (flags & 0x80) != 0;
-    let has_ext_header = (flags & 0x40) != 0;
+    let has_ext_header = ver_major != 2 && (flags & 0x40) != 0;
     let has_footer = ver_major == 4 && (flags & 0x10) != 0;
     let tag_size = decode_synchsafe_u32([data[6], data[7], data[8], data[9]]) as usize;
     let body_total = 10usize.saturating_add(tag_size);
@@ -735,12 +882,143 @@ fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Option<usize> {
 
     let raw_body = &data[10..body_end];
     let owned_body: Vec<u8>;
-    let body: &[u8] = if tag_unsync && ver_major == 3 {
+    let body: &[u8] = if tag_unsync && (ver_major == 2 || ver_major == 3) {
         owned_body = deunsynchronize(raw_body);
         &owned_body
     } else {
         raw_body
     };
+
+    let mut has_front_cover = false;
+    let mut fallback_artist: Option<String> = None;
+
+    // ID3v2.2 uses 6-byte frame headers (3-byte ID + 3-byte big-endian size) and `PIC` frames
+    if ver_major == 2 {
+        let mut pos = 0usize;
+        while pos + 6 <= body.len() {
+            let fid = &body[pos..pos + 3];
+            if fid[0] == 0 {
+                break;
+            }
+            if !fid.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+                break;
+            }
+            let frame_size = ((body[pos + 3] as usize) << 16)
+                | ((body[pos + 4] as usize) << 8)
+                | (body[pos + 5] as usize);
+            pos += 6;
+            if frame_size == 0 {
+                break;
+            }
+            let actual_size = frame_size.min(body.len().saturating_sub(pos));
+            let payload = &body[pos..pos + actual_size];
+            pos += actual_size;
+
+            match fid {
+                b"TT2" | b"TP1" | b"TP2" | b"TAL" | b"TRK" | b"TYE" | b"TLE" => {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let text = decode_id3_text(payload[0], &payload[1..]);
+                    match fid {
+                        b"TT2" => {
+                            if let Some(s) = clean_tag_string(&text) {
+                                meta.title = Some(s);
+                            }
+                        }
+                        b"TP1" => {
+                            if let Some(s) = clean_tag_string(&text) {
+                                meta.artist = Some(s);
+                            }
+                        }
+                        b"TP2" => {
+                            if let Some(s) = clean_tag_string(&text) {
+                                fallback_artist = Some(s);
+                            }
+                        }
+                        b"TAL" => {
+                            if let Some(s) = clean_tag_string(&text) {
+                                meta.album = Some(s);
+                            }
+                        }
+                        b"TRK" => {
+                            if let Some(n) = parse_track_number_str(&text) {
+                                meta.track_number = Some(n);
+                            }
+                        }
+                        b"TYE" => {
+                            if meta.year.is_none() {
+                                meta.year = parse_year_str(&text);
+                            }
+                        }
+                        b"TLE" => {
+                            if meta.duration_sec <= 0.0 {
+                                if let Ok(ms) = text.trim().parse::<f64>() {
+                                    if ms > 0.0 && ms < 86_400_000.0 {
+                                        meta.duration_sec = ms / 1000.0;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                b"PIC" => {
+                    // enc (1) + image_format (3, e.g. "JPG"/"PNG") + pic_type (1) + desc + img
+                    if payload.len() < 7 {
+                        continue;
+                    }
+                    let enc = payload[0];
+                    let pic_type = payload[4];
+                    let desc_slice = &payload[5..];
+                    let img_offset = match enc {
+                        1 | 2 => {
+                            let mut k = 0usize;
+                            let mut found = None;
+                            while k + 1 < desc_slice.len() {
+                                if desc_slice[k] == 0 && desc_slice[k + 1] == 0 {
+                                    found = Some(k + 2);
+                                    break;
+                                }
+                                k += 2;
+                            }
+                            found.or_else(|| find_embedded_image_start(desc_slice, 512))
+                        }
+                        _ => desc_slice
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|off| off + 1)
+                            .or_else(|| find_embedded_image_start(desc_slice, 512)),
+                    };
+                    let Some(mut off) = img_offset else {
+                        continue;
+                    };
+                    if off >= desc_slice.len() {
+                        continue;
+                    }
+                    if !looks_like_image_bytes(&desc_slice[off..]) {
+                        if let Some(fallback_off) = find_embedded_image_start(desc_slice, 512) {
+                            off = fallback_off;
+                        }
+                    }
+                    let img = &desc_slice[off..];
+                    if img.len() <= MAX_EMBEDDED_ART_BYTES && looks_like_image_bytes(img) {
+                        if pic_type == 3 || (!has_front_cover && meta.embedded_artwork.is_none()) {
+                            meta.embedded_artwork = Some(img.to_vec());
+                            if pic_type == 3 {
+                                has_front_cover = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if meta.artist.is_none() {
+            meta.artist = fallback_artist;
+        }
+        return Some(total_size);
+    }
 
     let mut pos = 0usize;
     if has_ext_header && body.len() >= 4 {
@@ -754,9 +1032,6 @@ fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Option<usize> {
             pos = ext_len;
         }
     }
-
-    let mut has_front_cover = false;
-    let mut fallback_artist: Option<String> = None;
 
     while pos + 10 <= body.len() {
         let fid = &body[pos..pos + 4];
@@ -791,6 +1066,11 @@ fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Option<usize> {
 
         let mut payload = &body[pos..pos + frame_size];
         pos += frame_size;
+
+        // Skip compressed/encrypted frames we cannot safely decode raw
+        if (ver_major == 3 && (f1 & 0xC0) != 0) || (ver_major == 4 && (f1 & 0x0C) != 0) {
+            continue;
+        }
 
         let deunsync_buf: Vec<u8>;
         if ver_major == 4 && ((f1 & 0x02) != 0 || tag_unsync) {
@@ -878,20 +1158,26 @@ fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Option<usize> {
                             }
                             k += 2;
                         }
-                        match found {
-                            Some(off) => off,
-                            None => continue,
-                        }
+                        found.or_else(|| find_embedded_image_start(desc_slice, 512))
                     }
-                    _ => match desc_slice.iter().position(|&b| b == 0) {
-                        Some(off) => off + 1,
-                        None => continue,
-                    },
+                    _ => desc_slice
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map(|off| off + 1)
+                        .or_else(|| find_embedded_image_start(desc_slice, 512)),
                 };
-                if img_offset >= desc_slice.len() {
+                let Some(mut off) = img_offset else {
+                    continue;
+                };
+                if off >= desc_slice.len() {
                     continue;
                 }
-                let img = &desc_slice[img_offset..];
+                if !looks_like_image_bytes(&desc_slice[off..]) {
+                    if let Some(fallback_off) = find_embedded_image_start(desc_slice, 512) {
+                        off = fallback_off;
+                    }
+                }
+                let img = &desc_slice[off..];
                 if img.len() <= MAX_EMBEDDED_ART_BYTES && looks_like_image_bytes(img) {
                     if pic_type == 3 || (!has_front_cover && meta.embedded_artwork.is_none()) {
                         meta.embedded_artwork = Some(img.to_vec());
@@ -1172,6 +1458,20 @@ fn parse_mp3_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> ParsedAud
 
 // --- FLAC Parser (STREAMINFO + VORBIS_COMMENT + PICTURE) ---
 
+fn decode_base64_relaxed(raw: &str) -> Option<Vec<u8>> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '\0')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(cleaned.trim_end_matches('=').as_bytes()))
+        .ok()
+}
+
 fn parse_vorbis_comment_block(block: &[u8], meta: &mut ParsedAudioMeta) {
     if block.len() < 8 {
         return;
@@ -1186,6 +1486,7 @@ fn parse_vorbis_comment_block(block: &[u8], meta: &mut ParsedAudioMeta) {
     pos += 4;
 
     let mut album_artist: Option<String> = None;
+    let mut has_front_cover = false;
     for _ in 0..count.min(512) {
         if pos + 4 > block.len() {
             break;
@@ -1197,42 +1498,82 @@ fn parse_vorbis_comment_block(block: &[u8], meta: &mut ParsedAudioMeta) {
         if pos + len > block.len() {
             break;
         }
-        let kv = String::from_utf8_lossy(&block[pos..pos + len]);
+        let entry_bytes = &block[pos..pos + len];
         pos += len;
-        if let Some((k, v)) = kv.split_once('=') {
-            let key = k.trim().to_ascii_uppercase();
-            match key.as_str() {
-                "TITLE" => {
-                    if let Some(s) = clean_tag_string(v) {
-                        meta.title = Some(s);
+        let Some(eq_idx) = entry_bytes.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let key = String::from_utf8_lossy(&entry_bytes[..eq_idx])
+            .trim()
+            .to_ascii_uppercase();
+        let val_bytes = &entry_bytes[eq_idx + 1..];
+        match key.as_str() {
+            "METADATA_BLOCK_PICTURE" => {
+                if !has_front_cover && val_bytes.len() <= (MAX_EMBEDDED_ART_BYTES * 4 / 3) + 4096 {
+                    if let Ok(b64_str) = std::str::from_utf8(val_bytes) {
+                        if let Some(decoded) = decode_base64_relaxed(b64_str) {
+                            if let Some((pic_type, img)) = parse_flac_picture_block(&decoded) {
+                                if pic_type == 3 || meta.embedded_artwork.is_none() {
+                                    meta.embedded_artwork = Some(img);
+                                    if pic_type == 3 {
+                                        has_front_cover = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                "ARTIST" => {
-                    if let Some(s) = clean_tag_string(v) {
-                        meta.artist = Some(s);
+            }
+            "COVERART" => {
+                if meta.embedded_artwork.is_none()
+                    && val_bytes.len() <= (MAX_EMBEDDED_ART_BYTES * 4 / 3) + 4096
+                {
+                    if let Ok(b64_str) = std::str::from_utf8(val_bytes) {
+                        if let Some(decoded) = decode_base64_relaxed(b64_str) {
+                            if decoded.len() <= MAX_EMBEDDED_ART_BYTES
+                                && looks_like_image_bytes(&decoded)
+                            {
+                                meta.embedded_artwork = Some(decoded);
+                            }
+                        }
                     }
                 }
-                "ALBUMARTIST" | "ALBUM ARTIST" => {
-                    if let Some(s) = clean_tag_string(v) {
-                        album_artist = Some(s);
+            }
+            _ => {
+                let v = String::from_utf8_lossy(val_bytes);
+                match key.as_str() {
+                    "TITLE" => {
+                        if let Some(s) = clean_tag_string(&v) {
+                            meta.title = Some(s);
+                        }
                     }
-                }
-                "ALBUM" => {
-                    if let Some(s) = clean_tag_string(v) {
-                        meta.album = Some(s);
+                    "ARTIST" => {
+                        if let Some(s) = clean_tag_string(&v) {
+                            meta.artist = Some(s);
+                        }
                     }
-                }
-                "TRACKNUMBER" | "TRACK" => {
-                    if let Some(n) = parse_track_number_str(v) {
-                        meta.track_number = Some(n);
+                    "ALBUMARTIST" | "ALBUM ARTIST" => {
+                        if let Some(s) = clean_tag_string(&v) {
+                            album_artist = Some(s);
+                        }
                     }
-                }
-                "DATE" | "YEAR" => {
-                    if meta.year.is_none() {
-                        meta.year = parse_year_str(v);
+                    "ALBUM" => {
+                        if let Some(s) = clean_tag_string(&v) {
+                            meta.album = Some(s);
+                        }
                     }
+                    "TRACKNUMBER" | "TRACK" => {
+                        if let Some(n) = parse_track_number_str(&v) {
+                            meta.track_number = Some(n);
+                        }
+                    }
+                    "DATE" | "YEAR" => {
+                        if meta.year.is_none() {
+                            meta.year = parse_year_str(&v);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -1348,8 +1689,8 @@ fn parse_flac_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> ParsedAu
                     push_unique_trait(&mut meta.audio_traits, "hi-res-lossless");
                 }
             }
-            // VORBIS_COMMENT
-            4 if block_len <= 2 * 1024 * 1024 => {
+            // VORBIS_COMMENT (allow up to MAX_TAG_READ_BYTES for base64 METADATA_BLOCK_PICTURE)
+            4 if block_len <= MAX_TAG_READ_BYTES => {
                 let mut block = vec![0u8; block_len];
                 if reader.read_exact(&mut block).is_err() {
                     break;
@@ -1405,24 +1746,40 @@ fn parse_mp4_ilst(data: &[u8], meta: &mut ParsedAudioMeta) {
         // Walk child boxes looking for `data`
         let mut cpos = 0usize;
         while cpos + 8 <= body.len() {
-            let csize = u32::from_be_bytes([
+            let csize32 = u32::from_be_bytes([
                 body[cpos],
                 body[cpos + 1],
                 body[cpos + 2],
                 body[cpos + 3],
             ]) as usize;
             let catom = &body[cpos + 4..cpos + 8];
-            if csize < 8 || cpos + csize > body.len() {
-                break;
-            }
-            if catom == b"data" && csize >= 16 {
-                let type_ind = u32::from_be_bytes([
+            let (chdr_len, csize) = if csize32 == 1 && cpos + 16 <= body.len() {
+                let s64 = u64::from_be_bytes([
                     body[cpos + 8],
                     body[cpos + 9],
                     body[cpos + 10],
                     body[cpos + 11],
+                    body[cpos + 12],
+                    body[cpos + 13],
+                    body[cpos + 14],
+                    body[cpos + 15],
+                ]) as usize;
+                (16usize, s64)
+            } else {
+                (8usize, csize32)
+            };
+            if csize < chdr_len || cpos + csize > body.len() {
+                break;
+            }
+            if catom == b"data" && csize >= chdr_len + 8 {
+                let data_hdr = cpos + chdr_len;
+                let type_ind = u32::from_be_bytes([
+                    body[data_hdr],
+                    body[data_hdr + 1],
+                    body[data_hdr + 2],
+                    body[data_hdr + 3],
                 ]);
-                let payload = &body[cpos + 16..cpos + csize];
+                let payload = &body[data_hdr + 8..cpos + csize];
                 match atom {
                     b"\xA9nam" => {
                         if let Some(s) = clean_tag_string(&String::from_utf8_lossy(payload)) {
@@ -1460,7 +1817,8 @@ fn parse_mp4_ilst(data: &[u8], meta: &mut ParsedAudioMeta) {
                     b"covr" => {
                         if meta.embedded_artwork.is_none()
                             && payload.len() <= MAX_EMBEDDED_ART_BYTES
-                            && (type_ind == 13 || type_ind == 14 || looks_like_image_bytes(payload))
+                            && looks_like_image_bytes(payload)
+                            && matches!(type_ind, 0 | 13 | 14 | 27)
                         {
                             meta.embedded_artwork = Some(payload.to_vec());
                         }
@@ -1834,7 +2192,7 @@ fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> ParsedAud
                     }
                 }
             }
-            b"id3 " | b"ID3 " if csize >= 10 && csize <= MAX_TAG_READ_BYTES as u64 => {
+            b"id3 " | b"ID3 " | b"ID32" if csize >= 10 && csize <= MAX_TAG_READ_BYTES as u64 => {
                 let mut id3_buf = vec![0u8; csize as usize];
                 if reader.read_exact(&mut id3_buf).is_ok() {
                     let _ = parse_id3v2_bytes(&id3_buf, &mut meta);
@@ -1859,7 +2217,7 @@ fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> ParsedAud
     meta
 }
 
-// --- Lightweight Ogg (Vorbis / Opus) Reader ---
+// --- Ogg (Vorbis / Opus) Reader with Multi-Page Comment & Picture Reassembly ---
 
 fn parse_ogg_reader<R: Read + Seek>(reader: &mut R, file_size: u64, ext: &str) -> ParsedAudioMeta {
     let mut meta = ParsedAudioMeta {
@@ -1871,34 +2229,115 @@ fn parse_ogg_reader<R: Read + Seek>(reader: &mut R, file_size: u64, ext: &str) -
         ..Default::default()
     };
 
-    let mut head = vec![0u8; (file_size as usize).min(65_536)];
-    if reader.read(&mut head).unwrap_or(0) < 32 || &head[0..4] != b"OggS" {
-        return meta;
+    // Reassemble logical Ogg packets across OggS pages up to MAX_TAG_READ_BYTES so multi-page
+    // Vorbis/Opus comment packets carrying base64 `METADATA_BLOCK_PICTURE` parse completely.
+    let mut cur_packet: Vec<u8> = Vec::new();
+    let mut packets_seen = 0usize;
+    let mut total_read = 0usize;
+    let mut valid_ogg = false;
+    let mut parsed_comment = false;
+
+    for _ in 0..512 {
+        if total_read >= MAX_TAG_READ_BYTES || packets_seen >= 3 {
+            break;
+        }
+        let mut hdr = [0u8; 27];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if &hdr[0..4] != b"OggS" {
+            break;
+        }
+        valid_ogg = true;
+        let seg_count = hdr[26] as usize;
+        let mut lacing = vec![0u8; seg_count];
+        if reader.read_exact(&mut lacing).is_err() {
+            break;
+        }
+        let page_payload_len: usize = lacing.iter().map(|&b| b as usize).sum();
+        if total_read.saturating_add(page_payload_len) > MAX_TAG_READ_BYTES {
+            break;
+        }
+        let mut page_data = vec![0u8; page_payload_len];
+        if reader.read_exact(&mut page_data).is_err() {
+            break;
+        }
+        total_read += 27 + seg_count + page_payload_len;
+
+        let mut offset = 0usize;
+        for &seg_len_u8 in &lacing {
+            let seg_len = seg_len_u8 as usize;
+            if offset + seg_len > page_data.len() {
+                break;
+            }
+            if cur_packet.len().saturating_add(seg_len) <= MAX_TAG_READ_BYTES {
+                cur_packet.extend_from_slice(&page_data[offset..offset + seg_len]);
+            }
+            offset += seg_len;
+            if seg_len < 255 {
+                packets_seen += 1;
+                if cur_packet.starts_with(b"\x01vorbis") && cur_packet.len() >= 16 {
+                    meta.channels = cur_packet[11] as u32;
+                    meta.sample_rate = u32::from_le_bytes([
+                        cur_packet[12],
+                        cur_packet[13],
+                        cur_packet[14],
+                        cur_packet[15],
+                    ]);
+                } else if cur_packet.starts_with(b"OpusHead") && cur_packet.len() >= 16 {
+                    meta.codec = "Opus".to_string();
+                    meta.channels = cur_packet[9] as u32;
+                    meta.sample_rate = 48_000;
+                } else if cur_packet.starts_with(b"\x03vorbis") {
+                    parse_vorbis_comment_block(&cur_packet[7..], &mut meta);
+                    parsed_comment = true;
+                } else if cur_packet.starts_with(b"OpusTags") {
+                    parse_vorbis_comment_block(&cur_packet[8..], &mut meta);
+                    parsed_comment = true;
+                }
+                cur_packet.clear();
+                if packets_seen >= 3 {
+                    break;
+                }
+            }
+        }
     }
 
-    // Parse Vorbis/Opus identification & comment headers
-    if let Some(pos) = head.windows(7).position(|w| w == b"\x01vorbis") {
-        if pos + 16 <= head.len() {
-            meta.channels = head[pos + 11] as u32;
-            meta.sample_rate = u32::from_le_bytes([
-                head[pos + 12],
-                head[pos + 13],
-                head[pos + 14],
-                head[pos + 15],
-            ]);
+    // Fallback raw header probe when page lacing is non-standard or truncated
+    if (!valid_ogg || !parsed_comment) && reader.seek(SeekFrom::Start(0)).is_ok() {
+        let mut head = vec![0u8; (file_size as usize).min(65_536)];
+        let got = reader.read(&mut head).unwrap_or(0);
+        head.truncate(got);
+        if got >= 32 && &head[0..4] == b"OggS" {
+            if meta.sample_rate == 0 {
+                if let Some(pos) = head.windows(7).position(|w| w == b"\x01vorbis") {
+                    if pos + 16 <= head.len() {
+                        meta.channels = head[pos + 11] as u32;
+                        meta.sample_rate = u32::from_le_bytes([
+                            head[pos + 12],
+                            head[pos + 13],
+                            head[pos + 14],
+                            head[pos + 15],
+                        ]);
+                    }
+                } else if let Some(pos) = head.windows(8).position(|w| w == b"OpusHead") {
+                    if pos + 16 <= head.len() {
+                        meta.codec = "Opus".to_string();
+                        meta.channels = head[pos + 9] as u32;
+                        meta.sample_rate = 48_000;
+                    }
+                }
+            }
+            if !parsed_comment {
+                if let Some(pos) = head.windows(7).position(|w| w == b"\x03vorbis") {
+                    parse_vorbis_comment_block(&head[pos + 7..], &mut meta);
+                } else if let Some(pos) = head.windows(8).position(|w| w == b"OpusTags") {
+                    parse_vorbis_comment_block(&head[pos + 8..], &mut meta);
+                }
+            }
+        } else if !valid_ogg {
+            return meta;
         }
-    } else if let Some(pos) = head.windows(8).position(|w| w == b"OpusHead") {
-        if pos + 16 <= head.len() {
-            meta.codec = "Opus".to_string();
-            meta.channels = head[pos + 9] as u32;
-            meta.sample_rate = 48_000;
-        }
-    }
-
-    if let Some(pos) = head.windows(7).position(|w| w == b"\x03vorbis") {
-        parse_vorbis_comment_block(&head[pos + 7..], &mut meta);
-    } else if let Some(pos) = head.windows(8).position(|w| w == b"OpusTags") {
-        parse_vorbis_comment_block(&head[pos + 8..], &mut meta);
     }
 
     // Estimate exact duration from last OggS page granule position
@@ -2035,7 +2474,7 @@ fn parse_aiff_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> ParsedAu
                     meta.artist = clean_tag_string(&String::from_utf8_lossy(&buf));
                 }
             }
-            b"ID3 " | b"id3 " if csize >= 10 && csize <= MAX_TAG_READ_BYTES as u64 => {
+            b"ID3 " | b"id3 " | b"ID32" if csize >= 10 && csize <= MAX_TAG_READ_BYTES as u64 => {
                 let mut id3_buf = vec![0u8; csize as usize];
                 if reader.read_exact(&mut id3_buf).is_ok() {
                     let _ = parse_id3v2_bytes(&id3_buf, &mut meta);
@@ -2120,15 +2559,13 @@ pub fn read_local_audio_metadata(path: &Path) -> LocalAudioMeta {
     let artist = parsed.artist.or(fn_artist).unwrap_or_default();
     let album = parsed.album.unwrap_or_default();
 
-    let artwork_url = if let Some(ref img_bytes) = parsed.embedded_artwork {
-        let art_key = format!("emb-{}", &md5_hex(img_bytes)[..20]);
-        cache_local_artwork_bytes(&art_key, img_bytes)
-    } else if let Some(parent_dir) = path.parent() {
-        let mut sidecar_cache = HashMap::new();
-        find_and_cache_sidecar_artwork(parent_dir, &mut sidecar_cache)
-    } else {
-        None
-    };
+    let mut dir_cache = HashMap::new();
+    let artwork_url = find_local_artwork_for_path(
+        path,
+        parsed.embedded_artwork.as_deref(),
+        &mut dir_cache,
+    )
+    .or_else(|| lookup_cached_online_cover(&title, &artist, &album));
 
     LocalAudioMeta {
         title,
@@ -2140,24 +2577,992 @@ pub fn read_local_audio_metadata(path: &Path) -> LocalAudioMeta {
     }
 }
 
-fn find_and_cache_sidecar_artwork(
-    folder: &Path,
-    cache: &mut HashMap<String, Option<String>>,
-) -> Option<String> {
-    let key = canonical_path_key(folder);
-    if let Some(cached) = cache.get(&key) {
-        return cached.clone();
+// ============================================================================
+// Pure-Rust Embedded Audio Lyrics Extraction (ID3v2 USLT/SYLT, Vorbis, MP4 ©lyr)
+// ============================================================================
+
+fn clean_embedded_lyrics(raw: &str) -> Option<String> {
+    let normalized = raw
+        .trim_matches('\0')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
-    let mut found: Option<String> = None;
-    for &name in SIDECAR_ARTWORK_NAMES {
-        let candidate = folder.join(name);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && meta.len() >= 16 && meta.len() <= MAX_EMBEDDED_ART_BYTES as u64 {
-                if let Ok(bytes) = fs::read(&candidate) {
+}
+
+fn looks_like_synced_lyrics_text(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.contains("<tt") && trimmed.contains("<p") {
+        return true;
+    }
+    for line in trimmed.lines().take(64) {
+        let l = line.trim();
+        let b = l.as_bytes();
+        if b.len() >= 6 && b[0] == b'[' && b[1].is_ascii_digit() {
+            if let Some(close) = l.find(']') {
+                let inner = &l[1..close];
+                if inner.contains(':') || inner.contains(',') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn decode_id3_utf16_with_endian(bytes: &[u8], default_be: bool) -> (String, bool) {
+    if bytes.len() < 2 {
+        return (String::new(), default_be);
+    }
+    let (is_be, body) = if bytes[0] == 0xFE && bytes[1] == 0xFF {
+        (true, &bytes[2..])
+    } else if bytes[0] == 0xFF && bytes[1] == 0xFE {
+        (false, &bytes[2..])
+    } else {
+        (default_be, bytes)
+    };
+    let mut u16s = Vec::with_capacity(body.len() / 2);
+    for pair in body.chunks_exact(2) {
+        let code = if is_be {
+            u16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], pair[1]])
+        };
+        if code == 0 {
+            break;
+        }
+        u16s.push(code);
+    }
+    (String::from_utf16_lossy(&u16s), is_be)
+}
+
+fn decode_id3_text_ex(enc: u8, bytes: &[u8], default_utf16_be: bool) -> (String, bool) {
+    match enc {
+        0 => {
+            let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+            (slice.iter().map(|&b| b as char).collect(), default_utf16_be)
+        }
+        1 => decode_id3_utf16_with_endian(bytes, default_utf16_be),
+        2 => decode_id3_utf16_with_endian(bytes, true),
+        _ => {
+            let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+            (
+                String::from_utf8_lossy(slice).into_owned(),
+                default_utf16_be,
+            )
+        }
+    }
+}
+
+/// Finds `(content_end, next_start)` for a null-terminated ID3 string in encoding `enc`.
+fn find_id3_null_terminator(enc: u8, bytes: &[u8]) -> Option<(usize, usize)> {
+    match enc {
+        1 | 2 => {
+            let mut k = 0usize;
+            while k + 1 < bytes.len() {
+                if bytes[k] == 0 && bytes[k + 1] == 0 {
+                    return Some((k, k + 2));
+                }
+                k += 2;
+            }
+            None
+        }
+        _ => bytes.iter().position(|&b| b == 0).map(|pos| (pos, pos + 1)),
+    }
+}
+
+fn format_lrc_timestamp(ms: u32) -> String {
+    let mins = ms / 60_000;
+    let secs = (ms / 1000) % 60;
+    let cs = (ms % 1000) / 10;
+    format!("{mins:02}:{secs:02}.{cs:02}")
+}
+
+fn parse_id3_uslt_payload(payload: &[u8]) -> Option<String> {
+    if payload.len() < 5 {
+        return None;
+    }
+    let enc = payload[0];
+    // Bytes 1..4 are 3-byte ISO-639-2 language code; descriptor starts at byte 4.
+    let rest = &payload[4..];
+    let (desc_end, body_start) = find_id3_null_terminator(enc, rest)?;
+    if body_start >= rest.len() {
+        return None;
+    }
+    let mut default_be = enc == 2;
+    if enc == 1 && desc_end >= 2 {
+        if rest[0] == 0xFE && rest[1] == 0xFF {
+            default_be = true;
+        } else if rest[0] == 0xFF && rest[1] == 0xFE {
+            default_be = false;
+        }
+    }
+    let (decoded, _) = decode_id3_text_ex(enc, &rest[body_start..], default_be);
+    clean_embedded_lyrics(&decoded)
+}
+
+fn parse_id3_sylt_payload(payload: &[u8]) -> Option<String> {
+    if payload.len() < 7 {
+        return None;
+    }
+    let enc = payload[0];
+    // Bytes 1..4 = language, byte 4 = timestamp format (2 = milliseconds), byte 5 = content type
+    let ts_fmt = payload[4];
+    let content_type = payload[5];
+    if ts_fmt != 2 || !matches!(content_type, 0 | 1 | 2) {
+        return None;
+    }
+    let rest = &payload[6..];
+    let (desc_end, mut pos) = find_id3_null_terminator(enc, rest)?;
+    let mut cur_be = enc == 2;
+    if enc == 1 && desc_end >= 2 {
+        if rest[0] == 0xFE && rest[1] == 0xFF {
+            cur_be = true;
+        } else if rest[0] == 0xFF && rest[1] == 0xFE {
+            cur_be = false;
+        }
+    }
+
+    let mut entries: Vec<(String, u32)> = Vec::new();
+    while pos < rest.len() {
+        let Some((txt_end, after_null)) = find_id3_null_terminator(enc, &rest[pos..]) else {
+            break;
+        };
+        let ts_start = pos + after_null;
+        if ts_start + 4 > rest.len() {
+            break;
+        }
+        let (chunk, next_be) = decode_id3_text_ex(enc, &rest[pos..pos + txt_end], cur_be);
+        cur_be = next_be;
+        let ms = u32::from_be_bytes([
+            rest[ts_start],
+            rest[ts_start + 1],
+            rest[ts_start + 2],
+            rest[ts_start + 3],
+        ]);
+        entries.push((chunk, ms));
+        pos = ts_start + 4;
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    let has_newlines = entries
+        .iter()
+        .any(|(s, _)| s.contains('\n') || s.contains('\r'));
+    let mut out_lines: Vec<String> = Vec::new();
+
+    if !has_newlines {
+        for (chunk, ms) in entries {
+            let clean = chunk.trim();
+            if !clean.is_empty() {
+                out_lines.push(format!("[{}]{clean}", format_lrc_timestamp(ms)));
+            }
+        }
+    } else {
+        let mut cur_line: Vec<(String, u32)> = Vec::new();
+        let flush_line = |buf: &mut Vec<(String, u32)>, dst: &mut Vec<String>| {
+            if buf.is_empty() {
+                return;
+            }
+            let first_ms = buf[0].1;
+            if buf.len() == 1 {
+                let txt = buf[0].0.trim();
+                if !txt.is_empty() {
+                    dst.push(format!("[{}]{txt}", format_lrc_timestamp(first_ms)));
+                }
+            } else {
+                let mut line = format!("[{}]", format_lrc_timestamp(first_ms));
+                let mut any_text = false;
+                for (part, ms) in buf.iter() {
+                    if !part.is_empty() {
+                        any_text = true;
+                        line.push_str(&format!("<{}>{}", format_lrc_timestamp(*ms), part));
+                    }
+                }
+                if any_text {
+                    dst.push(line);
+                }
+            }
+            buf.clear();
+        };
+
+        for (raw_chunk, ms) in entries {
+            let norm = raw_chunk.replace("\r\n", "\n").replace('\r', "\n");
+            let mut parts = norm.split('\n');
+            if let Some(first_part) = parts.next() {
+                if !first_part.is_empty() {
+                    cur_line.push((first_part.to_string(), ms));
+                }
+            }
+            for next_part in parts {
+                flush_line(&mut cur_line, &mut out_lines);
+                if !next_part.is_empty() {
+                    cur_line.push((next_part.to_string(), ms));
+                }
+            }
+        }
+        flush_line(&mut cur_line, &mut out_lines);
+    }
+
+    if out_lines.is_empty() {
+        None
+    } else {
+        Some(out_lines.join("\n"))
+    }
+}
+
+fn extract_id3v2_lyrics_bytes(data: &[u8]) -> Option<String> {
+    if data.len() < 10 || &data[0..3] != b"ID3" {
+        return None;
+    }
+    let ver_major = data[3];
+    if ver_major != 3 && ver_major != 4 {
+        return None;
+    }
+    let flags = data[5];
+    let tag_unsync = (flags & 0x80) != 0;
+    let has_ext_header = (flags & 0x40) != 0;
+    let tag_size = decode_synchsafe_u32([data[6], data[7], data[8], data[9]]) as usize;
+    let body_end = 10usize
+        .saturating_add(tag_size)
+        .min(data.len())
+        .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
+    if body_end <= 10 {
+        return None;
+    }
+
+    let raw_body = &data[10..body_end];
+    let owned_body: Vec<u8>;
+    let body: &[u8] = if tag_unsync && ver_major == 3 {
+        owned_body = deunsynchronize(raw_body);
+        &owned_body
+    } else {
+        raw_body
+    };
+
+    let mut pos = 0usize;
+    if has_ext_header && body.len() >= 4 {
+        let ext_len = if ver_major == 4 {
+            decode_synchsafe_u32([body[0], body[1], body[2], body[3]]) as usize
+        } else {
+            let sz = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            sz.saturating_add(4)
+        };
+        if ext_len > 0 && ext_len <= body.len() {
+            pos = ext_len;
+        }
+    }
+
+    let mut sylt_best: Option<String> = None;
+    let mut uslt_synced: Option<String> = None;
+    let mut uslt_plain: Option<String> = None;
+
+    while pos + 10 <= body.len() {
+        let fid = &body[pos..pos + 4];
+        if fid[0] == 0 || !fid.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            break;
+        }
+        let sz_bytes = [body[pos + 4], body[pos + 5], body[pos + 6], body[pos + 7]];
+        let f1 = body[pos + 9];
+        let mut frame_size = if ver_major == 4 {
+            let ss = decode_synchsafe_u32(sz_bytes) as usize;
+            let raw_u32 = u32::from_be_bytes(sz_bytes) as usize;
+            if sz_bytes.iter().any(|&b| (b & 0x80) != 0) && pos + 10 + raw_u32 <= body.len() {
+                raw_u32
+            } else {
+                ss
+            }
+        } else {
+            u32::from_be_bytes(sz_bytes) as usize
+        };
+
+        pos += 10;
+        if frame_size == 0 {
+            break;
+        }
+        if pos + frame_size > body.len() {
+            frame_size = body.len().saturating_sub(pos);
+        }
+        let mut payload = &body[pos..pos + frame_size];
+        pos += frame_size;
+
+        if fid != b"USLT" && fid != b"SYLT" {
+            continue;
+        }
+
+        let deunsync_buf: Vec<u8>;
+        if ver_major == 4 && ((f1 & 0x02) != 0 || tag_unsync) {
+            deunsync_buf = deunsynchronize(payload);
+            payload = &deunsync_buf;
+        }
+        if ver_major == 4 && (f1 & 0x01) != 0 && payload.len() >= 4 {
+            payload = &payload[4..];
+        }
+
+        match fid {
+            b"SYLT" => {
+                if sylt_best.is_none() {
+                    if let Some(lrc) = parse_id3_sylt_payload(payload) {
+                        sylt_best = Some(lrc);
+                    }
+                }
+            }
+            b"USLT" => {
+                if let Some(txt) = parse_id3_uslt_payload(payload) {
+                    if looks_like_synced_lyrics_text(&txt) {
+                        if uslt_synced.is_none() {
+                            uslt_synced = Some(txt);
+                        }
+                    } else if uslt_plain.is_none() {
+                        uslt_plain = Some(txt);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    sylt_best.or(uslt_synced).or(uslt_plain)
+}
+
+fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String> {
+    if block.len() < 8 {
+        return None;
+    }
+    let vendor_len = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) as usize;
+    let mut pos = 4usize.saturating_add(vendor_len);
+    if pos + 4 > block.len() {
+        return None;
+    }
+    let count = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]])
+        as usize;
+    pos += 4;
+
+    let mut synced_best: Option<String> = None;
+    let mut lyrics_primary: Option<String> = None;
+    let mut lyrics_unsynced: Option<String> = None;
+
+    for _ in 0..count.min(2048) {
+        if pos + 4 > block.len() {
+            break;
+        }
+        let len =
+            u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]])
+                as usize;
+        pos += 4;
+        if len > MAX_EMBEDDED_LYRICS_TAG_BYTES || pos + len > block.len() {
+            break;
+        }
+        let kv = String::from_utf8_lossy(&block[pos..pos + len]);
+        pos += len;
+        if let Some((k, v)) = kv.split_once('=') {
+            let key = k.trim().to_ascii_uppercase();
+            if matches!(
+                key.as_str(),
+                "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS" | "SYNCEDLYRICS"
+            ) {
+                if let Some(cleaned) = clean_embedded_lyrics(v) {
+                    if looks_like_synced_lyrics_text(&cleaned) {
+                        if synced_best.is_none() {
+                            synced_best = Some(cleaned);
+                        }
+                    } else if key == "LYRICS" || key == "SYNCEDLYRICS" {
+                        if lyrics_primary.is_none() {
+                            lyrics_primary = Some(cleaned);
+                        }
+                    } else if lyrics_unsynced.is_none() {
+                        lyrics_unsynced = Some(cleaned);
+                    }
+                }
+            }
+        }
+    }
+
+    synced_best.or(lyrics_primary).or(lyrics_unsynced)
+}
+
+fn extract_mp3_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
+    let mut head10 = [0u8; 10];
+    if reader.read_exact(&mut head10).is_err() || &head10[0..3] != b"ID3" {
+        return None;
+    }
+    let tag_size = decode_synchsafe_u32([head10[6], head10[7], head10[8], head10[9]]) as usize;
+    let to_read = 10usize
+        .saturating_add(tag_size)
+        .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
+    let mut tag_buf = vec![0u8; to_read];
+    tag_buf[..10].copy_from_slice(&head10);
+    let mut filled = 10usize;
+    while filled < to_read {
+        match reader.read(&mut tag_buf[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    tag_buf.truncate(filled);
+    extract_id3v2_lyrics_bytes(&tag_buf)
+}
+
+fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
+    let mut magic = [0u8; 4];
+    if reader.read_exact(&mut magic).is_err() {
+        return None;
+    }
+
+    let mut id3_fallback: Option<String> = None;
+    if &magic[0..3] == b"ID3" {
+        let mut rest6 = [0u8; 6];
+        if reader.read_exact(&mut rest6).is_ok() {
+            let tag_size = decode_synchsafe_u32([rest6[2], rest6[3], rest6[4], rest6[5]]) as usize;
+            let to_read = 10usize
+                .saturating_add(tag_size)
+                .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
+            let mut buf = vec![0u8; to_read];
+            buf[0..4].copy_from_slice(&magic);
+            buf[4..10].copy_from_slice(&rest6);
+            let _ = reader.read_exact(&mut buf[10..]);
+            id3_fallback = extract_id3v2_lyrics_bytes(&buf);
+            let _ = reader.seek(SeekFrom::Start(10u64.saturating_add(tag_size as u64)));
+            if reader.read_exact(&mut magic).is_err() {
+                return id3_fallback;
+            }
+        }
+    }
+
+    if &magic != b"fLaC" {
+        return id3_fallback;
+    }
+
+    for _ in 0..128 {
+        let mut hdr = [0u8; 4];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+
+        if block_type == 4 && block_len > 0 && block_len <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            let mut block = vec![0u8; block_len];
+            if reader.read_exact(&mut block).is_ok() {
+                if let Some(found) = extract_vorbis_comment_lyrics_block(&block) {
+                    return Some(found);
+                }
+            }
+        } else if reader.seek(SeekFrom::Current(block_len as i64)).is_err() {
+            break;
+        }
+
+        if is_last {
+            break;
+        }
+    }
+
+    id3_fallback
+}
+
+fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_size: u64) -> Option<String> {
+    // Reassemble logical Ogg packets across pages up to MAX_EMBEDDED_LYRICS_TAG_BYTES
+    let mut cur_packet: Vec<u8> = Vec::new();
+    let mut packets_seen = 0usize;
+    let mut total_read = 0usize;
+    let mut valid_ogg = false;
+
+    for _ in 0..128 {
+        if total_read >= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            break;
+        }
+        let mut hdr = [0u8; 27];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if &hdr[0..4] != b"OggS" {
+            break;
+        }
+        valid_ogg = true;
+        let seg_count = hdr[26] as usize;
+        let mut lacing = vec![0u8; seg_count];
+        if reader.read_exact(&mut lacing).is_err() {
+            break;
+        }
+        let page_payload_len: usize = lacing.iter().map(|&b| b as usize).sum();
+        if total_read.saturating_add(page_payload_len) > MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            break;
+        }
+        let mut page_data = vec![0u8; page_payload_len];
+        if reader.read_exact(&mut page_data).is_err() {
+            break;
+        }
+        total_read += 27 + seg_count + page_payload_len;
+
+        let mut offset = 0usize;
+        for &seg_len_u8 in &lacing {
+            let seg_len = seg_len_u8 as usize;
+            if offset + seg_len > page_data.len() {
+                break;
+            }
+            if cur_packet.len().saturating_add(seg_len) <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+                cur_packet.extend_from_slice(&page_data[offset..offset + seg_len]);
+            }
+            offset += seg_len;
+            if seg_len < 255 {
+                packets_seen += 1;
+                if cur_packet.starts_with(b"\x03vorbis") {
+                    if let Some(found) = extract_vorbis_comment_lyrics_block(&cur_packet[7..]) {
+                        return Some(found);
+                    }
+                } else if cur_packet.starts_with(b"OpusTags") {
+                    if let Some(found) = extract_vorbis_comment_lyrics_block(&cur_packet[8..]) {
+                        return Some(found);
+                    }
+                }
+                cur_packet.clear();
+                if packets_seen >= 3 {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if !valid_ogg && reader.seek(SeekFrom::Start(0)).is_ok() {
+        let cap = (file_size as usize).min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
+        let mut buf = vec![0u8; cap];
+        if let Ok(n) = reader.read(&mut buf) {
+            buf.truncate(n);
+            if let Some(pos) = buf.windows(7).position(|w| w == b"\x03vorbis") {
+                return extract_vorbis_comment_lyrics_block(&buf[pos + 7..]);
+            }
+            if let Some(pos) = buf.windows(8).position(|w| w == b"OpusTags") {
+                return extract_vorbis_comment_lyrics_block(&buf[pos + 8..]);
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_mp4_ilst_lyrics(data: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+            as usize;
+        let atom = &data[pos + 4..pos + 8];
+        if size < 8 || pos + size > data.len() {
+            break;
+        }
+        let body = &data[pos + 8..pos + size];
+        pos += size;
+
+        if atom != b"\xA9lyr" {
+            continue;
+        }
+
+        let mut cpos = 0usize;
+        while cpos + 8 <= body.len() {
+            let csize = u32::from_be_bytes([
+                body[cpos],
+                body[cpos + 1],
+                body[cpos + 2],
+                body[cpos + 3],
+            ]) as usize;
+            let catom = &body[cpos + 4..cpos + 8];
+            if csize < 8 || cpos + csize > body.len() {
+                break;
+            }
+            if catom == b"data" && csize >= 16 {
+                let type_ind = u32::from_be_bytes([
+                    body[cpos + 8],
+                    body[cpos + 9],
+                    body[cpos + 10],
+                    body[cpos + 11],
+                ]);
+                let payload = &body[cpos + 16..cpos + csize];
+                let decoded = if type_ind == 2 {
+                    let units: Vec<u16> = payload
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(payload).into_owned()
+                };
+                if let Some(cleaned) = clean_embedded_lyrics(&decoded) {
+                    return Some(cleaned);
+                }
+            }
+            cpos += csize;
+        }
+    }
+    None
+}
+
+fn walk_mp4_boxes_for_lyrics<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 || start + 8 > end {
+        return None;
+    }
+    let mut pos = start;
+    for _ in 0..512 {
+        if pos + 8 > end {
+            break;
+        }
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut hdr = [0u8; 8];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let atom = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (hdr_len, box_size) = if size32 == 1 {
+            if pos + 16 > end {
+                break;
+            }
+            let mut ext = [0u8; 8];
+            if reader.read_exact(&mut ext).is_err() {
+                break;
+            }
+            (16u64, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            (8u64, end.saturating_sub(pos))
+        } else {
+            (8u64, size32)
+        };
+        if box_size < hdr_len || pos.saturating_add(box_size) > end {
+            break;
+        }
+        let body_start = pos + hdr_len;
+        let box_end = pos + box_size;
+        pos = box_end;
+
+        match &atom {
+            b"moov" | b"udta" => {
+                if let Some(found) = walk_mp4_boxes_for_lyrics(reader, body_start, box_end, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            b"meta" => {
+                // Standard MP4 `meta` FullBox has 4 bytes version/flags; tolerate non-standard encoders omitting them.
+                let body_len = box_end.saturating_sub(body_start);
+                if body_len >= 12 {
+                    let mut peek = [0u8; 12];
+                    let skip4_looks_valid = reader.seek(SeekFrom::Start(body_start)).is_ok()
+                        && reader.read_exact(&mut peek).is_ok()
+                        && peek[8..12]
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || *b == b' ');
+                    if skip4_looks_valid {
+                        if let Some(found) =
+                            walk_mp4_boxes_for_lyrics(reader, body_start + 4, box_end, depth + 1)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                if let Some(found) =
+                    walk_mp4_boxes_for_lyrics(reader, body_start, box_end, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            b"ilst" => {
+                let ilst_len = box_end.saturating_sub(body_start) as usize;
+                if ilst_len > 0 && ilst_len <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+                    let mut ilst = vec![0u8; ilst_len];
+                    if reader.seek(SeekFrom::Start(body_start)).is_ok()
+                        && reader.read_exact(&mut ilst).is_ok()
+                    {
+                        if let Some(found) = parse_mp4_ilst_lyrics(&ilst) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_wav_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_size: u64) -> Option<String> {
+    let mut riff = [0u8; 12];
+    if reader.read_exact(&mut riff).is_err() || &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12u64;
+    for _ in 0..256 {
+        if pos + 8 > file_size {
+            break;
+        }
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut chdr = [0u8; 8];
+        if reader.read_exact(&mut chdr).is_err() {
+            break;
+        }
+        let cid = [chdr[0], chdr[1], chdr[2], chdr[3]];
+        let csize = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+        let data_pos = pos + 8;
+        let padded = csize.saturating_add(csize & 1);
+        pos = data_pos.saturating_add(padded);
+
+        if (&cid == b"id3 " || &cid == b"ID3 ")
+            && csize >= 10
+            && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
+        {
+            let mut id3_buf = vec![0u8; csize as usize];
+            if reader.read_exact(&mut id3_buf).is_ok() {
+                if let Some(found) = extract_id3v2_lyrics_bytes(&id3_buf) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_aiff_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_size: u64) -> Option<String> {
+    let mut form = [0u8; 12];
+    if reader.read_exact(&mut form).is_err()
+        || &form[0..4] != b"FORM"
+        || (&form[8..12] != b"AIFF" && &form[8..12] != b"AIFC")
+    {
+        return None;
+    }
+    let mut pos = 12u64;
+    for _ in 0..256 {
+        if pos + 8 > file_size {
+            break;
+        }
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut chdr = [0u8; 8];
+        if reader.read_exact(&mut chdr).is_err() {
+            break;
+        }
+        let cid = [chdr[0], chdr[1], chdr[2], chdr[3]];
+        let csize = u32::from_be_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+        let data_pos = pos + 8;
+        let padded = csize.saturating_add(csize & 1);
+        pos = data_pos.saturating_add(padded);
+
+        if (&cid == b"ID3 " || &cid == b"id3 ")
+            && csize >= 10
+            && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
+        {
+            let mut id3_buf = vec![0u8; csize as usize];
+            if reader.read_exact(&mut id3_buf).is_ok() {
+                if let Some(found) = extract_id3v2_lyrics_bytes(&id3_buf) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_embedded_lyrics_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    ext: &str,
+    file_size: u64,
+) -> Option<String> {
+    if file_size == 0 {
+        return None;
+    }
+    match ext {
+        "mp3" | "aac" => extract_mp3_embedded_lyrics(reader),
+        "flac" => extract_flac_embedded_lyrics(reader),
+        "m4a" | "mp4" | "alac" | "m4b" => walk_mp4_boxes_for_lyrics(reader, 0, file_size, 0),
+        "wav" => extract_wav_embedded_lyrics(reader, file_size),
+        "aif" | "aiff" => extract_aiff_embedded_lyrics(reader, file_size),
+        "ogg" | "opus" => extract_ogg_embedded_lyrics(reader, file_size),
+        _ => {
+            let mut magic = [0u8; 12];
+            let n = reader.read(&mut magic).unwrap_or(0);
+            let _ = reader.seek(SeekFrom::Start(0));
+            if n >= 4 && &magic[..4] == b"fLaC" {
+                extract_flac_embedded_lyrics(reader)
+            } else if n >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+                extract_wav_embedded_lyrics(reader, file_size)
+            } else if n >= 12
+                && &magic[..4] == b"FORM"
+                && (&magic[8..12] == b"AIFF" || &magic[8..12] == b"AIFC")
+            {
+                extract_aiff_embedded_lyrics(reader, file_size)
+            } else if n >= 8 && &magic[4..8] == b"ftyp" {
+                walk_mp4_boxes_for_lyrics(reader, 0, file_size, 0)
+            } else if n >= 3 && &magic[..3] == b"ID3" {
+                extract_mp3_embedded_lyrics(reader)
+            } else if n >= 4 && &magic[..4] == b"OggS" {
+                extract_ogg_embedded_lyrics(reader, file_size)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Pure-Rust embedded audio lyrics extractor supporting:
+/// - ID3v2 `USLT` (UTF-8 / UTF-16 BOM / UTF-16BE / Latin-1) and `SYLT` (converted to `[mm:ss.xx]` LRC) in MP3/WAV/AIFF/FLAC,
+/// - FLAC & Ogg Vorbis Comment `LYRICS` / `UNSYNCEDLYRICS`,
+/// - MP4 / M4A / ALAC `©lyr` atom inside `moov/udta/meta/ilst`.
+/// Strictly bounded to `2 MiB` tag reads so corrupted files can never OOM.
+pub fn extract_embedded_lyrics(path: &Path) -> Option<String> {
+    let file_size = fs::metadata(path).ok()?.len();
+    if file_size == 0 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let ext = path_ext_lower(path);
+    extract_embedded_lyrics_from_reader(&mut file, &ext, file_size)
+}
+
+#[derive(Clone, Debug)]
+struct DirImageCandidate {
+    rank: usize,
+    file_name: String,
+    path: PathBuf,
+    file_size: u64,
+}
+
+/// Per-directory image inventory built ONCE per directory from a single `read_dir` pass
+/// (or directly from the scanner's own `read_dir` entries with ZERO extra `stat()` syscalls!).
+#[derive(Clone, Debug, Default)]
+struct DirImageInventory {
+    /// Lowercased stem -> candidate images sorted by `SIDECAR_ARTWORK_EXTS` priority (`jpg < jpeg < png < webp`).
+    by_stem: HashMap<String, Vec<DirImageCandidate>>,
+    /// Folder-cover candidates matching `SIDECAR_ARTWORK_NAMES`, sorted by priority.
+    folder_covers: Vec<DirImageCandidate>,
+    /// Lazily resolved folder cover (`Some(Some(url))` / `Some(None)` once checked).
+    resolved_folder_cover: Option<Option<String>>,
+    /// Lazily resolved stem covers keyed by lowercased stem.
+    resolved_stem_covers: HashMap<String, Option<String>>,
+}
+
+impl DirImageInventory {
+    #[inline]
+    fn image_ext_rank(ext_lower: &str) -> Option<usize> {
+        SIDECAR_ARTWORK_EXTS.iter().position(|&e| e == ext_lower)
+    }
+
+    #[inline]
+    fn folder_cover_rank(file_name_lower: &str) -> Option<usize> {
+        SIDECAR_ARTWORK_NAMES
+            .iter()
+            .position(|&name| name == file_name_lower)
+    }
+
+    fn ingest_file(&mut self, path: &Path, file_size: u64) {
+        if !(16..=MAX_EMBEDDED_ART_BYTES as u64).contains(&file_size) {
+            return;
+        }
+        let ext_lower = path_ext_lower(path);
+        let Some(ext_rank) = Self::image_ext_rank(&ext_lower) else {
+            return;
+        };
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let file_name_lower = file_name.to_ascii_lowercase();
+        if let Some(folder_rank) = Self::folder_cover_rank(&file_name_lower) {
+            self.folder_covers.push(DirImageCandidate {
+                rank: folder_rank,
+                file_name: file_name_lower.clone(),
+                path: path.to_path_buf(),
+                file_size,
+            });
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let stem_lower = stem.to_ascii_lowercase();
+            if !stem_lower.is_empty() {
+                self.by_stem
+                    .entry(stem_lower)
+                    .or_default()
+                    .push(DirImageCandidate {
+                        rank: ext_rank,
+                        file_name: file_name_lower,
+                        path: path.to_path_buf(),
+                        file_size,
+                    });
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.folder_covers.sort_by_key(|c| c.rank);
+        for list in self.by_stem.values_mut() {
+            if list.len() > 1 {
+                list.sort_by_key(|c| c.rank);
+            }
+        }
+    }
+
+    fn from_dir_entries(entries: &[(PathBuf, fs::Metadata)]) -> Self {
+        let mut inv = Self::default();
+        for (path, meta) in entries {
+            if meta.is_file() {
+                inv.ingest_file(path, meta.len());
+            }
+        }
+        inv.finalize();
+        inv
+    }
+
+    fn from_folder_read_dir(folder: &Path) -> Self {
+        let mut inv = Self::default();
+        let Ok(rd) = fs::read_dir(folder) else {
+            return inv;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            // Quick extension filter before inspecting metadata so non-image files do zero extra work
+            let ext_lower = path_ext_lower(&path);
+            if Self::image_ext_rank(&ext_lower).is_none() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                inv.ingest_file(&path, meta.len());
+            }
+        }
+        inv.finalize();
+        inv
+    }
+
+    fn resolve_stem_cover(&mut self, parent_key: &str, stem_lower: &str) -> Option<String> {
+        if !self.by_stem.contains_key(stem_lower) {
+            return None;
+        }
+        if let Some(cached) = self.resolved_stem_covers.get(stem_lower) {
+            return cached.clone();
+        }
+        let mut found = None;
+        if let Some(candidates) = self.by_stem.get(stem_lower) {
+            for cand in candidates {
+                if let Ok(bytes) = fs::read(&cand.path) {
                     if looks_like_image_bytes(&bytes) {
                         let art_key = format!(
-                            "dir-{}",
-                            &md5_hex(format!("{key}|{name}|{}", meta.len()).as_bytes())[..20]
+                            "stem-{}",
+                            &md5_hex(
+                                format!("{parent_key}|{}|{}", cand.file_name, cand.file_size)
+                                    .as_bytes()
+                            )[..20]
                         );
                         if let Some(url) = cache_local_artwork_bytes(&art_key, &bytes) {
                             found = Some(url);
@@ -2167,20 +3572,132 @@ fn find_and_cache_sidecar_artwork(
                 }
             }
         }
+        self.resolved_stem_covers
+            .insert(stem_lower.to_string(), found.clone());
+        found
     }
-    cache.insert(key, found.clone());
-    found
+
+    fn resolve_folder_cover(&mut self, parent_key: &str) -> Option<String> {
+        if let Some(ref cached) = self.resolved_folder_cover {
+            return cached.clone();
+        }
+        let mut found = None;
+        for cand in &self.folder_covers {
+            if let Ok(bytes) = fs::read(&cand.path) {
+                if looks_like_image_bytes(&bytes) {
+                    let art_key = format!(
+                        "dir-{}",
+                        &md5_hex(
+                            format!("{parent_key}|{}|{}", cand.file_name, cand.file_size)
+                                .as_bytes()
+                        )[..20]
+                    );
+                    if let Some(url) = cache_local_artwork_bytes(&art_key, &bytes) {
+                        found = Some(url);
+                        break;
+                    }
+                }
+            }
+        }
+        self.resolved_folder_cover = Some(found.clone());
+        found
+    }
+}
+
+fn get_or_load_dir_inventory<'a>(
+    folder: &Path,
+    dir_cache: &'a mut HashMap<String, DirImageInventory>,
+) -> (String, &'a mut DirImageInventory) {
+    let key = canonical_path_key(folder);
+    let inv = dir_cache
+        .entry(key.clone())
+        .or_insert_with(|| DirImageInventory::from_folder_read_dir(folder));
+    (key, inv)
+}
+
+fn is_disc_subfolder_name(name: &str) -> bool {
+    let compact: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .collect();
+    for prefix in ["cd", "disc", "disk"] {
+        if let Some(rest) = compact.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves local artwork in strict priority order using O(1) per-directory cached image
+/// inventories (ZERO per-track `stat()` probes during cold library scan):
+/// 1. Embedded audio tag artwork (`APIC`/`PIC`/`PICTURE`/`METADATA_BLOCK_PICTURE`/`covr`)
+/// 2. Track-stem sidecar image (`<song_stem>.jpg/.jpeg/.png/.webp`)
+/// 3. Folder sidecar cover (`cover/folder/front/album/artwork/albumart.*`), plus 1-level parent
+///    folder sidecar for multi-disc subfolders (`CD1`, `Disc 2`, etc.)
+fn find_local_artwork_for_path(
+    audio_path: &Path,
+    embedded: Option<&[u8]>,
+    dir_cache: &mut HashMap<String, DirImageInventory>,
+) -> Option<String> {
+    if let Some(img_bytes) = embedded {
+        let art_key = format!("emb-{}", &md5_hex(img_bytes)[..20]);
+        if let Some(url) = cache_local_artwork_bytes(&art_key, img_bytes) {
+            return Some(url);
+        }
+    }
+    let parent_dir = audio_path.parent()?;
+    let stem_lower = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.trim().is_empty());
+
+    {
+        let (parent_key, inv) = get_or_load_dir_inventory(parent_dir, dir_cache);
+        if let Some(ref sl) = stem_lower {
+            if let Some(stem_url) = inv.resolve_stem_cover(&parent_key, sl) {
+                return Some(stem_url);
+            }
+        }
+        if let Some(dir_url) = inv.resolve_folder_cover(&parent_key) {
+            return Some(dir_url);
+        }
+    }
+
+    if parent_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(is_disc_subfolder_name)
+    {
+        if let Some(grand_parent) = parent_dir.parent() {
+            let (gp_key, gp_inv) = get_or_load_dir_inventory(grand_parent, dir_cache);
+            return gp_inv.resolve_folder_cover(&gp_key);
+        }
+    }
+    None
 }
 
 fn build_local_track_record(
     path: &Path,
+    prefetched_meta: Option<&fs::Metadata>,
     source_id: &str,
     source_kind: LocalSourceKind,
     disk_index: Option<&mut DiskIndexFile>,
-    sidecar_cache: &mut HashMap<String, Option<String>>,
+    dir_cache: &mut HashMap<String, DirImageInventory>,
     index_dirty: &mut bool,
 ) -> Option<TrackRecord> {
-    let meta_fs = fs::metadata(path).ok()?;
+    let owned_meta;
+    let meta_fs = match prefetched_meta {
+        Some(m) => m,
+        None => {
+            owned_meta = fs::metadata(path).ok()?;
+            &owned_meta
+        }
+    };
     if !meta_fs.is_file() {
         return None;
     }
@@ -2190,7 +3707,7 @@ fn build_local_track_record(
     }
 
     let file_size = meta_fs.len();
-    let mtime_secs = mtime_secs_from_meta(&meta_fs);
+    let mtime_secs = mtime_secs_from_meta(meta_fs);
     let canon_key = canonical_path_key(path);
     let track_id = make_local_track_id(path);
     let parent_dir = path.parent().unwrap_or_else(|| Path::new(""));
@@ -2211,7 +3728,7 @@ fn build_local_track_record(
 
     let entry = if let Some(mut hit) = cached_hit {
         if hit.artwork_url.is_none() {
-            hit.artwork_url = find_and_cache_sidecar_artwork(parent_dir, sidecar_cache);
+            hit.artwork_url = find_local_artwork_for_path(path, None, dir_cache);
         }
         hit
     } else {
@@ -2227,6 +3744,7 @@ fn build_local_track_record(
             .artist
             .or(fn_artist)
             .unwrap_or_else(|| "未知艺人".to_string());
+        let album_from_tag = parsed.album.is_some();
         let album = parsed.album.unwrap_or_else(|| {
             if folder_name.is_empty() || folder_name.ends_with(':') {
                 "未知专辑".to_string()
@@ -2241,12 +3759,11 @@ fn build_local_track_record(
             parsed.codec
         };
 
-        let artwork_url = if let Some(ref img_bytes) = parsed.embedded_artwork {
-            let art_key = format!("emb-{}", &md5_hex(img_bytes)[..20]);
-            cache_local_artwork_bytes(&art_key, img_bytes)
-        } else {
-            find_and_cache_sidecar_artwork(parent_dir, sidecar_cache)
-        };
+        let artwork_url = find_local_artwork_for_path(
+            path,
+            parsed.embedded_artwork.as_deref(),
+            dir_cache,
+        );
 
         let new_entry = DiskIndexEntry {
             file_size,
@@ -2263,6 +3780,7 @@ fn build_local_track_record(
             codec,
             audio_traits: parsed.audio_traits,
             artwork_url,
+            album_from_tag,
         };
         if let Some(idx) = disk_index {
             idx.entries.insert(canon_key, new_entry.clone());
@@ -2273,6 +3791,10 @@ fn build_local_track_record(
 
     register_local_path_and_lyrics(&track_id, path);
 
+    let effective_artwork = entry
+        .artwork_url
+        .or_else(|| lookup_cached_online_cover(&entry.title, &entry.artist, &entry.album));
+
     let track = AgentTrackInput {
         id: track_id,
         catalog_id: None,
@@ -2281,7 +3803,7 @@ fn build_local_track_record(
         artist_name: entry.artist,
         album_name: entry.album,
         duration_sec: entry.duration_sec,
-        artwork_url: entry.artwork_url,
+        artwork_url: effective_artwork,
         audio_traits: entry.audio_traits,
     };
 
@@ -2303,6 +3825,7 @@ fn build_local_track_record(
             folder_name
         },
         folder_kind: "local-folder".to_string(),
+        album_from_tag: entry.album_from_tag,
         local_path: Some(path.to_path_buf()),
         webdav_url: None,
     };
@@ -2311,22 +3834,24 @@ fn build_local_track_record(
 }
 
 pub fn tracks_from_local_file_paths(paths: &[PathBuf]) -> Vec<AgentTrackInput> {
-    let mut sidecar_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
     let mut dummy_dirty = false;
-    let mut out = Vec::with_capacity(paths.len());
+    let mut records = Vec::with_capacity(paths.len());
     for p in paths {
         if let Some(rec) = build_local_track_record(
             p,
+            None,
             "direct-files",
             LocalSourceKind::LocalFolder,
             None,
-            &mut sidecar_cache,
+            &mut dir_cache,
             &mut dummy_dirty,
         ) {
-            out.push(rec.track);
+            records.push(rec);
         }
     }
-    out
+    inherit_album_sibling_artwork(&mut records);
+    records.into_iter().map(|r| r.track).collect()
 }
 
 fn should_skip_dir_name(name: &str) -> bool {
@@ -2345,11 +3870,12 @@ fn parse_m3u_playlist(
     source_id: &str,
     source_kind: LocalSourceKind,
     track_lookup: &HashMap<String, AgentTrackInput>,
+    extra_records: &mut Vec<TrackRecord>,
 ) -> Option<PlaylistRecord> {
     let text = fs::read_to_string(m3u_path).ok()?;
     let base_dir = m3u_path.parent().unwrap_or_else(|| Path::new(""));
     let mut tracks = Vec::new();
-    let mut sidecar_cache = HashMap::new();
+    let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
     let mut dummy_dirty = false;
 
     for raw_line in text.lines() {
@@ -2368,16 +3894,20 @@ fn parse_m3u_playlist(
         let key = canonical_path_key(&candidate);
         if let Some(tr) = track_lookup.get(&key) {
             tracks.push(tr.clone());
-        } else if candidate.is_file() {
-            if let Some(rec) = build_local_track_record(
-                &candidate,
-                source_id,
-                source_kind,
-                None,
-                &mut sidecar_cache,
-                &mut dummy_dirty,
-            ) {
-                tracks.push(rec.track);
+        } else if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() {
+                if let Some(rec) = build_local_track_record(
+                    &candidate,
+                    Some(&meta),
+                    source_id,
+                    source_kind,
+                    None,
+                    &mut dir_cache,
+                    &mut dummy_dirty,
+                ) {
+                    tracks.push(rec.track.clone());
+                    extra_records.push(rec);
+                }
             }
         }
     }
@@ -2411,40 +3941,59 @@ fn parse_m3u_playlist(
     })
 }
 
-fn scan_local_and_smb_sources_blocking(
+fn canonical_key_is_under_root(canon_key: &str, root_key: &str) -> bool {
+    if canon_key == root_key {
+        return true;
+    }
+    if root_key.ends_with('\\') {
+        canon_key.starts_with(root_key)
+    } else {
+        canon_key.len() > root_key.len()
+            && canon_key.starts_with(root_key)
+            && canon_key.as_bytes()[root_key.len()] == b'\\'
+    }
+}
+
+fn scan_local_and_smb_sources_with_index(
     sources: Vec<LocalNasSource>,
-) -> (Vec<TrackRecord>, Vec<PlaylistRecord>, Vec<String>) {
-    let index_path = local_disk_index_path();
+    index_path: Option<PathBuf>,
+) -> (Vec<TrackRecord>, Vec<PlaylistRecord>, Vec<String>, Vec<TrackRecord>) {
     let mut disk_index = index_path
         .as_deref()
         .map(load_disk_index_from_path)
         .unwrap_or(DiskIndexFile {
-            version: 1,
+            version: DISK_INDEX_VERSION,
             entries: HashMap::new(),
         });
     let mut index_dirty = false;
-    let mut sidecar_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
     let mut records: Vec<TrackRecord> = Vec::new();
     let mut m3u_files: Vec<(PathBuf, String, LocalSourceKind)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
+    let mut unreachable_root_keys: Vec<String> = Vec::new();
 
     for src in sources {
         let root = normalize_local_or_smb_path(&src.path_or_url);
-        if !root.exists() {
+        let Ok(root_meta) = fs::metadata(&root) else {
             warnings.push(format!("{} 无法访问", source_display_name(&src)));
+            unreachable_root_keys.push(canonical_path_key(&root));
             continue;
-        }
-        if root.is_file() {
-            if let Some(rec) = build_local_track_record(
-                &root,
-                &src.id,
-                src.kind,
-                Some(&mut disk_index),
-                &mut sidecar_cache,
-                &mut index_dirty,
-            ) {
-                records.push(rec);
+        };
+        if root_meta.is_file() {
+            let key = canonical_path_key(&root);
+            if seen_files.insert(key) {
+                if let Some(rec) = build_local_track_record(
+                    &root,
+                    Some(&root_meta),
+                    &src.id,
+                    src.kind,
+                    Some(&mut disk_index),
+                    &mut dir_cache,
+                    &mut index_dirty,
+                ) {
+                    records.push(rec);
+                }
             }
             continue;
         }
@@ -2457,16 +4006,30 @@ fn scan_local_and_smb_sources_blocking(
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            entries.sort();
+            // Collect entries & reuse Windows FindNextFileW metadata with ZERO extra per-file stat() calls
+            let mut entries: Vec<(PathBuf, fs::Metadata)> = Vec::new();
+            for dirent in rd.flatten() {
+                let path = dirent.path();
+                let meta_res = match dirent.file_type() {
+                    Ok(ft) if ft.is_symlink() => fs::metadata(&path),
+                    _ => dirent.metadata().or_else(|_| fs::metadata(&path)),
+                };
+                if let Ok(meta) = meta_res {
+                    entries.push((path, meta));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for entry_path in entries {
+            // Pre-populate per-directory image inventory ONCE from this read_dir pass -> ZERO sidecar stat() probes!
+            let dir_key = canonical_path_key(&dir);
+            dir_cache
+                .entry(dir_key)
+                .or_insert_with(|| DirImageInventory::from_dir_entries(&entries));
+
+            for (entry_path, meta) in entries {
                 if count_for_src >= MAX_LOCAL_FILES_PER_SOURCE {
                     break;
                 }
-                let Ok(meta) = fs::metadata(&entry_path) else {
-                    continue;
-                };
                 if meta.is_dir() {
                     if depth < max_depth {
                         let skip = entry_path
@@ -2497,10 +4060,11 @@ fn scan_local_and_smb_sources_blocking(
                 }
                 if let Some(rec) = build_local_track_record(
                     &entry_path,
+                    Some(&meta),
                     &src.id,
                     src.kind,
                     Some(&mut disk_index),
-                    &mut sidecar_cache,
+                    &mut dir_cache,
                     &mut index_dirty,
                 ) {
                     records.push(rec);
@@ -2518,10 +4082,34 @@ fn scan_local_and_smb_sources_blocking(
     }
 
     let mut playlists = Vec::new();
+    let mut m3u_extra_records = Vec::new();
     for (m3u_path, sid, skind) in m3u_files {
-        if let Some(pl) = parse_m3u_playlist(&m3u_path, &sid, skind, &path_to_track) {
+        if let Some(pl) = parse_m3u_playlist(
+            &m3u_path,
+            &sid,
+            skind,
+            &path_to_track,
+            &mut m3u_extra_records,
+        ) {
             playlists.push(pl);
         }
+    }
+    for extra in &m3u_extra_records {
+        if let Some(ref p) = extra.local_path {
+            seen_files.insert(canonical_path_key(p));
+        }
+    }
+
+    // Prune deleted / renamed / removed-source entries from persisted DiskIndexFile (`local_library.json`)
+    let before_entries = disk_index.entries.len();
+    disk_index.entries.retain(|canon_key, _| {
+        seen_files.contains(canon_key)
+            || unreachable_root_keys
+                .iter()
+                .any(|rk| canonical_key_is_under_root(canon_key, rk))
+    });
+    if disk_index.entries.len() != before_entries {
+        index_dirty = true;
     }
 
     if index_dirty {
@@ -2530,7 +4118,60 @@ fn scan_local_and_smb_sources_blocking(
         }
     }
 
-    (records, playlists, warnings)
+    (records, playlists, warnings, m3u_extra_records)
+}
+
+fn scan_local_and_smb_sources_blocking(
+    sources: Vec<LocalNasSource>,
+) -> (Vec<TrackRecord>, Vec<PlaylistRecord>, Vec<String>, Vec<TrackRecord>) {
+    scan_local_and_smb_sources_with_index(sources, local_disk_index_path())
+}
+
+fn prune_stale_runtime_caches(
+    active_records: &[TrackRecord],
+    m3u_extra_records: &[TrackRecord],
+    active_source_ids: &HashSet<String>,
+) {
+    let mut active_ids: HashSet<String> =
+        HashSet::with_capacity(active_records.len() + m3u_extra_records.len());
+    let mut valid_local_paths: HashMap<String, PathBuf> = HashMap::new();
+
+    for rec in active_records.iter().chain(m3u_extra_records.iter()) {
+        active_ids.insert(rec.track.id.clone());
+        if let Some(ref p) = rec.local_path {
+            valid_local_paths.insert(rec.track.id.clone(), p.clone());
+        }
+    }
+
+    if let Ok(mut guard) = TRACK_RECORDS_BY_ID.write() {
+        for rec in active_records.iter().chain(m3u_extra_records.iter()) {
+            guard.insert(rec.track.id.clone(), rec.clone());
+        }
+        guard.retain(|id, rec| {
+            if active_ids.contains(id) {
+                return true;
+            }
+            if rec.source_kind == LocalSourceKind::Subsonic
+                && active_source_ids.contains(&rec.source_id)
+            {
+                return true;
+            }
+            if rec.source_id == "direct-files"
+                && rec.local_path.as_ref().is_some_and(|p| p.exists())
+            {
+                if let Some(ref p) = rec.local_path {
+                    valid_local_paths.insert(id.clone(), p.clone());
+                }
+                return true;
+            }
+            false
+        });
+    }
+
+    if let Ok(mut guard) = LOCAL_TRACK_PATHS.write() {
+        *guard = valid_local_paths.clone();
+    }
+    sync_local_track_paths(&valid_local_paths);
 }
 
 // ============================================================================
@@ -3028,6 +4669,7 @@ async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<TrackRecord>,
                 folder_id: folder_id.clone(),
                 folder_name: folder_name.clone(),
                 folder_kind: "webdav-folder".to_string(),
+                album_from_tag: false,
                 local_path: None,
                 webdav_url: Some(item_url.to_string()),
             };
@@ -3259,6 +4901,7 @@ fn parse_subsonic_song(source: &LocalNasSource, v: &Value) -> Option<AgentTrackI
         folder_id: String::new(),
         folder_name: source_display_name(source),
         folder_kind: "subsonic-album".to_string(),
+        album_from_tag: true,
         local_path: None,
         webdav_url: None,
     };
@@ -3516,11 +5159,46 @@ fn build_snapshot(
     sources: &[LocalNasSource],
     fingerprint: String,
     mut records: Vec<TrackRecord>,
-    local_playlists: Vec<PlaylistRecord>,
+    mut local_playlists: Vec<PlaylistRecord>,
     subsonic_per_source: Vec<(String, SubsonicSourceData)>,
     warnings: Vec<String>,
 ) -> CachedSnapshot {
     let enabled_sources: Vec<&LocalNasSource> = sources.iter().filter(|s| s.enabled).collect();
+
+    // Propagate covers to coverless album siblings before building albums/artists/folders/songs
+    inherit_album_sibling_artwork(&mut records);
+
+    // Sync any newly inherited covers into M3U playlist tracks & card covers as well
+    if !local_playlists.is_empty() {
+        let art_by_id: HashMap<&str, &str> = records
+            .iter()
+            .filter_map(|r| {
+                r.track
+                    .artwork_url
+                    .as_deref()
+                    .map(|u| (r.track.id.as_str(), u))
+            })
+            .collect();
+        for pl in &mut local_playlists {
+            for tr in &mut pl.tracks {
+                if tr.artwork_url.is_none() {
+                    if let Some(&u) = art_by_id.get(tr.id.as_str()) {
+                        tr.artwork_url = Some(u.to_string());
+                    }
+                }
+            }
+            if pl.card.artwork_url.is_none() {
+                pl.card.artwork_url = pl.tracks.iter().find_map(|t| t.artwork_url.clone());
+            }
+            if let Some(ref mut ti) = pl.card.track_input {
+                if ti.artwork_url.is_none() {
+                    if let Some(&u) = art_by_id.get(ti.id.as_str()) {
+                        ti.artwork_url = Some(u.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     // Sort records: newest modified first, then album & track number
     records.sort_by(|a, b| {
@@ -3923,6 +5601,11 @@ async fn ensure_snapshot(
 
     let enabled: Vec<LocalNasSource> = sources.iter().filter(|s| s.enabled).cloned().collect();
     if enabled.is_empty() {
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = scan_local_and_smb_sources_blocking(Vec::new());
+        })
+        .await;
+        prune_stale_runtime_caches(&[], &[], &HashSet::new());
         let snap = build_snapshot(sources, fp, Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if let Ok(mut guard) = LAST_SNAPSHOT.write() {
             *guard = Some(snap.clone());
@@ -3947,11 +5630,7 @@ async fn ensure_snapshot(
         .collect();
 
     let local_task = tokio::task::spawn_blocking(move || {
-        if local_sources.is_empty() {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else {
-            scan_local_and_smb_sources_blocking(local_sources)
-        }
+        scan_local_and_smb_sources_blocking(local_sources)
     });
 
     let webdav_fut = async {
@@ -3981,11 +5660,14 @@ async fn ensure_snapshot(
     let (local_join, (mut webdav_recs, mut webdav_warns), (subsonic_data, mut sub_warns)) =
         tokio::join!(local_task, webdav_fut, subsonic_fut);
 
-    let (mut all_recs, local_playlists, mut warnings) =
+    let (mut all_recs, local_playlists, mut warnings, m3u_extra_recs) =
         local_join.map_err(|e| format!("本地扫描任务异常: {e}"))?;
     all_recs.append(&mut webdav_recs);
     warnings.append(&mut webdav_warns);
     warnings.append(&mut sub_warns);
+
+    let active_source_ids: HashSet<String> = enabled.iter().map(|s| s.id.clone()).collect();
+    prune_stale_runtime_caches(&all_recs, &m3u_extra_recs, &active_source_ids);
 
     let snap = build_snapshot(
         sources,
@@ -4772,6 +6454,658 @@ pub async fn test_source_connection(source: &LocalNasSource) -> Result<String, S
     }
 }
 
+// ============================================================================
+// Real-Time Native Win32 Directory Watcher (Zero External Crates)
+// ============================================================================
+
+/// Coalesced filesystem change notification emitted by [`start_or_update_watcher`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchEvent {
+    pub audio_changed: bool,
+    pub lyrics_changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct WatchSpec {
+    canonical_key: String,
+    path: PathBuf,
+    recursive: bool,
+    watch_audio: bool,
+    watch_lyrics: bool,
+}
+
+fn is_lyrics_extension(ext: &str) -> bool {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    LOCAL_LYRICS_EXTENSIONS.iter().any(|&e| e == lower)
+}
+
+fn build_watch_specs(sources: &[LocalNasSource], lyrics_dirs: &[String]) -> Vec<WatchSpec> {
+    let mut by_key: HashMap<String, WatchSpec> = HashMap::new();
+
+    let mut upsert = |path: PathBuf, recursive: bool, watch_audio: bool, watch_lyrics: bool| {
+        if !path.is_dir() {
+            return;
+        }
+        let key = canonical_path_key(&path);
+        if key.is_empty() {
+            return;
+        }
+        by_key
+            .entry(key.clone())
+            .and_modify(|s| {
+                s.recursive |= recursive;
+                s.watch_audio |= watch_audio;
+                s.watch_lyrics |= watch_lyrics;
+            })
+            .or_insert(WatchSpec {
+                canonical_key: key,
+                path,
+                recursive,
+                watch_audio,
+                watch_lyrics,
+            });
+    };
+
+    for src in sources {
+        if !src.enabled || src.kind != LocalSourceKind::LocalFolder {
+            continue;
+        }
+        let root = normalize_local_or_smb_path(&src.path_or_url);
+        upsert(root, src.recursive, true, true);
+    }
+
+    for sub in discover_lyrics_subfolders(sources) {
+        upsert(sub, true, false, true);
+    }
+
+    if let Some(default_dir) = default_lyrics_library_dir() {
+        upsert(default_dir, true, false, true);
+    }
+
+    for raw in lyrics_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir = normalize_local_or_smb_path(trimmed);
+        upsert(dir, true, false, true);
+    }
+
+    let mut specs: Vec<WatchSpec> = by_key.into_values().collect();
+    specs.sort();
+
+    // Drop child specs strictly covered by an ancestor recursive spec with equal-or-broader masks
+    let all_copy = specs.clone();
+    specs.retain(|child| {
+        !all_copy.iter().any(|parent| {
+            parent.canonical_key != child.canonical_key
+                && parent.recursive
+                && (!child.watch_audio || parent.watch_audio)
+                && (!child.watch_lyrics || parent.watch_lyrics)
+                && canonical_key_is_under_root(&child.canonical_key, &parent.canonical_key)
+        })
+    });
+    specs
+}
+
+fn classify_watch_relative_path(
+    spec: &WatchSpec,
+    is_dir_remove_or_rename_action: bool,
+    rel_name: &str,
+    audio_hit: &mut bool,
+    lyrics_hit: &mut bool,
+) {
+    let clean = rel_name.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let rel_path = Path::new(clean);
+    let ext = path_ext_lower(rel_path);
+    if is_audio_extension(&ext) || ext == "m3u" || ext == "m3u8" {
+        if spec.watch_audio {
+            *audio_hit = true;
+        }
+    } else if is_lyrics_extension(&ext) {
+        if spec.watch_lyrics {
+            *lyrics_hit = true;
+        }
+    } else if ext.is_empty()
+        && (is_dir_remove_or_rename_action || spec.path.join(rel_path).is_dir())
+    {
+        // Directory deleted / renamed (may contain audio or lyric files)
+        if spec.watch_audio {
+            *audio_hit = true;
+        }
+        if spec.watch_lyrics {
+            *lyrics_hit = true;
+        }
+    }
+}
+
+const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(400);
+const WATCH_DEBOUNCE_MAX_BURST: Duration = Duration::from_millis(2000);
+
+#[derive(Default)]
+struct DebounceInner {
+    pending: WatchEvent,
+    deadline: Option<Instant>,
+    first_event_at: Option<Instant>,
+    stop: bool,
+}
+
+struct DebounceHub {
+    state: Mutex<DebounceInner>,
+    cv: Condvar,
+}
+
+impl DebounceHub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(DebounceInner::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn record(&self, audio: bool, lyrics: bool) {
+        if !audio && !lyrics {
+            return;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stop {
+            return;
+        }
+        g.pending.audio_changed |= audio;
+        g.pending.lyrics_changed |= lyrics;
+        let now = Instant::now();
+        let first = *g.first_event_at.get_or_insert(now);
+        let max_dl = first + WATCH_DEBOUNCE_MAX_BURST;
+        g.deadline = Some((now + WATCH_DEBOUNCE_WINDOW).min(max_dl));
+        self.cv.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.stop = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_watcher {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::thread::JoinHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME,
+        FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::{
+        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    };
+
+    // Compile-time guarantee matching Win32 `FILE_NOTIFY_INFORMATION` header layout (NextEntryOffset + Action + FileNameLength)
+    const _: () = assert!(std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
+
+    #[derive(Clone, Copy)]
+    struct SendHandle(HANDLE);
+    unsafe impl Send for SendHandle {}
+    unsafe impl Sync for SendHandle {}
+
+    pub struct LocalLibraryWatcher {
+        cancel_event: SendHandle,
+        debounce: Arc<DebounceHub>,
+        workers: Vec<JoinHandle<()>>,
+        dispatcher: Option<JoinHandle<()>>,
+    }
+
+    fn open_watch_dir_handle(path: &Path) -> Option<SendHandle> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        }
+        .ok()?;
+        if handle.is_invalid() {
+            return None;
+        }
+        Some(SendHandle(handle))
+    }
+
+    fn run_dir_watch_loop(
+        spec: WatchSpec,
+        dir_handle: SendHandle,
+        cancel_event: SendHandle,
+        debounce: Arc<DebounceHub>,
+        ready: Arc<(Mutex<usize>, Condvar)>,
+    ) {
+        let signal_ready = || {
+            let (lock, cv) = &*ready;
+            if let Ok(mut cnt) = lock.lock() {
+                *cnt += 1;
+                cv.notify_all();
+            }
+        };
+
+        let dir_event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => {
+                signal_ready();
+                unsafe {
+                    let _ = CloseHandle(dir_handle.0);
+                }
+                return;
+            }
+        };
+
+        let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SIZE;
+
+        // 64 KiB DWORD-aligned notification buffer + heap-pinned OVERLAPPED
+        let mut buf: Vec<u32> = vec![0u32; 16 * 1024];
+        let mut overlapped = Box::new(OVERLAPPED::default());
+        let mut armed_once = false;
+
+        loop {
+            unsafe {
+                let _ = ResetEvent(dir_event);
+            }
+            *overlapped = OVERLAPPED {
+                hEvent: dir_event,
+                ..Default::default()
+            };
+
+            let read_res = unsafe {
+                ReadDirectoryChangesW(
+                    dir_handle.0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    (buf.len() * 4) as u32,
+                    spec.recursive,
+                    notify_filter,
+                    None,
+                    Some(overlapped.as_mut()),
+                    None,
+                )
+            };
+
+            if !armed_once {
+                armed_once = true;
+                signal_ready();
+            }
+
+            if let Err(err) = read_res {
+                if err.code() != ERROR_IO_PENDING.to_hresult() {
+                    break;
+                }
+            }
+
+            let wait_handles = [cancel_event.0, dir_event];
+            let wait_res = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+
+            if wait_res == WAIT_OBJECT_0 {
+                // Cancel pending overlapped I/O and wait for kernel completion BEFORE dropping `buf`/`overlapped`!
+                let mut dummy_bytes = 0u32;
+                unsafe {
+                    let _ = CancelIoEx(dir_handle.0, Some(overlapped.as_ref() as *const OVERLAPPED));
+                    let _ = GetOverlappedResult(
+                        dir_handle.0,
+                        overlapped.as_ref(),
+                        &mut dummy_bytes,
+                        true,
+                    );
+                }
+                break;
+            }
+
+            if wait_res != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                let mut dummy_bytes = 0u32;
+                unsafe {
+                    let _ = CancelIoEx(dir_handle.0, Some(overlapped.as_ref() as *const OVERLAPPED));
+                    let _ = GetOverlappedResult(
+                        dir_handle.0,
+                        overlapped.as_ref(),
+                        &mut dummy_bytes,
+                        true,
+                    );
+                }
+                break;
+            }
+
+            let mut transferred = 0u32;
+            let ov_res = unsafe {
+                GetOverlappedResult(dir_handle.0, overlapped.as_ref(), &mut transferred, false)
+            };
+            match ov_res {
+                Ok(()) => {
+                    if transferred == 0 {
+                        // Kernel notification buffer overflowed: conservatively report change for watched kinds
+                        debounce.record(spec.watch_audio, spec.watch_lyrics);
+                    } else {
+                        let byte_len = (transferred as usize).min(buf.len() * 4);
+                        let byte_buf: &[u8] = unsafe {
+                            std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len)
+                        };
+                        let mut audio_hit = false;
+                        let mut lyrics_hit = false;
+                        let mut offset = 0usize;
+
+                        while offset + 12 <= byte_buf.len() {
+                            let next_offset = u32::from_le_bytes([
+                                byte_buf[offset],
+                                byte_buf[offset + 1],
+                                byte_buf[offset + 2],
+                                byte_buf[offset + 3],
+                            ]) as usize;
+                            let action = u32::from_le_bytes([
+                                byte_buf[offset + 4],
+                                byte_buf[offset + 5],
+                                byte_buf[offset + 6],
+                                byte_buf[offset + 7],
+                            ]);
+                            let name_bytes = u32::from_le_bytes([
+                                byte_buf[offset + 8],
+                                byte_buf[offset + 9],
+                                byte_buf[offset + 10],
+                                byte_buf[offset + 11],
+                            ]) as usize;
+                            let name_start = offset + 12;
+                            let name_end = name_start.saturating_add(name_bytes).min(byte_buf.len());
+                            let wide_units: Vec<u16> = byte_buf[name_start..name_end]
+                                .chunks_exact(2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            let rel_name = String::from_utf16_lossy(&wide_units);
+                            let is_dir_rm_or_ren = action == FILE_ACTION_REMOVED.0
+                                || action == FILE_ACTION_RENAMED_OLD_NAME.0
+                                || action == FILE_ACTION_RENAMED_NEW_NAME.0;
+                            classify_watch_relative_path(
+                                &spec,
+                                is_dir_rm_or_ren,
+                                &rel_name,
+                                &mut audio_hit,
+                                &mut lyrics_hit,
+                            );
+
+                            if next_offset == 0 {
+                                break;
+                            }
+                            let Some(next_pos) = offset.checked_add(next_offset) else {
+                                break;
+                            };
+                            if next_pos <= offset || next_pos >= byte_buf.len() {
+                                break;
+                            }
+                            offset = next_pos;
+                        }
+
+                        if audio_hit || lyrics_hit {
+                            debounce.record(audio_hit, lyrics_hit);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if err.code() == ERROR_OPERATION_ABORTED.to_hresult() {
+                        break;
+                    }
+                    // Directory removed or handle invalidated — exit loop cleanly
+                    break;
+                }
+            }
+        }
+
+        unsafe {
+            let _ = CloseHandle(dir_event);
+            let _ = CloseHandle(dir_handle.0);
+        }
+    }
+
+    impl LocalLibraryWatcher {
+        pub fn start(
+            specs: Vec<WatchSpec>,
+            on_change: Arc<dyn Fn(WatchEvent) + Send + Sync>,
+        ) -> Option<Self> {
+            let mut opened: Vec<(WatchSpec, SendHandle)> = Vec::with_capacity(specs.len());
+            for spec in specs {
+                if let Some(handle) = open_watch_dir_handle(&spec.path) {
+                    opened.push((spec, handle));
+                }
+            }
+            if opened.is_empty() {
+                return None;
+            }
+
+            let cancel_raw = match unsafe { CreateEventW(None, true, false, None) } {
+                Ok(h) if !h.is_invalid() => h,
+                _ => {
+                    for (_, h) in opened {
+                        unsafe {
+                            let _ = CloseHandle(h.0);
+                        }
+                    }
+                    return None;
+                }
+            };
+            let cancel_event = SendHandle(cancel_raw);
+            let debounce = DebounceHub::new();
+
+            let disp_hub = Arc::clone(&debounce);
+            let disp_cb = Arc::clone(&on_change);
+            let dispatcher = std::thread::Builder::new()
+                .name("amlight-watch-debounce".to_string())
+                .spawn(move || {
+                    let mut g = disp_hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if g.stop {
+                            break;
+                        }
+                        if let Some(dl) = g.deadline {
+                            let now = Instant::now();
+                            if now >= dl {
+                                let ev = std::mem::take(&mut g.pending);
+                                g.deadline = None;
+                                g.first_event_at = None;
+                                drop(g);
+                                if ev.audio_changed || ev.lyrics_changed {
+                                    (disp_cb)(ev);
+                                }
+                                g = disp_hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                            } else {
+                                let (ng, _) = disp_hub
+                                    .cv
+                                    .wait_timeout(g, dl.saturating_duration_since(now))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                g = ng;
+                            }
+                        } else {
+                            g = disp_hub.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                })
+                .ok();
+
+            let expected_workers = opened.len();
+            let ready = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let mut workers = Vec::with_capacity(expected_workers);
+
+            for (idx, (spec, handle)) in opened.into_iter().enumerate() {
+                let hub = Arc::clone(&debounce);
+                let rdy = Arc::clone(&ready);
+                let spawn_res = std::thread::Builder::new()
+                    .name(format!("amlight-dir-watch-{idx}"))
+                    .spawn(move || {
+                        run_dir_watch_loop(spec, handle, cancel_event, hub, rdy);
+                    });
+                match spawn_res {
+                    Ok(jh) => workers.push(jh),
+                    Err(_) => {
+                        unsafe {
+                            let _ = CloseHandle(handle.0);
+                        }
+                        let (lock, cv) = &*ready;
+                        if let Ok(mut cnt) = lock.lock() {
+                            *cnt += 1;
+                            cv.notify_all();
+                        }
+                    }
+                }
+            }
+
+            // Wait briefly (up to 150ms) for all worker threads to issue their initial ReadDirectoryChangesW
+            {
+                let (lock, cv) = &*ready;
+                let deadline = Instant::now() + Duration::from_millis(150);
+                let mut cnt = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *cnt < expected_workers {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (nc, _) = cv
+                        .wait_timeout(cnt, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    cnt = nc;
+                }
+            }
+
+            if workers.is_empty() {
+                debounce.stop();
+                if let Some(d) = dispatcher {
+                    let _ = d.join();
+                }
+                unsafe {
+                    let _ = CloseHandle(cancel_event.0);
+                }
+                return None;
+            }
+
+            Some(Self {
+                cancel_event,
+                debounce,
+                workers,
+                dispatcher,
+            })
+        }
+
+        pub fn stop(mut self) {
+            unsafe {
+                let _ = SetEvent(self.cancel_event.0);
+            }
+            self.debounce.stop();
+            for jh in self.workers.drain(..) {
+                let _ = jh.join();
+            }
+            if let Some(disp) = self.dispatcher.take() {
+                let _ = disp.join();
+            }
+            unsafe {
+                let _ = CloseHandle(self.cancel_event.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_watcher {
+    use super::*;
+
+    pub struct LocalLibraryWatcher;
+
+    impl LocalLibraryWatcher {
+        pub fn start(
+            _specs: Vec<WatchSpec>,
+            _on_change: Arc<dyn Fn(WatchEvent) + Send + Sync>,
+        ) -> Option<Self> {
+            None
+        }
+
+        pub fn stop(self) {}
+    }
+}
+
+use win_watcher::LocalLibraryWatcher;
+
+#[derive(Default)]
+struct WatcherManagerState {
+    specs: Vec<WatchSpec>,
+    active: Option<LocalLibraryWatcher>,
+}
+
+static WATCHER_MANAGER: Lazy<Mutex<WatcherManagerState>> =
+    Lazy::new(|| Mutex::new(WatcherManagerState::default()));
+static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Starts or updates the native real-time directory watcher covering all enabled `LocalFolder`
+/// music sources, configured lyrics directories, default `%LOCALAPPDATA%\AMLight\lyrics`, and
+/// discovered sibling `Lyrics/` / `LRC/` / `歌词/` folders.
+///
+/// - No-op if the normalized watch specs are unchanged and the watcher is already running.
+/// - Cleanly cancels and joins old watcher threads before spawning updated watchers.
+pub fn start_or_update_watcher(
+    sources: &[LocalNasSource],
+    lyrics_dirs: &[String],
+    on_change: Arc<dyn Fn(WatchEvent) + Send + Sync>,
+) {
+    let new_specs = build_watch_specs(sources, lyrics_dirs);
+    let mut mgr = WATCHER_MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+
+    if mgr.specs == new_specs && (mgr.active.is_some() || new_specs.is_empty()) {
+        return;
+    }
+
+    if let Some(old) = mgr.active.take() {
+        WATCHER_ACTIVE.store(false, Ordering::Release);
+        old.stop();
+    }
+
+    if new_specs.is_empty() {
+        mgr.specs.clear();
+        WATCHER_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+
+    let started = LocalLibraryWatcher::start(new_specs.clone(), on_change);
+    let is_active = started.is_some();
+    mgr.specs = new_specs;
+    mgr.active = started;
+    WATCHER_ACTIVE.store(is_active, Ordering::Release);
+}
+
+/// Stops all active native directory watcher threads and releases OS handles cleanly.
+pub fn stop_watcher() {
+    let mut mgr = WATCHER_MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.specs.clear();
+    WATCHER_ACTIVE.store(false, Ordering::Release);
+    if let Some(old) = mgr.active.take() {
+        old.stop();
+    }
+}
+
+/// Returns `true` while at least one native real-time directory watcher thread is active.
+pub fn is_watcher_active() -> bool {
+    WATCHER_ACTIVE.load(Ordering::Acquire)
+}
+
 // Pure byte-slice wrappers for unit tests
 #[cfg(test)]
 fn parse_flac_bytes(bytes: &[u8]) -> ParsedAudioMeta {
@@ -4783,6 +7117,1434 @@ fn parse_flac_bytes(bytes: &[u8]) -> ParsedAudioMeta {
 fn parse_wav_bytes(bytes: &[u8]) -> ParsedAudioMeta {
     let mut cur = std::io::Cursor::new(bytes);
     parse_wav_reader(&mut cur, bytes.len() as u64)
+}
+
+// ============================================================================
+// Album-Sibling Inheritance & Automatic Online Cover Matching + Disk Cache
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LocalCoverCacheEntry {
+    /// `Some(https_url)` on confident match; `None` on negative hit (suppressed until TTL).
+    url: Option<String>,
+    /// Matched provider tag (`"itunes"`, `"netease"`, `"qq"`), empty for negative hit.
+    #[serde(default)]
+    source: String,
+    /// Unix seconds when this entry was recorded.
+    updated_at: u64,
+    /// Unix seconds when this entry was last read/written (for bounded eviction).
+    #[serde(default)]
+    last_used_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LocalCoverCacheFile {
+    version: u32,
+    entries: HashMap<String, LocalCoverCacheEntry>,
+}
+
+#[derive(Default)]
+struct LocalCoverCacheState {
+    loaded: bool,
+    loaded_path: Option<PathBuf>,
+    file: LocalCoverCacheFile,
+}
+
+static LOCAL_COVER_CACHE: Lazy<Mutex<LocalCoverCacheState>> =
+    Lazy::new(|| Mutex::new(LocalCoverCacheState::default()));
+
+static LOCAL_COVER_INFLIGHT: Lazy<Mutex<HashSet<String>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+
+static LOCAL_COVER_CACHE_LOADED_FAST: AtomicBool = AtomicBool::new(false);
+static LOCAL_COVER_CACHE_HAS_POSITIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static TEST_COVER_CACHE_PATH_OVERRIDE: Lazy<Mutex<Option<PathBuf>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) fn set_test_cover_cache_path_override(path: Option<PathBuf>) {
+    if let Ok(mut g) = TEST_COVER_CACHE_PATH_OVERRIDE.lock() {
+        *g = path;
+    }
+    LOCAL_COVER_CACHE_LOADED_FAST.store(false, Ordering::Release);
+    LOCAL_COVER_CACHE_HAS_POSITIVE.store(false, Ordering::Release);
+    if let Ok(mut st) = LOCAL_COVER_CACHE.lock() {
+        st.loaded = false;
+        st.loaded_path = None;
+        st.file = LocalCoverCacheFile {
+            version: LOCAL_COVER_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn local_cover_cache_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(g) = TEST_COVER_CACHE_PATH_OVERRIDE.lock() {
+        if let Some(ref custom) = *g {
+            return Some(custom.clone());
+        }
+    }
+    if is_test_sandbox() {
+        return None;
+    }
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)?;
+    let dir = base.join("AM-Light");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("local_cover_cache.json"))
+}
+
+fn load_cover_cache_file_from_path(path: &Path) -> LocalCoverCacheFile {
+    let Ok(text) = fs::read_to_string(path) else {
+        return LocalCoverCacheFile {
+            version: LOCAL_COVER_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    match serde_json::from_str::<LocalCoverCacheFile>(&text) {
+        Ok(cf) if cf.version == LOCAL_COVER_CACHE_VERSION => cf,
+        _ => LocalCoverCacheFile {
+            version: LOCAL_COVER_CACHE_VERSION,
+            entries: HashMap::new(),
+        },
+    }
+}
+
+fn save_cover_cache_file_to_path(path: &Path, cache: &LocalCoverCacheFile) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string(cache)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let seq = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "local_cover_cache.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    fs::write(&tmp, json.as_bytes())?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            let res = fs::rename(&tmp, path);
+            if res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            res
+        }
+    }
+}
+
+fn prune_cover_cache_entries(cache: &mut LocalCoverCacheFile, now_secs: u64, max_entries: usize) {
+    // 1. Evict expired negative hits and expired positive hits first
+    cache.entries.retain(|_, e| {
+        let ttl = if e.url.is_some() {
+            LOCAL_COVER_POSITIVE_TTL_SECS
+        } else {
+            LOCAL_COVER_NEGATIVE_TTL_SECS
+        };
+        now_secs.saturating_sub(e.updated_at) <= ttl
+    });
+
+    // 2. Enforce bounded capacity by dropping negative hits first, then oldest `last_used_at`
+    if cache.entries.len() <= max_entries {
+        return;
+    }
+    let mut order: Vec<(String, bool, u64)> = cache
+        .entries
+        .iter()
+        .map(|(k, v)| (k.clone(), v.url.is_some(), v.last_used_at.max(v.updated_at)))
+        .collect();
+    // Sort evictable entries first: negative hits before positive hits, oldest before newest
+    order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    let to_drop = cache.entries.len().saturating_sub(max_entries);
+    for (k, _, _) in order.into_iter().take(to_drop) {
+        cache.entries.remove(&k);
+    }
+}
+
+fn ensure_cover_cache_loaded(state: &mut LocalCoverCacheState) {
+    let target = local_cover_cache_path();
+    if state.loaded && state.loaded_path == target {
+        return;
+    }
+    state.file = target
+        .as_deref()
+        .map(load_cover_cache_file_from_path)
+        .unwrap_or_else(|| LocalCoverCacheFile {
+            version: LOCAL_COVER_CACHE_VERSION,
+            entries: HashMap::new(),
+        });
+    let has_pos = state.file.entries.values().any(|e| e.url.is_some());
+    LOCAL_COVER_CACHE_HAS_POSITIVE.store(has_pos, Ordering::Release);
+    LOCAL_COVER_CACHE_LOADED_FAST.store(true, Ordering::Release);
+    state.loaded = true;
+    state.loaded_path = target;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CoverCacheLookup {
+    Hit(String),
+    NegativeFresh,
+    Miss,
+}
+
+fn cover_cache_get_at(key: &str, now_secs: u64) -> CoverCacheLookup {
+    let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
+        return CoverCacheLookup::Miss;
+    };
+    ensure_cover_cache_loaded(&mut state);
+    let Some(entry) = state.file.entries.get_mut(key) else {
+        return CoverCacheLookup::Miss;
+    };
+    let age = now_secs.saturating_sub(entry.updated_at);
+    match &entry.url {
+        Some(url) if age <= LOCAL_COVER_POSITIVE_TTL_SECS && is_valid_online_cover_url(url) => {
+            entry.last_used_at = now_secs;
+            CoverCacheLookup::Hit(url.clone())
+        }
+        None if age <= LOCAL_COVER_NEGATIVE_TTL_SECS => {
+            entry.last_used_at = now_secs;
+            CoverCacheLookup::NegativeFresh
+        }
+        _ => {
+            state.file.entries.remove(key);
+            CoverCacheLookup::Miss
+        }
+    }
+}
+
+fn cover_cache_put_at(key: String, url: Option<String>, source: &str, now_secs: u64) {
+    let snapshot_to_save = {
+        let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
+            return;
+        };
+        ensure_cover_cache_loaded(&mut state);
+        state.file.version = LOCAL_COVER_CACHE_VERSION;
+        if url.is_some() {
+            LOCAL_COVER_CACHE_HAS_POSITIVE.store(true, Ordering::Release);
+        }
+        state.file.entries.insert(
+            key,
+            LocalCoverCacheEntry {
+                url,
+                source: source.to_string(),
+                updated_at: now_secs,
+                last_used_at: now_secs,
+            },
+        );
+        prune_cover_cache_entries(&mut state.file, now_secs, LOCAL_COVER_CACHE_MAX_ENTRIES);
+        state
+            .loaded_path
+            .clone()
+            .map(|p| (p, state.file.clone()))
+    };
+    if let Some((path, file)) = snapshot_to_save {
+        let _ = save_cover_cache_file_to_path(&path, &file);
+    }
+}
+
+fn is_generic_album_name(album: &str) -> bool {
+    let norm = album.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "未知专辑"
+            | "unknown album"
+            | "unknown"
+            | "music"
+            | "songs"
+            | "song"
+            | "downloads"
+            | "download"
+            | "desktop"
+            | "audio"
+            | "tracks"
+            | "singles"
+            | "single"
+            | "misc"
+            | "other"
+            | "default"
+            | "本地音乐"
+            | "音乐"
+            | "歌曲"
+            | "下载"
+            | "默认"
+            | "根目录"
+    )
+}
+
+fn is_unknown_artist_name(artist: &str) -> bool {
+    let norm = artist.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "未知艺人"
+            | "未知歌手"
+            | "unknown artist"
+            | "unknown"
+            | "various artists"
+            | "various"
+            | "va"
+            | "v.a."
+            | "群星"
+            | "合辑"
+    )
+}
+
+fn normalize_cover_match_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32((ch as u32) - 0xFEE0).unwrap_or(ch),
+            '【' => '[',
+            '】' => ']',
+            '’' | '‘' => '\'',
+            '“' | '”' => '"',
+            '–' | '—' => '-',
+            other => other,
+        };
+        if mapped.is_alphanumeric() {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Propagates covers from tracks that have artwork to coverless sibling tracks in the same album.
+/// Safely avoids cross-contaminating unrelated loose singles in generic folders (`Music`/`Downloads`).
+fn inherit_album_sibling_artwork(records: &mut [TrackRecord]) -> usize {
+    let mut by_album_artist: HashMap<(String, String), String> = HashMap::new();
+    let mut by_tagged_album: HashMap<String, String> = HashMap::new();
+    let mut by_folder_album: HashMap<(String, String), String> = HashMap::new();
+
+    for rec in records.iter() {
+        let Some(ref art) = rec.track.artwork_url else {
+            continue;
+        };
+        let alb_raw = rec.track.album_name.trim();
+        if is_generic_album_name(alb_raw) {
+            continue;
+        }
+        let alb_norm = normalize_cover_match_token(alb_raw);
+        if alb_norm.is_empty() {
+            continue;
+        }
+        let art_raw = rec.track.artist_name.trim();
+        if !is_unknown_artist_name(art_raw) {
+            let art_norm = normalize_cover_match_token(art_raw);
+            if !art_norm.is_empty() {
+                by_album_artist
+                    .entry((alb_norm.clone(), art_norm))
+                    .or_insert_with(|| art.clone());
+            }
+        }
+        if rec.album_from_tag {
+            by_tagged_album
+                .entry(alb_norm.clone())
+                .or_insert_with(|| art.clone());
+        }
+        if !rec.folder_id.is_empty() && (rec.album_from_tag || !is_unknown_artist_name(art_raw)) {
+            by_folder_album
+                .entry((rec.folder_id.clone(), alb_norm))
+                .or_insert_with(|| art.clone());
+        }
+    }
+
+    let mut inherited = 0usize;
+    for rec in records.iter_mut() {
+        if rec.track.artwork_url.is_some() {
+            continue;
+        }
+        let alb_raw = rec.track.album_name.trim();
+        if is_generic_album_name(alb_raw) {
+            continue;
+        }
+        let alb_norm = normalize_cover_match_token(alb_raw);
+        if alb_norm.is_empty() {
+            continue;
+        }
+        let art_raw = rec.track.artist_name.trim();
+        let art_norm = if is_unknown_artist_name(art_raw) {
+            String::new()
+        } else {
+            normalize_cover_match_token(art_raw)
+        };
+
+        let found = (!art_norm.is_empty())
+            .then(|| by_album_artist.get(&(alb_norm.clone(), art_norm)).cloned())
+            .flatten()
+            .or_else(|| {
+                rec.album_from_tag
+                    .then(|| by_tagged_album.get(&alb_norm).cloned())
+                    .flatten()
+            })
+            .or_else(|| {
+                (rec.album_from_tag && !rec.folder_id.is_empty())
+                    .then(|| by_folder_album.get(&(rec.folder_id.clone(), alb_norm)).cloned())
+                    .flatten()
+            });
+
+        if let Some(url) = found {
+            rec.track.artwork_url = Some(url);
+            store_track_record(rec);
+            inherited += 1;
+        }
+    }
+    inherited
+}
+
+/// Cleans audio format/quality noise (`[FLAC]`, `(Hi-Res)`, `320kbps`, trailing `.flac`, leading track
+/// numbers) from local track metadata while preserving musical edition tags (`Live`, `Remix`, `Acoustic`, etc.).
+fn clean_cover_query_text(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+    // Strip trailing audio extension if leaked into title
+    let lower = s.to_ascii_lowercase();
+    for ext in LOCAL_AUDIO_EXTENSIONS {
+        let dot_ext = format!(".{ext}");
+        if lower.ends_with(&dot_ext) && s.len() > dot_ext.len() + 1 {
+            s.truncate(s.len() - dot_ext.len());
+            break;
+        }
+    }
+    // Strip leading numeric track index like `01. ` or `02 - `
+    let (_, _, stripped_title) = parse_filename_fallback(&s);
+    if !stripped_title.is_empty()
+        && stripped_title != "未知曲目"
+        && s.bytes().take_while(|b| b.is_ascii_digit()).count() <= 3
+        && s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        s = stripped_title;
+    }
+
+    // Strip quality-only bracketed tags without stripping Live/Remix/Acoustic/OST markers
+    const QUALITY_NOISE: &[&str] = &[
+        "flac",
+        "alac",
+        "wav",
+        "mp3",
+        "aac",
+        "mqa",
+        "dsd",
+        "hi-res",
+        "hires",
+        "lossless",
+        "320k",
+        "320kbps",
+        "128k",
+        "24bit",
+        "16bit",
+        "96khz",
+        "48khz",
+        "44.1khz",
+        "sq",
+        "hq",
+        "hr",
+        "无损",
+        "高解析度",
+        "母带",
+    ];
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let open = chars[i];
+        let close = match open {
+            '[' => Some(']'),
+            '(' => Some(')'),
+            '【' => Some('】'),
+            '（' => Some('）'),
+            _ => None,
+        };
+        if let Some(cl) = close {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == cl) {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let inner_low = inner.trim().to_ascii_lowercase();
+                let is_noise = !inner_low.is_empty()
+                    && inner_low
+                        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '.')
+                        .filter(|t| !t.is_empty())
+                        .all(|tok| QUALITY_NOISE.iter().any(|&q| tok == q || tok.ends_with("kbps") || tok.ends_with("khz")));
+                if is_noise {
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(open);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn primary_artist_token(artist: &str) -> String {
+    let cleaned = artist.trim();
+    if is_unknown_artist_name(cleaned) {
+        return String::new();
+    }
+    cleaned
+        .split(&['/', ',', '&', '、', '，', ';'][..])
+        .next()
+        .unwrap_or(cleaned)
+        .trim()
+        .to_string()
+}
+
+/// Computes the deduplication cache key for online cover lookups:
+/// - Tracks with a real (non-generic) album and known artist share key `alb:{album}|{artist}`
+///   so an entire coverless album only makes 1 online lookup instead of N.
+/// - Loose singles / generic folders use `trk:{title}|{artist}`.
+/// - Returns `None` for unsearchable/placeholder or non-music (ASMR/white-noise) items.
+fn make_online_cover_lookup_key(title: &str, artist: &str, album: &str) -> Option<String> {
+    let clean_title = clean_cover_query_text(title);
+    let clean_album = clean_cover_query_text(album);
+    let clean_artist = primary_artist_token(artist);
+
+    if crate::lyrics::is_non_music_bili_audio(&clean_title, &clean_album) {
+        return None;
+    }
+
+    let norm_title = normalize_cover_match_token(&clean_title);
+    let norm_album = if is_generic_album_name(&clean_album) {
+        String::new()
+    } else {
+        normalize_cover_match_token(&clean_album)
+    };
+    let norm_artist = normalize_cover_match_token(&clean_artist);
+
+    // Reject placeholder-only titles like "track01", "audio1", "未知曲目"
+    if norm_title.is_empty() && norm_album.is_empty() {
+        return None;
+    }
+    if norm_title == "未知曲目" && norm_album.is_empty() {
+        return None;
+    }
+    if norm_album.is_empty() && norm_artist.is_empty() && norm_title.chars().count() < 2 {
+        return None;
+    }
+
+    if !norm_album.is_empty() && !norm_artist.is_empty() {
+        Some(format!("alb:{norm_album}|{norm_artist}"))
+    } else if !norm_title.is_empty() {
+        Some(format!("trk:{norm_title}|{norm_artist}"))
+    } else {
+        Some(format!("alb:{norm_album}|"))
+    }
+}
+
+/// Upscales iTunes / Apple Music artwork thumbnail URLs (`100x100bb.jpg`, `60x60bb-85.jpg`, etc.)
+/// to crisp `600x600bb.jpg` HTTPS URLs.
+pub fn upscale_itunes_artwork_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let https = if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    let Some(last_slash) = https.rfind('/') else {
+        return https;
+    };
+    let filename = &https[last_slash + 1..];
+    let fname_low = filename.to_ascii_lowercase();
+    if let Some(bb_pos) = fname_low.find("bb") {
+        let dims = &fname_low[..bb_pos];
+        if let Some((w, h)) = dims.split_once('x') {
+            if !w.is_empty()
+                && !h.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_digit())
+            {
+                let ext_ok = fname_low.ends_with(".jpg")
+                    || fname_low.ends_with(".jpeg")
+                    || fname_low.ends_with(".png")
+                    || fname_low.ends_with(".webp");
+                if ext_ok {
+                    return format!("{}/600x600bb.jpg", &https[..last_slash]);
+                }
+            }
+        }
+    }
+    https
+}
+
+fn normalize_online_cover_url(raw: &str, provider: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut url = if provider == "itunes" {
+        upscale_itunes_artwork_url(trimmed)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    if provider == "netease" && url.contains("music.126.net") && !url.contains('?') {
+        url.push_str("?param=600y600");
+    }
+    if is_valid_online_cover_url(&url) {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn is_valid_online_cover_url(raw: &str) -> bool {
+    let t = raw.trim();
+    if !(t.starts_with("https://") || t.starts_with("http://")) {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    // Reject known QQ Music / NetEase placeholder artwork URLs
+    if low.contains("000mkmni19clkg")
+        || low.contains("109951165439977613")
+        || low.contains("default_album")
+        || low.contains("no_cover")
+    {
+        return false;
+    }
+    true
+}
+
+fn split_artist_parts(artist: &str) -> Vec<String> {
+    artist
+        .split(&['/', ',', '&', '、', '，', ';'][..])
+        .flat_map(|seg| seg.split(" feat. "))
+        .flat_map(|seg| seg.split(" ft. "))
+        .flat_map(|seg| seg.split(" Feat. "))
+        .flat_map(|seg| seg.split(" FT. "))
+        .map(normalize_cover_match_token)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn artists_strictly_match(query_artist: &str, cand_artist: &str) -> bool {
+    let qa = normalize_cover_match_token(query_artist);
+    let ca = normalize_cover_match_token(cand_artist);
+    if qa.is_empty() || ca.is_empty() {
+        return false;
+    }
+    if qa == ca || (qa.chars().count() >= 2 && (ca.contains(&qa) || qa.contains(&ca))) {
+        return true;
+    }
+    let q_parts = split_artist_parts(query_artist);
+    let c_parts = split_artist_parts(cand_artist);
+    q_parts.iter().any(|qp| {
+        c_parts.iter().any(|cp| {
+            cp == qp || (qp.chars().count() >= 2 && cp.chars().count() >= 2 && (cp.contains(qp) || qp.contains(cp)))
+        })
+    })
+}
+
+fn albums_closely_match(query_album: &str, cand_album: &str) -> bool {
+    if is_generic_album_name(query_album) || is_generic_album_name(cand_album) {
+        return false;
+    }
+    let qa = normalize_cover_match_token(query_album);
+    let ca = normalize_cover_match_token(cand_album);
+    if qa.is_empty() || ca.is_empty() {
+        return false;
+    }
+    if qa == ca {
+        return true;
+    }
+    let min_l = qa.chars().count().min(ca.chars().count());
+    let max_l = qa.chars().count().max(ca.chars().count()).max(1);
+    min_l >= 2 && (ca.contains(&qa) || qa.contains(&ca)) && (min_l as f32 / max_l as f32) >= 0.55
+}
+
+/// Strictly scores an online song candidate for local artwork matching.
+/// Returns `0.0` when artist/title/URL validation fails so wrong covers are never attached.
+fn score_online_cover_candidate(
+    query_title: &str,
+    query_artist: &str,
+    query_album: &str,
+    query_dur: f64,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_album: &str,
+    cand_dur: f64,
+    cand_artwork_url: &str,
+) -> f32 {
+    if !is_valid_online_cover_url(cand_artwork_url) {
+        return 0.0;
+    }
+    let clean_qt = clean_cover_query_text(query_title);
+    let clean_qa = if is_unknown_artist_name(query_artist) {
+        String::new()
+    } else {
+        query_artist.trim().to_string()
+    };
+    let clean_qalb = if is_generic_album_name(query_album) {
+        String::new()
+    } else {
+        clean_cover_query_text(query_album)
+    };
+
+    let qt_norm = normalize_cover_match_token(&clean_qt);
+    let ct_norm = normalize_cover_match_token(cand_title);
+    if qt_norm.is_empty() || ct_norm.is_empty() {
+        return 0.0;
+    }
+
+    let has_query_artist = !clean_qa.is_empty();
+    if has_query_artist && !artists_strictly_match(&clean_qa, cand_artist) {
+        // Hard reject wrong artist even if the song title is identical
+        return 0.0;
+    }
+
+    let base = crate::backends::match_track_score(
+        &clean_qt,
+        &clean_qa,
+        query_dur,
+        cand_title,
+        cand_artist,
+        cand_dur,
+    );
+
+    let album_match = albums_closely_match(&clean_qalb, cand_album);
+    let title_exact = qt_norm == ct_norm;
+    let title_close = title_exact || ct_norm.contains(&qt_norm) || qt_norm.contains(&ct_norm);
+
+    // Reject weak/unrelated title hits unless same artist + same exact album
+    if !title_close && !(has_query_artist && album_match) {
+        return 0.0;
+    }
+
+    let mut final_score = base + if album_match { 0.14 } else { 0.0 };
+
+    // Without a known artist, require exact title PLUS either album match or close duration (<= 5s)
+    if !has_query_artist {
+        let dur_close = query_dur > 10.0 && cand_dur > 10.0 && (query_dur - cand_dur).abs() <= 5.0;
+        if !(title_exact && (album_match || dur_close)) {
+            return 0.0;
+        }
+        if final_score < ONLINE_COVER_MATCH_NO_ARTIST_THRESHOLD {
+            return 0.0;
+        }
+        return final_score.clamp(0.0, 1.25);
+    }
+
+    if final_score < ONLINE_COVER_MATCH_THRESHOLD {
+        final_score = 0.0;
+    }
+    final_score.clamp(0.0, 1.25)
+}
+
+/// Strictly scores an online album-level candidate (used for iTunes `entity=album` fallback).
+fn score_online_album_cover_candidate(
+    query_album: &str,
+    query_artist: &str,
+    cand_album: &str,
+    cand_artist: &str,
+    cand_artwork_url: &str,
+) -> f32 {
+    if !is_valid_online_cover_url(cand_artwork_url)
+        || is_generic_album_name(query_album)
+        || is_unknown_artist_name(query_artist)
+    {
+        return 0.0;
+    }
+    if !artists_strictly_match(query_artist, cand_artist) {
+        return 0.0;
+    }
+    let qa = normalize_cover_match_token(&clean_cover_query_text(query_album));
+    let ca = normalize_cover_match_token(cand_album);
+    if qa.is_empty() || ca.is_empty() {
+        return 0.0;
+    }
+    let score = if qa == ca {
+        0.95
+    } else if albums_closely_match(query_album, cand_album) {
+        0.84
+    } else {
+        0.0
+    };
+    if score >= ONLINE_COVER_ALBUM_MATCH_THRESHOLD {
+        score
+    } else {
+        0.0
+    }
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3040}'..='\u{30FF}').contains(&c))
+}
+
+async fn search_itunes_online_cover(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<String> {
+    let clean_t = clean_cover_query_text(title);
+    let clean_alb = if is_generic_album_name(album) {
+        String::new()
+    } else {
+        clean_cover_query_text(album)
+    };
+    let primary_art = primary_artist_token(artist);
+    let country = if contains_cjk(&clean_t) || contains_cjk(&primary_art) || contains_cjk(&clean_alb)
+    {
+        "CN"
+    } else {
+        "US"
+    };
+
+    // 1. Song search (`entity=song&limit=6`)
+    if !clean_t.is_empty() {
+        let term = if primary_art.is_empty() {
+            clean_t.clone()
+        } else {
+            format!("{clean_t} {primary_art}")
+        };
+        let enc: String = utf8_percent_encode(&term, NON_ALPHANUMERIC).to_string();
+        let url = format!(
+            "https://itunes.apple.com/search?term={enc}&entity=song&limit=6&country={country}"
+        );
+        if let Ok(resp) = LOCAL_HTTP
+            .get(&url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<Value>().await {
+                    if let Some(arr) = json.get("results").and_then(Value::as_array) {
+                        let mut best: Option<(f32, String)> = None;
+                        for item in arr {
+                            let c_title = item
+                                .get("trackName")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let c_artist = item
+                                .get("artistName")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let c_album = item
+                                .get("collectionName")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let c_dur = item
+                                .get("trackTimeMillis")
+                                .and_then(Value::as_f64)
+                                .map(|ms| ms / 1000.0)
+                                .unwrap_or(0.0);
+                            let raw_art = item
+                                .get("artworkUrl100")
+                                .or_else(|| item.get("artworkUrl60"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let Some(up_art) = normalize_online_cover_url(raw_art, "itunes") else {
+                                continue;
+                            };
+                            let sc = score_online_cover_candidate(
+                                &clean_t,
+                                artist,
+                                &clean_alb,
+                                duration_sec,
+                                c_title,
+                                c_artist,
+                                c_album,
+                                c_dur,
+                                &up_art,
+                            );
+                            if sc > 0.0 && best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                                best = Some((sc, up_art));
+                            }
+                        }
+                        if let Some((_, best_url)) = best {
+                            return Some(best_url);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Album search fallback (`entity=album&limit=5`) when album + artist are known
+    if !clean_alb.is_empty() && !primary_art.is_empty() {
+        let term = format!("{clean_alb} {primary_art}");
+        let enc: String = utf8_percent_encode(&term, NON_ALPHANUMERIC).to_string();
+        let url = format!(
+            "https://itunes.apple.com/search?term={enc}&entity=album&limit=5&country={country}"
+        );
+        if let Ok(resp) = LOCAL_HTTP
+            .get(&url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<Value>().await {
+                    if let Some(arr) = json.get("results").and_then(Value::as_array) {
+                        let mut best: Option<(f32, String)> = None;
+                        for item in arr {
+                            let c_album = item
+                                .get("collectionName")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let c_artist = item
+                                .get("artistName")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let raw_art = item
+                                .get("artworkUrl100")
+                                .or_else(|| item.get("artworkUrl60"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let Some(up_art) = normalize_online_cover_url(raw_art, "itunes") else {
+                                continue;
+                            };
+                            let sc = score_online_album_cover_candidate(
+                                &clean_alb,
+                                artist,
+                                c_album,
+                                c_artist,
+                                &up_art,
+                            );
+                            if sc > 0.0 && best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                                best = Some((sc, up_art));
+                            }
+                        }
+                        if let Some((_, best_url)) = best {
+                            return Some(best_url);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+async fn search_netease_online_cover(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<String> {
+    let clean_t = clean_cover_query_text(title);
+    if clean_t.is_empty() {
+        return None;
+    }
+    let primary_art = primary_artist_token(artist);
+    let q = if primary_art.is_empty() {
+        clean_t.clone()
+    } else {
+        format!("{clean_t} {primary_art}")
+    };
+    let songs = crate::netease_api::search_songs_only(&q, 6, None)
+        .await
+        .ok()?;
+    let mut best: Option<(f32, String)> = None;
+    for tr in songs {
+        let Some(raw_art) = tr.artwork_url.as_deref() else {
+            continue;
+        };
+        let Some(norm_art) = normalize_online_cover_url(raw_art, "netease") else {
+            continue;
+        };
+        let sc = score_online_cover_candidate(
+            &clean_t,
+            artist,
+            album,
+            duration_sec,
+            &tr.name,
+            &tr.artist_name,
+            &tr.album_name,
+            tr.duration_sec,
+            &norm_art,
+        );
+        if sc > 0.0 && best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+            best = Some((sc, norm_art));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+async fn search_qq_online_cover(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<String> {
+    let clean_t = clean_cover_query_text(title);
+    if clean_t.is_empty() {
+        return None;
+    }
+    let tr = crate::qq_api::search_best_song_match(&clean_t, artist, duration_sec, None).await?;
+    let raw_art = tr.artwork_url.as_deref()?;
+    let norm_art = normalize_online_cover_url(raw_art, "qq")?;
+    let sc = score_online_cover_candidate(
+        &clean_t,
+        artist,
+        album,
+        duration_sec,
+        &tr.name,
+        &tr.artist_name,
+        &tr.album_name,
+        tr.duration_sec,
+        &norm_art,
+    );
+    (sc > 0.0).then_some(norm_art)
+}
+
+/// Synchronously looks up an already-matched online cover URL in the persistent local cover cache
+/// (`%APPDATA%/AM-Light/local_cover_cache.json`). Performs zero network I/O and O(1) fast-path
+/// short-circuits when the cache holds no positive entries.
+pub fn lookup_cached_online_cover(title: &str, artist: &str, album: &str) -> Option<String> {
+    if !LOCAL_COVER_CACHE_LOADED_FAST.load(Ordering::Acquire) {
+        if let Ok(mut state) = LOCAL_COVER_CACHE.lock() {
+            ensure_cover_cache_loaded(&mut state);
+        }
+    }
+    if !LOCAL_COVER_CACHE_HAS_POSITIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let key = make_online_cover_lookup_key(title, artist, album)?;
+    match cover_cache_get_at(&key, unix_now_secs()) {
+        CoverCacheLookup::Hit(url) => Some(url),
+        CoverCacheLookup::NegativeFresh | CoverCacheLookup::Miss => None,
+    }
+}
+
+/// Applies matched `(track_id -> artwork_url)` entries onto a [`LocalHomeBundle`] in place
+/// (patching `songs`, `albums`, `artists`, `folders`, `playlists`, `shelves`, and `browse_shelves`)
+/// and returns the number of items updated.
+pub fn apply_matched_covers_to_bundle(
+    bundle: &mut LocalHomeBundle,
+    matched: &HashMap<String, String>,
+) -> usize {
+    if matched.is_empty() {
+        return 0;
+    }
+    let mut updated = 0usize;
+    let mut by_album_key: HashMap<String, String> = HashMap::new();
+    let mut by_artist_key: HashMap<String, String> = HashMap::new();
+
+    for song in &mut bundle.songs {
+        if let Some(url) = matched.get(&song.id) {
+            if song.artwork_url.is_none() {
+                song.artwork_url = Some(url.clone());
+                updated += 1;
+            }
+            if !is_generic_album_name(&song.album_name) {
+                let ak = song.album_name.trim().to_ascii_lowercase();
+                by_album_key.entry(ak).or_insert_with(|| url.clone());
+            }
+            if !is_unknown_artist_name(&song.artist_name) {
+                let ark = song.artist_name.trim().to_ascii_lowercase();
+                by_artist_key.entry(ark).or_insert_with(|| url.clone());
+            }
+        }
+    }
+
+    let mut card_art_by_id: HashMap<String, String> = HashMap::new();
+    for card in &mut bundle.albums {
+        if let Some(ref mut ti) = card.track_input {
+            if ti.artwork_url.is_none() {
+                if let Some(url) = matched.get(&ti.id) {
+                    ti.artwork_url = Some(url.clone());
+                }
+            }
+        }
+        if card.artwork_url.is_none() {
+            let found = card
+                .track_input
+                .as_ref()
+                .and_then(|ti| matched.get(&ti.id).cloned())
+                .or_else(|| by_album_key.get(&card.title.trim().to_ascii_lowercase()).cloned());
+            if let Some(url) = found {
+                card.artwork_url = Some(url.clone());
+                card_art_by_id.insert(card.id.clone(), url);
+                updated += 1;
+            }
+        }
+    }
+
+    for card in &mut bundle.artists {
+        if let Some(ref mut ti) = card.track_input {
+            if ti.artwork_url.is_none() {
+                if let Some(url) = matched.get(&ti.id) {
+                    ti.artwork_url = Some(url.clone());
+                }
+            }
+        }
+        if card.artwork_url.is_none() {
+            let found = card
+                .track_input
+                .as_ref()
+                .and_then(|ti| matched.get(&ti.id).cloned())
+                .or_else(|| by_artist_key.get(&card.title.trim().to_ascii_lowercase()).cloned());
+            if let Some(url) = found {
+                card.artwork_url = Some(url.clone());
+                card_art_by_id.insert(card.id.clone(), url);
+                updated += 1;
+            }
+        }
+    }
+
+    for list in [&mut bundle.folders, &mut bundle.playlists] {
+        for card in list.iter_mut() {
+            if let Some(ref mut ti) = card.track_input {
+                if ti.artwork_url.is_none() {
+                    if let Some(url) = matched.get(&ti.id) {
+                        ti.artwork_url = Some(url.clone());
+                    }
+                }
+            }
+            if card.artwork_url.is_none() {
+                if let Some(url) = card
+                    .track_input
+                    .as_ref()
+                    .and_then(|ti| matched.get(&ti.id).cloned())
+                {
+                    card.artwork_url = Some(url.clone());
+                    card_art_by_id.insert(card.id.clone(), url);
+                    updated += 1;
+                }
+            }
+        }
+    }
+
+    for shelves in [&mut bundle.shelves, &mut bundle.browse_shelves] {
+        for shelf in shelves.iter_mut() {
+            for item in &mut shelf.items {
+                if item.artwork_url.is_empty() {
+                    if let Some(url) = matched
+                        .get(&item.id)
+                        .or_else(|| card_art_by_id.get(&item.id))
+                    {
+                        item.artwork_url = url.clone();
+                        updated += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    updated
+}
+
+fn update_runtime_caches_with_matched_covers(
+    matched_by_track_id: &HashMap<String, String>,
+    matched_by_lookup_key: &HashMap<String, String>,
+) {
+    if matched_by_track_id.is_empty() && matched_by_lookup_key.is_empty() {
+        return;
+    }
+
+    let mut expanded: HashMap<String, String> = matched_by_track_id.clone();
+
+    if let Ok(mut records_guard) = TRACK_RECORDS_BY_ID.write() {
+        for (id, rec) in records_guard.iter_mut() {
+            if rec.track.artwork_url.is_some() {
+                continue;
+            }
+            let found = matched_by_track_id.get(id).cloned().or_else(|| {
+                make_online_cover_lookup_key(
+                    &rec.track.name,
+                    &rec.track.artist_name,
+                    &rec.track.album_name,
+                )
+                .and_then(|k| matched_by_lookup_key.get(&k).cloned())
+            });
+            if let Some(url) = found {
+                rec.track.artwork_url = Some(url.clone());
+                expanded.insert(id.clone(), url);
+            }
+        }
+    }
+
+    if let Ok(mut snap_guard) = LAST_SNAPSHOT.write() {
+        if let Some(ref mut snap) = *snap_guard {
+            for rec in &mut snap.records {
+                if rec.track.artwork_url.is_none() {
+                    if let Some(url) = expanded.get(&rec.track.id) {
+                        rec.track.artwork_url = Some(url.clone());
+                    }
+                }
+            }
+            for (_, (card, tracks)) in snap.album_tracks.iter_mut() {
+                for tr in tracks.iter_mut() {
+                    if tr.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&tr.id) {
+                            tr.artwork_url = Some(url.clone());
+                        }
+                    }
+                }
+                if card.artwork_url.is_none() {
+                    card.artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
+                }
+            }
+            for (_, (card, tracks, rel_albums)) in snap.artist_tracks.iter_mut() {
+                for tr in tracks.iter_mut() {
+                    if tr.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&tr.id) {
+                            tr.artwork_url = Some(url.clone());
+                        }
+                    }
+                }
+                if card.artwork_url.is_none() {
+                    card.artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
+                }
+                for alb in rel_albums.iter_mut() {
+                    if alb.artwork_url.is_none() {
+                        if let Some((ac, _)) = snap.album_tracks.get(&alb.id) {
+                            alb.artwork_url = ac.artwork_url.clone();
+                        }
+                    }
+                }
+            }
+            for (_, (card, tracks)) in snap.folder_tracks.iter_mut() {
+                for tr in tracks.iter_mut() {
+                    if tr.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&tr.id) {
+                            tr.artwork_url = Some(url.clone());
+                        }
+                    }
+                }
+                if card.artwork_url.is_none() {
+                    card.artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
+                }
+            }
+            for pl in snap.local_playlists.values_mut() {
+                for tr in &mut pl.tracks {
+                    if tr.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&tr.id) {
+                            tr.artwork_url = Some(url.clone());
+                        }
+                    }
+                }
+                if pl.card.artwork_url.is_none() {
+                    pl.card.artwork_url = pl.tracks.iter().find_map(|t| t.artwork_url.clone());
+                }
+            }
+            apply_matched_covers_to_bundle(&mut snap.bundle, &expanded);
+        }
+    }
+}
+
+async fn resolve_online_cover_for_key(
+    lookup_key: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<String> {
+    let now = unix_now_secs();
+    match cover_cache_get_at(lookup_key, now) {
+        CoverCacheLookup::Hit(url) => return Some(url),
+        CoverCacheLookup::NegativeFresh => return None,
+        CoverCacheLookup::Miss => {}
+    }
+
+    // In-flight dedup guard so concurrent callers don't double-query the same album/track
+    {
+        let Ok(mut inflight) = LOCAL_COVER_INFLIGHT.lock() else {
+            return None;
+        };
+        if !inflight.insert(lookup_key.to_string()) {
+            return None;
+        }
+    }
+
+    struct InflightGuard(String);
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            if let Ok(mut inflight) = LOCAL_COVER_INFLIGHT.lock() {
+                inflight.remove(&self.0);
+            }
+        }
+    }
+    let _guard = InflightGuard(lookup_key.to_string());
+
+    // Multi-source fallback: iTunes (fast, high-res) -> NetEase -> QQ Music
+    let matched = if let Some(url) =
+        search_itunes_online_cover(title, artist, album, duration_sec).await
+    {
+        Some((url, "itunes"))
+    } else if let Some(url) =
+        search_netease_online_cover(title, artist, album, duration_sec).await
+    {
+        Some((url, "netease"))
+    } else if let Some(url) = search_qq_online_cover(title, artist, album, duration_sec).await {
+        Some((url, "qq"))
+    } else {
+        None
+    };
+
+    let finish_ts = unix_now_secs();
+    match matched {
+        Some((url, source)) => {
+            cover_cache_put_at(lookup_key.to_string(), Some(url.clone()), source, finish_ts);
+            Some(url)
+        }
+        None => {
+            cover_cache_put_at(lookup_key.to_string(), None, "", finish_ts);
+            None
+        }
+    }
+}
+
+/// Automatically matches an online cover URL for a single coverless local track using strict
+/// title/artist/album scoring (iTunes -> NetEase -> QQ Music), persists both positive and
+/// TTL-bounded negative hits to `%APPDATA%/AM-Light/local_cover_cache.json`, and updates the
+/// in-memory snapshot & sibling tracks so UI views see the cover immediately.
+pub async fn match_online_cover_for_local_track(
+    track_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<String> {
+    let lookup_key = make_online_cover_lookup_key(title, artist, album)?;
+    let url = resolve_online_cover_for_key(&lookup_key, title, artist, album, duration_sec).await?;
+
+    let mut by_id = HashMap::new();
+    if !track_id.trim().is_empty() {
+        by_id.insert(track_id.trim().to_string(), url.clone());
+    }
+    let mut by_key = HashMap::new();
+    by_key.insert(lookup_key, url.clone());
+    update_runtime_caches_with_matched_covers(&by_id, &by_key);
+    Some(url)
+}
+
+/// Batch background online cover matcher for coverless local tracks (intended to be spawned
+/// asynchronously after local library scan). Deduplicates by `(album, artist)` or `(title, artist)`
+/// so a whole coverless album performs only 1 lookup, caps live network lookups to `max_lookups`
+/// (cached hits apply to all tracks for free), runs with bounded concurrency (3), updates the
+/// runtime snapshot, and returns `HashMap<track_id, artwork_url>`.
+pub async fn match_online_covers_for_tracks(
+    tracks: &[AgentTrackInput],
+    max_lookups: usize,
+) -> HashMap<String, String> {
+    let mut matched_by_track_id: HashMap<String, String> = HashMap::new();
+    let mut matched_by_lookup_key: HashMap<String, String> = HashMap::new();
+
+    // Group coverless tracks by deduplicated lookup key preserving encounter order
+    let mut grouped_ids: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending_jobs: Vec<(String, String, String, String, f64)> = Vec::new();
+    let now = unix_now_secs();
+
+    for tr in tracks {
+        if tr.artwork_url.is_some() {
+            continue;
+        }
+        let Some(key) = make_online_cover_lookup_key(&tr.name, &tr.artist_name, &tr.album_name)
+        else {
+            continue;
+        };
+        let is_first = !grouped_ids.contains_key(&key);
+        grouped_ids.entry(key.clone()).or_default().push(tr.id.clone());
+        if !is_first {
+            continue;
+        }
+        match cover_cache_get_at(&key, now) {
+            CoverCacheLookup::Hit(url) => {
+                matched_by_lookup_key.insert(key, url);
+            }
+            CoverCacheLookup::NegativeFresh => {
+                // Skip negative-cached keys without burning network budget
+            }
+            CoverCacheLookup::Miss => {
+                if pending_jobs.len() < max_lookups {
+                    pending_jobs.push((
+                        key,
+                        tr.name.clone(),
+                        tr.artist_name.clone(),
+                        tr.album_name.clone(),
+                        tr.duration_sec,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Apply already-cached positive hits to all matching track IDs immediately
+    for (key, url) in &matched_by_lookup_key {
+        if let Some(ids) = grouped_ids.get(key) {
+            for id in ids {
+                matched_by_track_id.insert(id.clone(), url.clone());
+            }
+        }
+    }
+
+    // Execute live lookups in bounded batches of 3 (respectful concurrency, no API hammering)
+    for chunk in pending_jobs.chunks(3) {
+        let mut handles = Vec::with_capacity(chunk.len());
+        for (key, title, artist, album, dur) in chunk {
+            let k = key.clone();
+            let t = title.clone();
+            let a = artist.clone();
+            let alb = album.clone();
+            let d = *dur;
+            handles.push(async move {
+                let res = resolve_online_cover_for_key(&k, &t, &a, &alb, d).await;
+                (k, res)
+            });
+        }
+        // Poll up to 3 futures concurrently using tokio::join! / JoinSet-free simple match
+        let results: Vec<(String, Option<String>)> = match handles.len() {
+            1 => {
+                let mut it = handles.into_iter();
+                vec![it.next().unwrap().await]
+            }
+            2 => {
+                let mut it = handles.into_iter();
+                let (r0, r1) = tokio::join!(it.next().unwrap(), it.next().unwrap());
+                vec![r0, r1]
+            }
+            3 => {
+                let mut it = handles.into_iter();
+                let (r0, r1, r2) =
+                    tokio::join!(it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                vec![r0, r1, r2]
+            }
+            _ => Vec::new(),
+        };
+        for (key, url_opt) in results {
+            if let Some(url) = url_opt {
+                if let Some(ids) = grouped_ids.get(&key) {
+                    for id in ids {
+                        matched_by_track_id.insert(id.clone(), url.clone());
+                    }
+                }
+                matched_by_lookup_key.insert(key, url);
+            }
+        }
+    }
+
+    update_runtime_caches_with_matched_covers(&matched_by_track_id, &matched_by_lookup_key);
+    matched_by_track_id
 }
 
 #[cfg(test)]
@@ -5315,7 +9077,7 @@ mod tests {
         // Verify disk index save/load helper in temp dir
         let idx_file = tmp_dir.join("test_index.json");
         let mut idx = DiskIndexFile {
-            version: 1,
+            version: DISK_INDEX_VERSION,
             entries: HashMap::new(),
         };
         idx.entries.insert(
@@ -5513,5 +9275,988 @@ mod tests {
             LOCAL_PATH_EXISTS_TIMEOUT_ERR,
             "访问本地/NAS 音频文件超时（请检查网络共享连接）"
         );
+    }
+
+    #[tokio::test]
+    async fn test_rescan_prunes_deleted_and_renamed_tracks_from_disk_index_and_caches() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_prune_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(3)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let idx_path = tmp_dir.join("local_library.json");
+        let wav_a = tmp_dir.join("track_a.wav");
+        let wav_b = tmp_dir.join("track_b.wav");
+        fs::write(&wav_a, build_test_wav(44_100, 2, 16, 1)).expect("write wav a");
+        fs::write(&wav_b, build_test_wav(44_100, 2, 16, 1)).expect("write wav b");
+
+        let src = LocalNasSource {
+            id: make_source_id(LocalSourceKind::LocalFolder, &tmp_dir.to_string_lossy()),
+            name: "PruneDisk".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: tmp_dir.to_string_lossy().to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        };
+
+        // 1. Scan with explicit DiskIndex path -> both tracks persisted to local_library.json
+        let (recs1, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        assert_eq!(recs1.len(), 2);
+        let disk1 = load_disk_index_from_path(&idx_path);
+        assert!(disk1.entries.contains_key(&canonical_path_key(&wav_a)));
+        assert!(disk1.entries.contains_key(&canonical_path_key(&wav_b)));
+
+        // Also populate runtime snapshot / caches via ensure_snapshot
+        let bundle1 = scan_and_fetch_home(&[src.clone()], true)
+            .await
+            .expect("initial scan");
+        assert_eq!(bundle1.songs.len(), 2);
+        let id_a = make_local_track_id(&wav_a);
+        let id_b = make_local_track_id(&wav_b);
+        assert_eq!(find_local_track_path(&id_a), Some(wav_a.clone()));
+        assert_eq!(find_local_track_path(&id_b), Some(wav_b.clone()));
+
+        // 2. Delete track_a and rename track_b -> track_b_renamed.wav
+        fs::remove_file(&wav_a).expect("remove wav a");
+        let wav_b_renamed = tmp_dir.join("track_b_renamed.wav");
+        fs::rename(&wav_b, &wav_b_renamed).expect("rename wav b");
+
+        // 3. Rescan DiskIndex -> stale paths pruned from local_library.json
+        let (recs2, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        assert_eq!(recs2.len(), 1);
+        let disk2 = load_disk_index_from_path(&idx_path);
+        assert_eq!(disk2.entries.len(), 1);
+        assert!(!disk2.entries.contains_key(&canonical_path_key(&wav_a)));
+        assert!(!disk2.entries.contains_key(&canonical_path_key(&wav_b)));
+        assert!(disk2.entries.contains_key(&canonical_path_key(&wav_b_renamed)));
+
+        // 4. Rescan runtime snapshot -> stale IDs pruned from LOCAL_TRACK_PATHS, TRACK_RECORDS_BY_ID & lyrics
+        let bundle2 = scan_and_fetch_home(&[src.clone()], true)
+            .await
+            .expect("rescan after delete/rename");
+        assert_eq!(bundle2.songs.len(), 1);
+        let id_b_new = make_local_track_id(&wav_b_renamed);
+        assert!(find_local_track_path(&id_a).is_none());
+        assert!(find_local_track_path(&id_b).is_none());
+        assert_eq!(find_local_track_path(&id_b_new), Some(wav_b_renamed.clone()));
+        {
+            let guard = TRACK_RECORDS_BY_ID.read().expect("records lock");
+            assert!(!guard.contains_key(&id_a));
+            assert!(!guard.contains_key(&id_b));
+            assert!(guard.contains_key(&id_b_new));
+        }
+        assert!(resolve_track_stream(&[src], &id_a).await.is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_embedded_lyrics_id3v2_uslt_sylt_and_wav() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_emb_id3_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(4)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        // 1. MP3 with ID3v2.3 USLT UTF-8
+        let mut uslt_utf8 = vec![3u8]; // UTF-8
+        uslt_utf8.extend_from_slice(b"zho");
+        uslt_utf8.extend_from_slice(b"desc\0");
+        uslt_utf8.extend_from_slice("[00:01.00]晴天故事\r\n[00:05.00]小黄花".as_bytes());
+        let f_uslt = make_id3_frame_v23(b"USLT", &uslt_utf8);
+        let mut mp3_utf8 = Vec::new();
+        mp3_utf8.extend_from_slice(b"ID3");
+        mp3_utf8.extend_from_slice(&[3, 0, 0]);
+        mp3_utf8.extend_from_slice(&encode_synchsafe(f_uslt.len() as u32));
+        mp3_utf8.extend_from_slice(&f_uslt);
+        let p_utf8 = tmp_dir.join("uslt_utf8.mp3");
+        fs::write(&p_utf8, &mp3_utf8).expect("write mp3 utf8");
+        assert_eq!(
+            extract_embedded_lyrics(&p_utf8).as_deref(),
+            Some("[00:01.00]晴天故事\n[00:05.00]小黄花")
+        );
+
+        // 2. MP3 with ID3v2.3 USLT UTF-16LE with BOM
+        let mut uslt_u16 = vec![1u8]; // UTF-16 with BOM
+        uslt_u16.extend_from_slice(b"chi");
+        uslt_u16.extend_from_slice(&[0xFF, 0xFE, b'd', 0x00, 0x00, 0x00]); // desc "d\0"
+        uslt_u16.extend_from_slice(&[0xFF, 0xFE]); // text BOM
+        for cu in "[00:02.50]夜曲回响".encode_utf16() {
+            uslt_u16.extend_from_slice(&cu.to_le_bytes());
+        }
+        let f_u16 = make_id3_frame_v23(b"USLT", &uslt_u16);
+        let mut mp3_u16 = Vec::new();
+        mp3_u16.extend_from_slice(b"ID3");
+        mp3_u16.extend_from_slice(&[3, 0, 0]);
+        mp3_u16.extend_from_slice(&encode_synchsafe(f_u16.len() as u32));
+        mp3_u16.extend_from_slice(&f_u16);
+        let p_u16 = tmp_dir.join("uslt_u16.mp3");
+        fs::write(&p_u16, &mp3_u16).expect("write mp3 u16");
+        assert_eq!(
+            extract_embedded_lyrics(&p_u16).as_deref(),
+            Some("[00:02.50]夜曲回响")
+        );
+
+        // 3. MP3 with ID3v2.4 USLT Latin-1
+        let mut uslt_l1 = vec![0u8]; // ISO-8859-1
+        uslt_l1.extend_from_slice(b"eng");
+        uslt_l1.push(0); // empty descriptor
+        uslt_l1.extend_from_slice(b"[00:03.00]Caf\xE9 Lights");
+        let f_l1 = make_id3_frame_v24(b"USLT", &uslt_l1);
+        let mut mp3_l1 = Vec::new();
+        mp3_l1.extend_from_slice(b"ID3");
+        mp3_l1.extend_from_slice(&[4, 0, 0]);
+        mp3_l1.extend_from_slice(&encode_synchsafe(f_l1.len() as u32));
+        mp3_l1.extend_from_slice(&f_l1);
+        let p_l1 = tmp_dir.join("uslt_l1.mp3");
+        fs::write(&p_l1, &mp3_l1).expect("write mp3 l1");
+        assert_eq!(
+            extract_embedded_lyrics(&p_l1).as_deref(),
+            Some("[00:03.00]Café Lights")
+        );
+
+        // 4. MP3 with ID3v2.3 SYLT (synced ms timestamps -> LRC)
+        let mut sylt = vec![3u8]; // UTF-8
+        sylt.extend_from_slice(b"eng");
+        sylt.push(2); // timestamp format = milliseconds
+        sylt.push(1); // content type = lyrics
+        sylt.push(0); // empty descriptor
+        sylt.extend_from_slice(b"First synced line\0");
+        sylt.extend_from_slice(&12_340u32.to_be_bytes());
+        sylt.extend_from_slice(b"Second synced line\0");
+        sylt.extend_from_slice(&65_000u32.to_be_bytes());
+        let f_sylt = make_id3_frame_v23(b"SYLT", &sylt);
+        let mut mp3_sylt = Vec::new();
+        mp3_sylt.extend_from_slice(b"ID3");
+        mp3_sylt.extend_from_slice(&[3, 0, 0]);
+        mp3_sylt.extend_from_slice(&encode_synchsafe(f_sylt.len() as u32));
+        mp3_sylt.extend_from_slice(&f_sylt);
+        let p_sylt = tmp_dir.join("sylt.mp3");
+        fs::write(&p_sylt, &mp3_sylt).expect("write mp3 sylt");
+        assert_eq!(
+            extract_embedded_lyrics(&p_sylt).as_deref(),
+            Some("[00:12.34]First synced line\n[01:05.00]Second synced line")
+        );
+
+        // 5. WAV containing an `id3 ` chunk with USLT
+        let mut wav = build_test_wav(44_100, 2, 16, 1);
+        wav.extend_from_slice(b"id3 ");
+        wav.extend_from_slice(&(mp3_utf8.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&mp3_utf8);
+        if mp3_utf8.len() % 2 == 1 {
+            wav.push(0);
+        }
+        let riff_sz = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_sz.to_le_bytes());
+        let p_wav = tmp_dir.join("with_id3.wav");
+        fs::write(&p_wav, &wav).expect("write wav");
+        assert_eq!(
+            extract_embedded_lyrics(&p_wav).as_deref(),
+            Some("[00:01.00]晴天故事\n[00:05.00]小黄花")
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_embedded_lyrics_flac_ogg_vorbis_and_mp4_lyr_and_size_cap() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_emb_containers_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(5)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        // 1. FLAC with Vorbis Comment LYRICS & UNSYNCEDLYRICS (synced LYRICS takes precedence)
+        let mut vc = Vec::new();
+        let vendor = b"AM-Light-Test";
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        vc.extend_from_slice(vendor);
+        let comments = [
+            "TITLE=青花瓷",
+            "UNSYNCEDLYRICS=天青色等烟雨",
+            "LYRICS=[00:04.00]天青色等烟雨\n[00:08.00]而我在等你",
+        ];
+        vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for c in comments {
+            vc.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            vc.extend_from_slice(c.as_bytes());
+        }
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.push(0x84); // last block + VORBIS_COMMENT (type 4)
+        flac.extend_from_slice(&[
+            ((vc.len() >> 16) & 0xFF) as u8,
+            ((vc.len() >> 8) & 0xFF) as u8,
+            (vc.len() & 0xFF) as u8,
+        ]);
+        flac.extend_from_slice(&vc);
+        let p_flac = tmp_dir.join("song.flac");
+        fs::write(&p_flac, &flac).expect("write flac");
+        assert_eq!(
+            extract_embedded_lyrics(&p_flac).as_deref(),
+            Some("[00:04.00]天青色等烟雨\n[00:08.00]而我在等你")
+        );
+
+        // 2. Ogg Vorbis with valid OggS pages carrying `\x03vorbis` comment header
+        let make_ogg_page = |payload: &[u8]| -> Vec<u8> {
+            let mut lacing = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                lacing.push(255u8);
+                rem -= 255;
+            }
+            lacing.push(rem as u8);
+            let mut page = vec![0u8; 27];
+            page[0..4].copy_from_slice(b"OggS");
+            page[26] = lacing.len() as u8;
+            page.extend_from_slice(&lacing);
+            page.extend_from_slice(payload);
+            page
+        };
+        let mut ogg_ident = b"\x01vorbis".to_vec();
+        ogg_ident.extend_from_slice(&[0u8; 23]);
+        let mut ogg_comment = b"\x03vorbis".to_vec();
+        ogg_comment.extend_from_slice(&vc);
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(&make_ogg_page(&ogg_ident));
+        ogg.extend_from_slice(&make_ogg_page(&ogg_comment));
+        let p_ogg = tmp_dir.join("song.ogg");
+        fs::write(&p_ogg, &ogg).expect("write ogg");
+        assert_eq!(
+            extract_embedded_lyrics(&p_ogg).as_deref(),
+            Some("[00:04.00]天青色等烟雨\n[00:08.00]而我在等你")
+        );
+
+        // 3. MP4 / M4A with `moov/udta/meta/ilst/©lyr`
+        fn make_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(8 + body.len());
+            v.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            v.extend_from_slice(fourcc);
+            v.extend_from_slice(body);
+            v
+        }
+        let mut data_body = Vec::new();
+        data_body.extend_from_slice(&1u32.to_be_bytes()); // UTF-8
+        data_body.extend_from_slice(&0u32.to_be_bytes());
+        data_body.extend_from_slice("[00:10.00]MP4 Embedded Line".as_bytes());
+        let lyr_atom = make_box(b"\xA9lyr", &make_box(b"data", &data_body));
+        let ilst = make_box(b"ilst", &lyr_atom);
+        let mut meta_body = vec![0u8; 4]; // FullBox ver/flags
+        meta_body.extend_from_slice(&ilst);
+        let moov = make_box(b"moov", &make_box(b"udta", &make_box(b"meta", &meta_body)));
+        let mut m4a = make_box(b"ftyp", b"M4A \0\0\0\0M4A ");
+        m4a.extend_from_slice(&moov);
+        let p_m4a = tmp_dir.join("song.m4a");
+        fs::write(&p_m4a, &m4a).expect("write m4a");
+        assert_eq!(
+            extract_embedded_lyrics(&p_m4a).as_deref(),
+            Some("[00:10.00]MP4 Embedded Line")
+        );
+
+        // 4. Corrupted FLAC claiming 12 MiB VORBIS_COMMENT must never OOM and returns None
+        let mut bad_flac = b"fLaC".to_vec();
+        bad_flac.extend_from_slice(&[0x84, 0xC0, 0x00, 0x00]); // type 4, len = 12 MiB > 2 MiB cap
+        bad_flac.extend_from_slice(&[0u8; 32]);
+        let p_bad = tmp_dir.join("corrupt.flac");
+        fs::write(&p_bad, &bad_flac).expect("write corrupt flac");
+        assert!(extract_embedded_lyrics(&p_bad).is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_native_directory_watcher_detects_audio_and_lyrics_and_stops_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_watcher_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(6)
+        ));
+        let music_dir = tmp_dir.join("Music");
+        let extra_lyrics_dir = tmp_dir.join("ExternalLyrics");
+        fs::create_dir_all(&music_dir).expect("create music dir");
+        fs::create_dir_all(&extra_lyrics_dir).expect("create lyrics dir");
+
+        let src = LocalNasSource {
+            id: make_source_id(LocalSourceKind::LocalFolder, &music_dir.to_string_lossy()),
+            name: "WatchMusic".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: music_dir.to_string_lossy().to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        };
+
+        let events = Arc::new((Mutex::new(Vec::<WatchEvent>::new()), Condvar::new()));
+        let events_cb = Arc::clone(&events);
+        let cb: Arc<dyn Fn(WatchEvent) + Send + Sync> = Arc::new(move |ev| {
+            let (lock, cv) = &*events_cb;
+            if let Ok(mut list) = lock.lock() {
+                list.push(ev);
+                cv.notify_all();
+            }
+        });
+
+        stop_watcher();
+        assert!(!is_watcher_active());
+
+        let lyrics_dirs = vec![extra_lyrics_dir.to_string_lossy().to_string()];
+        start_or_update_watcher(&[src.clone()], &lyrics_dirs, Arc::clone(&cb));
+        assert!(is_watcher_active());
+
+        // Calling again with identical watch specs is a clean no-op
+        start_or_update_watcher(&[src.clone()], &lyrics_dirs, Arc::clone(&cb));
+        assert!(is_watcher_active());
+
+        // Create an audio file in music_dir + lyric file in extra_lyrics_dir
+        fs::write(music_dir.join("new_track.flac"), b"fLaC").expect("write flac");
+        fs::write(extra_lyrics_dir.join("new_track.lrc"), b"[00:01.00]Hi\n").expect("write lrc");
+
+        // Wait up to 3s for debounced WatchEvent(s) covering both audio_changed and lyrics_changed
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_audio = false;
+        let mut saw_lyrics = false;
+        {
+            let (lock, cv) = &*events;
+            let mut list = lock.lock().unwrap();
+            while Instant::now() < deadline {
+                saw_audio = list.iter().any(|e| e.audio_changed);
+                saw_lyrics = list.iter().any(|e| e.lyrics_changed);
+                if saw_audio && saw_lyrics {
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let (nl, _) = cv.wait_timeout(list, rem).unwrap();
+                list = nl;
+            }
+        }
+        assert!(saw_audio, "watcher must detect new .flac audio file");
+        assert!(saw_lyrics, "watcher must detect new .lrc lyrics file");
+
+        stop_watcher();
+        assert!(!is_watcher_active());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn build_test_ogg_opus_with_picture(
+        title: &str,
+        artist: &str,
+        album: &str,
+        png_bytes: &[u8],
+    ) -> Vec<u8> {
+        // Build FLAC METADATA_BLOCK_PICTURE payload
+        let mime = b"image/png";
+        let mut pic = Vec::new();
+        pic.extend_from_slice(&3u32.to_be_bytes()); // front cover
+        pic.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+        pic.extend_from_slice(mime);
+        pic.extend_from_slice(&0u32.to_be_bytes()); // desc len
+        pic.extend_from_slice(&[0u8; 16]); // width, height, depth, colors
+        pic.extend_from_slice(&(png_bytes.len() as u32).to_be_bytes());
+        pic.extend_from_slice(png_bytes);
+        let pic_b64 = general_purpose::STANDARD.encode(&pic);
+
+        let comments = vec![
+            format!("TITLE={title}"),
+            format!("ARTIST={artist}"),
+            format!("ALBUM={album}"),
+            format!("METADATA_BLOCK_PICTURE={pic_b64}"),
+        ];
+        let vendor = b"am-light-test";
+        let mut comment_pkt = Vec::new();
+        comment_pkt.extend_from_slice(b"OpusTags");
+        comment_pkt.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        comment_pkt.extend_from_slice(vendor);
+        comment_pkt.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for c in &comments {
+            let b = c.as_bytes();
+            comment_pkt.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            comment_pkt.extend_from_slice(b);
+        }
+
+        let mut head_pkt = Vec::new();
+        head_pkt.extend_from_slice(b"OpusHead");
+        head_pkt.push(1); // version
+        head_pkt.push(2); // channels
+        head_pkt.extend_from_slice(&0u16.to_le_bytes()); // pre-skip
+        head_pkt.extend_from_slice(&48_000u32.to_le_bytes()); // rate
+        head_pkt.extend_from_slice(&[0u8; 3]);
+
+        fn make_ogg_pages(packet: &[u8], granule: u64, seq_start: &mut u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            let mut first = true;
+            loop {
+                let mut lacing = Vec::new();
+                let mut page_payload = Vec::new();
+                while lacing.len() < 255 {
+                    let rem = packet.len().saturating_sub(pos);
+                    if rem >= 255 {
+                        lacing.push(255u8);
+                        page_payload.extend_from_slice(&packet[pos..pos + 255]);
+                        pos += 255;
+                    } else {
+                        lacing.push(rem as u8);
+                        page_payload.extend_from_slice(&packet[pos..pos + rem]);
+                        pos += rem;
+                        break;
+                    }
+                }
+                let done = lacing.last().copied().unwrap_or(0) < 255;
+                out.extend_from_slice(b"OggS");
+                out.push(0); // version
+                out.push(if first { 0 } else { 1 }); // continuation flag
+                out.extend_from_slice(&granule.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes()); // serial
+                out.extend_from_slice(&(*seq_start).to_le_bytes());
+                *seq_start += 1;
+                out.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+                out.push(lacing.len() as u8);
+                out.extend_from_slice(&lacing);
+                out.extend_from_slice(&page_payload);
+                first = false;
+                if done {
+                    break;
+                }
+            }
+            out
+        }
+
+        let mut seq = 0u32;
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(&make_ogg_pages(&head_pkt, 0, &mut seq));
+        ogg.extend_from_slice(&make_ogg_pages(&comment_pkt, 0, &mut seq));
+        ogg.extend_from_slice(&make_ogg_pages(b"audio-frame", 48_000 * 120, &mut seq));
+        ogg
+    }
+
+    #[test]
+    fn test_id3v22_pic_and_ogg_opus_multipage_embedded_picture() {
+        // 1. ID3v2.2 `PIC` + `TT2` + `TP1` + `TAL`
+        let fake_png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            1, 2, 3, 4,
+        ];
+        let mut body = Vec::new();
+        let push_v22 = |buf: &mut Vec<u8>, id: &[u8; 3], payload: &[u8]| {
+            buf.extend_from_slice(id);
+            let len = payload.len();
+            buf.push(((len >> 16) & 0xFF) as u8);
+            buf.push(((len >> 8) & 0xFF) as u8);
+            buf.push((len & 0xFF) as u8);
+            buf.extend_from_slice(payload);
+        };
+        let mut tt2 = vec![0u8];
+        tt2.extend_from_slice(b"Retro Song");
+        push_v22(&mut body, b"TT2", &tt2);
+        let mut tp1 = vec![0u8];
+        tp1.extend_from_slice(b"Classic Artist");
+        push_v22(&mut body, b"TP1", &tp1);
+        let mut pic = vec![0u8, b'P', b'N', b'G', 3u8, 0u8];
+        pic.extend_from_slice(&fake_png);
+        push_v22(&mut body, b"PIC", &pic);
+
+        let mut mp3_v22 = Vec::new();
+        mp3_v22.extend_from_slice(b"ID3");
+        mp3_v22.extend_from_slice(&[2, 0, 0]);
+        mp3_v22.extend_from_slice(&encode_synchsafe(body.len() as u32));
+        mp3_v22.extend_from_slice(&body);
+        let parsed_v22 = parse_mp3_bytes(&mp3_v22);
+        assert_eq!(parsed_v22.title.as_deref(), Some("Retro Song"));
+        assert_eq!(parsed_v22.artist.as_deref(), Some("Classic Artist"));
+        assert_eq!(parsed_v22.embedded_artwork.as_deref(), Some(fake_png.as_slice()));
+
+        // 2. Multi-page Ogg Opus with large base64 `METADATA_BLOCK_PICTURE` (> 70 KB spanning pages)
+        let mut big_png = fake_png.to_vec();
+        big_png.resize(70_000, 0xAB);
+        let ogg_bytes = build_test_ogg_opus_with_picture(
+            "Opus Night",
+            "Synthwave Lab",
+            "Neon Waves",
+            &big_png,
+        );
+        let mut cur = std::io::Cursor::new(&ogg_bytes);
+        let parsed_ogg = parse_ogg_reader(&mut cur, ogg_bytes.len() as u64, "opus");
+        assert_eq!(parsed_ogg.codec, "Opus");
+        assert_eq!(parsed_ogg.title.as_deref(), Some("Opus Night"));
+        assert_eq!(parsed_ogg.artist.as_deref(), Some("Synthwave Lab"));
+        assert_eq!(parsed_ogg.album.as_deref(), Some("Neon Waves"));
+        assert_eq!(
+            parsed_ogg.embedded_artwork.as_deref(),
+            Some(big_png.as_slice())
+        );
+        assert!((parsed_ogg.duration_sec - 120.0).abs() < 0.5);
+    }
+
+    #[tokio::test]
+    async fn test_stem_sidecar_cover_priority_and_album_sibling_inheritance() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_art_inherit_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(7)
+        ));
+        let album_dir = tmp_dir.join("RealAlbum");
+        let loose_dir = tmp_dir.join("Downloads");
+        fs::create_dir_all(&album_dir).expect("create album dir");
+        fs::create_dir_all(&loose_dir).expect("create loose dir");
+
+        let mut png_a = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png_a.extend_from_slice(b"STEM_IMAGE_AAAA");
+        let mut webp_folder = b"RIFF\x24\x00\x00\x00WEBP".to_vec();
+        webp_folder.extend_from_slice(b"FOLDER_WEBP_BBBB");
+        let mut jpeg_emb = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
+        jpeg_emb.extend_from_slice(b"JFIF_EMBEDDED_CCCC");
+
+        // Helper to build a minimal ID3v2.3 MP3 with title/artist/album and optional APIC
+        let make_mp3 = |title: &str, artist: &str, album: Option<&str>, apic_img: Option<&[u8]>| {
+            let mut frames = Vec::new();
+            let mut t = vec![3u8];
+            t.extend_from_slice(title.as_bytes());
+            frames.extend_from_slice(&make_id3_frame_v23(b"TIT2", &t));
+            let mut a = vec![3u8];
+            a.extend_from_slice(artist.as_bytes());
+            frames.extend_from_slice(&make_id3_frame_v23(b"TPE1", &a));
+            if let Some(alb) = album {
+                let mut al = vec![3u8];
+                al.extend_from_slice(alb.as_bytes());
+                frames.extend_from_slice(&make_id3_frame_v23(b"TALB", &al));
+            }
+            if let Some(img) = apic_img {
+                let mut ap = vec![0u8];
+                ap.extend_from_slice(b"image/jpeg\0");
+                ap.push(3u8);
+                ap.push(0u8);
+                ap.extend_from_slice(img);
+                frames.extend_from_slice(&make_id3_frame_v23(b"APIC", &ap));
+            }
+            let mut mp3 = Vec::new();
+            mp3.extend_from_slice(b"ID3");
+            mp3.extend_from_slice(&[3, 0, 0]);
+            mp3.extend_from_slice(&encode_synchsafe(frames.len() as u32));
+            mp3.extend_from_slice(&frames);
+            mp3
+        };
+
+        // Album folder: track1 has embedded cover, track2 has NO embedded cover (must inherit!),
+        // track3 has a track-stem `.webp` sidecar (must win over sibling & folder).
+        let t1_path = album_dir.join("01 - Track One.mp3");
+        let t2_path = album_dir.join("02 - Track Two.mp3");
+        let t3_path = album_dir.join("03 - Track Three.mp3");
+        fs::write(
+            &t1_path,
+            make_mp3("Track One", "Aimer", Some("Sun Dance"), Some(&jpeg_emb)),
+        )
+        .expect("write t1");
+        fs::write(&t2_path, make_mp3("Track Two", "Aimer", Some("Sun Dance"), None))
+            .expect("write t2");
+        fs::write(
+            &t3_path,
+            make_mp3("Track Three", "Aimer", Some("Sun Dance"), None),
+        )
+        .expect("write t3");
+        fs::write(album_dir.join("03 - Track Three.webp"), &webp_folder)
+            .expect("write stem webp");
+
+        // Loose Downloads folder: loose1 has stem `.png` cover, loose2 has NO album tag and NO cover.
+        // loose2 MUST NOT inherit loose1's cover because folder "Downloads" is generic!
+        let l1_path = loose_dir.join("Single A.mp3");
+        let l2_path = loose_dir.join("Single B.mp3");
+        fs::write(&l1_path, make_mp3("Single A", "Artist X", None, None)).expect("write l1");
+        fs::write(loose_dir.join("Single A.png"), &png_a).expect("write l1 stem png");
+        fs::write(&l2_path, make_mp3("Single B", "Artist Y", None, None)).expect("write l2");
+
+        let src = LocalNasSource {
+            id: make_source_id(LocalSourceKind::LocalFolder, &tmp_dir.to_string_lossy()),
+            name: "CoverTest".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: tmp_dir.to_string_lossy().to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        };
+
+        let bundle = scan_and_fetch_home(&[src], true).await.expect("scan");
+        let find_art = |name: &str| {
+            bundle
+                .songs
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.artwork_url.clone())
+        };
+
+        let a1 = find_art("Track One").expect("t1 embedded art");
+        let a2 = find_art("Track Two").expect("t2 must inherit sibling art");
+        let a3 = find_art("Track Three").expect("t3 stem sidecar art");
+        let al1 = find_art("Single A").expect("loose1 stem png art");
+        let al2 = find_art("Single B");
+
+        assert!(a1.starts_with("local-art://emb-"));
+        assert_eq!(a2, a1, "coverless track in same album must inherit sibling cover");
+        assert!(a3.starts_with("local-art://stem-"), "stem .webp sidecar must work");
+        assert_ne!(a3, a1, "stem sidecar must remain distinct from sibling cover");
+        assert!(al1.starts_with("local-art://stem-"));
+        assert!(
+            al2.is_none(),
+            "loose single in generic Downloads folder must NOT inherit unrelated cover"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_online_cover_scoring_url_upscaling_dedup_and_disk_cache() {
+        // 1. iTunes URL upscaling
+        assert_eq!(
+            upscale_itunes_artwork_url(
+                "http://is1-ssl.mzstatic.com/image/thumb/Music125/v4/aa/bb/100x100bb.jpg"
+            ),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/aa/bb/600x600bb.jpg"
+        );
+        assert_eq!(
+            upscale_itunes_artwork_url(
+                "https://is2-ssl.mzstatic.com/image/thumb/Music/60x60bb-85.png"
+            ),
+            "https://is2-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg"
+        );
+
+        // 2. Deduplication key collapses entire album into 1 key; generic folder uses track key
+        let k_alb_1 = make_online_cover_lookup_key("晴天", "周杰伦", "叶惠美");
+        let k_alb_2 = make_online_cover_lookup_key("以父之名", "周杰伦", "叶惠美");
+        assert_eq!(k_alb_1, k_alb_2, "same album + artist must deduplicate to 1 key");
+        assert!(k_alb_1.as_deref().unwrap().starts_with("alb:"));
+
+        let k_loose_1 = make_online_cover_lookup_key("晴天 [FLAC]", "周杰伦", "Downloads");
+        let k_loose_2 = make_online_cover_lookup_key("夜曲 [320kbps]", "周杰伦", "Downloads");
+        assert_ne!(k_loose_1, k_loose_2);
+        assert!(k_loose_1.as_deref().unwrap().starts_with("trk:"));
+
+        // Non-music ASMR must be skipped
+        assert!(make_online_cover_lookup_key("雨声助眠白噪音", "ASMR", "助眠").is_none());
+
+        // 3. Strict candidate scoring: accept exact studio match, reject wrong artist/title/edition/placeholder
+        let good_url = "https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg";
+        let sc_exact = score_online_cover_candidate(
+            "晴天 [FLAC]",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.5,
+            good_url,
+        );
+        assert!(sc_exact >= ONLINE_COVER_MATCH_THRESHOLD, "exact match score={sc_exact}");
+
+        // Wrong artist MUST be strictly rejected (0.0) even with identical title!
+        let sc_wrong_artist = score_online_cover_candidate(
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            "晴天",
+            "翻唱达人",
+            "翻唱合集",
+            269.0,
+            good_url,
+        );
+        assert_eq!(sc_wrong_artist, 0.0, "wrong artist must always be rejected");
+
+        // Wrong title (different song, different album) MUST be rejected
+        let sc_wrong_title = score_online_cover_candidate(
+            "晴天",
+            "周杰伦",
+            "Downloads",
+            269.0,
+            "稻香",
+            "周杰伦",
+            "魔杰座",
+            223.0,
+            good_url,
+        );
+        assert_eq!(sc_wrong_title, 0.0, "unrelated song title must be rejected");
+
+        // DJ Remix / Cover mismatch MUST be rejected
+        let sc_remix = score_online_cover_candidate(
+            "Blinding Lights",
+            "The Weeknd",
+            "Downloads",
+            200.0,
+            "Blinding Lights (DJ Remix Cover)",
+            "The Weeknd",
+            "Club Mixes",
+            260.0,
+            good_url,
+        );
+        assert_eq!(sc_remix, 0.0, "DJ remix/cover mismatch must be rejected");
+
+        // Placeholder URL MUST be rejected
+        let sc_placeholder = score_online_cover_candidate(
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            "https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg",
+        );
+        assert_eq!(sc_placeholder, 0.0);
+
+        // Album-level candidate scoring
+        assert!(
+            score_online_album_cover_candidate("After Hours", "The Weeknd", "After Hours", "The Weeknd", good_url)
+                >= ONLINE_COVER_ALBUM_MATCH_THRESHOLD
+        );
+        assert_eq!(
+            score_online_album_cover_candidate("After Hours", "The Weeknd", "After Hours", "Other Band", good_url),
+            0.0
+        );
+
+        // 4. Persistent disk cache roundtrip + negative-hit TTL + bounded eviction
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_cover_cache_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(8)
+        ));
+        let cache_path = tmp_dir.join("local_cover_cache.json");
+        set_test_cover_cache_path_override(Some(cache_path.clone()));
+
+        let now = 1_750_000_000u64;
+        cover_cache_put_at("alb:afterhours|theweeknd".to_string(), Some(good_url.to_string()), "itunes", now);
+        cover_cache_put_at("trk:rareunreleased|nobody".to_string(), None, "", now);
+        assert!(cache_path.is_file(), "atomic disk save must create cache file");
+
+        // Simulate restart by reloading from disk
+        set_test_cover_cache_path_override(Some(cache_path.clone()));
+        assert_eq!(
+            cover_cache_get_at("alb:afterhours|theweeknd", now + 3600),
+            CoverCacheLookup::Hit(good_url.to_string())
+        );
+        assert_eq!(
+            cover_cache_get_at("trk:rareunreleased|nobody", now + 3600),
+            CoverCacheLookup::NegativeFresh
+        );
+        // Past negative TTL (7 days + 1s) -> Miss so it can retry later
+        assert_eq!(
+            cover_cache_get_at(
+                "trk:rareunreleased|nobody",
+                now + LOCAL_COVER_NEGATIVE_TTL_SECS + 1
+            ),
+            CoverCacheLookup::Miss
+        );
+
+        // Bounded eviction drops negative hits & oldest entries cleanly
+        let mut bounded = LocalCoverCacheFile {
+            version: LOCAL_COVER_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+        bounded.entries.insert(
+            "neg_old".to_string(),
+            LocalCoverCacheEntry {
+                url: None,
+                source: String::new(),
+                updated_at: now,
+                last_used_at: now,
+            },
+        );
+        bounded.entries.insert(
+            "pos_old".to_string(),
+            LocalCoverCacheEntry {
+                url: Some(good_url.to_string()),
+                source: "itunes".to_string(),
+                updated_at: now,
+                last_used_at: now,
+            },
+        );
+        bounded.entries.insert(
+            "pos_new".to_string(),
+            LocalCoverCacheEntry {
+                url: Some(good_url.to_string()),
+                source: "itunes".to_string(),
+                updated_at: now + 100,
+                last_used_at: now + 100,
+            },
+        );
+        prune_cover_cache_entries(&mut bounded, now + 120, 2);
+        assert_eq!(bounded.entries.len(), 2);
+        assert!(!bounded.entries.contains_key("neg_old"));
+        assert!(bounded.entries.contains_key("pos_old"));
+        assert!(bounded.entries.contains_key("pos_new"));
+
+        // 5. Batch matcher applies cached album cover to ALL album tracks with 0 network lookups
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let now_real = unix_now_secs();
+        cover_cache_put_at(
+            "alb:afterhours|theweeknd".to_string(),
+            Some(good_url.to_string()),
+            "itunes",
+            now_real,
+        );
+        cover_cache_put_at(
+            "trk:rareunreleased|nobody".to_string(),
+            None,
+            "",
+            now_real,
+        );
+        let batch_tracks = vec![
+            AgentTrackInput {
+                id: "local:ah1".to_string(),
+                name: "Blinding Lights".to_string(),
+                artist_name: "The Weeknd".to_string(),
+                album_name: "After Hours".to_string(),
+                ..Default::default()
+            },
+            AgentTrackInput {
+                id: "local:ah2".to_string(),
+                name: "Save Your Tears".to_string(),
+                artist_name: "The Weeknd".to_string(),
+                album_name: "After Hours".to_string(),
+                ..Default::default()
+            },
+            AgentTrackInput {
+                id: "local:neg1".to_string(),
+                name: "Rare Unreleased".to_string(),
+                artist_name: "Nobody".to_string(),
+                album_name: "Downloads".to_string(),
+                ..Default::default()
+            },
+        ];
+        // `max_lookups = 0` proves ZERO network calls happen while cached hits fan out to every sibling!
+        let batch_matched = rt.block_on(match_online_covers_for_tracks(&batch_tracks, 0));
+        assert_eq!(batch_matched.len(), 2);
+        assert_eq!(batch_matched.get("local:ah1").map(String::as_str), Some(good_url));
+        assert_eq!(batch_matched.get("local:ah2").map(String::as_str), Some(good_url));
+        assert!(!batch_matched.contains_key("local:neg1"));
+
+        // 6. `apply_matched_covers_to_bundle` patches songs, albums, artists, and shelves
+        let mut bundle = LocalHomeBundle {
+            songs: vec![AgentTrackInput {
+                id: "local:abc".to_string(),
+                name: "晴天".to_string(),
+                artist_name: "周杰伦".to_string(),
+                album_name: "叶惠美".to_string(),
+                ..Default::default()
+            }],
+            albums: vec![LocalCard {
+                id: "alb-1".to_string(),
+                kind: "local-album".to_string(),
+                title: "叶惠美".to_string(),
+                ..Default::default()
+            }],
+            artists: vec![LocalCard {
+                id: "art-1".to_string(),
+                kind: "local-artist".to_string(),
+                title: "周杰伦".to_string(),
+                ..Default::default()
+            }],
+            shelves: vec![EditorialShelf {
+                title: "最近添加".to_string(),
+                subtitle: String::new(),
+                kind: EditorialShelfKind::SquareShelf,
+                items: vec![EditorialItem {
+                    id: "alb-1".to_string(),
+                    kind: "local-album".to_string(),
+                    play_kind: "local-album".to_string(),
+                    title: "叶惠美".to_string(),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut matched = HashMap::new();
+        matched.insert("local:abc".to_string(), good_url.to_string());
+        let patched = apply_matched_covers_to_bundle(&mut bundle, &matched);
+        assert_eq!(patched, 4);
+        assert_eq!(bundle.songs[0].artwork_url.as_deref(), Some(good_url));
+        assert_eq!(bundle.albums[0].artwork_url.as_deref(), Some(good_url));
+        assert_eq!(bundle.artists[0].artwork_url.as_deref(), Some(good_url));
+        assert_eq!(bundle.shelves[0].items[0].artwork_url, good_url);
+
+        set_test_cover_cache_path_override(None);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_dir_image_inventory_corrupt_fallback_and_multidisc_parent_cover() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_dir_inv_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(9)
+        ));
+        let album_root = tmp_dir.join("MultiDiscAlbum");
+        let cd1_dir = album_root.join("CD1");
+        fs::create_dir_all(&cd1_dir).expect("create cd1 dir");
+
+        let mut valid_png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        valid_png.extend_from_slice(b"PARENT_VALID_PNG");
+        let mut stem_png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        stem_png.extend_from_slice(b"STEM_VALID_PNG!!");
+
+        // Parent album dir has a corrupt `cover.jpg` AND a valid `folder.png` -> must fall through to `folder.png`
+        fs::write(album_root.join("cover.jpg"), b"not actually a valid jpeg file header").expect("write bad cover");
+        fs::write(album_root.join("folder.png"), &valid_png).expect("write valid folder.png");
+
+        // CD1 has track A (no stem cover -> inherits parent `folder.png` via cached DirImageInventory)
+        // and track B (corrupt `.jpg` + valid `.png` stem -> must fall through to valid `.png` stem)
+        let track_a = cd1_dir.join("01 - Overture.wav");
+        let track_b = cd1_dir.join("02 - Finale.wav");
+        fs::write(&track_a, build_test_wav(44_100, 2, 16, 1)).expect("write track a");
+        fs::write(&track_b, build_test_wav(44_100, 2, 16, 1)).expect("write track b");
+        fs::write(cd1_dir.join("02 - Finale.jpg"), b"corrupt stem jpeg payload bytes").expect("write bad stem jpg");
+        fs::write(cd1_dir.join("02 - Finale.png"), &stem_png).expect("write good stem png");
+
+        let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
+        let art_a = find_local_artwork_for_path(&track_a, None, &mut dir_cache)
+            .expect("CD1 track A must resolve parent folder cover");
+        let art_b = find_local_artwork_for_path(&track_b, None, &mut dir_cache)
+            .expect("CD1 track B must fall through corrupt .jpg to valid .png stem");
+
+        assert!(art_a.starts_with("local-art://dir-"));
+        assert!(art_b.starts_with("local-art://stem-"));
+        assert_ne!(art_a, art_b);
+        // Both `CD1` and `MultiDiscAlbum` are now cached in `dir_cache` (exact 2 entries, zero extra read_dir!)
+        assert_eq!(dir_cache.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

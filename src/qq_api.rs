@@ -12,6 +12,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const QQ_REFERER: &str = "https://y.qq.com/";
@@ -40,6 +41,19 @@ static QQ_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
         .expect("qq music http client")
+});
+
+/// Dedicated no-redirect HTTP client for QQ / WeChat QR login so every redirect host is validated
+/// against official Tencent auth domains and every `Set-Cookie` header is captured cleanly.
+static QQ_QR_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .tcp_nodelay(true)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .expect("qq music qr http client")
 });
 
 /// Per-process pseudo-random 10-digit numeric GUID used by `musicu.fcg` stream & search requests.
@@ -114,6 +128,70 @@ impl QQCookieAuth {
     pub fn has_auth(&self) -> bool {
         !self.uin.is_empty() && !self.keyst.is_empty()
     }
+}
+
+/// Lightweight diagnostic summary of a pasted QQ Music cookie string (used by UI to warn when
+/// `document.cookie` omitted HttpOnly `qm_keyst` / `qqmusic_key`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QQCookieDiag {
+    pub has_uin: bool,
+    pub has_keyst: bool,
+    pub is_wechat: bool,
+}
+
+/// Supported QR code login providers for QQ Music.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QQQrLoginMode {
+    #[default]
+    QQ,
+    WeChat,
+}
+
+/// State of an active QQ Music QR code login session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QQQrStatus {
+    #[default]
+    Waiting,
+    Scanned,
+    Confirmed,
+    Expired,
+    Error,
+}
+
+/// Active QR code login session returned by [`create_qq_qr_session`].
+/// `qr_png_bytes` contains raw WIC-decodable QR image bytes (PNG for QQ, JPEG for WeChat) suitable
+/// for direct upload via `D2DRenderer::insert_artwork_bytes`.
+#[derive(Clone, Debug, Default)]
+pub struct QQQrSession {
+    /// `qrsig` cookie token for QQ QR login, or WeChat QR `uuid` for WeChat QR login.
+    pub qrsig: String,
+    pub qr_png_bytes: Vec<u8>,
+    pub mode: QQQrLoginMode,
+    pub status: QQQrStatus,
+    pub status_text: String,
+    /// Last WeChat long-poll status code (e.g. `Some(404)` after scan) forwarded via `&last=...`.
+    pub last_code: Option<i64>,
+}
+
+impl QQQrSession {
+    /// Applies a [`QQQrPollResult`] to update local session status and long-poll cursor.
+    pub fn apply_poll_result(&mut self, res: &QQQrPollResult) {
+        self.status = res.status;
+        self.status_text = res.message.clone();
+        if res.next_last_code.is_some() {
+            self.last_code = res.next_last_code;
+        }
+    }
+}
+
+/// Result of a single [`poll_qq_qr_session`] check.
+#[derive(Clone, Debug, Default)]
+pub struct QQQrPollResult {
+    pub status: QQQrStatus,
+    pub message: String,
+    pub cookie: Option<String>,
+    pub nickname: Option<String>,
+    pub next_last_code: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -299,6 +377,39 @@ pub fn compute_qq_gtk(key: &str) -> u64 {
     h & 0x7fff_ffff
 }
 
+/// Computes both legacy (`g_tk`, preferring `p_skey`/`skey` then `qm_keyst`) and modern
+/// (`g_tk_new_20200303`, preferring `qm_keyst`/`qqmusic_key` then `p_skey`/`skey`) CSRF tokens.
+/// WeChat and QR logins frequently omit `p_skey`; in that case both tokens derive from `keyst`.
+pub fn compute_qq_gtk_pair(auth: &QQCookieAuth) -> (u64, u64) {
+    let new_seed = if !auth.keyst.is_empty() {
+        auth.keyst.as_str()
+    } else if !auth.p_skey.is_empty() {
+        auth.p_skey.as_str()
+    } else {
+        ""
+    };
+    let new_gtk = if new_seed.is_empty() {
+        5381
+    } else {
+        compute_qq_gtk(new_seed)
+    };
+    let legacy_gtk = if !auth.p_skey.is_empty() {
+        compute_qq_gtk(&auth.p_skey)
+    } else {
+        new_gtk
+    };
+    (legacy_gtk, new_gtk)
+}
+
+/// Computes QQ ptlogin2 `ptqrtoken` using hash33 seeded at `0` from the `qrsig` cookie value.
+pub fn compute_qq_ptqrtoken(qrsig: &str) -> u64 {
+    let mut e: u64 = 0;
+    for &b in qrsig.as_bytes() {
+        e = e.wrapping_add(e << 5).wrapping_add(b as u64);
+    }
+    e & 0x7fff_ffff
+}
+
 fn sanitize_uin_digits(raw: &str) -> String {
     let stripped = raw
         .trim()
@@ -310,6 +421,23 @@ fn sanitize_uin_digits(raw: &str) -> String {
     } else {
         String::new()
     }
+}
+
+#[inline]
+fn is_usable_qq_keyst(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    !matches!(
+        t.to_ascii_lowercase().as_str(),
+        "null" | "undefined" | "none" | "deleted" | "0" | "false"
+    )
+}
+
+#[inline]
+fn is_prefixed_qq_keyst(raw: &str) -> bool {
+    raw.starts_with("Q_H_L_") || raw.starts_with("W_X_")
 }
 
 /// Parses any pasted QQ Music cookie format (browser cookie string, `Cookie:`/`Set-Cookie:` header,
@@ -384,17 +512,24 @@ pub fn parse_qq_cookie_auth(raw_cookie: &str) -> QQCookieAuth {
     }
 
     let mut uin_direct = String::new();
+    let mut qqmusic_uin = String::new();
+    let mut musicid = String::new();
+    let mut str_musicid = String::new();
     let mut p_uin = String::new();
     let mut o_cookie_uin = String::new();
     let mut wxuin = String::new();
-    let mut keyst = String::new();
+    let mut qm_keyst_val = String::new();
+    let mut qqmusic_key_val = String::new();
+    let mut musickey_val = String::new();
+    let mut last_any_keyst = String::new();
     let mut encrypt_uin = String::new();
     let mut p_skey = String::new();
     let mut skey = String::new();
     let mut explicit_login_type: Option<u8> = None;
     let mut saw_wx_marker = false;
-    let mut norm_parts: Vec<String> = Vec::with_capacity(pairs.len());
-    let mut key_index: HashMap<String, usize> = HashMap::with_capacity(pairs.len());
+    let mut saw_qq_marker = false;
+    let mut norm_parts: Vec<String> = Vec::with_capacity(pairs.len() + 4);
+    let mut key_index: HashMap<String, usize> = HashMap::with_capacity(pairs.len() + 4);
 
     for (k, v) in pairs {
         if k.bytes()
@@ -409,6 +544,24 @@ pub fn parse_qq_cookie_auth(raw_cookie: &str) -> QQCookieAuth {
                 let d = sanitize_uin_digits(&v);
                 if !d.is_empty() {
                     uin_direct = d;
+                }
+            }
+            "qqmusic_uin" => {
+                let d = sanitize_uin_digits(&v);
+                if !d.is_empty() {
+                    qqmusic_uin = d;
+                }
+            }
+            "musicid" => {
+                let d = sanitize_uin_digits(&v);
+                if !d.is_empty() {
+                    musicid = d;
+                }
+            }
+            "str_musicid" => {
+                let d = sanitize_uin_digits(&v);
+                if !d.is_empty() {
+                    str_musicid = d;
                 }
             }
             "p_uin" => {
@@ -433,23 +586,40 @@ pub fn parse_qq_cookie_auth(raw_cookie: &str) -> QQCookieAuth {
             "wxopenid" | "wxrefresh_token" | "wxunionid" => {
                 saw_wx_marker = true;
             }
-            "qm_keyst" | "qqmusic_key" => {
-                if !v.is_empty() {
-                    keyst = v.clone();
+            "psrf_qqaccess_token" | "psrf_qqopenid" | "psrf_qqrefresh_token" => {
+                saw_qq_marker = true;
+            }
+            "qm_keyst" => {
+                if is_usable_qq_keyst(&v) {
+                    qm_keyst_val = v.clone();
+                    last_any_keyst = v.clone();
+                }
+            }
+            "qqmusic_key" => {
+                if is_usable_qq_keyst(&v) {
+                    qqmusic_key_val = v.clone();
+                    last_any_keyst = v.clone();
+                }
+            }
+            "musickey" => {
+                if is_usable_qq_keyst(&v) {
+                    musickey_val = v.clone();
+                    last_any_keyst = v.clone();
                 }
             }
             "euin" | "encrypt_uin" => {
-                if !v.is_empty() {
-                    encrypt_uin = v.clone();
+                let ev = v.trim();
+                if !ev.is_empty() && ev != "0" {
+                    encrypt_uin = ev.to_string();
                 }
             }
             "p_skey" => {
-                if !v.is_empty() {
+                if is_usable_qq_keyst(&v) {
                     p_skey = v.clone();
                 }
             }
             "skey" => {
-                if !v.is_empty() {
+                if is_usable_qq_keyst(&v) {
                     skey = v.clone();
                 }
             }
@@ -478,21 +648,71 @@ pub fn parse_qq_cookie_auth(raw_cookie: &str) -> QQCookieAuth {
         }
     }
 
-    let is_wechat_login = explicit_login_type == Some(1)
-        || (explicit_login_type.is_none() && (saw_wx_marker || keyst.starts_with("W_X_")));
-    let final_uin = if is_wechat_login {
-        [&wxuin, &uin_direct, &p_uin, &o_cookie_uin]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_default()
+    // Prefer active prefixed keys (`Q_H_L_` / `W_X_`) over stale/unprefixed keys across
+    // `qm_keyst`, `qqmusic_key`, and `musickey`, falling back to last usable non-empty key.
+    let keyst = if is_prefixed_qq_keyst(&qm_keyst_val) {
+        qm_keyst_val
+    } else if is_prefixed_qq_keyst(&qqmusic_key_val) {
+        qqmusic_key_val
+    } else if is_prefixed_qq_keyst(&musickey_val) {
+        musickey_val
     } else {
-        [&uin_direct, &p_uin, &o_cookie_uin, &wxuin]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_default()
+        last_any_keyst
     };
+
+    // Explicit token prefix ALWAYS beats stale browser cookies (`wxuin`/`wxopenid`/stale `login_type`).
+    let forced_login_type = if keyst.starts_with("Q_H_L_") {
+        Some(2u8)
+    } else if keyst.starts_with("W_X_") {
+        Some(1u8)
+    } else {
+        None
+    };
+
+    let is_wechat_login = match forced_login_type {
+        Some(1) => true,
+        Some(2) => false,
+        _ => {
+            explicit_login_type == Some(1)
+                || (explicit_login_type.is_none()
+                    && saw_wx_marker
+                    && (!saw_qq_marker || !wxuin.is_empty()))
+        }
+    };
+
+    // Preserve non-digit `euin` fallback when numeric UIN fields are absent instead of wiping to "".
+    let final_uin = if is_wechat_login {
+        [
+            &wxuin,
+            &musicid,
+            &str_musicid,
+            &qqmusic_uin,
+            &uin_direct,
+            &p_uin,
+            &o_cookie_uin,
+            &encrypt_uin,
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_default()
+    } else {
+        [
+            &uin_direct,
+            &qqmusic_uin,
+            &musicid,
+            &str_musicid,
+            &p_uin,
+            &o_cookie_uin,
+            &wxuin,
+            &encrypt_uin,
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_default()
+    };
+
     let effective_skey = if !p_skey.is_empty() { p_skey } else { skey };
     let gtk_seed = if !keyst.is_empty() {
         keyst.as_str()
@@ -506,15 +726,63 @@ pub fn parse_qq_cookie_auth(raw_cookie: &str) -> QQCookieAuth {
     } else {
         compute_qq_gtk(gtk_seed)
     };
-    let login_type = explicit_login_type.unwrap_or_else(|| {
-        if saw_wx_marker || keyst.starts_with("W_X_") {
-            1
-        } else if !final_uin.is_empty() || !keyst.is_empty() {
-            2
-        } else {
-            0
-        }
+    let login_type = forced_login_type.unwrap_or_else(|| {
+        explicit_login_type.unwrap_or_else(|| {
+            if is_wechat_login {
+                1
+            } else if !final_uin.is_empty() || !keyst.is_empty() {
+                2
+            } else {
+                0
+            }
+        })
     });
+
+    // Mirror active key into both `qm_keyst` and `qqmusic_key`, ensure canonical `uin`/`wxuin`,
+    // and keep `login_type`/`tmeLoginType` consistent when overridden by token prefix.
+    fn upsert_norm(
+        norm_parts: &mut Vec<String>,
+        key_index: &mut HashMap<String, usize>,
+        canonical_key: &str,
+        value: &str,
+    ) {
+        if value.is_empty() {
+            return;
+        }
+        let kl = canonical_key.to_ascii_lowercase();
+        let entry = format!("{canonical_key}={value}");
+        if let Some(&idx) = key_index.get(&kl) {
+            norm_parts[idx] = entry;
+        } else {
+            key_index.insert(kl, norm_parts.len());
+            norm_parts.push(entry);
+        }
+    }
+    if !keyst.is_empty() {
+        upsert_norm(&mut norm_parts, &mut key_index, "qm_keyst", &keyst);
+        upsert_norm(&mut norm_parts, &mut key_index, "qqmusic_key", &keyst);
+    }
+    if !final_uin.is_empty() && final_uin.bytes().all(|b| b.is_ascii_digit()) {
+        if is_wechat_login {
+            if !key_index.contains_key("wxuin") {
+                upsert_norm(&mut norm_parts, &mut key_index, "wxuin", &final_uin);
+            }
+            if !key_index.contains_key("uin") {
+                upsert_norm(&mut norm_parts, &mut key_index, "uin", &final_uin);
+            }
+        } else if !key_index.contains_key("uin") {
+            upsert_norm(&mut norm_parts, &mut key_index, "uin", &final_uin);
+        }
+    }
+    if forced_login_type.is_some() {
+        let lt_str = login_type.to_string();
+        if key_index.contains_key("tmelogintype") {
+            upsert_norm(&mut norm_parts, &mut key_index, "tmeLoginType", &lt_str);
+        }
+        if key_index.contains_key("login_type") {
+            upsert_norm(&mut norm_parts, &mut key_index, "login_type", &lt_str);
+        }
+    }
 
     QQCookieAuth {
         uin: final_uin,
@@ -524,6 +792,17 @@ pub fn parse_qq_cookie_auth(raw_cookie: &str) -> QQCookieAuth {
         g_tk,
         login_type,
         normalized_cookie: norm_parts.join("; "),
+    }
+}
+
+/// Inspects a raw QQ Music cookie string to report whether account identity (`uin`/`euin`),
+/// HttpOnly auth key (`qm_keyst`/`qqmusic_key`/`musickey`), and WeChat login mode are present.
+pub fn inspect_qq_cookie(raw: &str) -> QQCookieDiag {
+    let auth = parse_qq_cookie_auth(raw);
+    QQCookieDiag {
+        has_uin: !auth.uin.is_empty(),
+        has_keyst: !auth.keyst.is_empty(),
+        is_wechat: auth.login_type == 1,
     }
 }
 
@@ -831,6 +1110,127 @@ pub fn parse_qq_song_modern(v: &Value, fallback_art: Option<&str>) -> Option<Age
     })
 }
 
+/// Constructs a unified Web `y.qq.com` `comm` payload shared by `verify_account_profile`,
+/// `request_vkey_batch`, and Stage 4 of `resolve_song_stream` (no Android Lite `qqmusiclight` fields).
+fn build_qq_web_comm(auth: &QQCookieAuth, ct: u32, guid: &str) -> Value {
+    let uin_str = if auth.uin.is_empty() {
+        "0"
+    } else {
+        auth.uin.as_str()
+    };
+    let mut comm = json!({
+        "ct": ct,
+        "cv": 0,
+        "format": "json",
+        "platform": "yqq",
+        "tmeAppID": "qqmusic",
+        "guid": guid,
+        "g_tk": auth.g_tk,
+        "g_tk_new_20200303": auth.g_tk,
+        "uin": uin_str,
+        "qq": uin_str
+    });
+    if !auth.keyst.is_empty() {
+        comm["authst"] = Value::String(auth.keyst.clone());
+    }
+    if auth.login_type > 0 {
+        comm["tmeLoginType"] = json!(auth.login_type);
+    }
+    comm
+}
+
+async fn qq_musicu_with_exact_comm(
+    mut body: Value,
+    cookie: Option<&str>,
+    comm: Value,
+) -> Result<Value, String> {
+    let auth = cookie.map(parse_qq_cookie_auth).unwrap_or_default();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("comm".to_string(), comm);
+    }
+    let mut req = QQ_HTTP
+        .post(QQ_MUSICU_URL)
+        .header("Referer", QQ_REFERER)
+        .header("Origin", QQ_ORIGIN)
+        .header("Content-Type", "application/json")
+        .json(&body);
+    if !auth.normalized_cookie.is_empty()
+        && !auth.normalized_cookie.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        req = req.header("Cookie", auth.normalized_cookie.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("QQ 音乐接口请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
+}
+
+fn build_qq_musicu_write_url(auth: &QQCookieAuth, g_tk: u64, g_tk_new: u64) -> String {
+    let login_uin = if !auth.uin.is_empty() && auth.uin.bytes().all(|b| b.is_ascii_digit()) {
+        auth.uin.as_str()
+    } else {
+        "0"
+    };
+    format!(
+        "{QQ_MUSICU_URL}?g_tk={g_tk}&g_tk_new_20200303={g_tk_new}&loginUin={login_uin}&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+    )
+}
+
+async fn qq_musicu_web_write(
+    mut body: Value,
+    auth: &QQCookieAuth,
+    ct: u32,
+    g_tk: u64,
+    g_tk_new: u64,
+) -> Result<Value, String> {
+    let mut comm = build_qq_web_comm(auth, ct, &QQ_SESSION_GUID);
+    comm["g_tk"] = json!(g_tk);
+    comm["g_tk_new_20200303"] = json!(g_tk_new);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("comm".to_string(), comm);
+    }
+    let url = build_qq_musicu_write_url(auth, g_tk, g_tk_new);
+    let mut req = QQ_HTTP
+        .post(&url)
+        .header("Referer", QQ_REFERER)
+        .header("Origin", QQ_ORIGIN)
+        .header("Content-Type", "application/json; charset=UTF-8")
+        .json(&body);
+    if !auth.normalized_cookie.is_empty()
+        && !auth.normalized_cookie.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        req = req.header("Cookie", auth.normalized_cookie.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("QQ 音乐写接口请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("QQ 音乐写接口 HTTP {}", resp.status().as_u16()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("QQ 音乐写接口读取响应失败: {e}"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("QQ 音乐写接口返回空响应体".to_string());
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .or_else(|_| {
+            extract_json_object_from_jsonp(trimmed)
+                .ok_or_else(|| "响应不含有效 JSON 对象".to_string())
+                .and_then(|s| serde_json::from_str::<Value>(s).map_err(|e| e.to_string()))
+        })
+        .map_err(|e| format!("QQ 音乐写接口响应解析失败: {e}"))
+}
+
 async fn qq_musicu_with_comm(
     mut body: Value,
     cookie: Option<&str>,
@@ -1132,15 +1532,16 @@ fn evaluate_qq_account_profile(
         (false, 0, String::new())
     };
 
+    let acct_tag = if auth.login_type == 1 { "微信" } else { "QQ" };
     let status = if logged_in && is_vip && !vip_label.is_empty() {
-        format!("已连接：{nick} (QQ {} · {vip_label})", auth.uin)
+        format!("已连接：{nick} ({acct_tag} {} · {vip_label})", auth.uin)
     } else if logged_in {
-        format!("已连接：{nick} (QQ {} · 已携带鉴权 Key)", auth.uin)
+        format!("已连接：{nick} ({acct_tag} {} · 已携带鉴权 Key)", auth.uin)
     } else if has_key {
-        "QQ 音乐登录态已失效或 Cookie 无效，请重新从 y.qq.com 复制完整 Cookie".to_string()
+        "QQ 音乐登录态已失效或 Cookie 无效，请重新扫码登录或从 y.qq.com 复制完整 Cookie".to_string()
     } else {
         format!(
-            "已识别账号：{nick} (QQ {} · 未检测到 qm_keyst，仅限公开歌单)",
+            "已识别账号：{nick} ({acct_tag} {} · 缺少 qm_keyst/qqmusic_key，请使用扫码登录或复制 Network 完整请求 Cookie)",
             auth.uin
         )
     };
@@ -1285,7 +1686,7 @@ pub async fn verify_account_profile(raw_cookie: &str) -> Result<QQAccountProfile
     if trimmed.is_empty() {
         return Ok(QQAccountProfile {
             logged_in: false,
-            message: "未配置 QQ 音乐 Cookie（游客模式可浏览全站巅峰榜/歌单并播放免费曲目）"
+            message: "未配置 QQ 音乐账号（游客模式可浏览全站巅峰榜/歌单；可在设置扫码登录或粘贴完整 Cookie）"
                 .to_string(),
             ..Default::default()
         });
@@ -1294,7 +1695,20 @@ pub async fn verify_account_profile(raw_cookie: &str) -> Result<QQAccountProfile
     if auth.uin.is_empty() {
         return Ok(QQAccountProfile {
             logged_in: false,
-            message: "未从 Cookie 中解析到 uin 字段，请从 y.qq.com 复制完整 Cookie".to_string(),
+            message: "未从 Cookie 中解析到 uin / euin 字段，请使用扫码登录或从 y.qq.com 复制完整 Cookie"
+                .to_string(),
+            ..Default::default()
+        });
+    }
+    if auth.keyst.is_empty() {
+        return Ok(QQAccountProfile {
+            logged_in: false,
+            uin: auth.uin.clone(),
+            encrypt_uin: auth.encrypt_uin.clone(),
+            nickname: auth.uin.clone(),
+            login_type: auth.login_type,
+            message: "Cookie 缺少关键鉴权字段 qm_keyst / qqmusic_key（document.cookie 会省略 HttpOnly Cookie），请使用扫码登录或在开发者工具 Network 请求头中复制完整 Cookie"
+                .to_string(),
             ..Default::default()
         });
     }
@@ -1323,19 +1737,19 @@ pub async fn verify_account_profile(raw_cookie: &str) -> Result<QQAccountProfile
             "param": {}
         }
     });
-    let web_comm = json!({
-        "cv": 0,
-        "platform": "yqq",
-        "tmeAppID": "qqmusic"
-    });
+    let web_comm = build_qq_web_comm(&auth, 24, &QQ_SESSION_GUID);
+    let safe_ck = safe_qq_cookie_header(Some(trimmed));
+    let numeric_uin = auth.uin.bytes().all(|b| b.is_ascii_digit());
     let legacy_url = format!(
         "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid={}&reqfrom=1&format=json",
         auth.uin
     );
-    let safe_ck = safe_qq_cookie_header(Some(trimmed));
 
-    let musicu_fut = qq_musicu_with_comm(musicu_payload, safe_ck.as_deref(), Some(web_comm));
+    let musicu_fut = qq_musicu_with_exact_comm(musicu_payload, safe_ck.as_deref(), web_comm);
     let legacy_fut = async {
+        if !numeric_uin {
+            return Err("non-numeric euin skipped legacy endpoint".to_string());
+        }
         let mut req = QQ_HTTP.get(&legacy_url).header("Referer", QQ_REFERER);
         if let Some(ck) = safe_ck.as_deref() {
             req = req.header("Cookie", ck);
@@ -1394,7 +1808,8 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         auth.uin
     );
 
-    let musicu_fut = qq_musicu(musicu_payload, safe_ck.as_deref());
+    let web_comm = build_qq_web_comm(&auth, 24, &QQ_SESSION_GUID);
+    let musicu_fut = qq_musicu_with_exact_comm(musicu_payload, safe_ck.as_deref(), web_comm);
     let legacy_fut = async {
         let mut req = QQ_HTTP.get(&legacy_url).header("Referer", QQ_REFERER);
         if let Some(ck) = safe_ck.as_deref() {
@@ -1411,6 +1826,8 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
     let musicu_json = musicu_res.unwrap_or(Value::Null);
     let legacy_json = legacy_res.unwrap_or(Value::Null);
+
+    record_user_playlist_dir_mappings(&auth.uin, &musicu_json, &legacy_json);
 
     let (mut out, mut seen_ids) = build_user_playlists_initial(&auth, &musicu_json, &legacy_json);
 
@@ -1475,13 +1892,20 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
                     "param": {"uin": euin, "offset": 0, "size": 100}
                 }
             });
-            if let Ok(fj) = qq_musicu(fav_payload, safe_ck.as_deref()).await {
-                fav_arr_opt = fj
-                    .pointer("/faved/data/v_list")
-                    .or_else(|| fj.pointer("/faved/data/list"))
-                    .and_then(Value::as_array)
-                    .cloned();
-            }
+                if let Ok(fj) = qq_musicu_with_exact_comm(
+                    fav_payload,
+                    safe_ck.as_deref(),
+                    build_qq_web_comm(&auth, 24, &QQ_SESSION_GUID),
+                )
+                .await
+                {
+                    record_user_playlist_dir_mappings(&auth.uin, &fj, &Value::Null);
+                    fav_arr_opt = fj
+                        .pointer("/faved/data/v_list")
+                        .or_else(|| fj.pointer("/faved/data/list"))
+                        .and_then(Value::as_array)
+                        .cloned();
+                }
         }
     }
 
@@ -1944,96 +2368,257 @@ pub async fn fetch_guess_radar_tracks(
 }
 
 // ============================================================================
-// Playlist & Favorite Write Helpers (Clean-Room Authenticated `musicu.fcg`)
+// Playlist & Favorite Write Helpers (Web `musicu.fcg` + Legacy CGI Dual-Path)
 // ============================================================================
+
+const QQ_LEGACY_ADD2SONGDIR_URL: &str =
+    "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg";
+const QQ_LEGACY_DELBATCHSONG_URL: &str =
+    "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg";
+
+#[derive(Clone, Debug, Default)]
+struct UserPlaylistDirCache {
+    /// `(uin, tid) -> dir_id` for user-owned playlists (including Liked Songs `dir_id = 201`).
+    tid_to_dir: HashMap<(String, u64), u64>,
+    /// `(uin, dir_id) -> tid` for user-owned playlists.
+    dir_to_tid: HashMap<(String, u64), u64>,
+    /// `(uin, tid)` for read-only collected/favorited playlists created by other users.
+    faved_tids: HashSet<(String, u64)>,
+}
+
+static QQ_USER_PLAYLIST_DIRS: Lazy<RwLock<UserPlaylistDirCache>> =
+    Lazy::new(|| RwLock::new(UserPlaylistDirCache::default()));
+
+/// Extracts `(dir_id, tid)` pairs for user-owned playlists and `tid`s for read-only collected
+/// playlists from `GetPlaylistByUin`, `CgiGetPlaylistFavInfo`, and `fcg_get_profile_homepage.fcg`.
+fn extract_user_playlist_dir_mappings(
+    musicu_json: &Value,
+    legacy_json: &Value,
+) -> (Vec<(u64, u64)>, HashSet<u64>) {
+    let mut owned: Vec<(u64, u64)> = Vec::new();
+    let mut faved: HashSet<u64> = HashSet::new();
+
+    if let Some(arr) = musicu_json
+        .pointer("/created/data/v_playlist")
+        .or_else(|| musicu_json.pointer("/created/data/list"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let dir_id = item
+                .get("dirId")
+                .or_else(|| item.get("dirid"))
+                .and_then(json_u64)
+                .unwrap_or(0);
+            let tid = item
+                .get("tid")
+                .or_else(|| item.get("dissid"))
+                .and_then(json_u64)
+                .unwrap_or(0);
+            if dir_id > 0 && tid > 0 {
+                owned.push((dir_id, tid));
+            }
+        }
+    }
+
+    if let Some(liked_tid) = legacy_json
+        .pointer("/data/mymusic/0/id")
+        .and_then(json_u64)
+        .filter(|&id| id > 0)
+    {
+        owned.push((201, liked_tid));
+    }
+
+    if let Some(arr) = legacy_json
+        .pointer("/data/mydiss/list")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let dir_id = item
+                .get("dirid")
+                .or_else(|| item.get("dirId"))
+                .and_then(json_u64)
+                .unwrap_or(0);
+            let tid = item
+                .get("dissid")
+                .or_else(|| item.get("tid"))
+                .and_then(json_u64)
+                .unwrap_or(0);
+            if dir_id > 0 && tid > 0 {
+                owned.push((dir_id, tid));
+            }
+        }
+    }
+
+    if let Some(arr) = musicu_json
+        .pointer("/faved/data/v_list")
+        .or_else(|| musicu_json.pointer("/faved/data/list"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(tid) = item
+                .get("tid")
+                .or_else(|| item.get("dissid"))
+                .or_else(|| item.get("id"))
+                .and_then(json_u64)
+                .filter(|&id| id > 0)
+            {
+                faved.insert(tid);
+            }
+        }
+    }
+
+    (owned, faved)
+}
+
+fn record_user_playlist_dir_mappings(uin: &str, musicu_json: &Value, legacy_json: &Value) {
+    let clean_uin = uin.trim();
+    if clean_uin.is_empty() {
+        return;
+    }
+    let (owned, faved) = extract_user_playlist_dir_mappings(musicu_json, legacy_json);
+    if owned.is_empty() && faved.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = QQ_USER_PLAYLIST_DIRS.write() {
+        let uin_owned = clean_uin.to_string();
+        for (dir_id, tid) in owned {
+            guard.tid_to_dir.insert((uin_owned.clone(), tid), dir_id);
+            guard.dir_to_tid.insert((uin_owned.clone(), dir_id), tid);
+            guard.faved_tids.remove(&(uin_owned.clone(), tid));
+        }
+        for tid in faved {
+            if !guard.tid_to_dir.contains_key(&(uin_owned.clone(), tid)) {
+                guard.faved_tids.insert((uin_owned.clone(), tid));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QQWriteSongRef {
+    song_id: u64,
+    song_mid: String,
+    song_type: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QQWriteOutcome {
+    Success,
+    AlreadyExists,
+    AuthExpired {
+        code: i64,
+        msg: String,
+    },
+    Rejected {
+        code: i64,
+        data_code: i64,
+        subcode: i64,
+        msg: String,
+    },
+}
 
 #[inline]
 fn normalize_qq_write_song_type(read_type: i64) -> i64 {
     match read_type {
-        0 | 1 => 0,
+        0 | 1 | 13 => 0,
         5 | 111 | 112 | 113 => read_type,
         _ => 1,
     }
 }
 
-/// Resolves numeric `(song_id, song_type)` pairs for a list of song mids in a single `musicu.fcg` batch.
-async fn resolve_song_numeric_refs(
-    song_mids: &[String],
-    cookie: &str,
-) -> Result<Vec<(u64, i64)>, String> {
-    let mut payload_map = serde_json::Map::new();
-    let mut direct_refs: Vec<(usize, u64, i64)> = Vec::new();
-    let mut query_indices: Vec<(usize, String)> = Vec::new();
-
-    for (idx, raw) in song_mids.iter().enumerate() {
-        let mid = strip_qq_id(raw);
-        if mid.is_empty() {
+/// Extracts the outermost balanced `{ ... }` JSON object from raw JSON, JSONP (`callback({...})`),
+/// or legacy HTML `<script>frameElement.callback({...});</script>` responses.
+fn extract_json_object_from_jsonp(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
             continue;
         }
-        if mid.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(id_num) = mid.parse::<u64>() {
-                direct_refs.push((idx, id_num, 0));
-                continue;
-            }
-        }
-        let key = format!("s_{idx}");
-        payload_map.insert(
-            key.clone(),
-            json!({
-                "module": "music.pf_song_detail_svr",
-                "method": "get_song_detail_yqq",
-                "param": {"song_mid": mid}
-            }),
-        );
-        query_indices.push((idx, key));
-    }
-
-    let mut ordered: Vec<(usize, u64, i64)> = direct_refs;
-    if !payload_map.is_empty() {
-        let res = qq_musicu(Value::Object(payload_map), Some(cookie)).await?;
-        for (idx, key) in query_indices {
-            if let Some(ti) = res.pointer(&format!("/{key}/data/track_info")) {
-                if let Some(sid) = ti.get("id").and_then(json_u64).filter(|&n| n > 0) {
-                    let st = ti.get("type").and_then(Value::as_i64).unwrap_or(0);
-                    ordered.push((idx, sid, st));
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return raw.get(start..start + idx + 1);
                 }
             }
+            _ => {}
         }
     }
-
-    ordered.sort_by_key(|(idx, _, _)| *idx);
-    Ok(ordered
-        .into_iter()
-        .map(|(_, sid, st)| (sid, normalize_qq_write_song_type(st)))
-        .collect())
+    None
 }
 
-/// Adds or removes tracks in a user's QQ Music playlist (`music.musicasset.PlaylistDetailWrite`).
-/// For "Liked Songs", pass `dir_id = 201, tid = 0` (or call `like_or_unlike_song`).
-pub async fn add_or_remove_playlist_tracks(
+fn is_qq_auth_expired_code_or_msg(code: i64, subcode: i64, msg: &str) -> bool {
+    if matches!(
+        code,
+        1000 | 1001 | 2000 | 4000 | -1000 | 104003 | 100001
+    ) || matches!(subcode, 1000 | 1001 | 2000 | 4000 | -1000)
+    {
+        return true;
+    }
+    let low = msg.to_ascii_lowercase();
+    low.contains("login")
+        || low.contains("cookie")
+        || low.contains("not auth")
+        || low.contains("unauth")
+        || low.contains("expired")
+        || msg.contains("未登录")
+        || msg.contains("重新登录")
+        || msg.contains("登录态")
+        || msg.contains("登录已过期")
+        || msg.contains("请先登录")
+}
+
+fn is_qq_duplicate_track_code_or_msg(code: i64, data_code: i64, subcode: i64, msg: &str) -> bool {
+    if matches!(code, 80092 | 200105)
+        || matches!(data_code, 80092 | 200105)
+        || matches!(subcode, 80092 | 200105)
+    {
+        return true;
+    }
+    let low = msg.to_ascii_lowercase();
+    low.contains("already exist")
+        || low.contains("duplicate")
+        || msg.contains("已存在")
+        || msg.contains("已经存在")
+        || msg.contains("已添加")
+        || msg.contains("重复添加")
+}
+
+fn build_qq_playlist_write_musicu_payload(
     dir_id: u64,
     tid: u64,
-    song_mids: &[String],
+    refs: &[QQWriteSongRef],
     add: bool,
-    cookie: &str,
-) -> Result<bool, String> {
-    let auth = parse_qq_cookie_auth(cookie);
-    if !auth.has_auth() {
-        return Err("修改 QQ 音乐歌单需要登录账号（请在设置粘贴有效 Cookie）".to_string());
-    }
-    if song_mids.is_empty() {
-        return Ok(false);
-    }
-    let refs = resolve_song_numeric_refs(song_mids, cookie).await?;
-    if refs.is_empty() {
-        return Err("未能解析有效的 QQ 音乐歌曲 ID".to_string());
-    }
+) -> Value {
     let v_song_info: Vec<Value> = refs
-        .into_iter()
-        .map(|(sid, st)| json!({"songId": sid, "songType": st}))
+        .iter()
+        .filter(|r| r.song_id > 0)
+        .map(|r| {
+            let mut item = json!({
+                "songId": r.song_id,
+                "songType": normalize_qq_write_song_type(r.song_type)
+            });
+            if !r.song_mid.is_empty() {
+                item["songMid"] = Value::String(r.song_mid.clone());
+            }
+            item
+        })
         .collect();
     let method = if add { "AddSonglist" } else { "DelSonglist" };
-    let payload = json!({
+    json!({
         "op": {
             "module": "music.musicasset.PlaylistDetailWrite",
             "method": method,
@@ -2044,23 +2629,727 @@ pub async fn add_or_remove_playlist_tracks(
                 "v_songInfo": v_song_info
             }
         }
-    });
-    let res = qq_musicu(payload, Some(cookie)).await?;
-    let code = res
-        .pointer("/op/code")
+    })
+}
+
+fn parse_qq_playlist_write_musicu_response(res: &Value, add: bool) -> QQWriteOutcome {
+    let top_code = res.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let op_node = res.get("op").unwrap_or(&Value::Null);
+    let op_code = op_node
+        .get("code")
         .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    let data_code = res
-        .pointer("/op/data/code")
+        .unwrap_or(if top_code != 0 { top_code } else { -1 });
+    let subcode = op_node
+        .get("subcode")
+        .or_else(|| op_node.pointer("/data/subcode"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    // 80092 indicates song already exists in playlist (idempotent success for add)
-    if code == 0 && (data_code == 0 || (add && data_code == 80092)) {
-        Ok(true)
+    let data_code = op_node
+        .pointer("/data/code")
+        .or_else(|| op_node.pointer("/data/retCode"))
+        .or_else(|| op_node.pointer("/data/ret"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let msg = op_node
+        .pointer("/data/msg")
+        .or_else(|| op_node.pointer("/data/errtip"))
+        .or_else(|| op_node.pointer("/data/errMsg"))
+        .or_else(|| op_node.get("msg"))
+        .or_else(|| res.get("msg"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    if add && is_qq_duplicate_track_code_or_msg(op_code, data_code, subcode, &msg) {
+        return QQWriteOutcome::AlreadyExists;
+    }
+
+    let failed_list_non_empty = op_node
+        .pointer("/data/v_failedSongInfo")
+        .or_else(|| op_node.pointer("/data/v_failSongInfo"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
+    if top_code == 0 && op_code == 0 && data_code == 0 && !failed_list_non_empty {
+        return QQWriteOutcome::Success;
+    }
+
+    let primary_code = if top_code != 0 {
+        top_code
+    } else if op_code != 0 {
+        op_code
     } else {
-        Err(format!(
-            "QQ 音乐歌单写操作失败 (code={code}, data_code={data_code})"
-        ))
+        data_code
+    };
+    if is_qq_auth_expired_code_or_msg(primary_code, subcode, &msg)
+        || is_qq_auth_expired_code_or_msg(data_code, subcode, &msg)
+    {
+        return QQWriteOutcome::AuthExpired {
+            code: primary_code,
+            msg,
+        };
+    }
+
+    QQWriteOutcome::Rejected {
+        code: if top_code != 0 { top_code } else { op_code },
+        data_code,
+        subcode,
+        msg,
+    }
+}
+
+fn build_qq_add2songdir_form(
+    auth: &QQCookieAuth,
+    dir_id: u64,
+    refs: &[QQWriteSongRef],
+    g_tk: u64,
+    g_tk_new: u64,
+) -> Option<Vec<(&'static str, String)>> {
+    let mids: Vec<&str> = refs
+        .iter()
+        .map(|r| r.song_mid.trim())
+        .filter(|m| !m.is_empty() && !m.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    if mids.is_empty() {
+        return None;
+    }
+    let typelist = vec!["13"; mids.len()].join(",");
+    let midlist = mids.join(",");
+    let uin = if !auth.uin.is_empty() && auth.uin.bytes().all(|b| b.is_ascii_digit()) {
+        auth.uin.clone()
+    } else {
+        "0".to_string()
+    };
+    Some(vec![
+        ("loginUin", uin.clone()),
+        ("hostUin", "0".to_string()),
+        ("format", "json".to_string()),
+        ("inCharset", "utf8".to_string()),
+        ("outCharset", "utf-8".to_string()),
+        ("notice", "0".to_string()),
+        ("platform", "yqq.post".to_string()),
+        ("needNewCode", "0".to_string()),
+        ("uin", uin),
+        ("midlist", midlist),
+        ("typelist", typelist),
+        ("dirid", dir_id.to_string()),
+        ("addtype", String::new()),
+        ("formsender", "4".to_string()),
+        ("source", "153".to_string()),
+        ("r2", "0".to_string()),
+        ("r3", "1".to_string()),
+        ("utf8", "1".to_string()),
+        ("g_tk", g_tk.to_string()),
+        ("g_tk_new_20200303", g_tk_new.to_string()),
+    ])
+}
+
+fn build_qq_delbatchsong_form(
+    auth: &QQCookieAuth,
+    dir_id: u64,
+    refs: &[QQWriteSongRef],
+    g_tk: u64,
+    g_tk_new: u64,
+) -> Option<Vec<(&'static str, String)>> {
+    let ids: Vec<String> = refs
+        .iter()
+        .filter(|r| r.song_id > 0)
+        .map(|r| r.song_id.to_string())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let types = vec!["3"; ids.len()].join(",");
+    let uin = if !auth.uin.is_empty() && auth.uin.bytes().all(|b| b.is_ascii_digit()) {
+        auth.uin.clone()
+    } else {
+        "0".to_string()
+    };
+    Some(vec![
+        ("loginUin", uin.clone()),
+        ("hostUin", "0".to_string()),
+        ("format", "json".to_string()),
+        ("inCharset", "utf8".to_string()),
+        ("outCharset", "utf-8".to_string()),
+        ("notice", "0".to_string()),
+        ("platform", "yqq.post".to_string()),
+        ("needNewCode", "0".to_string()),
+        ("uin", uin),
+        ("dirid", dir_id.to_string()),
+        ("ids", ids.join(",")),
+        ("source", "103".to_string()),
+        ("types", types),
+        ("formsender", "4".to_string()),
+        ("flag", "2".to_string()),
+        ("from", "3".to_string()),
+        ("utf8", "1".to_string()),
+        ("g_tk", g_tk.to_string()),
+        ("g_tk_new_20200303", g_tk_new.to_string()),
+    ])
+}
+
+fn parse_qq_legacy_write_response(body: &str, add: bool) -> QQWriteOutcome {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return QQWriteOutcome::Rejected {
+            code: -1,
+            data_code: 0,
+            subcode: 0,
+            msg: "空响应体".to_string(),
+        };
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).or_else(|_| {
+        extract_json_object_from_jsonp(trimmed)
+            .ok_or_else(|| "非 JSON/JSONP 响应".to_string())
+            .and_then(|s| serde_json::from_str::<Value>(s).map_err(|e| e.to_string()))
+    });
+    let Ok(json) = parsed else {
+        return QQWriteOutcome::Rejected {
+            code: -1,
+            data_code: 0,
+            subcode: 0,
+            msg: "无法解析 QQ 音乐旧接口响应".to_string(),
+        };
+    };
+
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    let subcode = json.get("subcode").and_then(Value::as_i64).unwrap_or(0);
+    let msg = json
+        .get("msg")
+        .or_else(|| json.get("message"))
+        .or_else(|| json.get("tips"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    if code == 0 {
+        return QQWriteOutcome::Success;
+    }
+    if add && (code == 2 || is_qq_duplicate_track_code_or_msg(code, 0, subcode, &msg)) {
+        return QQWriteOutcome::AlreadyExists;
+    }
+    if is_qq_auth_expired_code_or_msg(code, subcode, &msg) {
+        return QQWriteOutcome::AuthExpired { code, msg };
+    }
+    QQWriteOutcome::Rejected {
+        code,
+        data_code: 0,
+        subcode,
+        msg,
+    }
+}
+
+fn format_qq_write_error(outcome: &QQWriteOutcome, add: bool) -> String {
+    let action = if add {
+        "添加歌曲到 QQ 音乐歌单"
+    } else {
+        "从 QQ 音乐歌单移除歌曲"
+    };
+    match outcome {
+        QQWriteOutcome::Success | QQWriteOutcome::AlreadyExists => String::new(),
+        QQWriteOutcome::AuthExpired { code, msg } => {
+            if msg.is_empty() {
+                format!("{action}失败：QQ 音乐登录态已过期或 Cookie 无效 (code={code})，请重新扫码登录或更新 Cookie")
+            } else {
+                format!("{action}失败：QQ 音乐登录态已过期或 Cookie 无效 (code={code}: {msg})，请重新扫码登录或更新 Cookie")
+            }
+        }
+        QQWriteOutcome::Rejected {
+            code,
+            data_code,
+            subcode,
+            msg,
+        } => {
+            let mut detail = format!("code={code}");
+            if *data_code != 0 {
+                detail.push_str(&format!(", data_code={data_code}"));
+            }
+            if *subcode != 0 {
+                detail.push_str(&format!(", subcode={subcode}"));
+            }
+            if !msg.is_empty() {
+                format!("{action}失败 ({detail}): {msg}")
+            } else if *code == 80105 || *data_code == 80105 {
+                format!("{action}失败 ({detail})：服务端拒绝该写请求（可能需重新扫码登录或刷新 Cookie）")
+            } else {
+                format!("{action}失败 ({detail})")
+            }
+        }
+    }
+}
+
+/// Resolves `(song_id, song_mid, song_type)` refs for a list of song mids or numeric song IDs
+/// using Web-`comm` `get_song_detail_yqq` with `UniformRuleCtrl.CgiGetTrackInfo` fallback.
+async fn resolve_song_write_refs(
+    song_mids: &[String],
+    auth: &QQCookieAuth,
+) -> Result<Vec<QQWriteSongRef>, String> {
+    let mut payload_map = serde_json::Map::new();
+    let mut ordered: Vec<(usize, QQWriteSongRef)> = Vec::new();
+    let mut mid_queries: Vec<(usize, String, String)> = Vec::new();
+    let mut id_queries: Vec<(usize, String, u64)> = Vec::new();
+
+    for (idx, raw) in song_mids.iter().enumerate() {
+        let cleaned = strip_qq_id(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(id_num) = cleaned.parse::<u64>().ok().filter(|&n| n > 0) {
+                let key = format!("id_{idx}");
+                payload_map.insert(
+                    key.clone(),
+                    json!({
+                        "module": "music.pf_song_detail_svr",
+                        "method": "get_song_detail_yqq",
+                        "param": {"song_id": id_num}
+                    }),
+                );
+                id_queries.push((idx, key, id_num));
+                continue;
+            }
+        }
+        let key = format!("s_{idx}");
+        payload_map.insert(
+            key.clone(),
+            json!({
+                "module": "music.pf_song_detail_svr",
+                "method": "get_song_detail_yqq",
+                "param": {"song_mid": cleaned}
+            }),
+        );
+        mid_queries.push((idx, key, cleaned));
+    }
+
+    let mut unresolved_mids: Vec<(usize, String)> = Vec::new();
+
+    if !payload_map.is_empty() {
+        let (_, new_gtk) = compute_qq_gtk_pair(auth);
+        let res = qq_musicu_web_write(Value::Object(payload_map), auth, 24, new_gtk, new_gtk)
+            .await
+            .or_else(|_| Err(()))
+            .ok();
+
+        for (idx, key, id_num) in id_queries {
+            let mut mid = String::new();
+            let mut st = 0i64;
+            if let Some(ti) = res
+                .as_ref()
+                .and_then(|r| r.pointer(&format!("/{key}/data/track_info")))
+            {
+                mid = ti
+                    .get("mid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                st = ti.get("type").and_then(Value::as_i64).unwrap_or(0);
+            }
+            ordered.push((
+                idx,
+                QQWriteSongRef {
+                    song_id: id_num,
+                    song_mid: mid,
+                    song_type: normalize_qq_write_song_type(st),
+                },
+            ));
+        }
+
+        for (idx, key, orig_mid) in mid_queries {
+            if let Some(ti) = res
+                .as_ref()
+                .and_then(|r| r.pointer(&format!("/{key}/data/track_info")))
+            {
+                if let Some(sid) = ti.get("id").and_then(json_u64).filter(|&n| n > 0) {
+                    let st = ti.get("type").and_then(Value::as_i64).unwrap_or(0);
+                    let canonical_mid = ti
+                        .get("mid")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&orig_mid)
+                        .to_string();
+                    ordered.push((
+                        idx,
+                        QQWriteSongRef {
+                            song_id: sid,
+                            song_mid: canonical_mid,
+                            song_type: normalize_qq_write_song_type(st),
+                        },
+                    ));
+                    continue;
+                }
+            }
+            unresolved_mids.push((idx, orig_mid));
+        }
+    }
+
+    // Fallback resolution via `music.trackInfo.UniformRuleCtrl / CgiGetTrackInfo`
+    if !unresolved_mids.is_empty() {
+        let mids_only: Vec<String> = unresolved_mids.iter().map(|(_, m)| m.clone()).collect();
+        let types_only: Vec<i64> = vec![0; mids_only.len()];
+        let fallback_payload = json!({
+            "tracks": {
+                "module": "music.trackInfo.UniformRuleCtrl",
+                "method": "CgiGetTrackInfo",
+                "param": {
+                    "types": types_only,
+                    "mids": mids_only
+                }
+            }
+        });
+        let (_, new_gtk) = compute_qq_gtk_pair(auth);
+        let mut resolved_map: HashMap<String, (u64, i64)> = HashMap::new();
+        if let Ok(fb) =
+            qq_musicu_web_write(fallback_payload, auth, 24, new_gtk, new_gtk).await
+        {
+            if let Some(arr) = fb.pointer("/tracks/data/tracks").and_then(Value::as_array) {
+                for item in arr {
+                    let mid = item
+                        .get("mid")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let sid = item.get("id").and_then(json_u64).unwrap_or(0);
+                    let st = item.get("type").and_then(Value::as_i64).unwrap_or(0);
+                    if !mid.is_empty() && sid > 0 {
+                        resolved_map.insert(mid.to_string(), (sid, st));
+                    }
+                }
+            }
+        }
+        for (idx, orig_mid) in unresolved_mids {
+            let (sid, st) = resolved_map.get(&orig_mid).copied().unwrap_or((0, 0));
+            ordered.push((
+                idx,
+                QQWriteSongRef {
+                    song_id: sid,
+                    song_mid: orig_mid,
+                    song_type: normalize_qq_write_song_type(st),
+                },
+            ));
+        }
+    }
+
+    ordered.sort_by_key(|(idx, _)| *idx);
+    Ok(ordered.into_iter().map(|(_, r)| r).collect())
+}
+
+/// Resolves a writable `(dir_id, tid)` pair for `PlaylistDetailWrite` and legacy CGI endpoints.
+/// When callers pass `dir_id = 0, tid = <playlist_tid>`, resolves the user's real `dirId` from
+/// cache or live `GetPlaylistByUin` + `fcg_get_profile_homepage.fcg`, and rejects read-only
+/// collected playlists cleanly.
+async fn resolve_writable_playlist_target(
+    dir_id: u64,
+    tid: u64,
+    auth: &QQCookieAuth,
+) -> Result<(u64, u64), String> {
+    // Normalize `dir_id == 0, tid == 201` (Liked Songs virtual id)
+    if dir_id == 201 || (dir_id == 0 && tid == 201) {
+        let cached_tid = if tid > 0 && tid != 201 {
+            tid
+        } else {
+            QQ_USER_PLAYLIST_DIRS
+                .read()
+                .ok()
+                .and_then(|g| g.dir_to_tid.get(&(auth.uin.clone(), 201)).copied())
+                .unwrap_or(0)
+        };
+        return Ok((201, cached_tid));
+    }
+
+    if dir_id > 0 {
+        let resolved_tid = if tid > 0 {
+            tid
+        } else {
+            QQ_USER_PLAYLIST_DIRS
+                .read()
+                .ok()
+                .and_then(|g| g.dir_to_tid.get(&(auth.uin.clone(), dir_id)).copied())
+                .unwrap_or(0)
+        };
+        return Ok((dir_id, resolved_tid));
+    }
+
+    if tid == 0 {
+        return Err("无效的 QQ 音乐目标歌单 ID（dirId 与 tid 均为 0）".to_string());
+    }
+
+    // 1. Check in-memory user playlist mapping cache first
+    if let Ok(guard) = QQ_USER_PLAYLIST_DIRS.read() {
+        if let Some(&cached_dir) = guard.tid_to_dir.get(&(auth.uin.clone(), tid)) {
+            return Ok((cached_dir, tid));
+        }
+        if guard.faved_tids.contains(&(auth.uin.clone(), tid)) {
+            return Err("该歌单是他人创建的收藏歌单（只读），无法直接添加或移除歌曲".to_string());
+        }
+    }
+
+    // 2. Cache miss -> live-fetch user's created + favorited playlists to resolve `tid -> dirId`
+    let fav_uin = if !auth.encrypt_uin.is_empty() {
+        auth.encrypt_uin.clone()
+    } else {
+        auth.uin.clone()
+    };
+    let musicu_payload = json!({
+        "created": {
+            "module": "music.musicasset.PlaylistBaseRead",
+            "method": "GetPlaylistByUin",
+            "param": {"uin": auth.uin}
+        },
+        "faved": {
+            "module": "music.musicasset.PlaylistFavRead",
+            "method": "CgiGetPlaylistFavInfo",
+            "param": {"uin": fav_uin, "offset": 0, "size": 100}
+        }
+    });
+    let (_, new_gtk) = compute_qq_gtk_pair(auth);
+    let musicu_fut = qq_musicu_web_write(musicu_payload, auth, 24, new_gtk, new_gtk);
+
+    let numeric_uin = !auth.uin.is_empty() && auth.uin.bytes().all(|b| b.is_ascii_digit());
+    let legacy_fut = async {
+        if !numeric_uin {
+            return Err("non-numeric uin".to_string());
+        }
+        let legacy_url = format!(
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid={}&reqfrom=1&format=json",
+            auth.uin
+        );
+        let mut req = QQ_HTTP.get(&legacy_url).header("Referer", QQ_REFERER);
+        if !auth.normalized_cookie.is_empty()
+            && !auth.normalized_cookie.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            req = req.header("Cookie", auth.normalized_cookie.as_str());
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        resp.json::<Value>().await.map_err(|e| e.to_string())
+    };
+
+    let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
+    let musicu_json = musicu_res.unwrap_or(Value::Null);
+    let legacy_json = legacy_res.unwrap_or(Value::Null);
+
+    let created_code = musicu_json
+        .pointer("/created/code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let top_code = musicu_json.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let legacy_code = legacy_json.get("code").and_then(Value::as_i64).unwrap_or(0);
+
+    record_user_playlist_dir_mappings(&auth.uin, &musicu_json, &legacy_json);
+
+    if let Ok(guard) = QQ_USER_PLAYLIST_DIRS.read() {
+        if let Some(&resolved_dir) = guard.tid_to_dir.get(&(auth.uin.clone(), tid)) {
+            return Ok((resolved_dir, tid));
+        }
+        if guard.faved_tids.contains(&(auth.uin.clone(), tid)) {
+            return Err("该歌单是他人创建的收藏歌单（只读），无法直接添加或移除歌曲".to_string());
+        }
+    }
+
+    if is_qq_auth_expired_code_or_msg(top_code, 0, "")
+        || is_qq_auth_expired_code_or_msg(created_code, 0, "")
+        || is_qq_auth_expired_code_or_msg(legacy_code, 0, "")
+    {
+        return Err(
+            "QQ 音乐登录态已过期或 Cookie 无效，请重新扫码登录或更新 Cookie 后重试".to_string(),
+        );
+    }
+
+    Err(format!(
+        "未能在当前 QQ 音乐账号的自建歌单中找到目标歌单 (tid={tid})：可能为他人创建的只读歌单、已删除或登录态失效"
+    ))
+}
+
+async fn post_qq_legacy_playlist_write(
+    auth: &QQCookieAuth,
+    dir_id: u64,
+    tid: u64,
+    refs: &[QQWriteSongRef],
+    add: bool,
+    g_tk: u64,
+    g_tk_new: u64,
+) -> Result<QQWriteOutcome, String> {
+    let (base_url, form) = if add {
+        let Some(f) = build_qq_add2songdir_form(auth, dir_id, refs, g_tk, g_tk_new) else {
+            return Err("缺少有效 songmid，无法使用旧接口添加歌曲".to_string());
+        };
+        (QQ_LEGACY_ADD2SONGDIR_URL, f)
+    } else {
+        let Some(f) = build_qq_delbatchsong_form(auth, dir_id, refs, g_tk, g_tk_new) else {
+            return Err("缺少有效数字 songId，无法使用旧接口移除歌曲".to_string());
+        };
+        (QQ_LEGACY_DELBATCHSONG_URL, f)
+    };
+
+    let url = format!("{base_url}?g_tk={g_tk}&g_tk_new_20200303={g_tk_new}");
+    let referer = if tid > 0 {
+        format!("https://y.qq.com/n/yqq/playlist/{tid}.html")
+    } else {
+        QQ_REFERER.to_string()
+    };
+    let mut req = QQ_HTTP
+        .post(&url)
+        .header("Referer", referer)
+        .header("Origin", QQ_ORIGIN)
+        .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        .form(&form);
+    if !auth.normalized_cookie.is_empty()
+        && !auth.normalized_cookie.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        req = req.header("Cookie", auth.normalized_cookie.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("QQ 音乐旧歌单写接口请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("QQ 音乐旧歌单写接口 HTTP {}", resp.status().as_u16()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取 QQ 音乐旧歌单写接口响应失败: {e}"))?;
+    Ok(parse_qq_legacy_write_response(&body, add))
+}
+
+/// Returns `true` when `raw` clearly belongs to another playback backend (`ne:`, `local:`, `bili:`,
+/// `webdav:`, `subsonic:`, `spotify:`) rather than a QQ Music song MID or numeric ID.
+pub fn is_qq_foreign_track_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some((prefix, _)) = trimmed.split_once(':') {
+        let p = prefix.to_ascii_lowercase();
+        matches!(
+            p.as_str(),
+            "ne" | "netease" | "local" | "bili" | "bilibili" | "webdav" | "subsonic" | "spotify" | "am"
+        )
+    } else {
+        false
+    }
+}
+
+/// Adds or removes tracks in a user's QQ Music playlist using dual-path authenticated write:
+/// 1. Rejects foreign non-QQ track IDs cleanly and resolves real `(dirId, tid)` when callers pass
+///    `dir_id = 0, tid = <playlist_id>` (also detecting read-only collected playlists cleanly).
+/// 2. Primary: Web `musicu.fcg` (`music.musicasset.PlaylistDetailWrite` `AddSonglist`/`DelSonglist`)
+///    with proper `yqq` Web `comm`, `g_tk` / `g_tk_new_20200303`, and WeChat/QQ `tmeLoginType`.
+/// 3. Fallback: Alternate Web `comm` + `p_skey`-derived `g_tk` when distinct, then legacy
+///    `fcg_music_add2songdir.fcg` / `fcg_music_delbatchsong.fcg` with JSON/JSONP parsing.
+/// For "Liked Songs", pass `dir_id = 201, tid = 0` (or call `like_or_unlike_song`).
+pub async fn add_or_remove_playlist_tracks(
+    dir_id: u64,
+    tid: u64,
+    song_mids: &[String],
+    add: bool,
+    cookie: &str,
+) -> Result<bool, String> {
+    let auth = parse_qq_cookie_auth(cookie);
+    if !auth.has_auth() {
+        return Err("修改 QQ 音乐歌单需要登录账号（请在设置扫码登录或粘贴含 qm_keyst/qqmusic_key 的完整 Cookie）".to_string());
+    }
+    if song_mids.is_empty() {
+        return Ok(false);
+    }
+    let filtered_mids: Vec<String> = song_mids
+        .iter()
+        .filter(|m| !is_qq_foreign_track_id(m))
+        .cloned()
+        .collect();
+    if filtered_mids.is_empty() {
+        return Err("当前曲目非 QQ 音乐曲源，无法直接写入 QQ 音乐歌单".to_string());
+    }
+
+    let (resolved_dir_id, resolved_tid) =
+        resolve_writable_playlist_target(dir_id, tid, &auth).await?;
+    let refs = resolve_song_write_refs(&filtered_mids, &auth).await?;
+    if refs.is_empty() {
+        return Err("未能解析有效的 QQ 音乐歌曲 ID".to_string());
+    }
+
+    let (legacy_gtk, new_gtk) = compute_qq_gtk_pair(&auth);
+    let has_numeric_ids = refs.iter().any(|r| r.song_id > 0);
+    let mut last_outcome: Option<QQWriteOutcome> = None;
+
+    // Stage 1: Modern `musicu.fcg` (`PlaylistDetailWrite`) with clean Web `comm` (`ct=24`)
+    if has_numeric_ids {
+        let payload =
+            build_qq_playlist_write_musicu_payload(resolved_dir_id, resolved_tid, &refs, add);
+        match qq_musicu_web_write(payload.clone(), &auth, 24, new_gtk, new_gtk).await {
+            Ok(res) => {
+                let outcome = parse_qq_playlist_write_musicu_response(&res, add);
+                match outcome {
+                    QQWriteOutcome::Success | QQWriteOutcome::AlreadyExists => return Ok(true),
+                    other => {
+                        crate::logger::warn(
+                            "qq_api",
+                            &format!(
+                                "PlaylistDetailWrite primary failed (dirId={resolved_dir_id}, tid={resolved_tid}, add={add}): {other:?}"
+                            ),
+                        );
+                        last_outcome = Some(other);
+                    }
+                }
+            }
+            Err(e) => {
+                crate::logger::warn("qq_api", &format!("PlaylistDetailWrite primary transport err: {e}"));
+            }
+        }
+
+        // Stage 2: If `p_skey`-derived `legacy_gtk` differs from `new_gtk`, retry Web `ct=20` with `legacy_gtk`
+        if legacy_gtk != new_gtk {
+            if let Ok(res) =
+                qq_musicu_web_write(payload, &auth, 20, legacy_gtk, new_gtk).await
+            {
+                let outcome = parse_qq_playlist_write_musicu_response(&res, add);
+                match outcome {
+                    QQWriteOutcome::Success | QQWriteOutcome::AlreadyExists => return Ok(true),
+                    other => {
+                        last_outcome = Some(other);
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 3: Legacy `c.y.qq.com` form-POST fallback (`fcg_music_add2songdir.fcg` / `fcg_music_delbatchsong.fcg`)
+    match post_qq_legacy_playlist_write(
+        &auth,
+        resolved_dir_id,
+        resolved_tid,
+        &refs,
+        add,
+        legacy_gtk,
+        new_gtk,
+    )
+    .await
+    {
+        Ok(QQWriteOutcome::Success | QQWriteOutcome::AlreadyExists) => return Ok(true),
+        Ok(legacy_outcome) => {
+            crate::logger::warn(
+                "qq_api",
+                &format!(
+                    "Legacy QQ playlist write fallback failed (dirId={resolved_dir_id}, add={add}): {legacy_outcome:?}"
+                ),
+            );
+            // Prefer explicit AuthExpired over generic Rejection, otherwise surface most specific error
+            let best = match (&last_outcome, &legacy_outcome) {
+                (Some(QQWriteOutcome::AuthExpired { .. }), _) => last_outcome.unwrap(),
+                (_, QQWriteOutcome::AuthExpired { .. }) => legacy_outcome,
+                (Some(primary), _) if matches!(primary, QQWriteOutcome::Rejected { code, .. } if *code != -1) => {
+                    last_outcome.unwrap()
+                }
+                _ => legacy_outcome,
+            };
+            return Err(format_qq_write_error(&best, add));
+        }
+        Err(legacy_err) => {
+            if let Some(outcome) = last_outcome {
+                return Err(format_qq_write_error(&outcome, add));
+            }
+            return Err(legacy_err);
+        }
     }
 }
 
@@ -2081,7 +3370,7 @@ pub async fn fav_or_unfav_playlist(
 ) -> Result<bool, String> {
     let auth = parse_qq_cookie_auth(cookie);
     if !auth.has_auth() {
-        return Err("收藏 QQ 音乐歌单需要登录账号（请在设置粘贴有效 Cookie）".to_string());
+        return Err("收藏 QQ 音乐歌单需要登录账号（请在设置扫码登录或粘贴含 qm_keyst/qqmusic_key 的完整 Cookie）".to_string());
     }
     let uin_field = if !auth.encrypt_uin.is_empty() {
         auth.encrypt_uin.clone()
@@ -2103,19 +3392,43 @@ pub async fn fav_or_unfav_playlist(
             }
         }
     });
-    let res = qq_musicu(payload, Some(cookie)).await?;
+    let (legacy_gtk, new_gtk) = compute_qq_gtk_pair(&auth);
+    let res = qq_musicu_web_write(payload, &auth, 24, legacy_gtk, new_gtk).await?;
+    let top_code = res.get("code").and_then(Value::as_i64).unwrap_or(0);
     let code = res
         .pointer("/op/code")
         .and_then(Value::as_i64)
-        .unwrap_or(-1);
+        .unwrap_or(if top_code != 0 { top_code } else { -1 });
+    let data_code = res
+        .pointer("/op/data/code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let msg = res
+        .pointer("/op/data/msg")
+        .or_else(|| res.pointer("/op/msg"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     let failed_empty = res
         .pointer("/op/data/v_failedPlaylistId")
         .and_then(Value::as_array)
         .is_none_or(Vec::is_empty);
-    if code == 0 && failed_empty {
+    if top_code == 0 && code == 0 && data_code == 0 && failed_empty {
         Ok(true)
+    } else if is_qq_auth_expired_code_or_msg(code, 0, msg)
+        || is_qq_auth_expired_code_or_msg(top_code, 0, msg)
+    {
+        Err(format!(
+            "QQ 音乐收藏歌单失败：登录态已过期或 Cookie 无效 (code={code})，请重新扫码登录或更新 Cookie"
+        ))
+    } else if !msg.is_empty() {
+        Err(format!(
+            "QQ 音乐收藏歌单操作失败 (code={code}, data_code={data_code}): {msg}"
+        ))
     } else {
-        Err(format!("QQ 音乐收藏歌单操作失败 (code={code})"))
+        Err(format!(
+            "QQ 音乐收藏歌单操作失败 (code={code}, data_code={data_code})"
+        ))
     }
 }
 
@@ -4989,6 +6302,13 @@ fn is_encrypted_qq_filename(filename_or_purl: &str) -> bool {
         || lower.starts_with("f0m0")
         || lower.starts_with("o6m0")
         || lower.starts_with("o8m0")
+        || lower.starts_with("m5m0")
+        || lower.starts_with("m8m0")
+        || lower.contains("/f0m0")
+        || lower.contains("/o6m0")
+        || lower.contains("/o8m0")
+        || lower.contains("/m5m0")
+        || lower.contains("/m8m0")
 }
 
 #[inline]
@@ -5147,22 +6467,28 @@ fn infer_qq_stream_format_from_purl(
     if upper.starts_with("M800") && effective_ext == "mp3" {
         return ("mp3".to_string(), "HQ 320k MP3".to_string(), 320);
     }
-    if upper.starts_with("M500") && effective_ext == "mp3" {
-        return ("mp3".to_string(), "标准 128k MP3".to_string(), 128);
+    if upper.starts_with("O800") && effective_ext == "ogg" {
+        return ("ogg".to_string(), "HQ 320k OGG".to_string(), 320);
     }
     if upper.starts_with("C600") && matches!(effective_ext.as_str(), "m4a" | "mp4" | "aac") {
         return (effective_ext, "M4A 192k".to_string(), 192);
+    }
+    if upper.starts_with("O600") && effective_ext == "ogg" {
+        return ("ogg".to_string(), "标准 192k OGG".to_string(), 192);
+    }
+    if upper.starts_with("M500") && effective_ext == "mp3" {
+        return ("mp3".to_string(), "标准 128k MP3".to_string(), 128);
     }
     if upper.starts_with("C400") && matches!(effective_ext.as_str(), "m4a" | "mp4" | "aac") {
         return (effective_ext, "M4A 96k".to_string(), 96);
     }
 
-    // 2. If `purl` is a trial clip (`RS02`) or its actual extension differs from requested `fallback_ext`,
+    // 2. If `purl` is a trial clip (`RS02`/`RS01`) or its actual extension differs from requested `fallback_ext`,
     //    recompute label & bitrate strictly from the actual extension (never keep a stale FLAC label!).
     let ext_mismatch = purl_ext
         .as_deref()
         .is_some_and(|pe| !pe.eq_ignore_ascii_case(fallback_ext));
-    if upper.starts_with("RS02") || ext_mismatch {
+    if upper.starts_with("RS02") || upper.starts_with("RS01") || ext_mismatch {
         return match effective_ext.as_str() {
             "flac" => ("flac".to_string(), "SQ 无损 FLAC".to_string(), 960),
             "mp3" => ("mp3".to_string(), "标准 128k MP3".to_string(), 128),
@@ -5236,10 +6562,28 @@ pub fn parse_qq_vkey_batch_response(
             .filter(|&n| n > 0);
         let lower_fname = fname.to_ascii_lowercase();
         let lower_purl = purl.to_ascii_lowercase();
+        let purl_path = lower_purl.split(['?', '#']).next().unwrap_or(&lower_purl);
+        let purl_base = purl_path.rsplit('/').next().unwrap_or(purl_path);
+        let matches_opi30s = entry
+            .get("opi30surl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty() && u.eq_ignore_ascii_case(purl));
+        let explicit_trial_flag = entry
+            .get("is_trial")
+            .or_else(|| entry.get("istry"))
+            .or_else(|| entry.get("is_try"))
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n > 0)))
+            .unwrap_or(false);
+        // Full tracks can carry chorus/preview metadata (`trybegin`/`tryend > 0`), so only classify
+        // a stream as trial when the actual filename/purl/flag indicates a preview clip (`RS02`/`RS01`/`opi30s`).
         let is_trial = lower_fname.starts_with("rs02")
-            || lower_purl.contains("/rs02")
-            || lower_purl.starts_with("rs02")
-            || try_end.is_some();
+            || lower_fname.starts_with("rs01")
+            || purl_base.starts_with("rs02")
+            || purl_base.starts_with("rs01")
+            || lower_purl.contains("opi30s")
+            || matches_opi30s
+            || explicit_trial_flag;
 
         Some(ResolvedAudioStream {
             url,
@@ -5247,7 +6591,11 @@ pub fn parse_qq_vkey_batch_response(
             cookie: None,
             file_ext: actual_ext.clone(),
             quality_label: if is_trial {
-                format!("{actual_qlabel} (试听)")
+                if actual_qlabel.contains("试听") {
+                    actual_qlabel
+                } else {
+                    format!("{actual_qlabel} (试听)")
+                }
             } else {
                 actual_qlabel
             },
@@ -5256,8 +6604,8 @@ pub fn parse_qq_vkey_batch_response(
             codec: codec_for_ext(&actual_ext).to_string(),
             fallback_urls,
             expires_at_unix,
-            trial_start_ms: try_begin,
-            trial_end_ms: try_end,
+            trial_start_ms: if is_trial { try_begin } else { None },
+            trial_end_ms: if is_trial { try_end } else { None },
             ..Default::default()
         })
     };
@@ -5312,8 +6660,18 @@ pub fn parse_qq_vkey_batch_response(
             ("flac", "SQ 无损 FLAC", 960)
         } else if fname.starts_with("M800") {
             ("mp3", "HQ 320k MP3", 320)
+        } else if fname.starts_with("O800") {
+            ("ogg", "HQ 320k OGG", 320)
+        } else if fname.starts_with("C600") {
+            ("m4a", "M4A 192k", 192)
+        } else if fname.starts_with("O600") {
+            ("ogg", "标准 192k OGG", 192)
+        } else if fname.ends_with(".ogg") {
+            ("ogg", "OGG 标准", 192)
         } else if fname.ends_with(".mp3") {
             ("mp3", "标准 128k MP3", 128)
+        } else if fname.starts_with("C400") {
+            ("m4a", "M4A 96k", 96)
         } else {
             ("m4a", "M4A 标准", 96)
         };
@@ -5344,28 +6702,193 @@ fn pick_better_qq_trial(
     }
 }
 
-async fn request_vkey_batch(
+/// Accumulated diagnostics across all 4 stages of `resolve_song_stream` so failures are logged
+/// truthfully and mapped to actionable user-facing Chinese messages instead of one generic banner.
+#[derive(Clone, Debug, Default)]
+struct QQVkeyAttemptDiag {
+    req_codes: Vec<i64>,
+    data_retcodes: Vec<i64>,
+    mid_results: Vec<i64>,
+    rejected_encrypted: bool,
+    saw_auth_expired: bool,
+    saw_copyright_or_vip: bool,
+    saw_gateway_104009: bool,
+    transport_errors: Vec<String>,
+}
+
+impl QQVkeyAttemptDiag {
+    fn record_transport_error(&mut self, stage: &str, song_mid: &str, err: String) {
+        crate::logger::warn(
+            "qq_api",
+            &format!("vkey stage={stage} song_mid={song_mid} transport_err={err}"),
+        );
+        self.transport_errors.push(err);
+    }
+
+    fn record_vkey_response(&mut self, stage: &str, song_mid: &str, json: &Value) {
+        let top_code = json.get("code").and_then(Value::as_i64);
+        let req_code = json.pointer("/req_0/code").and_then(Value::as_i64);
+        let data = json.pointer("/req_0/data").unwrap_or(json);
+        let data_retcode = data.get("retcode").and_then(Value::as_i64);
+
+        if let Some(c) = req_code.or(top_code) {
+            self.req_codes.push(c);
+            if matches!(c, 1000 | 2000 | 4000) {
+                self.saw_auth_expired = true;
+            }
+            if c == 104009 {
+                self.saw_gateway_104009 = true;
+            }
+        }
+        if let Some(rc) = data_retcode {
+            self.data_retcodes.push(rc);
+            if matches!(rc, 1000 | 2000 | 4000) {
+                self.saw_auth_expired = true;
+            }
+            if rc == 104009 {
+                self.saw_gateway_104009 = true;
+            }
+        }
+
+        let mut stage_results = Vec::new();
+        let mut stage_enc_rejected = false;
+        let mut non_empty_purls = 0usize;
+        if let Some(arr) = data.get("midurlinfo").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(res) = item.get("result").and_then(Value::as_i64) {
+                    if stage_results.len() < 4 {
+                        stage_results.push(res);
+                    }
+                    if self.mid_results.len() < 32 {
+                        self.mid_results.push(res);
+                    }
+                    if res == 104003 {
+                        self.saw_copyright_or_vip = true;
+                    }
+                }
+                let fname = item
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let purl = item
+                    .get("purl")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if !purl.is_empty() {
+                    non_empty_purls += 1;
+                    if is_encrypted_qq_filename(fname) || is_encrypted_qq_filename(purl) {
+                        self.rejected_encrypted = true;
+                        stage_enc_rejected = true;
+                    }
+                }
+            }
+        }
+
+        if non_empty_purls == 0 || stage_enc_rejected {
+            let msg_hint = data
+                .get("msg")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            crate::logger::warn(
+                "qq_api",
+                &format!(
+                    "vkey stage={stage} song_mid={song_mid} req_code={req_code:?} retcode={data_retcode:?} mid_results={stage_results:?} non_empty_purls={non_empty_purls} encrypted_rejected={stage_enc_rejected} msg={msg_hint}"
+                ),
+            );
+        }
+    }
+}
+
+fn format_qq_stream_failure_message(
+    raw_cookie: Option<&str>,
+    auth: &QQCookieAuth,
+    diag: &QQVkeyAttemptDiag,
+) -> String {
+    // Pure transport / network failure (server never returned any API response)
+    if diag.req_codes.is_empty() && !diag.transport_errors.is_empty() {
+        let last_err = diag
+            .transport_errors
+            .last()
+            .map(String::as_str)
+            .unwrap_or("网络连接异常");
+        return format!("QQ 音乐音频接口网络请求失败（{last_err}），请检查网络后重试");
+    }
+
+    let raw_trimmed = raw_cookie.map(str::trim).unwrap_or("");
+    if raw_trimmed.is_empty() {
+        return "未配置 QQ 音乐登录凭证，无法获取该曲目播放链接（请在设置中使用扫码登录或粘贴完整 Cookie）"
+            .to_string();
+    }
+
+    if auth.keyst.is_empty() {
+        return "当前 QQ 音乐 Cookie 缺少关键鉴权字段 qm_keyst / qqmusic_key（document.cookie 会省略 HttpOnly Cookie），请在设置中使用扫码登录或在开发者工具 Network 请求头中复制完整 Cookie"
+            .to_string();
+    }
+
+    if auth.uin.is_empty() {
+        return "当前 QQ 音乐 Cookie 缺少账号标识 uin / euin，请在设置中重新扫码登录或复制完整 Cookie"
+            .to_string();
+    }
+
+    if diag.saw_auth_expired {
+        return "QQ 音乐登录态已过期或鉴权失效 (code=1000)，请在设置中重新扫码登录或粘贴最新完整 Cookie"
+            .to_string();
+    }
+
+    if diag.rejected_encrypted {
+        return "该曲目在 QQ 音乐仅下发加密格式音频（.mflac/.mgg），当前播放器仅支持官方明文音频流，暂无法播放"
+            .to_string();
+    }
+
+    if diag.saw_copyright_or_vip {
+        return "该曲目需要数字专辑购买、受地区版权限制，或 QQ 音乐强制要求加密格式（result=104003；当前播放器仅支持明文音频流）"
+            .to_string();
+    }
+
+    if diag.saw_gateway_104009 {
+        return "QQ 音乐流媒体网关返回异常 (code=104009)，请检查网络环境后重试或重新扫码登录"
+            .to_string();
+    }
+
+    if !diag.transport_errors.is_empty() {
+        let last_err = diag
+            .transport_errors
+            .last()
+            .map(String::as_str)
+            .unwrap_or("接口通信异常");
+        return format!("QQ 音乐音频接口异常（{last_err}），请稍后重试");
+    }
+
+    "该曲目未返回可用的 QQ 音乐明文播放链接（可能需要数字专辑/版权受限，或仅提供加密格式）"
+        .to_string()
+}
+
+fn build_vkey_batch_payload(
     module: &str,
     method: &str,
     song_mid: &str,
     media_mid: &str,
+    song_type: i64,
     chain: &[(&'static str, &'static str, &'static str, u32)],
     uin_param: &str,
-    cookie: Option<&str>,
-) -> Option<ResolvedAudioStream> {
+    guid: &str,
+) -> Value {
     let filenames: Vec<String> = chain
         .iter()
         .map(|&(prefix, ext, _, _)| format!("{prefix}{media_mid}.{ext}"))
         .collect();
     let songmids: Vec<&str> = vec![song_mid; chain.len()];
-    let songtypes: Vec<u8> = vec![0; chain.len()];
+    let songtypes: Vec<i64> = vec![song_type; chain.len()];
 
-    let payload = json!({
+    json!({
         "req_0": {
             "module": module,
             "method": method,
             "param": {
-                "guid": *QQ_SESSION_GUID,
+                "guid": guid,
                 "songmid": songmids,
                 "songtype": songtypes,
                 "uin": uin_param,
@@ -5374,8 +6897,69 @@ async fn request_vkey_batch(
                 "filename": filenames
             }
         }
-    });
-    let vj = qq_musicu(payload, cookie).await.ok()?;
+    })
+}
+
+fn build_vkey_default_payload(
+    song_mid: &str,
+    song_type: i64,
+    uin_param: &str,
+    guid: &str,
+) -> Value {
+    json!({
+        "req_0": {
+            "module": "vkey.GetVkeyServer",
+            "method": "CgiGetVkey",
+            "param": {
+                "guid": guid,
+                "songmid": [song_mid],
+                "songtype": [song_type],
+                "uin": uin_param,
+                "loginflag": 1,
+                "platform": "20"
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_vkey_batch(
+    module: &str,
+    method: &str,
+    song_mid: &str,
+    media_mid: &str,
+    song_type: i64,
+    chain: &[(&'static str, &'static str, &'static str, u32)],
+    auth: &QQCookieAuth,
+    uin_param: &str,
+    ct: u32,
+    cookie: Option<&str>,
+    stage_label: &str,
+    diag: &std::sync::Mutex<QQVkeyAttemptDiag>,
+) -> Option<ResolvedAudioStream> {
+    let payload = build_vkey_batch_payload(
+        module,
+        method,
+        song_mid,
+        media_mid,
+        song_type,
+        chain,
+        uin_param,
+        &QQ_SESSION_GUID,
+    );
+    let comm = build_qq_web_comm(auth, ct, &QQ_SESSION_GUID);
+    let vj = match qq_musicu_with_exact_comm(payload, cookie, comm).await {
+        Ok(v) => v,
+        Err(e) => {
+            if let Ok(mut d) = diag.lock() {
+                d.record_transport_error(stage_label, song_mid, e);
+            }
+            return None;
+        }
+    };
+    if let Ok(mut d) = diag.lock() {
+        d.record_vkey_response(stage_label, song_mid, &vj);
+    }
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -5385,29 +6969,31 @@ async fn request_vkey_batch(
 
 /// Orchestrates the 4-stage QQ stream resolution pipeline without short-circuiting on trial clips:
 /// any trial returned by an earlier stage is saved in `best_trial_fallback` while subsequent stages
-/// (`CgiGetVkey`, `file.media_mid` hydration, default `CgiGetVkey`) still attempt to find a full stream.
+/// (`CgiGetVkey`, `file.media_mid` + `song_type` hydration, default `CgiGetVkey`) still attempt to
+/// find a full stream.
 async fn resolve_qq_stream_pipeline<F1, Fut1, F2, Fut2, F3, Fut3, F4, Fut4>(
-    should_hydrate_media_mid: bool,
+    should_hydrate_detail: bool,
     initial_media_mid: &str,
     probe_url_vkey: F1,
     probe_cgi_vkey: F2,
-    hydrate_media_mid: F3,
+    hydrate_detail: F3,
     probe_default_cgi: F4,
 ) -> Option<ResolvedAudioStream>
 where
-    F1: Fn(String) -> Fut1,
+    F1: Fn(String, i64) -> Fut1,
     Fut1: std::future::Future<Output = Option<ResolvedAudioStream>>,
-    F2: Fn(String) -> Fut2,
+    F2: Fn(String, i64) -> Fut2,
     Fut2: std::future::Future<Output = Option<ResolvedAudioStream>>,
     F3: FnOnce() -> Fut3,
-    Fut3: std::future::Future<Output = Option<String>>,
-    F4: FnOnce() -> Fut4,
+    Fut3: std::future::Future<Output = Option<(String, i64)>>,
+    F4: FnOnce(i64) -> Fut4,
     Fut4: std::future::Future<Output = Option<ResolvedAudioStream>>,
 {
     let mut best_trial_fallback: Option<ResolvedAudioStream> = None;
+    let mut effective_song_type: i64 = 0;
 
-    // 1. Primary 1-RTT batched `music.vkey.GetVkey.UrlGetVkey`
-    if let Some(stream) = probe_url_vkey(initial_media_mid.to_string()).await {
+    // 1. Primary 1-RTT batched `music.vkey.GetVkey.UrlGetVkey` (with alternate `comm` retry inside)
+    if let Some(stream) = probe_url_vkey(initial_media_mid.to_string(), 0).await {
         if !stream.is_trial {
             return Some(stream);
         }
@@ -5415,24 +7001,30 @@ where
     }
 
     // 2. Fallback 1-RTT batched `vkey.GetVkeyServer.CgiGetVkey`
-    if let Some(stream) = probe_cgi_vkey(initial_media_mid.to_string()).await {
+    if let Some(stream) = probe_cgi_vkey(initial_media_mid.to_string(), 0).await {
         if !stream.is_trial {
             return Some(stream);
         }
         best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
     }
 
-    // 3. Auto-hydrate real `file.media_mid` when caller didn't know it (or it matched `song_mid`)
-    if should_hydrate_media_mid {
-        if let Some(real_media_mid) = hydrate_media_mid().await {
-            if !real_media_mid.is_empty() && real_media_mid != initial_media_mid {
-                if let Some(stream) = probe_url_vkey(real_media_mid.clone()).await {
+    // 3. Auto-hydrate real `file.media_mid` & `song_type` via `get_song_detail_yqq`
+    if should_hydrate_detail {
+        if let Some((real_media_mid, real_song_type)) = hydrate_detail().await {
+            effective_song_type = real_song_type;
+            let eff_media_mid = if real_media_mid.is_empty() {
+                initial_media_mid.to_string()
+            } else {
+                real_media_mid
+            };
+            if eff_media_mid != initial_media_mid || real_song_type != 0 {
+                if let Some(stream) = probe_url_vkey(eff_media_mid.clone(), real_song_type).await {
                     if !stream.is_trial {
                         return Some(stream);
                     }
                     best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
                 }
-                if let Some(stream) = probe_cgi_vkey(real_media_mid).await {
+                if let Some(stream) = probe_cgi_vkey(eff_media_mid, real_song_type).await {
                     if !stream.is_trial {
                         return Some(stream);
                     }
@@ -5442,8 +7034,8 @@ where
         }
     }
 
-    // 4. Final default `CgiGetVkey` without explicit filename
-    if let Some(stream) = probe_default_cgi().await {
+    // 4. Final default `CgiGetVkey` without explicit filename, forwarding real `song_type`
+    if let Some(stream) = probe_default_cgi(effective_song_type).await {
         if !stream.is_trial {
             return Some(stream);
         }
@@ -5454,9 +7046,9 @@ where
 }
 
 /// Resolves a direct-playable QQ Music plaintext audio stream in **1 RTT** by batching the full
-/// `QQQuality::fallback_chain()` into a single `music.vkey.GetVkey.UrlGetVkey` call (with
-/// `vkey.GetVkeyServer.CgiGetVkey` fallback, automatic `media_mid` recovery, HTTPS CDN mirrors in
-/// `fallback_urls`, and trial stream detection).
+/// `QQQuality::fallback_chain()` into a single Web `y.qq.com` `music.vkey.GetVkey.UrlGetVkey` call
+/// (with alternate `comm` retry, `vkey.GetVkeyServer.CgiGetVkey` fallback, automatic `media_mid` +
+/// `song_type` recovery, HTTPS CDN mirrors in `fallback_urls`, and truthful failure diagnostics).
 pub async fn resolve_song_stream(
     raw_song_mid: &str,
     media_mid_opt: Option<&str>,
@@ -5471,8 +7063,6 @@ pub async fn resolve_song_stream(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let media_mid = explicit_media_mid.unwrap_or(&song_mid);
-    let should_hydrate =
-        explicit_media_mid.is_none() || explicit_media_mid == Some(song_mid.as_str());
 
     let auth = cookie.map(parse_qq_cookie_auth).unwrap_or_default();
     let uin_param = if auth.uin.is_empty() {
@@ -5481,38 +7071,85 @@ pub async fn resolve_song_stream(
         auth.uin.clone()
     };
     let chain = quality.fallback_chain();
+    let diag = std::sync::Arc::new(std::sync::Mutex::new(QQVkeyAttemptDiag::default()));
+
+    let diag_s1 = diag.clone();
+    let diag_s2 = diag.clone();
+    let diag_s4 = diag.clone();
 
     let resolved = resolve_qq_stream_pipeline(
-        should_hydrate,
+        true,
         media_mid,
-        |mm| {
+        |mm, st| {
             let sm = song_mid.clone();
             let uin = uin_param.clone();
+            let auth_c = auth.clone();
+            let d = diag_s1.clone();
             async move {
-                request_vkey_batch(
+                let primary = request_vkey_batch(
                     "music.vkey.GetVkey",
                     "UrlGetVkey",
                     &sm,
                     &mm,
+                    st,
                     chain,
+                    &auth_c,
                     &uin,
+                    24,
                     cookie,
+                    "stage1_urlvkey_ct24",
+                    &d,
                 )
-                .await
+                .await;
+                if let Some(ref s) = primary {
+                    if !s.is_trial {
+                        return primary;
+                    }
+                }
+                // Fallback retry with alternate Web `comm` (`ct: 19`) when Stage 1 returned empty purl or trial-only
+                let alt = request_vkey_batch(
+                    "music.vkey.GetVkey",
+                    "UrlGetVkey",
+                    &sm,
+                    &mm,
+                    st,
+                    chain,
+                    &auth_c,
+                    &uin,
+                    19,
+                    cookie,
+                    "stage1_urlvkey_ct19",
+                    &d,
+                )
+                .await;
+                match (primary, alt) {
+                    (_, Some(s)) if !s.is_trial => Some(s),
+                    (Some(p), Some(a)) => Some(pick_better_qq_trial(Some(p), a)),
+                    (Some(p), None) => Some(p),
+                    (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
             }
         },
-        |mm| {
+        |mm, st| {
             let sm = song_mid.clone();
             let uin = uin_param.clone();
+            let auth_c = auth.clone();
+            let d = diag_s2.clone();
             async move {
                 request_vkey_batch(
                     "vkey.GetVkeyServer",
                     "CgiGetVkey",
                     &sm,
                     &mm,
+                    st,
                     chain,
+                    &auth_c,
                     &uin,
+                    24,
                     cookie,
+                    "stage2_cgivkey_ct24",
+                    &d,
                 )
                 .await
             }
@@ -5523,32 +7160,33 @@ pub async fn resolve_song_stream(
                 fetch_song_detail(&sm, cookie)
                     .await
                     .ok()
-                    .map(|m| m.media_mid)
-                    .filter(|s| !s.is_empty())
+                    .map(|m| (m.media_mid, m.song_type))
             }
         },
-        || {
+        |eff_song_type| {
             let sm = song_mid.clone();
             let uin = uin_param.clone();
+            let auth_c = auth.clone();
+            let d = diag_s4.clone();
             async move {
-                let fallback_payload = json!({
-                    "req_0": {
-                        "module": "vkey.GetVkeyServer",
-                        "method": "CgiGetVkey",
-                        "param": {
-                            "guid": *QQ_SESSION_GUID,
-                            "songmid": [sm],
-                            "songtype": [0],
-                            "uin": uin,
-                            "loginflag": 1,
-                            "platform": "20"
+                let fallback_payload =
+                    build_vkey_default_payload(&sm, eff_song_type, &uin, &QQ_SESSION_GUID);
+                let comm = build_qq_web_comm(&auth_c, 24, &QQ_SESSION_GUID);
+                let vj = match qq_musicu_with_exact_comm(fallback_payload, cookie, comm).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Ok(mut g) = d.lock() {
+                            g.record_transport_error("stage4_default_cgivkey", &sm, e);
                         }
+                        return None;
                     }
-                });
-                let vj = qq_musicu(fallback_payload, cookie).await.ok()?;
+                };
+                if let Ok(mut g) = d.lock() {
+                    g.record_vkey_response("stage4_default_cgivkey", &sm, &vj);
+                }
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
+                    .map(|dur| dur.as_secs())
                     .unwrap_or(0);
                 parse_qq_vkey_batch_response(&vj, &[], None, now_unix)
             }
@@ -5557,8 +7195,23 @@ pub async fn resolve_song_stream(
     .await;
 
     resolved.ok_or_else(|| {
-        "该曲目在 QQ 音乐需要绿钻 VIP 或受版权限制（可在设置粘贴 QQ 音乐 Cookie 解锁）"
-            .to_string()
+        let snap = diag.lock().map(|g| g.clone()).unwrap_or_default();
+        let msg = format_qq_stream_failure_message(cookie, &auth, &snap);
+        crate::logger::warn(
+            "qq_api",
+            &format!(
+                "resolve_song_stream failed song_mid={song_mid} has_uin={} has_keyst={} login_type={} req_codes={:?} retcodes={:?} mid_results={:?} encrypted_rejected={} transport_errs={}",
+                !auth.uin.is_empty(),
+                !auth.keyst.is_empty(),
+                auth.login_type,
+                snap.req_codes,
+                snap.data_retcodes,
+                snap.mid_results,
+                snap.rejected_encrypted,
+                snap.transport_errors.len(),
+            ),
+        );
+        msg
     })
 }
 
@@ -5723,6 +7376,975 @@ pub async fn fetch_lyrics_by_mid(raw_song_mid: &str, cookie: Option<&str>) -> Op
     let resp = req.send().await.ok()?;
     let json: Value = resp.json().await.ok()?;
     parse_qq_lyric_payload(&json)
+}
+
+// ============================================================================
+// Official QQ Music QR Code Login (QQ Connect ptlogin2 + WeChat QR Connect)
+// ============================================================================
+
+const QQ_QR_APPID: &str = "716027609";
+const QQ_QR_DAID: &str = "383";
+const QQ_QR_3RD_AID: &str = "100497308";
+const QQ_QR_WX_APPID: &str = "wx48db31d50e334801";
+const QQ_QR_PTLOGIN_REFERER: &str = "https://xui.ptlogin2.qq.com/";
+const QQ_QR_REDIRECT_URI: &str =
+    "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/";
+const QQ_QR_WX_CONNECT_URL: &str = "https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D2%26surl%3Dhttps%253A%252F%252Fy.qq.com%252F&response_type=code&scope=snsapi_login&state=STATE#wechat_redirect";
+
+static QQ_QR_NONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn qq_qr_now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_700_000_000_000)
+}
+
+fn qq_qr_rand_fraction() -> String {
+    let seq = QQ_QR_NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(123_456_789);
+    let mixed = nanos
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(seq.wrapping_mul(1_442_695_040_888_963_407));
+    format!("0.{:016}", mixed % 10_000_000_000_000_000)
+}
+
+fn qq_qr_pseudo_uuid() -> String {
+    let seq = QQ_QR_NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0xCAFE_BABE);
+    let pid = std::process::id() as u64;
+    let hi = nanos
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(seq);
+    let lo = pid
+        .wrapping_mul(1_442_695_040_888_963_407)
+        .wrapping_add(nanos.rotate_left(17));
+    format!(
+        "{:08X}-{:04X}-4{:03X}-{:04X}-{:012X}",
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xFFFF) as u16,
+        (hi & 0x0FFF) as u16,
+        (((lo >> 48) & 0x3FFF) | 0x8000) as u16,
+        lo & 0xFFFF_FFFF_FFFF,
+    )
+}
+
+/// Validates and upgrades a Tencent QR auth / redirect URL to HTTPS so auth cookies are NEVER
+/// sent to untrusted third-party domains, raw IPs, or non-standard ports.
+fn sanitize_qq_auth_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_domain = match parsed.host()? {
+        url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+    };
+    if !(host_domain == "qq.com" || host_domain.ends_with(".qq.com")) {
+        return None;
+    }
+    match (scheme, parsed.port()) {
+        ("http", None | Some(80)) => {
+            let _ = parsed.set_port(None);
+            let _ = parsed.set_scheme("https");
+        }
+        ("https", None | Some(443)) => {
+            if parsed.port() == Some(443) {
+                let _ = parsed.set_port(None);
+            }
+        }
+        _ => return None,
+    }
+    Some(parsed.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PtuiCbResult {
+    code: String,
+    subcode: String,
+    jump_url: String,
+    flag: String,
+    message: String,
+    nickname: String,
+}
+
+/// Parses QQ ptlogin2 callback responses of the form:
+/// `ptuiCB('66','0','','0','二维码未失效。', '')`
+fn parse_ptui_cb(raw: &str) -> Option<PtuiCbResult> {
+    let start = raw.find("ptuiCB(")?;
+    let rest = &raw[start + "ptuiCB(".len()..];
+    let mut args: Vec<String> = Vec::with_capacity(6);
+    let mut chars = rest.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\r' | '\n' | ',' => continue,
+            ')' => break,
+            '\'' | '"' => {
+                let quote = ch;
+                let mut buf = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(esc) = chars.next() {
+                            buf.push(esc);
+                        }
+                    } else if c == quote {
+                        break;
+                    } else {
+                        buf.push(c);
+                    }
+                }
+                args.push(buf);
+            }
+            other => {
+                // Unquoted scalar token fallback
+                let mut buf = String::new();
+                buf.push(other);
+                while let Some(&next) = chars.peek() {
+                    if next == ',' || next == ')' {
+                        break;
+                    }
+                    buf.push(chars.next().unwrap());
+                }
+                args.push(buf.trim().to_string());
+            }
+        }
+    }
+
+    if args.len() < 5 {
+        return None;
+    }
+    Some(PtuiCbResult {
+        code: args[0].trim().to_string(),
+        subcode: args[1].trim().to_string(),
+        jump_url: args[2].trim().to_string(),
+        flag: args[3].trim().to_string(),
+        message: args[4].trim().to_string(),
+        nickname: args.get(5).map(|s| s.trim().to_string()).unwrap_or_default(),
+    })
+}
+
+/// Extracts an OAuth2 authorization `code` from a redirect `Location` URL or HTML/JS response body.
+fn extract_qq_oauth_code(location_or_body: &str) -> Option<String> {
+    let trimmed = location_or_body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_valid_code = |s: &str| {
+        let t = s.trim();
+        t.len() >= 4
+            && t.len() <= 256
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+
+    // 1. Direct URL parse (`Location` header)
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "code" && is_valid_code(&v) {
+                return Some(v.trim().to_string());
+            }
+        }
+        if let Some(frag) = parsed.fragment() {
+            for seg in frag.split('&') {
+                if let Some((k, v)) = seg.split_once('=') {
+                    if k.trim() == "code" && is_valid_code(v) {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. HTML / JS body scan (`?code=...`, `&code=...`, `#code=...`)
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i + 6 <= bytes.len() {
+        let delim = bytes[i];
+        if (delim == b'?' || delim == b'&' || delim == b'#')
+            && trimmed[i + 1..].starts_with("code=")
+        {
+            let val_start = i + 6;
+            let val_end = trimmed[val_start..]
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '&' | '#' | '\'' | '"' | '<' | '>' | ';' | ')' | ' ' | '\t' | '\r' | '\n'
+                    )
+                })
+                .map(|off| val_start + off)
+                .unwrap_or(trimmed.len());
+            let cand = trimmed[val_start..val_end].trim();
+            if is_valid_code(cand) {
+                return Some(cand.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts the WeChat QR `uuid` from `open.weixin.qq.com/connect/qrconnect` HTML.
+fn parse_wx_qrconnect_uuid(html: &str) -> Option<String> {
+    let take_token = |rest: &str| -> Option<String> {
+        let tok: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if tok.len() >= 8 {
+            Some(tok)
+        } else {
+            None
+        }
+    };
+    if let Some(pos) = html.find("/connect/qrcode/") {
+        if let Some(tok) = take_token(&html[pos + "/connect/qrcode/".len()..]) {
+            return Some(tok);
+        }
+    }
+    if let Some(pos) = html.find("uuid=") {
+        if let Some(tok) = take_token(&html[pos + "uuid=".len()..]) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+/// Parses WeChat long-poll JS responses such as `window.wx_errcode=405;window.wx_code='041abc...';`.
+fn parse_wx_qr_poll_script(body: &str) -> Option<(i64, String)> {
+    let err_pos = body.find("wx_errcode")?;
+    let after_err = &body[err_pos + "wx_errcode".len()..];
+    let eq_pos = after_err.find('=')?;
+    let num_part = after_err[eq_pos + 1..].trim_start();
+    let num_str: String = num_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    let errcode = num_str.parse::<i64>().ok()?;
+
+    let mut wx_code = String::new();
+    if let Some(code_pos) = body.find("wx_code") {
+        let after_code = &body[code_pos + "wx_code".len()..];
+        if let Some(eq_c) = after_code.find('=') {
+            let val_part = after_code[eq_c + 1..].trim_start();
+            if let Some(quote) = val_part.chars().next().filter(|&c| c == '\'' || c == '"') {
+                let inner = &val_part[quote.len_utf8()..];
+                if let Some(end_q) = inner.find(quote) {
+                    wx_code = inner[..end_q].trim().to_string();
+                }
+            }
+        }
+    }
+    Some((errcode, wx_code))
+}
+
+fn merge_set_cookie_headers(
+    headers: &reqwest::header::HeaderMap,
+    jar: &mut HashMap<String, String>,
+    raw_lines: &mut Vec<String>,
+) {
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        raw_lines.push(format!("Set-Cookie: {s}"));
+        let first_pair = s.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = first_pair.split_once('=') {
+            let kt = k.trim();
+            let vt = v.trim().trim_matches('"').trim();
+            // Skip empty/deleted values so Set-Cookie deletions never overwrite valid tokens.
+            if !kt.is_empty() && !vt.is_empty() {
+                jar.insert(kt.to_string(), vt.to_string());
+            }
+        }
+    }
+}
+
+fn jar_to_cookie_header(jar: &HashMap<String, String>) -> String {
+    let mut parts: Vec<String> = jar
+        .iter()
+        .filter(|(k, v)| {
+            !k.is_empty()
+                && !v.is_empty()
+                && !k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b';')
+                && !v.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    parts.sort();
+    parts.join("; ")
+}
+
+fn build_qq_login_cookie_from_exchange(
+    mode: QQQrLoginMode,
+    set_cookies: &[String],
+    req_data: &Value,
+) -> (String, Option<String>) {
+    let mut lines: Vec<String> = set_cookies.to_vec();
+    let is_wechat = mode == QQQrLoginMode::WeChat;
+
+    let musicid_str = req_data
+        .get("str_musicid")
+        .and_then(json_string_id)
+        .or_else(|| req_data.get("musicid").and_then(json_string_id))
+        .unwrap_or_default();
+    let musickey = req_data
+        .get("musickey")
+        .or_else(|| req_data.get("qm_keyst"))
+        .or_else(|| req_data.get("qqmusic_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_usable_qq_keyst(s))
+        .unwrap_or("")
+        .to_string();
+    let euin = req_data
+        .get("encryptUin")
+        .or_else(|| req_data.get("euin"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .unwrap_or("")
+        .to_string();
+    let openid = req_data
+        .get("openid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let unionid = req_data
+        .get("unionid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let access_token = req_data
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let refresh_token = req_data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+
+    if !musicid_str.is_empty() {
+        lines.push(format!("uin={musicid_str}"));
+        if is_wechat {
+            lines.push(format!("wxuin={musicid_str}"));
+        }
+    }
+    if !euin.is_empty() {
+        lines.push(format!("euin={euin}"));
+    }
+    if !musickey.is_empty() {
+        lines.push(format!("qm_keyst={musickey}"));
+        lines.push(format!("qqmusic_key={musickey}"));
+    }
+    if is_wechat {
+        lines.push("login_type=1".to_string());
+        lines.push("tmeLoginType=1".to_string());
+        if !openid.is_empty() {
+            lines.push(format!("wxopenid={openid}"));
+        }
+        if !unionid.is_empty() {
+            lines.push(format!("wxunionid={unionid}"));
+        }
+        if !refresh_token.is_empty() {
+            lines.push(format!("wxrefresh_token={refresh_token}"));
+        }
+    } else {
+        lines.push("login_type=2".to_string());
+        lines.push("tmeLoginType=2".to_string());
+        if !openid.is_empty() {
+            lines.push(format!("psrf_qqopenid={openid}"));
+        }
+        if !unionid.is_empty() {
+            lines.push(format!("psrf_qqunionid={unionid}"));
+        }
+        if !access_token.is_empty() {
+            lines.push(format!("psrf_qqaccess_token={access_token}"));
+        }
+        if !refresh_token.is_empty() {
+            lines.push(format!("psrf_qqrefresh_token={refresh_token}"));
+        }
+    }
+
+    let auth = parse_qq_cookie_auth(&lines.join("\n"));
+    let nick = req_data
+        .get("nick")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cookie = if auth.has_auth() {
+        auth.normalized_cookie
+    } else {
+        String::new()
+    };
+    (cookie, nick)
+}
+
+/// Creates a new QQ Music QR code login session (`QQQrLoginMode::QQ` via `ptqrshow`, or
+/// `QQQrLoginMode::WeChat` via `open.weixin.qq.com/connect/qrconnect`).
+pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, String> {
+    match mode {
+        QQQrLoginMode::QQ => {
+            let t = qq_qr_rand_fraction();
+            let url = format!(
+                "https://ssl.ptlogin2.qq.com/ptqrshow?appid={QQ_QR_APPID}&e=2&l=M&s=5&d=72&v=4&t={t}&daid={QQ_QR_DAID}&pt_3rd_aid={QQ_QR_3RD_AID}"
+            );
+            let resp = QQ_QR_HTTP
+                .get(&url)
+                .header("Referer", QQ_QR_PTLOGIN_REFERER)
+                .send()
+                .await
+                .map_err(|e| format!("获取 QQ 扫码登录二维码失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("获取 QQ 登录二维码 HTTP {}", resp.status().as_u16()));
+            }
+            let mut jar = HashMap::new();
+            let mut raw_cookies = Vec::new();
+            merge_set_cookie_headers(resp.headers(), &mut jar, &mut raw_cookies);
+            let qrsig = jar
+                .get("qrsig")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "QQ 登录接口未返回 qrsig 凭证".to_string())?;
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取 QQ 二维码图像失败: {e}"))?
+                .to_vec();
+            if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+                return Err("QQ 登录二维码返回内容不是有效的 PNG 图像".to_string());
+            }
+            Ok(QQQrSession {
+                qrsig,
+                qr_png_bytes: bytes,
+                mode: QQQrLoginMode::QQ,
+                status: QQQrStatus::Waiting,
+                status_text: "请使用手机 QQ 扫码登录".to_string(),
+                last_code: None,
+            })
+        }
+        QQQrLoginMode::WeChat => {
+            let page_resp = QQ_QR_HTTP
+                .get(QQ_QR_WX_CONNECT_URL)
+                .header("Referer", QQ_REFERER)
+                .send()
+                .await
+                .map_err(|e| format!("获取微信扫码登录页面失败: {e}"))?;
+            if !page_resp.status().is_success() {
+                return Err(format!(
+                    "获取微信登录二维码页面 HTTP {}",
+                    page_resp.status().as_u16()
+                ));
+            }
+            let html = page_resp
+                .text()
+                .await
+                .map_err(|e| format!("读取微信扫码登录页面失败: {e}"))?;
+            let uuid = parse_wx_qrconnect_uuid(&html)
+                .ok_or_else(|| "未能从微信登录页解析二维码 uuid".to_string())?;
+            let qr_img_url = format!("https://open.weixin.qq.com/connect/qrcode/{uuid}");
+            let img_resp = QQ_QR_HTTP
+                .get(&qr_img_url)
+                .header("Referer", "https://open.weixin.qq.com/")
+                .send()
+                .await
+                .map_err(|e| format!("下载微信登录二维码图像失败: {e}"))?;
+            if !img_resp.status().is_success() {
+                return Err(format!(
+                    "获取微信登录二维码图像 HTTP {}",
+                    img_resp.status().as_u16()
+                ));
+            }
+            let bytes = img_resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取微信登录二维码图像失败: {e}"))?
+                .to_vec();
+            let valid_img = (bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n")
+                || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF);
+            if !valid_img {
+                return Err("微信登录二维码返回内容不是有效的图像数据".to_string());
+            }
+            Ok(QQQrSession {
+                qrsig: uuid,
+                qr_png_bytes: bytes,
+                mode: QQQrLoginMode::WeChat,
+                status: QQQrStatus::Waiting,
+                status_text: "请使用微信扫一扫登录 QQ 音乐".to_string(),
+                last_code: None,
+            })
+        }
+    }
+}
+
+async fn complete_qq_qr_oauth_exchange(
+    jump_url: &str,
+    initial_jar: HashMap<String, String>,
+    pt_nickname: &str,
+) -> Result<QQQrPollResult, String> {
+    let mut jar = initial_jar;
+    let mut scratch_lines = Vec::new();
+
+    // 1. Follow `check_sig` jump URL safely (no third-party redirects) to collect `p_skey` / `skey`
+    let mut current_url = sanitize_qq_auth_url(jump_url)
+        .ok_or_else(|| "QQ 登录跳转地址未通过官方域名校验".to_string())?;
+    for _hop in 0..3 {
+        let cookie_hdr = jar_to_cookie_header(&jar);
+        let mut req = QQ_QR_HTTP
+            .get(&current_url)
+            .header("Referer", QQ_QR_PTLOGIN_REFERER);
+        if !cookie_hdr.is_empty() {
+            req = req.header("Cookie", cookie_hdr);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("校验 QQ 登录签名失败: {e}"))?;
+        merge_set_cookie_headers(resp.headers(), &mut jar, &mut scratch_lines);
+        let status = resp.status();
+        let next_loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if status.is_redirection() {
+            if let Some(loc) = next_loc {
+                if let Some(safe_next) = sanitize_qq_auth_url(&loc) {
+                    current_url = safe_next;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    let auth_skey = jar
+        .get("p_skey")
+        .or_else(|| jar.get("skey"))
+        .cloned()
+        .unwrap_or_default();
+    if auth_skey.is_empty() {
+        return Ok(QQQrPollResult {
+            status: QQQrStatus::Error,
+            message: "QQ 登录已完成签名校验但未获得 p_skey，请重试或改用粘贴 Cookie".to_string(),
+            ..Default::default()
+        });
+    }
+
+    // 2. Authorize QQ Music OAuth2 (`client_id=100497308`) to obtain temporary `code`
+    let g_tk = compute_qq_gtk(&auth_skey);
+    let now_ms = qq_qr_now_millis();
+    let ui_uuid = qq_qr_pseudo_uuid();
+    let form_params = [
+        ("response_type", "code".to_string()),
+        ("client_id", QQ_QR_3RD_AID.to_string()),
+        ("redirect_uri", QQ_QR_REDIRECT_URI.to_string()),
+        ("scope", "get_user_info,get_app_friends".to_string()),
+        ("state", "state".to_string()),
+        ("switch", String::new()),
+        ("from_ptlogin", "1".to_string()),
+        ("src", "1".to_string()),
+        ("update_auth", "1".to_string()),
+        ("openapi", "1010_1030".to_string()),
+        ("g_tk", g_tk.to_string()),
+        ("auth_time", now_ms.to_string()),
+        ("ui", ui_uuid),
+    ];
+    let graph_cookie = jar_to_cookie_header(&jar);
+    let auth_resp = QQ_QR_HTTP
+        .post("https://graph.qq.com/oauth2.0/authorize")
+        .header(
+            "Referer",
+            "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308",
+        )
+        .header("Origin", "https://graph.qq.com")
+        .header("Cookie", graph_cookie)
+        .form(&form_params)
+        .send()
+        .await
+        .map_err(|e| format!("请求 QQ 互联授权码失败: {e}"))?;
+
+    let loc_opt = auth_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body_text = auth_resp.text().await.unwrap_or_default();
+    let oauth_code = loc_opt
+        .as_deref()
+        .and_then(extract_qq_oauth_code)
+        .or_else(|| extract_qq_oauth_code(&body_text));
+
+    let Some(code) = oauth_code else {
+        crate::logger::warn(
+            "qq_api",
+            "QQ QR authorize did not return an OAuth2 code in Location or body",
+        );
+        return Ok(QQQrPollResult {
+            status: QQQrStatus::Error,
+            message: "QQ 互联授权未返回 code（可能触发二次安全校验），请重试或改用粘贴 Cookie"
+                .to_string(),
+            ..Default::default()
+        });
+    };
+
+    // 3. Exchange OAuth `code` at `u.y.qq.com/cgi-bin/musicu.fcg` (`QQConnectLogin.LoginServer.QQLogin`)
+    let login_body = json!({
+        "comm": {
+            "g_tk": g_tk,
+            "platform": "yqq",
+            "ct": 24,
+            "cv": 0,
+            "format": "json",
+            "tmeAppID": "qqmusic"
+        },
+        "req": {
+            "module": "QQConnectLogin.LoginServer",
+            "method": "QQLogin",
+            "param": {
+                "code": code
+            }
+        }
+    });
+    let exchange_resp = QQ_QR_HTTP
+        .post(QQ_MUSICU_URL)
+        .header("Referer", QQ_REFERER)
+        .header("Origin", QQ_ORIGIN)
+        .header("Content-Type", "application/json")
+        .json(&login_body)
+        .send()
+        .await
+        .map_err(|e| format!("换取 QQ 音乐登录态失败: {e}"))?;
+
+    let mut set_cookies = Vec::new();
+    let mut dummy_jar = HashMap::new();
+    merge_set_cookie_headers(exchange_resp.headers(), &mut dummy_jar, &mut set_cookies);
+    let exchange_json = exchange_resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("解析 QQ 音乐登录态响应失败: {e}"))?;
+
+    let req_code = exchange_json
+        .pointer("/req/code")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let req_data = exchange_json.pointer("/req/data").unwrap_or(&Value::Null);
+    if req_code != 0 {
+        let err_hint = req_data
+            .get("errtip")
+            .or_else(|| req_data.get("errMsg"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("换取音乐登录态失败");
+        crate::logger::warn(
+            "qq_api",
+            &format!("QQConnectLogin.QQLogin failed req_code={req_code} hint={err_hint}"),
+        );
+        return Ok(QQQrPollResult {
+            status: QQQrStatus::Error,
+            message: format!("QQ 音乐登录态换取失败 (code={req_code}): {err_hint}"),
+            ..Default::default()
+        });
+    }
+
+    let (cookie, api_nick) =
+        build_qq_login_cookie_from_exchange(QQQrLoginMode::QQ, &set_cookies, req_data);
+    if cookie.is_empty() {
+        return Ok(QQQrPollResult {
+            status: QQQrStatus::Error,
+            message: "QQ 登录成功但未下发有效的 qm_keyst，请重试或改用粘贴 Cookie".to_string(),
+            ..Default::default()
+        });
+    }
+
+    let final_nick = api_nick.or_else(|| {
+        let trimmed = pt_nickname.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    crate::logger::info("qq_api", "QQ QR code login completed successfully");
+    Ok(QQQrPollResult {
+        status: QQQrStatus::Confirmed,
+        message: "登录成功！正在同步 QQ 音乐账号与歌单...".to_string(),
+        cookie: Some(cookie),
+        nickname: final_nick,
+        next_last_code: None,
+    })
+}
+
+async fn exchange_wx_code_for_qq_cookie(wx_code: &str) -> Result<QQQrPollResult, String> {
+    let login_body = json!({
+        "comm": {
+            "g_tk": 5381,
+            "platform": "yqq",
+            "ct": 24,
+            "cv": 0,
+            "format": "json",
+            "tmeAppID": "qqmusic",
+            "tmeLoginType": "1"
+        },
+        "req": {
+            "module": "music.login.LoginServer",
+            "method": "Login",
+            "param": {
+                "strAppid": QQ_QR_WX_APPID,
+                "code": wx_code
+            }
+        }
+    });
+    let resp = QQ_QR_HTTP
+        .post(QQ_MUSICU_URL)
+        .header("Referer", QQ_REFERER)
+        .header("Origin", QQ_ORIGIN)
+        .header("Content-Type", "application/json")
+        .json(&login_body)
+        .send()
+        .await
+        .map_err(|e| format!("换取微信 QQ 音乐登录态失败: {e}"))?;
+
+    let mut set_cookies = Vec::new();
+    let mut dummy_jar = HashMap::new();
+    merge_set_cookie_headers(resp.headers(), &mut dummy_jar, &mut set_cookies);
+    let json = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("解析微信 QQ 音乐登录响应失败: {e}"))?;
+
+    let req_code = json
+        .pointer("/req/code")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let req_data = json.pointer("/req/data").unwrap_or(&Value::Null);
+    if req_code != 0 {
+        let err_hint = req_data
+            .get("errtip")
+            .or_else(|| req_data.get("errMsg"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("微信登录态换取失败");
+        crate::logger::warn(
+            "qq_api",
+            &format!("WeChat music.login.LoginServer.Login failed req_code={req_code} hint={err_hint}"),
+        );
+        return Ok(QQQrPollResult {
+            status: QQQrStatus::Error,
+            message: format!("微信登录 QQ 音乐失败 (code={req_code}): {err_hint}"),
+            ..Default::default()
+        });
+    }
+
+    let (cookie, nick) =
+        build_qq_login_cookie_from_exchange(QQQrLoginMode::WeChat, &set_cookies, req_data);
+    if cookie.is_empty() {
+        return Ok(QQQrPollResult {
+            status: QQQrStatus::Error,
+            message: "微信授权成功但未返回有效 qm_keyst，请重试或改用粘贴 Cookie".to_string(),
+            ..Default::default()
+        });
+    }
+
+    crate::logger::info("qq_api", "WeChat QR code login for QQ Music completed successfully");
+    Ok(QQQrPollResult {
+        status: QQQrStatus::Confirmed,
+        message: "微信扫码登录成功！正在同步 QQ 音乐账号与歌单...".to_string(),
+        cookie: Some(cookie),
+        nickname: nick,
+        next_last_code: None,
+    })
+}
+
+/// Polls an active [`QQQrSession`] once (bounded `<= 12s`). When the user confirms on mobile,
+/// completes the official OAuth2 / `musicu.fcg` login exchange and returns the full normalized
+/// QQ Music cookie (`uin`/`wxuin` + `qm_keyst`/`qqmusic_key`).
+pub async fn poll_qq_qr_session(session: &QQQrSession) -> Result<QQQrPollResult, String> {
+    let qrsig = session.qrsig.trim();
+    if qrsig.is_empty() {
+        return Err("无效的 QQ 音乐二维码会话凭证".to_string());
+    }
+
+    match session.mode {
+        QQQrLoginMode::QQ => {
+            let ptqrtoken = compute_qq_ptqrtoken(qrsig);
+            let now_ms = qq_qr_now_millis();
+            let poll_url = format!(
+                "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken={ptqrtoken}&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-{now_ms}&js_ver=23111510&js_type=1&login_sig=&pt_uistyle=40&aid={QQ_QR_APPID}&daid={QQ_QR_DAID}&pt_3rd_aid={QQ_QR_3RD_AID}&"
+            );
+            let resp = QQ_QR_HTTP
+                .get(&poll_url)
+                .header("Referer", QQ_QR_PTLOGIN_REFERER)
+                .header("Cookie", format!("qrsig={qrsig}"))
+                .send()
+                .await
+                .map_err(|e| format!("轮询 QQ 扫码状态失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("QQ 扫码轮询 HTTP {}", resp.status().as_u16()));
+            }
+            let mut initial_jar = HashMap::new();
+            let mut raw_lines = Vec::new();
+            merge_set_cookie_headers(resp.headers(), &mut initial_jar, &mut raw_lines);
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("读取 QQ 扫码轮询响应失败: {e}"))?;
+            let parsed = parse_ptui_cb(&text)
+                .ok_or_else(|| "无法解析 QQ 扫码轮询响应".to_string())?;
+
+            match parsed.code.as_str() {
+                "66" => Ok(QQQrPollResult {
+                    status: QQQrStatus::Waiting,
+                    message: "请使用手机 QQ 扫码登录".to_string(),
+                    ..Default::default()
+                }),
+                "67" => Ok(QQQrPollResult {
+                    status: QQQrStatus::Scanned,
+                    message: "已扫码，请在手机 QQ 上确认登录".to_string(),
+                    ..Default::default()
+                }),
+                "65" => Ok(QQQrPollResult {
+                    status: QQQrStatus::Expired,
+                    message: "二维码已过期，请点击刷新".to_string(),
+                    ..Default::default()
+                }),
+                "68" => Ok(QQQrPollResult {
+                    status: QQQrStatus::Expired,
+                    message: "已取消本次 QQ 扫码登录，请点击刷新重试".to_string(),
+                    ..Default::default()
+                }),
+                "0" => {
+                    if parsed.jump_url.is_empty() {
+                        return Ok(QQQrPollResult {
+                            status: QQQrStatus::Error,
+                            message: "QQ 扫码确认后未返回签名校验链接，请刷新重试".to_string(),
+                            ..Default::default()
+                        });
+                    }
+                    complete_qq_qr_oauth_exchange(&parsed.jump_url, initial_jar, &parsed.nickname)
+                        .await
+                }
+                _ => Ok(QQQrPollResult {
+                    status: QQQrStatus::Error,
+                    message: if !parsed.message.is_empty() {
+                        parsed.message
+                    } else {
+                        format!("QQ 扫码返回未知状态 ({})", parsed.code)
+                    },
+                    ..Default::default()
+                }),
+            }
+        }
+        QQQrLoginMode::WeChat => {
+            let encoded_uuid =
+                percent_encoding::utf8_percent_encode(qrsig, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            let mut poll_url =
+                format!("https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid={encoded_uuid}");
+            if let Some(last) = session.last_code {
+                poll_url.push_str(&format!("&last={last}"));
+            }
+            let resp = match QQ_QR_HTTP
+                .get(&poll_url)
+                .header("Referer", "https://open.weixin.qq.com/")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.is_timeout() => {
+                    // Long-poll idle timeout simply means no user action yet.
+                    let (status, message) = if session.last_code == Some(404) {
+                        (
+                            QQQrStatus::Scanned,
+                            "已扫码，请在微信手机端确认登录".to_string(),
+                        )
+                    } else {
+                        (
+                            QQQrStatus::Waiting,
+                            "请使用微信扫一扫登录 QQ 音乐".to_string(),
+                        )
+                    };
+                    return Ok(QQQrPollResult {
+                        status,
+                        message,
+                        next_last_code: session.last_code,
+                        ..Default::default()
+                    });
+                }
+                Err(e) => return Err(format!("轮询微信扫码状态失败: {e}")),
+            };
+            if !resp.status().is_success() {
+                return Err(format!("微信扫码轮询 HTTP {}", resp.status().as_u16()));
+            }
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("读取微信扫码轮询响应失败: {e}"))?;
+            let (errcode, wx_code) = parse_wx_qr_poll_script(&body)
+                .ok_or_else(|| "无法解析微信扫码轮询响应".to_string())?;
+            match errcode {
+                408 => Ok(QQQrPollResult {
+                    status: QQQrStatus::Waiting,
+                    message: "请使用微信扫一扫登录 QQ 音乐".to_string(),
+                    next_last_code: None,
+                    ..Default::default()
+                }),
+                404 => Ok(QQQrPollResult {
+                    status: QQQrStatus::Scanned,
+                    message: "已扫码，请在微信手机端确认登录".to_string(),
+                    next_last_code: Some(404),
+                    ..Default::default()
+                }),
+                403 => Ok(QQQrPollResult {
+                    status: QQQrStatus::Expired,
+                    message: "已取消微信登录授权，请点击刷新重试".to_string(),
+                    next_last_code: Some(403),
+                    ..Default::default()
+                }),
+                402 | 500 => Ok(QQQrPollResult {
+                    status: QQQrStatus::Expired,
+                    message: "微信二维码已过期，请点击刷新".to_string(),
+                    next_last_code: None,
+                    ..Default::default()
+                }),
+                405 => {
+                    if wx_code.is_empty() {
+                        return Ok(QQQrPollResult {
+                            status: QQQrStatus::Error,
+                            message: "微信确认登录但未返回授权码，请点击刷新重试".to_string(),
+                            ..Default::default()
+                        });
+                    }
+                    exchange_wx_code_for_qq_cookie(&wx_code).await
+                }
+                other => Ok(QQQrPollResult {
+                    status: QQQrStatus::Error,
+                    message: format!("微信扫码返回未知状态 ({other})"),
+                    ..Default::default()
+                }),
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -6087,7 +8709,7 @@ mod tests {
                     "midurlinfo": [
                         {
                             "filename": "F000002Test.flac",
-                            "purl": "F000002Test.flac?vkey=TRIAL",
+                            "purl": "RS02002Test.mp3?vkey=TRIAL",
                             "result": 0,
                             "trybegin": 0,
                             "tryend": 30000
@@ -6107,7 +8729,7 @@ mod tests {
             None,
             1_700_000_000,
         )
-        .expect("full M500 must beat trial F000 in same batch");
+        .expect("full M500 must beat trial RS02 in same batch");
         assert!(!stream.is_trial);
         assert_eq!(stream.file_ext, "mp3");
         assert_eq!(stream.nominal_bitrate_kbps, 128);
@@ -6121,8 +8743,8 @@ mod tests {
                     "sip": ["https://ws.stream.qqmusic.qq.com/"],
                     "midurlinfo": [
                         {
-                            "filename": "F000002Test.flac",
-                            "purl": "F000002Test.flac?vkey=TRIAL_ONLY",
+                            "filename": "RS02002Test.mp3",
+                            "purl": "RS02002Test.mp3?vkey=TRIAL_ONLY",
                             "result": 0,
                             "trybegin": 1000,
                             "tryend": 31000
@@ -6139,7 +8761,7 @@ mod tests {
         )
         .expect("should return best_trial when no full tier exists");
         assert!(fallback_trial.is_trial);
-        assert_eq!(fallback_trial.file_ext, "flac");
+        assert_eq!(fallback_trial.file_ext, "mp3");
         assert_eq!(fallback_trial.trial_end_ms, Some(31000));
     }
 
@@ -6284,29 +8906,29 @@ mod tests {
             ..Default::default()
         };
 
-        // Step 1 returns trial; Step 3 hydrates real media_mid and finds full FLAC -> must return full!
+        // Step 1 returns trial; Step 3 hydrates real media_mid & song_type and finds full FLAC -> must return full!
         let ts = trial_stream.clone();
         let fs = full_stream.clone();
         let picked = rt
             .block_on(resolve_qq_stream_pipeline(
                 true,
                 "songMidA",
-                move |mm| {
+                move |mm, st| {
                     let t = ts.clone();
                     let f = fs.clone();
                     async move {
-                        if mm == "realMediaMidB" {
+                        if mm == "realMediaMidB" && st == 111 {
                             Some(f)
                         } else {
                             Some(t)
                         }
                     }
                 },
-                |_mm| async { None },
-                || async { Some("realMediaMidB".to_string()) },
-                || async { None },
+                |_mm, _st| async { None },
+                || async { Some(("realMediaMidB".to_string(), 111)) },
+                |_st| async { None },
             ))
-            .expect("should resolve full stream after media_mid hydration");
+            .expect("should resolve full stream after media_mid + song_type hydration");
         assert!(!picked.is_trial);
         assert_eq!(picked.url, full_stream.url);
 
@@ -6316,13 +8938,13 @@ mod tests {
             .block_on(resolve_qq_stream_pipeline(
                 true,
                 "songMidA",
-                move |_mm| {
+                move |_mm, _st| {
                     let t = ts2.clone();
                     async move { Some(t) }
                 },
-                |_mm| async { None },
+                |_mm, _st| async { None },
                 || async { None },
-                || async { None },
+                |_st| async { None },
             ))
             .expect("should fall back to trial when no full stream exists");
         assert!(fallback.is_trial);
@@ -6500,5 +9122,730 @@ mod tests {
         assert_eq!(cards[0].id, "201");
         assert_eq!(cards[0].item_count, Some(25));
         assert_eq!(cards[1].id, "8888");
+    }
+
+    #[test]
+    fn test_cookie_token_prefix_beats_stale_wechat_markers_and_additional_keys() {
+        // Active QQ key (`Q_H_L_`) MUST force QQ login (tmeLoginType=2, QQ uin precedence)
+        // even when stale WeChat browser cookies (`wxuin`, `wxopenid`, `wxrefresh_token`, `wxunionid`, `login_type=1`) exist.
+        let qq_over_stale_wx = parse_qq_cookie_auth(
+            "wxuin=1152921504606846976; wxopenid=ox_stale; wxrefresh_token=rt_stale; wxunionid=un_stale; login_type=1; uin=o088776655; qm_keyst=Q_H_L_ACTIVE_QQ; qqmusic_key=stale_old",
+        );
+        assert_eq!(qq_over_stale_wx.login_type, 2);
+        assert_eq!(qq_over_stale_wx.uin, "88776655");
+        assert_eq!(qq_over_stale_wx.keyst, "Q_H_L_ACTIVE_QQ");
+        assert!(qq_over_stale_wx
+            .normalized_cookie
+            .contains("qm_keyst=Q_H_L_ACTIVE_QQ"));
+        assert!(qq_over_stale_wx
+            .normalized_cookie
+            .contains("qqmusic_key=Q_H_L_ACTIVE_QQ"));
+        assert!(!qq_over_stale_wx.normalized_cookie.contains("stale_old"));
+        assert!(qq_over_stale_wx.normalized_cookie.contains("login_type=2"));
+
+        // Active WeChat key (`W_X_`) MUST force WeChat login (tmeLoginType=1, wxuin precedence)
+        let wx_over_stale_qq = parse_qq_cookie_auth(
+            "uin=o0123456; login_type=2; wxuin=1152921504606846976; qqmusic_key=W_X_ACTIVE_WX; qm_keyst=",
+        );
+        assert_eq!(wx_over_stale_qq.login_type, 1);
+        assert_eq!(wx_over_stale_qq.uin, "1152921504606846976");
+        assert_eq!(wx_over_stale_qq.keyst, "W_X_ACTIVE_WX");
+        assert!(wx_over_stale_qq
+            .normalized_cookie
+            .contains("qm_keyst=W_X_ACTIVE_WX"));
+        assert!(wx_over_stale_qq
+            .normalized_cookie
+            .contains("qqmusic_key=W_X_ACTIVE_WX"));
+
+        // Additional valid keys (`musicid`, `str_musicid`, `qqmusic_uin`, `musickey`, `psrf_qqaccess_token`)
+        let from_musicid = parse_qq_cookie_auth(
+            "musicid=99887766; musickey=Q_H_L_FROM_LOGIN; psrf_qqaccess_token=TOK123",
+        );
+        assert_eq!(from_musicid.uin, "99887766");
+        assert_eq!(from_musicid.keyst, "Q_H_L_FROM_LOGIN");
+        assert_eq!(from_musicid.login_type, 2);
+        assert!(from_musicid.has_auth());
+        assert!(from_musicid.normalized_cookie.contains("uin=99887766"));
+        assert!(from_musicid
+            .normalized_cookie
+            .contains("psrf_qqaccess_token=TOK123"));
+
+        let from_str_musicid =
+            parse_qq_cookie_auth("str_musicid=1152921504606846977; musickey=W_X_FROM_API");
+        assert_eq!(from_str_musicid.uin, "1152921504606846977");
+        assert_eq!(from_str_musicid.login_type, 1);
+
+        let from_qqmusic_uin =
+            parse_qq_cookie_auth("qqmusic_uin=o00776655; qqmusic_key=Q_H_L_KEY2");
+        assert_eq!(from_qqmusic_uin.uin, "776655");
+        assert_eq!(from_qqmusic_uin.keyst, "Q_H_L_KEY2");
+
+        // Non-digit `euin` fallback preserved instead of wiping `uin` to empty / "0"
+        let euin_only = parse_qq_cookie_auth("uin=0; euin=7eoP7e4koi4qNn**; qm_keyst=Q_H_L_EUIN");
+        assert_eq!(euin_only.uin, "7eoP7e4koi4qNn**");
+        assert_eq!(euin_only.encrypt_uin, "7eoP7e4koi4qNn**");
+        assert!(euin_only.has_auth());
+    }
+
+    #[test]
+    fn test_inspect_qq_cookie_and_verify_rejects_missing_keyst() {
+        // Typical `document.cookie` paste: has `uin` & `euin`, missing HttpOnly `qm_keyst`/`qqmusic_key`
+        let doc_cookie = "pgv_pvid=123; uin=o012345678; euin=7eoP7e4koi4qNn**; ts_uid=999";
+        let diag = inspect_qq_cookie(doc_cookie);
+        assert_eq!(
+            diag,
+            QQCookieDiag {
+                has_uin: true,
+                has_keyst: false,
+                is_wechat: false,
+            }
+        );
+
+        let wx_full = inspect_qq_cookie("wxuin=1152921504606846976; qm_keyst=W_X_OK");
+        assert_eq!(
+            wx_full,
+            QQCookieDiag {
+                has_uin: true,
+                has_keyst: true,
+                is_wechat: true,
+            }
+        );
+
+        let empty = inspect_qq_cookie("   ");
+        assert_eq!(empty, QQCookieDiag::default());
+
+        // `verify_account_profile` MUST return `logged_in: false` immediately when `qm_keyst` is absent
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let prof = rt
+            .block_on(verify_account_profile(doc_cookie))
+            .expect("missing keyst returns Ok(logged_in=false)");
+        assert!(!prof.logged_in);
+        assert!(prof.message.contains("qm_keyst"));
+    }
+
+    #[test]
+    fn test_web_comm_payload_and_song_type_forwarding() {
+        let auth = parse_qq_cookie_auth("uin=12345678; qm_keyst=Q_H_L_WEB");
+        let comm = build_qq_web_comm(&auth, 24, "9876543210");
+        assert_eq!(comm["ct"], 24);
+        assert_eq!(comm["cv"], 0);
+        assert_eq!(comm["format"], "json");
+        assert_eq!(comm["platform"], "yqq");
+        assert_eq!(comm["tmeAppID"], "qqmusic");
+        assert_eq!(comm["guid"], "9876543210");
+        assert_eq!(comm["uin"], "12345678");
+        assert_eq!(comm["qq"], "12345678");
+        assert_eq!(comm["authst"], "Q_H_L_WEB");
+        assert_eq!(comm["tmeLoginType"], 2);
+        // Must NEVER contain Android Lite fields
+        assert!(comm.get("os_ver").is_none());
+        assert!(comm.get("phonetype").is_none());
+        assert_ne!(comm["tmeAppID"], "qqmusiclight");
+
+        let alt_comm = build_qq_web_comm(&auth, 19, "9876543210");
+        assert_eq!(alt_comm["ct"], 19);
+        assert_eq!(alt_comm["platform"], "yqq");
+
+        // Verify `song_type` forwarding in batched & default Stage 4 payloads
+        let chain = QQQuality::Mp3_128.fallback_chain();
+        let batch = build_vkey_batch_payload(
+            "music.vkey.GetVkey",
+            "UrlGetVkey",
+            "001SongMid",
+            "002MediaMid",
+            111,
+            chain,
+            "12345678",
+            "9876543210",
+        );
+        let songtypes = batch
+            .pointer("/req_0/param/songtype")
+            .and_then(Value::as_array)
+            .expect("songtype array");
+        assert_eq!(songtypes.len(), chain.len());
+        assert!(songtypes.iter().all(|v| v.as_i64() == Some(111)));
+
+        let stage4 = build_vkey_default_payload("001SongMid", 5, "12345678", "9876543210");
+        assert_eq!(stage4.pointer("/req_0/param/songtype/0"), Some(&json!(5)));
+
+        // Verify Stage 4 receives hydrated `song_type` inside `resolve_qq_stream_pipeline`
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let observed_stage4_type = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
+        let obs_clone = observed_stage4_type.clone();
+        let _ = rt.block_on(resolve_qq_stream_pipeline(
+            true,
+            "001SongMid",
+            |_mm, _st| async { None },
+            |_mm, _st| async { None },
+            || async { Some(("001SongMid".to_string(), 5)) },
+            move |st| {
+                let c = obs_clone.clone();
+                async move {
+                    c.store(st, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }
+            },
+        ));
+        assert_eq!(
+            observed_stage4_type.load(std::sync::atomic::Ordering::SeqCst),
+            5
+        );
+    }
+
+    #[test]
+    fn test_vkey_c600_o600_o800_parsing_and_tryend_semantics() {
+        // C600 192k M4A
+        let c600_resp = json!({
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                    "midurlinfo": [
+                        {"filename": "C600002Test.m4a", "purl": "C600002Test.m4a?vkey=C600OK", "result": 0}
+                    ]
+                }
+            }
+        });
+        let s_c600 = parse_qq_vkey_batch_response(
+            &c600_resp,
+            QQQuality::M4a.fallback_chain(),
+            None,
+            1_700_000_000,
+        )
+        .expect("C600 parsed");
+        assert_eq!(s_c600.file_ext, "m4a");
+        assert_eq!(s_c600.codec, "aac");
+        assert_eq!(s_c600.nominal_bitrate_kbps, 192);
+        assert_eq!(s_c600.quality_label, "M4A 192k");
+        assert!(!s_c600.is_trial);
+
+        // O800 320k OGG
+        let o800_resp = json!({
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                    "midurlinfo": [
+                        {"filename": "O800002Test.ogg", "purl": "O800002Test.ogg?vkey=O800OK", "result": 0}
+                    ]
+                }
+            }
+        });
+        let s_o800 = parse_qq_vkey_batch_response(
+            &o800_resp,
+            QQQuality::Mp3_320.fallback_chain(),
+            None,
+            1_700_000_000,
+        )
+        .expect("O800 parsed");
+        assert_eq!(s_o800.file_ext, "ogg");
+        assert_eq!(s_o800.codec, "ogg");
+        assert_eq!(s_o800.nominal_bitrate_kbps, 320);
+        assert_eq!(s_o800.quality_label, "HQ 320k OGG");
+        assert!(!s_o800.is_trial);
+
+        // O600 192k OGG
+        let o600_resp = json!({
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                    "midurlinfo": [
+                        {"filename": "O600002Test.ogg", "purl": "O600002Test.ogg?vkey=O600OK", "result": 0}
+                    ]
+                }
+            }
+        });
+        let s_o600 = parse_qq_vkey_batch_response(
+            &o600_resp,
+            QQQuality::Mp3_128.fallback_chain(),
+            None,
+            1_700_000_000,
+        )
+        .expect("O600 parsed");
+        assert_eq!(s_o600.file_ext, "ogg");
+        assert_eq!(s_o600.codec, "ogg");
+        assert_eq!(s_o600.nominal_bitrate_kbps, 192);
+        assert_eq!(s_o600.quality_label, "标准 192k OGG");
+        assert!(!s_o600.is_trial);
+
+        // Full FLAC track carrying chorus preview metadata (`trybegin`/`tryend > 0`) WITHOUT RS02/trial
+        // stream marker MUST NOT be misclassified as a trial clip!
+        let full_with_tryend = json!({
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                    "midurlinfo": [
+                        {
+                            "filename": "F000002Test.flac",
+                            "purl": "F000002Test.flac?vkey=FULL_VIP",
+                            "result": 0,
+                            "trybegin": 45000,
+                            "tryend": 75000
+                        }
+                    ]
+                }
+            }
+        });
+        let s_full = parse_qq_vkey_batch_response(
+            &full_with_tryend,
+            QQQuality::Flac.fallback_chain(),
+            None,
+            1_700_000_000,
+        )
+        .expect("full FLAC with tryend metadata parsed");
+        assert!(!s_full.is_trial);
+        assert_eq!(s_full.trial_start_ms, None);
+        assert_eq!(s_full.trial_end_ms, None);
+        assert!(!s_full.quality_label.contains("试听"));
+    }
+
+    #[test]
+    fn test_stream_failure_diagnostic_messages_are_distinct_and_truthful() {
+        let valid_ck = "uin=123456; qm_keyst=Q_H_L_VALID";
+        let valid_auth = parse_qq_cookie_auth(valid_ck);
+        let no_key_ck = "uin=123456; euin=7eoP**";
+        let no_key_auth = parse_qq_cookie_auth(no_key_ck);
+
+        // 1. No cookie configured
+        let mut diag_guest = QQVkeyAttemptDiag::default();
+        diag_guest.record_vkey_response("s1", "001", &json!({"req_0": {"code": 1000, "data": {"midurlinfo": []}}}));
+        let msg_guest = format_qq_stream_failure_message(None, &QQCookieAuth::default(), &diag_guest);
+        assert!(msg_guest.contains("扫码登录") && msg_guest.contains("Cookie"));
+
+        // 2. Cookie present but missing qm_keyst (`document.cookie`)
+        let msg_missing_key = format_qq_stream_failure_message(Some(no_key_ck), &no_key_auth, &diag_guest);
+        assert!(msg_missing_key.contains("document.cookie") && msg_missing_key.contains("qm_keyst"));
+
+        // 3. Expired session (`code == 1000`)
+        let mut diag_expired = QQVkeyAttemptDiag::default();
+        diag_expired.record_vkey_response("s1", "001", &json!({"req_0": {"code": 1000, "data": {"midurlinfo": []}}}));
+        let msg_expired = format_qq_stream_failure_message(Some(valid_ck), &valid_auth, &diag_expired);
+        assert!(msg_expired.contains("过期") || msg_expired.contains("失效"));
+        assert!(msg_expired.contains("1000"));
+
+        // 4a. Valid cookie, encrypted-only rejected
+        let mut diag_enc = QQVkeyAttemptDiag::default();
+        diag_enc.record_vkey_response(
+            "s1",
+            "001",
+            &json!({"req_0": {"code": 0, "data": {"midurlinfo": [{"filename": "F0M0001.mflac", "purl": "F0M0001.mflac?vkey=X", "result": 0}]}}}),
+        );
+        let msg_enc = format_qq_stream_failure_message(Some(valid_ck), &valid_auth, &diag_enc);
+        assert!(msg_enc.contains("加密") && msg_enc.contains("明文"));
+
+        // 4b. Valid cookie, `result == 104003`
+        let mut diag_104003 = QQVkeyAttemptDiag::default();
+        diag_104003.record_vkey_response(
+            "s1",
+            "001",
+            &json!({"req_0": {"code": 0, "data": {"midurlinfo": [{"filename": "F000001.flac", "purl": "", "result": 104003}]}}}),
+        );
+        let msg_104003 = format_qq_stream_failure_message(Some(valid_ck), &valid_auth, &diag_104003);
+        assert!(msg_104003.contains("104003") && msg_104003.contains("明文"));
+
+        // 5a. Gateway `104009`
+        let mut diag_gw = QQVkeyAttemptDiag::default();
+        diag_gw.record_vkey_response(
+            "s1",
+            "001",
+            &json!({"req_0": {"code": 104009, "data": {"retcode": 104009, "midurlinfo": []}}}),
+        );
+        let msg_gw = format_qq_stream_failure_message(Some(valid_ck), &valid_auth, &diag_gw);
+        assert!(msg_gw.contains("104009") && msg_gw.contains("网关"));
+
+        // 5b. Pure transport failure
+        let mut diag_net = QQVkeyAttemptDiag::default();
+        diag_net.record_transport_error("s1", "001", "connection timed out".to_string());
+        let msg_net = format_qq_stream_failure_message(Some(valid_ck), &valid_auth, &diag_net);
+        assert!(msg_net.contains("网络") && msg_net.contains("connection timed out"));
+
+        // Verify all key buckets are distinct
+        let unique: HashSet<&str> = [
+            msg_guest.as_str(),
+            msg_missing_key.as_str(),
+            msg_expired.as_str(),
+            msg_enc.as_str(),
+            msg_104003.as_str(),
+            msg_gw.as_str(),
+            msg_net.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(unique.len(), 7);
+    }
+
+    #[test]
+    fn test_qq_qr_ptqrtoken_ptuicb_oauth_code_and_wechat_parsers() {
+        // hash33(qrsig) seeded at 0 — hand-checked scalar vector + 128-char hex qrsig vector
+        assert_eq!(compute_qq_ptqrtoken(""), 0);
+        assert_eq!(compute_qq_ptqrtoken("abc"), ((97u64 * 33 + 98) * 33 + 99) & 0x7fff_ffff);
+        assert_eq!(
+            compute_qq_ptqrtoken("2ff8f72c970ec75b6bf9f0b472f88a73f3c10b4dbaddc436c035d897e1300943016191883116bb8009cfe386ed8a4d68921b79081095aa8b693ed828b2b829e1"),
+            1473292627
+        );
+
+        // ptuiCB parsing across all QR login states (66/67/65/68/0)
+        let cb66 = parse_ptui_cb("ptuiCB('66','0','','0','二维码未失效。', '')").expect("cb66");
+        assert_eq!(cb66.code, "66");
+        assert_eq!(cb66.message, "二维码未失效。");
+
+        let cb67 = parse_ptui_cb("ptuiCB('67','0','','0','二维码认证中。', '')").expect("cb67");
+        assert_eq!(cb67.code, "67");
+
+        let cb65 = parse_ptui_cb("ptuiCB('65','0','','0','二维码已失效。', '')").expect("cb65");
+        assert_eq!(cb65.code, "65");
+
+        let cb0 = parse_ptui_cb(
+            "ptuiCB('0','0','https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1&uin=12345','0','登录成功！', 'Alice, \\'Pro\\'')",
+        )
+        .expect("cb0");
+        assert_eq!(cb0.code, "0");
+        assert_eq!(
+            cb0.jump_url,
+            "https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1&uin=12345"
+        );
+        assert_eq!(cb0.nickname, "Alice, 'Pro'");
+
+        // OAuth2 `code` extraction from redirect Location, fragment, and HTML/JS body
+        assert_eq!(
+            extract_qq_oauth_code(
+                "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https%3A%2F%2Fy.qq.com%2F&code=A1B2C3D4E5F6&state=state"
+            )
+            .as_deref(),
+            Some("A1B2C3D4E5F6")
+        );
+        assert_eq!(
+            extract_qq_oauth_code(
+                "<script>location.href='https://y.qq.com/portal/wx_redirect.html?login_type=1&code=XYZ987654&state=state';</script>"
+            )
+            .as_deref(),
+            Some("XYZ987654")
+        );
+        assert_eq!(extract_qq_oauth_code("https://y.qq.com/portal/wx_redirect.html?code="), None);
+
+        // Auth redirect allowlist rejects untrusted domains, raw IPs, and non-HTTP schemes
+        assert!(sanitize_qq_auth_url("https://ssl.ptlogin2.graph.qq.com/check_sig?a=1").is_some());
+        assert!(sanitize_qq_auth_url("http://ptlogin2.graph.qq.com/check_sig?a=1")
+            .is_some_and(|u| u.starts_with("https://")));
+        assert!(sanitize_qq_auth_url("https://evil.example.com/steal").is_none());
+        assert!(sanitize_qq_auth_url("https://127.0.0.1/check_sig").is_none());
+
+        // WeChat QR HTML uuid + long-poll script parser
+        let wx_html = r#"<img class="qrcode" src="/connect/qrcode/0313jLg90Q5m1w3L" />"#;
+        assert_eq!(
+            parse_wx_qrconnect_uuid(wx_html).as_deref(),
+            Some("0313jLg90Q5m1w3L")
+        );
+        assert_eq!(
+            parse_wx_qr_poll_script("window.wx_errcode=408;window.wx_code='';"),
+            Some((408, String::new()))
+        );
+        assert_eq!(
+            parse_wx_qr_poll_script("window.wx_errcode=404;window.wx_code='';"),
+            Some((404, String::new()))
+        );
+        assert_eq!(
+            parse_wx_qr_poll_script("window.wx_errcode=405;window.wx_code='041WxCode999';"),
+            Some((405, "041WxCode999".to_string()))
+        );
+
+        // Login exchange cookie assembly for QQ & WeChat
+        let (qq_ck, qq_nick) = build_qq_login_cookie_from_exchange(
+            QQQrLoginMode::QQ,
+            &[],
+            &json!({
+                "str_musicid": "55667788",
+                "musickey": "Q_H_L_EXCHANGE_OK",
+                "encryptUin": "7eoP7e4k**",
+                "nick": "QQUser"
+            }),
+        );
+        assert_eq!(qq_nick.as_deref(), Some("QQUser"));
+        let qq_parsed = parse_qq_cookie_auth(&qq_ck);
+        assert!(qq_parsed.has_auth());
+        assert_eq!(qq_parsed.uin, "55667788");
+        assert_eq!(qq_parsed.login_type, 2);
+        assert!(qq_ck.contains("qm_keyst=Q_H_L_EXCHANGE_OK"));
+        assert!(qq_ck.contains("qqmusic_key=Q_H_L_EXCHANGE_OK"));
+
+        let (wx_ck, wx_nick) = build_qq_login_cookie_from_exchange(
+            QQQrLoginMode::WeChat,
+            &[],
+            &json!({
+                "str_musicid": "1152921504606846976",
+                "musickey": "W_X_EXCHANGE_OK",
+                "encryptUin": "oK6k**",
+                "openid": "ox_id",
+                "unionid": "un_id",
+                "nick": "WeChatUser"
+            }),
+        );
+        assert_eq!(wx_nick.as_deref(), Some("WeChatUser"));
+        let wx_parsed = parse_qq_cookie_auth(&wx_ck);
+        assert!(wx_parsed.has_auth());
+        assert_eq!(wx_parsed.uin, "1152921504606846976");
+        assert_eq!(wx_parsed.login_type, 1);
+    }
+
+    #[test]
+    fn test_qq_gtk_pair_across_qq_wechat_and_skey_cookies() {
+        // QQ web cookie carrying BOTH `p_skey` and `qm_keyst`
+        let qq_both = parse_qq_cookie_auth(
+            "uin=o012345678; p_skey=PSKEY_VAL_1; skey=@SKEY_OLD; qm_keyst=Q_H_L_MODERN_9",
+        );
+        let (leg_qq, new_qq) = compute_qq_gtk_pair(&qq_both);
+        assert_eq!(leg_qq, compute_qq_gtk("PSKEY_VAL_1"));
+        assert_eq!(new_qq, compute_qq_gtk("Q_H_L_MODERN_9"));
+        assert_ne!(leg_qq, new_qq);
+
+        // WeChat / QR login cookie WITHOUT `p_skey`/`skey`: BOTH tokens must derive from `qqmusic_key`/`qm_keyst`
+        let wx_only = parse_qq_cookie_auth(
+            "wxuin=o1152921504606846976; qqmusic_key=W_X_QR_TOKEN; p_skey=deleted",
+        );
+        assert_eq!(wx_only.uin, "1152921504606846976");
+        assert!(wx_only.p_skey.is_empty());
+        let (leg_wx, new_wx) = compute_qq_gtk_pair(&wx_only);
+        assert_eq!(leg_wx, compute_qq_gtk("W_X_QR_TOKEN"));
+        assert_eq!(new_wx, compute_qq_gtk("W_X_QR_TOKEN"));
+
+        // Cookie with only `skey` fallback
+        let skey_only = parse_qq_cookie_auth("uin=10086; skey=@abcDEF123");
+        let (leg_s, new_s) = compute_qq_gtk_pair(&skey_only);
+        assert_eq!(leg_s, compute_qq_gtk("@abcDEF123"));
+        assert_eq!(new_s, compute_qq_gtk("@abcDEF123"));
+    }
+
+    #[test]
+    fn test_qq_playlist_write_payloads_and_dir_id_resolution_cache() {
+        let qq_auth = parse_qq_cookie_auth(
+            "uin=o088776655; p_skey=PSKEY_DEMO; qm_keyst=Q_H_L_DEMO_WRITE",
+        );
+        let (legacy_gtk, new_gtk) = compute_qq_gtk_pair(&qq_auth);
+
+        // 1. `musicu.fcg` PlaylistDetailWrite payload with numeric songId + songMid + songType
+        let refs = vec![
+            QQWriteSongRef {
+                song_id: 102065756,
+                song_mid: "0039MnYb0qxYhV".to_string(),
+                song_type: 13,
+            },
+            QQWriteSongRef {
+                song_id: 500001234,
+                song_mid: String::new(),
+                song_type: 0,
+            },
+        ];
+        let add_payload = build_qq_playlist_write_musicu_payload(12, 8812345678, &refs, true);
+        assert_eq!(
+            add_payload.pointer("/op/module"),
+            Some(&json!("music.musicasset.PlaylistDetailWrite"))
+        );
+        assert_eq!(add_payload.pointer("/op/method"), Some(&json!("AddSonglist")));
+        assert_eq!(add_payload.pointer("/op/param/dirId"), Some(&json!(12)));
+        assert_eq!(add_payload.pointer("/op/param/tid"), Some(&json!(8812345678u64)));
+        assert_eq!(add_payload.pointer("/op/param/bFmtUtf8"), Some(&json!(true)));
+        assert_eq!(
+            add_payload.pointer("/op/param/v_songInfo/0/songId"),
+            Some(&json!(102065756u64))
+        );
+        assert_eq!(
+            add_payload.pointer("/op/param/v_songInfo/0/songType"),
+            Some(&json!(0))
+        );
+        assert_eq!(
+            add_payload.pointer("/op/param/v_songInfo/0/songMid"),
+            Some(&json!("0039MnYb0qxYhV"))
+        );
+        assert_eq!(
+            add_payload.pointer("/op/param/v_songInfo/1/songId"),
+            Some(&json!(500001234u64))
+        );
+
+        let del_payload = build_qq_playlist_write_musicu_payload(201, 0, &refs, false);
+        assert_eq!(del_payload.pointer("/op/method"), Some(&json!("DelSonglist")));
+
+        // 2. Legacy `fcg_music_add2songdir.fcg` form payload (songmid + typelist=13 + formsender=4 + utf8=1)
+        let add_form = build_qq_add2songdir_form(&qq_auth, 12, &refs, legacy_gtk, new_gtk)
+            .expect("add2songdir form");
+        let add_map: HashMap<&str, String> = add_form.into_iter().collect();
+        assert_eq!(add_map.get("dirid").map(String::as_str), Some("12"));
+        assert_eq!(add_map.get("midlist").map(String::as_str), Some("0039MnYb0qxYhV"));
+        assert_eq!(add_map.get("typelist").map(String::as_str), Some("13"));
+        assert_eq!(add_map.get("formsender").map(String::as_str), Some("4"));
+        assert_eq!(add_map.get("utf8").map(String::as_str), Some("1"));
+        assert_eq!(add_map.get("g_tk").map(String::as_str), Some(legacy_gtk.to_string().as_str()));
+        assert_eq!(
+            add_map.get("g_tk_new_20200303").map(String::as_str),
+            Some(new_gtk.to_string().as_str())
+        );
+
+        // 3. Legacy `fcg_music_delbatchsong.fcg` form payload (numeric songIds + types=3)
+        let del_form = build_qq_delbatchsong_form(&qq_auth, 201, &refs, legacy_gtk, new_gtk)
+            .expect("delbatchsong form");
+        let del_map: HashMap<&str, String> = del_form.into_iter().collect();
+        assert_eq!(del_map.get("dirid").map(String::as_str), Some("201"));
+        assert_eq!(
+            del_map.get("ids").map(String::as_str),
+            Some("102065756,500001234")
+        );
+        assert_eq!(del_map.get("types").map(String::as_str), Some("3,3"));
+
+        // 4. `tid -> dirId` & read-only collected playlist extraction + resolution
+        let musicu_pl = json!({
+            "created": {
+                "data": {
+                    "v_playlist": [
+                        { "dirId": 201, "tid": "9000000201", "dirName": "我喜欢" },
+                        { "dirId": 7, "tid": "9000000777", "dirName": "深夜单曲循环" }
+                    ]
+                }
+            },
+            "faved": {
+                "data": {
+                    "v_list": [
+                        { "tid": "9000009999", "name": "别人创建的歌单" }
+                    ]
+                }
+            }
+        });
+        let legacy_pl = json!({
+            "data": {
+                "mymusic": [{ "id": 9000000201u64, "num0": 42 }],
+                "mydiss": {
+                    "list": [{ "dissid": 9000000888u64, "dirid": 9 }]
+                }
+            }
+        });
+        record_user_playlist_dir_mappings("88776655", &musicu_pl, &legacy_pl);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        // Calling with `dir_id = 0, tid = 9000000777` (exact app_ui.rs call shape) resolves `dirId = 7`!
+        let (d1, t1) = rt
+            .block_on(resolve_writable_playlist_target(0, 9000000777, &qq_auth))
+            .expect("resolve created playlist dirId");
+        assert_eq!((d1, t1), (7, 9000000777));
+
+        // Calling with `dir_id = 0, tid = 9000000201` (Liked Songs tid) resolves `dirId = 201`!
+        let (d2, t2) = rt
+            .block_on(resolve_writable_playlist_target(0, 9000000201, &qq_auth))
+            .expect("resolve liked playlist dirId");
+        assert_eq!((d2, t2), (201, 9000000201));
+
+        // Calling with `dir_id = 0, tid = 9000000888` (legacy mydiss) resolves `dirId = 9`!
+        let (d3, t3) = rt
+            .block_on(resolve_writable_playlist_target(0, 9000000888, &qq_auth))
+            .expect("resolve legacy mydiss dirId");
+        assert_eq!((d3, t3), (9, 9000000888));
+
+        // Collected (read-only) playlist MUST fail cleanly with an explicit Chinese diagnostic!
+        let ro_err = rt
+            .block_on(resolve_writable_playlist_target(0, 9000009999, &qq_auth))
+            .expect_err("read-only collected playlist must error");
+        assert!(ro_err.contains("收藏歌单") && ro_err.contains("只读"));
+
+        // Foreign-backend track IDs MUST be rejected cleanly before any network request
+        assert!(is_qq_foreign_track_id("ne:185811"));
+        assert!(is_qq_foreign_track_id("local:abc123"));
+        assert!(is_qq_foreign_track_id("bili:BV1xx411c7mD"));
+        assert!(!is_qq_foreign_track_id("qq:0039MnYb0qxYhV"));
+        assert!(!is_qq_foreign_track_id("0039MnYb0qxYhV"));
+        let foreign_err = rt
+            .block_on(add_or_remove_playlist_tracks(
+                201,
+                0,
+                &["local:deadbeef".to_string()],
+                true,
+                "uin=88776655; qm_keyst=Q_H_L_DEMO_WRITE",
+            ))
+            .expect_err("foreign track id must fail fast");
+        assert!(foreign_err.contains("非 QQ 音乐曲源"));
+    }
+
+    #[test]
+    fn test_qq_playlist_write_response_parsers_json_jsonp_duplicate_and_auth_expired() {
+        // 1. musicu.fcg success
+        assert_eq!(
+            parse_qq_playlist_write_musicu_response(
+                &json!({"code": 0, "op": {"code": 0, "data": {"code": 0}}}),
+                true
+            ),
+            QQWriteOutcome::Success
+        );
+
+        // 2. musicu.fcg duplicate (80092) treated as AlreadyExists on add, Rejected on remove
+        assert_eq!(
+            parse_qq_playlist_write_musicu_response(
+                &json!({"code": 0, "op": {"code": 0, "data": {"code": 80092, "msg": "song already exists"}}}),
+                true
+            ),
+            QQWriteOutcome::AlreadyExists
+        );
+        assert!(matches!(
+            parse_qq_playlist_write_musicu_response(
+                &json!({"code": 0, "op": {"code": 0, "data": {"code": 80092}}}),
+                false
+            ),
+            QQWriteOutcome::Rejected { data_code: 80092, .. }
+        ));
+
+        // 3. musicu.fcg auth expired (code=1000 / 2000)
+        let expired = parse_qq_playlist_write_musicu_response(
+            &json!({"code": 0, "op": {"code": 1000, "msg": "not login"}}),
+            true,
+        );
+        assert!(matches!(expired, QQWriteOutcome::AuthExpired { code: 1000, .. }));
+        let expired_msg = format_qq_write_error(&expired, true);
+        assert!(expired_msg.contains("登录态已过期") && expired_msg.contains("1000"));
+
+        // 4. musicu.fcg 80105 diagnostic clarity
+        let rej_80105 = parse_qq_playlist_write_musicu_response(
+            &json!({"code": 0, "op": {"code": 0, "data": {"code": 80105}}}),
+            true,
+        );
+        assert!(matches!(
+            rej_80105,
+            QQWriteOutcome::Rejected { data_code: 80105, .. }
+        ));
+        let msg_80105 = format_qq_write_error(&rej_80105, true);
+        assert!(msg_80105.contains("80105"));
+
+        // 5. Legacy CGI plain JSON, JSONP wrapper, and HTML frameElement callback
+        assert_eq!(
+            parse_qq_legacy_write_response(r#"{"code":0,"subcode":0,"msg":"成功"}"#, true),
+            QQWriteOutcome::Success
+        );
+        assert_eq!(
+            parse_qq_legacy_write_response(
+                r#"MusicJsonCallback({"code":2,"subcode":200105,"msg":"该歌曲已存在于歌单中"});"#,
+                true
+            ),
+            QQWriteOutcome::AlreadyExists
+        );
+        assert_eq!(
+            parse_qq_legacy_write_response(
+                r#"<html><body><script>document.domain="qq.com";frameElement.callback({"code":0,"msg":"ok"});</script></body></html>"#,
+                true
+            ),
+            QQWriteOutcome::Success
+        );
+        assert!(matches!(
+            parse_qq_legacy_write_response(r#"callback({"code":1000,"msg":"请先登录"})"#, true),
+            QQWriteOutcome::AuthExpired { code: 1000, .. }
+        ));
+        assert!(matches!(
+            parse_qq_legacy_write_response("   ", true),
+            QQWriteOutcome::Rejected { code: -1, .. }
+        ));
     }
 }
