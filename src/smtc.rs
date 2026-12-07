@@ -118,6 +118,113 @@ pub(crate) struct SmtcSessionCandidate<'a> {
     pub is_bound: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SmtcControlsSnapshot {
+    pub is_play_enabled: bool,
+    pub is_pause_enabled: bool,
+    pub is_toggle_enabled: bool,
+    pub is_next_enabled: bool,
+    pub is_prev_enabled: bool,
+    pub is_position_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmtcWinRtStep {
+    Play,
+    Pause,
+    TogglePlayPause,
+    Next,
+    Previous,
+}
+
+/// Plans ordered WinRT SMTC transport attempts respecting the session's reported `Controls`
+/// capabilities and live `PlaybackStatus` so players that only implement `TogglePlayPause`
+/// (or only `Play`/`Pause`) are controlled reliably without double-toggling.
+pub(crate) fn plan_smtc_winrt_steps(
+    action: &str,
+    play_state: SmtcSessionPlayState,
+    controls: Option<SmtcControlsSnapshot>,
+) -> Vec<SmtcWinRtStep> {
+    match action {
+        "play" => {
+            let can_toggle_to_play = play_state != SmtcSessionPlayState::Playing;
+            match controls {
+                Some(c) if !c.is_play_enabled && c.is_toggle_enabled && can_toggle_to_play => {
+                    vec![SmtcWinRtStep::TogglePlayPause, SmtcWinRtStep::Play]
+                }
+                _ if can_toggle_to_play => {
+                    vec![SmtcWinRtStep::Play, SmtcWinRtStep::TogglePlayPause]
+                }
+                _ => vec![SmtcWinRtStep::Play],
+            }
+        }
+        "pause" => {
+            let can_toggle_to_pause = play_state == SmtcSessionPlayState::Playing;
+            match controls {
+                Some(c) if !c.is_pause_enabled && c.is_toggle_enabled && can_toggle_to_pause => {
+                    vec![SmtcWinRtStep::TogglePlayPause, SmtcWinRtStep::Pause]
+                }
+                _ if can_toggle_to_pause => {
+                    vec![SmtcWinRtStep::Pause, SmtcWinRtStep::TogglePlayPause]
+                }
+                _ => vec![SmtcWinRtStep::Pause],
+            }
+        }
+        "toggle" => {
+            let explicit = if play_state == SmtcSessionPlayState::Playing {
+                SmtcWinRtStep::Pause
+            } else {
+                SmtcWinRtStep::Play
+            };
+            match controls {
+                Some(c) if !c.is_toggle_enabled => vec![explicit, SmtcWinRtStep::TogglePlayPause],
+                _ => vec![SmtcWinRtStep::TogglePlayPause, explicit],
+            }
+        }
+        "next" => vec![SmtcWinRtStep::Next],
+        "prev" => vec![SmtcWinRtStep::Previous],
+        _ => Vec::new(),
+    }
+}
+
+/// Maps an external SMTC `SourceAppUserModelId` to a lowercase process executable hint
+/// (e.g. `QQMusic.exe`, `cloudmusic.exe`, `Spotify.exe`) for targeted `WM_APPCOMMAND` delivery
+/// when an external player's WinRT SMTC command handler returns `false` or ignores commands.
+pub(crate) fn extract_exe_hint_from_aumid(aumid: &str) -> Option<String> {
+    let low = aumid.trim().to_ascii_lowercase();
+    if low.is_empty() || is_self_aumid(&low) {
+        return None;
+    }
+    // Check explicit `.exe` path or filename first
+    let tail = low.rsplit(['\\', '/', '!']).next().unwrap_or(&low);
+    if tail.ends_with(".exe") && tail.len() > 4 {
+        return Some(tail.to_string());
+    }
+    for &(needle, exe) in &[
+        ("qqmusic", "qqmusic.exe"),
+        ("cloudmusic", "cloudmusic.exe"),
+        ("kugou", "kugou.exe"),
+        ("kwmusic", "kwmusic.exe"),
+        ("kuwo", "kwmusic.exe"),
+        ("spotify", "spotify.exe"),
+        ("foobar2000", "foobar2000.exe"),
+        ("musicbee", "musicbee.exe"),
+        ("yesplaymusic", "yesplaymusic.exe"),
+        ("lx-music", "lx-music-desktop.exe"),
+        ("potplayer", "potplayer"),
+        ("vlc", "vlc.exe"),
+        ("aimp", "aimp.exe"),
+        ("itunes", "itunes.exe"),
+        ("applemusic", "applemusic.exe"),
+        ("apple.music", "applemusic.exe"),
+    ] {
+        if low.contains(needle) {
+            return Some(exe.to_string());
+        }
+    }
+    None
+}
+
 #[inline]
 pub(crate) fn is_apple_music_aumid(app_id_lower: &str) -> bool {
     if is_self_aumid(app_id_lower) {
@@ -580,7 +687,7 @@ mod win {
         DataReader, DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::Threading::{
@@ -588,8 +695,13 @@ mod win {
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE,
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendMessageTimeoutW,
+        ShowWindow, SMTO_ABORTIFHUNG, SW_MINIMIZE, WM_APPCOMMAND,
     };
 
     const TICKS_PER_SEC: i64 = 10_000_000;
@@ -1809,6 +1921,304 @@ mod win {
         }
     }
 
+    const APPCOMMAND_MEDIA_NEXTTRACK: usize = 11;
+    const APPCOMMAND_MEDIA_PREVIOUSTRACK: usize = 12;
+    const APPCOMMAND_MEDIA_PLAY_PAUSE: usize = 14;
+    const APPCOMMAND_MEDIA_PLAY: usize = 46;
+    const APPCOMMAND_MEDIA_PAUSE: usize = 47;
+
+    fn read_session_controls(
+        sess: &GlobalSystemMediaTransportControlsSession,
+    ) -> Option<SmtcControlsSnapshot> {
+        let info = sess.GetPlaybackInfo().ok()?;
+        let c = info.Controls().ok()?;
+        Some(SmtcControlsSnapshot {
+            is_play_enabled: c.IsPlayEnabled().unwrap_or(false),
+            is_pause_enabled: c.IsPauseEnabled().unwrap_or(false),
+            is_toggle_enabled: c.IsPlayPauseToggleEnabled().unwrap_or(false),
+            is_next_enabled: c.IsNextEnabled().unwrap_or(false),
+            is_prev_enabled: c.IsPreviousEnabled().unwrap_or(false),
+            is_position_enabled: c.IsPlaybackPositionEnabled().unwrap_or(false),
+        })
+    }
+
+    fn execute_winrt_step(
+        session: &GlobalSystemMediaTransportControlsSession,
+        step: SmtcWinRtStep,
+    ) -> Result<bool, String> {
+        match step {
+            SmtcWinRtStep::TogglePlayPause => {
+                let op = session
+                    .TryTogglePlayPauseAsync()
+                    .map_err(|e| format!("切换播放失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryTogglePlayPauseAsync")
+                    .map_err(|e| format!("切换播放失败: {e}"))
+            }
+            SmtcWinRtStep::Play => {
+                let op = session
+                    .TryPlayAsync()
+                    .map_err(|e| format!("播放失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryPlayAsync")
+                    .map_err(|e| format!("播放失败: {e}"))
+            }
+            SmtcWinRtStep::Pause => {
+                let op = session
+                    .TryPauseAsync()
+                    .map_err(|e| format!("暂停失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryPauseAsync")
+                    .map_err(|e| format!("暂停失败: {e}"))
+            }
+            SmtcWinRtStep::Next => {
+                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
+                let op = session
+                    .TrySkipNextAsync()
+                    .map_err(|e| format!("下一曲失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TrySkipNextAsync")
+                    .map_err(|e| format!("下一曲失败: {e}"))
+            }
+            SmtcWinRtStep::Previous => {
+                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
+                let op = session
+                    .TrySkipPreviousAsync()
+                    .map_err(|e| format!("上一曲失败: {e}"))?;
+                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TrySkipPreviousAsync")
+                    .map_err(|e| format!("上一曲失败: {e}"))
+            }
+        }
+    }
+
+    fn play_state_matches_expected(
+        action: &str,
+        before: SmtcSessionPlayState,
+        now: SmtcSessionPlayState,
+    ) -> bool {
+        match action {
+            "play" => now == SmtcSessionPlayState::Playing,
+            "pause" => now != SmtcSessionPlayState::Playing,
+            "toggle" => (now == SmtcSessionPlayState::Playing) != (before == SmtcSessionPlayState::Playing),
+            _ => true,
+        }
+    }
+
+    fn wait_for_play_state_change(
+        session: &GlobalSystemMediaTransportControlsSession,
+        action: &str,
+        before: SmtcSessionPlayState,
+        max_wait_ms: u64,
+    ) -> bool {
+        let start = Instant::now();
+        while start.elapsed().as_millis() < max_wait_ms as u128 {
+            let cur = classify_session_play_state(session);
+            if play_state_matches_expected(action, before, cur) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        play_state_matches_expected(action, before, classify_session_play_state(session))
+    }
+
+    struct TargetPlayerEnumCtx {
+        exe_hint_lower: String,
+        visible_hwnds: Vec<HWND>,
+        hidden_hwnds: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn enum_external_player_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx_ptr = lparam.0 as *mut TargetPlayerEnumCtx;
+        if ctx_ptr.is_null() {
+            return BOOL(0);
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let Ok(proc_handle) =
+            (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return BOOL(1);
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        let _ = unsafe { CloseHandle(proc_handle) };
+        if ok.is_ok() && len > 0 {
+            let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+            if let Some(fname) = Path::new(&exe_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            {
+                let ctx = unsafe { &mut *ctx_ptr };
+                let matched = if ctx.exe_hint_lower.ends_with(".exe") {
+                    fname == ctx.exe_hint_lower
+                } else {
+                    fname.contains(&ctx.exe_hint_lower)
+                };
+                if matched {
+                    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        if ctx.visible_hwnds.len() < 8 {
+                            ctx.visible_hwnds.push(hwnd);
+                        }
+                    } else if ctx.hidden_hwnds.len() < 12 {
+                        ctx.hidden_hwnds.push(hwnd);
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    fn send_wm_appcommand_to_player(exe_hint_lower: &str, app_cmd: usize) -> bool {
+        let mut ctx = TargetPlayerEnumCtx {
+            exe_hint_lower: exe_hint_lower.to_string(),
+            visible_hwnds: Vec::new(),
+            hidden_hwnds: Vec::new(),
+        };
+        let ptr = (&mut ctx as *mut TargetPlayerEnumCtx) as isize;
+        let _ = unsafe { EnumWindows(Some(enum_external_player_windows), LPARAM(ptr)) };
+        let lparam = LPARAM((app_cmd << 16) as isize);
+        for hwnd in ctx
+            .visible_hwnds
+            .into_iter()
+            .chain(ctx.hidden_hwnds.into_iter())
+        {
+            let mut result: usize = 0;
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_APPCOMMAND,
+                    WPARAM(hwnd.0 as usize),
+                    lparam,
+                    SMTO_ABORTIFHUNG,
+                    250,
+                    Some(&mut result),
+                )
+            };
+            if sent.0 != 0 && result != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn send_global_media_vk(vk: VIRTUAL_KEY) -> bool {
+        if is_publisher_enabled() {
+            return false;
+        }
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: Default::default(),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        sent == 2
+    }
+
+    fn fallback_control_external_player(
+        session: &GlobalSystemMediaTransportControlsSession,
+        aumid_lower: &str,
+        action: &str,
+        before_state: SmtcSessionPlayState,
+    ) -> bool {
+        if is_self_aumid(aumid_lower) {
+            return false;
+        }
+        let is_play_pause = matches!(action, "play" | "pause" | "toggle");
+        if is_play_pause
+            && play_state_matches_expected(action, before_state, classify_session_play_state(session))
+        {
+            return true;
+        }
+
+        // 1. Targeted `WM_APPCOMMAND` directly to the external player's top-level window
+        //    (covers minimized-to-tray Win32 players like QQMusic.exe & cloudmusic.exe without stealing focus!)
+        if let Some(exe_hint) = extract_exe_hint_from_aumid(aumid_lower) {
+            let cmds: &[usize] = match action {
+                "play" => &[APPCOMMAND_MEDIA_PLAY, APPCOMMAND_MEDIA_PLAY_PAUSE],
+                "pause" => &[APPCOMMAND_MEDIA_PAUSE, APPCOMMAND_MEDIA_PLAY_PAUSE],
+                "toggle" => &[APPCOMMAND_MEDIA_PLAY_PAUSE],
+                "next" => &[APPCOMMAND_MEDIA_NEXTTRACK],
+                "prev" => &[APPCOMMAND_MEDIA_PREVIOUSTRACK],
+                _ => &[],
+            };
+            for &cmd in cmds {
+                if send_wm_appcommand_to_player(&exe_hint, cmd) {
+                    if !is_play_pause
+                        || wait_for_play_state_change(session, action, before_state, 160)
+                    {
+                        crate::logger::info(
+                            "smtc",
+                            &format!(
+                                "External SMTC fallback WM_APPCOMMAND({cmd}) succeeded for '{exe_hint}' ({action})"
+                            ),
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2. Last-resort global hardware media key (`VK_MEDIA_*`) when AM-Light's own SMTC publisher is off
+        //    (routes cleanly through QQ Music / NetEase / KuGou global media key hooks even in tray!)
+        if is_play_pause
+            && play_state_matches_expected(action, before_state, classify_session_play_state(session))
+        {
+            return true;
+        }
+        let vk_opt = match action {
+            "play" | "pause" | "toggle" => Some(VK_MEDIA_PLAY_PAUSE),
+            "next" => Some(VK_MEDIA_NEXT_TRACK),
+            "prev" => Some(VK_MEDIA_PREV_TRACK),
+            _ => None,
+        };
+        if let Some(vk) = vk_opt {
+            if send_global_media_vk(vk) {
+                if is_play_pause {
+                    let _ = wait_for_play_state_change(session, action, before_state, 120);
+                } else {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                crate::logger::info(
+                    "smtc",
+                    &format!(
+                        "External SMTC fallback SendInput(VK_MEDIA) dispatched for '{aumid_lower}' ({action})"
+                    ),
+                );
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn control_playback(action: &str, seek_sec: Option<f64>) -> Result<(), String> {
         control_playback_for(SmtcSessionFilter::AppleMusicOnly, action, seek_sec)
     }
@@ -1834,47 +2244,71 @@ mod win {
             }
         })?;
 
+        let aumid_lower = session
+            .SourceAppUserModelId()
+            .map(|h| h.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let before_state = classify_session_play_state(&session);
+        let controls = read_session_controls(&session);
+
         match action {
-            "toggle" => {
-                let op = session
-                    .TryTogglePlayPauseAsync()
-                    .map_err(|e| format!("切换播放失败: {e}"))?;
-                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryTogglePlayPauseAsync")
-                    .map_err(|e| format!("切换播放失败: {e}"))?;
-            }
-            "play" => {
-                let op = session
-                    .TryPlayAsync()
-                    .map_err(|e| format!("播放失败: {e}"))?;
-                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryPlayAsync")
-                    .map_err(|e| format!("播放失败: {e}"))?;
-            }
-            "pause" => {
-                let op = session
-                    .TryPauseAsync()
-                    .map_err(|e| format!("暂停失败: {e}"))?;
-                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TryPauseAsync")
-                    .map_err(|e| format!("暂停失败: {e}"))?;
-            }
-            "next" => {
-                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-                let op = session
-                    .TrySkipNextAsync()
-                    .map_err(|e| format!("下一曲失败: {e}"))?;
-                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TrySkipNextAsync")
-                    .map_err(|e| format!("下一曲失败: {e}"))?;
-            }
-            "prev" => {
-                SMTC_MEDIA_DIRTY.store(true, Ordering::Release);
-                let op = session
-                    .TrySkipPreviousAsync()
-                    .map_err(|e| format!("上一曲失败: {e}"))?;
-                await_winrt_op_timeout!(op, SMTC_CONTROL_TIMEOUT_MS, "TrySkipPreviousAsync")
-                    .map_err(|e| format!("上一曲失败: {e}"))?;
+            "toggle" | "play" | "pause" | "next" | "prev" => {
+                let is_play_pause = matches!(action, "toggle" | "play" | "pause");
+                let steps = plan_smtc_winrt_steps(action, before_state, controls);
+                let mut last_err: Option<String> = None;
+                let mut accepted_by_winrt = false;
+                let mut verified_changed = false;
+
+                for step in steps {
+                    match execute_winrt_step(&session, step) {
+                        Ok(true) => {
+                            accepted_by_winrt = true;
+                            if filter == SmtcSessionFilter::AnyExternal && is_play_pause {
+                                if wait_for_play_state_change(&session, action, before_state, 180) {
+                                    verified_changed = true;
+                                    break;
+                                }
+                                // Some external players (e.g. QQ Music) return `Ok(true)` on `TryPause`/`TryPlay`
+                                // while silently dropping it; continue to next WinRT step (e.g. `TryTogglePlayPause`).
+                            } else {
+                                verified_changed = true;
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+
+                if verified_changed {
+                    return Ok(());
+                }
+
+                if filter == SmtcSessionFilter::AnyExternal {
+                    if fallback_control_external_player(&session, &aumid_lower, action, before_state)
+                    {
+                        return Ok(());
+                    }
+                }
+
+                if accepted_by_winrt {
+                    return Ok(());
+                }
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
+                Err("外部播放器未响应当前播放控制指令（请在外部播放器设置中开启系统媒体控制/全局快捷键）".to_string())
             }
             "seek" => {
                 let secs = seek_sec.unwrap_or(0.0).max(0.0);
                 let ticks = (secs * (TICKS_PER_SEC as f64)) as i64;
+                if filter == SmtcSessionFilter::AnyExternal
+                    && controls.is_some_and(|c| !c.is_position_enabled)
+                {
+                    return Err("当前外部播放器不支持通过 SMTC 跳转进度".to_string());
+                }
                 {
                     let mut tr = lock_tracker("control_playback::seek");
                     tr.cal_base_sec = secs;
@@ -1888,17 +2322,19 @@ mod win {
                 let op = session
                     .TryChangePlaybackPositionAsync(ticks)
                     .map_err(|e| format!("跳转进度失败: {e}"))?;
-                await_winrt_op_timeout!(
+                let ok = await_winrt_op_timeout!(
                     op,
                     SMTC_CONTROL_TIMEOUT_MS,
                     "TryChangePlaybackPositionAsync"
                 )
                 .map_err(|e| format!("跳转进度失败: {e}"))?;
+                if !ok && filter == SmtcSessionFilter::AnyExternal {
+                    return Err("当前外部播放器不支持通过 SMTC 跳转进度".to_string());
+                }
+                Ok(())
             }
-            other => return Err(format!("未知播放控制指令: {other}")),
+            other => Err(format!("未知播放控制指令: {other}")),
         }
-
-        Ok(())
     }
 
     unsafe extern "system" fn enum_minimize_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -2968,6 +3404,88 @@ mod tests {
         assert_eq!(
             select_best_smtc_session_index(&mixed, SmtcSessionFilter::AppleMusicOnly),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn test_plan_smtc_winrt_steps_and_aumid_exe_extraction() {
+        // 1. Toggle-only external player (e.g. QQ Music / Electron exposing IsPlaybackToggleEnabled only)
+        let toggle_only = SmtcControlsSnapshot {
+            is_play_enabled: false,
+            is_pause_enabled: false,
+            is_toggle_enabled: true,
+            is_next_enabled: true,
+            is_prev_enabled: true,
+            is_position_enabled: false,
+        };
+        let steps_pause =
+            plan_smtc_winrt_steps("pause", SmtcSessionPlayState::Playing, Some(toggle_only));
+        assert_eq!(
+            steps_pause.first().copied(),
+            Some(SmtcWinRtStep::TogglePlayPause),
+            "toggle-only Playing session must try TogglePlayPause first on pause"
+        );
+        let steps_play =
+            plan_smtc_winrt_steps("play", SmtcSessionPlayState::Paused, Some(toggle_only));
+        assert_eq!(
+            steps_play.first().copied(),
+            Some(SmtcWinRtStep::TogglePlayPause),
+            "toggle-only Paused session must try TogglePlayPause first on play"
+        );
+        // When already Paused, "pause" must NOT blindly toggle it back to Playing!
+        let steps_already_paused =
+            plan_smtc_winrt_steps("pause", SmtcSessionPlayState::Paused, Some(toggle_only));
+        assert!(
+            !steps_already_paused.contains(&SmtcWinRtStep::TogglePlayPause),
+            "already-paused session must not emit TogglePlayPause for pause"
+        );
+
+        // 2. Explicit Play/Pause controls (toggle disabled)
+        let explicit_only = SmtcControlsSnapshot {
+            is_play_enabled: true,
+            is_pause_enabled: true,
+            is_toggle_enabled: false,
+            is_next_enabled: false,
+            is_prev_enabled: true,
+            is_position_enabled: true,
+        };
+        assert_eq!(
+            plan_smtc_winrt_steps("pause", SmtcSessionPlayState::Playing, Some(explicit_only))
+                .first()
+                .copied(),
+            Some(SmtcWinRtStep::Pause)
+        );
+        assert_eq!(
+            plan_smtc_winrt_steps("next", SmtcSessionPlayState::Playing, Some(explicit_only)),
+            vec![SmtcWinRtStep::Next]
+        );
+        assert_eq!(
+            plan_smtc_winrt_steps("prev", SmtcSessionPlayState::Playing, Some(explicit_only)),
+            vec![SmtcWinRtStep::Previous]
+        );
+
+        // 3. AUMID -> executable filename extraction (QQMusic, NetEase, Spotify, self rejection)
+        assert_eq!(
+            extract_exe_hint_from_aumid("QQMusic.exe").as_deref(),
+            Some("qqmusic.exe")
+        );
+        assert_eq!(
+            extract_exe_hint_from_aumid("C:\\Program Files (x86)\\Tencent\\QQMusic\\QQMusic.exe")
+                .as_deref(),
+            Some("qqmusic.exe")
+        );
+        assert_eq!(
+            extract_exe_hint_from_aumid("Tencent.QQMusic_12345!App").as_deref(),
+            Some("qqmusic.exe")
+        );
+        assert_eq!(
+            extract_exe_hint_from_aumid("cloudmusic.exe").as_deref(),
+            Some("cloudmusic.exe")
+        );
+        assert_eq!(
+            extract_exe_hint_from_aumid("AM-Light.exe"),
+            None,
+            "self AUMID must never be targeted by external SMTC fallback"
         );
     }
 }

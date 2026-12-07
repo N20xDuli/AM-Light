@@ -3832,7 +3832,17 @@ pub fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
 
 /// Checks for sidecar `.ttml` / `.yrc` / `.lrc` lyric files sitting next to `audio_path`
 /// (e.g. `song.flac` -> `song.ttml` or `song.lrc`), preferring word-synced formats first.
+/// Falls back to normalized sibling matching inside the same directory (e.g. `01. 晴天.flac`
+/// matching `晴天.lrc` or `周杰伦-晴天.lrc`) while never scanning outside the parent folder.
 pub fn parse_sidecar_lyrics_for_audio_path(audio_path: &std::path::Path) -> Option<ParsedLyrics> {
+    parse_sidecar_lyrics_for_audio_path_ex(audio_path, "", "")
+}
+
+pub fn parse_sidecar_lyrics_for_audio_path_ex(
+    audio_path: &std::path::Path,
+    title: &str,
+    artist: &str,
+) -> Option<ParsedLyrics> {
     const SIDECAR_EXTS: &[&str] = &["ttml", "yrc", "lrc"];
     for ext in SIDECAR_EXTS {
         let candidate = audio_path.with_extension(ext);
@@ -3849,7 +3859,124 @@ pub fn parse_sidecar_lyrics_for_audio_path(audio_path: &std::path::Path) -> Opti
             }
         }
     }
-    None
+
+    // Sibling normalized fallback within the exact parent folder (bounded to 1024 entries)
+    let parent = audio_path.parent()?;
+    let read_dir = std::fs::read_dir(parent).ok()?;
+    let mut sibling_index = LyricsLibraryIndex::default();
+    let mut scanned = 0usize;
+    for entry in read_dir.flatten() {
+        scanned += 1;
+        if scanned > 1024 {
+            break;
+        }
+        let path = entry.path();
+        if LyricFormatRank::from_path(&path).is_none() {
+            continue;
+        }
+        if path.is_file() {
+            sibling_index.insert_file(path);
+        }
+    }
+    if sibling_index.total_files == 0 {
+        return None;
+    }
+    let matched_path = sibling_index.lookup_best_path(Some(audio_path), title, artist)?;
+    let bytes = std::fs::read(&matched_path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = decode_sidecar_lyrics_bytes(&bytes);
+    let parsed = parse_any_lyrics_file(&text)?;
+    (!parsed.lines.is_empty()).then_some(parsed)
+}
+
+/// Converts unsynced plain-text embedded lyrics (e.g. ID3v2 `USLT` or Vorbis `LYRICS` without
+/// `[mm:ss]` timestamps) into a cleanly scrollable fallback `ParsedLyrics` with evenly spaced
+/// synthetic timestamps (`< 6.5s` per line so fake interlude dots never trigger).
+/// Intended ONLY as a lowest-priority fallback after all synced local & online sources miss.
+pub fn parse_unsynced_plain_lyrics(
+    raw: &str,
+    duration_sec: f64,
+    source_label: &str,
+) -> Option<ParsedLyrics> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject markup / JSON / binary payloads
+    if trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<tt")
+        || trimmed.starts_with("<html")
+        || trimmed.starts_with('{')
+    {
+        return None;
+    }
+    static LRC_META_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^\[(ti|ar|al|by|offset|re|ve|length|id):.*\]$").expect("lrc meta re")
+    });
+
+    let mut clean_lines: Vec<String> = Vec::new();
+    for raw_line in trimmed.lines() {
+        let s = raw_line.trim();
+        if s.is_empty() || LRC_META_RE.is_match(s) {
+            continue;
+        }
+        if s.chars().any(|c| c.is_control() && c != '\t') {
+            continue;
+        }
+        clean_lines.push(s.to_string());
+        if clean_lines.len() >= 400 {
+            break;
+        }
+    }
+    if clean_lines.len() < 2 {
+        return None;
+    }
+
+    let n = clean_lines.len();
+    let total_span = if duration_sec > 20.0 {
+        (duration_sec - 2.5).max(8.0)
+    } else {
+        (n as f64) * 3.5
+    };
+    let step = (total_span / (n as f64)).clamp(2.2, 6.2);
+    let mut lines = Vec::with_capacity(n);
+    for (idx, text) in clean_lines.into_iter().enumerate() {
+        let start_sec = 0.5 + (idx as f64) * step;
+        let end_sec = start_sec + step;
+        let is_rtl = text.chars().any(|c| {
+            let u = c as u32;
+            (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFEFC).contains(&u)
+        });
+        lines.push(LyricLine {
+            start_sec,
+            end_sec,
+            text,
+            syllables: Vec::new(),
+            word_cjk_units: Vec::new(),
+            char_units: Vec::new(),
+            has_word_sync: false,
+            bg_text: None,
+            bg_syllables: Vec::new(),
+            bg_word_cjk_units: Vec::new(),
+            bg_char_units: Vec::new(),
+            translation: None,
+            is_duet_secondary: false,
+            is_rtl,
+        });
+    }
+    let parsed = ParsedLyrics {
+        source_name: source_label.to_string(),
+        is_syllable_synced: false,
+        lines,
+        songwriters: Vec::new(),
+        source_lang: None,
+    };
+    if is_effectively_instrumental_or_empty(Some(&parsed)) {
+        return None;
+    }
+    Some(parsed)
 }
 
 // ============================================================================
@@ -3906,9 +4033,17 @@ static LYRICS_LIBRARY_INDEX: Lazy<std::sync::RwLock<LyricsLibraryIndex>> =
     Lazy::new(|| std::sync::RwLock::new(LyricsLibraryIndex::default()));
 
 fn normalize_lyrics_index_key(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let trimmed = raw.trim();
+    let simp_owned;
+    let src: &str = if trimmed.bytes().any(|b| b >= 0x80) {
+        simp_owned = trad_to_simp(trimmed);
+        &simp_owned
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(src.len());
     let mut prev_ws = true;
-    for ch in raw.trim().to_lowercase().chars() {
+    for ch in src.to_lowercase().chars() {
         let mapped = match ch {
             '–' | '—' | '－' => '-',
             '\u{3000}' | '\t' | '\r' | '\n' => ' ',
@@ -3980,6 +4115,33 @@ fn split_lyrics_stem_pair(stem: &str) -> Option<(&str, &str)> {
             }
         }
     }
+    // Compact `Artist-Title` (only when a single `-` separates parts with CJK so ASCII compounds
+    // like `Anti-Hero`, `Hi-Res`, `Lo-Fi`, `2024-01` are never falsely split)
+    if stem.matches('-').count() == 1 {
+        if let Some((l, r)) = stem.split_once('-') {
+            let lt = l.trim();
+            let rt = r.trim();
+            let has_cjk = lt.chars().any(is_cjk_char) || rt.chars().any(is_cjk_char);
+            let digits_only = lt.chars().all(|c| c.is_ascii_digit())
+                || rt.chars().all(|c| c.is_ascii_digit());
+            if has_cjk && !digits_only && !lt.is_empty() && !rt.is_empty() {
+                return Some((lt, rt));
+            }
+        }
+    }
+    // Compact `Artist_Title` (when CJK is present and left isn't a bare track number)
+    if stem.matches('_').count() == 1 {
+        if let Some((l, r)) = stem.split_once('_') {
+            let lt = l.trim();
+            let rt = r.trim();
+            let has_cjk = lt.chars().any(is_cjk_char) || rt.chars().any(is_cjk_char);
+            let digits_only = lt.chars().all(|c| c.is_ascii_digit())
+                || rt.chars().all(|c| c.is_ascii_digit());
+            if has_cjk && !digits_only && !lt.is_empty() && !rt.is_empty() {
+                return Some((lt, rt));
+            }
+        }
+    }
     None
 }
 
@@ -4046,7 +4208,7 @@ impl LyricsLibraryIndex {
             return None;
         }
 
-        // 1. Exact audio filename stem (and track-number-stripped stem)
+        // 1. Exact audio filename stem (and track-number-stripped / noise-cleaned stem)
         if let Some(stem) = audio_path
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
@@ -4060,20 +4222,41 @@ impl LyricsLibraryIndex {
             if let Some(hit) = self.by_stem.get(&stripped_k) {
                 return Some(hit.path.clone());
             }
+            let cleaned_stem = crate::local_media::clean_local_query_text(stripped);
+            if !cleaned_stem.is_empty() {
+                let clean_k = normalize_lyrics_index_key(&cleaned_stem);
+                if let Some(hit) = self.by_stem.get(&clean_k) {
+                    return Some(hit.path.clone());
+                }
+            }
         }
 
         let title_trimmed = title.trim();
-        let artist_trimmed = artist.trim();
-        let title_clean = strip_non_edition_brackets(title_trimmed);
-        let title_variants: Vec<&str> = if !title_clean.is_empty()
-            && !title_clean.eq_ignore_ascii_case(title_trimmed)
-        {
-            vec![title_trimmed, title_clean.as_str()]
-        } else if !title_trimmed.is_empty() {
-            vec![title_trimmed]
+        let artist_trimmed = if crate::local_media::is_unknown_artist_name(artist) {
+            ""
         } else {
-            Vec::new()
+            artist.trim()
         };
+        let title_clean = strip_non_edition_brackets(title_trimmed);
+        let title_query_clean = crate::local_media::clean_local_query_text(title_trimmed);
+        let mut title_variants: Vec<&str> = Vec::with_capacity(3);
+        if !title_trimmed.is_empty() {
+            title_variants.push(title_trimmed);
+        }
+        if !title_clean.is_empty()
+            && !title_variants
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(title_clean.as_str()))
+        {
+            title_variants.push(title_clean.as_str());
+        }
+        if !title_query_clean.is_empty()
+            && !title_variants
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(title_query_clean.as_str()))
+        {
+            title_variants.push(title_query_clean.as_str());
+        }
 
         // 2. `<artist> - <title>`
         if !artist_trimmed.is_empty() {
@@ -4485,22 +4668,263 @@ pub fn invalidate_local_lyrics_cache() {
     }
 }
 
+// ============================================================================
+// Persistent Disk Cache for Local-Track Online-Matched Lyrics
+// (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
+// ============================================================================
+
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 1;
+const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiskOnlineLyricsEntry {
+    version: u32,
+    key: String,
+    saved_unix_secs: u64,
+    lyrics: ParsedLyrics,
+}
+
+#[cfg(test)]
+static TEST_ONLINE_LYRICS_CACHE_DIR_OVERRIDE: Lazy<Mutex<Option<std::path::PathBuf>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) fn set_test_online_lyrics_cache_dir_override(dir: Option<std::path::PathBuf>) {
+    if let Ok(mut g) = TEST_ONLINE_LYRICS_CACHE_DIR_OVERRIDE.lock() {
+        *g = dir;
+    }
+}
+
+static ONLINE_LYRICS_DISK_WRITES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn online_lyrics_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Ok(g) = TEST_ONLINE_LYRICS_CACHE_DIR_OVERRIDE.lock() {
+        if let Some(ref custom) = *g {
+            let _ = std::fs::create_dir_all(custom);
+            return Some(custom.clone());
+        }
+    }
+    if crate::local_media::is_test_sandbox() {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(std::path::PathBuf::from)?;
+    let dir = base.join("AMLight").join("lyrics_online_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+fn online_lyrics_cache_key_hash_hex(key: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (i, &b) in key.as_bytes().iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(31));
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn online_lyrics_cache_file_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    dir.join(format!("{}.json", online_lyrics_cache_key_hash_hex(key)))
+}
+
+fn unix_now_secs_lyrics() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_local_online_lyrics_disk_cache(key: &str) -> Option<ParsedLyrics> {
+    let dir = online_lyrics_cache_dir()?;
+    let path = online_lyrics_cache_file_path(&dir, key);
+    let raw = std::fs::read(&path).ok()?;
+    let entry: DiskOnlineLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    if entry.version != LOCAL_ONLINE_LYRICS_CACHE_VERSION
+        || entry.key != key
+        || entry.lyrics.lines.is_empty()
+    {
+        return None;
+    }
+    Some(entry.lyrics)
+}
+
+fn prune_online_lyrics_disk_cache_if_needed(dir: &std::path::Path, max_files: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        files.push((mtime, p));
+    }
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(ts, _)| *ts);
+    let remove_cnt = files.len().saturating_sub(max_files);
+    for (_, p) in files.into_iter().take(remove_cnt) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn save_local_online_lyrics_disk_cache(key: &str, parsed: &ParsedLyrics) {
+    if parsed.lines.is_empty() {
+        return;
+    }
+    let Some(dir) = online_lyrics_cache_dir() else {
+        return;
+    };
+    let entry = DiskOnlineLyricsEntry {
+        version: LOCAL_ONLINE_LYRICS_CACHE_VERSION,
+        key: key.to_string(),
+        saved_unix_secs: unix_now_secs_lyrics(),
+        lyrics: parsed.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    let target = online_lyrics_cache_file_path(&dir, key);
+    let tmp = target.with_extension("json.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+    let count = ONLINE_LYRICS_DISK_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if count.is_multiple_of(32) {
+        prune_online_lyrics_disk_cache_if_needed(&dir, LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES);
+    }
+}
+
+fn remove_local_online_lyrics_disk_cache_key(key: &str) {
+    let Some(dir) = online_lyrics_cache_dir() else {
+        return;
+    };
+    let path = online_lyrics_cache_file_path(&dir, key);
+    let _ = std::fs::remove_file(path);
+}
+
+/// Evicts both in-memory `LYRICS_CACHE` and on-disk `lyrics_online_cache` entries for a track
+/// across `Auto` and every explicit `LyricsSourcePref` override (used by manual "重新匹配歌词").
+pub fn invalidate_lyrics_cache_for_track(adam_id: Option<&str>, title: &str, artist: &str) {
+    let base_key = make_lyrics_cache_key(adam_id, title, artist);
+    let mut keys = Vec::with_capacity(LyricsSourcePref::ALL.len());
+    keys.push(base_key.clone());
+    for &p in LyricsSourcePref::ALL {
+        if p != LyricsSourcePref::Auto {
+            keys.push(format!("{base_key}#src:{:?}", p));
+        }
+    }
+    if let Ok(mut g) = LYRICS_CACHE.lock() {
+        for k in &keys {
+            g.entries.remove(k);
+        }
+    }
+    for k in &keys {
+        remove_local_online_lyrics_disk_cache_key(k);
+    }
+}
+
+/// Cleans raw local-track `(title, artist, album)` metadata before searching local libraries or
+/// online lyrics providers:
+/// - Strips placeholder artists (`"未知艺人"`, `"Unknown Artist"`, `"Various Artists"`, etc.),
+/// - Strips placeholder or generic folder albums (`"未知专辑"`, `"Downloads"`, `"本地音乐"`, etc.)
+///   and non-tag folder names (`album_from_tag == false`),
+/// - Cleans audio-quality noise (`[FLAC]`, `[Hi-Res]`, `(320kbps)`) and leading track numbers,
+/// - Splits `"歌手 - 歌名"` / `"歌手-歌名"` / `"歌手_歌名"` when artist is missing.
+pub(crate) fn sanitize_local_lyrics_query(
+    raw_title: &str,
+    raw_artist: &str,
+    raw_album: &str,
+    album_from_tag: bool,
+) -> (String, String, String) {
+    let mut artist = if crate::local_media::is_unknown_artist_name(raw_artist) {
+        String::new()
+    } else {
+        raw_artist.trim().to_string()
+    };
+
+    let cleaned_title = crate::local_media::clean_local_query_text(raw_title);
+    let mut title = if cleaned_title.is_empty() {
+        raw_title.trim().to_string()
+    } else {
+        cleaned_title
+    };
+
+    if artist.is_empty() && !title.is_empty() {
+        let (_, parsed_artist, parsed_title) =
+            crate::local_media::split_artist_title_from_stem(&title);
+        if let Some(a) = parsed_artist {
+            let a_trim = a.trim();
+            let t_clean = crate::local_media::clean_local_query_text(&parsed_title);
+            let t_final = if t_clean.is_empty() {
+                parsed_title.trim().to_string()
+            } else {
+                t_clean
+            };
+            if !a_trim.is_empty()
+                && !crate::local_media::is_unknown_artist_name(a_trim)
+                && !t_final.is_empty()
+            {
+                artist = a_trim.to_string();
+                title = t_final;
+            }
+        }
+    }
+
+    let album = if !album_from_tag || crate::local_media::is_generic_album_name(raw_album) {
+        String::new()
+    } else {
+        raw_album.trim().to_string()
+    };
+
+    (title, artist, album)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LyricsSourcePref {
     Auto,
     AppleMusic,
     AmllDb,
     NetEase,
+    QQMusic,
     Lrclib,
 }
 
 impl LyricsSourcePref {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::AppleMusic,
+        Self::AmllDb,
+        Self::NetEase,
+        Self::QQMusic,
+        Self::Lrclib,
+    ];
+
     pub fn next(self) -> Self {
         match self {
             Self::Auto => Self::AppleMusic,
             Self::AppleMusic => Self::AmllDb,
             Self::AmllDb => Self::NetEase,
-            Self::NetEase => Self::Lrclib,
+            Self::NetEase => Self::QQMusic,
+            Self::QQMusic => Self::Lrclib,
             Self::Lrclib => Self::Auto,
         }
     }
@@ -4511,6 +4935,7 @@ impl LyricsSourcePref {
             Self::AppleMusic => "Apple Music",
             Self::AmllDb => "AMLL 词库",
             Self::NetEase => "网易云逐字",
+            Self::QQMusic => "QQ 音乐",
             Self::Lrclib => "LRCLIB",
         }
     }
@@ -4707,46 +5132,76 @@ async fn resolve_numeric_catalog_adam_id(
         .ok()?;
     let arr = json.pointer("/results/songs/data")?.as_array()?;
 
+    let album_simp = trad_to_simp(album.trim()).to_lowercase();
     let mut best: Option<(f64, String)> = None;
-    for item in arr {
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        else {
-            continue;
-        };
-        let attrs = item.get("attributes").unwrap_or(item);
-        let c_title = attrs.get("name").and_then(Value::as_str).unwrap_or("");
-        let c_artist = attrs.get("artistName").and_then(Value::as_str).unwrap_or("");
-        let c_album = attrs.get("albumName").and_then(Value::as_str).unwrap_or("");
-        let c_dur = attrs
-            .get("durationInMillis")
-            .and_then(Value::as_f64)
-            .map(|ms| ms / 1000.0)
-            .unwrap_or(0.0);
+    for &tol in &[2.5_f64, 6.0_f64] {
+        for item in arr {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            else {
+                continue;
+            };
+            let attrs = item.get("attributes").unwrap_or(item);
+            let c_title = attrs.get("name").and_then(Value::as_str).unwrap_or("");
+            let c_artist = attrs.get("artistName").and_then(Value::as_str).unwrap_or("");
+            let c_album = attrs.get("albumName").and_then(Value::as_str).unwrap_or("");
+            let c_dur = attrs
+                .get("durationInMillis")
+                .and_then(Value::as_f64)
+                .map(|ms| ms / 1000.0)
+                .unwrap_or(0.0);
 
-        if has_mismatched_edition_tag(title, album, &format!("{c_title} {c_album}")) {
-            continue;
-        }
-        let Some(mut sc) =
-            strict_catalog_match_score(title, artist, duration_sec, c_title, c_artist, c_dur)
-        else {
-            continue;
-        };
-        if !album.trim().is_empty() && !c_album.trim().is_empty() {
-            let a_low = album.trim().to_lowercase();
-            let ca_low = c_album.trim().to_lowercase();
-            if a_low == ca_low || ca_low.contains(&a_low) {
-                sc += 12.0;
+            if has_mismatched_edition_tag(title, album, &format!("{c_title} {c_album}")) {
+                continue;
+            }
+            let Some(mut sc) = strict_catalog_match_score_with_tol(
+                title,
+                artist,
+                duration_sec,
+                c_title,
+                c_artist,
+                c_dur,
+                tol,
+            ) else {
+                continue;
+            };
+            if !album_simp.is_empty() && !c_album.trim().is_empty() {
+                let ca_low = trad_to_simp(c_album.trim()).to_lowercase();
+                if album_simp == ca_low || ca_low.contains(&album_simp) {
+                    sc += 12.0;
+                }
+            }
+            if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                best = Some((sc, id.to_string()));
             }
         }
-        if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
-            best = Some((sc, id.to_string()));
+        if best.is_some() || duration_sec <= 5.0 {
+            break;
         }
     }
     best.map(|(_, id)| id)
+}
+
+async fn cache_and_persist_online_lyrics(
+    is_local_track: bool,
+    can_cache: bool,
+    key: &str,
+    parsed: &ParsedLyrics,
+) {
+    if can_cache {
+        put_cache_bounded(key, Some(parsed.clone()));
+    }
+    if is_local_track && !parsed.lines.is_empty() {
+        let k = key.to_string();
+        let p = parsed.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            save_local_online_lyrics_disk_cache(&k, &p);
+        })
+        .await;
+    }
 }
 
 pub async fn fetch_lyrics_with_pref_ex(
@@ -4790,6 +5245,7 @@ pub async fn fetch_lyrics_with_pref_ex(
     let try_am = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AppleMusic);
     let try_amll = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AmllDb);
     let try_ne = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase);
+    let try_qq = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::QQMusic);
     let try_lrc = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::Lrclib);
 
     let clean_utok_opt = user_token
@@ -4798,18 +5254,23 @@ pub async fn fetch_lyrics_with_pref_ex(
         .filter(|s| !s.is_empty());
 
     // Format-Tier-First Acquisition: NEVER let line-only Command 5023 (`displayType=2`) block
-    // official Apple Music `/syllable-lyrics`, `AMLL`, or `NetEase YRC` word-by-word lyrics!
+    // official Apple Music `/syllable-lyrics`, `AMLL`, `NetEase YRC`, or `QQ QRC` word-by-word lyrics!
     let mut line_fallback: Option<ParsedLyrics> = None;
 
     // Direct native-backend fast-paths:
     // - `local:` / registered local path:
-    //   1. Exact sidecar next to audio (`<stem>.{ttml,yrc,lrc}`),
+    //   1. Exact & sibling-normalized sidecar next to audio (`<stem>.{ttml,yrc,lrc}`),
     //   2. `LYRICS_LIBRARY_INDEX` lookup (`<stem>`, `<artist> - <title>`, `<title> - <artist>`, `<title>`),
-    //   3. Embedded audio tags (`local_media::extract_embedded_lyrics`),
-    //   4. Existing online fallback pipeline.
+    //   3. Embedded audio tags (`local_media::extract_embedded_lyrics`, synced first; plain text stashed as final fallback),
+    //   4. Persistent `%LOCALAPPDATA%\AMLight\lyrics_online_cache\` disk cache (when `!bypass_cache`),
+    //   5. Online fallback pipeline (CJK local without Apple token concurrently queries NetEase YRC + QQ QRC first!).
     // - `bili:` with ASMR / white noise / podcast cues: skip noisy music-lyrics fuzzy search (try CC subtitle only)!
-    // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC / `sp:<id>` Spotify color-lyrics
+    // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music QRC/LRC / `sp:<id>` Spotify color-lyrics
+    let raw_title = title.clone();
+    let raw_artist = artist.clone();
     let mut title = title;
+    let mut artist = artist;
+    let mut album = album;
     let raw_aid_opt = adam_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let is_bili_track = raw_aid_opt.is_some_and(|s| s.starts_with("bili:"));
     let local_path_opt = raw_aid_opt.and_then(lookup_local_track_path);
@@ -4818,49 +5279,106 @@ pub async fn fetch_lyrics_with_pref_ex(
             s.starts_with("local:") || s.starts_with("webdav:") || s.starts_with("subsonic:")
         });
 
-    if pref == LyricsSourcePref::Auto && is_local_track {
+    if is_local_track {
+        let album_from_tag = raw_aid_opt
+            .and_then(crate::local_media::lookup_track_album_from_tag)
+            .unwrap_or_else(|| !crate::local_media::is_generic_album_name(&album));
+        let (ct, ca, calb) = sanitize_local_lyrics_query(&title, &artist, &album, album_from_tag);
+        title = ct;
+        artist = ca;
+        album = calb;
+    } else {
+        if crate::local_media::is_unknown_artist_name(&artist) {
+            artist.clear();
+        }
+        if crate::local_media::is_generic_album_name(&album) {
+            album.clear();
+        }
+    }
+
+    if bypass_cache && is_local_track {
+        let k_rm = key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_local_online_lyrics_disk_cache_key(&k_rm);
+        })
+        .await;
+    }
+
+    let mut unsynced_embedded_fallback: Option<String> = None;
+
+    if is_local_track {
         let local_path_bg = local_path_opt.clone();
         let title_bg = title.clone();
         let artist_bg = artist.clone();
-        let parsed_opt = tokio::task::spawn_blocking(move || {
-            // 1. Exact sidecar next to audio (`<stem>.{ttml,yrc,lrc}`)
-            if let Some(ref lp) = local_path_bg {
-                if let Some(parsed) = parse_sidecar_lyrics_for_audio_path(lp) {
-                    return Some(parsed);
+        let raw_title_bg = raw_title.clone();
+        let raw_artist_bg = raw_artist.clone();
+        let key_bg = key.clone();
+        let try_local_offline = pref == LyricsSourcePref::Auto;
+        let check_disk_cache = !bypass_cache;
+        let (parsed_opt, plain_opt) = tokio::task::spawn_blocking(move || {
+            let mut plain_raw: Option<String> = None;
+            if try_local_offline {
+                // 1. Exact & sibling-normalized sidecar next to audio
+                if let Some(ref lp) = local_path_bg {
+                    if let Some(parsed) =
+                        parse_sidecar_lyrics_for_audio_path_ex(lp, &title_bg, &artist_bg)
+                    {
+                        return (Some(parsed), None);
+                    }
                 }
-            }
-            // 2. Automatic lyrics library index (`LYRICS_LIBRARY_INDEX`)
-            if let Some(parsed) =
-                lookup_lyrics_in_library(local_path_bg.as_deref(), &title_bg, &artist_bg)
-            {
-                return Some(parsed);
-            }
-            // 3. Embedded audio tags (ID3v2 USLT/SYLT, FLAC/Ogg Vorbis LYRICS, MP4 ©lyr)
-            if let Some(ref lp) = local_path_bg {
-                if let Some(raw_emb) = crate::local_media::extract_embedded_lyrics(lp) {
-                    if let Some(mut parsed) = parse_any_lyrics_file(&raw_emb) {
-                        if !parsed.lines.is_empty() {
-                            parsed.source_name = if parsed.is_syllable_synced {
-                                "本地内嵌逐词歌词".to_string()
+                // 2. Automatic lyrics library index (`LYRICS_LIBRARY_INDEX`)
+                if let Some(parsed) =
+                    lookup_lyrics_in_library(local_path_bg.as_deref(), &title_bg, &artist_bg)
+                        .or_else(|| {
+                            if raw_title_bg != title_bg || raw_artist_bg != artist_bg {
+                                lookup_lyrics_in_library(
+                                    local_path_bg.as_deref(),
+                                    &raw_title_bg,
+                                    &raw_artist_bg,
+                                )
                             } else {
-                                "本地内嵌歌词".to_string()
-                            };
-                            return Some(parsed);
+                                None
+                            }
+                        })
+                {
+                    return (Some(parsed), None);
+                }
+                // 3. Embedded audio tags (ID3v2 USLT/SYLT, FLAC/Ogg Vorbis LYRICS, MP4 ©lyr)
+                if let Some(ref lp) = local_path_bg {
+                    if let Some(raw_emb) = crate::local_media::extract_embedded_lyrics(lp) {
+                        if let Some(mut parsed) = parse_any_lyrics_file(&raw_emb) {
+                            if !parsed.lines.is_empty() {
+                                parsed.source_name = if parsed.is_syllable_synced {
+                                    "本地内嵌逐词歌词".to_string()
+                                } else {
+                                    "本地内嵌歌词".to_string()
+                                };
+                                return (Some(parsed), None);
+                            }
+                        }
+                        if !raw_emb.trim().is_empty() {
+                            plain_raw = Some(raw_emb);
                         }
                     }
                 }
             }
-            None
+            // 4. Persistent disk cache for previously online-matched local lyrics
+            if check_disk_cache {
+                if let Some(cached_disk) = load_local_online_lyrics_disk_cache(&key_bg) {
+                    return (Some(cached_disk), None);
+                }
+            }
+            (None, plain_raw)
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or((None, None));
         if let Some(parsed) = parsed_opt {
             if can_cache {
                 put_cache_bounded(&key, Some(parsed.clone()));
             }
             return Some(parsed);
         }
+        unsynced_embedded_fallback = plain_opt;
     }
 
     if let Some(raw_aid) = raw_aid_opt {
@@ -4901,12 +5419,14 @@ pub async fn fetch_lyrics_with_pref_ex(
                 }
                 line_fallback = Some(parsed);
             }
-        } else if raw_aid.starts_with("qq:") && pref == LyricsSourcePref::Auto {
+        } else if raw_aid.starts_with("qq:")
+            && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::QQMusic)
+        {
             let qq_ck = crate::app_ui::active_qq_cookie();
             if let Some(parsed) =
                 crate::qq_api::fetch_lyrics_by_mid(raw_aid, qq_ck.as_deref()).await
             {
-                if parsed.is_syllable_synced {
+                if parsed.is_syllable_synced || pref == LyricsSourcePref::QQMusic {
                     if can_cache {
                         put_cache_bounded(&key, Some(parsed.clone()));
                     }
@@ -4924,6 +5444,50 @@ pub async fn fetch_lyrics_with_pref_ex(
                 }
                 line_fallback = Some(parsed);
             }
+        }
+    }
+
+    // Fast CJK local track online route when no Apple Music user token is signed in:
+    // query NetEase YRC + QQ QRC concurrently BEFORE Apple Music Catalog / AMLL / LRCLIB so
+    // Mandopop / Cantopop / J-Pop / K-Pop local tracks get word-by-word lyrics + translations fast!
+    let mut already_tried_ne = false;
+    let mut already_tried_qq = false;
+    let is_cjk_query = title.chars().any(is_cjk_char) || artist.chars().any(is_cjk_char);
+    if is_local_track
+        && pref == LyricsSourcePref::Auto
+        && clean_utok_opt.is_none()
+        && is_cjk_query
+        && !title.trim().is_empty()
+    {
+        already_tried_ne = true;
+        already_tried_qq = true;
+        let (ne_res, qq_res) = tokio::join!(
+            fetch_netease_yrc_or_lrc(&title, &artist, &album, duration_sec),
+            fetch_qq_qrc_or_lrc(&title, &artist, &album, duration_sec),
+        );
+        let best_syl = match (
+            ne_res.as_ref().filter(|p| p.is_syllable_synced),
+            qq_res.as_ref().filter(|p| p.is_syllable_synced),
+        ) {
+            (Some(ne), Some(qq)) => {
+                let ne_tr = ne.lines.iter().any(|l| l.translation.is_some());
+                let qq_tr = qq.lines.iter().any(|l| l.translation.is_some());
+                if qq_tr && !ne_tr {
+                    qq_res.clone()
+                } else {
+                    ne_res.clone()
+                }
+            }
+            (Some(_), None) => ne_res.clone(),
+            (None, Some(_)) => qq_res.clone(),
+            (None, None) => None,
+        };
+        if let Some(parsed) = best_syl {
+            cache_and_persist_online_lyrics(is_local_track, can_cache, &key, &parsed).await;
+            return Some(parsed);
+        }
+        if line_fallback.is_none() {
+            line_fallback = ne_res.or(qq_res);
         }
     }
 
@@ -4987,9 +5551,13 @@ pub async fn fetch_lyrics_with_pref_ex(
                                 )
                                 .await;
                             }
-                            if can_cache {
-                                put_cache_bounded(&key, Some(parsed.clone()));
-                            }
+                            cache_and_persist_online_lyrics(
+                                is_local_track,
+                                can_cache,
+                                &key,
+                                &parsed,
+                            )
+                            .await;
                             return Some(parsed);
                         }
                         parsed.source_name = "Apple Music 同步歌词".to_string();
@@ -5003,11 +5571,15 @@ pub async fn fetch_lyrics_with_pref_ex(
     }
 
     // Tier 1B: `AMPLibraryAgent` Command 5023 (`GetLyrics` -> `bag://musicSubscription/ttmlLyrics`)
-    // Only return immediately if it actually contains syllable/word spans OR user explicitly locked AppleMusic!
+    // Never pass non-Apple synthetic IDs (`local:*`, `ne:*`, `qq:*`, `sp:*`, `bili:*`, `webdav:*`, `subsonic:*`)
+    // into `AMPLibraryAgent`; only pass numeric Apple catalog IDs or `i.*` Apple library IDs!
     if try_am {
         let mut agent_candidates: Vec<String> = Vec::new();
         if let Some(aid_raw) = adam_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            agent_candidates.push(aid_raw.to_string());
+            let is_apple_id = aid_raw.chars().all(|c| c.is_ascii_digit()) || aid_raw.starts_with("i.");
+            if is_apple_id {
+                agent_candidates.push(aid_raw.to_string());
+            }
         }
         if let Some(ref naid) = numeric_aid {
             if !agent_candidates.iter().any(|x| x == naid) {
@@ -5045,9 +5617,8 @@ pub async fn fetch_lyrics_with_pref_ex(
                             )
                             .await;
                         }
-                        if can_cache {
-                            put_cache_bounded(&key, Some(parsed.clone()));
-                        }
+                        cache_and_persist_online_lyrics(is_local_track, can_cache, &key, &parsed)
+                            .await;
                         return Some(parsed);
                     }
                     if line_fallback.is_none() {
@@ -5089,9 +5660,13 @@ pub async fn fetch_lyrics_with_pref_ex(
                                     )
                                     .await;
                                 }
-                                if can_cache {
-                                    put_cache_bounded(&key, Some(parsed.clone()));
-                                }
+                                cache_and_persist_online_lyrics(
+                                    is_local_track,
+                                    can_cache,
+                                    &key,
+                                    &parsed,
+                                )
+                                .await;
                                 return Some(parsed);
                             }
                             if line_fallback.is_none() {
@@ -5104,13 +5679,24 @@ pub async fn fetch_lyrics_with_pref_ex(
         }
     }
 
-    // Tier 1D: NetEase Cloud Music Word-by-Word YRC + Chinese Translation (strict duration & edition guard!)
-    if try_ne && !title.trim().is_empty() {
+    // Tier 1D: NetEase Cloud Music Word-by-Word YRC + Chinese Translation (Top-3 candidate rollover!)
+    if try_ne && !already_tried_ne && !title.trim().is_empty() {
         if let Some(parsed) = fetch_netease_yrc_or_lrc(&title, &artist, &album, duration_sec).await {
             if parsed.is_syllable_synced || pref == LyricsSourcePref::NetEase {
-                if can_cache {
-                    put_cache_bounded(&key, Some(parsed.clone()));
-                }
+                cache_and_persist_online_lyrics(is_local_track, can_cache, &key, &parsed).await;
+                return Some(parsed);
+            }
+            if line_fallback.is_none() {
+                line_fallback = Some(parsed);
+            }
+        }
+    }
+
+    // Tier 1E: QQ Music Word-by-Word QRC / LRC + Chinese Translation (Top-3 candidate rollover!)
+    if try_qq && !already_tried_qq && !title.trim().is_empty() {
+        if let Some(parsed) = fetch_qq_qrc_or_lrc(&title, &artist, &album, duration_sec).await {
+            if parsed.is_syllable_synced || pref == LyricsSourcePref::QQMusic {
+                cache_and_persist_online_lyrics(is_local_track, can_cache, &key, &parsed).await;
                 return Some(parsed);
             }
             if line_fallback.is_none() {
@@ -5153,17 +5739,13 @@ pub async fn fetch_lyrics_with_pref_ex(
         {
             backfill_netease_translations(&mut fb, &title, &artist, &album, duration_sec).await;
         }
-        if can_cache {
-            put_cache_bounded(&key, Some(fb.clone()));
-        }
+        cache_and_persist_online_lyrics(is_local_track, can_cache, &key, &fb).await;
         return Some(fb);
     }
 
     if try_lrc && !title.trim().is_empty() {
         if let Some(parsed) = fetch_lrclib(&title, &artist, &album, duration_sec).await {
-            if can_cache {
-                put_cache_bounded(&key, Some(parsed.clone()));
-            }
+            cache_and_persist_online_lyrics(is_local_track, can_cache, &key, &parsed).await;
             return Some(parsed);
         }
     }
@@ -5200,6 +5782,20 @@ pub async fn fetch_lyrics_with_pref_ex(
                 put_cache_bounded(&key, Some(parsed.clone()));
             }
             return Some(parsed);
+        }
+    }
+
+    // Lowest-priority fallback for local tracks: unsynced plain-text embedded lyrics (never overrides synced online lyrics)
+    if is_local_track && pref == LyricsSourcePref::Auto {
+        if let Some(raw_plain) = unsynced_embedded_fallback {
+            if let Some(parsed) =
+                parse_unsynced_plain_lyrics(&raw_plain, duration_sec, "本地纯文本歌词")
+            {
+                if can_cache {
+                    put_cache_bounded(&key, Some(parsed.clone()));
+                }
+                return Some(parsed);
+            }
         }
     }
 
@@ -5335,8 +5931,17 @@ fn contains_edition_keyword(haystack_lower: &str, kw: &str) -> bool {
 /// Returns `true` if `candidate_meta` carries a live/remix/cover/instrumental/TV-size/sped-up edition tag
 /// that is NOT present on the playing track's own title or album (which would cause intro/tempo desync!).
 pub fn has_mismatched_edition_tag(track_title: &str, track_album: &str, candidate_meta: &str) -> bool {
-    let ref_low = format!("{} {}", track_title.to_lowercase(), track_album.to_lowercase());
-    let cand_low = candidate_meta.to_lowercase();
+    let ref_raw = format!("{track_title} {track_album}");
+    let ref_low = if ref_raw.bytes().any(|b| b >= 0x80) {
+        trad_to_simp(&ref_raw).to_lowercase()
+    } else {
+        ref_raw.to_lowercase()
+    };
+    let cand_low = if candidate_meta.bytes().any(|b| b >= 0x80) {
+        trad_to_simp(candidate_meta).to_lowercase()
+    } else {
+        candidate_meta.to_lowercase()
+    };
     TIMING_SHIFT_EDITION_TAGS
         .iter()
         .any(|tag| contains_edition_keyword(&cand_low, tag) && !contains_edition_keyword(&ref_low, tag))
@@ -5345,8 +5950,14 @@ pub fn has_mismatched_edition_tag(track_title: &str, track_album: &str, candidat
 /// Strips balanced `(...)`, `[...]`, `【...】`, `（...）`, `［...］` non-edition noise (e.g. `(feat. X)`, `[Explicit]`),
 /// while preserving any bracketed segment containing one of the 14+ edition keywords (`0x240e50`).
 fn strip_non_edition_brackets(raw: &str) -> String {
-    let chars: Vec<char> = raw.trim().to_lowercase().chars().collect();
-    let mut out = String::with_capacity(raw.len());
+    let trimmed = raw.trim();
+    let norm_src = if trimmed.bytes().any(|b| b >= 0x80) {
+        trad_to_simp(trimmed).to_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    };
+    let chars: Vec<char> = norm_src.chars().collect();
+    let mut out = String::with_capacity(norm_src.len());
     let mut i = 0usize;
     while i < chars.len() {
         let close_opt = match chars[i] {
@@ -5402,7 +6013,12 @@ fn compact_title_key(s: &str) -> String {
 }
 
 fn split_artist_tokens(raw: &str) -> Vec<String> {
-    let mut norm = raw.trim().to_lowercase();
+    let trimmed = raw.trim();
+    let mut norm = if trimmed.bytes().any(|b| b >= 0x80) {
+        trad_to_simp(trimmed).to_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    };
     for kw in [" feat. ", " feat ", " ft. ", " ft ", " with ", " × ", " x "] {
         norm = norm.replace(kw, ",");
     }
@@ -5413,27 +6029,43 @@ fn split_artist_tokens(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Authoritative cross-provider candidate scorer enforcing:
-/// 1. `|query_dur_sec - cand_dur_sec| <= 2.2s` hard gate whenever both durations > 5.0s;
+/// Authoritative cross-provider candidate scorer with configurable duration gate (`max_dur_diff_sec`):
+/// 1. `|query_dur_sec - cand_dur_sec| <= max_dur_diff_sec` hard gate whenever both durations > 5.0s;
 /// 2. Bidirectional edition-modifier mismatch hard rejection (`0x240e50` / `0x1e2cb0`);
-/// 3. Normalized title equality or clean non-edition substring match (`0x241870`);
-/// 4. Hard artist token/substring overlap gate when `query_artist` is non-empty (`0x2483c4`).
-pub fn strict_catalog_match_score(
+/// 3. Normalized (including Traditional->Simplified) title equality or clean non-edition substring match;
+/// 4. Hard artist token/substring overlap gate when `query_artist` is non-empty;
+/// 5. Tight sub-second reward for `<= 2.2s` and gentle penalty for relaxed `2.2s..max_dur_diff_sec`
+///    (with exact-title safety guard when `query_artist` is empty and `diff > 2.5s`).
+pub fn strict_catalog_match_score_with_tol(
     query_title: &str,
     query_artist: &str,
     query_dur_sec: f64,
     cand_title: &str,
     cand_artist: &str,
     cand_dur_sec: f64,
+    max_dur_diff_sec: f64,
 ) -> Option<f64> {
-    // 1. Strict duration hard gate (`<= 2.2s` blocks MV intros, TV-Size, Radio Edits & covers)
-    if query_dur_sec > 5.0 && cand_dur_sec > 5.0 && (query_dur_sec - cand_dur_sec).abs() > 2.2 {
-        return None;
-    }
+    let dur_diff = if query_dur_sec > 5.0 && cand_dur_sec > 5.0 {
+        let d = (query_dur_sec - cand_dur_sec).abs();
+        if d > max_dur_diff_sec {
+            return None;
+        }
+        Some(d)
+    } else {
+        None
+    };
 
-    // 2. Bidirectional timing-shift edition mismatch hard rejection
-    let q_low = query_title.trim().to_lowercase();
-    let c_low = cand_title.trim().to_lowercase();
+    // 2. Bidirectional timing-shift edition mismatch hard rejection (Trad->Simp normalized)
+    let q_low = if query_title.bytes().any(|b| b >= 0x80) {
+        trad_to_simp(query_title.trim()).to_lowercase()
+    } else {
+        query_title.trim().to_lowercase()
+    };
+    let c_low = if cand_title.bytes().any(|b| b >= 0x80) {
+        trad_to_simp(cand_title.trim()).to_lowercase()
+    } else {
+        cand_title.trim().to_lowercase()
+    };
     for tag in TIMING_SHIFT_EDITION_TAGS {
         if contains_edition_keyword(&c_low, tag) != contains_edition_keyword(&q_low, tag) {
             return None;
@@ -5449,7 +6081,8 @@ pub fn strict_catalog_match_score(
         return None;
     }
 
-    let mut score = if q_norm == c_norm || q_comp == c_comp {
+    let title_exact = q_norm == c_norm || q_comp == c_comp;
+    let mut score = if title_exact {
         60.0
     } else if c_norm.contains(&q_norm) || q_norm.contains(&c_norm) {
         let residual = if c_norm.len() >= q_norm.len() {
@@ -5474,17 +6107,35 @@ pub fn strict_catalog_match_score(
         return None;
     };
 
+    // Relaxed duration tier without artist requires exact title match to block false positives
+    let eff_artist = if crate::local_media::is_unknown_artist_name(query_artist) {
+        ""
+    } else {
+        query_artist.trim()
+    };
+    if dur_diff.is_some_and(|d| d > 2.5) && eff_artist.is_empty() && !title_exact {
+        return None;
+    }
+
     // 4. Hard artist overlap gate (`0x2483c4` / `0x2a5eb2`)
-    if !query_artist.trim().is_empty() {
+    if !eff_artist.is_empty() {
         if cand_artist.trim().is_empty() {
             return None;
         }
-        let qa_full = query_artist.trim().to_lowercase();
-        let ca_full = cand_artist.trim().to_lowercase();
+        let qa_full = if eff_artist.bytes().any(|b| b >= 0x80) {
+            trad_to_simp(eff_artist).to_lowercase()
+        } else {
+            eff_artist.to_lowercase()
+        };
+        let ca_full = if cand_artist.bytes().any(|b| b >= 0x80) {
+            trad_to_simp(cand_artist.trim()).to_lowercase()
+        } else {
+            cand_artist.trim().to_lowercase()
+        };
         if qa_full == ca_full {
             score += 45.0;
         } else {
-            let q_toks = split_artist_tokens(query_artist);
+            let q_toks = split_artist_tokens(eff_artist);
             let c_toks = split_artist_tokens(cand_artist);
             let matched = (qa_full.chars().count() >= 2
                 && ca_full.chars().count() >= 2
@@ -5504,32 +6155,59 @@ pub fn strict_catalog_match_score(
         }
     }
 
-    // 5. Sub-second duration closeness reward
-    if query_dur_sec > 5.0 && cand_dur_sec > 5.0 {
-        let diff = (query_dur_sec - cand_dur_sec).abs();
-        score += (2.2 - diff).max(0.0) * 20.0;
+    // 5. Sub-second duration closeness reward (or gentle penalty in relaxed tier)
+    if let Some(diff) = dur_diff {
+        if diff <= 2.2 {
+            score += (2.2 - diff).max(0.0) * 20.0;
+        } else {
+            score -= (diff - 2.2) * 8.0;
+        }
     }
 
     Some(score)
 }
 
-async fn fetch_netease_matched_song_json(
+/// Authoritative cross-provider candidate scorer enforcing strict `<= 2.2s` duration gate.
+pub fn strict_catalog_match_score(
+    query_title: &str,
+    query_artist: &str,
+    query_dur_sec: f64,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_dur_sec: f64,
+) -> Option<f64> {
+    strict_catalog_match_score_with_tol(
+        query_title,
+        query_artist,
+        query_dur_sec,
+        cand_title,
+        cand_artist,
+        cand_dur_sec,
+        2.2,
+    )
+}
+
+async fn fetch_netease_ranked_song_ids(
     title: &str,
     artist: &str,
     album: &str,
     duration_sec: f64,
     timeout_ms: u64,
-) -> Option<Value> {
+    max_ids: usize,
+) -> Vec<i64> {
     let query = if artist.trim().is_empty() {
         title.trim().to_string()
     } else {
         format!("{} {}", title.trim(), artist.trim())
     };
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
     let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let search_url =
         format!("https://music.163.com/api/search/get/?s={encoded}&type=1&limit=20&offset=0");
 
-    let resp = LYRICS_HTTP
+    let Ok(resp) = LYRICS_HTTP
         .post(&search_url)
         .timeout(Duration::from_millis(timeout_ms))
         .header("Referer", "https://music.163.com/")
@@ -5537,76 +6215,101 @@ async fn fetch_netease_matched_song_json(
         .header("Cookie", "os=pc; appver=3.0.18.203152")
         .send()
         .await
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !resp.status().is_success() {
-        return None;
+        return Vec::new();
     }
-    let json: Value = resp.json().await.ok()?;
-    let songs = json.pointer("/result/songs")?.as_array()?;
+    let Ok(json): Result<Value, _> = resp.json().await else {
+        return Vec::new();
+    };
+    let Some(songs) = json.pointer("/result/songs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
     if songs.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    let album_low = album.trim().to_lowercase();
-    let mut best_id: Option<(f64, i64)> = None;
+    let album_low = trad_to_simp(album.trim()).to_lowercase();
+    let mut ranked: Vec<(f64, i64)> = Vec::new();
 
-    for s in songs {
-        let Some(sid) = s.get("id").and_then(Value::as_i64) else {
-            continue;
-        };
-        let s_name = s
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let s_album = s
-            .pointer("/album/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let s_alias = s
-            .get("alias")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let s_dur = s.get("duration").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+    for &tol in &[2.5_f64, 6.0_f64] {
+        ranked.clear();
+        for s in songs {
+            let Some(sid) = s.get("id").and_then(Value::as_i64) else {
+                continue;
+            };
+            let s_name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+            let s_album = s
+                .pointer("/album/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let s_alias = s
+                .get("alias")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let s_dur = s.get("duration").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
 
-        let cand_full = format!("{s_name} {s_album} {s_alias}");
-        if has_mismatched_edition_tag(title, album, &cand_full) {
-            continue;
+            let cand_full = format!("{s_name} {s_album} {s_alias}");
+            if has_mismatched_edition_tag(title, album, &cand_full) {
+                continue;
+            }
+
+            let cand_artists = s
+                .get("artists")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+
+            let Some(mut score) = strict_catalog_match_score_with_tol(
+                title,
+                artist,
+                duration_sec,
+                s_name,
+                &cand_artists,
+                s_dur,
+                tol,
+            ) else {
+                continue;
+            };
+
+            let s_alb_low = trad_to_simp(s_album).to_lowercase();
+            if !album_low.is_empty()
+                && !s_alb_low.is_empty()
+                && (s_alb_low == album_low || s_alb_low.contains(&album_low))
+            {
+                score += 15.0;
+            }
+
+            ranked.push((score, sid));
         }
-
-        let cand_artists = s
-            .get("artists")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| a.get("name").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-
-        let Some(mut score) =
-            strict_catalog_match_score(title, artist, duration_sec, s_name, &cand_artists, s_dur)
-        else {
-            continue;
-        };
-
-        let s_alb_low = s_album.to_lowercase();
-        if !album_low.is_empty()
-            && !s_alb_low.is_empty()
-            && (s_alb_low == album_low || s_alb_low.contains(&album_low))
-        {
-            score += 15.0;
-        }
-
-        if best_id.is_none_or(|(bs, _)| score > bs) {
-            best_id = Some((score, sid));
+        if !ranked.is_empty() || duration_sec <= 5.0 {
+            break;
         }
     }
 
-    let (_, song_id) = best_id?;
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out = Vec::with_capacity(max_ids);
+    for (_, sid) in ranked {
+        if !out.contains(&sid) {
+            out.push(sid);
+            if out.len() >= max_ids {
+                break;
+            }
+        }
+    }
+    out
+}
 
+async fn fetch_netease_lyric_json_by_id(song_id: i64, timeout_ms: u64) -> Option<Value> {
     let lyric_url = format!(
         "https://music.163.com/api/song/lyric?os=pc&id={song_id}&lv=-1&kv=-1&tv=-1&yv=-1"
     );
@@ -5631,16 +6334,22 @@ async fn backfill_netease_translations(
     if parsed.lines.is_empty() || parsed.lines.iter().any(|l| l.translation.is_some()) {
         return;
     }
-    let Some(ljson) =
-        fetch_netease_matched_song_json(title, artist, album, duration_sec, 1500).await
-    else {
-        return;
-    };
-    let Some(tlyric) = ljson
-        .pointer("/tlyric/lyric")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
+    let song_ids = fetch_netease_ranked_song_ids(title, artist, album, duration_sec, 1500, 2).await;
+    let mut tlyric_owned: Option<String> = None;
+    for sid in song_ids {
+        let Some(ljson) = fetch_netease_lyric_json_by_id(sid, 1500).await else {
+            continue;
+        };
+        if let Some(tl) = ljson
+            .pointer("/tlyric/lyric")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            tlyric_owned = Some(tl.to_string());
+            break;
+        }
+    }
+    let Some(ref tlyric) = tlyric_owned else {
         return;
     };
     let trans_map = parse_lrc_timestamp_map(tlyric);
@@ -5669,38 +6378,149 @@ async fn fetch_netease_yrc_or_lrc(
     album: &str,
     duration_sec: f64,
 ) -> Option<ParsedLyrics> {
-    let ljson = fetch_netease_matched_song_json(title, artist, album, duration_sec, 6500).await?;
-    let tlyric = ljson
-        .pointer("/tlyric/lyric")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
+    let song_ids = fetch_netease_ranked_song_ids(title, artist, album, duration_sec, 6500, 3).await;
+    let mut best_lrc: Option<ParsedLyrics> = None;
 
-    if let Some(yrc_raw) = ljson
-        .pointer("/yrc/lyric")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Some(parsed) = parse_yrc_lyrics(yrc_raw, tlyric) {
-            return Some(parsed);
+    for sid in song_ids {
+        let Some(ljson) = fetch_netease_lyric_json_by_id(sid, 4500).await else {
+            continue;
+        };
+        let tlyric = ljson
+            .pointer("/tlyric/lyric")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        if let Some(yrc_raw) = ljson
+            .pointer("/yrc/lyric")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(parsed) = parse_yrc_lyrics(yrc_raw, tlyric) {
+                if !is_effectively_instrumental_or_empty(Some(&parsed)) {
+                    return Some(parsed);
+                }
+            }
+        }
+
+        if best_lrc.is_none() {
+            if let Some(lrc_raw) = ljson
+                .pointer("/lrc/lyric")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Some(parsed) = parse_lrc_lyrics(lrc_raw, tlyric, "网易云同步歌词") {
+                    if !is_effectively_instrumental_or_empty(Some(&parsed)) {
+                        best_lrc = Some(parsed);
+                    }
+                }
+            }
         }
     }
-
-    if let Some(lrc_raw) = ljson
-        .pointer("/lrc/lyric")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Some(parsed) = parse_lrc_lyrics(lrc_raw, tlyric, "同步歌词") {
-            return Some(parsed);
-        }
-    }
-    None
+    best_lrc
 }
 
-async fn fetch_lrclib(
+/// Searches QQ Music (`qq_api::search_song_candidates_for_match`) with tiered duration tolerance
+/// (`2.5s` preferred, `6.0s` strong-match fallback) and rolls through the Top-3 ranked mids to
+/// fetch syllable-synced QRC / line-synced LRC + Chinese translations, skipping empty or
+/// instrumental-only hits.
+async fn fetch_qq_qrc_or_lrc(
     title: &str,
     artist: &str,
     album: &str,
+    duration_sec: f64,
+) -> Option<ParsedLyrics> {
+    let query = if artist.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{} {}", title.trim(), artist.trim())
+    };
+    if query.trim().is_empty() {
+        return None;
+    }
+    let qq_ck = crate::app_ui::active_qq_cookie();
+    let candidates =
+        crate::qq_api::search_song_candidates_for_match(&query, 10, qq_ck.as_deref())
+            .await
+            .ok()?;
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let album_low = trad_to_simp(album.trim()).to_lowercase();
+    let mut ranked: Vec<(f64, String)> = Vec::new();
+
+    for &tol in &[2.5_f64, 6.0_f64] {
+        ranked.clear();
+        for c in &candidates {
+            if c.id.trim().is_empty() {
+                continue;
+            }
+            let cand_full = format!("{} {}", c.name, c.album_name);
+            if has_mismatched_edition_tag(title, album, &cand_full) {
+                continue;
+            }
+            let c_dur = c.duration_sec;
+            let Some(mut score) = strict_catalog_match_score_with_tol(
+                title,
+                artist,
+                duration_sec,
+                &c.name,
+                &c.artist_name,
+                c_dur,
+                tol,
+            ) else {
+                continue;
+            };
+            let c_alb_low = trad_to_simp(&c.album_name).to_lowercase();
+            if !album_low.is_empty()
+                && !c_alb_low.is_empty()
+                && (c_alb_low == album_low || c_alb_low.contains(&album_low))
+            {
+                score += 15.0;
+            }
+            ranked.push((score, c.id.clone()));
+        }
+        if !ranked.is_empty() || duration_sec <= 5.0 {
+            break;
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut top_ids: Vec<String> = Vec::with_capacity(3);
+    for (_, id) in ranked {
+        if !top_ids.contains(&id) {
+            top_ids.push(id);
+            if top_ids.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    let mut best_lrc: Option<ParsedLyrics> = None;
+    for qq_id in top_ids {
+        let Some(parsed) =
+            crate::qq_api::fetch_lyrics_by_mid(&qq_id, qq_ck.as_deref()).await
+        else {
+            continue;
+        };
+        if is_effectively_instrumental_or_empty(Some(&parsed)) {
+            continue;
+        }
+        if parsed.is_syllable_synced {
+            return Some(parsed);
+        }
+        if best_lrc.is_none() {
+            best_lrc = Some(parsed);
+        }
+    }
+    best_lrc
+}
+
+async fn fetch_lrclib_once(
+    title: &str,
+    artist: &str,
+    album: &str,
+    include_album_param: bool,
     duration_sec: f64,
 ) -> Option<ParsedLyrics> {
     let mut u = url::Url::parse("https://lrclib.net/api/search").ok()?;
@@ -5710,7 +6530,7 @@ async fn fetch_lrclib(
         if !artist.trim().is_empty() {
             qp.append_pair("artist_name", artist.trim());
         }
-        if !album.trim().is_empty() {
+        if include_album_param && !album.trim().is_empty() {
             qp.append_pair("album_name", album.trim());
         }
     }
@@ -5720,54 +6540,84 @@ async fn fetch_lrclib(
         return None;
     }
     let arr: Vec<Value> = resp.json().await.ok()?;
-    let album_low = album.trim().to_lowercase();
+    let album_low = trad_to_simp(album.trim()).to_lowercase();
     let mut best: Option<(f64, &str)> = None;
 
-    for item in &arr {
-        let Some(synced) = item
-            .get("syncedLyrics")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        let d = item.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
-        let cand_name = item
-            .get("trackName")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let cand_artist = item
-            .get("artistName")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let cand_alb = item
-            .get("albumName")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    for &tol in &[2.5_f64, 6.0_f64] {
+        for item in &arr {
+            let Some(synced) = item
+                .get("syncedLyrics")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let d = item.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+            let cand_name = item
+                .get("trackName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let cand_artist = item
+                .get("artistName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let cand_alb = item
+                .get("albumName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
 
-        if has_mismatched_edition_tag(title, album, &format!("{cand_name} {cand_alb}")) {
-            continue;
-        }
-        let Some(mut score) =
-            strict_catalog_match_score(title, artist, duration_sec, cand_name, cand_artist, d)
-        else {
-            continue;
-        };
-        let c_alb_low = cand_alb.to_lowercase();
-        if !album_low.is_empty()
-            && !c_alb_low.is_empty()
-            && (c_alb_low == album_low || c_alb_low.contains(&album_low))
-        {
-            score += 12.0;
-        }
+            if has_mismatched_edition_tag(title, album, &format!("{cand_name} {cand_alb}")) {
+                continue;
+            }
+            let Some(mut score) = strict_catalog_match_score_with_tol(
+                title,
+                artist,
+                duration_sec,
+                cand_name,
+                cand_artist,
+                d,
+                tol,
+            ) else {
+                continue;
+            };
+            let c_alb_low = trad_to_simp(cand_alb).to_lowercase();
+            if !album_low.is_empty()
+                && !c_alb_low.is_empty()
+                && (c_alb_low == album_low || c_alb_low.contains(&album_low))
+            {
+                score += 12.0;
+            }
 
-        if best.is_none_or(|(bs, _)| score > bs) {
-            best = Some((score, synced));
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, synced));
+            }
+        }
+        if best.is_some() || duration_sec <= 5.0 {
+            break;
         }
     }
 
     let (_, synced_lrc) = best?;
     parse_lrc_lyrics(synced_lrc, None, "LRCLIB 同步歌词")
+}
+
+async fn fetch_lrclib(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<ParsedLyrics> {
+    let eff_album = if crate::local_media::is_generic_album_name(album) {
+        ""
+    } else {
+        album.trim()
+    };
+    if !eff_album.is_empty() {
+        if let Some(hit) = fetch_lrclib_once(title, artist, eff_album, true, duration_sec).await {
+            return Some(hit);
+        }
+    }
+    fetch_lrclib_once(title, artist, eff_album, false, duration_sec).await
 }
 
 // ============================================================================
@@ -8107,5 +8957,167 @@ mod tests {
         </tt>"#;
         let parsed_hant_en = parse_ttml_lyrics(ttml_hant_en, "TTML").expect("parse hant en");
         assert!(!has_redundant_trad_zh_translation(&parsed_hant_en));
+    }
+
+    #[test]
+    fn test_local_lyrics_query_sanitization_sibling_sidecar_and_trad_simp_index() {
+        // 1. Query sanitization strips generic tags, track numbers, format brackets, and splits compact Artist-Title
+        let (t1, a1, al1) = sanitize_local_lyrics_query(
+            "01. 周杰伦-晴天 [Hi-Res 24bit]",
+            "未知艺人",
+            "Downloads",
+            false,
+        );
+        assert_eq!(t1, "晴天");
+        assert_eq!(a1, "周杰伦");
+        assert_eq!(al1, "");
+
+        let (t2, a2, al2) = sanitize_local_lyrics_query("夜曲 (FLAC)", "周杰伦", "十一月的萧邦", true);
+        assert_eq!(t2, "夜曲");
+        assert_eq!(a2, "周杰伦");
+        assert_eq!(al2, "十一月的萧邦");
+
+        // 2. Traditional/Simplified index normalization produces identical lookup keys
+        assert_eq!(
+            normalize_lyrics_index_key("周杰倫"),
+            normalize_lyrics_index_key("周杰伦")
+        );
+        assert_eq!(
+            normalize_lyrics_index_key("葉惠美"),
+            normalize_lyrics_index_key("叶惠美")
+        );
+
+        // 3. Sibling sidecar fuzzy fallback (`01. 晴天.flac` finds `周杰伦-晴天.lrc` in same folder)
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_sidecar_fuzzy_{}_{}",
+            std::process::id(),
+            unix_now_secs_lyrics()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let audio = tmp_dir.join("01. 晴天.flac");
+        let lrc = tmp_dir.join("周杰伦-晴天.lrc");
+        let _ = std::fs::write(&audio, b"dummy");
+        let _ = std::fs::write(
+            &lrc,
+            "[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着\n",
+        );
+
+        let found = parse_sidecar_lyrics_for_audio_path_ex(&audio, "晴天", "周杰伦")
+            .expect("sibling normalized sidecar .lrc must be resolved");
+        assert_eq!(found.lines.len(), 2);
+        assert!(found.source_name.contains("本地"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_tiered_duration_tolerance_edition_guard_unsynced_fallback_and_disk_cache() {
+        // 1. Tiered duration gate: 4.5s drift passes with 6.0s tol when edition matches,
+        //    but REJECTS Live / Remix / TV-Size mismatches!
+        let studio_ok = strict_catalog_match_score_with_tol(
+            "晴天",
+            "周杰伦",
+            269.0,
+            "晴天",
+            "周杰伦",
+            273.5,
+            6.0,
+        );
+        assert!(
+            studio_ok.is_some_and(|s| s > 0.0),
+            "4.5s studio duration drift within 6.0s relaxed gate should pass"
+        );
+
+        let strict_reject = strict_catalog_match_score_with_tol(
+            "晴天",
+            "周杰伦",
+            269.0,
+            "晴天",
+            "周杰伦",
+            273.5,
+            2.5,
+        );
+        assert_eq!(strict_reject, None, "4.5s drift must fail 2.5s strict gate");
+
+        let live_reject = strict_catalog_match_score_with_tol(
+            "晴天",
+            "周杰伦",
+            269.0,
+            "晴天 (Live)",
+            "周杰伦",
+            270.0,
+            6.0,
+        );
+        assert_eq!(live_reject, None, "Live edition mismatch must be rejected even with close duration");
+
+        let remix_reject = strict_catalog_match_score_with_tol(
+            "晴天",
+            "周杰伦",
+            269.0,
+            "晴天 (DJ Remix)",
+            "周杰伦",
+            269.5,
+            6.0,
+        );
+        assert_eq!(remix_reject, None, "Remix edition mismatch must be rejected");
+
+        // 2. Unsynced plain lyrics fallback + instrumental rejection
+        let plain = parse_unsynced_plain_lyrics(
+            "故事的小黄花\n从出生那年就飘着\n童年的荡秋千\n",
+            180.0,
+            "LRCLIB (纯文本)",
+        )
+        .expect("valid plain text lyrics should parse");
+        assert!(!plain.is_syllable_synced);
+        assert_eq!(plain.lines.len(), 3);
+        assert!(
+            parse_unsynced_plain_lyrics("纯音乐，请欣赏\n", 180.0, "Test").is_none(),
+            "instrumental placeholder must be rejected"
+        );
+
+        // 3. QQMusic source pref is part of cycle
+        assert_eq!(LyricsSourcePref::QQMusic.label(), "QQ 音乐");
+        assert!(LyricsSourcePref::ALL.contains(&LyricsSourcePref::QQMusic));
+
+        // 4. Persistent online lyrics disk cache roundtrip, pruning, and manual invalidation
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_lyr_disk_cache_{}_{}",
+            std::process::id(),
+            unix_now_secs_lyrics()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        set_test_online_lyrics_cache_dir_override(Some(tmp_dir.clone()));
+
+        let parsed = parse_lrc_lyrics(
+            "[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着\n",
+            None,
+            "QQ 音乐",
+        )
+        .expect("parse lrc");
+        let cache_key = make_lyrics_cache_key(Some("local:test_disk_1"), "晴天", "周杰伦");
+        save_local_online_lyrics_disk_cache(&cache_key, &parsed);
+        let loaded = load_local_online_lyrics_disk_cache(&cache_key)
+            .expect("saved online lyrics must reload from disk cache");
+        assert_eq!(loaded.lines.len(), 2);
+        assert_eq!(loaded.source_name, "QQ 音乐");
+
+        // Pruning to max_files=1 drops older extra entries
+        save_local_online_lyrics_disk_cache("extra_key_a", &parsed);
+        save_local_online_lyrics_disk_cache("extra_key_b", &parsed);
+        prune_online_lyrics_disk_cache_if_needed(&tmp_dir, 1);
+        let remaining = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+            .count();
+        assert_eq!(remaining, 1);
+
+        // Invalidation clears both memory and disk cache for the track
+        save_local_online_lyrics_disk_cache(&cache_key, &parsed);
+        invalidate_lyrics_cache_for_track(Some("local:test_disk_1"), "晴天", "周杰伦");
+        assert!(load_local_online_lyrics_disk_cache(&cache_key).is_none());
+
+        set_test_online_lyrics_cache_dir_override(None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

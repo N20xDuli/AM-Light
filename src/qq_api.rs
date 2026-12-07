@@ -6232,6 +6232,47 @@ pub async fn resolve_album_by_name(
     Some((mid, nm))
 }
 
+/// Searches QQ Music songs and returns up to `limit` parsed `AgentTrackInput` candidates.
+/// Distinguishes network/API failure (`Err`) from a clean empty result (`Ok(vec![])`) so callers
+/// can avoid negative-caching transient failures and perform multi-candidate cover/lyrics scoring.
+pub async fn search_song_candidates_for_match(
+    query: &str,
+    limit: usize,
+    cookie: Option<&str>,
+) -> Result<Vec<AgentTrackInput>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let num = limit.clamp(1, 20);
+    let payload = json!({
+        "search": {
+            "module": "music.search.SearchCgiService",
+            "method": "DoSearchForQQMusicDesktop",
+            "param": {
+                "query": q,
+                "page_num": 1,
+                "num_per_page": num,
+                "search_type": 0
+            }
+        }
+    });
+    let json = qq_musicu(payload, cookie).await?;
+    let Some(arr) = json
+        .pointer("/search/data/body/song/list")
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for node in arr {
+        if let Some(tr) = parse_qq_song_modern(node, None) {
+            out.push(tr);
+        }
+    }
+    Ok(out)
+}
+
 pub async fn search_best_song_match(
     title: &str,
     artist: &str,
@@ -6252,27 +6293,9 @@ pub async fn search_best_song_match(
     } else {
         format!("{clean_t} {primary_artist}")
     };
-    let payload = json!({
-        "search": {
-            "module": "music.search.SearchCgiService",
-            "method": "DoSearchForQQMusicDesktop",
-            "param": {
-                "query": q,
-                "page_num": 1,
-                "num_per_page": 8,
-                "search_type": 0
-            }
-        }
-    });
-    let json = qq_musicu(payload, cookie).await.ok()?;
-    let arr = json
-        .pointer("/search/data/body/song/list")
-        .and_then(Value::as_array)?;
+    let candidates = search_song_candidates_for_match(&q, 8, cookie).await.ok()?;
     let mut best: Option<(f32, AgentTrackInput)> = None;
-    for node in arr {
-        let Some(tr) = parse_qq_song_modern(node, None) else {
-            continue;
-        };
+    for tr in candidates {
         let sc = crate::backends::match_track_score(
             clean_t,
             artist,

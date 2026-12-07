@@ -438,6 +438,22 @@ pub fn cache_local_artwork_bytes(cache_key: &str, bytes: &[u8]) -> Option<String
     Some(format!("local-art://{safe_key}"))
 }
 
+/// Returns `true` if a `local-art://<key>` cache file still exists and is non-empty on disk
+/// (returns `true` for non-`local-art://` URLs so callers only re-extract broken local cache refs).
+pub fn local_artwork_cache_exists(url: &str) -> bool {
+    let Some(raw_key) = url.trim().strip_prefix("local-art://") else {
+        return true;
+    };
+    let Some(dir) = ART_DISK_DIR.as_ref() else {
+        return false;
+    };
+    let safe_key = sanitize_local_artwork_key(raw_key);
+    let target = dir.join(format!("{safe_key}.img"));
+    std::fs::metadata(&target)
+        .map(|m| m.is_file() && m.len() >= 16)
+        .unwrap_or(false)
+}
+
 #[inline]
 fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
     debug_assert!(prefix.is_ascii());
