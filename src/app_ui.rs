@@ -54414,9 +54414,69 @@ mod tests {
         assert!((220.0..=1180.0).contains(&norm_bw));
     }
 
+    fn read_app_ui_prod_sources_concat() -> String {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        let single = std::path::PathBuf::from("src/app_ui.rs");
+        let dir = std::path::PathBuf::from("src/app_ui");
+        if single.is_file() {
+            paths.push(single);
+        }
+        if dir.is_dir() {
+            walk(&dir, &mut paths);
+        }
+        assert!(!paths.is_empty(), "expected src/app_ui.rs or src/app_ui/");
+        let mut out = String::new();
+        for p in paths {
+            if p.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+                continue;
+            }
+            let full = std::fs::read_to_string(&p).expect("read app_ui source");
+            let mut offset = 0usize;
+            let mut prod = full.as_str();
+            while let Some(pos) = full[offset..].find("#[cfg(test)]") {
+                let abs = offset + pos;
+                let line_start = full[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                if full[line_start..abs].trim().is_empty() {
+                    let after = full[abs + "#[cfg(test)]".len()..].trim_start();
+                    if let Some(rest) = after.strip_prefix("mod ") {
+                        if let Some(mod_name) =
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()
+                        {
+                            if mod_name.contains("test") {
+                                prod = &full[..line_start];
+                                break;
+                            }
+                        }
+                    }
+                }
+                offset = abs + "#[cfg(test)]".len();
+                if offset >= full.len() {
+                    break;
+                }
+            }
+            out.push_str(prod);
+            out.push('\n');
+        }
+        out
+    }
+
     #[test]
     fn dolby_atmos_setting_has_shelved_subtitle_inside_spatial_disclosure() {
-        let src = std::fs::read_to_string("src/app_ui.rs").expect("read src/app_ui.rs");
+        let src = read_app_ui_prod_sources_concat();
         let settings_pos = src
             .find("fn draw_settings_page")
             .expect("draw_settings_page");
@@ -55049,8 +55109,8 @@ mod tests {
         assert!(AM_LIBRARY_ARTISTS_PATH.contains("v1/me/library/artists"));
         assert!(AM_LIBRARY_ARTISTS_PATH.contains("include=catalog"));
 
-        // Verify source file contains zero legacy library/artists requests missing include=catalog
-        let src = std::fs::read_to_string("src/app_ui.rs").expect("read src/app_ui.rs");
+        // Verify app_ui sources contain zero legacy library/artists requests missing include=catalog
+        let src = read_app_ui_prod_sources_concat();
         let legacy_pat = concat!("v1/me/library/artists?", "limit=100&l=");
         assert!(
             !src.contains(legacy_pat),

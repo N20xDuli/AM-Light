@@ -4,5 +4,7 @@
 //! avoids multiplying Fat-LTO linker invocations under `cargo test --release` while keeping
 //! each domain cleanly isolated in its own file under `tests/regression/`.
 
+#[path = "regression/repo_hygiene_gates.rs"]
+mod repo_hygiene_gates;
 #[path = "regression/settings_compat.rs"]
 mod settings_compat;

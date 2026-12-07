@@ -35,6 +35,73 @@ mod tests {
     use serde_json::json;
     use std::f32::consts::PI;
 
+    fn walk_rs_files_recursive(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk_rs_files_recursive(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn strip_inline_test_module(full: &str) -> &str {
+        let mut offset = 0usize;
+        while let Some(pos) = full[offset..].find("#[cfg(test)]") {
+            let abs = offset + pos;
+            let line_start = full[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if full[line_start..abs].trim().is_empty() {
+                let after = full[abs + "#[cfg(test)]".len()..].trim_start();
+                if let Some(rest) = after.strip_prefix("mod ") {
+                    if let Some(mod_name) =
+                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()
+                    {
+                        if mod_name.contains("test") {
+                            return &full[..line_start];
+                        }
+                    }
+                }
+            }
+            offset = abs + "#[cfg(test)]".len();
+            if offset >= full.len() {
+                break;
+            }
+        }
+        full
+    }
+
+    fn read_module_sources_concat(module_stem: &str) -> String {
+        let mut out = String::new();
+        let single = std::path::PathBuf::from(format!("src/{module_stem}.rs"));
+        let dir = std::path::PathBuf::from(format!("src/{module_stem}"));
+        let mut paths = Vec::new();
+        if single.is_file() {
+            paths.push(single);
+        }
+        if dir.is_dir() {
+            walk_rs_files_recursive(&dir, &mut paths);
+        }
+        assert!(
+            !paths.is_empty(),
+            "expected src/{module_stem}.rs or src/{module_stem}/**/*.rs"
+        );
+        for p in paths {
+            if p.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+                continue;
+            }
+            let full = std::fs::read_to_string(&p).expect("read rs source");
+            let prod = strip_inline_test_module(&full);
+            out.push_str(prod);
+            out.push('\n');
+        }
+        out
+    }
+
     fn fake_jwt(header_json: &str, payload_json: &str) -> String {
         let h = general_purpose::URL_SAFE_NO_PAD.encode(header_json.as_bytes());
         let p = general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
@@ -380,16 +447,11 @@ mod tests {
         );
 
         // Verify "无头" boastful copywriting is completely absent from all UI source files!
-        for rel in [
-            "src/app_ui.rs",
-            "src/visualizers.rs",
-            "src/lyrics_view.rs",
-            "src/am_agent.rs",
-        ] {
-            let content = std::fs::read_to_string(rel).expect(rel);
+        for stem in ["app_ui", "visualizers", "lyrics_view", "am_agent"] {
+            let content = read_module_sources_concat(stem);
             assert!(
                 !content.contains("无头"),
-                "found forbidden '无头' phrasing in {rel}"
+                "found forbidden '无头' phrasing in src/{stem}"
             );
         }
     }
@@ -526,7 +588,7 @@ mod tests {
         }
 
         // 2. Regression: Dolby Atmos & Spatial settings in Settings page must be inside `if self.show_advanced_spatial`
-        let app_ui_src = std::fs::read_to_string("src/app_ui.rs").expect("src/app_ui.rs");
+        let app_ui_src = read_module_sources_concat("app_ui");
         let settings_pos = app_ui_src
             .find("fn draw_settings_page")
             .expect("draw_settings_page");
@@ -543,37 +605,36 @@ mod tests {
             "Dolby Atmos settings must be hidden inside the collapsed spatial disclosure by default"
         );
 
-        // 3. Regression: Zero boastful "无头" / "Headless" / "原装无损引擎直出" across ALL production src/*.rs code
-        //    (allowing ONLY Chromium's exact documented CLI switch `--headless=new` inside src/web_am_player.rs)
-        for entry in std::fs::read_dir("src").expect("read src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let full_txt = std::fs::read_to_string(&path).expect("read rs");
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let prod_txt = if file_name == "main.rs" {
-                    full_txt.split("#[cfg(test)]").next().unwrap_or(&full_txt)
-                } else {
-                    full_txt.as_str()
-                };
-                for forbidden in ["无头", "Headless", "原装无损引擎直出"] {
-                    assert!(
-                        !prod_txt.contains(forbidden),
-                        "forbidden copy '{forbidden}' found in {:?}",
-                        path
-                    );
-                }
-                let headless_scan =
-                    if file_name == "web_am_player.rs" || file_name == "spotify_player.rs" {
-                        prod_txt.replace("--headless=new", "")
-                    } else {
-                        prod_txt.to_string()
-                    };
+        // 3. Regression: Zero boastful "无头" / "Headless" / "原装无损引擎直出" across ALL production src/**/*.rs code
+        //    (allowing ONLY Chromium's exact documented CLI switch `--headless=new` inside web_am_player / spotify_player)
+        let mut all_src_files = Vec::new();
+        walk_rs_files_recursive(std::path::Path::new("src"), &mut all_src_files);
+        for path in all_src_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name == "tests.rs" {
+                continue;
+            }
+            let full_txt = std::fs::read_to_string(&path).expect("read rs");
+            let prod_txt = strip_inline_test_module(&full_txt);
+            for forbidden in ["无头", "Headless", "原装无损引擎直出"] {
                 assert!(
-                    !headless_scan.contains("headless"),
-                    "forbidden copy 'headless' found in {:?}",
+                    !prod_txt.contains(forbidden),
+                    "forbidden copy '{forbidden}' found in {:?}",
                     path
                 );
             }
+            let norm = path.to_string_lossy().replace('\\', "/");
+            let headless_scan =
+                if norm.contains("web_am_player") || norm.contains("spotify_player") {
+                    prod_txt.replace("--headless=new", "")
+                } else {
+                    prod_txt.to_string()
+                };
+            assert!(
+                !headless_scan.contains("headless"),
+                "forbidden copy 'headless' found in {:?}",
+                path
+            );
         }
 
         // 4. Regression: Exact `0xAD56F8` `SyncedLyricsViewController.Specs` binary constants & blur springs
@@ -5327,7 +5388,7 @@ lo48.m3u8\n";
             D2DRenderer::verify_inter_font_bundle(),
             "bundled InterVariable.ttf must have valid TTF magic header and payload"
         );
-        let d2d_src = std::fs::read_to_string("src/d2d_renderer.rs").expect("read d2d_renderer.rs");
+        let d2d_src = read_module_sources_concat("d2d_renderer");
         let has_consolas_code = d2d_src.lines().any(|line| {
             let trimmed = line.trim_start();
             !trimmed.starts_with("//") && line.contains("\"Consolas\"")
