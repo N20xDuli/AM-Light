@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - amlighter
+  pull_request:
+    branches:
+      - main
+      - amlighter
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  windows-build-and-test:
+    name: Windows Release Check & Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache root Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: root-windows
+
+      - name: Cache installer Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: installer
+          key: installer-windows
+
+      - name: Cargo check all targets (zero warnings)
+        shell: pwsh
+        run: cargo check --all-targets
+
+      - name: Run full AM-Light Release test suite (single-threaded)
+        shell: pwsh
+        run: cargo test --release -- --test-threads=1
+
+      - name: Run AM-Light-Setup installer Release tests
+        shell: pwsh
+        run: cargo test --release --manifest-path installer/Cargo.toml

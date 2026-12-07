@@ -27,26 +27,60 @@ fn e2e_verify_login_persistence_and_live_playback() {
         am_api::mask_user_token_preview(&real_settings.user_token)
     );
     assert!(official.signed_in, "Official Apple Music client should be detected as signed in");
-    assert_eq!(official.storefront.as_deref(), Some("jp"));
+    if let Ok(expected_sf) = std::env::var("AM_LIGHT_E2E_EXPECT_STOREFRONT") {
+        let trimmed = expected_sf.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            assert_eq!(
+                official
+                    .storefront
+                    .as_deref()
+                    .map(|s| s.to_ascii_lowercase()),
+                Some(trimmed),
+                "Official storefront should match AM_LIGHT_E2E_EXPECT_STOREFRONT"
+            );
+        }
+    } else {
+        let detected_sf = official
+            .storefront
+            .as_deref()
+            .expect("Official Apple Music client should report a storefront");
+        assert!(
+            detected_sf.len() >= 2 && detected_sf.chars().all(|c| c.is_ascii_alphabetic()),
+            "Expected valid ISO storefront code, got {detected_sf:?}"
+        );
+    }
 
-    // 3. Verify Token paste -> save -> close -> reopen persistence round-trip
+    // 3. Verify Token paste -> save -> reload persistence round-trip strictly inside a %TEMP% sandbox
+    //    (NEVER write to or overwrite the user's real %APPDATA%\AMLight\settings_v2.json!)
+    let sandbox_dir = std::env::temp_dir().join(format!(
+        "amlight_e2e_sandbox_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&sandbox_dir).expect("create e2e sandbox dir");
+    let sandbox_paths = vec![
+        sandbox_dir.join("roaming_settings_v2.json"),
+        sandbox_dir.join("local_settings_v2.json"),
+    ];
+
     let test_tok = "0.Ak/TestPersistenceRoundTripTokenValue_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=";
     let mut temp_settings = real_settings.clone();
     temp_settings.user_token = am_api::normalize_user_token(test_tok);
     temp_settings.token_cleared_by_user = false;
-    temp_settings.save();
+    temp_settings.save_to_paths(&sandbox_paths);
 
-    let reloaded = AppSettings::load();
+    let reloaded = AppSettings::load_from_paths(&sandbox_paths)
+        .expect("reload sandboxed settings_v2.json");
     assert_eq!(
         reloaded.user_token, test_tok,
-        "Saved Media-User-Token must persist across reload!"
+        "Saved Media-User-Token must persist across sandboxed reload!"
     );
 
-    // Restore user's real settings immediately and verify restoration
-    real_settings.save();
-    let restored = AppSettings::load();
-    assert_eq!(restored.user_token, real_settings.user_token);
-    println!("[E2E] Token persistence round-trip & restore PASSED!");
+    let _ = std::fs::remove_dir_all(&sandbox_dir);
+    println!("[E2E] Sandboxed token persistence round-trip PASSED (real %APPDATA% untouched)!");
 
     // 4. Verify live Apple Music API auth & catalog fetch + REAL AMPLibraryAgent playback!
     let rt = tokio::runtime::Builder::new_current_thread()
