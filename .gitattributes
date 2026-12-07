@@ -1,0 +1,19 @@
+# Enforce LF by default across source, scripts, manifests, and config files
+* text=auto eol=lf
+
+# Windows resource / manifest / batch / PowerShell scripts expect CRLF
+*.rc text eol=crlf
+*.manifest text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Explicit binary assets (never run line-ending conversion)
+*.dll binary
+*.exe binary
+*.ico binary
+*.png binary
+*.ttf binary
+*.otf binary
+*.mp4 binary
+*.figcraft binary

@@ -14,3 +14,12 @@
 /*.lnk
 *.etl
 *.log
+
+# Local non-source assets, recordings, design exports & worktrees
+/*.mp4
+/promo-video/
+/design/
+/style-showcase/
+/install-summary.txt
+/.worktrees/
+/docs/cover.png
