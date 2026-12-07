@@ -1391,9 +1391,10 @@ impl AgentSession {
         cmd_epoch: u64,
         on_resolved_library_id: impl FnOnce(&str),
     ) -> Result<WindowStartResult, LibraryResolveError> {
-        // Cancel any deferred `queueLater` or user `queueNext` armed by an earlier play epoch before starting anew.
+        // Cancel any deferred `queueLater` or user `queueNext` armed by an earlier play epoch before starting anew,
+        // rolling back undispatched user queue-next items from `SHARED.queue_tracks` if still on their epoch.
         self.cancel_pending_queue_later();
-        self.cancel_pending_user_queue_next();
+        let _ = self.cancel_pending_user_queue_next_with_rollback();
 
         let Some(plan) = plan_window_playback(windowed, rel_selected) else {
             return Err(LibraryResolveError::NotSynced("无可播放曲目".to_string()));
@@ -1643,6 +1644,15 @@ impl AgentSession {
             return;
         };
 
+        // Cancel deferred queue work and roll back any undispatched user "Play Next" entries
+        // BEFORE snapshotting `self.last_queue` or advancing `cmd_epoch`, so a failed reload can
+        // never strand a phantom track in `SHARED.queue_tracks`.
+        self.cancel_pending_queue_later();
+        if self.cancel_pending_user_queue_next_with_rollback() > 0 {
+            AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+            crate::audio_viz::wake_registered_ui_window();
+        }
+
         let (queue_tracks, selected_idx) = if let Some(pos) = find_track_pos_in_queue(
             &self.last_queue,
             Some(aid.as_str()),
@@ -1672,7 +1682,10 @@ impl AgentSession {
         let target_sec = resume_sec.max(0.0);
         let reload_cmd_ep = PLAY_CMD_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut snap) = SHARED.write() {
-            snap.transition_from_pqi = snap.pqi_id;
+            // Preserve an existing `transition_from_pqi` guard if a prior switch is still unsettled
+            // (e.g. `snap.pqi_id` already advanced to a connecting placeholder) so delayed callbacks
+            // from the original outgoing track stay filtered.
+            snap.transition_from_pqi = snap.transition_from_pqi.or(snap.pqi_id);
             snap.pending_play_tracks = true;
             snap.cmd_epoch = reload_cmd_ep;
             snap.resolved_epoch = 0;
@@ -2032,9 +2045,11 @@ impl AgentSession {
                 if dur > 0.0 && snap.duration_sec <= 0.0 {
                     snap.duration_sec = dur;
                 }
-                snap.transition_from_pqi = None;
-                snap.pending_play_tracks = false;
-                snap.resolved_epoch = snap.cmd_epoch.max(1);
+                if !queue_item_is_placeholder {
+                    snap.transition_from_pqi = None;
+                    snap.pending_play_tracks = false;
+                    snap.resolved_epoch = snap.cmd_epoch.max(1);
+                }
                 snap.active = true;
                 snap.recompute_current_stream_specs();
                 AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
@@ -2088,17 +2103,17 @@ impl AgentSession {
 
                 snap.pqi_id = pqi_id;
                 if snap.pending_play_tracks {
-                    snap.pending_play_tracks = false;
-                    snap.transition_from_pqi = None;
                     if !queue_item_is_placeholder {
+                        snap.pending_play_tracks = false;
+                        snap.transition_from_pqi = None;
                         snap.requested_track_id = None;
                         snap.requested_library_item_id = None;
+                        snap.resolved_epoch = snap
+                            .cmd_epoch
+                            .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
+                            .max(1);
                     }
                     snap.duration_sec = if dur > 0.0 { dur } else { snap.duration_sec };
-                    snap.resolved_epoch = snap
-                        .cmd_epoch
-                        .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
-                        .max(1);
                 } else if track_changed {
                     let keep_playing = snap.desired_playing || snap.status == "Playing";
                     snap.desired_playing = keep_playing;
@@ -2116,7 +2131,9 @@ impl AgentSession {
                         snap.audio_onset_watch_epoch = 0;
                         "Paused".to_string()
                     };
-                    snap.transition_from_pqi = None;
+                    if !queue_item_is_placeholder {
+                        snap.transition_from_pqi = None;
+                    }
                     snap.live_agent_sample_rate = None;
                     snap.live_agent_bit_depth = None;
                     snap.live_agent_format = None;
@@ -2126,12 +2143,12 @@ impl AgentSession {
                         snap.duration_sec = if dur > 0.0 { dur } else { 0.0 };
                         snap.artwork_url = None;
                         snap.audio_quality = None;
+                        snap.resolved_epoch = snap
+                            .cmd_epoch
+                            .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
+                            .max(1);
                     }
-                    snap.resolved_epoch = snap
-                        .cmd_epoch
-                        .max(PLAY_CMD_EPOCH.load(Ordering::Acquire))
-                        .max(1);
-                } else if snap.resolved_epoch == 0 && pqi_id.is_some() {
+                } else if !queue_item_is_placeholder && snap.resolved_epoch == 0 && pqi_id.is_some() {
                     snap.transition_from_pqi = None;
                     snap.resolved_epoch = snap
                         .cmd_epoch

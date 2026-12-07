@@ -1523,50 +1523,16 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         }
                                         if matches!(effective_action, "next" | "prev") {
                                             if let Some(saved) = prev_snap_backup.take() {
-                                                snap.active = saved.active;
-                                                snap.status = saved.status;
-                                                snap.adam_id = saved.adam_id;
-                                                snap.requested_track_id = saved.requested_track_id;
-                                                snap.requested_library_item_id =
-                                                    saved.requested_library_item_id;
-                                                snap.pqi_id = saved.pqi_id;
-                                                snap.current_descriptor = saved.current_descriptor;
-                                                snap.title = saved.title;
-                                                snap.artist = saved.artist;
-                                                snap.album = saved.album;
-                                                snap.duration_sec = saved.duration_sec;
-                                                snap.artwork_url = saved.artwork_url;
-                                                snap.audio_quality = saved.audio_quality;
-                                                snap.desired_playing = saved.desired_playing;
-                                                snap.play_btn_shows_pause =
-                                                    saved.play_btn_shows_pause;
-                                                snap.anchor_pos_sec = saved.anchor_pos_sec;
-                                                snap.anchor_instant = saved.anchor_instant;
-                                                snap.track_started_at = saved.track_started_at;
-                                                snap.awaiting_audio_onset =
-                                                    saved.awaiting_audio_onset;
-                                                snap.onset_playing_confirmed_at =
-                                                    saved.onset_playing_confirmed_at;
-                                                snap.scrubber_indeterminate =
-                                                    saved.scrubber_indeterminate;
-                                                snap.can_be_positioned =
-                                                    saved.can_be_positioned;
-                                                snap.audio_onset_watch_epoch =
-                                                    saved.audio_onset_watch_epoch;
-                                                snap.stream_specs = saved.stream_specs;
-                                                snap.resolved_epoch =
-                                                    saved.resolved_epoch.max(saved.cmd_epoch);
-                                                snap.settled_play_epoch =
-                                                    saved.settled_play_epoch;
+                                                snap.restore_from_prev_backup(saved);
                                             } else {
                                                 snap.awaiting_audio_onset = false;
                                                 snap.onset_playing_confirmed_at = None;
                                                 snap.scrubber_indeterminate = false;
+                                                snap.cmd_in_flight = false;
+                                                snap.pending_play_tracks = false;
+                                                snap.transition_from_pqi = None;
+                                                snap.pending_expectation = None;
                                             }
-                                            snap.cmd_in_flight = false;
-                                            snap.pending_play_tracks = false;
-                                            snap.transition_from_pqi = None;
-                                            snap.pending_expectation = None;
                                         }
                                         Some(snap.record_command_error_mismatch(
                                             sent_cmd_name,
@@ -1876,48 +1842,16 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     let was_seamless_prev = prev_snap_backup.is_some();
                                     if let Ok(mut snap) = SHARED.write() {
                                         if let Some(saved) = prev_snap_backup.take() {
-                                            snap.active = saved.active;
-                                            snap.status = saved.status;
-                                            snap.adam_id = saved.adam_id;
-                                            snap.requested_track_id = saved.requested_track_id;
-                                            snap.requested_library_item_id =
-                                                saved.requested_library_item_id;
-                                            snap.pqi_id = saved.pqi_id;
-                                            snap.current_descriptor = saved.current_descriptor;
-                                            snap.title = saved.title;
-                                            snap.artist = saved.artist;
-                                            snap.album = saved.album;
-                                            snap.duration_sec = saved.duration_sec;
-                                            snap.artwork_url = saved.artwork_url;
-                                            snap.audio_quality = saved.audio_quality;
-                                            snap.desired_playing = saved.desired_playing;
-                                            snap.play_btn_shows_pause =
-                                                saved.play_btn_shows_pause;
-                                            snap.anchor_pos_sec = saved.anchor_pos_sec;
-                                            snap.anchor_instant = saved.anchor_instant;
-                                            snap.track_started_at = saved.track_started_at;
-                                            snap.awaiting_audio_onset =
-                                                saved.awaiting_audio_onset;
-                                            snap.onset_playing_confirmed_at =
-                                                saved.onset_playing_confirmed_at;
-                                            snap.scrubber_indeterminate =
-                                                saved.scrubber_indeterminate;
-                                            snap.can_be_positioned = saved.can_be_positioned;
-                                            snap.audio_onset_watch_epoch =
-                                                saved.audio_onset_watch_epoch;
-                                            snap.stream_specs = saved.stream_specs;
-                                            snap.resolved_epoch =
-                                                saved.resolved_epoch.max(saved.cmd_epoch);
-                                            snap.settled_play_epoch = saved.settled_play_epoch;
+                                            snap.restore_from_prev_backup(saved);
                                         } else {
                                             snap.awaiting_audio_onset = false;
                                             snap.onset_playing_confirmed_at = None;
                                             snap.scrubber_indeterminate = false;
+                                            snap.cmd_in_flight = false;
+                                            snap.pending_play_tracks = false;
+                                            snap.transition_from_pqi = None;
+                                            snap.pending_expectation = None;
                                         }
-                                        snap.cmd_in_flight = false;
-                                        snap.pending_play_tracks = false;
-                                        snap.transition_from_pqi = None;
-                                        snap.pending_expectation = None;
                                     }
                                     if was_seamless_prev && e == CLOUD_TRACK_UNSYNCED_ERROR {
                                         if let Some(sess) = session.as_mut() {

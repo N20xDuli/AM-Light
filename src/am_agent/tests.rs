@@ -3916,3 +3916,223 @@ fn awaiting_audio_onset_holds_zero_until_time_advances_and_prevents_startup_snap
         *snap = SharedSnapshot::default();
     }
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn tlc_finding_1_placeholder_preserves_outgoing_guard_and_blocks_late_outgoing_mismatch() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_playback_mismatches();
+
+    let epoch = 9301u64;
+    if let Ok(mut snap) = SHARED.write() {
+        *snap = SharedSnapshot::default();
+        snap.active = true;
+        snap.status = "Paused".to_string();
+        snap.cmd_epoch = epoch;
+        snap.resolved_epoch = epoch;
+        snap.settled_play_epoch = 0;
+        snap.pqi_id = Some(1001);
+        snap.transition_from_pqi = Some(1001);
+        snap.pending_play_tracks = true;
+        snap.track_started_at = Some(Instant::now());
+        snap.adam_id = Some("222222".to_string());
+        snap.title = "Track T2".to_string();
+        snap.artist = "Artist 2".to_string();
+        snap.awaiting_audio_onset = true;
+        snap.scrubber_indeterminate = true;
+        snap.pending_expectation = Some(PendingPlaybackExpectation::PlayTrack {
+            cmd_epoch: epoch,
+            command_id: 5000,
+            expected_adam_id: "222222".to_string(),
+            expected_requested_id: "222222".to_string(),
+            expected_library_item_id: None,
+            expected_title: "Track T2".to_string(),
+            expected_artist: "Artist 2".to_string(),
+            sent_params_summary: "tlc_finding_1".to_string(),
+            sent_at: Instant::now(),
+        });
+    }
+
+    // Step 1: Intermediate connecting placeholder carrying new pqiID=1002 + dummy DBID=1.
+    let placeholder_pkt = PlistValue::dict([(
+        "nowplaying",
+        PlistValue::dict([
+            ("pqiID", PlistValue::UInt(1002)),
+            ("line1", PlistValue::String("正在连接…".to_string())),
+            (
+                "descriptor",
+                PlistValue::dict([(
+                    "identifiers",
+                    PlistValue::dict([(
+                        "libraryItemID",
+                        PlistValue::String(
+                            "DBID:0x0000000000000001-PID:0x1234-PPID:0x0-PIPID:0x0-IKIND:eSong"
+                                .to_string(),
+                        ),
+                    )]),
+                )]),
+            ),
+        ]),
+    )]);
+    dispatch_playback_event_plist(&placeholder_pkt);
+    {
+        let snap = SHARED.read().unwrap();
+        assert_eq!(snap.pqi_id, Some(1002));
+        assert_eq!(
+            snap.transition_from_pqi,
+            Some(1001),
+            "connecting placeholder must keep transition_from_pqi armed for outgoing track"
+        );
+        assert!(
+            snap.pending_play_tracks,
+            "connecting placeholder must keep pending_play_tracks armed until real metadata settles"
+        );
+        assert_eq!(snap.settled_play_epoch, 0);
+        assert!(!snap.is_primary_play_settled_for_epoch(epoch));
+    }
+
+    // Step 2: Delayed callback from outgoing Track T1 (pqiID=1001, real T1 metadata) arrives.
+    let late_outgoing_t1 = PlistValue::dict([(
+        "nowplaying",
+        PlistValue::dict([
+            ("pqiID", PlistValue::UInt(1001)),
+            ("line1", PlistValue::String("Outgoing T1".to_string())),
+            ("line2", PlistValue::String("Artist 1 — Album 1".to_string())),
+            (
+                "descriptor",
+                PlistValue::dict([(
+                    "identifiers",
+                    PlistValue::dict([("storeAdamID", PlistValue::String("111111".to_string()))]),
+                )]),
+            ),
+        ]),
+    )]);
+    dispatch_playback_event_plist(&late_outgoing_t1);
+    assert!(
+        take_pending_playback_mismatches().is_empty(),
+        "delayed outgoing T1 callback must be dropped with zero false play_track_mismatch"
+    );
+    {
+        let snap = SHARED.read().unwrap();
+        assert_eq!(snap.title, "Track T2");
+        assert_eq!(snap.adam_id.as_deref(), Some("222222"));
+        assert_eq!(snap.settled_play_epoch, 0);
+        assert!(!snap.is_primary_play_settled_for_epoch(epoch));
+        assert!(snap.pending_expectation.is_some());
+    }
+
+    // Step 3: Real settled T2 callback arrives -> clears transition guard and settles epoch.
+    let settled_t2 = PlistValue::dict([(
+        "nowplaying",
+        PlistValue::dict([
+            ("pqiID", PlistValue::UInt(1002)),
+            ("line1", PlistValue::String("Track T2".to_string())),
+            ("line2", PlistValue::String("Artist 2 — Album 2".to_string())),
+            (
+                "descriptor",
+                PlistValue::dict([(
+                    "identifiers",
+                    PlistValue::dict([("storeAdamID", PlistValue::String("222222".to_string()))]),
+                )]),
+            ),
+        ]),
+    )]);
+    dispatch_playback_event_plist(&settled_t2);
+    assert!(take_pending_playback_mismatches().is_empty());
+    {
+        let snap = SHARED.read().unwrap();
+        assert_eq!(snap.transition_from_pqi, None);
+        assert!(!snap.pending_play_tracks);
+        assert_eq!(snap.resolved_epoch, epoch);
+        assert_eq!(snap.settled_play_epoch, epoch);
+        assert!(snap.is_primary_play_settled_for_epoch(epoch));
+        assert!(snap.pending_expectation.is_none());
+    }
+
+    if let Ok(mut snap) = SHARED.write() {
+        *snap = SharedSnapshot::default();
+    }
+}
+
+#[test]
+fn tlc_finding_2_failed_seamless_prev_next_rollback_restores_cmd_epoch_without_lockout() {
+    let mut snap = SharedSnapshot::default();
+    snap.active = true;
+    snap.status = "Playing".to_string();
+    snap.pqi_id = Some(1001);
+    snap.cmd_epoch = 1;
+    snap.resolved_epoch = 1;
+    snap.settled_play_epoch = 1;
+    snap.title = "Track T1".to_string();
+    assert!(snap.is_playback_settled_for_queue_next());
+
+    let saved = snap.clone();
+
+    // Simulate Prev/Next bumping cmd_epoch=2 before failing StartOrQueuePlayback.
+    snap.cmd_epoch = 2;
+    snap.resolved_epoch = 0;
+    snap.settled_play_epoch = 0;
+    snap.pending_play_tracks = true;
+    snap.transition_from_pqi = Some(1001);
+    snap.title = "Track T2".to_string();
+    assert!(!snap.is_playback_settled_for_queue_next());
+
+    // Rollback must restore cmd_epoch alongside resolved_epoch & settled_play_epoch.
+    snap.restore_from_prev_backup(saved);
+    assert_eq!(snap.cmd_epoch, 1);
+    assert_eq!(snap.resolved_epoch, 1);
+    assert_eq!(snap.settled_play_epoch, 1);
+    assert!(!snap.pending_play_tracks);
+    assert_eq!(snap.transition_from_pqi, None);
+    assert_eq!(snap.title, "Track T1");
+    assert!(
+        snap.is_playback_settled_for_queue_next(),
+        "failed Prev/Next rollback must NOT permanently lock out Play Next"
+    );
+}
+
+#[test]
+fn tlc_finding_3_pre_epoch_rollback_clears_undispatched_user_queue_next_and_preserves_transition_pqi() {
+    let mut snap = SharedSnapshot::default();
+    snap.active = true;
+    snap.status = "Paused".to_string();
+    snap.cmd_epoch = 2;
+    snap.pqi_id = Some(1002);
+    snap.transition_from_pqi = Some(1001);
+    snap.pending_play_tracks = true;
+    let t2 = AgentTrackInput {
+        id: "t2".to_string(),
+        catalog_id: Some("222".to_string()),
+        kind: Some("song".to_string()),
+        name: "Track T2".to_string(),
+        artist_name: "Artist 2".to_string(),
+        album_name: String::new(),
+        duration_sec: 200.0,
+        artwork_url: None,
+        audio_traits: Vec::new(),
+    };
+    let q_track = AgentTrackInput {
+        id: "q1".to_string(),
+        catalog_id: Some("999".to_string()),
+        kind: Some("song".to_string()),
+        name: "Queued Q".to_string(),
+        artist_name: "Artist Q".to_string(),
+        album_name: String::new(),
+        duration_sec: 180.0,
+        artwork_url: None,
+        audio_traits: Vec::new(),
+    };
+    snap.adam_id = Some("222".to_string());
+    snap.queue_tracks = vec![t2.clone(), q_track.clone()];
+
+    // Rolling back BEFORE bumping cmd_epoch=3 strips the undispatched phantom track Q cleanly.
+    let empty_cache: HashMap<String, String> = HashMap::new();
+    let removed = rollback_queue_next_from_shared_snapshot(&mut snap, 2, &[q_track], &empty_cache);
+    assert_eq!(removed, 1);
+    assert_eq!(snap.queue_tracks.len(), 1);
+    assert_eq!(snap.queue_tracks[0].id, "t2");
+
+    // Reloading while a prior transition is still unsettled must preserve transition_from_pqi=Some(1001).
+    snap.transition_from_pqi = snap.transition_from_pqi.or(snap.pqi_id);
+    assert_eq!(snap.transition_from_pqi, Some(1001));
+}

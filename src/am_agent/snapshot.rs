@@ -995,4 +995,41 @@ impl SharedSnapshot {
             actual_pqi: self.pqi_id,
         })
     }
+
+    /// Restores the pre-transition track snapshot after a failed seamless `Prev`/`Next`
+    /// attempt, including `cmd_epoch`, so `is_playback_settled_for_queue_next()` never
+    /// becomes permanently locked out with `1 <= resolved_epoch < cmd_epoch`.
+    pub(in crate::am_agent) fn restore_from_prev_backup(&mut self, saved: SharedSnapshot) {
+        self.active = saved.active;
+        self.status = saved.status;
+        self.adam_id = saved.adam_id;
+        self.requested_track_id = saved.requested_track_id;
+        self.requested_library_item_id = saved.requested_library_item_id;
+        self.pqi_id = saved.pqi_id;
+        self.current_descriptor = saved.current_descriptor;
+        self.title = saved.title;
+        self.artist = saved.artist;
+        self.album = saved.album;
+        self.duration_sec = saved.duration_sec;
+        self.artwork_url = saved.artwork_url;
+        self.audio_quality = saved.audio_quality;
+        self.desired_playing = saved.desired_playing;
+        self.play_btn_shows_pause = saved.play_btn_shows_pause;
+        self.anchor_pos_sec = saved.anchor_pos_sec;
+        self.anchor_instant = saved.anchor_instant;
+        self.track_started_at = saved.track_started_at;
+        self.awaiting_audio_onset = saved.awaiting_audio_onset;
+        self.onset_playing_confirmed_at = saved.onset_playing_confirmed_at;
+        self.scrubber_indeterminate = saved.scrubber_indeterminate;
+        self.can_be_positioned = saved.can_be_positioned;
+        self.audio_onset_watch_epoch = saved.audio_onset_watch_epoch;
+        self.stream_specs = saved.stream_specs;
+        self.cmd_epoch = saved.cmd_epoch;
+        self.resolved_epoch = saved.resolved_epoch.max(saved.cmd_epoch);
+        self.settled_play_epoch = saved.settled_play_epoch;
+        self.cmd_in_flight = false;
+        self.pending_play_tracks = false;
+        self.transition_from_pqi = None;
+        self.pending_expectation = None;
+    }
 }

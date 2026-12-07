@@ -716,9 +716,15 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
 
             if snap.pending_play_tracks {
                 snap.pqi_id = Some(pqi);
-                snap.transition_from_pqi = None;
-                snap.pending_play_tracks = false;
-                snap.resolved_epoch = snap.cmd_epoch.max(1);
+                // Keep `transition_from_pqi` and `pending_play_tracks` armed across intermediate
+                // connecting placeholders ("正在连接…" / DBID=1) so a delayed callback from the
+                // outgoing track cannot bypass the outgoing guard, emit a false mismatch, or
+                // prematurely mark the new epoch settled while `AMPLibraryAgent` is preflighting.
+                if !incoming_is_placeholder {
+                    snap.transition_from_pqi = None;
+                    snap.pending_play_tracks = false;
+                    snap.resolved_epoch = snap.cmd_epoch.max(1);
+                }
                 if let Some(resolved_aid) = settled_np_aid {
                     if let Some(ref cur_aid) = snap.adam_id.clone() {
                         if cur_aid != resolved_aid {
@@ -797,13 +803,15 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
             } else {
                 let pqi_switched = snap.pqi_id.is_some_and(|old| old != pqi);
                 snap.pqi_id = Some(pqi);
-                if snap.transition_from_pqi == Some(pqi) {
+                if !incoming_is_placeholder && snap.transition_from_pqi == Some(pqi) {
                     snap.transition_from_pqi = None;
                     snap.resolved_epoch = snap.cmd_epoch.max(1);
                 }
                 if pqi_switched {
                     just_switched_pqi = true;
-                    snap.transition_from_pqi = None;
+                    if !incoming_is_placeholder {
+                        snap.transition_from_pqi = None;
+                    }
                     clear_optimistic_pause_atomic();
                     snap.optimistic_pause_until = None;
                     snap.post_resume_resync_until = None;
