@@ -1,7 +1,7 @@
 use crate::am_agent::AgentTrackInput;
 use crate::am_api::{
-    cache_local_artwork_bytes, register_artwork_auth_header, EditorialItem, EditorialShelf,
-    EditorialShelfKind,
+    cache_local_artwork_bytes, local_artwork_cache_exists, register_artwork_auth_header,
+    EditorialItem, EditorialShelf, EditorialShelfKind,
 };
 use crate::backends::{LocalNasSource, LocalSourceKind, ResolvedAudioStream};
 use crate::listen_together::md5_hex;
@@ -57,13 +57,14 @@ const SIDECAR_ARTWORK_NAMES: &[&str] = &[
 ];
 
 const SIDECAR_ARTWORK_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
-const DISK_INDEX_VERSION: u32 = 2;
+const DISK_INDEX_VERSION: u32 = 3;
 const LOCAL_COVER_CACHE_VERSION: u32 = 1;
 const LOCAL_COVER_CACHE_MAX_ENTRIES: usize = 4_000;
-const LOCAL_COVER_NEGATIVE_TTL_SECS: u64 = 7 * 24 * 3600;
+const LOCAL_COVER_NEGATIVE_TTL_SECS: u64 = 24 * 3600;
 const LOCAL_COVER_POSITIVE_TTL_SECS: u64 = 180 * 24 * 3600;
+const LOCAL_COVER_TRANSIENT_COOLDOWN_SECS: u64 = 5 * 60;
 const ONLINE_COVER_MATCH_THRESHOLD: f32 = 0.72;
-const ONLINE_COVER_MATCH_NO_ARTIST_THRESHOLD: f32 = 0.80;
+const ONLINE_COVER_MATCH_NO_ARTIST_THRESHOLD: f32 = 0.74;
 const ONLINE_COVER_ALBUM_MATCH_THRESHOLD: f32 = 0.80;
 
 const MAX_LOCAL_SCAN_DEPTH: usize = 16;
@@ -225,7 +226,7 @@ static TRACK_RECORDS_BY_ID: Lazy<RwLock<HashMap<String, TrackRecord>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 static LAST_SNAPSHOT: Lazy<RwLock<Option<CachedSnapshot>>> = Lazy::new(|| RwLock::new(None));
 
-fn is_test_sandbox() -> bool {
+pub(crate) fn is_test_sandbox() -> bool {
     if cfg!(test) {
         return true;
     }
@@ -757,8 +758,8 @@ fn parse_filename_fallback(stem: &str) -> (Option<u32>, Option<String>, String) 
         }
     }
 
-    // Split `Artist - Title` (or `Artist – Title`)
-    for sep in [" - ", " – ", " — "] {
+    // Split `Artist - Title` (or `Artist – Title`, `Artist — Title`, `Artist － Title`)
+    for sep in [" - ", " – ", " — ", " － "] {
         if let Some((left, right)) = work.split_once(sep) {
             let l = left.trim();
             let r = right.trim();
@@ -772,12 +773,147 @@ fn parse_filename_fallback(stem: &str) -> (Option<u32>, Option<String>, String) 
         }
     }
 
+    // Compact `Artist-Title` (no spaces) when CJK is present and not a hyphenated compound/date
+    if work.matches('-').count() == 1 {
+        if let Some((left, right)) = work.split_once('-') {
+            let l = left.trim();
+            let r = right.trim();
+            let l_low = l.to_ascii_lowercase();
+            let r_low = r.to_ascii_lowercase();
+            let is_compound = matches!(
+                (l_low.as_str(), r_low.as_str()),
+                ("hi", "res")
+                    | ("lo", "fi")
+                    | ("k", "pop")
+                    | ("j", "pop")
+                    | ("c", "pop")
+                    | ("r", "b")
+                    | ("ac", "dc")
+                    | ("tv", "size")
+                    | ("off", "vocal")
+                    | ("non", "stop")
+                    | ("x", "mas")
+            ) || (l.bytes().all(|b| b.is_ascii_digit())
+                && r.bytes().all(|b| b.is_ascii_digit()));
+            if !is_compound
+                && !l.is_empty()
+                && !r.is_empty()
+                && (contains_cjk(l) || contains_cjk(r))
+            {
+                return (track_no, Some(l.to_string()), r.to_string());
+            }
+        }
+    }
+
+    // Compact `Artist_Title` (single underscore with CJK so snake_case English files stay intact)
+    if work.matches('_').count() == 1 {
+        if let Some((left, right)) = work.split_once('_') {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty()
+                && !r.is_empty()
+                && !(l.len() <= 3 && l.bytes().all(|b| b.is_ascii_digit()))
+                && (contains_cjk(l) || contains_cjk(r))
+            {
+                return (track_no, Some(l.to_string()), r.to_string());
+            }
+        }
+    }
+
     let title = if work.is_empty() {
         trimmed.to_string()
     } else {
         work.to_string()
     };
     (track_no, None, title)
+}
+
+pub(crate) fn split_artist_title_from_stem(stem: &str) -> (Option<u32>, Option<String>, String) {
+    parse_filename_fallback(stem)
+}
+
+#[inline]
+fn has_cjk_or_kana_or_cjk_punct(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{3000}'..='\u{303F}').contains(&c)
+            || ('\u{FF01}'..='\u{FF60}').contains(&c)
+    })
+}
+
+#[inline]
+fn looks_like_gbk_multibyte(slice: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut gb2312_pairs = 0usize;
+    let mut ext_pairs = 0usize;
+    while i < slice.len() {
+        let b0 = slice[i];
+        if b0 < 0x80 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= slice.len() {
+            return false;
+        }
+        let b1 = slice[i + 1];
+        if (0xA1..=0xFE).contains(&b0) && (0xA1..=0xFE).contains(&b1) {
+            gb2312_pairs += 1;
+            i += 2;
+        } else if (0x81..=0xFE).contains(&b0)
+            && ((0x40..=0x7E).contains(&b1) || (0x80..=0xFE).contains(&b1))
+        {
+            ext_pairs += 1;
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    gb2312_pairs > 0 && gb2312_pairs >= ext_pairs
+}
+
+/// Decodes ID3v2 `enc == 0` text frames:
+/// 1. Pure ASCII fast path.
+/// 2. Strict UTF-8 (handles taggers that write UTF-8 while setting encoding byte `0`).
+/// 3. Strict Win32 GBK/GB18030 (`936` / `54936`, `MB_ERR_INVALID_CHARS`) accepted ONLY when byte
+///    pairs match genuine GB2312/GBK distribution and decode to CJK/Kana/CJK punctuation so
+///    Western Latin-1 (`Café`, `Björk`, `Motörhead`) stays intact!
+/// 4. ISO-8859-1 fallback.
+fn decode_id3_latin1_or_gbk(bytes: &[u8]) -> String {
+    let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    if slice.is_empty() {
+        return String::new();
+    }
+    if slice.iter().all(|&b| b < 0x80) {
+        return String::from_utf8_lossy(slice).into_owned();
+    }
+    if let Ok(utf8) = std::str::from_utf8(slice) {
+        return utf8.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
+        if slice.len() <= (i32::MAX as usize) / 2 && looks_like_gbk_multibyte(slice) {
+            for cp in [936u32, 54936u32] {
+                let needed = unsafe { MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, slice, None) };
+                if needed > 0 {
+                    let mut wide = vec![0u16; needed as usize];
+                    let written = unsafe {
+                        MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, slice, Some(&mut wide))
+                    };
+                    if written > 0 {
+                        wide.truncate(written as usize);
+                        let decoded = String::from_utf16_lossy(&wide);
+                        if has_cjk_or_kana_or_cjk_punct(&decoded) {
+                            return decoded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    slice.iter().map(|&b| b as char).collect()
 }
 
 // --- ID3v2.3 / v2.4 + MP3 Duration ---
@@ -805,11 +941,8 @@ fn deunsynchronize(raw: &[u8]) -> Vec<u8> {
 
 fn decode_id3_text(enc: u8, bytes: &[u8]) -> String {
     match enc {
-        // ISO-8859-1 (Latin-1)
-        0 => {
-            let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
-            slice.iter().map(|&b| b as char).collect()
-        }
+        // ISO-8859-1 (with smart UTF-8 & GBK/GB18030 detection for legacy Chinese MP3 tags)
+        0 => decode_id3_latin1_or_gbk(bytes),
         // UTF-16 with BOM (LE or BE)
         1 => {
             if bytes.len() < 2 {
@@ -2642,10 +2775,7 @@ fn decode_id3_utf16_with_endian(bytes: &[u8], default_be: bool) -> (String, bool
 
 fn decode_id3_text_ex(enc: u8, bytes: &[u8], default_utf16_be: bool) -> (String, bool) {
     match enc {
-        0 => {
-            let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
-            (slice.iter().map(|&b| b as char).collect(), default_utf16_be)
-        }
+        0 => (decode_id3_latin1_or_gbk(bytes), default_utf16_be),
         1 => decode_id3_utf16_with_endian(bytes, default_utf16_be),
         2 => decode_id3_utf16_with_endian(bytes, true),
         _ => {
@@ -3447,8 +3577,15 @@ struct DirImageInventory {
     by_stem: HashMap<String, Vec<DirImageCandidate>>,
     /// Folder-cover candidates matching `SIDECAR_ARTWORK_NAMES`, sorted by priority.
     folder_covers: Vec<DirImageCandidate>,
+    /// All valid image files in this directory (for single-image album folder fallback, e.g. `专辑名.jpg`).
+    all_images: Vec<DirImageCandidate>,
+    /// Lowercased stems of audio files in this directory so per-track stem sidecars (e.g.
+    /// `03 - Track Three.webp` next to `03 - Track Three.mp3`) are never mistaken for folder covers.
+    audio_stems: HashSet<String>,
     /// Lazily resolved folder cover (`Some(Some(url))` / `Some(None)` once checked).
     resolved_folder_cover: Option<Option<String>>,
+    /// Lazily resolved single-image fallback cover.
+    resolved_single_image: Option<Option<String>>,
     /// Lazily resolved stem covers keyed by lowercased stem.
     resolved_stem_covers: HashMap<String, Option<String>>,
 }
@@ -3467,10 +3604,19 @@ impl DirImageInventory {
     }
 
     fn ingest_file(&mut self, path: &Path, file_size: u64) {
+        let ext_lower = path_ext_lower(path);
+        if is_audio_extension(&ext_lower) {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let stem_lower = stem.to_ascii_lowercase();
+                if !stem_lower.is_empty() {
+                    self.audio_stems.insert(stem_lower);
+                }
+            }
+            return;
+        }
         if !(16..=MAX_EMBEDDED_ART_BYTES as u64).contains(&file_size) {
             return;
         }
-        let ext_lower = path_ext_lower(path);
         let Some(ext_rank) = Self::image_ext_rank(&ext_lower) else {
             return;
         };
@@ -3481,6 +3627,14 @@ impl DirImageInventory {
         if let Some(folder_rank) = Self::folder_cover_rank(&file_name_lower) {
             self.folder_covers.push(DirImageCandidate {
                 rank: folder_rank,
+                file_name: file_name_lower.clone(),
+                path: path.to_path_buf(),
+                file_size,
+            });
+        }
+        if self.all_images.len() < 4 {
+            self.all_images.push(DirImageCandidate {
+                rank: ext_rank,
                 file_name: file_name_lower.clone(),
                 path: path.to_path_buf(),
                 file_size,
@@ -3529,8 +3683,17 @@ impl DirImageInventory {
         };
         for entry in rd.flatten() {
             let path = entry.path();
-            // Quick extension filter before inspecting metadata so non-image files do zero extra work
+            // Quick extension filter before inspecting metadata so non-image/non-audio files do zero extra work
             let ext_lower = path_ext_lower(&path);
+            if is_audio_extension(&ext_lower) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let stem_lower = stem.to_ascii_lowercase();
+                    if !stem_lower.is_empty() {
+                        inv.audio_stems.insert(stem_lower);
+                    }
+                }
+                continue;
+            }
             if Self::image_ext_rank(&ext_lower).is_none() {
                 continue;
             }
@@ -3602,6 +3765,45 @@ impl DirImageInventory {
         self.resolved_folder_cover = Some(found.clone());
         found
     }
+
+    fn resolve_single_image_fallback(&mut self, parent_key: &str) -> Option<String> {
+        if let Some(ref cached) = self.resolved_single_image {
+            return cached.clone();
+        }
+        let mut found = None;
+        // Only apply when the folder contains literally ONE image file (e.g. `叶惠美.jpg` / `00.png`)
+        // AND that image is NOT an individual track's stem sidecar (matching an audio file's stem),
+        // so single-track sidecars never hijack sibling album cover inheritance!
+        if self.all_images.len() == 1 {
+            let cand = &self.all_images[0];
+            let cand_stem = cand
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !cand_stem.is_empty() && self.audio_stems.contains(&cand_stem) {
+                self.resolved_single_image = Some(None);
+                return None;
+            }
+            if let Ok(bytes) = fs::read(&cand.path) {
+                if looks_like_image_bytes(&bytes) {
+                    let art_key = format!(
+                        "dir-{}",
+                        &md5_hex(
+                            format!("{parent_key}|{}|{}", cand.file_name, cand.file_size)
+                                .as_bytes()
+                        )[..20]
+                    );
+                    if let Some(url) = cache_local_artwork_bytes(&art_key, &bytes) {
+                        found = Some(url);
+                    }
+                }
+            }
+        }
+        self.resolved_single_image = Some(found.clone());
+        found
+    }
 }
 
 fn get_or_load_dir_inventory<'a>(
@@ -3656,6 +3858,11 @@ fn find_local_artwork_for_path(
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| !s.trim().is_empty());
 
+    let parent_name = parent_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+
     {
         let (parent_key, inv) = get_or_load_dir_inventory(parent_dir, dir_cache);
         if let Some(ref sl) = stem_lower {
@@ -3666,16 +3873,26 @@ fn find_local_artwork_for_path(
         if let Some(dir_url) = inv.resolve_folder_cover(&parent_key) {
             return Some(dir_url);
         }
+        if !is_generic_album_name(parent_name) {
+            if let Some(single_url) = inv.resolve_single_image_fallback(&parent_key) {
+                return Some(single_url);
+            }
+        }
     }
 
-    if parent_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(is_disc_subfolder_name)
-    {
+    if is_disc_subfolder_name(parent_name) {
         if let Some(grand_parent) = parent_dir.parent() {
+            let gp_name = grand_parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
             let (gp_key, gp_inv) = get_or_load_dir_inventory(grand_parent, dir_cache);
-            return gp_inv.resolve_folder_cover(&gp_key);
+            if let Some(dir_url) = gp_inv.resolve_folder_cover(&gp_key) {
+                return Some(dir_url);
+            }
+            if !is_generic_album_name(gp_name) {
+                return gp_inv.resolve_single_image_fallback(&gp_key);
+            }
         }
     }
     None
@@ -3719,11 +3936,17 @@ fn build_local_track_record(
         .unwrap_or_else(|| parent_dir.to_string_lossy().to_string());
     let folder_id = format!("fld-{}", &md5_hex(canonical_path_key(parent_dir).as_bytes())[..16]);
 
-    // Try incremental disk cache first
+    // Try incremental disk cache first (self-healing if cached `local-art://` file was pruned!)
     let cached_hit = disk_index
         .as_deref()
         .and_then(|idx| idx.entries.get(&canon_key))
-        .filter(|e| e.file_size == file_size && e.mtime_secs == mtime_secs)
+        .filter(|e| {
+            e.file_size == file_size
+                && e.mtime_secs == mtime_secs
+                && e.artwork_url
+                    .as_deref()
+                    .is_none_or(local_artwork_cache_exists)
+        })
         .cloned();
 
     let entry = if let Some(mut hit) = cached_hit {
@@ -3791,9 +4014,14 @@ fn build_local_track_record(
 
     register_local_path_and_lyrics(&track_id, path);
 
-    let effective_artwork = entry
-        .artwork_url
-        .or_else(|| lookup_cached_online_cover(&entry.title, &entry.artist, &entry.album));
+    let effective_artwork = entry.artwork_url.or_else(|| {
+        lookup_cached_online_cover_ex(
+            &entry.title,
+            &entry.artist,
+            &entry.album,
+            entry.album_from_tag,
+        )
+    });
 
     let track = AgentTrackInput {
         id: track_id,
@@ -7156,8 +7384,24 @@ static LOCAL_COVER_CACHE: Lazy<Mutex<LocalCoverCacheState>> =
 static LOCAL_COVER_INFLIGHT: Lazy<Mutex<HashSet<String>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
 
+/// In-memory cooldown (`lookup_key -> unix_secs`) for transient network timeouts/rate-limits so
+/// flaky networks NEVER lock tracks into the persisted negative disk cache!
+static LOCAL_COVER_TRANSIENT_COOLDOWN: Lazy<Mutex<HashMap<String, u64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 static LOCAL_COVER_CACHE_LOADED_FAST: AtomicBool = AtomicBool::new(false);
 static LOCAL_COVER_CACHE_HAS_POSITIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn lookup_track_album_from_tag(track_id: &str) -> Option<bool> {
+    let tid = track_id.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    TRACK_RECORDS_BY_ID
+        .read()
+        .ok()
+        .and_then(|g| g.get(tid).map(|r| r.album_from_tag))
+}
 
 #[cfg(test)]
 static TEST_COVER_CACHE_PATH_OVERRIDE: Lazy<Mutex<Option<PathBuf>>> =
@@ -7177,6 +7421,9 @@ pub(crate) fn set_test_cover_cache_path_override(path: Option<PathBuf>) {
             version: LOCAL_COVER_CACHE_VERSION,
             entries: HashMap::new(),
         };
+    }
+    if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
+        cd.clear();
     }
 }
 
@@ -7355,7 +7602,92 @@ fn cover_cache_put_at(key: String, url: Option<String>, source: &str, now_secs: 
     }
 }
 
-fn is_generic_album_name(album: &str) -> bool {
+/// Removes any persisted negative (or positive) cache entry and transient cooldown for a track so
+/// the user can manually force a fresh online cover match.
+pub fn clear_cover_cache_for_track(
+    title: &str,
+    artist: &str,
+    album: &str,
+    track_id: Option<&str>,
+) {
+    let album_from_tag = track_id
+        .and_then(lookup_track_album_from_tag)
+        .unwrap_or(true);
+    let mut keys = Vec::new();
+    if let Some(k) = make_online_cover_lookup_key_ex(title, artist, album, album_from_tag) {
+        keys.push(k);
+    }
+    if let Some(k) = make_online_cover_lookup_key_ex(title, artist, "", false) {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
+        for k in &keys {
+            cd.remove(k);
+        }
+    }
+    let snapshot_to_save = {
+        let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
+            return;
+        };
+        ensure_cover_cache_loaded(&mut state);
+        let mut changed = false;
+        for k in &keys {
+            if state.file.entries.remove(k).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            let has_pos = state.file.entries.values().any(|e| e.url.is_some());
+            LOCAL_COVER_CACHE_HAS_POSITIVE.store(has_pos, Ordering::Release);
+            state
+                .loaded_path
+                .clone()
+                .map(|p| (p, state.file.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((path, file)) = snapshot_to_save {
+        let _ = save_cover_cache_file_to_path(&path, &file);
+    }
+}
+
+/// Clears all negative cover cache entries and transient cooldowns so coverless tracks can be
+/// re-queried immediately (e.g. when the user clicks "重新匹配封面" in Local Music).
+pub fn clear_negative_cover_cache() -> usize {
+    if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
+        cd.clear();
+    }
+    let (removed, snapshot_to_save) = {
+        let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
+            return 0;
+        };
+        ensure_cover_cache_loaded(&mut state);
+        let before = state.file.entries.len();
+        state.file.entries.retain(|_, e| e.url.is_some());
+        let removed = before.saturating_sub(state.file.entries.len());
+        let save = if removed > 0 {
+            state
+                .loaded_path
+                .clone()
+                .map(|p| (p, state.file.clone()))
+        } else {
+            None
+        };
+        (removed, save)
+    };
+    if let Some((path, file)) = snapshot_to_save {
+        let _ = save_cover_cache_file_to_path(&path, &file);
+    }
+    removed
+}
+
+pub(crate) fn is_generic_album_name(album: &str) -> bool {
     let norm = album.trim().to_ascii_lowercase();
     if norm.is_empty() {
         return true;
@@ -7363,9 +7695,11 @@ fn is_generic_album_name(album: &str) -> bool {
     matches!(
         norm.as_str(),
         "未知专辑"
+            | "未知專輯"
             | "unknown album"
             | "unknown"
             | "music"
+            | "my music"
             | "songs"
             | "song"
             | "downloads"
@@ -7378,16 +7712,50 @@ fn is_generic_album_name(album: &str) -> bool {
             | "misc"
             | "other"
             | "default"
+            | "playlists"
+            | "playlist"
+            | "favorites"
+            | "favorite"
+            | "favourites"
+            | "liked"
+            | "flac"
+            | "mp3"
+            | "wav"
+            | "lossless"
+            | "hires"
+            | "hi-res"
+            | "cloudmusic"
+            | "qqmusic"
+            | "qqmusicdownload"
+            | "kwdownload"
+            | "kgmusic"
+            | "new folder"
+            | "新建文件夹"
             | "本地音乐"
+            | "本地音樂"
+            | "我的音乐"
+            | "我的音樂"
+            | "我喜欢的音乐"
+            | "我喜歡的音樂"
+            | "本地下载"
+            | "桌面"
             | "音乐"
+            | "音樂"
             | "歌曲"
             | "下载"
+            | "下載"
+            | "无损"
+            | "無損"
+            | "无损音乐"
+            | "精选"
+            | "合集"
+            | "歌单"
             | "默认"
             | "根目录"
     )
 }
 
-fn is_unknown_artist_name(artist: &str) -> bool {
+pub(crate) fn is_unknown_artist_name(artist: &str) -> bool {
     let norm = artist.trim().to_ascii_lowercase();
     if norm.is_empty() {
         return true;
@@ -7395,6 +7763,7 @@ fn is_unknown_artist_name(artist: &str) -> bool {
     matches!(
         norm.as_str(),
         "未知艺人"
+            | "未知藝人"
             | "未知歌手"
             | "unknown artist"
             | "unknown"
@@ -7404,12 +7773,14 @@ fn is_unknown_artist_name(artist: &str) -> bool {
             | "v.a."
             | "群星"
             | "合辑"
+            | "合輯"
     )
 }
 
 fn normalize_cover_match_token(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+    let simp = crate::lyrics::trad_to_simp(raw);
+    let mut out = String::with_capacity(simp.len());
+    for ch in simp.chars() {
         let mapped = match ch {
             '\u{3000}' => ' ',
             '\u{FF01}'..='\u{FF5E}' => char::from_u32((ch as u32) - 0xFEE0).unwrap_or(ch),
@@ -7598,6 +7969,10 @@ fn clean_cover_query_text(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(crate) fn clean_local_query_text(raw: &str) -> String {
+    clean_cover_query_text(raw)
+}
+
 fn primary_artist_token(artist: &str) -> String {
     let cleaned = artist.trim();
     if is_unknown_artist_name(cleaned) {
@@ -7612,13 +7987,23 @@ fn primary_artist_token(artist: &str) -> String {
 }
 
 /// Computes the deduplication cache key for online cover lookups:
-/// - Tracks with a real (non-generic) album and known artist share key `alb:{album}|{artist}`
+/// - Tracks with a real (non-generic, tag-derived) album and known artist share key `alb:{album}|{artist}`
 ///   so an entire coverless album only makes 1 online lookup instead of N.
-/// - Loose singles / generic folders use `trk:{title}|{artist}`.
+/// - Loose singles / folder-derived album fallbacks (`album_from_tag == false`) use `trk:{title}|{artist}`
+///   so unrelated songs in a custom folder like `华语金曲` NEVER collide onto one album cover!
 /// - Returns `None` for unsearchable/placeholder or non-music (ASMR/white-noise) items.
-fn make_online_cover_lookup_key(title: &str, artist: &str, album: &str) -> Option<String> {
+fn make_online_cover_lookup_key_ex(
+    title: &str,
+    artist: &str,
+    album: &str,
+    album_from_tag: bool,
+) -> Option<String> {
     let clean_title = clean_cover_query_text(title);
-    let clean_album = clean_cover_query_text(album);
+    let clean_album = if album_from_tag {
+        clean_cover_query_text(album)
+    } else {
+        String::new()
+    };
     let clean_artist = primary_artist_token(artist);
 
     if crate::lyrics::is_non_music_bili_audio(&clean_title, &clean_album) {
@@ -7651,6 +8036,11 @@ fn make_online_cover_lookup_key(title: &str, artist: &str, album: &str) -> Optio
     } else {
         Some(format!("alb:{norm_album}|"))
     }
+}
+
+#[cfg(test)]
+fn make_online_cover_lookup_key(title: &str, artist: &str, album: &str) -> Option<String> {
+    make_online_cover_lookup_key_ex(title, artist, album, true)
 }
 
 /// Upscales iTunes / Apple Music artwork thumbnail URLs (`100x100bb.jpg`, `60x60bb-85.jpg`, etc.)
@@ -7896,12 +8286,45 @@ fn contains_cjk(s: &str) -> bool {
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3040}'..='\u{30FF}').contains(&c))
 }
 
+#[derive(Clone, Debug)]
+enum CoverProviderOutcome {
+    Found {
+        url: String,
+        score: f32,
+        source: &'static str,
+    },
+    ConfirmedMiss,
+    TransientError,
+}
+
+fn pick_best_cover_outcome(
+    a: CoverProviderOutcome,
+    b: CoverProviderOutcome,
+) -> (Option<(String, &'static str)>, usize) {
+    let mut confirmed_misses = 0usize;
+    let mut best: Option<(f32, String, &'static str)> = None;
+    for out in [a, b] {
+        match out {
+            CoverProviderOutcome::Found { url, score, source } => {
+                if best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                    best = Some((score, url, source));
+                }
+            }
+            CoverProviderOutcome::ConfirmedMiss => {
+                confirmed_misses += 1;
+            }
+            CoverProviderOutcome::TransientError => {}
+        }
+    }
+    (best.map(|(_, u, s)| (u, s)), confirmed_misses)
+}
+
 async fn search_itunes_online_cover(
     title: &str,
     artist: &str,
     album: &str,
     duration_sec: f64,
-) -> Option<String> {
+) -> CoverProviderOutcome {
     let clean_t = clean_cover_query_text(title);
     let clean_alb = if is_generic_album_name(album) {
         String::new()
@@ -7915,8 +8338,9 @@ async fn search_itunes_online_cover(
     } else {
         "US"
     };
+    let mut had_ok_response = false;
 
-    // 1. Song search (`entity=song&limit=6`)
+    // 1. Song search (`entity=song&limit=8`, crisp 3.5s timeout so slow CN routes never stall!)
     if !clean_t.is_empty() {
         let term = if primary_art.is_empty() {
             clean_t.clone()
@@ -7925,16 +8349,17 @@ async fn search_itunes_online_cover(
         };
         let enc: String = utf8_percent_encode(&term, NON_ALPHANUMERIC).to_string();
         let url = format!(
-            "https://itunes.apple.com/search?term={enc}&entity=song&limit=6&country={country}"
+            "https://itunes.apple.com/search?term={enc}&entity=song&limit=8&country={country}"
         );
         if let Ok(resp) = LOCAL_HTTP
             .get(&url)
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_millis(3500))
             .send()
             .await
         {
             if resp.status().is_success() {
                 if let Ok(json) = resp.json::<Value>().await {
+                    had_ok_response = true;
                     if let Some(arr) = json.get("results").and_then(Value::as_array) {
                         let mut best: Option<(f32, String)> = None;
                         for item in arr {
@@ -7978,8 +8403,12 @@ async fn search_itunes_online_cover(
                                 best = Some((sc, up_art));
                             }
                         }
-                        if let Some((_, best_url)) = best {
-                            return Some(best_url);
+                        if let Some((score, best_url)) = best {
+                            return CoverProviderOutcome::Found {
+                                url: best_url,
+                                score,
+                                source: "itunes",
+                            };
                         }
                     }
                 }
@@ -7987,7 +8416,7 @@ async fn search_itunes_online_cover(
         }
     }
 
-    // 2. Album search fallback (`entity=album&limit=5`) when album + artist are known
+    // 2. Album search fallback (`entity=album&limit=5`) when real album + artist are known
     if !clean_alb.is_empty() && !primary_art.is_empty() {
         let term = format!("{clean_alb} {primary_art}");
         let enc: String = utf8_percent_encode(&term, NON_ALPHANUMERIC).to_string();
@@ -7996,12 +8425,13 @@ async fn search_itunes_online_cover(
         );
         if let Ok(resp) = LOCAL_HTTP
             .get(&url)
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_millis(3500))
             .send()
             .await
         {
             if resp.status().is_success() {
                 if let Ok(json) = resp.json::<Value>().await {
+                    had_ok_response = true;
                     if let Some(arr) = json.get("results").and_then(Value::as_array) {
                         let mut best: Option<(f32, String)> = None;
                         for item in arr {
@@ -8032,8 +8462,12 @@ async fn search_itunes_online_cover(
                                 best = Some((sc, up_art));
                             }
                         }
-                        if let Some((_, best_url)) = best {
-                            return Some(best_url);
+                        if let Some((score, best_url)) = best {
+                            return CoverProviderOutcome::Found {
+                                url: best_url,
+                                score,
+                                source: "itunes",
+                            };
                         }
                     }
                 }
@@ -8041,7 +8475,11 @@ async fn search_itunes_online_cover(
         }
     }
 
-    None
+    if had_ok_response {
+        CoverProviderOutcome::ConfirmedMiss
+    } else {
+        CoverProviderOutcome::TransientError
+    }
 }
 
 async fn search_netease_online_cover(
@@ -8049,10 +8487,10 @@ async fn search_netease_online_cover(
     artist: &str,
     album: &str,
     duration_sec: f64,
-) -> Option<String> {
+) -> CoverProviderOutcome {
     let clean_t = clean_cover_query_text(title);
     if clean_t.is_empty() {
-        return None;
+        return CoverProviderOutcome::ConfirmedMiss;
     }
     let primary_art = primary_artist_token(artist);
     let q = if primary_art.is_empty() {
@@ -8060,9 +8498,10 @@ async fn search_netease_online_cover(
     } else {
         format!("{clean_t} {primary_art}")
     };
-    let songs = crate::netease_api::search_songs_only(&q, 6, None)
-        .await
-        .ok()?;
+    let ne_ck = crate::app_ui::active_netease_cookie();
+    let Ok(songs) = crate::netease_api::search_songs_only(&q, 10, ne_ck.as_deref()).await else {
+        return CoverProviderOutcome::TransientError;
+    };
     let mut best: Option<(f32, String)> = None;
     for tr in songs {
         let Some(raw_art) = tr.artwork_url.as_deref() else {
@@ -8086,7 +8525,14 @@ async fn search_netease_online_cover(
             best = Some((sc, norm_art));
         }
     }
-    best.map(|(_, url)| url)
+    match best {
+        Some((score, url)) => CoverProviderOutcome::Found {
+            url,
+            score,
+            source: "netease",
+        },
+        None => CoverProviderOutcome::ConfirmedMiss,
+    }
 }
 
 async fn search_qq_online_cover(
@@ -8094,32 +8540,65 @@ async fn search_qq_online_cover(
     artist: &str,
     album: &str,
     duration_sec: f64,
-) -> Option<String> {
+) -> CoverProviderOutcome {
     let clean_t = clean_cover_query_text(title);
     if clean_t.is_empty() {
-        return None;
+        return CoverProviderOutcome::ConfirmedMiss;
     }
-    let tr = crate::qq_api::search_best_song_match(&clean_t, artist, duration_sec, None).await?;
-    let raw_art = tr.artwork_url.as_deref()?;
-    let norm_art = normalize_online_cover_url(raw_art, "qq")?;
-    let sc = score_online_cover_candidate(
-        &clean_t,
-        artist,
-        album,
-        duration_sec,
-        &tr.name,
-        &tr.artist_name,
-        &tr.album_name,
-        tr.duration_sec,
-        &norm_art,
-    );
-    (sc > 0.0).then_some(norm_art)
+    let primary_art = primary_artist_token(artist);
+    let q = if primary_art.is_empty() {
+        clean_t.clone()
+    } else {
+        format!("{clean_t} {primary_art}")
+    };
+    let qq_ck = crate::app_ui::active_qq_cookie();
+    let Ok(candidates) =
+        crate::qq_api::search_song_candidates_for_match(&q, 8, qq_ck.as_deref()).await
+    else {
+        return CoverProviderOutcome::TransientError;
+    };
+    let mut best: Option<(f32, String)> = None;
+    for tr in candidates {
+        let Some(raw_art) = tr.artwork_url.as_deref() else {
+            continue;
+        };
+        let Some(norm_art) = normalize_online_cover_url(raw_art, "qq") else {
+            continue;
+        };
+        let sc = score_online_cover_candidate(
+            &clean_t,
+            artist,
+            album,
+            duration_sec,
+            &tr.name,
+            &tr.artist_name,
+            &tr.album_name,
+            tr.duration_sec,
+            &norm_art,
+        );
+        if sc > 0.0 && best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+            best = Some((sc, norm_art));
+        }
+    }
+    match best {
+        Some((score, url)) => CoverProviderOutcome::Found {
+            url,
+            score,
+            source: "qq",
+        },
+        None => CoverProviderOutcome::ConfirmedMiss,
+    }
 }
 
 /// Synchronously looks up an already-matched online cover URL in the persistent local cover cache
 /// (`%APPDATA%/AM-Light/local_cover_cache.json`). Performs zero network I/O and O(1) fast-path
 /// short-circuits when the cache holds no positive entries.
-pub fn lookup_cached_online_cover(title: &str, artist: &str, album: &str) -> Option<String> {
+pub fn lookup_cached_online_cover_ex(
+    title: &str,
+    artist: &str,
+    album: &str,
+    album_from_tag: bool,
+) -> Option<String> {
     if !LOCAL_COVER_CACHE_LOADED_FAST.load(Ordering::Acquire) {
         if let Ok(mut state) = LOCAL_COVER_CACHE.lock() {
             ensure_cover_cache_loaded(&mut state);
@@ -8128,11 +8607,15 @@ pub fn lookup_cached_online_cover(title: &str, artist: &str, album: &str) -> Opt
     if !LOCAL_COVER_CACHE_HAS_POSITIVE.load(Ordering::Acquire) {
         return None;
     }
-    let key = make_online_cover_lookup_key(title, artist, album)?;
+    let key = make_online_cover_lookup_key_ex(title, artist, album, album_from_tag)?;
     match cover_cache_get_at(&key, unix_now_secs()) {
         CoverCacheLookup::Hit(url) => Some(url),
         CoverCacheLookup::NegativeFresh | CoverCacheLookup::Miss => None,
     }
+}
+
+pub fn lookup_cached_online_cover(title: &str, artist: &str, album: &str) -> Option<String> {
+    lookup_cached_online_cover_ex(title, artist, album, true)
 }
 
 /// Applies matched `(track_id -> artwork_url)` entries onto a [`LocalHomeBundle`] in place
@@ -8269,10 +8752,11 @@ fn update_runtime_caches_with_matched_covers(
                 continue;
             }
             let found = matched_by_track_id.get(id).cloned().or_else(|| {
-                make_online_cover_lookup_key(
+                make_online_cover_lookup_key_ex(
                     &rec.track.name,
                     &rec.track.artist_name,
                     &rec.track.album_name,
+                    rec.album_from_tag,
                 )
                 .and_then(|k| matched_by_lookup_key.get(&k).cloned())
             });
@@ -8358,12 +8842,23 @@ async fn resolve_online_cover_for_key(
     artist: &str,
     album: &str,
     duration_sec: f64,
+    force_refresh: bool,
 ) -> Option<String> {
     let now = unix_now_secs();
-    match cover_cache_get_at(lookup_key, now) {
-        CoverCacheLookup::Hit(url) => return Some(url),
-        CoverCacheLookup::NegativeFresh => return None,
-        CoverCacheLookup::Miss => {}
+    if !force_refresh {
+        match cover_cache_get_at(lookup_key, now) {
+            CoverCacheLookup::Hit(url) => return Some(url),
+            CoverCacheLookup::NegativeFresh => return None,
+            CoverCacheLookup::Miss => {}
+        }
+        if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
+            if let Some(&ts) = cd.get(lookup_key) {
+                if now.saturating_sub(ts) < LOCAL_COVER_TRANSIENT_COOLDOWN_SECS {
+                    return None;
+                }
+                cd.remove(lookup_key);
+            }
+        }
     }
 
     // In-flight dedup guard so concurrent callers don't double-query the same album/track
@@ -8386,37 +8881,79 @@ async fn resolve_online_cover_for_key(
     }
     let _guard = InflightGuard(lookup_key.to_string());
 
-    // Multi-source fallback: iTunes (fast, high-res) -> NetEase -> QQ Music
-    let matched = if let Some(url) =
-        search_itunes_online_cover(title, artist, album, duration_sec).await
-    {
-        Some((url, "itunes"))
-    } else if let Some(url) =
-        search_netease_online_cover(title, artist, album, duration_sec).await
-    {
-        Some((url, "netease"))
-    } else if let Some(url) = search_qq_online_cover(title, artist, album, duration_sec).await {
-        Some((url, "qq"))
+    // Language-aware concurrent multi-source search:
+    // - CJK tracks: concurrent NetEase(10) + QQ(8) first -> iTunes(3.5s) fallback (avoids 12s CN iTunes stalls!)
+    // - Non-CJK tracks: concurrent iTunes(3.5s) + NetEase(10) first -> QQ(8) fallback
+    let is_cjk = contains_cjk(title) || contains_cjk(artist) || contains_cjk(album);
+    let mut confirmed_misses = 0usize;
+    let matched: Option<(String, &'static str)> = if is_cjk {
+        let (ne_out, qq_out) = tokio::join!(
+            search_netease_online_cover(title, artist, album, duration_sec),
+            search_qq_online_cover(title, artist, album, duration_sec),
+        );
+        let (best, misses) = pick_best_cover_outcome(ne_out, qq_out);
+        confirmed_misses += misses;
+        if best.is_some() {
+            best
+        } else {
+            match search_itunes_online_cover(title, artist, album, duration_sec).await {
+                CoverProviderOutcome::Found { url, source, .. } => Some((url, source)),
+                CoverProviderOutcome::ConfirmedMiss => {
+                    confirmed_misses += 1;
+                    None
+                }
+                CoverProviderOutcome::TransientError => None,
+            }
+        }
     } else {
-        None
+        let (it_out, ne_out) = tokio::join!(
+            search_itunes_online_cover(title, artist, album, duration_sec),
+            search_netease_online_cover(title, artist, album, duration_sec),
+        );
+        let (best, misses) = pick_best_cover_outcome(it_out, ne_out);
+        confirmed_misses += misses;
+        if best.is_some() {
+            best
+        } else {
+            match search_qq_online_cover(title, artist, album, duration_sec).await {
+                CoverProviderOutcome::Found { url, source, .. } => Some((url, source)),
+                CoverProviderOutcome::ConfirmedMiss => {
+                    confirmed_misses += 1;
+                    None
+                }
+                CoverProviderOutcome::TransientError => None,
+            }
+        }
     };
 
     let finish_ts = unix_now_secs();
     match matched {
         Some((url, source)) => {
+            if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
+                cd.remove(lookup_key);
+            }
             cover_cache_put_at(lookup_key.to_string(), Some(url.clone()), source, finish_ts);
             Some(url)
         }
         None => {
-            cover_cache_put_at(lookup_key.to_string(), None, "", finish_ts);
+            if confirmed_misses >= 2 {
+                // At least 2 providers returned clean 200 OK responses with zero qualifying matches
+                cover_cache_put_at(lookup_key.to_string(), None, "", finish_ts);
+            } else if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
+                // Transient network/timeout/rate-limit: short in-memory cooldown ONLY (never 24h disk lock!)
+                if cd.len() >= 2048 {
+                    cd.clear();
+                }
+                cd.insert(lookup_key.to_string(), finish_ts);
+            }
             None
         }
     }
 }
 
 /// Automatically matches an online cover URL for a single coverless local track using strict
-/// title/artist/album scoring (iTunes -> NetEase -> QQ Music), persists both positive and
-/// TTL-bounded negative hits to `%APPDATA%/AM-Light/local_cover_cache.json`, and updates the
+/// title/artist/album scoring (language-aware concurrent NetEase / QQ / iTunes), persists positive
+/// and confirmed-miss entries to `%APPDATA%/AM-Light/local_cover_cache.json`, and updates the
 /// in-memory snapshot & sibling tracks so UI views see the cover immediately.
 pub async fn match_online_cover_for_local_track(
     track_id: &str,
@@ -8425,8 +8962,40 @@ pub async fn match_online_cover_for_local_track(
     album: &str,
     duration_sec: f64,
 ) -> Option<String> {
-    let lookup_key = make_online_cover_lookup_key(title, artist, album)?;
-    let url = resolve_online_cover_for_key(&lookup_key, title, artist, album, duration_sec).await?;
+    match_online_cover_for_local_track_ex(track_id, title, artist, album, duration_sec, false).await
+}
+
+pub async fn force_rematch_online_cover_for_local_track(
+    track_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<String> {
+    clear_cover_cache_for_track(title, artist, album, Some(track_id));
+    match_online_cover_for_local_track_ex(track_id, title, artist, album, duration_sec, true).await
+}
+
+async fn match_online_cover_for_local_track_ex(
+    track_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+    force_refresh: bool,
+) -> Option<String> {
+    let album_from_tag = lookup_track_album_from_tag(track_id).unwrap_or(true);
+    let eff_album = if album_from_tag { album } else { "" };
+    let lookup_key = make_online_cover_lookup_key_ex(title, artist, eff_album, album_from_tag)?;
+    let url = resolve_online_cover_for_key(
+        &lookup_key,
+        title,
+        artist,
+        eff_album,
+        duration_sec,
+        force_refresh,
+    )
+    .await?;
 
     let mut by_id = HashMap::new();
     if !track_id.trim().is_empty() {
@@ -8438,15 +9007,18 @@ pub async fn match_online_cover_for_local_track(
     Some(url)
 }
 
-/// Batch background online cover matcher for coverless local tracks (intended to be spawned
-/// asynchronously after local library scan). Deduplicates by `(album, artist)` or `(title, artist)`
-/// so a whole coverless album performs only 1 lookup, caps live network lookups to `max_lookups`
-/// (cached hits apply to all tracks for free), runs with bounded concurrency (3), updates the
-/// runtime snapshot, and returns `HashMap<track_id, artwork_url>`.
-pub async fn match_online_covers_for_tracks(
+/// Progressive batch online cover matcher for coverless local tracks.
+/// Deduplicates by `(album, artist)` ONLY when `album_from_tag` is true (never collapses loose folder
+/// tracks onto one key), invokes `on_batch` immediately for cached hits and after every chunk of 6
+/// concurrent lookups so UI cards populate smoothly in real time.
+pub async fn match_online_covers_for_tracks_streaming<F>(
     tracks: &[AgentTrackInput],
     max_lookups: usize,
-) -> HashMap<String, String> {
+    mut on_batch: F,
+) -> HashMap<String, String>
+where
+    F: FnMut(HashMap<String, String>) + Send,
+{
     let mut matched_by_track_id: HashMap<String, String> = HashMap::new();
     let mut matched_by_lookup_key: HashMap<String, String> = HashMap::new();
 
@@ -8459,7 +9031,14 @@ pub async fn match_online_covers_for_tracks(
         if tr.artwork_url.is_some() {
             continue;
         }
-        let Some(key) = make_online_cover_lookup_key(&tr.name, &tr.artist_name, &tr.album_name)
+        let album_from_tag = lookup_track_album_from_tag(&tr.id).unwrap_or(true);
+        let eff_album = if album_from_tag {
+            tr.album_name.as_str()
+        } else {
+            ""
+        };
+        let Some(key) =
+            make_online_cover_lookup_key_ex(&tr.name, &tr.artist_name, eff_album, album_from_tag)
         else {
             continue;
         };
@@ -8473,15 +9052,20 @@ pub async fn match_online_covers_for_tracks(
                 matched_by_lookup_key.insert(key, url);
             }
             CoverCacheLookup::NegativeFresh => {
-                // Skip negative-cached keys without burning network budget
+                // Skip confirmed-miss keys without burning network budget
             }
             CoverCacheLookup::Miss => {
-                if pending_jobs.len() < max_lookups {
+                let in_cooldown = LOCAL_COVER_TRANSIENT_COOLDOWN
+                    .lock()
+                    .ok()
+                    .and_then(|cd| cd.get(&key).copied())
+                    .is_some_and(|ts| now.saturating_sub(ts) < LOCAL_COVER_TRANSIENT_COOLDOWN_SECS);
+                if !in_cooldown && pending_jobs.len() < max_lookups {
                     pending_jobs.push((
                         key,
                         tr.name.clone(),
                         tr.artist_name.clone(),
-                        tr.album_name.clone(),
+                        eff_album.to_string(),
                         tr.duration_sec,
                     ));
                 }
@@ -8490,16 +9074,24 @@ pub async fn match_online_covers_for_tracks(
     }
 
     // Apply already-cached positive hits to all matching track IDs immediately
-    for (key, url) in &matched_by_lookup_key {
-        if let Some(ids) = grouped_ids.get(key) {
-            for id in ids {
-                matched_by_track_id.insert(id.clone(), url.clone());
+    if !matched_by_lookup_key.is_empty() {
+        let mut cached_batch = HashMap::new();
+        for (key, url) in &matched_by_lookup_key {
+            if let Some(ids) = grouped_ids.get(key) {
+                for id in ids {
+                    matched_by_track_id.insert(id.clone(), url.clone());
+                    cached_batch.insert(id.clone(), url.clone());
+                }
             }
+        }
+        if !cached_batch.is_empty() {
+            update_runtime_caches_with_matched_covers(&cached_batch, &matched_by_lookup_key);
+            on_batch(cached_batch);
         }
     }
 
-    // Execute live lookups in bounded batches of 3 (respectful concurrency, no API hammering)
-    for chunk in pending_jobs.chunks(3) {
+    // Execute live lookups in bounded batches of 4, streaming each completed batch straight to UI!
+    for chunk in pending_jobs.chunks(4) {
         let mut handles = Vec::with_capacity(chunk.len());
         for (key, title, artist, album, dur) in chunk {
             let k = key.clone();
@@ -8508,11 +9100,10 @@ pub async fn match_online_covers_for_tracks(
             let alb = album.clone();
             let d = *dur;
             handles.push(async move {
-                let res = resolve_online_cover_for_key(&k, &t, &a, &alb, d).await;
+                let res = resolve_online_cover_for_key(&k, &t, &a, &alb, d, false).await;
                 (k, res)
             });
         }
-        // Poll up to 3 futures concurrently using tokio::join! / JoinSet-free simple match
         let results: Vec<(String, Option<String>)> = match handles.len() {
             1 => {
                 let mut it = handles.into_iter();
@@ -8529,22 +9120,46 @@ pub async fn match_online_covers_for_tracks(
                     tokio::join!(it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
                 vec![r0, r1, r2]
             }
+            4 => {
+                let mut it = handles.into_iter();
+                let (r0, r1, r2, r3) = tokio::join!(
+                    it.next().unwrap(),
+                    it.next().unwrap(),
+                    it.next().unwrap(),
+                    it.next().unwrap()
+                );
+                vec![r0, r1, r2, r3]
+            }
             _ => Vec::new(),
         };
+        let mut batch_by_id = HashMap::new();
+        let mut batch_by_key = HashMap::new();
         for (key, url_opt) in results {
             if let Some(url) = url_opt {
                 if let Some(ids) = grouped_ids.get(&key) {
                     for id in ids {
                         matched_by_track_id.insert(id.clone(), url.clone());
+                        batch_by_id.insert(id.clone(), url.clone());
                     }
                 }
-                matched_by_lookup_key.insert(key, url);
+                matched_by_lookup_key.insert(key.clone(), url.clone());
+                batch_by_key.insert(key, url);
             }
+        }
+        if !batch_by_id.is_empty() {
+            update_runtime_caches_with_matched_covers(&batch_by_id, &batch_by_key);
+            on_batch(batch_by_id);
         }
     }
 
-    update_runtime_caches_with_matched_covers(&matched_by_track_id, &matched_by_lookup_key);
     matched_by_track_id
+}
+
+pub async fn match_online_covers_for_tracks(
+    tracks: &[AgentTrackInput],
+    max_lookups: usize,
+) -> HashMap<String, String> {
+    match_online_covers_for_tracks_streaming(tracks, max_lookups, |_| {}).await
 }
 
 #[cfg(test)]
@@ -10257,6 +10872,188 @@ mod tests {
         // Both `CD1` and `MultiDiscAlbum` are now cached in `dir_cache` (exact 2 entries, zero extra read_dir!)
         assert_eq!(dir_cache.len(), 2);
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_id3_gbk_vs_latin1_and_compact_filename_parsing() {
+        // 1. GBK-encoded Chinese in ID3v2 enc=0 decodes cleanly to UTF-8 ("周杰伦 - 晴天")
+        let gbk_bytes: &[u8] = &[
+            0xD6, 0xDC, 0xBD, 0xDC, 0xC2, 0xD7, b' ', b'-', b' ', 0xC7, 0xE7, 0xCC, 0xEC,
+        ];
+        assert_eq!(decode_id3_latin1_or_gbk(gbk_bytes), "周杰伦 - 晴天");
+        // Western European ISO-8859-1 stays preserved without garbling
+        let cafe_latin1 = [b'C', b'a', b'f', 0xE9];
+        assert_eq!(decode_id3_latin1_or_gbk(&cafe_latin1), "Café");
+        let bjork_latin1 = [b'B', b'j', 0xF6, b'r', b'k'];
+        assert_eq!(decode_id3_latin1_or_gbk(&bjork_latin1), "Björk");
+
+        // 2. Compact `Artist-Title` / `Artist_Title` splits cleanly without breaking hyphenated words
+        let (tr1, ar1, ti1) = split_artist_title_from_stem("周杰伦-晴天");
+        assert_eq!(tr1, None);
+        assert_eq!(ar1.as_deref(), Some("周杰伦"));
+        assert_eq!(ti1, "晴天");
+
+        let (tr2, ar2, ti2) = split_artist_title_from_stem("03. 周杰伦_七里香");
+        assert_eq!(tr2, Some(3));
+        assert_eq!(ar2.as_deref(), Some("周杰伦"));
+        assert_eq!(ti2, "七里香");
+
+        // Hyphenated song titles / numeric dates / Hi-Res must NOT be split as artist-title
+        let (_, ar3, ti3) = split_artist_title_from_stem("Anti-Hero");
+        assert_eq!(ar3, None);
+        assert_eq!(ti3, "Anti-Hero");
+
+        let (_, ar4, ti4) = split_artist_title_from_stem("2024-01-01 Live");
+        assert_eq!(ar4, None);
+        assert!(ti4.contains("2024-01-01"));
+    }
+
+    #[test]
+    fn test_single_image_folder_cover_fallback_and_generic_dir_rejection() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_single_img_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(11)
+        ));
+        let album_dir = tmp_dir.join("叶惠美");
+        let generic_dir = tmp_dir.join("Downloads");
+        fs::create_dir_all(&album_dir).expect("create album dir");
+        fs::create_dir_all(&generic_dir).expect("create generic dir");
+
+        let mut valid_png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        valid_png.extend_from_slice(b"SINGLE_IMG_PNG!!");
+
+        // Non-generic album folder with a single custom-named image (`叶惠美.png`) -> accepted!
+        let track_album = album_dir.join("01 - 晴天.wav");
+        fs::write(&track_album, build_test_wav(44_100, 2, 16, 1)).expect("write album wav");
+        fs::write(album_dir.join("叶惠美.png"), &valid_png).expect("write single cover");
+
+        // Generic folder (`Downloads`) with an unrelated single image -> MUST be rejected!
+        let track_dl = generic_dir.join("random_song.wav");
+        fs::write(&track_dl, build_test_wav(44_100, 2, 16, 1)).expect("write dl wav");
+        fs::write(generic_dir.join("screenshot.png"), &valid_png).expect("write screenshot");
+
+        let mut dir_cache = HashMap::new();
+        let art_album = find_local_artwork_for_path(&track_album, None, &mut dir_cache)
+            .expect("single image in dedicated album dir must be adopted");
+        assert!(art_album.starts_with("local-art://dir-"));
+
+        let art_dl = find_local_artwork_for_path(&track_dl, None, &mut dir_cache);
+        assert!(
+            art_dl.is_none(),
+            "single arbitrary image inside generic Downloads folder must not be adopted"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_online_cover_key_isolation_trad_simp_scoring_and_cache_clearing() {
+        // 1. `album_from_tag == false` uses `trk:` key so unrelated songs in the same folder never collide
+        let k1 = make_online_cover_lookup_key_ex("晴天", "周杰伦", "我的音乐", false).unwrap();
+        let k2 = make_online_cover_lookup_key_ex("七里香", "周杰伦", "我的音乐", false).unwrap();
+        assert!(k1.starts_with("trk:"));
+        assert!(k2.starts_with("trk:"));
+        assert_ne!(k1, k2);
+
+        let k_tag = make_online_cover_lookup_key_ex("晴天", "周杰伦", "叶惠美", true).unwrap();
+        assert!(k_tag.starts_with("alb:"));
+
+        // 2. Trad/Simp scoring + unknown artist relaxed threshold (>= 0.74)
+        let good_url = "https://p2.music.126.net/test_cover_600.jpg";
+        let score_ts = score_online_cover_candidate(
+            "晴天",
+            "周杰倫",
+            "葉惠美",
+            269.0,
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            good_url,
+        );
+        assert!(
+            score_ts >= ONLINE_COVER_MATCH_THRESHOLD,
+            "Trad/Simp match must exceed threshold, got {score_ts}"
+        );
+
+        let score_no_artist = score_online_cover_candidate(
+            "晴天",
+            "未知艺人",
+            "未知专辑",
+            269.0,
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            good_url,
+        );
+        assert!(
+            score_no_artist >= ONLINE_COVER_MATCH_NO_ARTIST_THRESHOLD,
+            "exact title + exact duration with 未知艺人 must exceed 0.74 threshold, got {score_no_artist}"
+        );
+
+        // 3. Clearing negative cache vs clearing single track cache in isolated temp file
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_cov_clear_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(13)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let cache_path = tmp_dir.join("local_cover_cache.json");
+        set_test_cover_cache_path_override(Some(cache_path.clone()));
+
+        let mut file = LocalCoverCacheFile {
+            version: LOCAL_COVER_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+        let now = unix_now_secs();
+        let key_pos = make_online_cover_lookup_key_ex("稻香", "周杰伦", "魔杰座", true).unwrap();
+        let key_neg = make_online_cover_lookup_key_ex("测试未命中", "歌手甲", "专辑乙", true).unwrap();
+        file.entries.insert(
+            key_pos.clone(),
+            LocalCoverCacheEntry {
+                url: Some(good_url.to_string()),
+                source: "netease".to_string(),
+                updated_at: now,
+                last_used_at: now,
+            },
+        );
+        file.entries.insert(
+            key_neg.clone(),
+            LocalCoverCacheEntry {
+                url: None,
+                source: String::new(),
+                updated_at: now,
+                last_used_at: now,
+            },
+        );
+        save_cover_cache_file_to_path(&cache_path, &file).expect("save cache");
+        if let Ok(mut st) = LOCAL_COVER_CACHE.lock() {
+            st.loaded_path = None;
+            st.file = LocalCoverCacheFile::default();
+        }
+
+        let removed_neg = clear_negative_cover_cache();
+        assert_eq!(removed_neg, 1);
+        let reloaded = load_cover_cache_file_from_path(&cache_path);
+        assert!(reloaded.entries.contains_key(&key_pos));
+        assert!(!reloaded.entries.contains_key(&key_neg));
+
+        clear_cover_cache_for_track("稻香", "周杰伦", "魔杰座", None);
+        let reloaded2 = load_cover_cache_file_from_path(&cache_path);
+        assert!(!reloaded2.entries.contains_key(&key_pos));
+
+        set_test_cover_cache_path_override(None);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

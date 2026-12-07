@@ -611,11 +611,16 @@ mod tests {
             "hovered inactive line must unblur smoothly"
         );
 
-        // Source cycling roundtrip
+        // Source cycling roundtrip (Auto -> AppleMusic -> AmllDb -> NetEase -> QQMusic -> Lrclib -> Auto)
         let mut pref = LyricsSourcePref::Auto;
-        for _ in 0..5 {
+        let mut saw_qq = false;
+        for _ in 0..6 {
             pref = pref.next();
+            if pref == LyricsSourcePref::QQMusic {
+                saw_qq = true;
+            }
         }
+        assert!(saw_qq, "LyricsSourcePref cycle must include QQMusic");
         assert_eq!(pref, LyricsSourcePref::Auto);
 
         // 5. Regression: SilkAurora envelope math at i=0..=144 (`u = 1.0`) must never produce NaN!

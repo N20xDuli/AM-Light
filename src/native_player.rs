@@ -144,6 +144,7 @@ struct PlayerShared {
     volume: f64,
     position_sec: f64,
     duration_sec: f64,
+    timeline_epoch: i64,
     audio_quality: Option<String>,
     stream_specs: Option<StreamAudioSpecs>,
     pending_seek_sec: Option<f64>,
@@ -176,6 +177,7 @@ impl Default for PlayerShared {
             volume: 0.85,
             position_sec: 0.0,
             duration_sec: 0.0,
+            timeline_epoch: 1,
             audio_quality: None,
             stream_specs: None,
             pending_seek_sec: None,
@@ -324,7 +326,7 @@ fn snapshot_locked(g: &PlayerShared) -> SmtcState {
         } else {
             Some(snap_now)
         },
-        timeline_updated_univ: 0,
+        timeline_updated_univ: g.timeline_epoch,
         position_is_calibrated: clock_calibrated,
     }
 }
@@ -563,6 +565,40 @@ fn wake_ui() {
 
 static REPEAT_MODE_ATOMIC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SHUFFLE_ENABLED_ATOMIC: AtomicBool = AtomicBool::new(false);
+static SEEK_DISPATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static SEEK_SETTLED_SEQ: AtomicU64 = AtomicU64::new(0);
+static SEEK_SETTLED_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Called synchronously by the UI right before dispatching an async `"seek"` command so
+/// `app_ui` can wait for the exact worker-settled post-seek audio onset without racing
+/// against already-in-flight pre-seek playback snapshots.
+pub fn notify_seek_dispatched() -> u64 {
+    SEEK_DISPATCH_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Returns `Some(timeline_epoch)` once `wait_seq` has completed post-seek sample alignment and
+/// audible onset (or paused settle). Callers check `st.timeline_updated_univ >= settled_epoch`
+/// so stale in-flight pre-seek channel messages can never falsely release the seek lock.
+pub fn settled_seek_epoch_for(wait_seq: u64) -> Option<i64> {
+    if wait_seq == 0 {
+        return None;
+    }
+    if SEEK_SETTLED_SEQ.load(Ordering::Acquire) >= wait_seq {
+        let ep = SEEK_SETTLED_EPOCH.load(Ordering::Acquire);
+        if ep > 0 {
+            return Some(ep);
+        }
+    }
+    None
+}
+
+#[inline]
+fn mark_seek_settled_with_epoch(seq: u64, epoch: i64) {
+    if seq > 0 && epoch > 0 {
+        SEEK_SETTLED_EPOCH.fetch_max(epoch, Ordering::AcqRel);
+        SEEK_SETTLED_SEQ.fetch_max(seq, Ordering::Release);
+    }
+}
 
 pub fn set_repeat(repeat: bool) {
     set_repeat_mode(if repeat {
@@ -972,6 +1008,243 @@ fn subtract_discarded_padding_from_played_frames(
     step_src_per_out: f64,
 ) -> f64 {
     (played_src_frames - (discarded_padding_out_frames as f64) * step_src_per_out).max(0.0)
+}
+
+/// High-precision 48-tap Kaiser-windowed (`beta = 10.5`) polyphase windowed-sinc stereo resampler.
+/// Provides > 100 dB stopband image suppression across 24–96 kHz when upsampling 44.1/48 kHz streams
+/// (e.g. NetEase / QQ Music 128–320 kbps) to 96/192 kHz WASAPI shared-mode mixers, eliminating the
+/// ultrasonic mirror replicas at `k * Fs ± f` (32 kHz / 64 kHz / 76.5 kHz) produced by linear
+/// interpolation, while bypassing 1:1 bit-identically whenever `src_sr == out_sr`.
+const SINC_TAPS: usize = 48;
+const SINC_HALF: usize = SINC_TAPS / 2;
+const SINC_PHASES: usize = 256;
+const SINC_KAISER_BETA: f64 = 10.5;
+
+#[inline]
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let half_x = 0.5 * x;
+    for k in 1..=25 {
+        let ratio = half_x / (k as f64);
+        term *= ratio * ratio;
+        sum += term;
+        if term < 1e-16 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+pub(crate) struct PolyphaseSincResampler {
+    src_sr: u32,
+    out_sr: u32,
+    step: f64,
+    phase: f64,
+    bypass: bool,
+    ring: [[f32; 2]; SINC_TAPS],
+    ring_pos: usize,
+    primed_frames: usize,
+    table: Vec<f32>, // (SINC_PHASES + 1) * SINC_TAPS
+}
+
+impl PolyphaseSincResampler {
+    pub(crate) fn new(src_sr: u32, out_sr: u32) -> Self {
+        let s_sr = src_sr.max(8000);
+        let o_sr = out_sr.max(8000);
+        let bypass = s_sr == o_sr;
+        let step = (s_sr as f64) / (o_sr as f64);
+        let table = if bypass {
+            Vec::new()
+        } else {
+            Self::build_table(s_sr, o_sr)
+        };
+        Self {
+            src_sr: s_sr,
+            out_sr: o_sr,
+            step,
+            phase: 0.0,
+            bypass,
+            ring: [[0.0; 2]; SINC_TAPS],
+            ring_pos: 0,
+            primed_frames: 0,
+            table,
+        }
+    }
+
+    fn build_table(src_sr: u32, out_sr: u32) -> Vec<f32> {
+        let fc = ((out_sr as f64) / (src_sr as f64)).min(1.0) * 0.92;
+        let half_span = (SINC_TAPS as f64) * 0.5;
+        let i0_beta = bessel_i0(SINC_KAISER_BETA);
+        let center_base = (SINC_HALF - 1) as f64;
+        let mut table = vec![0.0f32; (SINC_PHASES + 1) * SINC_TAPS];
+
+        for p in 0..=SINC_PHASES {
+            let frac = (p as f64) / (SINC_PHASES as f64);
+            let center = center_base + frac;
+            let row = &mut table[p * SINC_TAPS..(p + 1) * SINC_TAPS];
+            let mut sum = 0.0f64;
+            for (k, slot) in row.iter_mut().enumerate() {
+                let x = (k as f64) - center;
+                let norm = x / half_span;
+                let w = if norm.abs() >= 1.0 {
+                    0.0
+                } else {
+                    bessel_i0(SINC_KAISER_BETA * (1.0 - norm * norm).max(0.0).sqrt()) / i0_beta
+                };
+                let sinc = if x.abs() < 1e-12 {
+                    fc
+                } else {
+                    let arg = std::f64::consts::PI * fc * x;
+                    arg.sin() / (std::f64::consts::PI * x)
+                };
+                let coeff = sinc * w;
+                *slot = coeff as f32;
+                sum += coeff;
+            }
+            if sum.abs() > 1e-12 {
+                let inv = (1.0 / sum) as f32;
+                for slot in row.iter_mut() {
+                    *slot *= inv;
+                }
+            }
+        }
+        table
+    }
+
+    pub(crate) fn reconfigure(&mut self, src_sr: u32, out_sr: u32) {
+        let s_sr = src_sr.max(8000);
+        let o_sr = out_sr.max(8000);
+        if self.src_sr == s_sr && self.out_sr == o_sr {
+            return;
+        }
+        *self = Self::new(s_sr, o_sr);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.phase = 0.0;
+        self.ring = [[0.0; 2]; SINC_TAPS];
+        self.ring_pos = 0;
+        self.primed_frames = 0;
+    }
+
+    #[inline]
+    fn push_ring(&mut self, lr: [f32; 2]) {
+        self.ring[self.ring_pos] = lr;
+        self.ring_pos += 1;
+        if self.ring_pos == SINC_TAPS {
+            self.ring_pos = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn next_output(
+        &mut self,
+        pcm_stereo: &mut VecDeque<[f32; 2]>,
+        played_src_frames: &mut f64,
+    ) -> [f32; 2] {
+        if self.bypass {
+            return if let Some(lr) = pcm_stereo.pop_front() {
+                *played_src_frames += 1.0;
+                lr
+            } else {
+                [0.0, 0.0]
+            };
+        }
+
+        // Prime `SINC_HALF + 1` frames (`x[0]..=x[SINC_HALF]`) so `x[0]` sits at chronological tap
+        // `SINC_TAPS - (SINC_HALF + 1) = SINC_HALF - 1 = center_base` (exact 0-sample group delay
+        // relative to `played_src_frames`!).
+        while self.primed_frames <= SINC_HALF {
+            if let Some(lr) = pcm_stereo.pop_front() {
+                self.push_ring(lr);
+                self.primed_frames += 1;
+            } else {
+                break;
+            }
+        }
+
+        let scaled = (self.phase * (SINC_PHASES as f64)).clamp(0.0, SINC_PHASES as f64);
+        let p0 = (scaled.floor() as usize).min(SINC_PHASES - 1);
+        let p1 = p0 + 1;
+        let alpha = (scaled - (p0 as f64)) as f32;
+        let one_minus = 1.0 - alpha;
+        let row0 = &self.table[p0 * SINC_TAPS..(p0 + 1) * SINC_TAPS];
+        let row1 = &self.table[p1 * SINC_TAPS..(p1 + 1) * SINC_TAPS];
+
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        let mut ridx = self.ring_pos;
+        for k in 0..SINC_TAPS {
+            let w = row0[k] * one_minus + row1[k] * alpha;
+            let sample = self.ring[ridx];
+            acc_l += sample[0] * w;
+            acc_r += sample[1] * w;
+            ridx += 1;
+            if ridx == SINC_TAPS {
+                ridx = 0;
+            }
+        }
+
+        self.phase += self.step;
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            if let Some(next_lr) = pcm_stereo.pop_front() {
+                self.push_ring(next_lr);
+                *played_src_frames += 1.0;
+            } else {
+                self.push_ring([0.0, 0.0]);
+            }
+        }
+
+        [acc_l, acc_r]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SeekSampleAlignAction {
+    /// Sample ends before `target_sec` (pre-roll before keyframe/OGG page/FLAC seekpoint); discard it.
+    DiscardEntireSample,
+    /// Sample spans `target_sec`; trim `skip_frames` leading frames and anchor clock at `actual_start_sec`.
+    TrimAndAnchor {
+        skip_frames: usize,
+        actual_start_sec: f64,
+    },
+    /// Sample begins at/after `target_sec` (or far outside trim window); keep all frames and anchor at `actual_start_sec`.
+    AnchorDirectly { actual_start_sec: f64 },
+}
+
+/// Computes sample-accurate post-seek alignment from Media Foundation's actual decoded sample
+/// presentation timestamp (`sample_start_sec`) vs the requested `target_sec`.
+/// Ensures OGG Vorbis, FLAC, M4A, and VBR MP3 keyframe seeks never drift lyrics out of sync!
+pub(crate) fn plan_seek_sample_alignment(
+    target_sec: f64,
+    sample_start_sec: f64,
+    frames: usize,
+    src_sr: u32,
+) -> SeekSampleAlignAction {
+    if !sample_start_sec.is_finite() || sample_start_sec < 0.0 || frames == 0 || src_sr == 0 {
+        return SeekSampleAlignAction::AnchorDirectly {
+            actual_start_sec: target_sec.max(0.0),
+        };
+    }
+    let sr = src_sr as f64;
+    let sample_end_sec = sample_start_sec + (frames as f64) / sr;
+    let pre_roll_sec = target_sec - sample_start_sec;
+    if pre_roll_sec > 0.002 && pre_roll_sec <= 15.0 {
+        if sample_end_sec <= target_sec + 0.001 {
+            return SeekSampleAlignAction::DiscardEntireSample;
+        }
+        let skip_frames = ((pre_roll_sec * sr).round() as usize).min(frames.saturating_sub(1));
+        let actual_start_sec = sample_start_sec + (skip_frames as f64) / sr;
+        return SeekSampleAlignAction::TrimAndAnchor {
+            skip_frames,
+            actual_start_sec,
+        };
+    }
+    SeekSampleAlignAction::AnchorDirectly {
+        actual_start_sec: sample_start_sec,
+    }
 }
 
 #[inline]
@@ -4042,9 +4315,11 @@ fn sync_audible_clock_to_player_ex(
     if expect_paused {
         g.resuming_audio_clock = false;
         g.anchor_instant = None;
+        g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
     } else if arm_extrapolation {
         g.resuming_audio_clock = false;
         g.anchor_instant = Some(now);
+        g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
     } else {
         g.resuming_audio_clock = true;
         g.anchor_instant = None;
@@ -4052,12 +4327,46 @@ fn sync_audible_clock_to_player_ex(
     g.last_updated = now;
     let rev = next_snapshot_rev();
     let st = snapshot_locked(&g);
+    let settled_epoch = g.timeline_epoch;
     drop(g);
+    if expect_paused || arm_extrapolation {
+        // Return epoch via side-channel helper when needed; see `sync_audible_clock_with_seek_settle`.
+        let _ = settled_epoch;
+    }
     publish_ui_snapshot(rev, &st);
     if should_wake {
         wake_ui();
     }
     true
+}
+
+fn sync_audible_clock_and_settle_seek(
+    gen: u64,
+    pos_sec: f64,
+    expect_paused: bool,
+    force_wake: bool,
+    blocking_lock: bool,
+    arm_extrapolation: bool,
+    settle_seq: &mut Option<u64>,
+) -> bool {
+    let synced = sync_audible_clock_to_player_ex(
+        gen,
+        pos_sec,
+        expect_paused,
+        force_wake,
+        blocking_lock,
+        arm_extrapolation,
+    );
+    if synced && (expect_paused || arm_extrapolation) {
+        if let Some(seq) = settle_seq.take() {
+            let ep = LAST_UI_SNAPSHOT
+                .read()
+                .map(|s| s.state.timeline_updated_univ)
+                .unwrap_or(0);
+            mark_seek_settled_with_epoch(seq, ep);
+        }
+    }
+    synced
 }
 
 /// Publishes an exact hardware-synced audible playhead anchor into `PLAYER` and `LAST_UI_SNAPSHOT`.
@@ -4122,7 +4431,13 @@ fn render_audio_source_loop(
         let file_dur_sec = opened.file_dur_sec;
 
         let mut seek_base_sec: f64 = 0.0;
+        let mut pending_seek_align: Option<(f64, bool, usize)> = None;
+        let mut pending_seek_settle_seq: Option<u64> = None;
         if initial_seek_sec > 0.05 && initial_seek_sec.is_finite() {
+            let init_seq = SEEK_DISPATCH_SEQ.load(Ordering::Acquire);
+            if init_seq > 0 {
+                pending_seek_settle_seq = Some(init_seq);
+            }
             let clamped_init = if file_dur_sec > 0.5 {
                 initial_seek_sec.clamp(0.0, (file_dur_sec - 0.05).max(0.0))
             } else {
@@ -4133,6 +4448,7 @@ fn render_audio_source_loop(
             match reader.SetCurrentPosition(&GUID_NULL, &pv) {
                 Ok(()) => {
                     seek_base_sec = clamped_init;
+                    pending_seek_align = Some((clamped_init, false, 0));
                 }
                 Err(e) => {
                     crate::logger::warn(
@@ -4215,7 +4531,9 @@ fn render_audio_source_loop(
             cur_preferred_id.as_deref(),
             gen,
         )?);
-        let mut step_src_per_out = (src_sr as f64) / (wasapi.as_ref().unwrap().out_sr as f64);
+        let init_out_sr = wasapi.as_ref().unwrap().out_sr;
+        let mut step_src_per_out = (src_sr as f64) / (init_out_sr as f64);
+        let mut resampler = PolyphaseSincResampler::new(src_sr, init_out_sr);
         let initial_paused = PLAYER
             .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_initial_paused")
             .map(|g| g.paused)
@@ -4226,34 +4544,16 @@ fn render_audio_source_loop(
         let mut awaiting_audible_onset = !initial_paused;
         let mut audible_onset_base_sec = seek_base_sec;
         if !initial_paused {
-            if let Some(ref s) = wasapi {
-                match s.client.Start() {
-                    Ok(()) => {
-                        client_running = true;
-                        awaiting_audible_onset = true;
-                        audible_onset_base_sec = seek_base_sec;
-                        need_resume_wake = true;
-                        // Hold `anchor_instant = None` (`resuming_audio_clock = true`) until the
-                        // first real audible frames drain past the WASAPI DAC ring (> 1ms).
-                        let _ = sync_audible_clock_to_player_ex(
-                            gen,
-                            seek_base_sec,
-                            false,
-                            true,
-                            true,
-                            false,
-                        );
-                    }
-                    Err(e) => {
-                        crate::logger::warn(
-                            "native_player",
-                            &format!("WASAPI initial Start() failed: {e}; scheduling rebind"),
-                        );
-                        client_running = false;
-                        force_rebind = true;
-                    }
-                }
-            }
+            // Hold `anchor_instant = None` (`resuming_audio_clock = true`) until the first
+            // aligned post-decode frames start draining through WASAPI (> 1ms).
+            let _ = sync_audible_clock_to_player_ex(
+                gen,
+                seek_base_sec,
+                false,
+                true,
+                true,
+                false,
+            );
         }
         let mut need_reset_on_resume = false;
         let mut last_default_probe = Instant::now();
@@ -4264,9 +4564,6 @@ fn render_audio_source_loop(
         // Decoded stereo f32 ring buffer at `src_sr`
         let mut pcm_stereo: VecDeque<[f32; 2]> = VecDeque::with_capacity(src_sr as usize);
         let mut eof = false;
-        let mut resamp_phase = 0.0f64;
-        let mut prev_lr = [0.0f32; 2];
-        let mut cur_lr = [0.0f32; 2];
         let mut played_src_frames: f64 = 0.0;
         let mut last_state_sync = Instant::now();
         let mut natural_finished = false;
@@ -4284,6 +4581,10 @@ fn render_audio_source_loop(
             };
 
             if let Some(target_sec) = seek_req {
+                let req_seq = SEEK_DISPATCH_SEQ.load(Ordering::Acquire);
+                if req_seq > 0 {
+                    pending_seek_settle_seq = Some(req_seq);
+                }
                 let clamped_target = if file_dur_sec > 0.5 {
                     target_sec.clamp(0.0, (file_dur_sec - 0.05).max(0.0))
                 } else {
@@ -4315,6 +4616,7 @@ fn render_audio_source_loop(
                                             if let Some(ref s) = wasapi {
                                                 step_src_per_out =
                                                     (src_sr as f64) / (s.out_sr as f64);
+                                                resampler.reconfigure(src_sr, s.out_sr);
                                             }
                                             force_rebind = true;
                                         }
@@ -4347,45 +4649,43 @@ fn render_audio_source_loop(
                 if seek_ok {
                     pcm_stereo.clear();
                     eof = false;
-                    resamp_phase = 0.0;
-                    prev_lr = [0.0; 2];
-                    cur_lr = [0.0; 2];
+                    resampler.reset();
                     played_src_frames = 0.0;
                     seek_base_sec = clamped_target;
+                    let allow_reopen_retry = !is_http_media_url(Path::new(source_url_or_path));
+                    pending_seek_align = Some((clamped_target, allow_reopen_retry, 0));
                     read_error_recoveries = 0;
                     if client_running && !paused {
-                        let mut wasapi_ok = true;
+                        let mut wasapi_reset_ok = true;
                         if let Some(ref s) = wasapi {
                             if let Err(e) = s.client.Stop() {
                                 crate::logger::warn(
                                     "native_player",
                                     &format!("WASAPI Stop() on seek failed: {e}"),
                                 );
-                                wasapi_ok = false;
+                                wasapi_reset_ok = false;
                             }
-                            if wasapi_ok {
+                            if wasapi_reset_ok {
                                 if let Err(e) = s.client.Reset() {
                                     crate::logger::warn(
                                         "native_player",
                                         &format!("WASAPI Reset() on seek failed: {e}"),
                                     );
-                                    wasapi_ok = false;
+                                    wasapi_reset_ok = false;
                                 }
                             }
-                            if wasapi_ok {
-                                if let Err(e) = s.client.Start() {
-                                    crate::logger::warn(
-                                        "native_player",
-                                        &format!("WASAPI Start() on seek failed: {e}"),
-                                    );
-                                    wasapi_ok = false;
-                                }
+                            if wasapi_reset_ok && s.client.GetCurrentPadding().unwrap_or(1) > 0 {
+                                wasapi_reset_ok = false;
                             }
                         } else {
-                            wasapi_ok = false;
+                            wasapi_reset_ok = false;
                         }
-                        if wasapi_ok {
-                            need_reset_on_resume = false;
+                        // Defer `IAudioClient::Start()` until Step 2 finishes `pending_seek_align`
+                        // pre-roll trimming & PCM refill so the audio clock never ticks before
+                        // aligned post-seek audio is ready in the buffer!
+                        client_running = false;
+                        need_reset_on_resume = false;
+                        if wasapi_reset_ok {
                             awaiting_audible_onset = true;
                             audible_onset_base_sec = seek_base_sec;
                             need_resume_wake = true;
@@ -4398,19 +4698,19 @@ fn render_audio_source_loop(
                                 false,
                             );
                         } else {
-                            client_running = false;
                             force_rebind = true;
-                            need_reset_on_resume = false;
                         }
                     } else {
                         need_reset_on_resume = true;
                         if paused {
-                            let _ = sync_audible_clock_to_player(
+                            let _ = sync_audible_clock_and_settle_seek(
                                 gen,
                                 seek_base_sec,
                                 true,
                                 true,
                                 true,
+                                true,
+                                &mut pending_seek_settle_seq,
                             );
                         }
                     }
@@ -4427,7 +4727,15 @@ fn render_audio_source_loop(
                         step_src_per_out,
                         src_sr,
                     );
-                    let _ = sync_audible_clock_to_player(gen, actual_pos, paused, true, true);
+                    let _ = sync_audible_clock_and_settle_seek(
+                        gen,
+                        actual_pos,
+                        paused,
+                        true,
+                        true,
+                        true,
+                        &mut pending_seek_settle_seq,
+                    );
                     if eof {
                         return Err("跳转音频进度失败，请重新播放该曲目".to_string());
                     }
@@ -4557,48 +4865,10 @@ fn render_audio_source_loop(
                 match open_wasapi_render_session(&enumerator, cur_preferred_id.as_deref(), gen) {
                     Ok(new_s) => {
                         step_src_per_out = (src_sr as f64) / (new_s.out_sr as f64);
-                        match new_s.client.Start() {
-                            Ok(()) => {
-                                let pos_sec = compute_audible_position_sec(
-                                    seek_base_sec,
-                                    played_src_frames,
-                                    0,
-                                    step_src_per_out,
-                                    src_sr,
-                                );
-                                wasapi = Some(new_s);
-                                client_running = true;
-                                consecutive_rebind_errs = 0;
-                                awaiting_audible_onset = true;
-                                audible_onset_base_sec = pos_sec;
-                                need_resume_wake = true;
-                                // Keep `anchor_instant = None` while the freshly opened WASAPI
-                                // DAC ring fills so `snapshot_locked` never extrapolates ahead
-                                // and snaps back to `pos_sec` on the first render tick.
-                                let _ = sync_audible_clock_to_player_ex(
-                                    gen,
-                                    pos_sec,
-                                    false,
-                                    true,
-                                    true,
-                                    false,
-                                );
-                            }
-                            Err(e) => {
-                                crate::logger::warn(
-                                    "native_player",
-                                    &format!("WASAPI Start() after rebind failed: {e}"),
-                                );
-                                consecutive_rebind_errs += 1;
-                                if consecutive_rebind_errs >= 3 {
-                                    return Err(
-                                        "音频输出设备启动失败，请检查输出设备设置".to_string()
-                                    );
-                                }
-                                thread::sleep(Duration::from_millis(60));
-                                continue;
-                            }
-                        }
+                        resampler.reconfigure(src_sr, new_s.out_sr);
+                        wasapi = Some(new_s);
+                        client_running = false;
+                        consecutive_rebind_errs = 0;
                     }
                     Err(_) => {
                         consecutive_rebind_errs += 1;
@@ -4611,85 +4881,26 @@ fn render_audio_source_loop(
                 }
             }
 
-            if !client_running {
-                let mut resume_ok = true;
-                let mut resume_pos: Option<f64> = None;
-                if let Some(ref s) = wasapi {
-                    if need_reset_on_resume {
-                        if let Err(e) = s.client.Reset() {
-                            crate::logger::warn(
-                                "native_player",
-                                &format!("WASAPI Reset() on resume failed: {e}; scheduling rebind"),
-                            );
-                            resume_ok = false;
-                        }
-                        need_reset_on_resume = false;
-                    }
-                    if resume_ok {
-                        match s.client.Start() {
-                            Ok(()) => {
-                                let cur_padding = s.client.GetCurrentPadding().unwrap_or(0);
-                                resume_pos = Some(compute_audible_position_sec(
-                                    seek_base_sec,
-                                    played_src_frames,
-                                    cur_padding,
-                                    step_src_per_out,
-                                    src_sr,
-                                ));
-                            }
-                            Err(e) => {
-                                crate::logger::warn(
-                                    "native_player",
-                                    &format!(
-                                        "WASAPI Start() on resume failed: {e}; scheduling rebind"
-                                    ),
-                                );
-                                resume_ok = false;
-                            }
-                        }
-                    }
-                } else {
-                    resume_ok = false;
-                }
-                if resume_ok {
-                    client_running = true;
-                    need_resume_wake = true;
-                    if let Some(pos_sec) = resume_pos {
-                        awaiting_audible_onset = true;
-                        audible_onset_base_sec = pos_sec;
-                        let _ = sync_audible_clock_to_player_ex(
-                            gen,
-                            pos_sec,
-                            false,
-                            true,
-                            true,
-                            false,
-                        );
-                    }
-                } else {
-                    client_running = false;
-                    force_rebind = true;
-                    continue;
-                }
-            }
-
-            // 2. Refill decoded PCM ring buffer if below ~0.25s
+            // 2. Refill decoded PCM ring buffer if below ~0.25s (and align post-seek timestamps BEFORE starting WASAPI!)
             const MAX_CONSECUTIVE_EMPTY_READS: usize = 32;
             const MAX_CONSECUTIVE_STREAM_TICKS: usize = 256;
+            const MAX_SEEK_PREROLL_SAMPLES: usize = 2048;
             let mut empty_reads = 0usize;
             let mut consecutive_stream_ticks = 0usize;
-            while !eof && pcm_stereo.len() < (src_sr as usize / 4) {
+            let refill_target = (src_sr as usize / 4).max(SINC_TAPS * 4);
+            while !eof && pcm_stereo.len() < refill_target {
                 if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
                     break;
                 }
                 let mut flags = 0u32;
+                let mut sample_ts_100ns: i64 = -1;
                 let mut sample_opt = None;
                 let read_res = reader.ReadSample(
                     MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
                     0,
                     None,
                     Some(&mut flags),
-                    None,
+                    Some(&mut sample_ts_100ns),
                     Some(&mut sample_opt),
                 );
                 let fatal_read_err: Option<(u32, String)> = match read_res {
@@ -4759,13 +4970,12 @@ fn render_audio_source_loop(
                                     );
                                     played_src_frames = 0.0;
                                     pcm_stereo.clear();
-                                    resamp_phase = 0.0;
-                                    prev_lr = [0.0; 2];
-                                    cur_lr = [0.0; 2];
+                                    resampler.reset();
                                     src_sr = new_sr;
                                     src_ch = new_ch;
                                     if let Some(ref s) = wasapi {
                                         step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                        resampler.reconfigure(src_sr, s.out_sr);
                                     }
                                     force_rebind = true;
                                 }
@@ -4835,22 +5045,23 @@ fn render_audio_source_loop(
                                     )
                                 })?;
                             seek_base_sec = clamped_resume;
+                            pending_seek_align = Some((clamped_resume, false, 0));
                         } else {
                             seek_base_sec = 0.0;
+                            pending_seek_align = None;
                         }
                         if reopened.src_sr != src_sr || reopened.src_ch != src_ch {
                             src_sr = reopened.src_sr;
                             src_ch = reopened.src_ch;
                             if let Some(ref s) = wasapi {
                                 step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                resampler.reconfigure(src_sr, s.out_sr);
                             }
                             force_rebind = true;
                         }
                         reader = reopened.reader;
                         pcm_stereo.clear();
-                        resamp_phase = 0.0;
-                        prev_lr = [0.0; 2];
-                        cur_lr = [0.0; 2];
+                        resampler.reset();
                         played_src_frames = 0.0;
                         empty_reads = 0;
                         consecutive_stream_ticks = 0;
@@ -4903,19 +5114,116 @@ fn render_audio_source_loop(
                 };
                 let mut ptr: *mut u8 = std::ptr::null_mut();
                 let mut cur_len = 0u32;
+                let mut discarded_preroll = false;
+                let mut reopened_for_seek_drift = false;
                 if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
                     let floats = std::slice::from_raw_parts(ptr as *const f32, cur_len as usize / 4);
                     let frames = floats.len() / src_ch;
-                    for f in 0..frames {
-                        let base = f * src_ch;
-                        let l = floats[base];
-                        let r = if src_ch >= 2 { floats[base + 1] } else { l };
-                        pcm_stereo.push_back([
-                            if l.is_finite() { l } else { 0.0 },
-                            if r.is_finite() { r } else { 0.0 },
-                        ]);
+                    let mut start_frame = 0usize;
+
+                    if let Some((target_sec, allow_reopen_retry, discarded_cnt)) =
+                        pending_seek_align
+                    {
+                        let sample_start_sec = if sample_ts_100ns >= 0 {
+                            (sample_ts_100ns as f64) / TICKS_PER_SEC
+                        } else {
+                            -1.0
+                        };
+                        if allow_reopen_retry
+                            && sample_start_sec >= 0.0
+                            && (sample_start_sec - target_sec).abs() > 0.75
+                        {
+                            // Mid-track MF seek landed far from requested target on a local file:
+                            // reopen a fresh reader once (just like start-of-track seek) before trimming!
+                            let _ = buf.Unlock();
+                            if let Ok(reopened) = open_mf_source_reader(source_url_or_path, stream)
+                            {
+                                let ticks = (target_sec * TICKS_PER_SEC).round() as i64;
+                                let pv = make_i64_propvariant(ticks);
+                                if reopened.reader.SetCurrentPosition(&GUID_NULL, &pv).is_ok() {
+                                    if reopened.src_sr != src_sr || reopened.src_ch != src_ch {
+                                        src_sr = reopened.src_sr;
+                                        src_ch = reopened.src_ch;
+                                        if let Some(ref s) = wasapi {
+                                            step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                            resampler.reconfigure(src_sr, s.out_sr);
+                                        }
+                                        force_rebind = true;
+                                    }
+                                    reader = reopened.reader;
+                                    pending_seek_align = Some((target_sec, false, 0));
+                                    reopened_for_seek_drift = true;
+                                } else {
+                                    pending_seek_align = Some((target_sec, false, discarded_cnt));
+                                }
+                            } else {
+                                pending_seek_align = Some((target_sec, false, discarded_cnt));
+                            }
+                            if reopened_for_seek_drift {
+                                empty_reads = 0;
+                                consecutive_stream_ticks = 0;
+                                continue;
+                            }
+                            // Re-lock not needed since we'll fall back on next read
+                            empty_reads = 0;
+                            continue;
+                        }
+
+                        match plan_seek_sample_alignment(
+                            target_sec,
+                            sample_start_sec,
+                            frames,
+                            src_sr,
+                        ) {
+                            SeekSampleAlignAction::DiscardEntireSample
+                                if discarded_cnt < MAX_SEEK_PREROLL_SAMPLES =>
+                            {
+                                pending_seek_align =
+                                    Some((target_sec, false, discarded_cnt + 1));
+                                discarded_preroll = true;
+                            }
+                            SeekSampleAlignAction::TrimAndAnchor {
+                                skip_frames,
+                                actual_start_sec,
+                            } => {
+                                start_frame = skip_frames;
+                                seek_base_sec = actual_start_sec;
+                                audible_onset_base_sec = actual_start_sec;
+                                played_src_frames = 0.0;
+                                pending_seek_align = None;
+                            }
+                            SeekSampleAlignAction::AnchorDirectly { actual_start_sec } => {
+                                seek_base_sec = actual_start_sec;
+                                audible_onset_base_sec = actual_start_sec;
+                                played_src_frames = 0.0;
+                                pending_seek_align = None;
+                            }
+                            SeekSampleAlignAction::DiscardEntireSample => {
+                                seek_base_sec = sample_start_sec.max(0.0);
+                                audible_onset_base_sec = seek_base_sec;
+                                played_src_frames = 0.0;
+                                pending_seek_align = None;
+                            }
+                        }
+                    }
+
+                    if !discarded_preroll {
+                        for f in start_frame..frames {
+                            let base = f * src_ch;
+                            let l = floats[base];
+                            let r = if src_ch >= 2 { floats[base + 1] } else { l };
+                            pcm_stereo.push_back([
+                                if l.is_finite() { l } else { 0.0 },
+                                if r.is_finite() { r } else { 0.0 },
+                            ]);
+                        }
                     }
                     let _ = buf.Unlock();
+                }
+                if discarded_preroll {
+                    empty_reads = 0;
+                    consecutive_stream_ticks = 0;
+                    continue;
                 }
                 if pcm_stereo.len() > before_len {
                     empty_reads = 0;
@@ -4933,6 +5241,69 @@ fn render_audio_source_loop(
 
             if force_rebind {
                 continue;
+            }
+
+            // Start WASAPI ONLY after Step 2 has decoded & timestamp-aligned post-seek audio!
+            if !client_running {
+                let mut resume_ok = true;
+                let mut resume_pos: Option<f64> = None;
+                if let Some(ref s) = wasapi {
+                    if need_reset_on_resume {
+                        if let Err(e) = s.client.Reset() {
+                            crate::logger::warn(
+                                "native_player",
+                                &format!("WASAPI Reset() on resume failed: {e}; scheduling rebind"),
+                            );
+                            resume_ok = false;
+                        }
+                        need_reset_on_resume = false;
+                    }
+                    if resume_ok {
+                        match s.client.Start() {
+                            Ok(()) => {
+                                let cur_padding = s.client.GetCurrentPadding().unwrap_or(0);
+                                resume_pos = Some(compute_audible_position_sec(
+                                    seek_base_sec,
+                                    played_src_frames,
+                                    cur_padding,
+                                    step_src_per_out,
+                                    src_sr,
+                                ));
+                            }
+                            Err(e) => {
+                                crate::logger::warn(
+                                    "native_player",
+                                    &format!(
+                                        "WASAPI Start() on resume failed: {e}; scheduling rebind"
+                                    ),
+                                );
+                                resume_ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    resume_ok = false;
+                }
+                if resume_ok {
+                    client_running = true;
+                    need_resume_wake = true;
+                    if let Some(pos_sec) = resume_pos {
+                        awaiting_audible_onset = true;
+                        audible_onset_base_sec = pos_sec;
+                        let _ = sync_audible_clock_to_player_ex(
+                            gen,
+                            pos_sec,
+                            false,
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                } else {
+                    client_running = false;
+                    force_rebind = true;
+                    continue;
+                }
             }
 
             // 3. Render into WASAPI buffer (recover cleanly on device invalidation/unplug)
@@ -4975,20 +5346,9 @@ fn render_audio_source_loop(
             // Perceptual loudness curve (`vol^1.35`) feels natural like Apple Music slider
             let gain = vol.clamp(0.0, 1.0).powf(1.35);
             for f in 0..avail as usize {
-                resamp_phase += step_src_per_out;
-                while resamp_phase >= 1.0 {
-                    resamp_phase -= 1.0;
-                    prev_lr = cur_lr;
-                    if let Some(next_lr) = pcm_stereo.pop_front() {
-                        cur_lr = next_lr;
-                        played_src_frames += 1.0;
-                    } else {
-                        cur_lr = [0.0, 0.0];
-                    }
-                }
-                let frac = resamp_phase as f32;
-                let l = (prev_lr[0] + (cur_lr[0] - prev_lr[0]) * frac) * gain;
-                let r = (prev_lr[1] + (cur_lr[1] - prev_lr[1]) * frac) * gain;
+                let lr = resampler.next_output(&mut pcm_stereo, &mut played_src_frames);
+                let l = lr[0] * gain;
+                let r = lr[1] * gain;
                 let base = f * out_ch;
                 if out_ch == 1 {
                     out_slice[base] = (l + r) * 0.5;
@@ -5034,13 +5394,14 @@ fn render_audio_source_loop(
                     || has_audible_onset_crossed(pos_sec, audible_onset_base_sec);
                 if onset_ready {
                     last_state_sync = Instant::now();
-                    let synced = sync_audible_clock_to_player_ex(
+                    let synced = sync_audible_clock_and_settle_seek(
                         gen,
                         pos_sec,
                         false,
                         need_resume_wake || awaiting_audible_onset,
                         false,
                         true,
+                        &mut pending_seek_settle_seq,
                     );
                     if synced {
                         awaiting_audible_onset = false;
@@ -6797,6 +7158,121 @@ mod tests {
             st_onset.position_sec >= pos_first_audible,
             "calibrated onset must advance monotonically from 0.0 -> {pos_first_audible}, got {}",
             st_onset.position_sec
+        );
+    }
+
+    #[test]
+    fn test_polyphase_sinc_resampler_suppresses_ultrasonic_images_and_bypasses_1to1() {
+        // 1. 1:1 bypass (44.1 kHz -> 44.1 kHz) must be bit-exact with exact frame accounting.
+        let mut bypass = PolyphaseSincResampler::new(44_100, 44_100);
+        let mut q = VecDeque::new();
+        let src_vals = [[0.25f32, -0.5], [-0.125, 0.75], [0.5, 0.125], [-0.75, 0.25]];
+        for s in src_vals {
+            q.push_back(s);
+        }
+        let mut played = 0.0f64;
+        for expected in src_vals {
+            let out = bypass.next_output(&mut q, &mut played);
+            assert_eq!(out, expected);
+        }
+        assert!((played - 4.0).abs() < 1e-9);
+
+        // 2. 44.1 kHz -> 192 kHz upsampling of a 4 kHz + 12 kHz multi-tone:
+        //    Passband tones must remain within ±0.5 dB while ultrasonic mirror images around
+        //    32.1 kHz (44.1 - 12), 40.1 kHz (44.1 - 4), 56.1 kHz (44.1 + 12), 76.2 kHz (88.2 - 12),
+        //    and 84.2 kHz (88.2 - 4) must be suppressed by > 85 dB (eliminating the 32k/64k/76.5k
+        //    false Hi-Res spectral copies from linear interpolation!).
+        let src_sr = 44_100u32;
+        let out_sr = 192_000u32;
+        let mut resampler = PolyphaseSincResampler::new(src_sr, out_sr);
+        let mut pcm = VecDeque::with_capacity(6000);
+        for n in 0..6000usize {
+            let t = (n as f64) / (src_sr as f64);
+            let s = 0.5 * (2.0 * std::f64::consts::PI * 4_000.0 * t).sin()
+                + 0.5 * (2.0 * std::f64::consts::PI * 12_000.0 * t).sin();
+            pcm.push_back([s as f32, -s as f32]);
+        }
+        let mut played_src = 0.0f64;
+        let total_out = 12_288usize;
+        let mut out_l = Vec::with_capacity(total_out);
+        for _ in 0..total_out {
+            let lr = resampler.next_output(&mut pcm, &mut played_src);
+            assert!((lr[0] + lr[1]).abs() < 1e-5, "anti-symmetric stereo must stay exact");
+            out_l.push(lr[0] as f64);
+        }
+
+        // Compute Hann-windowed Goertzel/DFT power on steady-state interior `[2048..10240]` (8192 samples)
+        let slice = &out_l[2048..10240];
+        let n_fft = slice.len();
+        let dft_db = |freq_hz: f64| -> f64 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            let mut win_sum = 0.0f64;
+            for (i, &x) in slice.iter().enumerate() {
+                let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n_fft as f64)).cos());
+                win_sum += w;
+                let ang = 2.0 * std::f64::consts::PI * freq_hz * (i as f64) / (out_sr as f64);
+                re += x * w * ang.cos();
+                im -= x * w * ang.sin();
+            }
+            let mag = 2.0 * (re * re + im * im).sqrt() / win_sum;
+            20.0 * mag.max(1e-12).log10()
+        };
+
+        let db_4k = dft_db(4_000.0);
+        let db_12k = dft_db(12_000.0);
+        assert!(
+            (db_4k - (-6.02)).abs() < 0.5,
+            "4 kHz passband tone expected ~-6.02 dBFS, got {db_4k:.2} dBFS"
+        );
+        assert!(
+            (db_12k - (-6.02)).abs() < 0.5,
+            "12 kHz passband tone expected ~-6.02 dBFS, got {db_12k:.2} dBFS"
+        );
+
+        for &mirror_hz in &[
+            32_100.0, 40_100.0, 48_100.0, 56_100.0, 64_000.0, 76_200.0, 84_200.0, 92_200.0,
+        ] {
+            let db_img = dft_db(mirror_hz);
+            let suppression = db_4k - db_img;
+            assert!(
+                suppression > 85.0,
+                "ultrasonic image at {mirror_hz:.0} Hz must be suppressed > 85 dB below passband (pass={db_4k:.2} dB, img={db_img:.2} dB, supp={suppression:.2} dB)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plan_seek_sample_alignment_trims_preroll_and_anchors_exact_timestamps() {
+        // Pre-roll sample ending before target -> discard entire sample
+        assert_eq!(
+            plan_seek_sample_alignment(60.0, 58.5, 44_100, 44_100),
+            SeekSampleAlignAction::DiscardEntireSample
+        );
+        // Sample spanning target (starts 0.25s early, 1.0s long) -> trim 11,025 frames & anchor at 60.0s
+        match plan_seek_sample_alignment(60.0, 59.75, 44_100, 44_100) {
+            SeekSampleAlignAction::TrimAndAnchor {
+                skip_frames,
+                actual_start_sec,
+            } => {
+                assert_eq!(skip_frames, 11_025);
+                assert!((actual_start_sec - 60.0).abs() < 1e-4);
+            }
+            other => panic!("expected TrimAndAnchor, got {other:?}"),
+        }
+        // Sample starting at/after target -> anchor directly at MF's true sample_start_sec
+        assert_eq!(
+            plan_seek_sample_alignment(60.0, 60.12, 44_100, 44_100),
+            SeekSampleAlignAction::AnchorDirectly {
+                actual_start_sec: 60.12
+            }
+        );
+        // Missing/invalid timestamp -> fall back safely to requested target_sec
+        assert_eq!(
+            plan_seek_sample_alignment(60.0, -1.0, 44_100, 44_100),
+            SeekSampleAlignAction::AnchorDirectly {
+                actual_start_sec: 60.0
+            }
         );
     }
 }

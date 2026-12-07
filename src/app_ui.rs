@@ -1719,6 +1719,19 @@ pub enum AsyncMsg {
     QQQrPolled(String, Result<qq_api::QQQrPollResult, String>),
     LocalHomeLoaded(local_media::LocalHomeBundle),
     LocalCoversMatched(HashMap<String, String>),
+    LocalViewportCoversFinished,
+    LocalTrackCoverRematched {
+        track_id: String,
+        artwork_url: Option<String>,
+        title: String,
+    },
+    LocalCoversBatchRematchFinished {
+        matched_count: usize,
+    },
+    PlaybackControlRejected {
+        error: String,
+        refresh: Option<SmtcState>,
+    },
     PlayingLocalTrackCoverMatched {
         track_id: String,
         artwork_url: String,
@@ -2343,6 +2356,10 @@ pub enum UiAction {
     LtPlayRoomTrack(usize),
     LtEndOrLeaveRoom,
     ImportLocalLyricsFromMenu,
+    RematchLocalTrackCover(AgentTrackInput),
+    RematchAllLocalCovers,
+    RematchCurrentLyrics,
+    RematchLocalTrackLyrics(AgentTrackInput),
     CheckForUpdates,
     ToggleAutoCheckUpdates,
     ToggleAutoDownloadSilentInstall,
@@ -2634,6 +2651,10 @@ pub struct AppUi {
     pub local_lyrics_indexed_count: usize,
     pub local_lib_rev: u64,
     pub local_sources_panel_open: bool,
+    local_viewport_cover_pending: std::collections::VecDeque<AgentTrackInput>,
+    local_viewport_cover_enqueued: HashSet<String>,
+    local_viewport_cover_last_flush: Instant,
+    local_viewport_cover_inflight: bool,
     pub nas_editor: NasEditorState,
     pub bili_account: bilibili_api::BiliAccountInfo,
     pub bili_qr: Option<NetEaseQrState>,
@@ -2735,6 +2756,7 @@ pub struct AppUi {
     pub post_resume_sync_until: Option<Instant>,
     control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     smtc_seek_pre_univ: i64,
+    native_seek_wait_seq: u64,
     pub lyrics_fetched_with_dur: f64,
     lyrics_req_seq: u64,
     eq_bars_smooth: [f32; 5],
@@ -4036,6 +4058,10 @@ impl AppUi {
             local_lyrics_indexed_count: 0,
             local_lib_rev: 0,
             local_sources_panel_open: false,
+            local_viewport_cover_pending: std::collections::VecDeque::with_capacity(32),
+            local_viewport_cover_enqueued: HashSet::with_capacity(64),
+            local_viewport_cover_last_flush: now,
+            local_viewport_cover_inflight: false,
             nas_editor: init_nas_editor,
             bili_account: init_bili_account,
             bili_qr: None,
@@ -4119,6 +4145,7 @@ impl AppUi {
             post_resume_sync_until: None,
             control_dispatch_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             smtc_seek_pre_univ: 0,
+            native_seek_wait_seq: 0,
             lyrics_fetched_with_dur: 0.0,
             lyrics_req_seq: 0,
             eq_bars_smooth: [0.0; 5],
@@ -8689,7 +8716,11 @@ impl AppUi {
                     if !self.search_query.trim().is_empty() {
                         self.refresh_local_search_matches();
                     }
-                    // Low-priority automatic online cover matching for coverless local tracks
+                    // Progressive streaming online cover matching for coverless local tracks
+                    // (initial 160 unique keys streamed incrementally in small batches + viewport on-demand fill!)
+                    self.local_viewport_cover_pending.clear();
+                    self.local_viewport_cover_enqueued.clear();
+                    self.local_viewport_cover_inflight = false;
                     if self.wake_hwnd != 0
                         && self.local_songs.iter().any(|t| t.artwork_url.is_none())
                     {
@@ -8697,18 +8728,50 @@ impl AppUi {
                         let tx = self.tx.clone();
                         let hwnd = self.wake_hwnd;
                         self.rt.spawn(async move {
-                            let matched =
-                                local_media::match_online_covers_for_tracks(&tracks_for_match, 32)
-                                    .await;
-                            if !matched.is_empty() {
-                                let _ = tx.send(AsyncMsg::LocalCoversMatched(matched));
-                                Self::post_ui_wake(hwnd);
-                            }
+                            let _ = local_media::match_online_covers_for_tracks_streaming(
+                                &tracks_for_match,
+                                160,
+                                move |batch| {
+                                    if !batch.is_empty() {
+                                        let _ = tx.send(AsyncMsg::LocalCoversMatched(batch));
+                                        Self::post_ui_wake(hwnd);
+                                    }
+                                },
+                            )
+                            .await;
                         });
                     }
                 }
                 AsyncMsg::LocalCoversMatched(matched) => {
                     self.apply_local_covers_matched(&matched);
+                }
+                AsyncMsg::LocalViewportCoversFinished => {
+                    self.local_viewport_cover_inflight = false;
+                }
+                AsyncMsg::LocalTrackCoverRematched {
+                    track_id,
+                    artwork_url,
+                    title,
+                } => {
+                    if let Some(url) = artwork_url {
+                        self.failed_art.remove(&url);
+                        let mut one = HashMap::with_capacity(1);
+                        one.insert(track_id, url);
+                        self.apply_local_covers_matched_ex(&one, true);
+                        self.set_banner(format!("已为「{title}」重新匹配封面"), false);
+                    } else {
+                        self.set_banner(format!("未找到「{title}」的匹配封面"), true);
+                    }
+                }
+                AsyncMsg::LocalCoversBatchRematchFinished { matched_count } => {
+                    if matched_count > 0 {
+                        self.set_banner(
+                            format!("已为 {matched_count} 首本地歌曲补全封面"),
+                            false,
+                        );
+                    } else {
+                        self.set_banner("暂未找到新的本地歌曲封面匹配".to_string(), false);
+                    }
                 }
                 AsyncMsg::PlayingLocalTrackCoverMatched {
                     track_id,
@@ -9755,6 +9818,16 @@ impl AppUi {
                     self.playback_loading_track_id = None;
                     self.playback_loading_container_id = None;
                     self.set_banner(s, true);
+                }
+                AsyncMsg::PlaybackControlRejected { error, refresh } => {
+                    self.optimistic_pause_until = None;
+                    self.seek_antibounce_lock = None;
+                    self.smtc_optimistic_seek = None;
+                    self.native_seek_wait_seq = 0;
+                    self.set_banner(error, true);
+                    if let Some(st) = refresh {
+                        self.on_playback_state_changed(st);
+                    }
                 }
                 AsyncMsg::DrmDiagUpdated { report, banner } => {
                     self.drm_repair_running = false;
@@ -10811,6 +10884,7 @@ impl AppUi {
         self.loading_cmd_epoch = am_agent::prepare_optimistic_play_epoch();
         self.smtc_optimistic_seek = None;
         self.seek_antibounce_lock = None;
+        self.native_seek_wait_seq = 0;
         self.optimistic_pause_until = None;
         self.post_resume_sync_until = None;
         self.reset_playhead_startup_floor(true);
@@ -11152,6 +11226,7 @@ impl AppUi {
         if is_external_smtc {
             if track_meta_changed {
                 self.smtc_optimistic_seek = None;
+                self.native_seek_wait_seq = 0;
                 self.smtc_anchor_calibrated = false;
                 if self.last_smtc_timeline_univ != 0
                     && st.timeline_updated_univ == self.last_smtc_timeline_univ
@@ -11443,11 +11518,38 @@ impl AppUi {
         // (Apple Music Native, Web AM, External SMTC, NetEase, QQ) so stale polls never snap back!
         let now = Instant::now();
         let mut handled_by_unified_seek_lock = false;
+        let mut native_seek_just_settled = false;
         if !matches!(
             self.active_drag,
             Some(ActiveDrag::LyricsSeek(_) | ActiveDrag::MiniPlayerSeek(_))
         ) {
-            if let Some((lock_target, lock_inst)) = self.seek_antibounce_lock {
+            let settled_native_epoch = if !track_meta_changed
+                && active_be.uses_native_stream_player()
+                && self.native_seek_wait_seq > 0
+            {
+                native_player::settled_seek_epoch_for(self.native_seek_wait_seq)
+            } else {
+                None
+            };
+            if let Some(settled_ep) = settled_native_epoch.filter(|&ep| {
+                st.timeline_updated_univ >= ep
+                    && (st.position_is_calibrated || st.status != "Playing")
+            }) {
+                // Native WASAPI render worker finished post-seek timestamp alignment and real
+                // audible onset (or paused settle) at `settled_ep`: release both seek locks
+                // immediately without ever accepting stale pre-seek snapshots!
+                let _ = settled_ep;
+                self.seek_antibounce_lock = None;
+                self.smtc_optimistic_seek = None;
+                self.native_seek_wait_seq = 0;
+                self.playhead_anchor_sec = st.position_sec;
+                self.playhead_anchor_inst = now;
+                self.smtc_anchor_calibrated = st.position_is_calibrated;
+                if st.timeline_updated_univ != 0 {
+                    self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                }
+                native_seek_just_settled = true;
+            } else if let Some((lock_target, lock_inst)) = self.seek_antibounce_lock {
                 let lock_elapsed = lock_inst.elapsed();
                 if !track_meta_changed
                     && lock_elapsed < std::time::Duration::from_millis(UNIFIED_SEEK_ANTIBOUNCE_MS)
@@ -11488,8 +11590,8 @@ impl AppUi {
             Some(ActiveDrag::LyricsSeek(_) | ActiveDrag::MiniPlayerSeek(_))
         ) {
             st.position_sec = self.smtc.position_sec;
-        } else if handled_by_unified_seek_lock {
-            // Position & monotonic anchor held cleanly by unified 450ms anti-bounce lock!
+        } else if handled_by_unified_seek_lock || native_seek_just_settled {
+            // Position & monotonic anchor held cleanly by unified anti-bounce lock or snapped to settled native onset!
         } else if let Some((agent_aid, agent_status, live_pos, live_dur, resolved_ep)) = live_agent
         {
             let epoch_ready =
@@ -11571,7 +11673,11 @@ impl AppUi {
                         && st.timeline_updated_univ != 0
                         && st.timeline_updated_univ != self.smtc_seek_pre_univ;
                     let tol = if st.position_is_calibrated { 0.55 } else { 1.15 };
-                    if univ_updated && (st.position_sec - expected_clamped).abs() <= tol {
+                    let accept_native_calibrated =
+                        active_be.uses_native_stream_player() && st.position_is_calibrated && univ_updated;
+                    if accept_native_calibrated
+                        || (univ_updated && (st.position_sec - expected_clamped).abs() <= tol)
+                    {
                         self.smtc_optimistic_seek = None;
                         if st.position_is_calibrated {
                             self.playhead_anchor_sec = st.position_sec;
@@ -13271,9 +13377,18 @@ impl AppUi {
         });
     }
 
-    /// Patches coverless local library tracks, cards, and active detail/now-playing views using
-    /// automatic online cover matches (`track_id -> artwork_url`), returning how many records updated.
+    /// Patches local library tracks, cards, and active detail/now-playing views using online
+    /// cover matches (`track_id -> artwork_url`), returning how many records updated.
+    /// When `force_overwrite == false`, only fills missing (`None`) artworks.
     pub fn apply_local_covers_matched(&mut self, matched: &HashMap<String, String>) -> usize {
+        self.apply_local_covers_matched_ex(matched, false)
+    }
+
+    pub fn apply_local_covers_matched_ex(
+        &mut self,
+        matched: &HashMap<String, String>,
+        force_overwrite: bool,
+    ) -> usize {
         if matched.is_empty() {
             return 0;
         }
@@ -13284,9 +13399,11 @@ impl AppUi {
 
         for tr in &mut self.local_songs {
             if let Some(url) = matched.get(&tr.id) {
-                if tr.artwork_url.is_none() {
-                    tr.artwork_url = Some(url.clone());
-                    updated += 1;
+                if force_overwrite || tr.artwork_url.is_none() {
+                    if tr.artwork_url.as_deref() != Some(url.as_str()) {
+                        tr.artwork_url = Some(url.clone());
+                        updated += 1;
+                    }
                 }
                 let alb = tr.album_name.trim().to_lowercase();
                 if !alb.is_empty() {
@@ -13314,11 +13431,13 @@ impl AppUi {
         let patch_cards = |cards: &mut [MediaCardItem], map: &HashMap<String, String>| -> usize {
             let mut n = 0usize;
             for c in cards.iter_mut() {
-                if c.artwork_url.is_none() {
+                if force_overwrite || c.artwork_url.is_none() {
                     let k = c.title.trim().to_lowercase();
                     if let Some(u) = map.get(&k).or_else(|| matched.get(&c.id)) {
-                        c.artwork_url = Some(u.clone());
-                        n += 1;
+                        if c.artwork_url.as_deref() != Some(u.as_str()) {
+                            c.artwork_url = Some(u.clone());
+                            n += 1;
+                        }
                     }
                 }
             }
@@ -13331,29 +13450,35 @@ impl AppUi {
         updated += patch_cards(&mut self.local_playlists, &album_art);
 
         if let Some(aid) = self.smtc.adam_id.as_deref() {
-            if self.smtc.artwork_url.is_none() {
+            if force_overwrite || self.smtc.artwork_url.is_none() {
                 if let Some(u) = matched.get(aid) {
-                    self.smtc.artwork_url = Some(u.clone());
-                    updated += 1;
+                    if self.smtc.artwork_url.as_deref() != Some(u.as_str()) {
+                        self.smtc.artwork_url = Some(u.clone());
+                        updated += 1;
+                    }
                 }
             }
         }
 
         let mut lib_songs_touched = false;
         for tr in &mut self.lib_songs {
-            if tr.artwork_url.is_none() {
+            if force_overwrite || tr.artwork_url.is_none() {
                 if let Some(u) = matched.get(&tr.id) {
-                    tr.artwork_url = Some(u.clone());
-                    lib_songs_touched = true;
-                    updated += 1;
+                    if tr.artwork_url.as_deref() != Some(u.as_str()) {
+                        tr.artwork_url = Some(u.clone());
+                        lib_songs_touched = true;
+                        updated += 1;
+                    }
                 }
             }
         }
         for tr in &mut self.home_songs {
-            if tr.artwork_url.is_none() {
+            if force_overwrite || tr.artwork_url.is_none() {
                 if let Some(u) = matched.get(&tr.id) {
-                    tr.artwork_url = Some(u.clone());
-                    updated += 1;
+                    if tr.artwork_url.as_deref() != Some(u.as_str()) {
+                        tr.artwork_url = Some(u.clone());
+                        updated += 1;
+                    }
                 }
             }
         }
@@ -13384,11 +13509,13 @@ impl AppUi {
         if let Some(ref mut det) = self.detail_data {
             let mut det_touched = false;
             for tr in &mut det.tracks {
-                if tr.artwork_url.is_none() {
+                if force_overwrite || tr.artwork_url.is_none() {
                     if let Some(u) = matched.get(&tr.id) {
-                        tr.artwork_url = Some(u.clone());
-                        det_touched = true;
-                        updated += 1;
+                        if tr.artwork_url.as_deref() != Some(u.as_str()) {
+                            tr.artwork_url = Some(u.clone());
+                            det_touched = true;
+                            updated += 1;
+                        }
                     }
                 }
             }
@@ -13414,6 +13541,114 @@ impl AppUi {
             self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
         }
         updated
+    }
+
+    fn enqueue_viewport_coverless_local_track(&mut self, tr: &AgentTrackInput) {
+        if self.wake_hwnd == 0 || tr.artwork_url.is_some() {
+            return;
+        }
+        let is_local = tr.id.starts_with("local:")
+            || tr.id.starts_with("webdav:")
+            || tr.id.starts_with("subsonic:");
+        if !is_local {
+            return;
+        }
+        if self.local_viewport_cover_enqueued.len() >= 4096
+            || self.local_viewport_cover_pending.len() >= 96
+        {
+            return;
+        }
+        if self.local_viewport_cover_enqueued.insert(tr.id.clone()) {
+            self.local_viewport_cover_pending.push_back(tr.clone());
+        }
+    }
+
+    fn enqueue_viewport_coverless_local_card(&mut self, item: &MediaCardItem) {
+        if self.wake_hwnd == 0 || item.artwork_url.is_some() {
+            return;
+        }
+        let is_local_card = item.kind.starts_with("local-")
+            || item.kind.starts_with("webdav-")
+            || item.kind.starts_with("subsonic-");
+        if !is_local_card || self.local_viewport_cover_enqueued.len() >= 4096 {
+            return;
+        }
+        let sentinel = format!("card:{}", item.id);
+        if !self.local_viewport_cover_enqueued.insert(sentinel) {
+            return;
+        }
+        let title_low = item.title.trim().to_lowercase();
+        if title_low.is_empty() {
+            return;
+        }
+        let found = self.local_songs.iter().find(|t| {
+            t.artwork_url.is_none()
+                && if item.kind.contains("artist") {
+                    t.artist_name.trim().to_lowercase() == title_low
+                } else if item.kind.contains("folder") {
+                    t.id.strip_prefix("local:")
+                        .and_then(|p| std::path::Path::new(p).parent())
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.trim().to_lowercase() == title_low)
+                } else {
+                    t.album_name.trim().to_lowercase() == title_low
+                }
+        });
+        if let Some(tr) = found.cloned() {
+            self.enqueue_viewport_coverless_local_track(&tr);
+        }
+    }
+
+    fn maybe_flush_viewport_local_covers(&mut self) {
+        if self.wake_hwnd == 0
+            || self.local_viewport_cover_inflight
+            || self.local_viewport_cover_pending.is_empty()
+            || self.has_active_scroll_or_drag()
+        {
+            return;
+        }
+        if self.local_viewport_cover_last_flush.elapsed() < std::time::Duration::from_millis(600) {
+            return;
+        }
+        let mut batch_tracks: Vec<AgentTrackInput> = Vec::with_capacity(12);
+        while batch_tracks.len() < 12 {
+            let Some(tr) = self.local_viewport_cover_pending.pop_front() else {
+                break;
+            };
+            // Skip tracks whose cover was already filled by an earlier streaming batch
+            let already_filled = self
+                .local_songs
+                .iter()
+                .find(|s| s.id == tr.id)
+                .is_some_and(|s| s.artwork_url.is_some());
+            if !already_filled {
+                batch_tracks.push(tr);
+            }
+        }
+        if batch_tracks.is_empty() {
+            return;
+        }
+        self.local_viewport_cover_inflight = true;
+        self.local_viewport_cover_last_flush = Instant::now();
+        let tx = self.tx.clone();
+        let tx_done = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let _ = local_media::match_online_covers_for_tracks_streaming(
+                &batch_tracks,
+                12,
+                move |matched| {
+                    if !matched.is_empty() {
+                        let _ = tx.send(AsyncMsg::LocalCoversMatched(matched));
+                        Self::post_ui_wake(hwnd);
+                    }
+                },
+            )
+            .await;
+            let _ = tx_done.send(AsyncMsg::LocalViewportCoversFinished);
+            Self::post_ui_wake(hwnd);
+        });
     }
 
     /// Zero-clone cached filtered local songs (`Arc<[AgentTrackInput]>`), backed by a lazily
@@ -24230,6 +24465,156 @@ impl AppUi {
                 self.context_menu = None;
                 self.spawn_pick_local_lyrics_dialog();
             }
+            UiAction::RematchLocalTrackCover(tr) => {
+                self.context_menu = None;
+                self.enriched_adam_ids.remove(&format!("local_cover:{}", tr.id));
+                self.local_viewport_cover_enqueued.remove(&tr.id);
+                let title = tr.name.clone();
+                if self.wake_hwnd == 0 {
+                    local_media::clear_cover_cache_for_track(
+                        &tr.name,
+                        &tr.artist_name,
+                        &tr.album_name,
+                        Some(&tr.id),
+                    );
+                    self.set_banner(format!("已清除「{title}」的封面缓存"), false);
+                } else {
+                    self.set_banner(format!("正在为「{title}」重新匹配封面..."), false);
+                    let tid = tr.id.clone();
+                    let tt = tr.name.clone();
+                    let ar = tr.artist_name.clone();
+                    let al = tr.album_name.clone();
+                    let dur = tr.duration_sec;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let url = local_media::force_rematch_online_cover_for_local_track(
+                            &tid, &tt, &ar, &al, dur,
+                        )
+                        .await;
+                        let _ = tx.send(AsyncMsg::LocalTrackCoverRematched {
+                            track_id: tid,
+                            artwork_url: url,
+                            title: tt,
+                        });
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+            UiAction::RematchAllLocalCovers => {
+                self.context_menu = None;
+                self.local_viewport_cover_pending.clear();
+                self.local_viewport_cover_enqueued.clear();
+                self.local_viewport_cover_inflight = false;
+                let missing: Vec<AgentTrackInput> = self
+                    .local_songs
+                    .iter()
+                    .filter(|t| t.artwork_url.is_none())
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    self.set_banner("所有本地歌曲均已有封面".to_string(), false);
+                } else if self.wake_hwnd == 0 {
+                    local_media::clear_negative_cover_cache();
+                    self.set_banner("已清除本地封面未命中缓存".to_string(), false);
+                } else {
+                    self.set_banner(
+                        format!("正在为 {} 首缺失封面的本地歌曲重新匹配封面...", missing.len()),
+                        false,
+                    );
+                    let tx = self.tx.clone();
+                    let tx_done = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        local_media::clear_negative_cover_cache();
+                        let total = local_media::match_online_covers_for_tracks_streaming(
+                            &missing,
+                            160,
+                            move |batch| {
+                                if !batch.is_empty() {
+                                    let _ = tx.send(AsyncMsg::LocalCoversMatched(batch));
+                                    Self::post_ui_wake(hwnd);
+                                }
+                            },
+                        )
+                        .await;
+                        let _ = tx_done.send(AsyncMsg::LocalCoversBatchRematchFinished {
+                            matched_count: total.len(),
+                        });
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+            UiAction::RematchCurrentLyrics => {
+                self.context_menu = None;
+                if self.smtc.title.trim().is_empty() {
+                    self.set_banner("当前未在播放歌曲".to_string(), true);
+                } else {
+                    lyrics::invalidate_lyrics_cache_for_track(
+                        self.smtc.adam_id.as_deref(),
+                        &self.smtc.title,
+                        &self.smtc.artist,
+                    );
+                    self.lyrics_view.sync_offset_sec = 0.0;
+                    self.attach_current_lyrics(None);
+                    self.lyrics_view.invalidate_layout_cache();
+                    let key = lyrics::make_lyrics_cache_key(
+                        self.smtc.adam_id.as_deref(),
+                        &self.smtc.title,
+                        &self.smtc.artist,
+                    );
+                    self.current_lyrics_key = key.clone();
+                    self.dispatch_lyrics_fetch(
+                        key,
+                        self.smtc.adam_id.clone(),
+                        self.smtc.title.clone(),
+                        self.smtc.artist.clone(),
+                        self.smtc.album.clone(),
+                        self.smtc.duration_sec,
+                        true,
+                    );
+                    self.set_banner("正在重新匹配当前歌曲歌词...".to_string(), false);
+                }
+            }
+            UiAction::RematchLocalTrackLyrics(tr) => {
+                self.context_menu = None;
+                lyrics::invalidate_lyrics_cache_for_track(Some(&tr.id), &tr.name, &tr.artist_name);
+                let is_playing_this = self
+                    .smtc
+                    .adam_id
+                    .as_deref()
+                    .is_some_and(|aid| aid == tr.id);
+                if is_playing_this {
+                    self.lyrics_view.sync_offset_sec = 0.0;
+                    self.attach_current_lyrics(None);
+                    self.lyrics_view.invalidate_layout_cache();
+                    let key = lyrics::make_lyrics_cache_key(
+                        Some(&tr.id),
+                        &tr.name,
+                        &tr.artist_name,
+                    );
+                    self.current_lyrics_key = key.clone();
+                    self.dispatch_lyrics_fetch(
+                        key,
+                        Some(tr.id.clone()),
+                        tr.name.clone(),
+                        tr.artist_name.clone(),
+                        tr.album_name.clone(),
+                        if self.smtc.duration_sec > 1.0 {
+                            self.smtc.duration_sec
+                        } else {
+                            tr.duration_sec
+                        },
+                        true,
+                    );
+                    self.set_banner(format!("正在重新匹配「{}」的歌词...", tr.name), false);
+                } else {
+                    self.set_banner(
+                        format!("已清除「{}」的歌词缓存，播放时将重新匹配", tr.name),
+                        false,
+                    );
+                }
+            }
             UiAction::ToggleReduceMotion => {
                 self.settings.reduce_motion = !self.settings.reduce_motion;
                 self.save_settings();
@@ -24838,7 +25223,16 @@ impl AppUi {
                 let seek_now = Instant::now();
                 self.seek_antibounce_lock = Some((clamped, seek_now));
                 self.smtc_optimistic_seek = Some((clamped, seek_now));
-                self.smtc_seek_pre_univ = self.last_smtc_timeline_univ;
+                self.smtc_seek_pre_univ = self
+                    .smtc
+                    .timeline_updated_univ
+                    .max(self.last_smtc_timeline_univ);
+                self.native_seek_wait_seq =
+                    if backend.uses_native_stream_player() && native_player::is_active() {
+                        native_player::notify_seek_dispatched()
+                    } else {
+                        0
+                    };
                 self.smtc.position_sec = clamped;
                 self.playhead_anchor_sec = clamped;
                 self.playhead_anchor_inst = seek_now;
@@ -24850,6 +25244,7 @@ impl AppUi {
             self.post_resume_sync_until = None;
             self.seek_antibounce_lock = None;
             self.smtc_optimistic_seek = None;
+            self.native_seek_wait_seq = 0;
             self.reset_playhead_startup_floor(false);
             // On native streaming backends, check queue occupancy BEFORE entering buffering state
             // so idle/empty or single-track non-repeating queues never stick the loading spinner!
@@ -25039,11 +25434,16 @@ impl AppUi {
                         r
                     }
                     PlaybackBackend::ExternalSmtc => tokio::task::spawn_blocking(move || {
+                        let nav_settle = act.eq_ignore_ascii_case("next")
+                            || act.eq_ignore_ascii_case("prev");
                         smtc::control_playback_for(
                             SmtcSessionFilter::AnyExternal,
                             &act,
                             seek_sec,
                         )?;
+                        if nav_settle {
+                            std::thread::sleep(std::time::Duration::from_millis(75));
+                        }
                         Ok(unified_playback_snapshot())
                     })
                     .await
@@ -25099,7 +25499,14 @@ impl AppUi {
                     }
                 }
                 Ok(Err(e)) => {
-                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    if backend == PlaybackBackend::ExternalSmtc || is_seek_cmd {
+                        let refresh = tokio::task::spawn_blocking(unified_playback_snapshot)
+                            .await
+                            .ok();
+                        let _ = tx.send(AsyncMsg::PlaybackControlRejected { error: e, refresh });
+                    } else {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -29046,6 +29453,7 @@ impl AppUi {
             self.draw_close_prompt_modal(r, win_rect);
         }
         self.maybe_dispatch_hover_detail_prefetch();
+        self.maybe_flush_viewport_local_covers();
 
         // Never combine Present(1..=4, 0) VBlank block with explicit hr_timer wait!
         self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
@@ -34548,6 +34956,9 @@ impl AppUi {
             if ry + row_h < 0.0 || ry > win_h {
                 continue;
             }
+            if tr.artwork_url.is_none() {
+                self.enqueue_viewport_coverless_local_track(tr);
+            }
 
             let row = RectF::new(x0 - 8.0, ry, w + 16.0, row_h);
             let eff_id = tr.effective_adam_id_str();
@@ -38177,6 +38588,8 @@ impl AppUi {
             }
             if let Some(ref u) = item.artwork_url {
                 self.request_artwork_with_priority(r, u, false, true);
+            } else {
+                self.enqueue_viewport_coverless_local_card(item);
             }
 
             let art_r = RectF::new(cx, cy, card_w, card_w);
@@ -39156,6 +39569,28 @@ impl AppUi {
                 rect: scan_r,
                 action: UiAction::RescanLocalLibrary,
             });
+            ax += scan_w + 8.0;
+
+            if self.local_songs.iter().any(|t| t.artwork_url.is_none()) {
+                let cov_lbl_tr = i18n::translate_ui_text("匹配封面");
+                let cov_w = (r
+                    .measure_single_line_text_width(cov_lbl_tr.as_ref(), 12.2, 600)
+                    .ceil()
+                    + 28.0)
+                    .clamp(84.0, 168.0);
+                if ax > x0 && ax + cov_w > row_limit {
+                    ax = if is_compact { x0 } else { tx };
+                    ay += 38.0;
+                }
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(ax, ay, cov_w, 32.0),
+                    "匹配封面",
+                    None,
+                    false,
+                    Some(UiAction::RematchAllLocalCovers),
+                );
+            }
             y = (ay + 32.0).max(mosaic_r.bottom()) + 16.0;
         } else {
             y = mosaic_r.bottom() + 16.0;
@@ -47266,6 +47701,20 @@ impl AppUi {
                             toggle_state: None,
                         });
                     }
+                    if is_local_track {
+                        items.push(CtxMenuItem::Action {
+                            label: "重新匹配封面".to_string(),
+                            action: UiAction::RematchLocalTrackCover(tr.clone()),
+                            accent: false,
+                            toggle_state: None,
+                        });
+                        items.push(CtxMenuItem::Action {
+                            label: "重新匹配歌词".to_string(),
+                            action: UiAction::RematchLocalTrackLyrics(tr.clone()),
+                            accent: false,
+                            toggle_state: None,
+                        });
+                    }
                     if is_ne_in_am {
                         items.push(CtxMenuItem::Action {
                             label: "转码并上传至 Apple Music 资料库".to_string(),
@@ -47589,6 +48038,31 @@ impl AppUi {
                     });
                     had_track_rows = true;
                 }
+                if np_is_local {
+                    if let Some(aid) = self.smtc.adam_id.clone() {
+                        let rem_tr = self
+                            .local_songs
+                            .iter()
+                            .find(|t| t.id == aid)
+                            .cloned()
+                            .unwrap_or_else(|| AgentTrackInput {
+                                id: aid,
+                                name: self.smtc.title.clone(),
+                                artist_name: self.smtc.artist.clone(),
+                                album_name: self.smtc.album.clone(),
+                                duration_sec: self.smtc.duration_sec.max(0.0),
+                                artwork_url: self.smtc.artwork_url.clone(),
+                                ..Default::default()
+                            });
+                        items.push(CtxMenuItem::Action {
+                            label: "重新匹配封面".to_string(),
+                            action: UiAction::RematchLocalTrackCover(rem_tr),
+                            accent: false,
+                            toggle_state: None,
+                        });
+                        had_track_rows = true;
+                    }
+                }
                 if playlist_track_opt.is_some() && !np_is_local {
                     items.push(CtxMenuItem::Action {
                         label: if cm.show_playlist_submenu {
@@ -47676,6 +48150,14 @@ impl AppUi {
                     accent: false,
                     toggle_state: None,
                 });
+                if !self.smtc.title.trim().is_empty() {
+                    items.push(CtxMenuItem::Action {
+                        label: "重新匹配歌词".to_string(),
+                        action: UiAction::RematchCurrentLyrics,
+                        accent: false,
+                        toggle_state: None,
+                    });
+                }
             }
         }
 
@@ -52769,6 +53251,10 @@ fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ExportPlaylistCardJson { .. } => "ExportPlaylistCardJson",
         UiAction::ImportTrackToAmLibrary { .. } => "ImportTrackToAmLibrary",
         UiAction::ImportLocalLyricsFromMenu => "ImportLocalLyricsFromMenu",
+        UiAction::RematchLocalTrackCover(_) => "RematchLocalTrackCover",
+        UiAction::RematchAllLocalCovers => "RematchAllLocalCovers",
+        UiAction::RematchCurrentLyrics => "RematchCurrentLyrics",
+        UiAction::RematchLocalTrackLyrics(_) => "RematchLocalTrackLyrics",
         UiAction::ToggleBinauralEnabled
         | UiAction::ToggleBinauralBypass
         | UiAction::SetBinauralPreset(_) => "BinauralConfig",
