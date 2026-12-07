@@ -736,59 +736,20 @@ impl AppUi {
             let act_for_log = act.clone();
             let tx_inner = tx.clone();
             let timed = tokio::time::timeout(std::time::Duration::from_secs(12), async move {
-                match backend {
-                    PlaybackBackend::NetEase
-                    | PlaybackBackend::QQMusic
-                    | PlaybackBackend::Local
-                    | PlaybackBackend::Bilibili => {
-                        tokio::task::spawn_blocking(move || native_player::control(&act, seek_sec))
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|r| r)
-                    }
-                    PlaybackBackend::AppleMusicWeb => web_am_player::control(&act, seek_sec).await,
-                    PlaybackBackend::Spotify => {
-                        let r = spotify_player::control(&act, seek_sec, sp_tok.as_deref()).await;
-                        let _ = tx_inner.send(AsyncMsg::SpotifyStatusUpdated(
-                            spotify_player::get_status(),
-                        ));
-                        r
-                    }
-                    PlaybackBackend::ExternalSmtc => tokio::task::spawn_blocking(move || {
-                        let nav_settle = act.eq_ignore_ascii_case("next")
-                            || act.eq_ignore_ascii_case("prev");
-                        smtc::control_playback_for(
-                            SmtcSessionFilter::AnyExternal,
-                            &act,
-                            seek_sec,
-                        )?;
-                        if nav_settle {
-                            std::thread::sleep(std::time::Duration::from_millis(75));
-                        }
-                        Ok(unified_playback_snapshot())
+                let res = backends::backend_for(backend)
+                    .control_transport(backends::TransportControlRequest {
+                        action: act,
+                        seek_sec,
+                        spotify_token: sp_tok,
+                        am_builtin_enabled: builtin,
                     })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r),
-                    PlaybackBackend::AppleMusicNative => tokio::task::spawn_blocking(move || {
-                        if am_agent::is_agent_active()
-                            || am_agent::is_agent_connected()
-                            || (builtin && !am_agent::get_queue_tracks().is_empty())
-                        {
-                            am_agent::control(&act, seek_sec)
-                        } else {
-                            smtc::control_playback_for(
-                                SmtcSessionFilter::AppleMusicOnly,
-                                &act,
-                                seek_sec,
-                            )?;
-                            Ok(unified_playback_snapshot())
-                        }
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r),
+                    .await;
+                if backend == PlaybackBackend::Spotify {
+                    let _ = tx_inner.send(AsyncMsg::SpotifyStatusUpdated(
+                        spotify_player::get_status(),
+                    ));
                 }
+                res
             })
             .await;
             match timed {

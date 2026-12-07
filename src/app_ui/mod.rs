@@ -150,29 +150,11 @@ pub fn active_spotify_quality() -> SpotifyQuality {
 }
 
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
-    match b {
-        PlaybackBackend::AppleMusicNative => 0,
-        PlaybackBackend::AppleMusicWeb => 1,
-        PlaybackBackend::NetEase => 2,
-        PlaybackBackend::QQMusic => 3,
-        PlaybackBackend::ExternalSmtc => 4,
-        PlaybackBackend::Local => 5,
-        PlaybackBackend::Bilibili => 6,
-        PlaybackBackend::Spotify => 7,
-    }
+    b.to_u8()
 }
 
 fn backend_from_u8(v: u8) -> PlaybackBackend {
-    match v {
-        1 => PlaybackBackend::AppleMusicWeb,
-        2 => PlaybackBackend::NetEase,
-        3 => PlaybackBackend::QQMusic,
-        4 => PlaybackBackend::ExternalSmtc,
-        5 => PlaybackBackend::Local,
-        6 => PlaybackBackend::Bilibili,
-        7 => PlaybackBackend::Spotify,
-        _ => PlaybackBackend::AppleMusicNative,
-    }
+    PlaybackBackend::from_u8(v)
 }
 
 pub fn set_active_playback_backend(b: PlaybackBackend) {

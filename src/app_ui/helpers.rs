@@ -716,44 +716,7 @@ pub fn compute_transfer_modal_bottom_buttons(
 }
 
 pub(in crate::app_ui) fn unified_playback_snapshot() -> SmtcState {
-    match get_active_playing_backend() {
-        PlaybackBackend::NetEase
-        | PlaybackBackend::QQMusic
-        | PlaybackBackend::Local
-        | PlaybackBackend::Bilibili => {
-            if native_player::is_active() {
-                return native_player::get_playback_state();
-            }
-            return SmtcState::default();
-        }
-        PlaybackBackend::AppleMusicWeb => {
-            if web_am_player::is_active() {
-                return web_am_player::get_playback_state();
-            }
-            return SmtcState::default();
-        }
-        PlaybackBackend::Spotify => {
-            if spotify_player::is_active() {
-                return spotify_player::get_playback_state();
-            }
-            return SmtcState::default();
-        }
-        PlaybackBackend::ExternalSmtc => {
-            return smtc::get_smtc_state_for(SmtcSessionFilter::AnyExternal);
-        }
-        PlaybackBackend::AppleMusicNative => {}
-    }
-    if am_agent::is_agent_active() {
-        return am_agent::get_playback_state();
-    }
-    let os = smtc::get_smtc_state_for(SmtcSessionFilter::AppleMusicOnly);
-    if os.active {
-        return os;
-    }
-    if am_agent::is_agent_connected() {
-        return am_agent::get_playback_state();
-    }
-    os
+    backends::backend_for(get_active_playing_backend()).playback_snapshot()
 }
 
 pub(in crate::app_ui) async fn resolve_and_start_native_track(

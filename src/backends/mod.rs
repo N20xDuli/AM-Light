@@ -1,3 +1,11 @@
+pub mod adapters;
+pub mod traits;
+
+pub use adapters::backend_for;
+pub use traits::{
+    BackendAuthInput, BackendAuthStatus, BackendFetchContext, BoxFuture, MusicBackend,
+    TransportControlRequest,
+};
 use crate::am_agent::AgentTrackInput;
 use crate::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
 use crate::theme::Color;
@@ -312,6 +320,32 @@ impl PlaybackBackend {
             Self::Bilibili => "B 站声音电台",
             Self::Spotify => "Spotify · 随心听",
             Self::ExternalSmtc => "广播",
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::AppleMusicNative => 0,
+            Self::AppleMusicWeb => 1,
+            Self::NetEase => 2,
+            Self::QQMusic => 3,
+            Self::ExternalSmtc => 4,
+            Self::Local => 5,
+            Self::Bilibili => 6,
+            Self::Spotify => 7,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::AppleMusicWeb,
+            2 => Self::NetEase,
+            3 => Self::QQMusic,
+            4 => Self::ExternalSmtc,
+            5 => Self::Local,
+            6 => Self::Bilibili,
+            7 => Self::Spotify,
+            _ => Self::AppleMusicNative,
         }
     }
 

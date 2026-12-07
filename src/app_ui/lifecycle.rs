@@ -3004,32 +3004,7 @@ impl AppUi {
     }
 
     pub fn is_detail_kind_compatible_with_backend(kind: &str, backend: PlaybackBackend) -> bool {
-        if kind.starts_with("local-")
-            || kind.starts_with("webdav-")
-            || kind.starts_with("subsonic-")
-        {
-            return true;
-        }
-        match backend {
-            PlaybackBackend::NetEase => kind.starts_with("ne-"),
-            PlaybackBackend::QQMusic => kind.starts_with("qq-"),
-            PlaybackBackend::Local => false,
-            PlaybackBackend::Bilibili => {
-                kind.starts_with("bili-")
-                    || kind == bilibili_api::BILI_HIRES_KIND
-                    || kind.eq_ignore_ascii_case("hires")
-            }
-            PlaybackBackend::Spotify => kind.starts_with("sp-"),
-            PlaybackBackend::AppleMusicNative
-            | PlaybackBackend::AppleMusicWeb
-            | PlaybackBackend::ExternalSmtc => {
-                !kind.starts_with("ne-")
-                    && !kind.starts_with("qq-")
-                    && !kind.starts_with("bili-")
-                    && !kind.eq_ignore_ascii_case("hires")
-                    && !kind.starts_with("sp-")
-            }
-        }
+        backends::backend_for(backend).is_detail_kind_compatible(kind)
     }
 
     pub fn is_route_compatible_with_backend(route: &PageRoute, backend: PlaybackBackend) -> bool {

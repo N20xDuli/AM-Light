@@ -446,14 +446,7 @@ impl AppUi {
         let mut found_sel_rel_y: Option<f32> = None;
 
         // Primary Items (`主页`, `新发现`, `广播/电台`, `可视化`) — dynamically refined per active backend!
-        let radio_lbl = match self.settings.playback_backend {
-            PlaybackBackend::NetEase => "私人 FM",
-            PlaybackBackend::QQMusic => "QQ 电台",
-            PlaybackBackend::Local => "随机漫游",
-            PlaybackBackend::Bilibili => "声音电台",
-            PlaybackBackend::Spotify => "随心听",
-            _ => "广播",
-        };
+        let radio_lbl = backends::backend_for(self.settings.playback_backend).sidebar_radio_label();
         let primary_items = [
             ("home", "主页", SfIcon::House, PageRoute::Home),
             ("browse", "新发现", SfIcon::Grid, PageRoute::Browse),
@@ -526,19 +519,9 @@ impl AppUi {
         y += 30.0;
 
         if lib_t > 0.004 {
-            let foryou_lbl = match self.settings.playback_backend {
-                PlaybackBackend::NetEase => "每日推荐",
-                PlaybackBackend::QQMusic => "精选推荐",
-                PlaybackBackend::Local => "音乐目录",
-                PlaybackBackend::Bilibili => "助眠精选",
-                PlaybackBackend::Spotify => "为你推荐",
-                _ => "专属推荐",
-            };
-            let recent_lbl = if self.settings.playback_backend.is_apple_music() {
-                "最近添加"
-            } else {
-                "听歌记录"
-            };
+            let active_backend = backends::backend_for(self.settings.playback_backend);
+            let foryou_lbl = active_backend.sidebar_for_you_label();
+            let recent_lbl = active_backend.sidebar_recent_label();
             let lib_items = [
                 ("lib_recent", recent_lbl, SfIcon::Clock, PageRoute::LibRecent),
                 ("lib_artists", "艺人", SfIcon::Mic, PageRoute::LibArtists),
@@ -1223,26 +1206,16 @@ impl AppUi {
         match route {
             PageRoute::Home => "主页".to_string(),
             PageRoute::Browse => "新发现".to_string(),
-            PageRoute::Radio => match self.settings.playback_backend {
-                PlaybackBackend::NetEase => "私人 FM".to_string(),
-                PlaybackBackend::QQMusic => "QQ 电台".to_string(),
-                PlaybackBackend::Local => "随机漫游".to_string(),
-                PlaybackBackend::Bilibili => "声音电台".to_string(),
-                PlaybackBackend::Spotify => "随心听".to_string(),
-                _ => "广播".to_string(),
-            },
+            PageRoute::Radio => backends::backend_for(self.settings.playback_backend)
+                .sidebar_radio_label()
+                .to_string(),
             PageRoute::LibRecent => "最近添加".to_string(),
             PageRoute::LibArtists => "艺人".to_string(),
             PageRoute::LibAlbums => "专辑".to_string(),
             PageRoute::LibSongs => "歌曲".to_string(),
-            PageRoute::LibForYou => match self.settings.playback_backend {
-                PlaybackBackend::NetEase => "每日推荐".to_string(),
-                PlaybackBackend::QQMusic => "精选推荐".to_string(),
-                PlaybackBackend::Local => "音乐目录".to_string(),
-                PlaybackBackend::Bilibili => "助眠精选".to_string(),
-                PlaybackBackend::Spotify => "为你推荐".to_string(),
-                _ => "专属推荐".to_string(),
-            },
+            PageRoute::LibForYou => backends::backend_for(self.settings.playback_backend)
+                .sidebar_for_you_label()
+                .to_string(),
             PageRoute::LibDownloads => "已下载".to_string(),
             PageRoute::LocalMusic => "本地音乐".to_string(),
             PageRoute::LibPlaylists => "播放列表".to_string(),
@@ -1543,14 +1516,8 @@ impl AppUi {
             UiAction::ToggleMinimalSectionDiscover,
         );
         if disc_t > 0.004 {
-            let radio_lbl = match self.settings.playback_backend {
-                PlaybackBackend::NetEase => "私人 FM",
-                PlaybackBackend::QQMusic => "QQ 电台",
-                PlaybackBackend::Local => "随机漫游",
-                PlaybackBackend::Bilibili => "声音电台",
-                PlaybackBackend::Spotify => "随心听",
-                _ => "广播",
-            };
+            let radio_lbl =
+                backends::backend_for(self.settings.playback_backend).sidebar_radio_label();
             let full_h = 3.0 * 33.0;
             let vis_h = full_h * disc_t;
             let sec_clip = intersect_rect(RectF::new(0.0, y, clip.w, vis_h), clip).unwrap_or_default();
@@ -1598,19 +1565,9 @@ impl AppUi {
             UiAction::ToggleMinimalSectionLibrary,
         );
         if lib_t > 0.004 {
-            let foryou_lbl = match self.settings.playback_backend {
-                PlaybackBackend::NetEase => "每日推荐",
-                PlaybackBackend::QQMusic => "精选推荐",
-                PlaybackBackend::Local => "音乐目录",
-                PlaybackBackend::Bilibili => "助眠精选",
-                PlaybackBackend::Spotify => "为你推荐",
-                _ => "专属推荐",
-            };
-            let recent_lbl = if self.settings.playback_backend.is_apple_music() {
-                "最近添加"
-            } else {
-                "听歌记录"
-            };
+            let active_backend = backends::backend_for(self.settings.playback_backend);
+            let foryou_lbl = active_backend.sidebar_for_you_label();
+            let recent_lbl = active_backend.sidebar_recent_label();
             let lib_items = [
                 ("lib_recent", recent_lbl, SfIcon::Clock, PageRoute::LibRecent),
                 ("lib_artists", "艺人", SfIcon::Mic, PageRoute::LibArtists),
