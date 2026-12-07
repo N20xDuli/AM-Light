@@ -66,123 +66,32 @@ pub const WM_APP_TRAY_UPDATE_TOOLTIP: u32 = 0x801E;
 /// Custom Win32 message posted by single-instance handoff so `wnd_proc` restores & focuses a tray-hidden window cleanly.
 pub const WM_APP_TRAY_RESTORE_WINDOW: u32 = 0x801F;
 
-static ACTIVE_PLAYBACK_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static ACTIVE_PLAYING_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SMTC_POLL_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ACTIVE_AM_PENDING_PATHS: once_cell::sync::Lazy<std::sync::RwLock<HashMap<String, PathBuf>>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
-static ACTIVE_NE_COOKIE: once_cell::sync::Lazy<std::sync::RwLock<String>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
-static ACTIVE_NE_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<NetEaseQuality>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(NetEaseQuality::ExHigh));
-static ACTIVE_QQ_COOKIE: once_cell::sync::Lazy<std::sync::RwLock<String>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
-static ACTIVE_QQ_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<QQQuality>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(QQQuality::Mp3_320));
-static ACTIVE_LOCAL_SOURCES: once_cell::sync::Lazy<std::sync::RwLock<Vec<LocalNasSource>>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(Vec::new()));
-static ACTIVE_BILI_COOKIE: once_cell::sync::Lazy<std::sync::RwLock<String>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
-static ACTIVE_BILI_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<BilibiliQuality>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(BilibiliQuality::High192k));
-static ACTIVE_BILI_CDN_PREF: once_cell::sync::Lazy<std::sync::RwLock<BilibiliCdnPref>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(BilibiliCdnPref::Auto));
-static ACTIVE_BILI_PREFER_DOLBY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static ACTIVE_SPOTIFY_TOKEN: once_cell::sync::Lazy<std::sync::RwLock<String>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(String::new()));
-static ACTIVE_SPOTIFY_QUALITY: once_cell::sync::Lazy<std::sync::RwLock<SpotifyQuality>> =
-    once_cell::sync::Lazy::new(|| std::sync::RwLock::new(SpotifyQuality::High256));
 static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
     once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(8));
 static PENDING_SYNC_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PENDING_SYNC_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static PENDING_SYNC_DISK_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
-    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
 static VIRTUAL_PL_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VIRTUAL_PL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static VIRTUAL_PL_DISK_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
-    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
 static FILE_DIALOG_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-pub fn active_netease_cookie() -> Option<String> {
-    ACTIVE_NE_COOKIE
-        .read()
-        .ok()
-        .map(|s| s.clone())
-        .filter(|s| !s.trim().is_empty())
-}
-
-pub fn active_qq_cookie() -> Option<String> {
-    ACTIVE_QQ_COOKIE
-        .read()
-        .ok()
-        .map(|s| s.clone())
-        .filter(|s| !s.trim().is_empty())
-}
-
-pub fn active_bili_cookie() -> Option<String> {
-    ACTIVE_BILI_COOKIE
-        .read()
-        .ok()
-        .map(|s| s.clone())
-        .filter(|s| !s.trim().is_empty())
-}
-
-pub fn active_bili_cdn_pref() -> BilibiliCdnPref {
-    ACTIVE_BILI_CDN_PREF
-        .read()
-        .map(|g| *g)
-        .unwrap_or(BilibiliCdnPref::Auto)
-}
-
-pub fn active_bili_prefer_dolby() -> bool {
-    ACTIVE_BILI_PREFER_DOLBY.load(std::sync::atomic::Ordering::Acquire)
-}
-
-pub fn active_spotify_quality() -> SpotifyQuality {
-    ACTIVE_SPOTIFY_QUALITY
-        .read()
-        .map(|g| *g)
-        .unwrap_or(SpotifyQuality::High256)
-}
+pub use runtime_ctx::{
+    active_bili_cdn_pref, active_bili_cookie, active_bili_prefer_dolby, active_netease_cookie,
+    active_qq_cookie, active_spotify_quality, get_active_playback_backend,
+    get_active_playing_backend, set_active_playback_backend, set_active_playing_backend,
+    sync_am_pending_runtime_paths,
+};
+use runtime_ctx::sync_backend_runtime_globals;
 
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
     b.to_u8()
 }
 
+#[cfg(test)]
 fn backend_from_u8(v: u8) -> PlaybackBackend {
     PlaybackBackend::from_u8(v)
-}
-
-pub fn set_active_playback_backend(b: PlaybackBackend) {
-    ACTIVE_PLAYBACK_BACKEND.store(backend_to_u8(b), std::sync::atomic::Ordering::Release);
-}
-
-pub fn get_active_playback_backend() -> PlaybackBackend {
-    backend_from_u8(ACTIVE_PLAYBACK_BACKEND.load(std::sync::atomic::Ordering::Acquire))
-}
-
-pub fn set_active_playing_backend(b: PlaybackBackend) {
-    ACTIVE_PLAYING_BACKEND.store(backend_to_u8(b), std::sync::atomic::Ordering::Release);
-}
-
-pub fn get_active_playing_backend() -> PlaybackBackend {
-    backend_from_u8(ACTIVE_PLAYING_BACKEND.load(std::sync::atomic::Ordering::Acquire))
-}
-
-pub fn sync_am_pending_runtime_paths(entries: &[am_import::AmPendingSyncEntry]) {
-    if let Ok(mut g) = ACTIVE_AM_PENDING_PATHS.write() {
-        g.clear();
-        for e in entries {
-            let trimmed = e.staged_path.trim();
-            if !e.id.is_empty() && !trimmed.is_empty() {
-                g.insert(e.id.clone(), PathBuf::from(trimmed));
-            }
-        }
-    }
 }
 
 pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
@@ -211,56 +120,6 @@ pub fn track_playback_backend(tr: &AgentTrackInput, fallback: PlaybackBackend) -
         PlaybackBackend::Spotify
     } else {
         fallback
-    }
-}
-
-fn sync_backend_runtime_globals(s: &AppSettings) {
-    set_active_playback_backend(s.playback_backend);
-    if let Ok(mut g) = ACTIVE_NE_COOKIE.write() {
-        *g = s.netease_cookie.clone();
-    }
-    if let Ok(mut g) = ACTIVE_NE_QUALITY.write() {
-        *g = s.netease_quality;
-    }
-    if let Ok(mut g) = ACTIVE_QQ_COOKIE.write() {
-        *g = s.qq_cookie.clone();
-    }
-    if let Ok(mut g) = ACTIVE_QQ_QUALITY.write() {
-        *g = s.qq_quality;
-    }
-    if let Ok(mut g) = ACTIVE_LOCAL_SOURCES.write() {
-        *g = s.local_sources.clone();
-    }
-    if let Ok(mut g) = ACTIVE_BILI_COOKIE.write() {
-        *g = s.bili_cookie.clone();
-    }
-    if let Ok(mut g) = ACTIVE_BILI_QUALITY.write() {
-        *g = s.bili_quality;
-    }
-    if let Ok(mut g) = ACTIVE_BILI_CDN_PREF.write() {
-        *g = s.bili_cdn_pref;
-    }
-    ACTIVE_BILI_PREFER_DOLBY.store(s.bili_prefer_dolby, std::sync::atomic::Ordering::Release);
-    if let Ok(mut g) = ACTIVE_SPOTIFY_TOKEN.write() {
-        *g = s.spotify_token.clone();
-    }
-    if let Ok(mut g) = ACTIVE_SPOTIFY_QUALITY.write() {
-        *g = s.spotify_quality;
-    }
-    let vol = if s.playback_volume.is_finite() {
-        s.playback_volume.clamp(0.0, 1.0)
-    } else {
-        0.75
-    };
-    am_agent::set_saved_volume(vol);
-    native_player::set_saved_volume(vol);
-    web_am_player::set_saved_volume(vol);
-    spotify_player::set_saved_volume(vol);
-    spotify_player::set_quality(s.spotify_quality);
-    if s.follow_system_default_output || s.preferred_output_device_id.trim().is_empty() {
-        audio_viz::set_preferred_output_device_id(None);
-    } else {
-        audio_viz::set_preferred_output_device_id(Some(s.preferred_output_device_id.clone()));
     }
 }
 
@@ -311,6 +170,7 @@ mod page_local;
 mod page_settings;
 mod playback_and_sync;
 mod render_loop;
+mod runtime_ctx;
 mod settings_model;
 mod settings_widgets;
 mod sidebar;

@@ -1202,9 +1202,11 @@ impl AppUi {
             let entries = self.am_pending_sync.clone();
             self.rt.spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = PENDING_SYNC_DISK_LOCK
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let Some(_guard) =
+                        runtime_ctx::lock_pending_sync_disk("app_ui::save_pending_sync_async")
+                    else {
+                        return;
+                    };
                     if PENDING_SYNC_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
                         am_import::save_pending_sync_entries(&entries);
                         if PENDING_SYNC_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
@@ -1224,9 +1226,11 @@ impl AppUi {
             let pls = self.am_virtual_playlists.clone();
             self.rt.spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = VIRTUAL_PL_DISK_LOCK
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let Some(_guard) =
+                        runtime_ctx::lock_virtual_pl_disk("app_ui::save_virtual_playlists_async")
+                    else {
+                        return;
+                    };
                     if VIRTUAL_PL_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
                         am_import::save_virtual_playlists(&pls);
                         if VIRTUAL_PL_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {

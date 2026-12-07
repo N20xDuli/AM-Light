@@ -732,10 +732,7 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
         }
     }
     if let Some(entry_id) = track.id.strip_prefix(am_import::AM_PENDING_ID_PREFIX) {
-        let cached_opt = ACTIVE_AM_PENDING_PATHS
-            .read()
-            .ok()
-            .and_then(|m| m.get(entry_id).cloned());
+        let cached_opt = runtime_ctx::am_pending_path(entry_id);
         let entry_id_owned = entry_id.to_string();
         let (staged_opt, fallback_source_id) = tokio::task::spawn_blocking(move || {
             let mut staged = cached_opt.filter(|p| p.is_file());
@@ -828,10 +825,7 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
         || track.id.starts_with("webdav:")
         || track.id.starts_with("subsonic:")
     {
-        let sources = ACTIVE_LOCAL_SOURCES
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let sources = runtime_ctx::local_sources_snapshot();
         let stream = local_media::resolve_track_stream(&sources, &track.id).await?;
         if let Some(eg) = expected_gen {
             if native_player::current_session_gen() != eg {
@@ -889,19 +883,11 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
     }
 
     if backend_tag == "bilibili" || track.id.starts_with("bili:") {
-        let ck = ACTIVE_BILI_COOKIE
-            .read()
-            .ok()
-            .map(|s| s.clone())
-            .filter(|s| !s.is_empty());
-        let q = ACTIVE_BILI_QUALITY
-            .read()
-            .map(|x| *x)
-            .unwrap_or(BilibiliQuality::High192k);
+        let (ck, q, cdn_pref, prefer_dolby) = runtime_ctx::bili_stream_creds();
         let opts = bilibili_api::BiliStreamResolveOpts {
             quality: q,
-            cdn_pref: active_bili_cdn_pref(),
-            prefer_dolby: active_bili_prefer_dolby(),
+            cdn_pref,
+            prefer_dolby,
         };
         let stream = bilibili_api::resolve_audio_stream_with_opts(&track.id, ck.as_deref(), opts).await?;
         if let Some(eg) = expected_gen {
@@ -924,30 +910,14 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
 
     let is_ne = backend_tag == "netease" || track.id.starts_with("ne:");
     let (stream, quality_tag) = if is_ne {
-        let ck = ACTIVE_NE_COOKIE
-            .read()
-            .ok()
-            .map(|s| s.clone())
-            .filter(|s| !s.is_empty());
-        let q = ACTIVE_NE_QUALITY
-            .read()
-            .map(|x| *x)
-            .unwrap_or(NetEaseQuality::ExHigh);
+        let (ck, q) = runtime_ctx::netease_stream_creds();
         let q_tag = format!("{q:?}");
         (
             netease_api::resolve_song_stream(&track.id, q, ck.as_deref()).await?,
             q_tag,
         )
     } else {
-        let ck = ACTIVE_QQ_COOKIE
-            .read()
-            .ok()
-            .map(|s| s.clone())
-            .filter(|s| !s.is_empty());
-        let q = ACTIVE_QQ_QUALITY
-            .read()
-            .map(|x| *x)
-            .unwrap_or(QQQuality::Mp3_320);
+        let (ck, q) = runtime_ctx::qq_stream_creds();
         let q_tag = format!("{q:?}");
         (
             qq_api::resolve_song_stream(&track.id, track.catalog_id.as_deref(), q, ck.as_deref())

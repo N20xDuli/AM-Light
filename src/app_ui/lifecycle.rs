@@ -1488,16 +1488,12 @@ impl AppUi {
         }
         if PENDING_SYNC_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
             PENDING_SYNC_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let _guard = PENDING_SYNC_DISK_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = runtime_ctx::lock_pending_sync_disk("app_ui::flush_pending_sync");
             am_import::save_pending_sync_entries(&self.am_pending_sync);
         }
         if VIRTUAL_PL_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
             VIRTUAL_PL_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let _guard = VIRTUAL_PL_DISK_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = runtime_ctx::lock_virtual_pl_disk("app_ui::flush_virtual_playlists");
             am_import::save_virtual_playlists(&self.am_virtual_playlists);
         }
         if self

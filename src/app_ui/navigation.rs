@@ -1574,6 +1574,23 @@ impl AppUi {
         })
     }
 
+    fn platform_detail_backend_for_kind(kind: &str) -> Option<PlaybackBackend> {
+        if kind.starts_with("ne-") {
+            Some(PlaybackBackend::NetEase)
+        } else if kind.starts_with("qq-") {
+            Some(PlaybackBackend::QQMusic)
+        } else if kind.starts_with("bili-")
+            || kind == bilibili_api::BILI_HIRES_KIND
+            || kind.eq_ignore_ascii_case("hires")
+        {
+            Some(PlaybackBackend::Bilibili)
+        } else if kind.starts_with("sp-") {
+            Some(PlaybackBackend::Spotify)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::app_ui) async fn fetch_container_detail_with_meta(
         sf: String,
         utok: Option<String>,
@@ -1581,36 +1598,11 @@ impl AppUi {
         id: String,
         title_hint: String,
     ) -> Result<(ContainerDetailData, Option<DetailExtraMeta>), String> {
-        if kind.starts_with("ne-") {
-            let ck = active_netease_cookie();
-            let det =
-                netease_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
-            let meta = DetailExtraMeta::from_platform_detail(&det);
-            return Ok((platform_detail_to_container(det), Some(meta)));
-        }
-        if kind.starts_with("qq-") {
-            let ck = active_qq_cookie();
-            let det =
-                qq_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
-            let meta = DetailExtraMeta::from_platform_detail(&det);
-            return Ok((platform_detail_to_container(det), Some(meta)));
-        }
-        if kind.starts_with("bili-")
-            || kind == bilibili_api::BILI_HIRES_KIND
-            || kind.eq_ignore_ascii_case("hires")
-        {
-            let ck = active_bili_cookie();
-            let det = bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref()).await?;
-            let meta = DetailExtraMeta::from_platform_detail(&det);
-            return Ok((platform_detail_to_container(det), Some(meta)));
-        }
-        if kind.starts_with("sp-") {
-            let tok = ACTIVE_SPOTIFY_TOKEN
-                .read()
-                .ok()
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            let det = spotify_api::fetch_platform_detail(&kind, &id, &tok).await?;
+        if let Some(be) = Self::platform_detail_backend_for_kind(&kind) {
+            let ctx = runtime_ctx::fetch_context_for(be);
+            let det = backends::backend_for(be)
+                .fetch_detail(kind, id, title_hint, ctx)
+                .await?;
             let meta = DetailExtraMeta::from_platform_detail(&det);
             return Ok((platform_detail_to_container(det), Some(meta)));
         }
@@ -1626,43 +1618,20 @@ impl AppUi {
         id: String,
         title_hint: String,
     ) -> Result<ContainerDetailData, String> {
-                if kind.starts_with("ne-") {
-                    let ck = active_netease_cookie();
-                    let det = netease_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
-                    return Ok(platform_detail_to_container(det));
-                }
-                if kind.starts_with("qq-") {
-                    let ck = active_qq_cookie();
-                    let det = qq_api::fetch_platform_detail(&kind, &id, &title_hint, ck.as_deref()).await?;
+                if let Some(be) = Self::platform_detail_backend_for_kind(&kind) {
+                    let ctx = runtime_ctx::fetch_context_for(be);
+                    let det = backends::backend_for(be)
+                        .fetch_detail(kind, id, title_hint, ctx)
+                        .await?;
                     return Ok(platform_detail_to_container(det));
                 }
                 if kind.starts_with("local-")
                     || kind.starts_with("subsonic-")
                     || kind.starts_with("webdav-")
                 {
-                    let sources = ACTIVE_LOCAL_SOURCES
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                    let sources = runtime_ctx::local_sources_snapshot();
                     let det = local_media::fetch_detail(&sources, &kind, &id).await?;
                     return Ok(local_detail_to_container(det));
-                }
-                if kind.starts_with("bili-")
-                    || kind == bilibili_api::BILI_HIRES_KIND
-                    || kind.eq_ignore_ascii_case("hires")
-                {
-                    let ck = active_bili_cookie();
-                    let det = bilibili_api::fetch_platform_detail(&kind, &id, ck.as_deref()).await?;
-                    return Ok(platform_detail_to_container(det));
-                }
-                if kind.starts_with("sp-") {
-                    let tok = ACTIVE_SPOTIFY_TOKEN
-                        .read()
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
-                    let det = spotify_api::fetch_platform_detail(&kind, &id, &tok).await?;
-                    return Ok(platform_detail_to_container(det));
                 }
                 if kind == "library-artists" || kind == "artists" || kind == "artist" {
                     let am_locale = i18n::am_api_locale();
