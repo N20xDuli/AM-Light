@@ -1,0 +1,829 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum FpsCap {
+    Hz60,
+    Hz72,
+    Adaptive60_72,
+    VSync,
+    Custom,
+}
+
+impl<'de> Deserialize<'de> for FpsCap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.as_str() {
+            "Hz60" => Self::Hz60,
+            "Hz72" => Self::Hz72,
+            "Adaptive60_72" => Self::Adaptive60_72,
+            "VSync" => Self::VSync,
+            "Custom" | "Hz90" | "Hz120" | "Hz144" | "Hz240" => Self::Custom,
+            _ => Self::VSync,
+        })
+    }
+}
+
+/// Resolves adaptive `[60/72]` target frame rate from the active monitor's refresh rate:
+/// exact multiples/near-multiples of 72 Hz (`72, 143, 144, 288, 360`) pick `72 Hz`;
+/// exact multiples/near-multiples of 60 Hz (`60, 120, 180, 239, 240`) pick `60 Hz`.
+#[inline]
+pub fn resolve_adaptive_60_72_hz(monitor_hz: u32) -> u32 {
+    if monitor_hz < 70 {
+        return 60;
+    }
+    let div60 = monitor_hz % 60 == 0;
+    let div72 = monitor_hz % 72 == 0;
+    if div72 && !div60 {
+        return 72;
+    }
+    if div60 && !div72 {
+        return 60;
+    }
+    if div72 && div60 {
+        return 72;
+    }
+    for k in 1..=8u32 {
+        let d72 = monitor_hz.abs_diff(72 * k);
+        let d60 = monitor_hz.abs_diff(60 * k);
+        if d72 <= 2 && d72 < d60 {
+            return 72;
+        }
+        if d60 <= 2 && d60 <= d72 {
+            return 60;
+        }
+    }
+    let f = monitor_hz as f32;
+    let err60 = (f / 60.0 - (f / 60.0).round()).abs();
+    let err72 = (f / 72.0 - (f / 72.0).round()).abs();
+    if err72 < err60 { 72 } else { 60 }
+}
+
+/// Computes `(dxgi_sync_interval, resolved_hz, software_interval_ns)` for a given `FpsCap`,
+/// monitor refresh rate, and custom FPS value.
+#[inline]
+pub fn resolve_cap_sync_and_hz(
+    cap: FpsCap,
+    monitor_hz: u32,
+    custom_fps: u32,
+) -> (u32, u32, Option<u64>) {
+    let mon = monitor_hz.clamp(30, 500);
+    let cust = custom_fps.clamp(30, 360);
+    if cap == FpsCap::VSync {
+        return (1, mon, None);
+    }
+    let hz = match cap {
+        FpsCap::Hz60 => 60,
+        FpsCap::Hz72 => 72,
+        FpsCap::Adaptive60_72 => resolve_adaptive_60_72_hz(mon),
+        FpsCap::Custom => cust,
+        FpsCap::VSync => mon,
+    };
+    if let Some(k) = (1..=4u32).find(|&k| mon.abs_diff(hz * k) <= 2) {
+        (k, hz, Some(1_000_000_000u64 / (hz as u64)))
+    } else {
+        (
+            0,
+            hz,
+            Some((1_000_000_000u64 / (hz as u64)).saturating_sub(150_000)),
+        )
+    }
+}
+
+impl FpsCap {
+    pub const ALL: [FpsCap; 5] = [
+        FpsCap::Hz60,
+        FpsCap::Hz72,
+        FpsCap::Adaptive60_72,
+        FpsCap::VSync,
+        FpsCap::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FpsCap::Hz60 => "60",
+            FpsCap::Hz72 => "72",
+            FpsCap::Adaptive60_72 => "自适应 [60/72]",
+            FpsCap::VSync => "垂直同步",
+            FpsCap::Custom => "自定义",
+        }
+    }
+
+    pub fn resolved_label(self, monitor_hz: u32, custom_fps: u32) -> String {
+        let mon = monitor_hz.clamp(30, 500);
+        match self {
+            FpsCap::Hz60 => "60 Hz".to_string(),
+            FpsCap::Hz72 => "72 Hz".to_string(),
+            FpsCap::Adaptive60_72 => format!("自适应 {}Hz", resolve_adaptive_60_72_hz(mon)),
+            FpsCap::VSync => format!("垂直同步 {}Hz", mon),
+            FpsCap::Custom => format!("自定义 {}Hz", custom_fps.clamp(30, 360)),
+        }
+    }
+
+    pub fn target_interval_ns(self) -> Option<u64> {
+        match self {
+            FpsCap::Hz60 => Some(16_400_000), // slightly under 16.66ms to guarantee >=60Hz!
+            FpsCap::Hz72 => Some(13_750_000),
+            FpsCap::Adaptive60_72 => Some(16_400_000),
+            FpsCap::VSync => None,
+            FpsCap::Custom => Some(8_280_000),
+        }
+    }
+}
+
+pub(in crate::app_ui) fn default_true() -> bool {
+    true
+}
+
+pub(in crate::app_ui) fn default_custom_fps() -> u32 {
+    120
+}
+
+pub(in crate::app_ui) fn default_vsync_cap() -> FpsCap {
+    FpsCap::VSync
+}
+
+pub(in crate::app_ui) fn default_playback_volume() -> f64 {
+    0.75
+}
+
+pub(in crate::app_ui) fn default_liquid_glass_refraction() -> f32 {
+    1.0
+}
+
+pub(in crate::app_ui) fn default_liquid_glass_dispersion() -> f32 {
+    1.0
+}
+
+pub(in crate::app_ui) fn default_custom_bg_color() -> [u8; 3] {
+    [28, 74, 142]
+}
+
+pub(in crate::app_ui) fn default_custom_bg_dim() -> f32 {
+    0.36
+}
+
+pub(in crate::app_ui) fn default_custom_bg_blur() -> f32 {
+    0.0
+}
+
+pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
+    ([28, 74, 142], "深海蓝宝"),
+    ([76, 48, 136], "星云靛紫"),
+    ([128, 30, 62], "深红酒韵"),
+    ([22, 102, 86], "松林苍翠"),
+    ([22, 92, 122], "深海青岚"),
+    ([126, 72, 34], "暖木焦糖"),
+    ([104, 42, 92], "玫瑰梅紫"),
+    ([54, 58, 68], "深空石墨"),
+];
+
+pub const TOP_BAR_GUARD_H: f32 = 58.0;
+pub const AM_LIBRARY_ARTISTS_PATH: &str =
+    "v1/me/library/artists?limit=100&include=catalog&l=zh-Hans-CN";
+
+pub(crate) fn is_artist_media_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "artists"
+            | "artist"
+            | "library-artists"
+            | "ne-artist"
+            | "qq-artist"
+            | "local-artist"
+            | "subsonic-artist"
+            | "bili-up"
+            | "sp-artist"
+    )
+}
+
+pub(crate) fn is_exportable_playlist_kind(kind: &str) -> bool {
+    kind.contains("playlist")
+        || matches!(
+            kind,
+            "ne-daily"
+                | "qq-liked"
+                | "sp-liked"
+                | "bili-fav"
+                | "bili-season"
+                | "bili-series"
+                | "bili-channel"
+                | "bili-toview"
+                | "bili-hires"
+                | "local-folder"
+                | "webdav-folder"
+        )
+}
+
+pub(crate) fn compute_cover_launch_radius(
+    from_radius: f32,
+    target_size: f32,
+    is_artist: bool,
+    ease: f32,
+) -> f32 {
+    let target_rad = if is_artist {
+        target_size.max(0.0) * 0.5
+    } else {
+        14.0
+    };
+    from_radius + (target_rad - from_radius) * ease.clamp(0.0, 1.0)
+}
+
+/// Action taken when the user clicks the main window close (`×`) button or presses Alt+F4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CloseWindowAction {
+    #[default]
+    Ask,
+    MinimizeToTray,
+    Exit,
+}
+
+/// Clarity / compression policy for the Lyrics page static cover & `lyrics_cover` motion art slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LyricsCoverClarityMode {
+    #[default]
+    Auto,
+    Compressed,
+    Uncompressed,
+}
+
+/// Returns `true` when the Lyrics page cover & `lyrics_cover` motion art should bypass standard
+/// compression (1400px static hero decode / 1080p AVC motion tier).
+pub fn should_disable_lyrics_cover_compression(
+    mode: LyricsCoverClarityMode,
+    phys_size: (u32, u32),
+) -> bool {
+    match mode {
+        LyricsCoverClarityMode::Uncompressed => true,
+        LyricsCoverClarityMode::Compressed => false,
+        LyricsCoverClarityMode::Auto => phys_size.0 >= 2560 || phys_size.1 >= 1440,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub storefront: String,
+    pub storefront_customized: bool,
+    pub user_token: String,
+    pub token_cleared_by_user: bool,
+    pub use_builtin_service: bool,
+    #[serde(default = "default_true")]
+    pub smtc_publish_enabled: bool,
+    #[serde(default)]
+    pub playback_backend: PlaybackBackend,
+    #[serde(default = "default_true")]
+    pub web_am_hide_window: bool,
+    #[serde(default)]
+    pub netease_cookie: String,
+    #[serde(default)]
+    pub netease_uid: u64,
+    #[serde(default)]
+    pub netease_nickname: String,
+    #[serde(default)]
+    pub netease_vip_label: String,
+    #[serde(default)]
+    pub netease_vip_level: i64,
+    #[serde(default)]
+    pub netease_is_vip: bool,
+    #[serde(default)]
+    pub netease_quality: NetEaseQuality,
+    #[serde(default = "default_true")]
+    pub netease_scrobble: bool,
+    #[serde(default)]
+    pub qq_cookie: String,
+    #[serde(default)]
+    pub qq_uin: String,
+    #[serde(default)]
+    pub qq_nickname: String,
+    #[serde(default)]
+    pub qq_quality: QQQuality,
+    #[serde(default)]
+    pub local_sources: Vec<LocalNasSource>,
+    #[serde(default)]
+    pub lyrics_library_dirs: Vec<String>,
+    #[serde(default)]
+    pub bili_cookie: String,
+    #[serde(default)]
+    pub bili_nickname: String,
+    #[serde(default)]
+    pub bili_uid: u64,
+    #[serde(default)]
+    pub bili_quality: BilibiliQuality,
+    #[serde(default)]
+    pub bili_cdn_pref: BilibiliCdnPref,
+    #[serde(default)]
+    pub bili_prefer_dolby: bool,
+    #[serde(default = "default_true")]
+    pub bili_report_history: bool,
+    #[serde(default)]
+    pub spotify_token: String,
+    #[serde(default)]
+    pub spotify_user_id: String,
+    #[serde(default)]
+    pub spotify_display_name: String,
+    #[serde(default)]
+    pub spotify_is_premium: bool,
+    #[serde(default)]
+    pub spotify_quality: SpotifyQuality,
+    pub viz_fps_cap: FpsCap,
+    #[serde(default = "default_custom_fps")]
+    pub viz_custom_fps: u32,
+    #[serde(default = "default_vsync_cap")]
+    pub lyrics_fps_cap: FpsCap,
+    #[serde(default = "default_custom_fps")]
+    pub lyrics_custom_fps: u32,
+    #[serde(default)]
+    pub lyrics_limit_unfocused_fps: bool,
+    pub viz_default_style: VizStyle,
+    pub sidebar_collapsed: bool,
+    pub window_corner_radius: f32,
+    #[serde(default = "default_true")]
+    pub liquid_glass_enabled: bool,
+    #[serde(default)]
+    pub liquid_glass_v2_migrated: bool,
+    #[serde(default)]
+    pub liquid_glass_style: LiquidGlassStyle,
+    #[serde(default = "default_liquid_glass_refraction")]
+    pub liquid_glass_refraction: f32,
+    #[serde(default = "default_liquid_glass_dispersion")]
+    pub liquid_glass_dispersion: f32,
+    #[serde(default = "default_true")]
+    pub page_cache_enabled: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_left_enlarged: bool,
+    #[serde(default)]
+    pub lyrics_center_axis: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_latin_by_word: bool,
+    #[serde(default)]
+    pub lyrics_non_emphasis_effect: NonEmphasisLyricsEffect,
+    #[serde(default)]
+    pub lyrics_auto_emphasis: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_latin_long_word_float: bool,
+    #[serde(default)]
+    pub lyrics_latin_letter_spacing: LyricsLatinLetterSpacing,
+    #[serde(default)]
+    pub lyrics_lift_distance: LyricsLiftDistance,
+    #[serde(default = "default_true")]
+    pub lyrics_frontier_wave: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_cjk_wave_shear: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_end_hold_glow: bool,
+    #[serde(default)]
+    pub lyrics_blur_downsample: bool,
+    #[serde(default)]
+    pub perf_policy: PerfPolicyConfig,
+    #[serde(default = "default_true")]
+    pub motion_artwork_enabled: bool,
+    #[serde(default)]
+    pub lyrics_cover_clarity: LyricsCoverClarityMode,
+    #[serde(default = "default_true")]
+    pub live_eq_icon_spectrum: bool,
+    #[serde(default)]
+    pub aggressive_memory_release: bool,
+    pub reduce_motion: bool,
+    pub reduce_transparency: bool,
+    pub lyrics_free_blur: bool,
+    #[serde(default)]
+    pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
+    #[serde(default)]
+    pub lyrics_immersive_mode: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_auto_hide_trad_zh_translation: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_show_translation: bool,
+    #[serde(default)]
+    pub lyrics_font_style: d2d_renderer::LyricsFontStyle,
+    #[serde(default)]
+    pub language: AppLanguage,
+    #[serde(default = "default_playback_volume")]
+    pub playback_volume: f64,
+    pub hidden_sidebar_keys: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_download_silent_install: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
+    #[serde(default)]
+    pub last_seen_version: String,
+    /// When batch-importing a playlist into Apple Music, automatically download unmatched tracks
+    /// from NetEase / QQ streams, decrypt `.ncm`, convert FLAC -> ALAC, and stage into AM Library.
+    #[serde(default)]
+    pub transfer_fallback_am_upload: bool,
+    /// Action on clicking window `×` / `WM_CLOSE` (`Ask` opens first-run prompt modal).
+    #[serde(default)]
+    pub close_window_action: CloseWindowAction,
+    /// Whether audio output dynamically follows Windows OS default render device.
+    #[serde(default = "default_true")]
+    pub follow_system_default_output: bool,
+    /// Pinned WASAPI output device ID when `follow_system_default_output == false`.
+    #[serde(default)]
+    pub preferred_output_device_id: String,
+    /// Last surfaced crash or hang diagnostic log mtime (Unix seconds) so startup banners fire once per incident.
+    #[serde(default)]
+    pub last_seen_diag_log_mtime: u64,
+    /// Custom application canvas background mode (`Default` / `SolidColor` / `CustomMedia`).
+    #[serde(default)]
+    pub custom_bg_mode: CustomBgMode,
+    /// Custom solid background RGB (`[r, g, b]`) used when `custom_bg_mode == SolidColor`.
+    #[serde(default = "default_custom_bg_color")]
+    pub custom_bg_color: [u8; 3],
+    /// Local path to custom background image, vector SVG, animated GIF/WebP/SVG, or looping video.
+    #[serde(default)]
+    pub custom_bg_path: String,
+    /// Custom background dimming scrim strength (`0.0..=0.85`) preserving foreground text readability.
+    #[serde(default = "default_custom_bg_dim")]
+    pub custom_bg_dim: f32,
+    /// Custom background Gaussian softness blur radius (`0.0..=24.0` DIP).
+    #[serde(default = "default_custom_bg_blur")]
+    pub custom_bg_blur: f32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            storefront: "cn".to_string(),
+            storefront_customized: false,
+            user_token: String::new(),
+            token_cleared_by_user: false,
+            use_builtin_service: true,
+            smtc_publish_enabled: true,
+            playback_backend: PlaybackBackend::AppleMusicNative,
+            web_am_hide_window: true,
+            netease_cookie: String::new(),
+            netease_uid: 0,
+            netease_nickname: String::new(),
+            netease_vip_label: String::new(),
+            netease_vip_level: 0,
+            netease_is_vip: false,
+            netease_quality: NetEaseQuality::ExHigh,
+            netease_scrobble: true,
+            qq_cookie: String::new(),
+            qq_uin: String::new(),
+            qq_nickname: String::new(),
+            qq_quality: QQQuality::Mp3_320,
+            local_sources: Vec::new(),
+            lyrics_library_dirs: Vec::new(),
+            bili_cookie: String::new(),
+            bili_nickname: String::new(),
+            bili_uid: 0,
+            bili_quality: BilibiliQuality::High192k,
+            bili_cdn_pref: BilibiliCdnPref::Auto,
+            bili_prefer_dolby: false,
+            bili_report_history: true,
+            spotify_token: String::new(),
+            spotify_user_id: String::new(),
+            spotify_display_name: String::new(),
+            spotify_is_premium: false,
+            spotify_quality: SpotifyQuality::High256,
+            viz_fps_cap: FpsCap::VSync,
+            viz_custom_fps: 120,
+            lyrics_fps_cap: FpsCap::VSync,
+            lyrics_custom_fps: 120,
+            lyrics_limit_unfocused_fps: false,
+            viz_default_style: VizStyle::AudioInspector,
+            sidebar_collapsed: false,
+            window_corner_radius: 12.0,
+            liquid_glass_enabled: true,
+            liquid_glass_v2_migrated: true,
+            liquid_glass_style: LiquidGlassStyle::Auto,
+            liquid_glass_refraction: default_liquid_glass_refraction(),
+            liquid_glass_dispersion: default_liquid_glass_dispersion(),
+            page_cache_enabled: true,
+            lyrics_left_enlarged: true,
+            lyrics_center_axis: false,
+            lyrics_latin_by_word: true,
+            lyrics_non_emphasis_effect: NonEmphasisLyricsEffect::None,
+            lyrics_auto_emphasis: false,
+            lyrics_latin_long_word_float: true,
+            lyrics_latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
+            lyrics_lift_distance: LyricsLiftDistance::Large,
+            lyrics_frontier_wave: true,
+            lyrics_cjk_wave_shear: true,
+            lyrics_end_hold_glow: true,
+            lyrics_blur_downsample: false,
+            perf_policy: PerfPolicyConfig::default(),
+            motion_artwork_enabled: true,
+            lyrics_cover_clarity: LyricsCoverClarityMode::Auto,
+            live_eq_icon_spectrum: true,
+            aggressive_memory_release: false,
+            reduce_motion: false,
+            reduce_transparency: false,
+            lyrics_free_blur: false,
+            lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
+            lyrics_immersive_mode: false,
+            lyrics_auto_hide_trad_zh_translation: true,
+            lyrics_show_translation: true,
+            lyrics_font_style: d2d_renderer::LyricsFontStyle::default(),
+            language: AppLanguage::Auto,
+            playback_volume: default_playback_volume(),
+            hidden_sidebar_keys: Vec::new(),
+            auto_check_updates: true,
+            auto_download_silent_install: false,
+            skipped_update_version: String::new(),
+            last_seen_version: String::new(),
+            transfer_fallback_am_upload: false,
+            close_window_action: CloseWindowAction::Ask,
+            follow_system_default_output: true,
+            preferred_output_device_id: String::new(),
+            last_seen_diag_log_mtime: 0,
+            custom_bg_mode: CustomBgMode::Default,
+            custom_bg_color: default_custom_bg_color(),
+            custom_bg_path: String::new(),
+            custom_bg_dim: default_custom_bg_dim(),
+            custom_bg_blur: default_custom_bg_blur(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn config_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(2);
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                let dir = PathBuf::from(base).join("AMLight");
+                let _ = fs::create_dir_all(&dir);
+                let p = dir.join("settings_v2.json");
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        paths
+    }
+
+    pub(in crate::app_ui) fn write_file_atomically(path: &PathBuf, content: &str) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!("settings_v2.{}.{seq}.tmp", std::process::id());
+        let tmp_path = path.with_file_name(tmp_name);
+        let wrote_tmp = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if wrote_tmp.is_ok() {
+            if fs::rename(&tmp_path, path).is_ok() {
+                return;
+            }
+            // Retry once briefly if antivirus/indexer briefly holds the target handle on Windows
+            std::thread::sleep(std::time::Duration::from_millis(18));
+            if fs::rename(&tmp_path, path).is_ok() {
+                return;
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        if fs::write(path, content).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(24));
+            let _ = fs::write(path, content);
+        }
+    }
+
+    pub(in crate::app_ui) fn load_from_paths_raw(paths: &[PathBuf]) -> Option<Self> {
+        let mut parsed_list: Vec<(std::time::SystemTime, Self)> = Vec::new();
+        for p in paths {
+            if let Ok(txt) = fs::read_to_string(p) {
+                if let Ok(mut s) = serde_json::from_str::<Self>(&txt) {
+                    s.user_token = am_api::normalize_user_token(&s.user_token);
+                    s.perf_policy.sanitize();
+                    if !s.netease_cookie.trim().is_empty() {
+                        let norm_ne = netease_api::normalize_netease_cookie(&s.netease_cookie);
+                        if netease_api::has_music_u_cookie(&norm_ne) {
+                            s.netease_cookie = norm_ne;
+                        }
+                    }
+                    let mtime = fs::metadata(p)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    parsed_list.push((mtime, s));
+                }
+            }
+        }
+        if parsed_list.is_empty() {
+            return None;
+        }
+        // Prefer the most recently modified valid settings file, while recovering missing
+        // credentials from any mirror copy (APPDATA <-> LOCALAPPDATA) if one write was interrupted!
+        parsed_list.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut primary = parsed_list.remove(0).1;
+        for (_, other) in parsed_list {
+            if primary.user_token.is_empty()
+                && !primary.token_cleared_by_user
+                && !other.user_token.is_empty()
+            {
+                primary.user_token = other.user_token;
+            }
+            if !netease_api::has_music_u_cookie(&primary.netease_cookie)
+                && netease_api::has_music_u_cookie(&other.netease_cookie)
+            {
+                primary.netease_cookie = other.netease_cookie;
+                if primary.netease_uid == 0 {
+                    primary.netease_uid = other.netease_uid;
+                }
+                if primary.netease_nickname.is_empty() {
+                    primary.netease_nickname = other.netease_nickname;
+                }
+                if primary.netease_vip_label.is_empty() {
+                    primary.netease_vip_label = other.netease_vip_label;
+                    primary.netease_vip_level = other.netease_vip_level;
+                    primary.netease_is_vip = other.netease_is_vip;
+                }
+            }
+            if primary.qq_cookie.is_empty() && !other.qq_cookie.is_empty() {
+                primary.qq_cookie = other.qq_cookie;
+                if primary.qq_uin.is_empty() {
+                    primary.qq_uin = other.qq_uin;
+                }
+                if primary.qq_nickname.is_empty() {
+                    primary.qq_nickname = other.qq_nickname;
+                }
+            }
+        }
+        Some(primary)
+    }
+
+    pub fn load_from_paths(paths: &[PathBuf]) -> Option<Self> {
+        let mut s = Self::load_from_paths_raw(paths)?;
+        s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
+            s.liquid_glass_refraction.clamp(0.0, 1.8)
+        } else {
+            default_liquid_glass_refraction()
+        };
+        s.liquid_glass_dispersion = if s.liquid_glass_dispersion.is_finite() {
+            s.liquid_glass_dispersion.clamp(0.0, 2.0)
+        } else {
+            default_liquid_glass_dispersion()
+        };
+        s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
+            s.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        s.custom_bg_blur = if s.custom_bg_blur.is_finite() {
+            s.custom_bg_blur.clamp(0.0, 24.0)
+        } else {
+            default_custom_bg_blur()
+        };
+        if !s.liquid_glass_v2_migrated {
+            s.liquid_glass_enabled = true;
+            s.liquid_glass_v2_migrated = true;
+        }
+        Some(s)
+    }
+
+    pub fn save_to_paths(&self, paths: &[PathBuf]) {
+        if let Ok(txt) = serde_json::to_string_pretty(self) {
+            for p in paths {
+                Self::write_file_atomically(p, &txt);
+            }
+        }
+    }
+
+    /// Fast non-blocking startup loader: reads `settings_v2.json` immediately without scanning
+    /// `%LOCALAPPDATA%\...\INetCache` on the UI thread (official client detection runs asynchronously).
+    pub fn load_fast() -> Self {
+        let mut s = Self::load_from_paths_raw(&Self::config_paths()).unwrap_or_default();
+        s.window_corner_radius = s.window_corner_radius.clamp(0.0, 28.0);
+        s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
+            s.liquid_glass_refraction.clamp(0.0, 1.8)
+        } else {
+            default_liquid_glass_refraction()
+        };
+        s.liquid_glass_dispersion = if s.liquid_glass_dispersion.is_finite() {
+            s.liquid_glass_dispersion.clamp(0.0, 2.0)
+        } else {
+            default_liquid_glass_dispersion()
+        };
+        s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
+            s.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        s.custom_bg_blur = if s.custom_bg_blur.is_finite() {
+            s.custom_bg_blur.clamp(0.0, 24.0)
+        } else {
+            default_custom_bg_blur()
+        };
+        s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
+        s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
+        s.playback_volume = if s.playback_volume.is_finite() {
+            s.playback_volume.clamp(0.0, 1.0)
+        } else {
+            default_playback_volume()
+        };
+        let mut dirty = false;
+        if !s.liquid_glass_v2_migrated {
+            s.liquid_glass_enabled = true;
+            s.liquid_glass_v2_migrated = true;
+            dirty = true;
+        }
+        am_agent::set_active_storefront(&s.storefront);
+        i18n::set_active_language(s.language);
+        sync_backend_runtime_globals(&s);
+        if dirty {
+            s.save();
+        }
+        s
+    }
+
+    pub fn load_with_official() -> (Self, am_api::OfficialClientAccountInfo) {
+        let mut s = Self::load_from_paths_raw(&Self::config_paths()).unwrap_or_default();
+        s.window_corner_radius = s.window_corner_radius.clamp(0.0, 28.0);
+        s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
+            s.liquid_glass_refraction.clamp(0.0, 1.8)
+        } else {
+            default_liquid_glass_refraction()
+        };
+        s.liquid_glass_dispersion = if s.liquid_glass_dispersion.is_finite() {
+            s.liquid_glass_dispersion.clamp(0.0, 2.0)
+        } else {
+            default_liquid_glass_dispersion()
+        };
+        s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
+            s.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        s.custom_bg_blur = if s.custom_bg_blur.is_finite() {
+            s.custom_bg_blur.clamp(0.0, 24.0)
+        } else {
+            default_custom_bg_blur()
+        };
+        s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
+        s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
+        s.playback_volume = if s.playback_volume.is_finite() {
+            s.playback_volume.clamp(0.0, 1.0)
+        } else {
+            default_playback_volume()
+        };
+        let official = am_api::detect_official_am_account();
+        let mut dirty = false;
+
+        // One-time migration for rebuilt iOS 26 optical Liquid Glass: enable by default on upgrade
+        // while allowing users to toggle it off permanently afterwards.
+        if !s.liquid_glass_v2_migrated {
+            s.liquid_glass_enabled = true;
+            s.liquid_glass_v2_migrated = true;
+            dirty = true;
+        }
+
+        // Auto-adopt official Apple Music desktop client's signed-in storefront when not manually overridden
+        if !s.storefront_customized {
+            if let Some(ref off_sf) = official.storefront {
+                if !off_sf.is_empty() && s.storefront != *off_sf {
+                    s.storefront = off_sf.clone();
+                    dirty = true;
+                }
+            }
+        }
+
+        // Auto-import Media-User-Token & storefront from previous am-light installation if available
+        if s.user_token.is_empty() && !s.token_cleared_by_user {
+            let legacy = am_api::import_legacy_amlight_credentials();
+            if let Some(tok) = legacy.user_token {
+                if !tok.is_empty() {
+                    s.user_token = tok;
+                    dirty = true;
+                }
+            }
+            if !s.storefront_customized && official.storefront.is_none() {
+                if let Some(leg_sf) = legacy.storefront {
+                    if !leg_sf.is_empty() && s.storefront != leg_sf {
+                        s.storefront = leg_sf;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        am_agent::set_active_storefront(&s.storefront);
+        i18n::set_active_language(s.language);
+        sync_backend_runtime_globals(&s);
+        if dirty {
+            s.save();
+        }
+        (s, official)
+    }
+
+    pub fn load() -> Self {
+        Self::load_with_official().0
+    }
+
+    pub fn save(&self) {
+        am_agent::set_active_storefront(&self.storefront);
+        i18n::set_active_language(self.language);
+        sync_backend_runtime_globals(self);
+        self.save_to_paths(&Self::config_paths());
+    }
+}

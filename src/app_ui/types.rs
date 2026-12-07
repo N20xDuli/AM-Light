@@ -1,0 +1,2077 @@
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageRoute {
+    Home,
+    Browse,
+    Radio,
+    Visualizer,
+    Search,
+    LibRecent,
+    LibArtists,
+    LibAlbums,
+    LibSongs,
+    LibForYou,
+    LibDownloads,
+    LocalMusic,
+    LibPlaylists,
+    ContainerDetail {
+        kind: String, // "albums", "playlists", "library-albums", "library-playlists"
+        id: String,
+        title_hint: String,
+    },
+    Settings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavHistoryEntry {
+    pub route: PageRoute,
+    pub scroll_y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MinimalNavPage {
+    /// Root Minimal Mode sidebar: Discover (collapsed), Library (collapsed), Playlists (expanded).
+    Root,
+    /// Drilled-in sidebar-style list view for any route (`Home`, `Browse`, `Radio`, Library, or `ContainerDetail`).
+    List(PageRoute),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MediaCardItem {
+    pub id: String,
+    pub kind: String, // "albums", "playlists", "songs", "library-albums", "library-playlists"
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub artwork_url: Option<String>,
+    pub badge: Option<String>,
+    pub track_input: Option<AgentTrackInput>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ArtistReleaseSection {
+    pub key: String,
+    pub title: String,
+    pub items: Vec<MediaCardItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContainerDetailData {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub artwork_url: Option<String>,
+    pub motion_video_url: Option<String>,
+    pub tracks: Vec<AgentTrackInput>,
+    pub related_albums: Vec<MediaCardItem>,
+    #[serde(default)]
+    pub release_sections: Vec<ArtistReleaseSection>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ContextMenuTarget {
+    Track(AgentTrackInput),
+    Container {
+        kind: String,
+        id: String,
+        title: String,
+        subtitle: String,
+        artwork_url: Option<String>,
+        tracks: std::sync::Arc<[AgentTrackInput]>,
+    },
+    PlaylistCard {
+        backend: PlaybackBackend,
+        card: MediaCardItem,
+    },
+    NowPlaying,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub anchor: RectF,
+    pub target: ContextMenuTarget,
+    pub show_playlist_submenu: bool,
+    pub show_artist_submenu: bool,
+    pub from_lyrics: bool,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+    pub menu_rect: RectF,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtistPickerModal {
+    pub artists: Vec<String>,
+    pub source_title: String,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+}
+
+pub const PLAYLIST_TRANSFER_CONCURRENCY: usize = 6;
+
+#[derive(Clone, Debug)]
+pub struct PlaylistTransferState {
+    pub source_title: String,
+    pub source_kind: String,
+    pub source_tracks: Vec<AgentTrackInput>,
+    pub target_backend: PlaybackBackend,
+    pub fallback_download_to_am_library: bool,
+    pub running: bool,
+    pub done: bool,
+    pub completed: usize,
+    pub matched: usize,
+    pub fallback_imported: usize,
+    pub fallback_failed: usize,
+    pub total: usize,
+    pub current_track_name: String,
+    pub result_msg: Option<String>,
+    pub error_msg: Option<String>,
+    pub created_playlist_id: Option<String>,
+    pub matched_tracks: Vec<AgentTrackInput>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateAvailableModalState {
+    pub info: ReleaseUpdateInfo,
+    pub notes_lines: Vec<String>,
+    pub downloading: bool,
+    pub download_progress: f32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub staged_installer_path: Option<PathBuf>,
+    pub error_msg: Option<String>,
+    pub status_text: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WhatsNewModalState {
+    pub version: String,
+    pub summary_lines: Vec<String>,
+}
+
+/// Formats raw GitHub release notes or embedded changelog text into concise display lines
+/// suitable for Apple-style Update Available & Post-Update Summary modals.
+pub fn format_release_notes_preview(notes: &str, max_lines: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in notes.lines() {
+        if out.len() >= max_lines {
+            break;
+        }
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("---")
+            || line.starts_with("```")
+            || line.starts_with("| ")
+            || line.starts_with("|---")
+        {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low.contains("sha256") || low.contains("sha-256") || low.contains("checksum") {
+            continue;
+        }
+        let cleaned = line
+            .trim_start_matches('#')
+            .trim()
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim_start_matches("• ")
+            .replace("**", "")
+            .replace('`', "");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let is_bullet = line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ");
+        let formatted = if is_bullet {
+            format!("• {cleaned}")
+        } else {
+            cleaned.to_string()
+        };
+        out.push(formatted);
+    }
+    if out.is_empty() {
+        out.push("• 体验优化与问题修复".to_string());
+    }
+    out
+}
+
+/// Bounded concurrent cross-platform playlist track matcher (`Semaphore` + `JoinSet`).
+/// Preserves exact source track ordering via original indices, reports live per-track progress,
+/// and immediately aborts all in-flight worker tasks on cancellation or task abort (`JoinSet` drop).
+pub async fn match_playlist_tracks_concurrent<F, Fut, P>(
+    tracks: Vec<AgentTrackInput>,
+    concurrency: usize,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    matcher: F,
+    mut on_progress: P,
+) -> Option<Vec<AgentTrackInput>>
+where
+    F: Fn(AgentTrackInput) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<AgentTrackInput>> + Send + 'static,
+    P: FnMut(usize, usize, usize, &str, &str),
+{
+    let total = tracks.len();
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    let limit = concurrency.max(1);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+    let matcher = std::sync::Arc::new(matcher);
+    let mut join_set: tokio::task::JoinSet<(usize, String, String, Option<AgentTrackInput>)> =
+        tokio::task::JoinSet::new();
+    let mut ordered: Vec<Option<AgentTrackInput>> = vec![None; total];
+    let mut next_idx = 0usize;
+    let mut completed = 0usize;
+    let mut matched = 0usize;
+
+    while next_idx < total || !join_set.is_empty() {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            join_set.abort_all();
+            return None;
+        }
+        while next_idx < total && join_set.len() < limit {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                join_set.abort_all();
+                return None;
+            }
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                join_set.abort_all();
+                return None;
+            };
+            let idx = next_idx;
+            next_idx += 1;
+            let src = tracks[idx].clone();
+            let name = src.name.clone();
+            let artist = src.artist_name.clone();
+            let m = std::sync::Arc::clone(&matcher);
+            let cancel_c = std::sync::Arc::clone(&cancel);
+            join_set.spawn(async move {
+                let _permit = permit;
+                if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                    return (idx, name, artist, None);
+                }
+                let hit = m(src).await;
+                (idx, name, artist, hit)
+            });
+        }
+        if let Some(joined) = join_set.join_next().await {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                join_set.abort_all();
+                return None;
+            }
+            if let Ok((idx, name, artist, hit)) = joined {
+                completed += 1;
+                if let Some(track) = hit {
+                    matched += 1;
+                    ordered[idx] = Some(track);
+                }
+                on_progress(completed, matched, total, &name, &artist);
+            }
+        }
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(ordered.into_iter().flatten().collect())
+}
+
+/// Same bounded concurrent matcher as `match_playlist_tracks_concurrent`, but also preserves the
+/// exact ordered list of unmatched source tracks so Apple Music batch import can optionally
+/// check existing library songs, download, decrypt (NCM), transcode (FLAC -> ALAC), and stage them.
+pub async fn match_playlist_tracks_with_unmatched<F, Fut, P>(
+    tracks: Vec<AgentTrackInput>,
+    concurrency: usize,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    matcher: F,
+    mut on_progress: P,
+) -> Option<(Vec<AgentTrackInput>, Vec<AgentTrackInput>)>
+where
+    F: Fn(AgentTrackInput) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<AgentTrackInput>> + Send + 'static,
+    P: FnMut(usize, usize, usize, &str, &str),
+{
+    let total = tracks.len();
+    if total == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let limit = concurrency.max(1);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+    let matcher = std::sync::Arc::new(matcher);
+    let mut join_set: tokio::task::JoinSet<(usize, String, String, Option<AgentTrackInput>)> =
+        tokio::task::JoinSet::new();
+    let mut ordered_hits: Vec<Option<AgentTrackInput>> = vec![None; total];
+    let mut next_idx = 0usize;
+    let mut completed = 0usize;
+    let mut matched = 0usize;
+
+    while next_idx < total || !join_set.is_empty() {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            join_set.abort_all();
+            return None;
+        }
+        while next_idx < total && join_set.len() < limit {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                join_set.abort_all();
+                return None;
+            }
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                join_set.abort_all();
+                return None;
+            };
+            let idx = next_idx;
+            next_idx += 1;
+            let src = tracks[idx].clone();
+            let name = src.name.clone();
+            let artist = src.artist_name.clone();
+            let m = std::sync::Arc::clone(&matcher);
+            let cancel_c = std::sync::Arc::clone(&cancel);
+            join_set.spawn(async move {
+                let _permit = permit;
+                if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                    return (idx, name, artist, None);
+                }
+                let hit = m(src).await;
+                (idx, name, artist, hit)
+            });
+        }
+        if let Some(joined) = join_set.join_next().await {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                join_set.abort_all();
+                return None;
+            }
+            if let Ok((idx, name, artist, hit)) = joined {
+                completed += 1;
+                if let Some(track) = hit {
+                    matched += 1;
+                    ordered_hits[idx] = Some(track);
+                }
+                on_progress(completed, matched, total, &name, &artist);
+            }
+        }
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let mut matched_tracks = Vec::with_capacity(matched);
+    let mut unmatched_tracks = Vec::with_capacity(total.saturating_sub(matched));
+    for (src, hit) in tracks.into_iter().zip(ordered_hits.into_iter()) {
+        match hit {
+            Some(m) => matched_tracks.push(m),
+            None => unmatched_tracks.push(src),
+        }
+    }
+    Some((matched_tracks, unmatched_tracks))
+}
+
+/// Minimum interval (ms) between UI progress wakeups during 6-way playlist transfer so 5,000-track
+/// playlists never flood the Win32 message queue while ALWAYS emitting the final completion update.
+pub const PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS: u64 = 40;
+
+/// Unified async seek anti-bounce window (ms) shared across all playback backends so stale poll
+/// snapshots never snap lyrics or playhead back to the prior line after clicking a lyric line.
+pub const UNIFIED_SEEK_ANTIBOUNCE_MS: u64 = 450;
+
+/// Maximum number of top warning banner toasts shown per session for Apple Music playback
+/// command/state mismatches; subsequent occurrences still log & update the bottom-left error badge.
+pub const PLAYBACK_MISMATCH_MAX_TOASTS: u32 = 3;
+pub const BANNER_DEFAULT_DURATION_MS: u64 = 4500;
+pub const BANNER_MISMATCH_DURATION_MS: u64 = 7500;
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlaylistProgressThrottle {
+    pub(in crate::app_ui) interval: std::time::Duration,
+    pub(in crate::app_ui) last_emit: Option<Instant>,
+}
+
+impl PlaylistProgressThrottle {
+    pub fn new(interval_ms: u64) -> Self {
+        Self {
+            interval: std::time::Duration::from_millis(interval_ms),
+            last_emit: None,
+        }
+    }
+
+    pub fn should_emit_at(&mut self, now: Instant, completed: usize, total: usize) -> bool {
+        if total == 0 || completed >= total {
+            self.last_emit = Some(now);
+            return true;
+        }
+        match self.last_emit {
+            None => {
+                self.last_emit = Some(now);
+                true
+            }
+            Some(prev) if now.saturating_duration_since(prev) >= self.interval => {
+                self.last_emit = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    pub fn should_emit(&mut self, completed: usize, total: usize) -> bool {
+        self.should_emit_at(Instant::now(), completed, total)
+    }
+}
+
+pub enum AsyncMsg {
+    HomeLoaded {
+        albums: Vec<MediaCardItem>,
+        playlists: Vec<MediaCardItem>,
+        songs: Vec<AgentTrackInput>,
+    },
+    RadioLoaded(Vec<MediaCardItem>),
+    SearchDebounceDue {
+        gen: u64,
+    },
+    SearchCompleted {
+        seq: u64,
+        backend: PlaybackBackend,
+        cache_key: String,
+        query: String,
+        res: Result<SearchCatalogPayload, String>,
+    },
+    LibraryCardsLoaded {
+        backend: PlaybackBackend,
+        route_key: String,
+        cards: Vec<MediaCardItem>,
+    },
+    LibrarySongsLoaded {
+        backend: PlaybackBackend,
+        songs: Vec<AgentTrackInput>,
+    },
+    SidebarPlaylistsLoaded {
+        backend: PlaybackBackend,
+        playlists: Vec<MediaCardItem>,
+    },
+    ContainerLoaded {
+        seq: u64,
+        backend: PlaybackBackend,
+        req_kind: String,
+        expected_id: String,
+        res: Result<ContainerDetailData, String>,
+        extra_meta: Option<DetailExtraMeta>,
+    },
+    PlaylistBackgroundUpdated {
+        backend: PlaybackBackend,
+        data: ContainerDetailData,
+    },
+    PeriodicPlaylistSyncDue,
+    DownloadsLoaded(Result<DownloadsOverview, String>),
+    PlaybackUpdated(SmtcState),
+    AgentStatusUpdated(AgentStatus),
+    AudioPrefsLoaded(AudioPrefs),
+    DevicesLoaded(Vec<AudioOutputDevice>),
+    BinauralUpdated(BinauralStatus),
+    AuthVerified(AuthVerifyResult),
+    ArtworkBytes {
+        url: String,
+        hero: bool,
+        bytes: Vec<u8>,
+    },
+    ArtworkDecoded {
+        req_key: String,
+        url: String,
+        hero: bool,
+        priority: bool,
+        req_epoch: u64,
+        decoded: crate::d2d_renderer::DecodedArtworkCpu,
+    },
+    DetailPrefetched {
+        backend: PlaybackBackend,
+        req_kind: String,
+        expected_id: String,
+        res: Result<(ContainerDetailData, Option<DetailExtraMeta>), String>,
+    },
+    ArtworkFailed {
+        req_key: String,
+    },
+    ArtworkCancelled {
+        req_key: String,
+    },
+    OfficialAccountDetected {
+        official: am_api::OfficialClientAccountInfo,
+        legacy_token: Option<String>,
+        legacy_storefront: Option<String>,
+        show_banner: bool,
+    },
+    SmtcCatalogEnriched {
+        meta_key: String,
+        adam_id: String,
+        artwork_url: Option<String>,
+        audio_quality: Option<String>,
+        stream_specs: Option<audio_viz::StreamAudioSpecs>,
+        validated_with_dur: bool,
+    },
+    SmtcThumbnailBytesReady {
+        track_key: String,
+        bytes: Vec<u8>,
+    },
+    LyricsFetched {
+        key: String,
+        seq: u64,
+        lyrics: Option<ParsedLyrics>,
+    },
+    BannerNotice(String),
+    BannerError(String),
+    DrmDiagUpdated {
+        report: DrmDiagReport,
+        banner: Option<(String, bool)>,
+    },
+    AmpCompatUpdated {
+        report: AmpCompatReport,
+        banner: Option<(String, bool)>,
+    },
+    HomeShelvesLoaded(Vec<EditorialShelf>),
+    BrowseShelvesLoaded(Vec<EditorialShelf>),
+    RadioShelvesLoaded(Vec<EditorialShelf>),
+    TrackMotionVideoResolved {
+        track_key: String,
+        video_url: Option<String>,
+    },
+    UpdateCheckResult {
+        latest_tag: Option<String>,
+        release_url: Option<String>,
+        release_info: Option<ReleaseUpdateInfo>,
+        message: String,
+        is_newer: bool,
+        manual: bool,
+    },
+    UpdateDownloadProgress {
+        tag: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloadFinished {
+        tag: String,
+        info: ReleaseUpdateInfo,
+        auto_launch: bool,
+        result: Result<PendingUpdateManifest, String>,
+    },
+    BackendHomeLoaded {
+        backend: PlaybackBackend,
+        home_shelves: Vec<EditorialShelf>,
+        browse_shelves: Vec<EditorialShelf>,
+        albums: Vec<MediaCardItem>,
+        playlists: Vec<MediaCardItem>,
+        songs: Vec<AgentTrackInput>,
+    },
+    BackendRadioLoaded {
+        backend: PlaybackBackend,
+        shelves: Vec<EditorialShelf>,
+        cards: Vec<MediaCardItem>,
+    },
+    NetEaseAccountVerified(netease_api::NetEaseAccountInfo),
+    NetEaseQrStarted(NetEaseQrState),
+    NetEaseQrPolled {
+        unikey: String,
+        code: i64,
+        message: String,
+        cookie: Option<String>,
+    },
+    QQAccountVerified(qq_api::QQAccountInfo),
+    QQQrSessionCreated(u64, Result<qq_api::QQQrSession, String>),
+    QQQrPolled(String, Result<qq_api::QQQrPollResult, String>),
+    LocalHomeLoaded(local_media::LocalHomeBundle),
+    LocalCoversMatched(HashMap<String, String>),
+    LocalViewportCoversFinished,
+    LocalTrackCoverRematched {
+        track_id: String,
+        artwork_url: Option<String>,
+        title: String,
+    },
+    LocalCoversBatchRematchFinished {
+        matched_count: usize,
+    },
+    PlaybackControlRejected {
+        error: String,
+        refresh: Option<SmtcState>,
+    },
+    PlayingLocalTrackCoverMatched {
+        track_id: String,
+        artwork_url: String,
+    },
+    LocalLibraryWatchTriggered(local_media::WatchEvent),
+    LyricsLibraryIndexed {
+        count: usize,
+        refetch_playing: bool,
+    },
+    LyricsLibraryDirPicked(PathBuf),
+    LocalSourceTested {
+        ok: bool,
+        message: String,
+    },
+    LocalFolderPicked(PathBuf),
+    LocalAudioFilesPicked(Vec<PathBuf>),
+    LocalAudioTracksResolved {
+        tracks: Vec<AgentTrackInput>,
+        from_drop: bool,
+    },
+    LocalLyricsFilePicked(PathBuf),
+    LocalLyricsFileParsed(Result<ParsedLyrics, String>),
+    LyricsCustomFontImported(Result<(PathBuf, String), String>),
+    CustomBgFilePicked(PathBuf),
+    AmUploadAudioFilesPicked {
+        target_playlist_id: Option<String>,
+        paths: Vec<PathBuf>,
+    },
+    UnseenDiagLogDetected {
+        mtime: u64,
+        is_hang: bool,
+    },
+    ClearPlaybackLoading,
+    BiliAccountVerified(bilibili_api::BiliAccountInfo),
+    BiliQrStarted(NetEaseQrState),
+    BiliQrPolled {
+        unikey: String,
+        code: i64,
+        message: String,
+        cookie: Option<String>,
+    },
+    BiliDirectDetailOpened {
+        seq: u64,
+        backend: PlaybackBackend,
+        detail: ContainerDetailData,
+        extra_meta: Option<DetailExtraMeta>,
+    },
+    SleepTimerCheckDue {
+        gen: u64,
+    },
+    WebAmStatusUpdated(WebAmStatus),
+    SpotifyStatusUpdated(spotify_player::SpotifyWebStatus),
+    SpotifyAccountVerified(spotify_api::SpotifyAccountInfo),
+    SpotifyDirectDetailOpened {
+        seq: u64,
+        backend: PlaybackBackend,
+        detail: ContainerDetailData,
+    },
+    ResolvedArtistNav {
+        backend: PlaybackBackend,
+        kind: String,
+        id: String,
+        name: String,
+    },
+    ResolvedAlbumNav {
+        backend: PlaybackBackend,
+        kind: String,
+        id: String,
+        name: String,
+    },
+    PlaylistTransferProgress {
+        gen: u64,
+        completed: usize,
+        matched: usize,
+        fallback_imported: usize,
+        fallback_failed: usize,
+        total: usize,
+        current_name: String,
+    },
+    PlaylistTransferDone {
+        gen: u64,
+        ok: bool,
+        message: String,
+        target_backend: PlaybackBackend,
+        created_playlist_id: Option<String>,
+        matched_tracks: Vec<AgentTrackInput>,
+        fallback_imported: usize,
+        fallback_failed: usize,
+    },
+    ListenTogetherCreated(Result<ListenTogetherStatus, String>),
+    ListenTogetherJoined(Result<(ListenTogetherStatus, Vec<AgentTrackInput>), String>),
+    ListenTogetherStatusPolled(Result<ListenTogetherStatus, String>),
+    ListenTogetherPlaylistLoaded(Result<Vec<AgentTrackInput>, String>),
+    ListenTogetherInvitesLoaded(Result<Vec<ListenTogetherInvite>, String>),
+    ListenTogetherMutualFriendsLoaded(Result<Vec<ListenTogetherFriend>, String>),
+    ListenTogetherFriendInvited {
+        friend_uid: u64,
+        friend_name: String,
+        res: Result<Option<ListenTogetherStatus>, String>,
+    },
+    ListenTogetherShortLinkResolved(Result<ParsedListenInvite, String>),
+    ListenTogetherEnded(Result<bool, String>),
+    AmAutoAddPendingCountUpdated(usize),
+    AmPendingSyncUpserted(am_import::AmPendingSyncEntry),
+    AmVirtualPlaylistCreated(am_import::VirtualPlaylist),
+    AmPlaylistTracksMutated {
+        playlist_id: String,
+        notice: String,
+    },
+    AmSidebarPlaylistsCacheRefreshed(Vec<MediaCardItem>),
+    AmSyncEntryStatusUpdated {
+        entry_id: String,
+        status: am_import::AmSyncVerifyStatus,
+        synced_lib_id: Option<String>,
+        linked_playlist_ids: Vec<String>,
+        auto_add_filename: Option<String>,
+        last_error: Option<String>,
+    },
+    AmSyncVerifyProgress {
+        status_text: String,
+    },
+    AmSyncVerifyFinished {
+        verified_count: usize,
+        local_only_count: usize,
+        failed_count: usize,
+        playlist_linked_count: usize,
+        playlist_id: Option<String>,
+        affected_playlist_ids: Vec<String>,
+        summary: String,
+        is_err: bool,
+    },
+    LocalAmUploadDone {
+        ok_count: usize,
+        fail_count: usize,
+        alac_count: usize,
+        skipped_existing_count: usize,
+        first_title: String,
+        err_summary: Option<String>,
+    },
+    NetEasePersonalFmBatchLoaded {
+        gen: u64,
+        is_initial: bool,
+        result: Result<Vec<AgentTrackInput>, String>,
+    },
+    LocalPlayHistoryLoaded(PlayHistoryDiskStore),
+    PlayHistoryLoaded {
+        backend: PlaybackBackend,
+        bundle: PlayHistoryBundle,
+    },
+    BackendHomeSectionsLoaded {
+        backend: PlaybackBackend,
+        data: HomePageData,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailExtraMeta {
+    pub creator: Option<(String, String, String)>, // (name, kind, id)
+    pub extra_tags: Vec<String>,
+    pub initial_track_index: Option<usize>,
+    pub is_subscribed: Option<bool>,
+}
+
+impl DetailExtraMeta {
+    pub(in crate::app_ui) fn from_platform_detail(det: &PlatformDetail) -> Self {
+        let creator = det
+            .creator_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| {
+                let kind = det.creator_kind.as_deref().unwrap_or("").trim();
+                let id = det.creator_id.as_deref().unwrap_or("").trim();
+                if !kind.is_empty() && !id.is_empty() {
+                    Some((name.to_string(), kind.to_string(), id.to_string()))
+                } else {
+                    None
+                }
+            });
+        Self {
+            creator,
+            extra_tags: det.extra_tags.clone(),
+            initial_track_index: det.initial_track_index,
+            is_subscribed: det.is_subscribed,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedSmtcEnrichment {
+    pub adam_id: String,
+    pub artwork_url: Option<String>,
+    pub audio_quality: Option<String>,
+    pub stream_specs: Option<audio_viz::StreamAudioSpecs>,
+    pub validated_with_dur: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ActiveDrag {
+    LyricsSeek(RectF),
+    LyricsVolume(RectF),
+    MiniPlayerSeek(RectF),
+    PopoverVolume(RectF),
+    BinauralWidth(RectF),
+    BinauralRoom(RectF),
+    WindowCornerRadius(RectF),
+    LiquidGlassRefraction(RectF),
+    LiquidGlassDispersion(RectF),
+    CustomBgRed(RectF),
+    CustomBgGreen(RectF),
+    CustomBgBlue(RectF),
+    CustomBgDim(RectF),
+    CustomBgBlur(RectF),
+    VizCustomFps(RectF),
+    LyricsCustomFps(RectF),
+    LyricsFontScale(RectF),
+    PerfMemPressureThreshold(RectF),
+    PerfCpuAmpleCeiling(RectF),
+    SearchTextSelect,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SleepTimerMode {
+    #[default]
+    Off,
+    Minutes {
+        total_minutes: u32,
+        deadline: Instant,
+    },
+    EndOfTrack {
+        armed_track_key: String,
+    },
+}
+
+impl SleepTimerMode {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn remaining_sec(&self) -> Option<u64> {
+        match self {
+            Self::Minutes { deadline, .. } => {
+                let now = Instant::now();
+                Some(deadline.saturating_duration_since(now).as_secs())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn short_badge(&self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::Minutes { .. } => {
+                let rem = self.remaining_sec().unwrap_or(0);
+                let m = rem / 60;
+                let s = rem % 60;
+                Some(format!("⏱ {:02}:{:02}", m, s))
+            }
+            Self::EndOfTrack { .. } => Some("⏱ 播完停".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NasEditorState {
+    pub open: bool,
+    pub kind: LocalSourceKind,
+    pub path_or_url: String,
+    pub username: String,
+    pub password: String,
+    /// `Some(0)`=path/url, `Some(1)`=username, `Some(2)`=password
+    pub focused_field: Option<u8>,
+    pub field_rects: [RectF; 3],
+    pub testing: bool,
+    pub test_result: Option<(bool, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum UiAction {
+    SwallowClick,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    ToggleMinimalMode,
+    ExitMinimalModeAndOpenLyrics,
+    ToggleMinimalSectionDiscover,
+    ToggleMinimalSectionLibrary,
+    ToggleMinimalSectionPlaylists,
+    MinimalOpenRoute(PageRoute),
+    MinimalNavigateBack,
+    Navigate(PageRoute),
+    OpenContainerFromCard {
+        kind: String,
+        id: String,
+        title_hint: String,
+        artwork_url: Option<String>,
+        motion_video_url: Option<String>,
+        card_rect: RectF,
+        card_radius: f32,
+    },
+    CoverFlowSelect(i32),
+    ToggleAlbumsCoverFlow,
+    NavigateBack,
+    ToggleSidebar,
+    ToggleSidebarEdit,
+    ToggleSidebarItemHidden(String),
+    ToggleSectionLibrary,
+    ToggleSectionPlaylists,
+    FocusSearch,
+    ClearSearch,
+    SetSearchFilter(u8),
+    SetArtistReleaseTab(usize),
+    RunSearchQuery(String),
+    ClearRecentSearches,
+    PlayContainer {
+        kind: String,
+        id: String,
+        shuffle: bool,
+    },
+    PlayDetailTracks {
+        start_index: usize,
+        shuffle: bool,
+    },
+    PlayTrackList {
+        source: TrackListSource,
+        index: usize,
+    },
+    PlaySingleTrack(AgentTrackInput),
+    AddContainerToLibrary {
+        kind: String,
+        id: String,
+    },
+    AddSongToLibrary(String),
+    TogglePlayPause,
+    PrevTrack,
+    NextTrack,
+    SeekRatio(f64),
+    SetVolumeRatio(f64),
+    ScrubMiniPlayerSeek(RectF),
+    ScrubPopoverVolume(RectF),
+    ToggleShuffleMode,
+    ToggleRepeatMode,
+    ToggleLyricsOverlay,
+    ToggleQueuePopover,
+    ToggleMorePopover,
+    JumpQueueIndex(usize),
+    RefreshCurrentView,
+    // Downloads actions
+    OpenDownloadsFolder,
+    OpenLogsFolder,
+    TogglePauseDownloads(bool),
+    RevealDownload(String),
+    DeleteDownload(String),
+    // Settings actions
+    SetAppLanguage(AppLanguage),
+    SetPlaybackBackend(PlaybackBackend),
+    StartWebAmLogin,
+    ToggleWebAmWindow,
+    SyncWebAmToken,
+    ShutdownWebAm,
+    StartSpotifyLogin,
+    ToggleSpotifyWindow,
+    SyncSpotifyToken,
+    PasteSpotifyToken,
+    VerifySpotifyAccount,
+    ShutdownSpotify,
+    LogoutSpotify,
+    SetSpotifyQuality(SpotifyQuality),
+    StartNetEaseQrLogin,
+    CancelNetEaseQrLogin,
+    PasteNetEaseCookie,
+    ClearNetEaseAuth,
+    SetNetEaseQuality(NetEaseQuality),
+    ToggleNetEaseScrobble,
+    OpenWebNetEase,
+    OpenWebQQMusic,
+    StartQQQrLogin(qq_api::QQQrLoginMode),
+    CancelQQQrLogin,
+    PasteQQCookie,
+    ClearQQAuth,
+    SetQQQuality(QQQuality),
+    // Local / NAS source manager & standalone Local Music actions
+    PickLocalFolder,
+    PickLyricsLibraryDir,
+    RemoveLyricsLibraryDir(String),
+    PickLocalAudioFiles,
+    SetLocalMusicSubTab(LocalMusicSubTab),
+    PlayLocalMusicShuffled,
+    FocusLocalFilter,
+    ClearLocalFilter,
+    ToggleLocalSourcesChips,
+    RevealLocalTrackInExplorer(String),
+    ToggleNasEditor,
+    SetNasEditorKind(LocalSourceKind),
+    FocusNasField(u8),
+    TestNasConnection,
+    SaveNasSource,
+    RemoveLocalSource(String),
+    RescanLocalLibrary,
+    OpenSettingsForLocalNas,
+    // Bilibili Audio actions
+    StartBiliQrLogin,
+    CancelBiliQrLogin,
+    PasteBiliCookie,
+    VerifyBiliAccount,
+    ClearBiliAuth,
+    SetBiliQuality(BilibiliQuality),
+    SetBiliCdnPref(BilibiliCdnPref),
+    ToggleBiliPreferDolby,
+    ToggleBiliReportHistory,
+    OpenWebBilibili,
+    // Unified HomeSection & Listening History actions
+    ToggleHomeShelfExpand(String),
+    OpenShelfMore(ShelfMoreTarget),
+    PlayShelfTrack {
+        from_browse: bool,
+        section_index: usize,
+        track_index: usize,
+    },
+    SetPlayHistoryTab(PlayHistoryTab),
+    ClearLocalPlayHistory,
+    PlayHistoryTrackList {
+        tab: PlayHistoryTab,
+        index: usize,
+    },
+    // Sleep timer (`0`=off, `15`/`30`/`45`/`60`=minutes, `999`=end of track)
+    SetSleepTimer(u32),
+    SetStorefront(String),
+    SyncOfficialClientAccount,
+    CheckDrmHealth,
+    RunDrmRepair,
+    OpenDrmFixRepo,
+    OpenSettingsToDiagnostics,
+    VerifyAmpCommandTable,
+    OpenAppleMusicStore,
+    ClearPlaybackMismatchErrors,
+    FocusTokenBox,
+    PasteUserToken,
+    OpenWebAppleMusic,
+    VerifyUserToken,
+    ClearUserToken,
+    SetUseBuiltinService(bool),
+    DisconnectBuiltinService,
+    SetStreamingQuality {
+        lossless: bool,
+        quality: i64,
+    },
+    SetAtmosMode(i64),
+    ToggleSoundCheck,
+    ToggleCrossfade,
+    ToggleSmtcPublish,
+    SelectOutputDevice(String),
+    ToggleOutputDevicePopover,
+    CloseOutputDevicePopover,
+    SelectFollowSystemDefaultOutput,
+    SetCloseWindowAction(CloseWindowAction),
+    ClosePromptToggleRemember,
+    ClosePromptChoose(CloseWindowAction),
+    ClosePromptCancel,
+    StartNetEaseHeartbeatMode {
+        song_id: Option<String>,
+        playlist_id: Option<String>,
+    },
+    SetVizFpsCap(FpsCap),
+    SetLyricsFpsCap(FpsCap),
+    SetVizCustomFps(u32),
+    ScrubVizCustomFps(RectF),
+    SetLyricsCustomFps(u32),
+    ScrubLyricsCustomFps(RectF),
+    ToggleLyricsLimitUnfocusedFps,
+    SetWindowCornerRadius(f32),
+    ScrubWindowCornerRadius(RectF),
+    ToggleLiquidGlass,
+    SetLiquidGlassStyle(LiquidGlassStyle),
+    ScrubLiquidGlassRefraction(RectF),
+    ScrubLiquidGlassDispersion(RectF),
+    SetCustomBgMode(CustomBgMode),
+    SetCustomBgColor([u8; 3]),
+    ScrubCustomBgRed(RectF),
+    ScrubCustomBgGreen(RectF),
+    ScrubCustomBgBlue(RectF),
+    ScrubCustomBgDim(RectF),
+    ScrubCustomBgBlur(RectF),
+    PickCustomBgFile,
+    ClearCustomBgFile,
+    TogglePageCache,
+    ClearPageCache,
+    NudgeLyricsOffset(f64),
+    ResetLyricsOffset,
+    ToggleLyricsLeftEnlarged,
+    ToggleLyricsCenterAxis,
+    CycleLyricsSourceFromMenu,
+    ToggleLyricsLatinByWord,
+    SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect),
+    ToggleLyricsAutoEmphasis,
+    ToggleLyricsLatinLongWordFloat,
+    SetLyricsLatinLetterSpacing(LyricsLatinLetterSpacing),
+    SetLyricsLiftDistance(LyricsLiftDistance),
+    ToggleLyricsFrontierWave,
+    ToggleLyricsCjkWaveShear,
+    ToggleLyricsEndHoldGlow,
+    ToggleLyricsBlurDownsample,
+    SetLyricsCoverClarity(LyricsCoverClarityMode),
+    // Collapsible Adaptive Performance Policy actions
+    TogglePerfPolicyExpanded,
+    SetPerfPolicyMode(PerfPolicyMode),
+    TogglePerfHighLoadGuard,
+    SetPerfDropWindowSec(f32),
+    SetPerfHwLoadThresholdPct(u8),
+    TogglePerfWatchGpu,
+    TogglePerfWatchCpu,
+    TogglePerfWatchVram,
+    TogglePerfWatchRam,
+    TogglePerfDegradeDisableGlass,
+    TogglePerfDegradeLyricsBlurDownsample,
+    TogglePerfDegradeLimitHomeMotionSlots,
+    TogglePerfMemPressureGuard,
+    SetPerfMemPressureThresholdPct(u8),
+    ScrubPerfMemPressureThreshold(RectF),
+    SetPerfCpuAmpleCeilingPct(u8),
+    ScrubPerfCpuAmpleCeiling(RectF),
+    TogglePerfMemEnableAggressiveTrim,
+    TogglePerfMemDisableHomeMotion,
+    TogglePerfMemDisableLyricsMotion,
+    ToggleMotionArtwork,
+    ToggleLiveEqIconSpectrum,
+    ToggleAggressiveMemoryRelease,
+    ToggleLyricsBlurMode,
+    SetLyricsAuroraPipeline(LyricsAuroraPipeline),
+    ToggleLyricsAuroraPipeline,
+    ToggleLyricsImmersiveMode,
+    ToggleLyricsAutoHideTradZhTranslation,
+    SetLyricsFontScale(f32),
+    ScrubLyricsFontScale(RectF),
+    SetLyricsFontWeight(d2d_renderer::LyricsFontWeightPreset),
+    ToggleLyricsFontItalic,
+    ImportLyricsCustomFont,
+    ResetLyricsCustomFont,
+    ToggleReduceMotion,
+    ToggleReduceTransparency,
+    CloseNarrowSidebarOverlay,
+    // Context menus (`•••`), Artist/Album quick nav, Play Next, Add to Playlist, Cross-Platform Transfer
+    OpenTrackContextMenu {
+        track: AgentTrackInput,
+        anchor: RectF,
+    },
+    OpenDetailContextMenu {
+        anchor: RectF,
+    },
+    OpenPlaylistCardContextMenu {
+        card: MediaCardItem,
+        anchor: RectF,
+    },
+    ExportCurrentDetailJson,
+    ExportPlaylistCardJson {
+        backend: PlaybackBackend,
+        card: MediaCardItem,
+    },
+    CloseContextMenu,
+    PlayNextTrack(AgentTrackInput),
+    ToggleContextPlaylistSubmenu,
+    ToggleContextArtistSubmenu,
+    AddTrackToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        track: AgentTrackInput,
+    },
+    GoToArtistByName(String),
+    GoToArtistExact(String),
+    OpenArtistPicker {
+        artists: Vec<String>,
+        source_title: String,
+    },
+    CloseArtistPicker,
+    GoToAlbumByName {
+        album_name: String,
+        artist_name: String,
+    },
+    OpenPlaylistTransferModal,
+    ClosePlaylistTransferModal,
+    SelectTransferTarget(PlaybackBackend),
+    ToggleTransferFallbackUpload,
+    OpenAmAutoAddFolder,
+    UploadLocalFilesToAmLibrary,
+    SyncStagedFilesToAppleMusic,
+    SyncAmLibraryAndVerify {
+        playlist_id: Option<String>,
+    },
+    CancelAmLibrarySync,
+    RetrySyncSinglePendingTrack(String),
+    RemovePendingTrackFromPlaylist {
+        entry_id: String,
+        playlist_id: String,
+    },
+    DeletePendingSyncEntry(String),
+    DeleteVirtualPlaylist(String),
+    StartPlaylistTransfer,
+    PlayTransferMatchedTracks,
+    ImportTrackToAmLibrary {
+        track: AgentTrackInput,
+        target_playlist: Option<(String, String)>,
+    },
+    OpenListenTogetherModal,
+    CloseListenTogetherModal,
+    LtCreateRoom,
+    LtJoinFromClipboard,
+    LtJoinInvite {
+        room_id: String,
+        inviter_id: Option<u64>,
+    },
+    LtRefreshStatus,
+    LtForceResync,
+    LtFetchInboxInvites,
+    LtFetchMutualFriends,
+    LtInviteFriend {
+        friend_uid: u64,
+        friend_name: String,
+    },
+    LtSetModalTab(u8),
+    LtCopyShareUrl,
+    LtSyncRoomPlaylist,
+    LtPlayRoomTrack(usize),
+    LtEndOrLeaveRoom,
+    ImportLocalLyricsFromMenu,
+    RematchLocalTrackCover(AgentTrackInput),
+    RematchAllLocalCovers,
+    RematchCurrentLyrics,
+    RematchLocalTrackLyrics(AgentTrackInput),
+    CheckForUpdates,
+    ToggleAutoCheckUpdates,
+    ToggleAutoDownloadSilentInstall,
+    OpenUpdateAvailableModal,
+    CloseUpdateModal,
+    StartAutoUpdateNow,
+    SkipThisUpdateVersion,
+    DisableAutoCheckUpdates,
+    DismissWhatsNewModal,
+    OpenUrl(String),
+    // Hidden-by-default spatial audio flavor disclosure
+    ToggleAdvancedSpatialDisclosure,
+    ToggleBinauralEnabled,
+    ToggleBinauralBypass,
+    SetBinauralPreset(String),
+    AdjustBinauralWidth(f32),
+    AdjustBinauralRoom(f32),
+    ScrubBinauralWidth(RectF),
+    ScrubBinauralRoom(RectF),
+    DismissBanner,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchCatalogPayload {
+    pub artists: Vec<MediaCardItem>,
+    pub albums: Vec<MediaCardItem>,
+    pub playlists: Vec<MediaCardItem>,
+    pub songs: Vec<AgentTrackInput>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedSearchEntry {
+    pub payload: SearchCatalogPayload,
+    pub fetched_at: Instant,
+    pub last_used: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum LocalMusicSubTab {
+    #[default]
+    Songs,
+    Albums,
+    Artists,
+    Folders,
+    Playlists,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TrackListSource {
+    HomeSongs,
+    SearchSongs,
+    SearchLocalSongs,
+    LibrarySongs,
+    LocalMusicSongs,
+    DetailTracks,
+}
+
+#[derive(Clone, Debug)]
+pub struct HitRegion {
+    pub rect: RectF,
+    pub action: UiAction,
+}
+
+/// Tokio runtime wrapper whose `Drop` uses a bounded shutdown timeout (`450ms`) so blocked
+/// background `spawn_blocking` I/O or COM calls can never leave zombie processes on exit.
+pub struct ManagedRuntime(pub(in crate::app_ui) Option<tokio::runtime::Runtime>);
+
+impl ManagedRuntime {
+    pub fn new(rt: tokio::runtime::Runtime) -> Self {
+        Self(Some(rt))
+    }
+}
+
+impl std::ops::Deref for ManagedRuntime {
+    type Target = tokio::runtime::Runtime;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("ManagedRuntime active before drop")
+    }
+}
+
+impl Drop for ManagedRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_timeout(std::time::Duration::from_millis(450));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CadenceStats {
+    pub home_full_redraw_count: u64,
+    pub home_video_frame_present_count: u64,
+    pub home_non_video_playing_redraws: u64,
+    pub home_dirty_rect_frames: u64,
+}
+
+type TrackSliceO1Sig = (u64, usize, usize, u64, u64);
+type PendingSyncO1Sig = (usize, usize, u64);
+
+#[inline]
+pub(in crate::app_ui) fn track_slice_o1_sig(tracks: &[AgentTrackInput], rev: u64) -> TrackSliceO1Sig {
+    let first_h = tracks
+        .first()
+        .map_or(0, |t| fnv1a_hover_key(&t.id, &t.name));
+    let last_h = tracks
+        .last()
+        .map_or(0, |t| fnv1a_hover_key(&t.id, &t.name));
+    (rev, tracks.len(), tracks.as_ptr() as usize, first_h, last_h)
+}
+
+#[inline]
+pub(in crate::app_ui) fn card_slice_o1_sig(cards: &[MediaCardItem], rev: u64) -> TrackSliceO1Sig {
+    let first_h = cards
+        .first()
+        .map_or(0, |c| fnv1a_hover_key(&c.id, &c.title));
+    let last_h = cards
+        .last()
+        .map_or(0, |c| fnv1a_hover_key(&c.id, &c.title));
+    (rev, cards.len(), cards.as_ptr() as usize, first_h, last_h)
+}
+
+#[inline]
+pub(in crate::app_ui) fn pending_sync_o1_sig(entries: &[am_import::AmPendingSyncEntry]) -> PendingSyncO1Sig {
+    let mut h = 0xcbf29ce484222325u64;
+    for e in entries.iter().take(4).chain(entries.iter().rev().take(4)) {
+        h ^= fnv1a_hover_key(&e.id, &e.staged_path);
+        h = h.rotate_left(7) ^ (e.target_playlists.len() as u64);
+    }
+    (entries.len(), entries.as_ptr() as usize, h)
+}
+
+pub(in crate::app_ui) struct CachedLibSongsHybrid {
+    pub(in crate::app_ui) sig: Option<(TrackSliceO1Sig, PendingSyncO1Sig, u8)>,
+    pub(in crate::app_ui) tracks: std::sync::Arc<[AgentTrackInput]>,
+}
+
+impl Default for CachedLibSongsHybrid {
+    fn default() -> Self {
+        Self {
+            sig: None,
+            tracks: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+        }
+    }
+}
+
+pub(in crate::app_ui) struct CachedDetailTracksHybrid {
+    pub(in crate::app_ui) sig: Option<(String, TrackSliceO1Sig, PendingSyncO1Sig, u8)>,
+    pub(in crate::app_ui) tracks: std::sync::Arc<[AgentTrackInput]>,
+}
+
+impl Default for CachedDetailTracksHybrid {
+    fn default() -> Self {
+        Self {
+            sig: None,
+            tracks: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+        }
+    }
+}
+
+pub(in crate::app_ui) struct LocalSearchCache {
+    pub(in crate::app_ui) index_sig: Option<TrackSliceO1Sig>,
+    pub(in crate::app_ui) haystack: Vec<String>,
+    pub(in crate::app_ui) songs_key: Option<(TrackSliceO1Sig, String)>,
+    pub(in crate::app_ui) songs_arc: std::sync::Arc<[AgentTrackInput]>,
+    pub(in crate::app_ui) cards_key: Option<(LocalMusicSubTab, TrackSliceO1Sig, String)>,
+    pub(in crate::app_ui) cards_arc: std::sync::Arc<[MediaCardItem]>,
+}
+
+impl Default for LocalSearchCache {
+    fn default() -> Self {
+        Self {
+            index_sig: None,
+            haystack: Vec::new(),
+            songs_key: None,
+            songs_arc: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+            cards_key: None,
+            cards_arc: std::sync::Arc::from(Vec::<MediaCardItem>::new()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::app_ui) struct BackdropFingerprint {
+    pub(in crate::app_ui) valid: bool,
+    pub(in crate::app_ui) width_px: u32,
+    pub(in crate::app_ui) height_px: u32,
+    pub(in crate::app_ui) dpi_bits: u32,
+    pub(in crate::app_ui) route_hash: u64,
+    pub(in crate::app_ui) scroll_y_bits: u32,
+    pub(in crate::app_ui) sb_layout_w_bits: u32,
+    pub(in crate::app_ui) trans_dy_bits: u32,
+    pub(in crate::app_ui) tb_guard_bits: u32,
+    pub(in crate::app_ui) content_hash: u64,
+    pub(in crate::app_ui) hover_hash: u64,
+    pub(in crate::app_ui) motion_top_hash: u64,
+    pub(in crate::app_ui) motion_bottom_hash: u64,
+    pub(in crate::app_ui) eq_top_hash: u64,
+    pub(in crate::app_ui) eq_bottom_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListenTogetherUiState {
+    pub modal_open: bool,
+    pub modal_tab: u8, // 0 = 房间与互关邀请, 1 = 私信邀请
+    pub modal_rect: RectF,
+    pub modal_scroll_y: f32,
+    pub modal_scroll_target_y: f32,
+    pub modal_scroll_vel_y: f32,
+    pub modal_max_scroll_y: f32,
+    pub in_room: bool,
+    pub busy: bool,
+    pub room_id: String,
+    pub creator_id: u64,
+    pub share_url: String,
+    pub users: Vec<ListenTogetherUser>,
+    pub room_tracks: Vec<AgentTrackInput>,
+    pub inbox_invites: Vec<ListenTogetherInvite>,
+    pub mutual_friends: Vec<ListenTogetherFriend>,
+    pub invited_friend_ids: HashSet<u64>,
+    pub vip_warning: Option<String>,
+    pub last_vip_warned_song_id: String,
+    pub status_text: String,
+    pub client_seq: i64,
+    pub last_applied_remote_seq: i64,
+    pub list_version: i64,
+    pub last_local_cmd_at: Instant,
+    pub last_synced_song_id: String,
+    pub pending_local_track_broadcast: bool,
+    pub poller_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Default for ListenTogetherUiState {
+    fn default() -> Self {
+        Self {
+            modal_open: false,
+            modal_tab: 0,
+            modal_rect: RectF::default(),
+            modal_scroll_y: 0.0,
+            modal_scroll_target_y: 0.0,
+            modal_scroll_vel_y: 0.0,
+            modal_max_scroll_y: 0.0,
+            in_room: false,
+            busy: false,
+            room_id: String::new(),
+            creator_id: 0,
+            share_url: String::new(),
+            users: Vec::new(),
+            room_tracks: Vec::new(),
+            inbox_invites: Vec::new(),
+            mutual_friends: Vec::new(),
+            invited_friend_ids: HashSet::new(),
+            vip_warning: None,
+            last_vip_warned_song_id: String::new(),
+            status_text: String::new(),
+            client_seq: 1,
+            last_applied_remote_seq: 0,
+            list_version: 1,
+            last_local_cmd_at: Instant::now() - std::time::Duration::from_secs(10),
+            last_synced_song_id: String::new(),
+            pending_local_track_broadcast: false,
+            poller_stop: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CoverLaunchAnimState {
+    pub target_id: String,
+    pub artwork_url: Option<String>,
+    pub from_rect: RectF,
+    pub from_radius: f32,
+    pub started_at: Instant,
+    pub duration_sec: f32,
+    pub shown_loading_skeleton: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CoverReturnAnimState {
+    pub target_id: String,
+    pub target_kind: String,
+    pub artwork_url: Option<String>,
+    pub fallback_artwork_url: Option<String>,
+    pub is_artist: bool,
+    pub from_rect: RectF,
+    pub from_radius: f32,
+    pub to_rect: RectF,
+    pub to_radius: f32,
+    pub start_expand_t: f32,
+    pub started_at: Instant,
+    pub duration_sec: f32,
+    pub linked_album_expand: bool,
+    pub seen_target_card_this_frame: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AlbumBgExpandState {
+    pub target_id: String,
+    pub artwork_url: Option<String>,
+    pub origin_rect: RectF,
+    pub origin_radius: f32,
+    pub origin_from_card: bool,
+    pub palette: [Color; 4],
+    pub palette_resolved: bool,
+    pub is_closing: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PopoverMorphFrame {
+    pub rect: RectF,
+    pub radius: f32,
+    pub glass_alpha: f32,
+    pub content_alpha: f32,
+    pub blur_boost: f32,
+    pub shadow_scale: f32,
+    pub is_settled: bool,
+}
+
+#[inline]
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes the fluid iPadOS 26 trigger-origin droplet -> squircle morph geometry,
+/// uncapped spring overshoot (`+3..5%` width/height), separate glass vs content opacity
+/// (fast content fade-out during close suck-back), and dynamic blur boost.
+pub fn compute_popover_morph(
+    target: RectF,
+    anchor_rect: RectF,
+    target_radius: f32,
+    t: f32,
+    is_closing: bool,
+    is_modal: bool,
+) -> PopoverMorphFrame {
+    let tc = t.clamp(0.0, 1.0);
+    if !is_closing && (t - 1.0).abs() < 0.002 {
+        return PopoverMorphFrame {
+            rect: target,
+            radius: target_radius,
+            glass_alpha: 1.0,
+            content_alpha: 1.0,
+            blur_boost: 0.0,
+            shadow_scale: 1.0,
+            is_settled: true,
+        };
+    }
+    // Uncapped above 1.0 so spring overshoot expands width/height organically by +3..5%!
+    let u = t.max(0.0);
+    if is_modal {
+        let w = (target.w * (0.76 + 0.24 * u)).max(40.0);
+        let h = (target.h * (0.76 + 0.24 * u)).max(40.0);
+        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
+        let travel = smoothstep(0.0, 0.85, tc);
+        let cx = if has_anchor {
+            anchor_rect.center_x() + (target.center_x() - anchor_rect.center_x()) * travel
+        } else {
+            target.center_x()
+        };
+        let cy = if has_anchor {
+            anchor_rect.center_y() + (target.center_y() - anchor_rect.center_y()) * travel
+        } else {
+            target.center_y() + (1.0 - u) * 18.0
+        };
+        let rect = RectF::new(cx - w * 0.5, cy - h * 0.5, w, h);
+        let start_r = (target_radius + 14.0).min(w.min(h) * 0.5);
+        let radius = start_r + (target_radius - start_r) * smoothstep(0.25, 0.90, tc);
+        let glass_alpha = smoothstep(0.0, 0.18, t);
+        let content_alpha = if is_closing {
+            smoothstep(0.50, 0.90, t)
+        } else {
+            smoothstep(0.16, 0.62, t)
+        };
+        let blur_boost = (1.0 - tc).powf(1.4) * 6.0;
+        let shadow_scale = (0.40 + 0.60 * tc) * glass_alpha;
+        PopoverMorphFrame {
+            rect,
+            radius,
+            glass_alpha,
+            content_alpha,
+            blur_boost,
+            shadow_scale,
+            is_settled: false,
+        }
+    } else {
+        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
+        let (ax, ay, aw, ah) = if has_anchor {
+            (
+                anchor_rect.center_x(),
+                anchor_rect.center_y(),
+                anchor_rect.w,
+                anchor_rect.h,
+            )
+        } else {
+            (anchor_rect.x, anchor_rect.y, 34.0, 34.0)
+        };
+        let start_w = aw.clamp(28.0, (target.w * 0.34).max(28.0));
+        let start_h = ah.clamp(28.0, (target.h * 0.24).max(28.0));
+        let w = (start_w + (target.w - start_w) * u).max(16.0);
+        let h = (start_h + (target.h - start_h) * u).max(16.0);
+        let x0 = ax - start_w * 0.5;
+        let y0 = ay - start_h * 0.5;
+        let sign_y = if target.center_y() < ay { 1.0 } else { -1.0 };
+        let elastic_kick = (1.0 - tc) * (1.0 - tc) * sign_y * 6.0;
+        let x = x0 + (target.x - x0) * u;
+        let y = y0 + (target.y - y0) * u + elastic_kick;
+        let rect = RectF::new(x, y, w, h);
+        let pill_r = w.min(h) * 0.5;
+        let radius = pill_r + (target_radius - pill_r) * smoothstep(0.32, 0.90, tc);
+        let glass_alpha = smoothstep(0.0, 0.16, t);
+        let content_alpha = if is_closing {
+            smoothstep(0.58, 0.92, t)
+        } else {
+            smoothstep(0.32, 0.76, t)
+        };
+        let blur_boost = (1.0 - tc).powf(1.5) * 8.0;
+        let shadow_scale = (0.32 + 0.68 * tc) * glass_alpha;
+        PopoverMorphFrame {
+            rect,
+            radius,
+            glass_alpha,
+            content_alpha,
+            blur_boost,
+            shadow_scale,
+            is_settled: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct CachedPlaylistSummary {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub artwork_url: Option<String>,
+    pub badge: Option<String>,
+}
+
+impl CachedPlaylistSummary {
+    pub fn from_card(c: &MediaCardItem) -> Self {
+        Self {
+            id: c.id.clone(),
+            kind: c.kind.clone(),
+            title: c.title.clone(),
+            subtitle: c.subtitle.clone(),
+            description: c.description.clone(),
+            artwork_url: c.artwork_url.clone(),
+            badge: c.badge.clone(),
+        }
+    }
+
+    pub fn to_card(&self) -> MediaCardItem {
+        MediaCardItem {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            subtitle: self.subtitle.clone(),
+            description: self.description.clone(),
+            artwork_url: self.artwork_url.clone(),
+            badge: self.badge.clone(),
+            track_input: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct CachedPlaylistDetail {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub artwork_url: Option<String>,
+    pub tracks: Vec<AgentTrackInput>,
+    pub updated_unix_sec: u64,
+}
+
+impl CachedPlaylistDetail {
+    pub fn from_detail(d: &ContainerDetailData, now_unix: u64) -> Self {
+        Self {
+            id: d.id.clone(),
+            kind: d.kind.clone(),
+            title: d.title.clone(),
+            subtitle: d.subtitle.clone(),
+            description: d.description.clone(),
+            artwork_url: d.artwork_url.clone(),
+            tracks: d.tracks.clone(),
+            updated_unix_sec: now_unix,
+        }
+    }
+
+    pub fn to_detail(&self) -> ContainerDetailData {
+        ContainerDetailData {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            subtitle: self.subtitle.clone(),
+            description: self.description.clone(),
+            artwork_url: self.artwork_url.clone(),
+            motion_video_url: None,
+            tracks: self.tracks.clone(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        }
+    }
+}
+
+/// `Arc`-backed serde-transparent wrapper around `CachedPlaylistDetail` so cloning
+/// `PlaylistDiskCache` for debounced async disk writes bumps at most 64 refcounts (<20 µs)
+/// instead of deep-cloning tens of thousands of `AgentTrackInput`s on the UI thread, while
+/// keeping `playlists_cache_v1.json` 100% backwards-compatible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedPlaylistDetail(pub std::sync::Arc<CachedPlaylistDetail>);
+
+impl std::ops::Deref for SharedPlaylistDetail {
+    type Target = CachedPlaylistDetail;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedPlaylistDetail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedPlaylistDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        CachedPlaylistDetail::deserialize(deserializer).map(|d| Self(std::sync::Arc::new(d)))
+    }
+}
+
+pub const PLAYLIST_CACHE_SCHEMA_VERSION: u32 = 3;
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct PlaylistDiskCache {
+    #[serde(default)]
+    pub schema_version: u32,
+    pub sidebar_playlists: Vec<CachedPlaylistSummary>,
+    pub details: HashMap<String, SharedPlaylistDetail>,
+    pub last_sync_unix_sec: u64,
+}
+
+impl PlaylistDiskCache {
+    pub fn cache_path() -> Option<PathBuf> {
+        AppSettings::config_paths()
+            .into_iter()
+            .next()
+            .and_then(|p| p.parent().map(|dir| dir.join("playlists_cache_v1.json")))
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<Self>(&txt).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) {
+        if let Ok(txt) = serde_json::to_string(self) {
+            AppSettings::write_file_atomically(&path.to_path_buf(), &txt);
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::cache_path()
+            .map(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn upsert_detail(&mut self, detail: &ContainerDetailData, now_unix: u64) {
+        self.details.insert(
+            detail.id.clone(),
+            SharedPlaylistDetail(std::sync::Arc::new(CachedPlaylistDetail::from_detail(
+                detail, now_unix,
+            ))),
+        );
+        if self.details.len() > 64 {
+            let mut ages: Vec<(String, u64)> = self
+                .details
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_unix_sec))
+                .collect();
+            ages.sort_by_key(|x| x.1);
+            let drop_n = self.details.len() - 64;
+            for (old_k, _) in ages.into_iter().take(drop_n) {
+                self.details.remove(&old_k);
+            }
+        }
+        self.schema_version = PLAYLIST_CACHE_SCHEMA_VERSION;
+        self.last_sync_unix_sec = now_unix;
+    }
+
+    pub fn upsert_sidebar(&mut self, pls: &[MediaCardItem], now_unix: u64) {
+        self.sidebar_playlists = pls
+            .iter()
+            .map(CachedPlaylistSummary::from_card)
+            .collect();
+        self.schema_version = PLAYLIST_CACHE_SCHEMA_VERSION;
+        self.last_sync_unix_sec = now_unix;
+    }
+}
+
+pub const PLAY_HISTORY_SCHEMA_VERSION: u32 = 1;
+pub const PLAY_HISTORY_MAX_PER_BACKEND: usize = 300;
+/// Minimum active playback seconds before recording/scrobbling a track into listening history.
+pub const PLAY_HISTORY_REPORT_MIN_SEC: f64 = 15.0;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayHistoryDiskStore {
+    pub schema_version: u32,
+    pub by_backend: HashMap<String, Vec<PlayHistoryEntry>>,
+}
+
+impl PlayHistoryDiskStore {
+    pub fn cache_path() -> Option<PathBuf> {
+        AppSettings::config_paths()
+            .into_iter()
+            .next()
+            .and_then(|p| p.parent().map(|dir| dir.join("play_history.json")))
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<Self>(&txt).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) {
+        if let Ok(txt) = serde_json::to_string(self) {
+            AppSettings::write_file_atomically(&path.to_path_buf(), &txt);
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::cache_path()
+            .map(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn entries_for(&self, backend: PlaybackBackend) -> &[PlayHistoryEntry] {
+        self.by_backend
+            .get(backend.mode_tag())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn record_play(
+        &mut self,
+        backend: PlaybackBackend,
+        track: AgentTrackInput,
+        now_unix: u64,
+        progress_sec: Option<f64>,
+    ) {
+        if track.name.trim().is_empty() && track.id.trim().is_empty() {
+            return;
+        }
+        let key = backend.mode_tag().to_string();
+        let list = self.by_backend.entry(key).or_default();
+        let incoming_id = track.id.trim().to_string();
+        let incoming_norm = (
+            backends::normalize_match_text(&track.name),
+            backends::normalize_match_text(&track.artist_name),
+        );
+        let existing_pos = list.iter().position(|e| {
+            if !incoming_id.is_empty() && !e.track.id.trim().is_empty() {
+                e.track.id.trim() == incoming_id
+            } else {
+                backends::normalize_match_text(&e.track.name) == incoming_norm.0
+                    && backends::normalize_match_text(&e.track.artist_name) == incoming_norm.1
+            }
+        });
+        let prev_count = existing_pos
+            .and_then(|idx| list.remove(idx).play_count)
+            .unwrap_or(0);
+        let mut entry = PlayHistoryEntry::from_track(track, now_unix);
+        entry.play_count = Some(prev_count.saturating_add(1));
+        entry.progress_sec = progress_sec;
+        list.insert(0, entry);
+        if list.len() > PLAY_HISTORY_MAX_PER_BACKEND {
+            list.truncate(PLAY_HISTORY_MAX_PER_BACKEND);
+        }
+        self.schema_version = PLAY_HISTORY_SCHEMA_VERSION;
+    }
+
+    pub fn clear_backend(&mut self, backend: PlaybackBackend) {
+        self.by_backend.remove(backend.mode_tag());
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app_ui) struct ActivePlaySession {
+    pub(in crate::app_ui) backend: PlaybackBackend,
+    pub(in crate::app_ui) track_key: String,
+    pub(in crate::app_ui) track: AgentTrackInput,
+    pub(in crate::app_ui) accumulated_sec: f64,
+    pub(in crate::app_ui) last_pos_sec: f64,
+    pub(in crate::app_ui) last_tick: Instant,
+    pub(in crate::app_ui) reported_local: bool,
+    pub(in crate::app_ui) reported_cloud: bool,
+    pub(in crate::app_ui) source_kind: Option<String>,
+    pub(in crate::app_ui) source_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistDiffKind {
+    KeptOrMoved { old_idx: usize, new_idx: usize },
+    Added { new_idx: usize },
+    Removed { old_idx: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistDiffEntry {
+    pub track_key: String,
+    pub kind: PlaylistDiffKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistDiffAnimState {
+    pub container_id: String,
+    pub started_at: Instant,
+    pub duration_sec: f32,
+    pub old_tracks: Vec<AgentTrackInput>,
+    pub new_tracks: Vec<AgentTrackInput>,
+    pub entries: Vec<PlaylistDiffEntry>,
+    pub bake_slots: HashMap<usize, usize>,
+}
+
+pub(in crate::app_ui) fn track_diff_base_key(t: &AgentTrackInput) -> String {
+    if !t.id.trim().is_empty() {
+        format!("id:{}", t.id.trim())
+    } else if !t.effective_adam_id().is_empty() {
+        format!("aid:{}", t.effective_adam_id())
+    } else {
+        format!(
+            "meta:{}|{}|{}",
+            t.name.trim(),
+            t.artist_name.trim(),
+            t.album_name.trim()
+        )
+    }
+}
+
+pub(in crate::app_ui) fn make_unique_diff_keys(tracks: &[AgentTrackInput]) -> Vec<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    tracks
+        .iter()
+        .map(|t| {
+            let base = track_diff_base_key(t);
+            let occ = counts.entry(base.clone()).or_insert(0);
+            *occ += 1;
+            format!("{base}#{occ}")
+        })
+        .collect()
+}
+
+pub fn compute_playlist_diff(
+    old_tracks: &[AgentTrackInput],
+    new_tracks: &[AgentTrackInput],
+) -> Option<Vec<PlaylistDiffEntry>> {
+    let old_keys = make_unique_diff_keys(old_tracks);
+    let new_keys = make_unique_diff_keys(new_tracks);
+    if old_keys == new_keys {
+        return None;
+    }
+    let old_pos: HashMap<&str, usize> = old_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    let new_pos: HashMap<&str, usize> = new_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+
+    let mut entries = Vec::with_capacity(old_keys.len() + new_keys.len());
+    for (old_idx, key) in old_keys.iter().enumerate() {
+        if !new_pos.contains_key(key.as_str()) {
+            entries.push(PlaylistDiffEntry {
+                track_key: key.clone(),
+                kind: PlaylistDiffKind::Removed { old_idx },
+            });
+        }
+    }
+    for (new_idx, key) in new_keys.iter().enumerate() {
+        if let Some(&old_idx) = old_pos.get(key.as_str()) {
+            entries.push(PlaylistDiffEntry {
+                track_key: key.clone(),
+                kind: PlaylistDiffKind::KeptOrMoved { old_idx, new_idx },
+            });
+        } else {
+            entries.push(PlaylistDiffEntry {
+                track_key: key.clone(),
+                kind: PlaylistDiffKind::Added { new_idx },
+            });
+        }
+    }
+    Some(entries)
+}
+
+pub fn clip_hit_regions_below_topbar(regions: &mut Vec<HitRegion>, min_y: f32) {
+    regions.retain_mut(|hr| {
+        if hr.rect.bottom() <= min_y {
+            return false;
+        }
+        if hr.rect.y < min_y {
+            let new_h = hr.rect.bottom() - min_y;
+            if new_h <= 1.0 {
+                return false;
+            }
+            hr.rect = RectF::new(hr.rect.x, min_y, hr.rect.w, new_h);
+        }
+        true
+    });
+}
+
+pub(in crate::app_ui) fn current_unix_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// RAII guard for active background page-load requests. Guarantees the counter always
+/// returns to `0` on completion, error, empty result, or cancellation so idle CPU hits 0%.
+pub(in crate::app_ui) struct InFlightGuard {
+    pub(in crate::app_ui) counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub(in crate::app_ui) wake_hwnd: usize,
+}
+
+impl InFlightGuard {
+    pub(in crate::app_ui) fn acquire(counter: &std::sync::Arc<std::sync::atomic::AtomicU32>, wake_hwnd: usize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            counter: counter.clone(),
+            wake_hwnd,
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        AppUi::post_ui_wake(self.wake_hwnd);
+    }
+}

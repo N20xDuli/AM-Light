@@ -1,0 +1,4300 @@
+use super::*;
+
+fn sample_mismatch(id: u64, kind: &str, err_code: i64, outdated: bool) -> PlaybackMismatchEvent {
+    PlaybackMismatchEvent {
+        id,
+        kind: kind.to_string(),
+        timestamp_display: format!("12:00:{id:02}"),
+        command_name: "StartOrQueuePlayback".to_string(),
+        command_id: 5000,
+        expected_title: format!("Expected Song {id}"),
+        expected_adam_id: format!("1000{id}"),
+        actual_title: format!("Actual Song {id}"),
+        actual_adam_id: format!("2000{id}"),
+        err_code,
+        summary: format!("Mismatch summary {id}"),
+        detail: format!("Mismatch detail {id}"),
+        is_agent_outdated: outdated,
+    }
+}
+
+#[test]
+fn mismatch_toast_triggers_strictly_first_three_times_per_session() {
+    let mut ui = AppUi::new(0);
+    assert_eq!(ui.playback_mismatch_toast_count, 0);
+    assert_eq!(ui.playback_mismatch_unread_count, 0);
+    assert!(ui.banner_text.is_none());
+
+    // 1st mismatch -> pops toast (7500ms)
+    assert!(ui.ingest_playback_mismatches(vec![sample_mismatch(1, "play_track_mismatch", 0, false)]));
+    assert_eq!(ui.playback_mismatch_toast_count, 1);
+    assert_eq!(ui.playback_mismatch_unread_count, 1);
+    assert_eq!(ui.recent_playback_mismatches.len(), 1);
+    assert_eq!(ui.banner_duration_ms, BANNER_MISMATCH_DURATION_MS);
+    let first_msg = ui.banner_text.as_ref().expect("1st toast").0.clone();
+    assert!(first_msg.contains("点击左下角头像查看详情"));
+    assert!(!first_msg.contains("后续仅记录日志"));
+
+    // 2nd mismatch -> pops toast
+    ui.banner_text = None;
+    assert!(ui.ingest_playback_mismatches(vec![sample_mismatch(2, "skip_noop", 0, false)]));
+    assert_eq!(ui.playback_mismatch_toast_count, 2);
+    assert_eq!(ui.playback_mismatch_unread_count, 2);
+    assert!(ui.banner_text.is_some());
+
+    // 3rd mismatch -> pops final toast noting subsequent ones are log-only
+    ui.banner_text = None;
+    assert!(ui.ingest_playback_mismatches(vec![sample_mismatch(3, "command_error", -50, false)]));
+    assert_eq!(ui.playback_mismatch_toast_count, 3);
+    assert_eq!(ui.playback_mismatch_unread_count, 3);
+    let third_msg = ui.banner_text.as_ref().expect("3rd toast").0.clone();
+    assert!(third_msg.contains("-50"));
+    assert!(third_msg.contains("后续仅记录日志"));
+
+    // 4th & 5th mismatches -> MUST NOT pop top toast, but unread badge & details still update!
+    ui.banner_text = None;
+    assert!(ui.ingest_playback_mismatches(vec![
+        sample_mismatch(4, "play_track_mismatch", 0, true),
+        sample_mismatch(5, "skip_noop", 0, false),
+    ]));
+    assert_eq!(ui.playback_mismatch_toast_count, 3);
+    assert_eq!(ui.playback_mismatch_unread_count, 5);
+    assert_eq!(ui.recent_playback_mismatches.len(), 5);
+    assert!(
+        ui.banner_text.is_none(),
+        "4th+ mismatch must NOT pop top toast banners"
+    );
+
+    // Clearing errors resets unread badge & displayed details, keeps session toast cap = 3
+    ui.execute_action(UiAction::ClearPlaybackMismatchErrors);
+    assert_eq!(ui.playback_mismatch_unread_count, 0);
+    assert!(ui.recent_playback_mismatches.is_empty());
+    assert_eq!(ui.playback_mismatch_toast_count, 3);
+
+    // 6th mismatch in same session still must NOT pop a toast
+    ui.banner_text = None;
+    assert!(ui.ingest_playback_mismatches(vec![sample_mismatch(6, "play_track_mismatch", 0, false)]));
+    assert_eq!(ui.playback_mismatch_unread_count, 1);
+    assert_eq!(ui.recent_playback_mismatches.len(), 1);
+    assert!(ui.banner_text.is_none());
+}
+
+#[test]
+fn open_settings_to_diagnostics_navigates_and_arms_scroll_flag() {
+    let mut ui = AppUi::new(0);
+    assert_ne!(ui.route, PageRoute::Settings);
+    assert!(!ui.settings_scroll_to_compat_diag);
+
+    ui.execute_action(UiAction::OpenSettingsToDiagnostics);
+    assert_eq!(ui.route, PageRoute::Settings);
+    assert!(ui.settings_scroll_to_compat_diag);
+
+    // Leaving Settings cancels pending scroll
+    ui.navigate_to(PageRoute::Home);
+    assert_eq!(ui.route, PageRoute::Home);
+    assert!(!ui.settings_scroll_to_compat_diag);
+}
+
+#[test]
+fn mismatch_ring_dedups_by_id_and_caps_at_ten() {
+    let mut ui = AppUi::new(0);
+    let batch: Vec<PlaybackMismatchEvent> = (1..=14)
+        .map(|i| sample_mismatch(i, "play_track_mismatch", 0, false))
+        .collect();
+    ui.ingest_playback_mismatches(batch);
+    assert_eq!(ui.recent_playback_mismatches.len(), 10);
+    assert_eq!(ui.recent_playback_mismatches.first().unwrap().id, 5);
+    assert_eq!(ui.recent_playback_mismatches.last().unwrap().id, 14);
+    assert_eq!(ui.playback_mismatch_toast_count, 3);
+}
+
+#[test]
+fn numeric_id_motion_cache_precedence_blocks_stale_meta_fallback() {
+    assert!(is_numeric_catalog_track_key("id:1849204391"));
+    assert!(!is_numeric_catalog_track_key("id:i.abc123"));
+    assert!(!is_numeric_catalog_track_key("id:"));
+    assert!(!is_numeric_catalog_track_key("meta:safety net|ariana grande"));
+
+    let meta_key = meta_motion_cache_key(
+        "safety net (feat. Ty Dolla $ign) [live from Vevo]",
+        "Ariana Grande",
+        "Positions (Vevo Live Performances) - EP",
+    );
+    let id_key = "id:1849204391";
+    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+    cache.insert(
+        meta_key.clone(),
+        Some("https://example.com/positions_deluxe_studio.m3u8".to_string()),
+    );
+
+    // Numeric catalog ID MUST NOT skip probing just because an earlier meta_motion entry exists!
+    assert!(
+        !is_track_motion_probe_cached(&cache, id_key, &meta_key),
+        "authoritative numeric id key must never skip probe due to meta_motion cache"
+    );
+    // Non-numeric key may still consider meta_motion cached
+    assert!(is_track_motion_probe_cached(&cache, "id:i.local1", &meta_key));
+
+    // Once authoritative id:... is cached as None (confirmed no motion video),
+    // probe is considered cached AND lookup MUST NEVER fall back to meta_motion_key!
+    cache.insert(id_key.to_string(), None);
+    assert!(is_track_motion_probe_cached(&cache, id_key, &meta_key));
+    assert_eq!(
+        lookup_cached_track_motion_url(&cache, id_key, &meta_key),
+        None,
+        "confirmed None for numeric id:... must never fall back to stale meta_motion entry"
+    );
+
+    // Positive numeric id hit returns its own URL
+    cache.insert(
+        "id:1553944254".to_string(),
+        Some("https://example.com/deluxe.m3u8".to_string()),
+    );
+    assert_eq!(
+        lookup_cached_track_motion_url(&cache, "id:1553944254", &meta_key),
+        Some("https://example.com/deluxe.m3u8")
+    );
+
+    // End-to-end AppUi::record_track_motion_video_result overwrites stale meta_fallback
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.smtc.title = "safety net (feat. Ty Dolla $ign) [live from Vevo]".to_string();
+    ui.smtc.artist = "Ariana Grande".to_string();
+    ui.smtc.album = "Positions (Vevo Live Performances) - EP".to_string();
+    ui.current_lyrics_key = id_key.to_string();
+    ui.track_motion_urls.insert(
+        meta_key.clone(),
+        Some("https://example.com/positions_deluxe_studio.m3u8".to_string()),
+    );
+    ui.record_track_motion_video_result(id_key.to_string(), None);
+    assert_eq!(ui.track_motion_urls.get(id_key), Some(&None));
+    assert_eq!(ui.track_motion_urls.get(&meta_key), Some(&None));
+    assert_eq!(
+        lookup_cached_track_motion_url(&ui.track_motion_urls, &ui.current_lyrics_key, &meta_key),
+        None
+    );
+}
+
+#[test]
+fn artist_release_tab_clamps_bounds_and_resets_on_navigation() {
+    let make_card = |id: &str, title: &str| MediaCardItem {
+        id: id.to_string(),
+        kind: "albums".to_string(),
+        title: title.to_string(),
+        subtitle: "2021".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    };
+    let make_artist = |id: &str, name: &str, sections: Vec<ArtistReleaseSection>| {
+        ContainerDetailData {
+            id: id.to_string(),
+            kind: "artists".to_string(),
+            title: name.to_string(),
+            subtitle: "艺人 · 流行".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: Vec::new(),
+            related_albums: sections
+                .iter()
+                .flat_map(|s| s.items.iter().cloned())
+                .collect(),
+            release_sections: sections,
+        }
+    };
+
+    let mut ui = AppUi::new(0);
+    ui.settings.page_cache_enabled = true;
+    let be = ui.settings.playback_backend;
+
+    let ariana = make_artist(
+        "412778295",
+        "Ariana Grande",
+        vec![
+            ArtistReleaseSection {
+                key: "full-albums".to_string(),
+                title: "专辑".to_string(),
+                items: vec![make_card("1537476578", "Positions")],
+            },
+            ArtistReleaseSection {
+                key: "singles".to_string(),
+                title: "单曲与 EP".to_string(),
+                items: vec![make_card("1553944254", "test drive")],
+            },
+            ArtistReleaseSection {
+                key: "live-albums".to_string(),
+                title: "现场专辑".to_string(),
+                items: vec![make_card("1849204134", "Positions (Vevo Live Performances) - EP")],
+            },
+        ],
+    );
+    let taylor = make_artist(
+        "159260351",
+        "Taylor Swift",
+        vec![ArtistReleaseSection {
+            key: "full-albums".to_string(),
+            title: "专辑".to_string(),
+            items: vec![make_card("1649434004", "Midnights")],
+        }],
+    );
+    ui.put_detail_mem_cache(be, "artists", "412778295", ariana.clone());
+    ui.put_detail_mem_cache(be, "artists", "159260351", taylor);
+
+    ui.navigate_to(PageRoute::ContainerDetail {
+        kind: "artists".to_string(),
+        id: "412778295".to_string(),
+        title_hint: "Ariana Grande".to_string(),
+    });
+    assert_eq!(ui.artist_release_tab, 0);
+
+    // Selecting a valid category tab (3 = 现场专辑) sticks
+    ui.execute_action(UiAction::SetArtistReleaseTab(3));
+    assert_eq!(ui.artist_release_tab, 3);
+
+    // Out-of-bounds tab index clamps cleanly to release_sections.len()
+    ui.execute_action(UiAction::SetArtistReleaseTab(99));
+    assert_eq!(ui.artist_release_tab, 3);
+
+    // Background revalidation of the SAME artist with fewer sections clamps tab safely
+    let shrunk_ariana = make_artist(
+        "412778295",
+        "Ariana Grande",
+        vec![ArtistReleaseSection {
+            key: "full-albums".to_string(),
+            title: "专辑".to_string(),
+            items: vec![make_card("1537476578", "Positions")],
+        }],
+    );
+    ui.apply_loaded_container_detail(shrunk_ariana);
+    assert_eq!(ui.artist_release_tab, 1);
+
+    // Navigating to a different artist container MUST reset artist_release_tab to 0
+    ui.navigate_to(PageRoute::ContainerDetail {
+        kind: "artists".to_string(),
+        id: "159260351".to_string(),
+        title_hint: "Taylor Swift".to_string(),
+    });
+    assert_eq!(ui.artist_release_tab, 0);
+
+    // Selecting tab 1 then navigating back resets artist_release_tab to 0
+    ui.execute_action(UiAction::SetArtistReleaseTab(1));
+    assert_eq!(ui.artist_release_tab, 1);
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.artist_release_tab, 0);
+}
+
+#[test]
+fn parse_artist_release_cards_prefers_release_year_and_dedups() {
+    let items = vec![
+        serde_json::json!({
+            "id": "1849204134",
+            "type": "albums",
+            "attributes": {
+                "name": "Positions (Vevo Live Performances) - EP",
+                "artistName": "Ariana Grande",
+                "releaseDate": "2021-10-30"
+            }
+        }),
+        serde_json::json!({
+            "id": "1849204134",
+            "type": "albums",
+            "attributes": {
+                "name": "Positions (Vevo Live Performances) - EP",
+                "artistName": "Ariana Grande",
+                "releaseDate": "2021-10-30"
+            }
+        }),
+        serde_json::json!({
+            "id": "1492312361",
+            "type": "albums",
+            "attributes": {
+                "name": "k bye for now (swt live)",
+                "artistName": "Ariana Grande"
+            }
+        }),
+    ];
+    let cards = parse_artist_release_cards_slice(&items);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].id, "1849204134");
+    assert_eq!(cards[0].subtitle, "2021");
+    assert_eq!(cards[1].id, "1492312361");
+    assert_eq!(cards[1].subtitle, "Ariana Grande");
+}
+
+#[test]
+fn local_nas_bilibili_settings_and_sleep_timer_integration() {
+    // 1. Backward-compatible AppSettings deserialization
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"us"}"#).unwrap();
+    assert!(legacy.local_sources.is_empty());
+    assert!(legacy.bili_cookie.is_empty());
+    assert_eq!(legacy.bili_uid, 0);
+    assert_eq!(legacy.bili_quality, BilibiliQuality::High192k);
+
+    // 2. Backend switching to Local & Bilibili updates atomic active backend
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Local));
+    assert_eq!(ui.settings.playback_backend, PlaybackBackend::Local);
+    assert_eq!(get_active_playback_backend(), PlaybackBackend::Local);
+
+    // 3. Inline NAS editor typing, paste, save & remove
+    ui.route = PageRoute::Settings;
+    ui.execute_action(UiAction::ToggleNasEditor);
+    assert!(ui.nas_editor.open);
+    ui.execute_action(UiAction::SetNasEditorKind(LocalSourceKind::WebDav));
+    ui.execute_action(UiAction::FocusNasField(0));
+    assert!(ui.on_paste_text("https://nas.local:5006/music"));
+    assert_eq!(ui.nas_editor.path_or_url, "https://nas.local:5006/music");
+    ui.execute_action(UiAction::FocusNasField(1));
+    assert!(ui.on_char_input('a'));
+    assert!(ui.on_char_input('d'));
+    assert_eq!(ui.nas_editor.username, "ad");
+    ui.execute_action(UiAction::SaveNasSource);
+    assert!(!ui.nas_editor.open);
+    assert_eq!(ui.settings.local_sources.len(), 1);
+    let src_id = ui.settings.local_sources[0].id.clone();
+    ui.execute_action(UiAction::RemoveLocalSource(src_id));
+    assert!(ui.settings.local_sources.is_empty());
+
+    // 4. Bilibili backend, quality & cookie paste
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+    assert_eq!(get_active_playback_backend(), PlaybackBackend::Bilibili);
+    ui.execute_action(UiAction::SetBiliQuality(BilibiliQuality::HiResFlac));
+    assert_eq!(ui.settings.bili_quality, BilibiliQuality::HiResFlac);
+    assert!(ui.on_paste_text("SESSDATA=test_sess_val; DedeUserID=12345"));
+    assert!(ui.settings.bili_cookie.contains("SESSDATA=test_sess_val"));
+    ui.execute_action(UiAction::ClearBiliAuth);
+    assert!(ui.settings.bili_cookie.is_empty());
+
+    // 5. Sleep timer expiry & EndOfTrack firing
+    ui.execute_action(UiAction::SetSleepTimer(15));
+    assert!(ui.sleep_timer.is_active());
+    assert!(ui.sleep_timer.short_badge().unwrap().starts_with("⏱ "));
+    ui.sleep_timer = SleepTimerMode::Minutes {
+        total_minutes: 15,
+        deadline: Instant::now() - std::time::Duration::from_secs(1),
+    };
+    ui.check_sleep_timer_tick();
+    assert_eq!(ui.sleep_timer, SleepTimerMode::Off);
+    assert!(
+        ui.banner_text
+            .as_ref()
+            .is_some_and(|(m, _, _)| m == "定时关闭已触发，已暂停播放")
+    );
+
+    ui.smtc.adam_id = Some("bili:BV1xx:100".to_string());
+    ui.smtc.title = "Rain ASMR".to_string();
+    ui.smtc.status = "Playing".to_string();
+    ui.execute_action(UiAction::SetSleepTimer(999));
+    assert_eq!(ui.sleep_timer.short_badge().as_deref(), Some("⏱ 播完停"));
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Next ASMR".to_string(),
+        artist: "Creator".to_string(),
+        adam_id: Some("bili:BV1yy:200".to_string()),
+        backend_mode: "bilibili".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(ui.sleep_timer, SleepTimerMode::Off);
+    assert!(
+        ui.banner_text
+            .as_ref()
+            .is_some_and(|(m, _, _)| m == "定时关闭已触发，已暂停播放")
+    );
+
+    // Short track (<= 5s) natural EOF also fires EndOfTrack cleanly
+    ui.smtc.adam_id = Some("local:short1".to_string());
+    ui.smtc.title = "Short Chime".to_string();
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.duration_sec = 3.0;
+    ui.smtc.position_sec = 2.6;
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.execute_action(UiAction::SetSleepTimer(999));
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Paused".to_string(),
+        title: "Short Chime".to_string(),
+        artist: "Local".to_string(),
+        adam_id: Some("local:short1".to_string()),
+        duration_sec: 3.0,
+        position_sec: 3.0,
+        backend_mode: "local".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(ui.sleep_timer, SleepTimerMode::Off);
+
+    // Restore default backend for test isolation
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+}
+
+#[test]
+fn close_window_action_first_click_modal_remember_and_direct_modes() {
+    // Legacy settings JSON defaults cleanly to Ask + follow_system_default_output = true
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"cn"}"#).unwrap();
+    assert_eq!(legacy.close_window_action, CloseWindowAction::Ask);
+    assert!(legacy.follow_system_default_output);
+    assert!(legacy.preferred_output_device_id.is_empty());
+
+    let mut ui = AppUi::new(0);
+    ui.settings.close_window_action = CloseWindowAction::Ask;
+    ui.show_output_device_popover = true;
+
+    // First-click `×` opens in-app prompt modal with remember checkbox checked by default
+    assert_eq!(ui.request_close_window(), CloseWindowAction::Ask);
+    assert!(ui.close_prompt_open);
+    assert!(ui.close_prompt_remember);
+    assert!(!ui.show_output_device_popover);
+
+    // Canceling closes modal without changing persisted action
+    ui.execute_action(UiAction::ClosePromptCancel);
+    assert!(!ui.close_prompt_open);
+    assert_eq!(ui.settings.close_window_action, CloseWindowAction::Ask);
+
+    // Choosing MinimizeToTray WITHOUT remember closes modal but keeps CloseWindowAction::Ask
+    ui.execute_action(UiAction::WindowClose);
+    assert!(ui.close_prompt_open);
+    ui.execute_action(UiAction::ClosePromptToggleRemember);
+    assert!(!ui.close_prompt_remember);
+    ui.execute_action(UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray));
+    assert!(!ui.close_prompt_open);
+    assert_eq!(ui.settings.close_window_action, CloseWindowAction::Ask);
+
+    // Choosing MinimizeToTray WITH remember persists preference; subsequent close hides directly
+    assert_eq!(ui.request_close_window_from_wm_close(), CloseWindowAction::Ask);
+    assert!(ui.close_prompt_open && ui.close_prompt_remember);
+    ui.execute_action(UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray));
+    assert!(!ui.close_prompt_open);
+    assert_eq!(
+        ui.settings.close_window_action,
+        CloseWindowAction::MinimizeToTray
+    );
+    assert_eq!(ui.request_close_window(), CloseWindowAction::MinimizeToTray);
+    assert!(!ui.close_prompt_open);
+
+    // Choosing Exit via Settings or remembered prompt persists Exit and exits directly
+    ui.execute_action(UiAction::SetCloseWindowAction(CloseWindowAction::Ask));
+    assert_eq!(ui.request_close_window(), CloseWindowAction::Ask);
+    assert!(ui.close_prompt_open && ui.close_prompt_remember);
+    ui.execute_action(UiAction::ClosePromptChoose(CloseWindowAction::Exit));
+    assert!(!ui.close_prompt_open);
+    assert_eq!(ui.settings.close_window_action, CloseWindowAction::Exit);
+    assert_eq!(ui.request_close_window_from_wm_close(), CloseWindowAction::Exit);
+    assert!(!ui.close_prompt_open);
+}
+
+#[test]
+fn close_window_action_modal_click_guard_and_settings_persistence_roundtrip() {
+    // 1. Settings persistence roundtrip for all CloseWindowAction variants in isolated temp dir
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "am_light_close_action_test_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let cfg_path = tmp_dir.join("settings_v2.json");
+    let paths = vec![cfg_path.clone()];
+
+    for action in [
+        CloseWindowAction::Ask,
+        CloseWindowAction::MinimizeToTray,
+        CloseWindowAction::Exit,
+    ] {
+        let mut settings = AppSettings::default();
+        settings.close_window_action = action;
+        settings.save_to_paths(&paths);
+        let loaded = AppSettings::load_from_paths(&paths).expect("load saved settings");
+        assert_eq!(loaded.close_window_action, action);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Modal click guard: stale background sliders/buttons cannot be clicked or dragged while close_prompt_open
+    let mut ui = AppUi::new(0);
+    ui.settings.close_window_action = CloseWindowAction::Ask;
+    ui.settings.liquid_glass_enabled = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.duration_sec = 180.0;
+    ui.smtc.position_sec = 20.0;
+
+    let stale_slider = RectF::new(100.0, 500.0, 300.0, 16.0);
+    let stale_toggle = RectF::new(100.0, 200.0, 200.0, 40.0);
+    ui.hit_regions.push(HitRegion {
+        rect: stale_slider,
+        action: UiAction::ScrubMiniPlayerSeek(stale_slider),
+    });
+    ui.hit_regions.push(HitRegion {
+        rect: stale_toggle,
+        action: UiAction::ToggleLiquidGlass,
+    });
+
+    assert_eq!(ui.request_close_window(), CloseWindowAction::Ask);
+    assert!(ui.close_prompt_open && ui.close_prompt_remember);
+
+    // Duplicate WM_CLOSE after unchecking remember must NOT re-check the box
+    ui.execute_action(UiAction::ClosePromptToggleRemember);
+    assert!(!ui.close_prompt_remember);
+    assert_eq!(ui.request_close_window_from_wm_close(), CloseWindowAction::Ask);
+    assert!(!ui.close_prompt_remember);
+
+    // Mouse down/up on stale slider & toggle BEFORE modal repaint must be swallowed (no drag, no toggle!)
+    assert!(ui.on_mouse_down(250.0, 508.0));
+    assert!(ui.active_drag.is_none());
+    assert!((ui.smtc.position_sec - 20.0).abs() < 0.01);
+    assert!(ui.on_mouse_up(150.0, 220.0));
+    assert!(ui.settings.liquid_glass_enabled);
+    assert!(ui.close_prompt_open);
+
+    // Valid modal hit regions execute cleanly
+    let cb_rect = RectF::new(300.0, 300.0, 200.0, 32.0);
+    let tray_rect = RectF::new(400.0, 360.0, 134.0, 34.0);
+    ui.hit_regions.push(HitRegion {
+        rect: cb_rect,
+        action: UiAction::ClosePromptToggleRemember,
+    });
+    ui.hit_regions.push(HitRegion {
+        rect: tray_rect,
+        action: UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray),
+    });
+    assert!(ui.on_mouse_up(350.0, 316.0));
+    assert!(ui.close_prompt_remember);
+    assert!(ui.on_mouse_up(450.0, 376.0));
+    assert!(!ui.close_prompt_open);
+    assert_eq!(
+        ui.settings.close_window_action,
+        CloseWindowAction::MinimizeToTray
+    );
+
+    // 3. Minimizing / hiding to tray pauses motion art only — never pauses active audio playback
+    ui.pause_motion_art_for_minimize();
+    assert!(ui.is_window_minimized);
+    assert_eq!(ui.smtc.status, "Playing");
+    ui.resume_from_minimize();
+    assert!(!ui.is_window_minimized);
+    assert_eq!(ui.smtc.status, "Playing");
+
+    // 4. Banner toast width never panics in Minimal Mode (264 DIP) or ultra-narrow layouts
+    let tray_err = "系统托盘图标注册失败，已改为最小化到任务栏";
+    let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err);
+    assert!(
+        (220.0..=240.0).contains(&min_bw),
+        "minimal mode banner width out of range: {min_bw}"
+    );
+    let tiny_bw = banner_toast_width_for_area(150.0, tray_err);
+    assert!((120.0..=126.0).contains(&tiny_bw));
+    let norm_bw = banner_toast_width_for_area(1240.0, "OK");
+    assert!((220.0..=1180.0).contains(&norm_bw));
+}
+
+fn read_app_ui_prod_sources_concat() -> String {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    let single = std::path::PathBuf::from("src/app_ui.rs");
+    let dir = std::path::PathBuf::from("src/app_ui");
+    if single.is_file() {
+        paths.push(single);
+    }
+    if dir.is_dir() {
+        walk(&dir, &mut paths);
+    }
+    assert!(!paths.is_empty(), "expected src/app_ui.rs or src/app_ui/");
+    let mut out = String::new();
+    for p in paths {
+        if p.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let full = std::fs::read_to_string(&p).expect("read app_ui source");
+        let mut offset = 0usize;
+        let mut prod = full.as_str();
+        while let Some(pos) = full[offset..].find("#[cfg(test)]") {
+            let abs = offset + pos;
+            let line_start = full[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if full[line_start..abs].trim().is_empty() {
+                let after = full[abs + "#[cfg(test)]".len()..].trim_start();
+                if let Some(rest) = after.strip_prefix("mod ") {
+                    let mod_name = rest
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    let tail = rest[mod_name.len()..].trim_start();
+                    if mod_name.contains("test") && tail.starts_with('{') {
+                        prod = &full[..line_start];
+                        break;
+                    }
+                }
+            }
+            offset = abs + "#[cfg(test)]".len();
+            if offset >= full.len() {
+                break;
+            }
+        }
+        out.push_str(prod);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn dolby_atmos_setting_has_shelved_subtitle_inside_spatial_disclosure() {
+    let src = read_app_ui_prod_sources_concat();
+    let settings_pos = src
+        .find("fn draw_settings_page")
+        .expect("draw_settings_page");
+    let spatial_pos = src[settings_pos..]
+        .find("if self.show_advanced_spatial")
+        .expect("show_advanced_spatial gate")
+        + settings_pos;
+    let atmos_pos = src[spatial_pos..]
+        .find("\"杜比全景声\"")
+        .expect("Dolby Atmos title")
+        + spatial_pos;
+    let note_pos = src[atmos_pos..]
+        .find("\"(搁置功能 大概率不能用)\"")
+        .expect("Dolby Atmos shelved subtitle")
+        + atmos_pos;
+    assert!(
+        note_pos > atmos_pos && note_pos - atmos_pos < 600,
+        "Atmos shelved subtitle must appear immediately after Dolby Atmos title"
+    );
+    let section_slice = &src[spatial_pos.saturating_sub(600)..note_pos + 600];
+    assert!(
+        section_slice.contains("56.0 + 54.0 + 52.0 + 72.0"),
+        "Section 8 expanded_h must account for 56px Row A height"
+    );
+}
+
+#[test]
+fn output_device_popover_toggle_follow_default_and_specific_device_selection() {
+    let mut ui = AppUi::new(0);
+    ui.settings.follow_system_default_output = true;
+    ui.settings.preferred_output_device_id.clear();
+    audio_viz::set_preferred_output_device_id(None);
+
+    ui.devices = vec![
+        AudioOutputDevice {
+            id: "dev-sys-1".to_string(),
+            name: "Speakers (Realtek USB Audio)".to_string(),
+            is_default: true,
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            ..Default::default()
+        },
+        AudioOutputDevice {
+            id: "dev-dac-2".to_string(),
+            name: "USB Hi-Fi DAC".to_string(),
+            is_default: false,
+            sample_rate: 192_000,
+            bit_depth: 32,
+            channels: 2,
+            ..Default::default()
+        },
+    ];
+
+    assert_eq!(
+        ui.output_device_row_display_value(),
+        "跟随系统默认 (Speakers (Realtek USB Audio))"
+    );
+
+    // Clicking Settings Row 2 opens popover (NEVER cycles to next device!)
+    ui.show_queue_popover = true;
+    ui.execute_action(UiAction::ToggleOutputDevicePopover);
+    assert!(ui.show_output_device_popover);
+    assert!(!ui.show_queue_popover);
+    assert!(ui.settings.follow_system_default_output);
+    assert!(ui.settings.preferred_output_device_id.is_empty());
+
+    // ESC / outside click closes popover cleanly
+    ui.execute_action(UiAction::CloseOutputDevicePopover);
+    assert!(!ui.show_output_device_popover);
+
+    // Selecting a specific device disables follow-default, pins device ID, updates audio_viz, and closes popover
+    ui.execute_action(UiAction::ToggleOutputDevicePopover);
+    assert!(ui.show_output_device_popover);
+    ui.execute_action(UiAction::SelectOutputDevice("dev-dac-2".to_string()));
+    assert!(!ui.show_output_device_popover);
+    assert!(!ui.settings.follow_system_default_output);
+    assert_eq!(ui.settings.preferred_output_device_id, "dev-dac-2");
+    assert_eq!(
+        audio_viz::get_preferred_output_device_id().as_deref(),
+        Some("dev-dac-2")
+    );
+    assert_eq!(
+        ui.output_device_row_display_value(),
+        "USB Hi-Fi DAC (192.0kHz/32bit)"
+    );
+
+    // Selecting "跟随系统默认" restores dynamic follow-default mode and closes popover
+    ui.execute_action(UiAction::ToggleOutputDevicePopover);
+    assert!(ui.show_output_device_popover);
+    ui.execute_action(UiAction::SelectFollowSystemDefaultOutput);
+    assert!(!ui.show_output_device_popover);
+    assert!(ui.settings.follow_system_default_output);
+    assert!(ui.settings.preferred_output_device_id.is_empty());
+    assert!(audio_viz::is_following_system_default_output());
+    assert_eq!(
+        ui.output_device_row_display_value(),
+        "跟随系统默认 (Speakers (Realtek USB Audio))"
+    );
+
+    // Sentinel FOLLOW_SYSTEM_DEFAULT_DEVICE_ID via SelectOutputDevice delegates identically
+    ui.execute_action(UiAction::SelectOutputDevice("dev-dac-2".to_string()));
+    assert!(!ui.settings.follow_system_default_output);
+    ui.execute_action(UiAction::SelectOutputDevice(
+        audio_viz::FOLLOW_SYSTEM_DEFAULT_DEVICE_ID.to_string(),
+    ));
+    assert!(ui.settings.follow_system_default_output);
+    assert!(ui.settings.preferred_output_device_id.is_empty());
+    assert!(audio_viz::is_following_system_default_output());
+}
+
+#[test]
+fn listen_together_icon_hides_on_lyrics_overlay_and_non_netease_backends() {
+    let mut ui = AppUi::new(0);
+
+    // Non-NetEase backend never shows top-bar Listen Together button
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.show_lyrics_overlay = false;
+    assert!(ui.build_listen_together_pill_info().is_none());
+
+    // NetEase backend shows top-bar Listen Together button when Lyrics Overlay is closed
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.listen_together.in_room = false;
+    assert_eq!(
+        ui.build_listen_together_pill_info(),
+        Some((false, "一起听".to_string()))
+    );
+    ui.listen_together.in_room = true;
+    assert!(matches!(
+        ui.build_listen_together_pill_info(),
+        Some((true, _))
+    ));
+
+    // Whenever Lyrics Overlay is open, Listen Together icon MUST be completely hidden
+    // (matching Minimal Mode icon behavior) both inside and outside an active room!
+    ui.show_lyrics_overlay = true;
+    assert!(ui.build_listen_together_pill_info().is_none());
+    ui.listen_together.in_room = false;
+    assert!(ui.build_listen_together_pill_info().is_none());
+
+    // Closing Lyrics Overlay restores visibility on NetEase
+    ui.show_lyrics_overlay = false;
+    assert!(ui.build_listen_together_pill_info().is_some());
+}
+
+#[test]
+fn netease_personal_fm_refill_threshold_dedup_and_heartbeat_clear() {
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    ui.activate_playing_backend(PlaybackBackend::NetEase);
+
+    // Inactive FM never triggers refill
+    assert!(!ui.should_trigger_personal_fm_refill(7, 9));
+
+    // Active FM triggers strictly when remaining <= 2 (`queue_len - (cur_idx + 1) <= 2`)
+    ui.netease_personal_fm_active = true;
+    ui.netease_personal_fm_refilling = false;
+    for cur_idx in 0..=5 {
+        assert!(
+            !ui.should_trigger_personal_fm_refill(cur_idx, 9),
+            "cur_idx={cur_idx} of 9 has >2 remaining and must not refill early"
+        );
+    }
+    for cur_idx in 6..=8 {
+        assert!(
+            ui.should_trigger_personal_fm_refill(cur_idx, 9),
+            "cur_idx={cur_idx} of 9 has <=2 remaining and must trigger refill"
+        );
+    }
+    assert!(!ui.should_trigger_personal_fm_refill(0, 0));
+
+    // In-flight refill blocks duplicate spawns
+    ui.netease_personal_fm_refilling = true;
+    assert!(!ui.should_trigger_personal_fm_refill(8, 9));
+    ui.netease_personal_fm_refilling = false;
+
+    // Rolling seen-ID window normalizes prefixes, deduplicates, and caps at 120
+    ui.record_personal_fm_seen_id("ne:1001");
+    ui.record_personal_fm_seen_id("ne-song:1001");
+    ui.record_personal_fm_seen_id("1001");
+    assert_eq!(ui.netease_personal_fm_seen_ids.len(), 1);
+    assert_eq!(ui.netease_personal_fm_seen_ids[0], "1001");
+    for i in 2..=140 {
+        ui.record_personal_fm_seen_id(&format!("ne:{}", 1000 + i));
+    }
+    assert_eq!(ui.netease_personal_fm_seen_ids.len(), 120);
+    assert_eq!(ui.netease_personal_fm_seen_ids.front().map(String::as_str), Some("1021"));
+    assert_eq!(ui.netease_personal_fm_seen_ids.back().map(String::as_str), Some("1140"));
+
+    // Heartbeat Mode without login cookie shows helpful login error and keeps state safe
+    ui.settings.netease_cookie.clear();
+    ui.execute_action(UiAction::StartNetEaseHeartbeatMode {
+        song_id: None,
+        playlist_id: None,
+    });
+    assert!(ui.banner_text.as_ref().is_some_and(|(m, is_err, _)| {
+        *is_err && m.contains("登录账号后再开启心动模式")
+    }));
+
+    // Heartbeat Mode with valid MUSIC_U cookie clears Personal FM state immediately
+    ui.netease_personal_fm_active = true;
+    ui.settings.netease_cookie = "MUSIC_U=test_heartbeat_session_cookie; __csrf=abc".to_string();
+    ui.execute_action(UiAction::StartNetEaseHeartbeatMode {
+        song_id: Some("ne:2001".to_string()),
+        playlist_id: Some("ne-playlist:999".to_string()),
+    });
+    assert!(!ui.netease_personal_fm_active);
+    assert!(!ui.netease_personal_fm_refilling);
+
+    // Initial Personal FM failure MUST clear optimistic playback_loading spinner and active FM state
+    ui.netease_personal_fm_active = true;
+    ui.netease_personal_fm_refilling = true;
+    ui.begin_optimistic_playback_loading(None, Some("fm".to_string()));
+    assert!(ui.playback_loading);
+    assert_eq!(ui.playback_loading_container_id.as_deref(), Some("fm"));
+    let cur_gen = ui.netease_personal_fm_gen;
+    ui.apply_personal_fm_batch_loaded(cur_gen, true, Err("FM network error".to_string()));
+    assert!(!ui.netease_personal_fm_active);
+    assert!(!ui.netease_personal_fm_refilling);
+    assert!(!ui.playback_loading);
+    assert!(ui.playback_loading_started.is_none());
+    assert!(ui.playback_loading_track_id.is_none());
+    assert!(ui.playback_loading_container_id.is_none());
+    assert!(
+        ui.banner_text
+            .as_ref()
+            .is_some_and(|(m, is_err, _)| *is_err && m == "FM network error")
+    );
+
+    // Switching backend away from NetEase also clears Personal FM mode
+    ui.netease_personal_fm_active = true;
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+    assert!(!ui.netease_personal_fm_active);
+}
+
+#[test]
+fn spotify_backend_roundtrip_token_capture_and_state_routing() {
+    // 1. Round-trip backend_to_u8 / backend_from_u8 across all 8 backends including Spotify => 7
+    assert_eq!(PlaybackBackend::ALL.len(), 8);
+    assert_eq!(backend_to_u8(PlaybackBackend::Spotify), 7);
+    assert_eq!(backend_from_u8(7), PlaybackBackend::Spotify);
+    for &be in &PlaybackBackend::ALL {
+        assert_eq!(backend_from_u8(backend_to_u8(be)), be);
+    }
+
+    // 2. Legacy AppSettings JSON backward compatibility for Spotify fields
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"us"}"#).unwrap();
+    assert!(legacy.spotify_token.is_empty());
+    assert!(legacy.spotify_display_name.is_empty());
+    assert!(!legacy.spotify_is_premium);
+
+    // 3. track_playback_backend routes `sp:` track IDs to Spotify
+    let sp_track = AgentTrackInput {
+        id: "sp:4cOdK2wGLETKBW3PvgPWqT".to_string(),
+        name: "Never Gonna Give You Up".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        track_playback_backend(&sp_track, PlaybackBackend::AppleMusicNative),
+        PlaybackBackend::Spotify
+    );
+
+    // 4. Bearer token normalization, paste handling, and passive token capture deduplication
+    assert_eq!(
+        AppUi::normalize_spotify_bearer_token(
+            "Authorization: Bearer BQAbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+        ),
+        "BQAbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    );
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Spotify));
+    assert_eq!(ui.settings.playback_backend, PlaybackBackend::Spotify);
+    assert_eq!(get_active_playback_backend(), PlaybackBackend::Spotify);
+
+    assert!(ui.apply_captured_spotify_token(
+        "Bearer BQCapturedToken1234567890ABCDEFGHIJ"
+    ));
+    assert_eq!(
+        ui.settings.spotify_token,
+        "BQCapturedToken1234567890ABCDEFGHIJ"
+    );
+    // Re-applying identical captured token is a clean no-op
+    assert!(!ui.apply_captured_spotify_token(
+        "BQCapturedToken1234567890ABCDEFGHIJ"
+    ));
+    // Short/invalid token is rejected cleanly
+    assert!(!ui.apply_pasted_spotify_token("short"));
+
+    // Smart paste in Settings under Spotify backend
+    ui.route = PageRoute::Settings;
+    assert!(ui.on_paste_text("Bearer BQPastedToken9876543210ZYXWVUTSRQ"));
+    assert_eq!(
+        ui.settings.spotify_token,
+        "BQPastedToken9876543210ZYXWVUTSRQ"
+    );
+
+    // 5. on_playback_state_changed accepts "spotify" mode only when active playing backend is Spotify
+    ui.activate_playing_backend(PlaybackBackend::Spotify);
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Blinding Lights".to_string(),
+        artist: "The Weeknd".to_string(),
+        adam_id: Some("sp:0VjIjW4GlUZAMYd2vXMi3b".to_string()),
+        duration_sec: 200.0,
+        position_sec: 12.0,
+        backend_mode: "spotify".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(ui.smtc.title, "Blinding Lights");
+    assert_eq!(ui.smtc.backend_mode, "spotify");
+
+    // Restore default backend for test isolation
+    ui.playing_backend = None;
+    set_active_playing_backend(PlaybackBackend::AppleMusicNative);
+    ui.smtc = SmtcState::default();
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+}
+
+#[test]
+fn lyrics_cover_clarity_policy_and_track_change_latching() {
+    // 1. Pure resolution / mode decision helper
+    assert!(!should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Auto,
+        (1920, 1080)
+    ));
+    assert!(should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Auto,
+        (2560, 1440)
+    ));
+    assert!(should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Auto,
+        (3840, 2160)
+    ));
+    assert!(should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Auto,
+        (2560, 1080)
+    ));
+    assert!(should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Auto,
+        (1920, 1440)
+    ));
+    assert!(!should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Compressed,
+        (3840, 2160)
+    ));
+    assert!(should_disable_lyrics_cover_compression(
+        LyricsCoverClarityMode::Uncompressed,
+        (1920, 1080)
+    ));
+
+    // 2. Legacy AppSettings JSON backward compatibility
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"cn"}"#).unwrap();
+    assert_eq!(legacy.lyrics_cover_clarity, LyricsCoverClarityMode::Auto);
+
+    // 3. Track-change latching: mid-track monitor drag & setting toggle MUST NOT flip mid-track
+    let mut ui = AppUi::new(0);
+    ui.settings.lyrics_cover_clarity = LyricsCoverClarityMode::Auto;
+    ui.current_monitor_phys_size = (1920, 1080);
+    ui.latch_lyrics_cover_clarity_for_track("track-a");
+    assert!(!ui.latched_lyrics_uncompressed);
+
+    // Dragging window onto a 4K monitor mid-track does NOT flip latched clarity
+    ui.current_monitor_phys_size = (3840, 2160);
+    ui.latch_lyrics_cover_clarity_for_track("track-a");
+    assert!(!ui.latched_lyrics_uncompressed);
+
+    // Next track latches the new 4K monitor resolution
+    ui.latch_lyrics_cover_clarity_for_track("track-b");
+    assert!(ui.latched_lyrics_uncompressed);
+
+    // Changing setting to Compressed via UiAction takes effect on next track, not mid-track
+    ui.execute_action(UiAction::SetLyricsCoverClarity(
+        LyricsCoverClarityMode::Compressed,
+    ));
+    assert_eq!(
+        ui.settings.lyrics_cover_clarity,
+        LyricsCoverClarityMode::Compressed
+    );
+    ui.latch_lyrics_cover_clarity_for_track("track-b");
+    assert!(ui.latched_lyrics_uncompressed);
+    ui.latch_lyrics_cover_clarity_for_track("track-c");
+    assert!(!ui.latched_lyrics_uncompressed);
+
+    // 4. High-res (>720) URL tier upgrade for mzstatic vs non-Apple passthrough
+    let am_url = "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/600x600bb.jpg";
+    assert_eq!(
+        upgrade_artwork_request_url_dim(am_url, d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+        "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/1400x1400bb.jpg"
+    );
+    let ne_url = "https://p2.music.126.net/abc/123.jpg?param=500y500";
+    assert_eq!(
+        upgrade_artwork_request_url_dim(ne_url, d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+        ne_url
+    );
+
+    // 5. Uncompressed Lyrics cover fallback: if 1400px fetch fails and 600px base is missing, fall back to base URL
+    let fetch_url = am_api::upscale_apple_artwork_url_for_lyrics(
+        am_url,
+        d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+    );
+    assert!(!ui.lyrics_uncompressed_fallback_needed(am_url, &fetch_url, false));
+    ui.failed_art.insert(format!(
+        "true:{}:{}",
+        d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM,
+        am_api::artwork_canonical_stem_ref(&fetch_url)
+    ));
+    assert!(ui.lyrics_uncompressed_fallback_needed(am_url, &fetch_url, false));
+    assert!(!ui.lyrics_uncompressed_fallback_needed(am_url, &fetch_url, true));
+    assert!(!ui.lyrics_uncompressed_fallback_needed(ne_url, ne_url, false));
+}
+
+#[test]
+fn back_navigation_scroll_detail_cache_dedup_backend_cleanup_and_minimal_isolation() {
+    let make_detail = |kind: &str, id: &str, title: &str| ContainerDetailData {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        subtitle: "Sub".to_string(),
+        description: String::new(),
+        artwork_url: Some(format!("https://example.com/{id}.jpg")),
+        motion_video_url: None,
+        tracks: Vec::new(),
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    };
+
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+    ui.settings.page_cache_enabled = false; // Verify detail_history_cache works independently of page_cache!
+
+    // Home (scroll 240) -> LibAlbums (scroll 510) -> Album A (scroll 180) -> Artist X (scroll 320) -> Album B (scroll 95)
+    ui.route = PageRoute::Home;
+    ui.scroll_y = 240.0;
+    ui.navigate_to(PageRoute::LibAlbums);
+    assert_eq!(ui.nav_history.len(), 1);
+    assert_eq!(ui.nav_history[0].route, PageRoute::Home);
+    assert!((ui.nav_history[0].scroll_y - 240.0).abs() < 0.01);
+
+    // Clicking already-active route MUST NOT push duplicate
+    ui.scroll_y = 510.0;
+    ui.navigate_to(PageRoute::LibSongs);
+    assert_eq!(ui.nav_history.len(), 2);
+    ui.navigate_to(PageRoute::LibSongs);
+    assert_eq!(ui.nav_history.len(), 2);
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert!((ui.scroll_y - 510.0).abs() < 0.01);
+
+    let route_album_a = PageRoute::ContainerDetail {
+        kind: "albums".to_string(),
+        id: "album-a".to_string(),
+        title_hint: "Album A".to_string(),
+    };
+    let route_artist_x = PageRoute::ContainerDetail {
+        kind: "artists".to_string(),
+        id: "artist-x".to_string(),
+        title_hint: "Artist X".to_string(),
+    };
+    let route_album_b = PageRoute::ContainerDetail {
+        kind: "albums".to_string(),
+        id: "album-b".to_string(),
+        title_hint: "Album B".to_string(),
+    };
+
+    ui.navigate_to(route_album_a.clone());
+    ui.apply_loaded_container_detail(make_detail("albums", "album-a", "Album A"));
+    ui.scroll_y = 180.0;
+
+    ui.navigate_to(route_artist_x.clone());
+    ui.apply_loaded_container_detail(make_detail("artists", "artist-x", "Artist X"));
+    ui.scroll_y = 320.0;
+
+    ui.navigate_to(route_album_b.clone());
+    ui.apply_loaded_container_detail(make_detail("albums", "album-b", "Album B"));
+    ui.scroll_y = 95.0;
+
+    // Back 1: Album B -> Artist X (cached detail & scroll restored!)
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, route_artist_x);
+    assert!((ui.scroll_y - 320.0).abs() < 0.01);
+    assert!((ui.scroll_target_y - 320.0).abs() < 0.01);
+    assert_eq!(ui.scroll_vel_y, 0.0);
+    assert_eq!(ui.detail_data.as_ref().map(|d| d.id.as_str()), Some("artist-x"));
+    assert!(!ui.detail_loading);
+
+    // Back 2: Artist X -> Album A (cached detail & scroll restored!)
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, route_album_a);
+    assert!((ui.scroll_y - 180.0).abs() < 0.01);
+    assert_eq!(ui.detail_data.as_ref().map(|d| d.id.as_str()), Some("album-a"));
+    assert!(!ui.detail_loading);
+
+    // Back 3: Album A -> LibAlbums
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert!((ui.scroll_y - 510.0).abs() < 0.01);
+
+    // Back 4: LibAlbums -> Home
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::Home);
+    assert!((ui.scroll_y - 240.0).abs() < 0.01);
+    assert!(ui.nav_history.is_empty());
+
+    // Cache-miss fallback: clear caches before going Back -> clears stale detail_data & triggers fetch without pushing history
+    ui.navigate_to(route_album_a.clone());
+    ui.apply_loaded_container_detail(make_detail("albums", "album-a", "Album A"));
+    ui.navigate_to(route_artist_x.clone());
+    ui.apply_loaded_container_detail(make_detail("artists", "artist-x", "Artist X"));
+    let hist_len_before = ui.nav_history.len();
+    ui.detail_history_cache.clear();
+    ui.detail_mem_cache.clear();
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, route_album_a);
+    assert_eq!(ui.nav_history.len(), hist_len_before - 1);
+    assert!(ui.detail_data.is_none());
+    assert!(ui.detail_loading);
+    assert!(ui.detail_task_abort.is_some());
+    ui.abort_pending_detail_fetch();
+
+    // Cross-backend detail cleanup on backend switch
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+    ui.navigate_to(PageRoute::LibAlbums);
+    ui.navigate_to(route_album_a.clone());
+    ui.apply_loaded_container_detail(make_detail("albums", "album-a", "Album A"));
+    ui.navigate_to(route_artist_x.clone());
+    ui.apply_loaded_container_detail(make_detail("artists", "artist-x", "Artist X"));
+    assert!(ui.nav_history.iter().any(|e| e.route == route_album_a));
+
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert_eq!(ui.route, PageRoute::Home);
+    assert!(
+        ui.nav_history
+            .iter()
+            .all(|e| AppUi::is_route_compatible_with_backend(&e.route, PlaybackBackend::NetEase))
+    );
+    assert!(!ui.nav_history.iter().any(|e| e.route == route_album_a));
+    assert!(ui.detail_history_cache.is_empty());
+
+    // Strict isolation between minimal_nav_stack and nav_history
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::AppleMusicNative));
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+    ui.navigate_to(PageRoute::LibAlbums);
+    ui.navigate_to(PageRoute::LibSongs);
+    let saved_nav_history = ui.nav_history.clone();
+
+    ui.set_minimal_mode(true);
+    assert_eq!(ui.nav_history, saved_nav_history);
+    ui.minimal_open_route(PageRoute::LibPlaylists);
+    ui.minimal_open_route(route_album_a.clone());
+    assert_eq!(ui.minimal_nav_stack.len(), 3);
+    assert_eq!(ui.nav_history, saved_nav_history);
+    ui.execute_action(UiAction::MinimalNavigateBack);
+    assert_eq!(ui.minimal_nav_stack.len(), 2);
+    assert_eq!(ui.nav_history, saved_nav_history);
+
+    ui.set_minimal_mode(false);
+    let saved_minimal_stack = ui.minimal_nav_stack.clone();
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.minimal_nav_stack, saved_minimal_stack);
+    assert_eq!(ui.nav_history.len(), saved_nav_history.len() - 1);
+
+    // Minimal Mode exit deduplicates redundant trailing nav_history entry matching self.route
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+    ui.navigate_to(PageRoute::LibAlbums);
+    ui.navigate_to(PageRoute::LibSongs);
+    assert_eq!(ui.nav_history.len(), 2);
+    assert_eq!(ui.nav_history.last().map(|e| &e.route), Some(&PageRoute::LibAlbums));
+    ui.set_minimal_mode(true);
+    ui.minimal_open_route(PageRoute::LibAlbums);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    ui.set_minimal_mode(false);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert_eq!(ui.nav_history.len(), 1);
+    assert_eq!(ui.nav_history.last().map(|e| &e.route), Some(&PageRoute::Home));
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::Home);
+    assert!(ui.nav_history.is_empty());
+}
+
+#[test]
+fn trigger_back_navigation_priority_modals_lyrics_minimal_and_main() {
+    let mut ui = AppUi::new(0);
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+    ui.navigate_to(PageRoute::LibAlbums);
+    ui.show_lyrics_overlay = true;
+
+    // 1. Blocking modal blocks back navigation completely
+    ui.close_prompt_open = true;
+    assert!(!ui.trigger_back_navigation());
+    assert!(ui.show_lyrics_overlay);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    ui.close_prompt_open = false;
+
+    ui.listen_together.modal_open = true;
+    assert!(!ui.trigger_back_navigation());
+    assert!(ui.show_lyrics_overlay);
+    ui.listen_together.modal_open = false;
+
+    // 2. Lyrics overlay takes priority over minimal/main back
+    assert!(ui.trigger_back_navigation());
+    assert!(!ui.show_lyrics_overlay);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert_eq!(ui.nav_history.len(), 1);
+
+    // 3. Minimal Mode pops minimal_nav_stack and returns false at root without touching nav_history
+    ui.set_minimal_mode(true);
+    ui.minimal_open_route(PageRoute::LibPlaylists);
+    assert_eq!(ui.minimal_nav_stack.len(), 2);
+    assert!(ui.trigger_back_navigation());
+    assert_eq!(ui.minimal_nav_stack.len(), 1);
+    assert_eq!(ui.nav_history.len(), 1);
+    assert!(!ui.trigger_back_navigation());
+    assert_eq!(ui.nav_history.len(), 1);
+    ui.set_minimal_mode(false);
+
+    // 4. Main window pops nav_history, then returns false when empty
+    assert!(ui.trigger_back_navigation());
+    assert_eq!(ui.route, PageRoute::Home);
+    assert!(ui.nav_history.is_empty());
+    assert!(!ui.trigger_back_navigation());
+}
+
+#[test]
+fn library_artists_path_includes_catalog_and_extracts_catalog_avatar() {
+    assert!(AM_LIBRARY_ARTISTS_PATH.contains("v1/me/library/artists"));
+    assert!(AM_LIBRARY_ARTISTS_PATH.contains("include=catalog"));
+
+    // Verify app_ui sources contain zero legacy library/artists requests missing include=catalog
+    let src = read_app_ui_prod_sources_concat();
+    let legacy_pat = concat!("v1/me/library/artists?", "limit=100&l=");
+    assert!(
+        !src.contains(legacy_pat),
+        "All library/artists requests must include include=catalog"
+    );
+
+    let items = vec![
+        serde_json::json!({
+            "id": "r.12345",
+            "type": "library-artists",
+            "attributes": {
+                "name": "Jay Chou"
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "300117743",
+                        "type": "artists",
+                        "attributes": {
+                            "name": "周杰伦",
+                            "artwork": {
+                                "url": "https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/aa/bb/cc/mza_1.jpg/{w}x{h}{c}.{f}"
+                            }
+                        }
+                    }]
+                }
+            }
+        }),
+        serde_json::json!({
+            "id": "r.67890",
+            "type": "library-artists",
+            "attributes": {
+                "name": "Editorial Only Artist"
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "99999",
+                        "type": "artists",
+                        "attributes": {
+                            "editorialArtwork": {
+                                "storeFlowcase": {
+                                    "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/dd/ee/ff/banner.jpg/{w}x{h}.{f}"
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        }),
+    ];
+    let cards = parse_media_cards_slice(&items, "library-artists");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(
+        cards[0].artwork_url.as_deref(),
+        Some("https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/aa/bb/cc/mza_1.jpg/600x600cc.jpg")
+    );
+    assert_eq!(
+        cards[1].artwork_url.as_deref(),
+        Some("https://is1-ssl.mzstatic.com/image/thumb/Features/v4/dd/ee/ff/banner.jpg/600x600cc.jpg")
+    );
+}
+
+#[test]
+fn lyrics_bottom_pill_mouse_wake_and_animation_hooks_work_without_immersive_mode() {
+    let mut ui = AppUi::new(0);
+    ui.show_lyrics_overlay = true;
+    ui.settings.lyrics_immersive_mode = false;
+    ui.lyrics_view.show_lyrics = true;
+    ui.lyrics_view.show_queue = false;
+    ui.lyrics_view.bottom_pill_hotzone = RectF::new(500.0, 714.0, 200.0, 46.0);
+
+    // Moving mouse into bottom pill hotzone wakes repaint even when immersive mode is OFF
+    assert!(ui.on_mouse_move(600.0, 740.0));
+    // Leaving bottom pill hotzone also wakes repaint so pill fades back out immediately
+    assert!(ui.on_mouse_move(100.0, 100.0));
+
+    // 3-dot lyrics loading animates continuously when reduce_motion is OFF
+    ui.lyrics_loading = true;
+    ui.settings.reduce_motion = false;
+    assert!(ui.needs_continuous_animation());
+
+    // Bottom pill idle timer keeps animation armed while visible and within 3s of mouse movement
+    ui.lyrics_loading = false;
+    ui.lyrics_view.lyrics_reveal_progress = 1.0;
+    ui.lyrics_view.loading_dots_exit = 0.0;
+    ui.lyrics_view.bottom_pill_alpha = 1.0;
+    ui.lyrics_view.bottom_pill_target = 1.0;
+    ui.last_mouse_move_at = Instant::now();
+    assert!(ui.needs_continuous_animation());
+}
+
+fn test_track(id: &str, name: &str, artist: &str) -> AgentTrackInput {
+    AgentTrackInput {
+        id: id.to_string(),
+        catalog_id: Some(id.to_string()),
+        kind: None,
+        name: name.to_string(),
+        artist_name: artist.to_string(),
+        album_name: "Album".to_string(),
+        duration_sec: 200.0,
+        artwork_url: None,
+        audio_traits: Vec::new(),
+    }
+}
+
+#[test]
+fn combine_queue_with_play_next_inserts_immediately_after_current_track() {
+    let base = vec![
+        test_track("100", "Track A", "Artist A"),
+        test_track("200", "Track B", "Artist B"),
+        test_track("300", "Track C", "Artist C"),
+    ];
+    let empty_pn = std::collections::VecDeque::new();
+    let (unchanged, ins_empty) =
+        combine_queue_with_play_next(base.clone(), &empty_pn, Some("200"), "Track B", "Artist B");
+    assert_eq!(ins_empty, 0);
+    assert_eq!(unchanged.len(), 3);
+
+    let mut pn = std::collections::VecDeque::new();
+    pn.push_back(test_track("901", "Next 1", "Artist N1"));
+    pn.push_back(test_track("902", "Next 2", "Artist N2"));
+
+    // Match by adam_id inserts at cur_idx + 1 (= 2)
+    let (combined, insert_at) =
+        combine_queue_with_play_next(base.clone(), &pn, Some("200"), "", "");
+    assert_eq!(insert_at, 2);
+    let ids: Vec<&str> = combined.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["100", "200", "901", "902", "300"]);
+
+    // Fallback match by title + artist (case-insensitive)
+    let (combined_meta, insert_meta) = combine_queue_with_play_next(
+        base.clone(),
+        &pn,
+        None,
+        "track a",
+        "artist a",
+    );
+    assert_eq!(insert_meta, 1);
+    let ids_meta: Vec<&str> = combined_meta.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids_meta, vec!["100", "901", "902", "200", "300"]);
+
+    // Current track at tail inserts at base.len()
+    let (combined_tail, insert_tail) =
+        combine_queue_with_play_next(base.clone(), &pn, Some("300"), "", "");
+    assert_eq!(insert_tail, 3);
+    let ids_tail: Vec<&str> = combined_tail.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids_tail, vec!["100", "200", "300", "901", "902"]);
+
+    // Empty base inserts at 0
+    let (combined_empty_base, insert_empty_base) =
+        combine_queue_with_play_next(Vec::new(), &pn, Some("200"), "", "");
+    assert_eq!(insert_empty_base, 0);
+    let ids_eb: Vec<&str> = combined_empty_base.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids_eb, vec!["901", "902"]);
+
+    // No matching current track in base falls back to 0
+    let (combined_unmatched, insert_unmatched) =
+        combine_queue_with_play_next(base, &pn, Some("999"), "Unknown", "Nobody");
+    assert_eq!(insert_unmatched, 0);
+    assert_eq!(combined_unmatched[0].id, "901");
+    assert_eq!(combined_unmatched[2].id, "100");
+}
+
+#[test]
+fn jump_queue_index_respects_insert_offset_for_play_next_and_base_regions() {
+    // Pure offset mapping across all 3 regions:
+    // base = [0, 1, 2, 3], insert_at = 2, pn_len = 2 -> combined len = 6: [B0, B1, P0, P1, B2, B3]
+    assert_eq!(resolve_queue_jump_target(0, 2, 2, 4), Some(QueueJumpTarget::Base(0)));
+    assert_eq!(resolve_queue_jump_target(1, 2, 2, 4), Some(QueueJumpTarget::Base(1)));
+    assert_eq!(resolve_queue_jump_target(2, 2, 2, 4), Some(QueueJumpTarget::PlayNext(0)));
+    assert_eq!(resolve_queue_jump_target(3, 2, 2, 4), Some(QueueJumpTarget::PlayNext(1)));
+    assert_eq!(resolve_queue_jump_target(4, 2, 2, 4), Some(QueueJumpTarget::Base(2)));
+    assert_eq!(resolve_queue_jump_target(5, 2, 2, 4), Some(QueueJumpTarget::Base(3)));
+    assert_eq!(resolve_queue_jump_target(6, 2, 2, 4), None);
+
+    // End-to-end JumpQueueIndex on hybrid queue with ExternalSmtc backend (no external I/O)
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+    ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+    ui.hybrid_queue_active = true;
+    ui.hybrid_queue = vec![
+        test_track("h0", "H0", "Art"),
+        test_track("h1", "H1", "Art"),
+        test_track("h2", "H2", "Art"),
+        test_track("h3", "H3", "Art"),
+    ];
+    ui.hybrid_queue_index = 1;
+    ui.smtc.adam_id = Some("h1".to_string());
+    ui.smtc.title = "H1".to_string();
+    ui.smtc.artist = "Art".to_string();
+    ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+    ui.play_next_queue.push_back(test_track("pn1", "PN1", "Art"));
+    ui.play_next_queue_ver = 1;
+
+    let active = ui.active_queue_tracks();
+    let active_ids: Vec<&str> = active.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(active_ids, vec!["h0", "h1", "pn0", "pn1", "h2", "h3"]);
+
+    // Clicking idx=2 pops pn0 from play_next_queue while keeping hybrid_queue_index at 1
+    ui.execute_action(UiAction::JumpQueueIndex(2));
+    assert_eq!(ui.play_next_queue.len(), 1);
+    assert_eq!(ui.play_next_queue[0].id, "pn1");
+    assert_eq!(ui.hybrid_queue_index, 1);
+
+    // Queue is now [h0, h1, pn1, h2, h3]; clicking idx=3 jumps to hybrid base index 2 (h2)
+    ui.execute_action(UiAction::JumpQueueIndex(3));
+    assert_eq!(ui.hybrid_queue_index, 2);
+
+    // Clicking idx=0 (< insert_at) jumps directly to hybrid base index 0 (h0)
+    ui.smtc.adam_id = Some("h2".to_string());
+    ui.smtc.title = "H2".to_string();
+    ui.execute_action(UiAction::JumpQueueIndex(0));
+    assert_eq!(ui.hybrid_queue_index, 0);
+
+    // Live lyrics queue sync refreshes when queue signature changes even if epoch matched
+    ui.sync_lyrics_queue_if_needed(true);
+    let prev_epoch = ui.lyrics_queue_sync_epoch;
+    ui.play_next_queue.push_front(test_track("pn_live", "PN Live", "Art"));
+    ui.play_next_queue_ver = ui.play_next_queue_ver.wrapping_add(1);
+    assert_eq!(ui.lyrics_queue_sync_epoch, prev_epoch);
+    ui.sync_lyrics_queue_if_needed(false);
+    assert_eq!(ui.last_lyrics_queue_sig, ui.cached_queue_sig);
+}
+
+#[test]
+fn multi_artist_navigation_opens_picker_and_single_artist_navigates_directly() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.settings.local_sources.clear();
+
+    // Multi-artist combined string opens ArtistPickerModal
+    ui.execute_action(UiAction::GoToArtistByName("周杰伦、费玉清".to_string()));
+    let modal = ui
+        .artist_picker_modal
+        .as_ref()
+        .expect("multi-artist GoToArtistByName should open artist_picker_modal");
+    assert_eq!(modal.artists, vec!["周杰伦", "费玉清"]);
+
+    // Another multi-artist format (`&`)
+    ui.artist_picker_modal = None;
+    ui.execute_action(UiAction::GoToArtistByName(
+        "Taylor Swift & Kendrick Lamar".to_string(),
+    ));
+    let modal2 = ui
+        .artist_picker_modal
+        .as_ref()
+        .expect("ampersand collaboration should open artist_picker_modal");
+    assert_eq!(modal2.artists, vec!["Taylor Swift", "Kendrick Lamar"]);
+
+    // Protected single-artist with comma does NOT open picker — navigates directly
+    ui.artist_picker_modal = None;
+    ui.banner_text = None;
+    ui.execute_action(UiAction::GoToArtistByName("Tyler, The Creator".to_string()));
+    assert!(ui.artist_picker_modal.is_none());
+    let banner = ui
+        .banner_text
+        .as_ref()
+        .map(|(m, _, _)| m.as_str())
+        .unwrap_or("");
+    assert_eq!(banner, "正在打开艺人页：Tyler, The Creator...");
+
+    // GoToArtistExact closes picker/menu/popover and navigates verbatim without re-splitting
+    ui.artist_picker_modal = Some(ArtistPickerModal {
+        artists: vec!["Simon & Garfunkel".to_string(), "Aimer".to_string()],
+        source_title: "Collab Song".to_string(),
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+    });
+    ui.show_more_popover = true;
+    ui.execute_action(UiAction::GoToArtistExact("Simon & Garfunkel".to_string()));
+    assert!(ui.artist_picker_modal.is_none());
+    assert!(!ui.show_more_popover);
+    let exact_banner = ui
+        .banner_text
+        .as_ref()
+        .map(|(m, _, _)| m.as_str())
+        .unwrap_or("");
+    assert_eq!(exact_banner, "正在打开艺人页：Simon & Garfunkel...");
+
+    // OpenArtistPicker with 2+ artists opens modal with source_title; with 1 navigates directly
+    ui.execute_action(UiAction::OpenArtistPicker {
+        artists: vec!["Artist 1".to_string(), "Artist 2".to_string()],
+        source_title: "Duet Track".to_string(),
+    });
+    let opened = ui.artist_picker_modal.as_ref().expect("picker opened");
+    assert_eq!(opened.source_title, "Duet Track");
+    assert_eq!(opened.artists.len(), 2);
+
+    ui.execute_action(UiAction::OpenArtistPicker {
+        artists: vec!["Solo Artist".to_string()],
+        source_title: "Solo Track".to_string(),
+    });
+    assert!(ui.artist_picker_modal.is_none());
+    assert_eq!(
+        ui.banner_text.as_ref().map(|(m, _, _)| m.as_str()),
+        Some("正在打开艺人页：Solo Artist...")
+    );
+}
+
+#[test]
+fn context_menu_artist_and_playlist_submenus_are_mutually_exclusive() {
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::OpenTrackContextMenu {
+        track: test_track("1", "Track (feat. SZA)", "Kendrick Lamar"),
+        anchor: RectF::new(100.0, 100.0, 28.0, 28.0),
+    });
+    {
+        let cm = ui.context_menu.as_ref().expect("context menu open");
+        assert!(!cm.show_artist_submenu);
+        assert!(!cm.show_playlist_submenu);
+    }
+
+    ui.execute_action(UiAction::ToggleContextArtistSubmenu);
+    {
+        let cm = ui.context_menu.as_ref().expect("context menu open");
+        assert!(cm.show_artist_submenu);
+        assert!(!cm.show_playlist_submenu);
+    }
+
+    ui.execute_action(UiAction::ToggleContextPlaylistSubmenu);
+    {
+        let cm = ui.context_menu.as_ref().expect("context menu open");
+        assert!(!cm.show_artist_submenu);
+        assert!(cm.show_playlist_submenu);
+    }
+
+    ui.execute_action(UiAction::ToggleContextArtistSubmenu);
+    {
+        let cm = ui.context_menu.as_ref().expect("context menu open");
+        assert!(cm.show_artist_submenu);
+        assert!(!cm.show_playlist_submenu);
+    }
+
+    ui.execute_action(UiAction::ToggleContextArtistSubmenu);
+    {
+        let cm = ui.context_menu.as_ref().expect("context menu open");
+        assert!(!cm.show_artist_submenu);
+    }
+}
+
+#[test]
+fn artist_picker_modal_guards_clicks_wheel_and_back_navigation() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.settings.local_sources.clear();
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+    ui.navigate_to(PageRoute::LibAlbums);
+    ui.show_lyrics_overlay = true;
+    ui.search_box_rect = RectF::new(10.0, 10.0, 200.0, 32.0);
+    ui.hit_regions.push(HitRegion {
+        rect: RectF::new(20.0, 20.0, 120.0, 40.0),
+        action: UiAction::Navigate(PageRoute::Settings),
+    });
+
+    ui.artist_picker_modal = Some(ArtistPickerModal {
+        artists: vec!["A".to_string(), "B".to_string(), "C".to_string()],
+        source_title: "Song".to_string(),
+        scroll_y: 0.0,
+        max_scroll_y: 120.0,
+    });
+
+    // Interactive & text cursor guards
+    assert!(ui.is_interactive_at(50.0, 25.0));
+    assert!(!ui.is_text_cursor_at(50.0, 25.0));
+
+    // Blocking modal prevents trigger_back_navigation from closing lyrics or popping route
+    assert!(!ui.trigger_back_navigation());
+    assert!(ui.show_lyrics_overlay);
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+
+    // Stale background hit_regions cannot be clicked through while artist_picker_modal is open
+    assert!(ui.on_mouse_down(50.0, 30.0));
+    assert!(!ui.search_focused);
+    assert!(ui.on_mouse_up(50.0, 30.0));
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert!(ui.artist_picker_modal.is_some());
+
+    // Wheel scrolls modal list instead of background page
+    ui.scroll_target_y = 0.0;
+    ui.max_scroll_y = 500.0;
+    ui.on_wheel(-1.0);
+    assert!(ui.artist_picker_modal.as_ref().unwrap().scroll_y > 0.0);
+    assert_eq!(ui.scroll_target_y, 0.0);
+
+    // Whitelisted GoToArtistExact action inside modal executes & dismisses modal
+    ui.hit_regions.push(HitRegion {
+        rect: RectF::new(300.0, 300.0, 200.0, 40.0),
+        action: UiAction::GoToArtistExact("SZA".to_string()),
+    });
+    assert!(ui.on_mouse_up(350.0, 320.0));
+    assert!(ui.artist_picker_modal.is_none());
+    assert_eq!(
+        ui.banner_text.as_ref().map(|(m, _, _)| m.as_str()),
+        Some("正在打开艺人页：SZA...")
+    );
+
+    // Whitelisted CloseArtistPicker dismisses modal cleanly
+    ui.artist_picker_modal = Some(ArtistPickerModal {
+        artists: vec!["A".to_string(), "B".to_string()],
+        source_title: String::new(),
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+    });
+    ui.hit_regions.push(HitRegion {
+        rect: RectF::new(0.0, 0.0, 800.0, 600.0),
+        action: UiAction::CloseArtistPicker,
+    });
+    assert!(ui.on_mouse_up(10.0, 10.0));
+    assert!(ui.artist_picker_modal.is_none());
+}
+
+#[test]
+fn artist_picker_modal_geometry_fits_normal_and_minimal_mode_without_overlap() {
+    // Minimal Mode 264x264 with 2, 4, and 10 artists (with & without subtitle)
+    let minimal = RectF::new(0.0, 0.0, 264.0, 264.0);
+    for &count in &[2usize, 4, 10] {
+        for &has_sub in &[false, true] {
+            let l = compute_artist_picker_modal_layout(minimal, count, has_sub);
+            assert!(l.compact);
+            assert!(l.modal.w <= minimal.w - 24.0 + 0.01);
+            assert!(l.modal.x >= minimal.x && l.modal.right() <= minimal.right());
+            assert!(l.modal.y >= minimal.y && l.modal.bottom() <= minimal.bottom());
+            assert!(l.header_rect.x >= l.modal.x && l.header_rect.right() <= l.modal.right());
+            if let Some(sr) = l.subtitle_rect {
+                assert!(sr.y >= l.header_rect.bottom());
+                assert!(l.list_rect.y > sr.bottom());
+            } else {
+                assert!(l.list_rect.y > l.header_rect.bottom());
+            }
+            assert!(l.list_rect.h >= l.row_h);
+            assert!(
+                l.cancel_btn.y > l.list_rect.bottom(),
+                "cancel_btn must sit strictly below list_rect (count={count}, has_sub={has_sub})"
+            );
+            assert!(l.cancel_btn.bottom() <= l.modal.bottom());
+            if count >= 10 {
+                assert!(l.max_scroll_y > 0.0);
+            }
+        }
+    }
+
+    // Normal Mode 1280x800
+    let normal = RectF::new(0.0, 0.0, 1280.0, 800.0);
+    let l3 = compute_artist_picker_modal_layout(normal, 3, true);
+    assert!(!l3.compact);
+    assert!((l3.modal.w - 400.0).abs() < 0.01);
+    assert_eq!(l3.max_scroll_y, 0.0);
+    assert!(l3.cancel_btn.y > l3.list_rect.bottom());
+
+    let l12 = compute_artist_picker_modal_layout(normal, 12, true);
+    assert!((l12.modal.w - 400.0).abs() < 0.01);
+    assert!(l12.max_scroll_y > 0.0);
+    assert!(l12.modal.bottom() <= normal.bottom());
+}
+
+#[test]
+fn non_hybrid_homogeneous_jump_queue_index_clears_play_next_without_duplicating() {
+    // Case 1: QueueJumpTarget::PlayNext(pn_idx) in non-hybrid homogeneous mode
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+    ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+    ui.hybrid_queue_active = false;
+    ui.test_base_queue = Some(vec![
+        test_track("b0", "B0", "Art"),
+        test_track("b1", "B1", "Art"),
+        test_track("b2", "B2", "Art"),
+    ]);
+    ui.smtc.adam_id = Some("b1".to_string());
+    ui.smtc.title = "B1".to_string();
+    ui.smtc.artist = "Art".to_string();
+    ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+    ui.play_next_queue.push_back(test_track("pn1", "PN1", "Art"));
+    ui.play_next_queue_ver = 1;
+
+    let before: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+    assert_eq!(before, vec!["b0", "b1", "pn0", "pn1", "b2"]);
+
+    let ver_before = ui.play_next_queue_ver;
+    // idx=2 -> QueueJumpTarget::PlayNext(0)
+    ui.execute_action(UiAction::JumpQueueIndex(2));
+    assert!(
+        ui.play_next_queue.is_empty(),
+        "PlayNext homogeneous jump embeds play_next_queue into q and must clear play_next_queue"
+    );
+    assert_ne!(ui.play_next_queue_ver, ver_before);
+    ui.smtc.adam_id = Some("pn0".to_string());
+    ui.smtc.title = "PN0".to_string();
+    let after_pn: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+    assert_eq!(after_pn, vec!["b0", "b1", "pn0", "pn1", "b2"]);
+
+    // Case 2: QueueJumpTarget::Base(base_idx) with idx < insert_at && pn_len > 0
+    ui.test_base_queue = Some(vec![
+        test_track("b0", "B0", "Art"),
+        test_track("b1", "B1", "Art"),
+        test_track("b2", "B2", "Art"),
+    ]);
+    ui.smtc.adam_id = Some("b1".to_string());
+    ui.smtc.title = "B1".to_string();
+    ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+    ui.play_next_queue.push_back(test_track("pn1", "PN1", "Art"));
+    let ver_before_base = ui.play_next_queue_ver;
+
+    // insert_at = 2; idx = 0 -> QueueJumpTarget::Base(0) with idx < insert_at
+    ui.execute_action(UiAction::JumpQueueIndex(0));
+    assert!(
+        ui.play_next_queue.is_empty(),
+        "Base(idx < insert_at) homogeneous jump embeds play_next_queue into q and must clear play_next_queue"
+    );
+    assert_ne!(ui.play_next_queue_ver, ver_before_base);
+    ui.smtc.adam_id = Some("b0".to_string());
+    ui.smtc.title = "B0".to_string();
+    let after_base: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+    assert_eq!(after_base, vec!["b0", "b1", "pn0", "pn1", "b2"]);
+
+    // Sanity check: Base(idx >= insert_at) sends `base` (not `q`), so play_next_queue stays intact without duplication
+    ui.test_base_queue = Some(vec![
+        test_track("b0", "B0", "Art"),
+        test_track("b1", "B1", "Art"),
+        test_track("b2", "B2", "Art"),
+    ]);
+    ui.smtc.adam_id = Some("b1".to_string());
+    ui.smtc.title = "B1".to_string();
+    ui.play_next_queue.push_back(test_track("pn0", "PN0", "Art"));
+    // Combined is [b0, b1, pn0, b2]; idx=3 -> Base(2), idx >= insert_at (2)
+    ui.execute_action(UiAction::JumpQueueIndex(3));
+    assert_eq!(ui.play_next_queue.len(), 1);
+    ui.smtc.adam_id = Some("b2".to_string());
+    ui.smtc.title = "B2".to_string();
+    let after_tail: Vec<String> = ui.active_queue_tracks().into_iter().map(|t| t.id).collect();
+    assert_eq!(after_tail, vec!["b0", "b1", "b2", "pn0"]);
+}
+
+#[test]
+fn album_subtitle_artist_segment_strips_metadata_and_filters_non_artists() {
+    // Spotify: "<artists> · <release_date>"
+    let sp = album_subtitle_artist_segment("Lady Gaga, Bruno Mars · 2024-08-16");
+    assert_eq!(sp, "Lady Gaga, Bruno Mars");
+    assert_eq!(
+        backends::split_artist_names(sp, None),
+        vec!["Lady Gaga", "Bruno Mars"]
+    );
+
+    // Local: "<artists> · <N> 首"
+    let local = album_subtitle_artist_segment("周杰伦 & 费玉清 · 12 首");
+    assert_eq!(local, "周杰伦 & 费玉清");
+    assert_eq!(
+        backends::split_artist_names(local, None),
+        vec!["周杰伦", "费玉清"]
+    );
+
+    // Subsonic: "<artist> · <year> · <N> 首"
+    let subsonic = album_subtitle_artist_segment("Aimer · 2023 · 10 首");
+    assert_eq!(subsonic, "Aimer");
+    assert_eq!(backends::split_artist_names(subsonic, None), vec!["Aimer"]);
+
+    // Apple Music plain artist (no middot metadata suffix)
+    let am = album_subtitle_artist_segment("周杰伦 & 费玉清");
+    assert_eq!(am, "周杰伦 & 费玉清");
+    assert_eq!(
+        backends::split_artist_names(am, None),
+        vec!["周杰伦", "费玉清"]
+    );
+
+    // Artists with unspaced middle dot or leading digits remain intact
+    assert_eq!(
+        album_subtitle_artist_segment("泰勒·斯威夫特 · 2024"),
+        "泰勒·斯威夫特"
+    );
+    assert_eq!(album_subtitle_artist_segment("21 Savage · 2024"), "21 Savage");
+    assert_eq!(album_subtitle_artist_segment("100 gecs · 10 首"), "100 gecs");
+
+    // Pure release dates / years, track-count fallbacks, and generic non-artist labels -> ""
+    for non_artist in [
+        "",
+        "   ",
+        "2024",
+        "2024-08",
+        "2024-08-16",
+        "2024-08-16 · 12 首",
+        "12 首",
+        "12 首曲目",
+        "12 首歌曲",
+        "共 12 首",
+        "12 tracks",
+        "1 track",
+        "12 songs",
+        "Apple Music",
+        "资料库",
+        "Spotify 专辑",
+    ] {
+        assert_eq!(
+            album_subtitle_artist_segment(non_artist),
+            "",
+            "expected empty artist segment for `{non_artist}`"
+        );
+    }
+}
+
+#[test]
+fn optimistic_pause_freeze_anti_backward_clamps_and_false_eof_guard() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.repeat_on = true;
+    ui.play_next_queue.push_back(test_track("local:next", "Next Track", "Artist"));
+
+    // 1. Playing near the start of a 200s song (`0.7s`) -> user clicks Pause (`toggle`)
+    let make_state = |status: &str, pos: f64, calibrated: bool, univ: i64| SmtcState {
+        active: true,
+        status: status.to_string(),
+        title: "Song A".to_string(),
+        artist: "Artist A".to_string(),
+        album: "Album A".to_string(),
+        adam_id: Some("local:song-a".to_string()),
+        position_sec: pos,
+        duration_sec: 200.0,
+        backend_mode: "local".to_string(),
+        position_is_calibrated: calibrated,
+        timeline_updated_univ: univ,
+        ..Default::default()
+    };
+
+    ui.on_playback_state_changed(make_state("Playing", 0.70, true, 0));
+    assert_eq!(ui.smtc.status, "Playing");
+    assert!((ui.smtc.position_sec - 0.70).abs() < 0.05);
+
+    // User triggers toggle while Playing -> immediately freezes to Paused & arms optimistic_pause_until
+    ui.control_player("toggle", None);
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!(ui.optimistic_pause_until.is_some());
+    let frozen_early = ui.smtc.position_sec;
+    assert!(frozen_early >= 0.70 && frozen_early < 1.20);
+
+    // Stale in-flight pre-pause `Playing` poll during optimistic pause window is suppressed
+    ui.on_playback_state_changed(make_state("Playing", 0.85, true, 0));
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!((ui.smtc.position_sec - frozen_early).abs() < 1e-6);
+
+    // Confirming managed `Paused` poll at `0.55s` (`<= 1.2s`!) must NOT trigger false natural_eof/repeat_on,
+    // and settles cleanly to the authoritative managed paused timestamp (clearing optimistic_pause_until).
+    ui.on_playback_state_changed(make_state("Paused", 0.55, true, 0));
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!((ui.smtc.position_sec - 0.55).abs() < 1e-6);
+    assert!(ui.optimistic_pause_until.is_none());
+    assert_eq!(ui.play_next_queue.len(), 1, "must not pop play_next_queue on <1.2s pause");
+    assert!(ui.last_repeat_trigger.is_none(), "must not trigger repeat rewind on <1.2s pause");
+
+    // 2. External `Playing -> Paused` near start (`0.8s`, `optimistic_pause_until == None`, `repeat_on == true`,
+    //    ExternalSmtc backend) must ALSO NOT trigger false `< 1.2s` EOF or snap backward!
+    ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+    ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+    ui.optimistic_pause_until = None;
+    let mut ext_playing = make_state("Playing", 0.80, true, 0);
+    ext_playing.backend_mode = "smtc".to_string();
+    ui.on_playback_state_changed(ext_playing);
+    assert_eq!(ui.smtc.status, "Playing");
+
+    let mut ext_paused_early = make_state("Paused", 0.50, true, 0);
+    ext_paused_early.backend_mode = "smtc".to_string();
+    ui.on_playback_state_changed(ext_paused_early);
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!(
+        ui.smtc.position_sec >= 0.80,
+        "Playing -> Paused must hold playhead even when position_is_calibrated == true (got {})",
+        ui.smtc.position_sec
+    );
+    assert_eq!(ui.play_next_queue.len(), 1, "external pause near 0:00 must not fire natural_eof");
+    assert!(ui.last_repeat_trigger.is_none(), "external pause near 0:00 must not fire repeat_on");
+
+    // 3. External SMTC mid-song `Playing -> Paused` & `Paused -> Paused` anti-backward clamps + genuine >1.5s seek acceptance
+    let make_smtc = |status: &str, pos: f64, calibrated: bool, univ: i64| {
+        let mut s = make_state(status, pos, calibrated, univ);
+        s.backend_mode = "smtc".to_string();
+        s
+    };
+    ui.optimistic_pause_until = None;
+    ui.on_playback_state_changed(make_smtc("Playing", 42.0, true, 0));
+    assert_eq!(ui.smtc.status, "Playing");
+    assert!((ui.smtc.position_sec - 42.0).abs() < 0.05);
+
+    // Calibrated `Playing -> Paused` with 0.90s backward drop holds >= 42.0
+    ui.on_playback_state_changed(make_smtc("Paused", 41.10, true, 0));
+    assert_eq!(ui.smtc.status, "Paused");
+    let held_mid = ui.smtc.position_sec;
+    assert!(held_mid >= 42.0, "expected held playhead >= 42.0, got {held_mid}");
+
+    // External SMTC `Paused -> Paused` jitter within <= 1.50s (both backward & forward) stays frozen
+    ui.on_playback_state_changed(make_smtc("Paused", held_mid - 1.10, true, 0));
+    assert!((ui.smtc.position_sec - held_mid).abs() < 1e-6);
+    ui.on_playback_state_changed(make_smtc("Paused", held_mid + 0.95, true, 12345));
+    assert!((ui.smtc.position_sec - held_mid).abs() < 1e-6);
+
+    // Genuine external seek > 1.50s while paused IS accepted
+    ui.on_playback_state_changed(make_smtc("Paused", 95.0, true, 12346));
+    assert!((ui.smtc.position_sec - 95.0).abs() < 1e-6);
+    assert!((ui.playhead_anchor_sec - 95.0).abs() < 1e-6);
+
+    // Switch back to managed Local backend for post-seek pause check
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+
+    // Pausing shortly after a seek freezes `seek_antibounce_lock` at elapsed playhead (no snapback)
+    ui.on_playback_state_changed(make_state("Playing", 60.0, true, 0));
+    ui.control_player("seek", Some(60.0));
+    let pre_pause_lock = Instant::now() - std::time::Duration::from_millis(180);
+    ui.seek_antibounce_lock = Some((60.0, pre_pause_lock));
+    ui.control_player("toggle", None);
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!(ui.smtc.position_sec >= 60.15);
+    assert!((ui.seek_antibounce_lock.unwrap().0 - ui.smtc.position_sec).abs() < 1e-6);
+
+    // Toggle while paused clears optimistic_pause_until
+    ui.control_player("toggle", None);
+    assert!(ui.optimistic_pause_until.is_none());
+}
+
+#[test]
+fn edit_pill_hover_gating_glass_motion_detection_and_steady_queue_version_stability() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.route = PageRoute::Settings;
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.value = 0.0;
+    ui.lyrics_open_spring.target = 0.0;
+    ui.lyrics_open_spring.velocity = 0.0;
+    ui.win_max_trans = 1.0;
+    ui.cover_launch_anim = None;
+    ui.last_glass_refraction_blend = 1.0;
+
+    // 1. `edit_pill` hover gating while Lyrics overlay is open or closing (`lyrics_open_spring.value > 0.05`)
+    let edit_pill = RectF::new(14.0, Theme::TOP_BAR_Y, 58.0, Theme::TOP_BAR_H);
+    ui.mouse_pos = (edit_pill.center_x(), edit_pill.center_y());
+
+    assert!(ui.sidebar_header_pill_hovered(edit_pill));
+
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.value = 1.0;
+    assert!(!ui.sidebar_header_pill_hovered(edit_pill));
+
+    // Closing lyrics overlay: `show_lyrics_overlay == false` but spring still > 0.05 -> hover MUST stay gated!
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.value = 0.25;
+    assert!(!ui.sidebar_header_pill_hovered(edit_pill));
+
+    ui.lyrics_open_spring.value = 0.05;
+    assert!(ui.sidebar_header_pill_hovered(edit_pill));
+
+    // 2. `has_active_ui_motion_excluding_motion_fade()` stays active during maximize, hero launch & glass fade
+    ui.lyrics_open_spring.value = 0.0;
+    ui.top_bar_guard_spring.value = ui.top_bar_guard_spring.target;
+    ui.top_bar_guard_spring.velocity = 0.0;
+    ui.sidebar_open_spring.value = ui.sidebar_open_spring.target;
+    ui.sidebar_open_spring.velocity = 0.0;
+    ui.sec_library_spring.value = ui.sec_library_spring.target;
+    ui.sec_library_spring.velocity = 0.0;
+    ui.sec_playlists_spring.value = ui.sec_playlists_spring.target;
+    ui.sec_playlists_spring.velocity = 0.0;
+    ui.sidebar_edit_spring.value = ui.sidebar_edit_spring.target;
+    ui.sidebar_edit_spring.velocity = 0.0;
+    ui.sidebar_sel_y_spring.value = ui.sidebar_sel_y_spring.target;
+    ui.sidebar_sel_y_spring.velocity = 0.0;
+    ui.sidebar_sel_alpha_spring.value = ui.sidebar_sel_alpha_spring.target;
+    ui.sidebar_sel_alpha_spring.velocity = 0.0;
+    ui.minimal_sec_discover_spring.value = ui.minimal_sec_discover_spring.target;
+    ui.minimal_sec_discover_spring.velocity = 0.0;
+    ui.minimal_sec_library_spring.value = ui.minimal_sec_library_spring.target;
+    ui.minimal_sec_library_spring.velocity = 0.0;
+    ui.minimal_sec_playlists_spring.value = ui.minimal_sec_playlists_spring.target;
+    ui.minimal_sec_playlists_spring.velocity = 0.0;
+    assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+
+    ui.win_max_trans = 0.5;
+    assert!(ui.has_active_ui_motion_excluding_motion_fade());
+    ui.win_max_trans = 1.0;
+
+    ui.cover_launch_anim = Some(CoverLaunchAnimState {
+        target_id: "alb-1".to_string(),
+        artwork_url: None,
+        from_rect: RectF::new(10.0, 10.0, 120.0, 120.0),
+        from_radius: 12.0,
+        started_at: Instant::now(),
+        duration_sec: 0.25,
+        shown_loading_skeleton: false,
+    });
+    assert!(ui.has_active_ui_motion_excluding_motion_fade());
+    ui.cover_launch_anim = None;
+
+    ui.last_glass_refraction_blend = 0.5;
+    assert!(ui.has_active_ui_motion_excluding_motion_fade());
+    ui.last_glass_refraction_blend = 0.0;
+    assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+    ui.last_glass_refraction_blend = 1.0;
+    assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+
+    // 3. `lyrics_queue_version` does NOT bump on steady 360ms same-song ticks & queue cache stays zero-clone
+    ui.test_base_queue = Some(vec![
+        test_track("local:1", "Track 1", "Artist"),
+        test_track("local:2", "Track 2", "Artist"),
+    ]);
+    let tick = |title: &str, id: &str, status: &str, pos: f64| SmtcState {
+        active: true,
+        status: status.to_string(),
+        title: title.to_string(),
+        artist: "Artist".to_string(),
+        adam_id: Some(id.to_string()),
+        position_sec: pos,
+        duration_sec: 180.0,
+        backend_mode: "local".to_string(),
+        ..Default::default()
+    };
+
+    ui.on_playback_state_changed(tick("Track 1", "local:1", "Playing", 1.0));
+    let ver_after_start = ui.lyrics_queue_version;
+    let q1 = ui.active_queue_tracks_cached();
+
+    // Simulate 10 steady 360ms poll ticks on the same song & status
+    for i in 1..=10 {
+        ui.on_playback_state_changed(tick(
+            "Track 1",
+            "local:1",
+            "Playing",
+            1.0 + (i as f64) * 0.36,
+        ));
+    }
+    assert_eq!(
+        ui.lyrics_queue_version, ver_after_start,
+        "steady same-song 360ms ticks must NOT bump lyrics_queue_version"
+    );
+    let q2 = ui.active_queue_tracks_cached();
+    assert!(
+        std::sync::Arc::ptr_eq(&q1, &q2),
+        "active_queue_tracks_cached must reuse the exact same Arc across steady ticks"
+    );
+
+    // Status change DOES bump `lyrics_queue_version`
+    ui.on_playback_state_changed(tick("Track 1", "local:1", "Paused", 5.0));
+    let ver_after_pause = ui.lyrics_queue_version;
+    assert_ne!(ver_after_pause, ver_after_start);
+
+    // Track change DOES bump `lyrics_queue_version`
+    ui.on_playback_state_changed(tick("Track 2", "local:2", "Playing", 0.2));
+    assert_ne!(ui.lyrics_queue_version, ver_after_pause);
+}
+
+#[test]
+fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
+    native_player::stop_and_clear();
+    while crate::sync_guard::take_lock_fault_banner().is_some() {}
+
+    for backend in [
+        PlaybackBackend::Local,
+        PlaybackBackend::NetEase,
+        PlaybackBackend::AppleMusicNative,
+    ] {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = backend;
+        ui.playing_backend = Some(backend);
+        ui.smtc = SmtcState::default();
+        ui.playback_loading = false;
+        ui.play_next_queue.clear();
+        ui.hybrid_queue_active = false;
+        assert!(
+            !ui.has_active_playback(),
+            "fresh idle AppUi on {backend:?} must report has_active_playback() == false"
+        );
+
+        ui.banner_text = None;
+        ui.execute_action(UiAction::NextTrack);
+        assert!(
+            !ui.playback_loading,
+            "idle NextTrack on {backend:?} must never stick playback_loading"
+        );
+        assert_eq!(crate::watchdog::last_ui_action(), "NextTrack");
+        let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Next banner");
+        assert_eq!(msg, "当前没有正在播放的歌曲");
+        assert!(!is_err);
+
+        ui.banner_text = None;
+        ui.execute_action(UiAction::PrevTrack);
+        assert!(
+            !ui.playback_loading,
+            "idle PrevTrack on {backend:?} must never stick playback_loading"
+        );
+        assert_eq!(crate::watchdog::last_ui_action(), "PrevTrack");
+        let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Prev banner");
+        assert_eq!(msg, "当前没有正在播放的歌曲");
+        assert!(!is_err);
+
+        ui.banner_text = None;
+        ui.execute_action(UiAction::TogglePlayPause);
+        assert!(
+            !ui.playback_loading,
+            "idle TogglePlayPause on {backend:?} must never stick playback_loading"
+        );
+        assert_eq!(crate::watchdog::last_ui_action(), "TogglePlayPause");
+        let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Play banner");
+        assert_eq!(msg, "请先选择一首歌曲开始播放");
+        assert!(!is_err);
+    }
+
+    // Hybrid queue boundaries with repeat_on == false must NOT fall through or stick playback_loading
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.repeat_on = false;
+    ui.hybrid_queue_active = true;
+    ui.hybrid_queue = vec![
+        AgentTrackInput {
+            id: "local:a".to_string(),
+            name: "Track A".to_string(),
+            ..Default::default()
+        },
+        AgentTrackInput {
+            id: "local:b".to_string(),
+            name: "Track B".to_string(),
+            ..Default::default()
+        },
+    ];
+    ui.smtc = SmtcState {
+        active: true,
+        title: "Track B".to_string(),
+        status: "Playing".to_string(),
+        position_sec: 1.0,
+        duration_sec: 180.0,
+        ..Default::default()
+    };
+    ui.hybrid_queue_index = 1;
+    ui.playback_loading = false;
+    ui.banner_text = None;
+    ui.execute_action(UiAction::NextTrack);
+    assert!(!ui.playback_loading);
+    assert_eq!(
+        ui.banner_text.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
+        Some(("已到达播放队列末尾", false))
+    );
+
+    ui.hybrid_queue_index = 0;
+    ui.smtc.title = "Track A".to_string();
+    ui.smtc.position_sec = 1.0;
+    ui.playback_loading = false;
+    ui.banner_text = None;
+    ui.execute_action(UiAction::PrevTrack);
+    assert!(!ui.playback_loading);
+    assert_eq!(
+        ui.banner_text.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
+        Some(("已在队列第一首", false))
+    );
+}
+
+#[test]
+fn drain_messages_surfaces_lock_fault_banner_and_unseen_diag_log() {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    while crate::sync_guard::take_lock_fault_banner().is_some() {}
+
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("AMLightLockFaultBannerTest"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    {
+        let mut renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+        let mut ui = AppUi::new(0);
+        ui.playback_loading = true;
+
+        let fault_msg =
+            "等待锁超时 [native_player::PLAYER]（持锁线程 7 @ test，已持有 3500ms，等待 3500ms，请求点: control），已自动报错兜底"
+                .to_string();
+        crate::sync_guard::push_lock_fault_banner(fault_msg.clone());
+
+        let changed = ui.drain_messages(&mut renderer);
+        assert!(changed, "draining a lock fault banner must report changed == true");
+        assert!(
+            !ui.playback_loading,
+            "lock fault banner must clear any in-flight playback_loading spinner"
+        );
+        let (msg, is_err, _) = ui
+            .banner_text
+            .as_ref()
+            .expect("lock fault banner must be populated");
+        assert_eq!(msg, &fault_msg);
+        assert!(*is_err, "lock fault banner must be an error banner (is_error == true)");
+
+        // Unseen hang diagnostic log surfaces once and persists last_seen_diag_log_mtime
+        ui.banner_text = None;
+        let _ = ui.tx.send(AsyncMsg::UnseenDiagLogDetected {
+            mtime: 1_700_000_123,
+            is_hang: true,
+        });
+        assert!(ui.drain_messages(&mut renderer));
+        assert_eq!(ui.settings.last_seen_diag_log_mtime, 1_700_000_123);
+        let (diag_msg, diag_err, _) = ui
+            .banner_text
+            .as_ref()
+            .expect("unseen hang log banner must be populated");
+        assert_eq!(
+            diag_msg,
+            "检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看"
+        );
+        assert!(*diag_err);
+
+        // Re-sending same mtime must not re-fire the banner
+        ui.banner_text = None;
+        let _ = ui.tx.send(AsyncMsg::UnseenDiagLogDetected {
+            mtime: 1_700_000_123,
+            is_hang: true,
+        });
+        let _ = ui.drain_messages(&mut renderer);
+        assert!(ui.banner_text.is_none());
+
+        // ClearPlaybackLoading clears loading state cleanly
+        ui.playback_loading = true;
+        let _ = ui.tx.send(AsyncMsg::ClearPlaybackLoading);
+        assert!(ui.drain_messages(&mut renderer));
+        assert!(!ui.playback_loading);
+    }
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn artist_cover_launch_animation_preserves_circle_radius_and_kinds() {
+    // 1. Artist launch transition stays a true circle (`cur_rad == cur_w * 0.5`) across the
+    //    entire interpolation from card width 160 (`from_radius = 80`) to hero size 220 (`110`).
+    let from_w = 160.0f32;
+    let from_radius = from_w * 0.5;
+    let target_size = 220.0f32;
+    for ease in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        let cur_w = from_w + (target_size - from_w) * ease;
+        let cur_rad = compute_cover_launch_radius(from_radius, target_size, true, ease);
+        assert!(
+            (cur_rad - cur_w * 0.5).abs() < 1e-4,
+            "artist launch radius must stay circular at ease={ease}: got {cur_rad}, expected {}",
+            cur_w * 0.5
+        );
+    }
+    assert!(
+        (compute_cover_launch_radius(from_radius, target_size, true, 1.0) - 110.0).abs() < 1e-4
+    );
+    // Out-of-bounds ease values clamp cleanly to [0.0, 1.0]
+    assert!(
+        (compute_cover_launch_radius(from_radius, target_size, true, -0.5) - 80.0).abs() < 1e-4
+    );
+    assert!(
+        (compute_cover_launch_radius(from_radius, target_size, true, 1.5) - 110.0).abs() < 1e-4
+    );
+
+    // 2. Album / playlist launch transition smoothly interpolates from card radius 11.0 -> 14.0.
+    for (ease, expected) in [
+        (0.0f32, 11.0f32),
+        (0.25, 11.75),
+        (0.5, 12.5),
+        (0.75, 13.25),
+        (1.0, 14.0),
+    ] {
+        let cur_rad = compute_cover_launch_radius(11.0, target_size, false, ease);
+        assert!(
+            (cur_rad - expected).abs() < 1e-4,
+            "album launch radius mismatch at ease={ease}: got {cur_rad}, expected {expected}"
+        );
+    }
+
+    // 3. Canonical `is_artist_media_kind` covers all artist kinds across all backends.
+    for kind in [
+        "artists",
+        "artist",
+        "library-artists",
+        "ne-artist",
+        "qq-artist",
+        "local-artist",
+        "subsonic-artist",
+        "bili-up",
+        "sp-artist",
+    ] {
+        assert!(
+            is_artist_media_kind(kind),
+            "expected is_artist_media_kind({kind:?}) == true"
+        );
+    }
+    for kind in [
+        "albums",
+        "album",
+        "playlists",
+        "library-albums",
+        "ne-album",
+        "qq-playlist",
+        "local-album",
+        "sp-album",
+        "",
+    ] {
+        assert!(
+            !is_artist_media_kind(kind),
+            "expected is_artist_media_kind({kind:?}) == false"
+        );
+    }
+}
+
+#[test]
+fn phase2b_history_store_settings_actions_and_home_cards_isolation() {
+    // 1. Legacy AppSettings JSON missing all Phase 2B fields deserializes cleanly with defaults
+    let legacy: AppSettings = serde_json::from_str(r#"{"volume": 0.75}"#)
+        .expect("legacy AppSettings JSON should deserialize cleanly");
+    assert!(legacy.netease_scrobble);
+    assert_eq!(legacy.bili_cdn_pref, BilibiliCdnPref::Auto);
+    assert!(!legacy.bili_prefer_dolby);
+    assert!(legacy.bili_report_history);
+    assert!(legacy.spotify_user_id.is_empty());
+    assert_eq!(legacy.spotify_quality, SpotifyQuality::High256);
+
+    // 2. PlayHistoryDiskStore record, dedup, disk round-trip, and clear_backend
+    let mut store = PlayHistoryDiskStore::default();
+    store.record_play(
+        PlaybackBackend::NetEase,
+        test_track("ne:101", "Song A", "Artist A"),
+        1000,
+        Some(30.0),
+    );
+    store.record_play(
+        PlaybackBackend::NetEase,
+        test_track("ne:102", "Song B", "Artist B"),
+        1010,
+        None,
+    );
+    store.record_play(
+        PlaybackBackend::NetEase,
+        test_track("ne:101", "Song A", "Artist A"),
+        1020,
+        Some(95.0),
+    );
+    let ne_entries = store.entries_for(PlaybackBackend::NetEase);
+    assert_eq!(ne_entries.len(), 2);
+    assert_eq!(ne_entries[0].track.id, "ne:101");
+    assert_eq!(ne_entries[0].play_count, Some(2));
+    assert_eq!(ne_entries[0].played_at_unix, Some(1020));
+    assert_eq!(ne_entries[0].progress_sec, Some(95.0));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "am_light_phase2b_hist_{}.json",
+        std::process::id()
+    ));
+    store.save_to_path(&tmp);
+    let loaded = PlayHistoryDiskStore::load_from_path(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(loaded.entries_for(PlaybackBackend::NetEase).len(), 2);
+    assert_eq!(
+        loaded.entries_for(PlaybackBackend::NetEase)[0].play_count,
+        Some(2)
+    );
+    store.clear_backend(PlaybackBackend::NetEase);
+    assert!(store.entries_for(PlaybackBackend::NetEase).is_empty());
+
+    // 3. extract_spotify_sp_dc & apply_pasted_spotify_token support both sp_dc and Bearer
+    assert_eq!(
+        AppUi::extract_spotify_sp_dc(
+            "Cookie: sp_t=abc; sp_dc=AQD0123456789abcdefghijklm; sp_key=xyz"
+        )
+        .as_deref(),
+        Some("sp_dc=AQD0123456789abcdefghijklm")
+    );
+    assert!(AppUi::extract_spotify_sp_dc("sp_dc=short").is_none());
+    assert!(AppUi::extract_spotify_sp_dc("Bearer BQAbCdEfGhIjKlMnOpQrStUvWx").is_none());
+
+    // 4. Phase 2B UiActions + runtime globals + O(1) revision bumps
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetSpotifyQuality(SpotifyQuality::Standard128));
+    assert_eq!(ui.settings.spotify_quality, SpotifyQuality::Standard128);
+    assert_eq!(active_spotify_quality(), SpotifyQuality::Standard128);
+
+    ui.execute_action(UiAction::ToggleNetEaseScrobble);
+    assert!(!ui.settings.netease_scrobble);
+
+    ui.execute_action(UiAction::SetBiliCdnPref(BilibiliCdnPref::Ali));
+    assert_eq!(ui.settings.bili_cdn_pref, BilibiliCdnPref::Ali);
+    assert_eq!(active_bili_cdn_pref(), BilibiliCdnPref::Ali);
+
+    ui.execute_action(UiAction::ToggleBiliPreferDolby);
+    assert!(ui.settings.bili_prefer_dolby);
+    assert!(active_bili_prefer_dolby());
+
+    ui.execute_action(UiAction::ToggleBiliReportHistory);
+    assert!(!ui.settings.bili_report_history);
+
+    assert!(ui.apply_pasted_spotify_token(
+        "Cookie: sp_dc=AQD9876543210zyxwvutsrqpon; path=/"
+    ));
+    assert_eq!(
+        ui.settings.spotify_token,
+        "sp_dc=AQD9876543210zyxwvutsrqpon"
+    );
+    ui.settings.spotify_user_id = "user123".to_string();
+    ui.execute_action(UiAction::LogoutSpotify);
+    assert!(ui.settings.spotify_token.is_empty());
+    assert!(ui.settings.spotify_user_id.is_empty());
+
+    let rev_before = ui.expanded_shelves_rev;
+    ui.execute_action(UiAction::ToggleHomeShelfExpand("shelf_daily".to_string()));
+    assert!(ui.expanded_shelf_ids.contains("shelf_daily"));
+    assert_ne!(ui.expanded_shelves_rev, rev_before);
+
+    let h_rev_before = ui.recent_history_rev;
+    ui.execute_action(UiAction::SetPlayHistoryTab(PlayHistoryTab::TopWeek));
+    assert_eq!(ui.active_history_tab, PlayHistoryTab::TopWeek);
+    assert_ne!(ui.recent_history_rev, h_rev_before);
+
+    // 5. Local + cloud PlayHistory merge, ClearLocalPlayHistory, and PlatformDetail -> Container conversion
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    ui.record_local_play_event(
+        PlaybackBackend::NetEase,
+        test_track("ne:555", "Local Track", "Artist L"),
+        Some(42.0),
+    );
+    ui.recent_history_bundle = PlayHistoryBundle {
+        recent_tracks: vec![PlayHistoryEntry {
+            track: test_track("ne:666", "Cloud Track", "Artist C"),
+            played_at_unix: Some(9_999_999_999),
+            play_count: Some(5),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let merged = ui.merged_recent_history_tracks();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].track.id, "ne:666");
+    assert_eq!(merged[1].track.id, "ne:555");
+
+    ui.execute_action(UiAction::ClearLocalPlayHistory);
+    assert!(ui.play_history_store.entries_for(PlaybackBackend::NetEase).is_empty());
+
+    let detail_dto = PlatformDetail {
+        kind: "bili-video".to_string(),
+        id: "BV1xx411c7mD".to_string(),
+        title: "Multi-Part Music".to_string(),
+        subtitle: "UP主".to_string(),
+        description: "desc".to_string(),
+        artwork_url: Some("https://example.com/cov.jpg".to_string()),
+        creator_name: Some("UP主".to_string()),
+        extra_tags: vec!["Hi-Res".to_string()],
+        tracks: vec![test_track("bili:BV1xx411c7mD:1", "Part 1", "UP主")],
+        initial_track_index: Some(0),
+        is_subscribed: Some(true),
+        ..Default::default()
+    };
+    let container = platform_detail_to_container(detail_dto);
+    assert_eq!(container.kind, "bili-video");
+    assert_eq!(container.title, "Multi-Part Music");
+    assert_eq!(container.tracks.len(), 1);
+
+    // Restore global runtime defaults for subsequent tests
+    ui.execute_action(UiAction::SetSpotifyQuality(SpotifyQuality::High256));
+    ui.execute_action(UiAction::SetBiliCdnPref(BilibiliCdnPref::Auto));
+    if ui.settings.bili_prefer_dolby {
+        ui.execute_action(UiAction::ToggleBiliPreferDolby);
+    }
+    ui.execute_action(UiAction::SetPlaybackBackend(
+        PlaybackBackend::AppleMusicNative,
+    ));
+}
+
+#[test]
+fn spotify_managed_backend_and_token_capture_regression() {
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Spotify));
+    ui.activate_playing_backend(PlaybackBackend::Spotify);
+
+    // 1. "spotify" must be treated as a managed backend (never clamped as stale external SMTC)
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        title: "Spotify Track One".to_string(),
+        artist: "Artist A".to_string(),
+        album: "Album A".to_string(),
+        status: "Playing".to_string(),
+        position_sec: 15.0,
+        duration_sec: 210.0,
+        adam_id: Some("sp:track1".to_string()),
+        backend_mode: "spotify".to_string(),
+        timeline_updated_univ: 123456789,
+        ..Default::default()
+    });
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        title: "Spotify Track Two".to_string(),
+        artist: "Artist B".to_string(),
+        album: "Album B".to_string(),
+        status: "Playing".to_string(),
+        position_sec: 42.5,
+        duration_sec: 195.0,
+        adam_id: Some("sp:track2".to_string()),
+        backend_mode: "spotify".to_string(),
+        timeline_updated_univ: 123456789, // identical timeline_updated_univ would clamp external SMTC to 0.0
+        ..Default::default()
+    });
+    assert!(
+        ui.smtc_stale_prev_univ.is_none(),
+        "spotify backend must not enter external SMTC stale-timeline clamping"
+    );
+    assert!(
+        (ui.smtc.position_sec - 42.5).abs() < 0.01,
+        "spotify position must be preserved, got {}",
+        ui.smtc.position_sec
+    );
+
+    // 2. apply_captured_spotify_token accepts multi-cookie CDP strings & bare AQ... without plaintext persistence
+    ui.settings.spotify_token.clear();
+    assert!(ui.apply_captured_spotify_token(
+        "sp_dc=AQD1234567890abcdefghijklmnop; sp_key=xyz123; sp_t=tok999"
+    ));
+    assert!(
+        ui.settings.spotify_token.is_empty(),
+        "multi-cookie sp_dc capture must never persist plaintext in settings.spotify_token"
+    );
+
+    let bare_aq = format!("AQ{}", "a".repeat(100));
+    assert!(AppUi::is_spotify_cookie_secret(&bare_aq));
+    assert!(!AppUi::is_spotify_cookie_secret(
+        "BQBearerToken0123456789abcdefgh"
+    ));
+    ui.settings.spotify_token = bare_aq.clone();
+    assert!(ui.apply_captured_spotify_token(&bare_aq));
+    assert!(
+        ui.settings.spotify_token.is_empty(),
+        "bare AQ... cookie must be scrubbed and never persisted in settings.spotify_token"
+    );
+
+    ui.execute_action(UiAction::SetPlaybackBackend(
+        PlaybackBackend::AppleMusicNative,
+    ));
+    ui.activate_playing_backend(PlaybackBackend::AppleMusicNative);
+}
+
+#[test]
+fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("AMLightBackendGuardTest"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    {
+        let mut renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+        let mut ui = AppUi::new(0);
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Spotify));
+        assert_eq!(ui.settings.playback_backend, PlaybackBackend::Spotify);
+
+        // 1. Stale Apple Music messages must be dropped when active backend is Spotify
+        let _ = ui.tx.send(AsyncMsg::HomeLoaded {
+            albums: vec![MediaCardItem {
+                id: "am-alb-1".to_string(),
+                kind: "albums".to_string(),
+                title: "Stale AM Album".to_string(),
+                subtitle: String::new(),
+                description: String::new(),
+                artwork_url: None,
+                badge: None,
+                track_input: None,
+            }],
+            playlists: Vec::new(),
+            songs: Vec::new(),
+        });
+        let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+            backend: PlaybackBackend::AppleMusicNative,
+            playlists: vec![MediaCardItem {
+                id: "p.stale".to_string(),
+                kind: "library-playlists".to_string(),
+                title: "Stale AM Playlist".to_string(),
+                subtitle: String::new(),
+                description: String::new(),
+                artwork_url: None,
+                badge: None,
+                track_input: None,
+            }],
+        });
+        let _ = ui.tx.send(AsyncMsg::ResolvedArtistNav {
+            backend: PlaybackBackend::AppleMusicNative,
+            kind: "artists".to_string(),
+            id: "12345".to_string(),
+            name: "Stale AM Artist".to_string(),
+        });
+        let _ = ui.tx.send(AsyncMsg::ResolvedAlbumNav {
+            backend: PlaybackBackend::AppleMusicNative,
+            kind: "albums".to_string(),
+            id: "67890".to_string(),
+            name: "Stale AM Album".to_string(),
+        });
+        ui.drain_messages(&mut renderer);
+        assert!(
+            ui.home_albums.is_empty(),
+            "stale AM HomeLoaded must not overwrite Spotify home_albums"
+        );
+        assert!(
+            ui.sidebar_playlists.is_empty(),
+            "stale AM SidebarPlaylistsLoaded must not overwrite Spotify sidebar_playlists"
+        );
+        assert_eq!(
+            ui.route,
+            PageRoute::Home,
+            "stale AM ResolvedArtistNav/ResolvedAlbumNav must not navigate Spotify route"
+        );
+
+        // 2. SWR cache hit & NavigateBack must preserve DetailExtraMeta
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+        ui.settings.page_cache_enabled = true;
+        let det = ContainerDetailData {
+            id: "BV1metaTest99".to_string(),
+            kind: "bili-video".to_string(),
+            title: "Multi-Part Bili Video".to_string(),
+            subtitle: "Creator UP".to_string(),
+            description: "desc".to_string(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: vec![
+                test_track("bili:BV1metaTest99:1", "Part 1", "Creator UP"),
+                test_track("bili:BV1metaTest99:2", "Part 2", "Creator UP"),
+            ],
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        };
+        let meta = DetailExtraMeta {
+            creator: Some((
+                "Creator UP".to_string(),
+                "bili-up".to_string(),
+                "424242".to_string(),
+            )),
+            extra_tags: vec!["Hi-Res".to_string(), "多P合集".to_string()],
+            initial_track_index: Some(1),
+            is_subscribed: Some(true),
+        };
+        ui.route = PageRoute::ContainerDetail {
+            kind: det.kind.clone(),
+            id: det.id.clone(),
+            title_hint: det.title.clone(),
+        };
+        ui.detail_req_seq = 77;
+        let _ = ui.tx.send(AsyncMsg::ContainerLoaded {
+            seq: 77,
+            backend: PlaybackBackend::Bilibili,
+            req_kind: det.kind.clone(),
+            expected_id: det.id.clone(),
+            res: Ok(det.clone()),
+            extra_meta: Some(meta.clone()),
+        });
+        ui.drain_messages(&mut renderer);
+        assert_eq!(ui.detail_creator, meta.creator);
+        assert_eq!(ui.detail_extra_tags, meta.extra_tags);
+        assert_eq!(ui.detail_initial_track_index, Some(1));
+        assert_eq!(ui.detail_is_subscribed, Some(true));
+
+        // Navigate away (pushes history) and return via NavigateBack
+        ui.navigate_to(PageRoute::Home);
+        ui.detail_creator = None;
+        ui.detail_extra_tags.clear();
+        ui.detail_initial_track_index = None;
+        ui.detail_is_subscribed = None;
+        ui.execute_action(UiAction::NavigateBack);
+        assert_eq!(ui.detail_creator, meta.creator);
+        assert_eq!(ui.detail_extra_tags, meta.extra_tags);
+        assert_eq!(ui.detail_initial_track_index, Some(1));
+        assert_eq!(ui.detail_is_subscribed, Some(true));
+
+        // Clear detail state and verify SWR mem-cache hit restores DetailExtraMeta too
+        ui.detail_data = None;
+        ui.detail_creator = None;
+        ui.detail_extra_tags.clear();
+        ui.detail_initial_track_index = None;
+        ui.detail_is_subscribed = None;
+        ui.fetch_container_detail_ex(det.kind.clone(), det.id.clone(), det.title.clone(), false);
+        assert_eq!(ui.detail_creator, meta.creator);
+        assert_eq!(ui.detail_extra_tags, meta.extra_tags);
+        assert_eq!(ui.detail_initial_track_index, Some(1));
+        assert_eq!(ui.detail_is_subscribed, Some(true));
+
+        ui.execute_action(UiAction::SetPlaybackBackend(
+            PlaybackBackend::AppleMusicNative,
+        ));
+    }
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn drag_seek_coalesces_until_commit_only() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.smtc = SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Track Seek".to_string(),
+        artist: "Artist Seek".to_string(),
+        duration_sec: 200.0,
+        position_sec: 10.0,
+        backend_mode: "local".to_string(),
+        ..Default::default()
+    };
+    let bar = RectF::new(100.0, 500.0, 200.0, 8.0);
+    ui.active_drag = Some(ActiveDrag::MiniPlayerSeek(bar));
+    // Even if last_drag_ipc is older than 240ms, dragging with commit == false must NOT dispatch seek!
+    ui.last_drag_ipc = Instant::now() - std::time::Duration::from_secs(2);
+    ui.seek_antibounce_lock = None;
+    let seq_before = ui
+        .control_dispatch_seq
+        .load(std::sync::atomic::Ordering::Acquire);
+
+    ui.apply_drag_at(150.0, false); // 25% -> 50.0s preview
+    assert!((ui.smtc.position_sec - 50.0).abs() < 0.05);
+    assert!(
+        ui.seek_antibounce_lock.is_none(),
+        "non-commit drag must only update preview, not call control_player(seek)"
+    );
+    assert_eq!(
+        ui.control_dispatch_seq
+            .load(std::sync::atomic::Ordering::Acquire),
+        seq_before
+    );
+
+    ui.apply_drag_at(200.0, false); // 50% -> 100.0s preview
+    assert!((ui.smtc.position_sec - 100.0).abs() < 0.05);
+    assert!(ui.seek_antibounce_lock.is_none());
+
+    // Mouse release (`commit == true`) commits seek once!
+    ui.apply_drag_at(250.0, true); // 75% -> 150.0s commit
+    assert!((ui.smtc.position_sec - 150.0).abs() < 0.05);
+    assert!(
+        ui.seek_antibounce_lock
+            .is_some_and(|(sec, _)| (sec - 150.0).abs() < 0.05),
+        "commit == true must dispatch seek and arm seek_antibounce_lock"
+    );
+}
+
+#[test]
+fn pause_resume_symmetric_convergence_sample_age_and_lyrics_clamp_reset() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+
+    let make_state = |status: &str, pos: f64, cal: bool| SmtcState {
+        active: true,
+        status: status.to_string(),
+        title: "Sync Song".to_string(),
+        artist: "Sync Artist".to_string(),
+        adam_id: Some("local:sync-1".to_string()),
+        position_sec: pos,
+        duration_sec: 240.0,
+        backend_mode: "local".to_string(),
+        position_is_calibrated: cal,
+        ..Default::default()
+    };
+
+    // 1. Initial Playing state establishes calibrated anchor at 50.0s
+    ui.on_playback_state_changed(make_state("Playing", 50.0, true));
+    assert!((ui.playhead_anchor_sec - 50.0).abs() < 0.05);
+
+    // 2. Symmetric convergence: steady-state backend timestamp 0.40s BEHIND pred pulls backward
+    //    by ~0.12s (clamped symmetric step), not throttled to -0.015s!
+    ui.playhead_anchor_sec = 50.0;
+    ui.playhead_anchor_inst = Instant::now();
+    ui.on_playback_state_changed(make_state("Playing", 49.60, true));
+    assert!(
+        ui.playhead_anchor_sec < 49.92 && ui.playhead_anchor_sec >= 49.85,
+        "symmetric convergence should pull back up to 0.12s (got {})",
+        ui.playhead_anchor_sec
+    );
+
+    // 3. Managed backend `sampled_at` sample-age compensation is preserved (not stripped!)
+    ui.playhead_anchor_sec = 60.0;
+    ui.playhead_anchor_inst = Instant::now();
+    let mut aged = make_state("Playing", 60.0, true);
+    aged.sampled_at = Some(Instant::now() - std::time::Duration::from_millis(250));
+    ui.post_resume_sync_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+    ui.on_playback_state_changed(aged);
+    assert!(
+        ui.playhead_anchor_sec >= 60.20 && ui.playhead_anchor_sec <= 60.45,
+        "managed backend sampled_at should compensate elapsed age (~60.25s, got {})",
+        ui.playhead_anchor_sec
+    );
+    assert!(
+        ui.post_resume_sync_until.is_none(),
+        "post_resume_sync_until should clear after snapping to fresh calibrated timestamp"
+    );
+
+    // 4. Playing -> Paused -> Playing resets lyrics_view pause/resume clamps!
+    let reset_before = ui.lyrics_view.animator.clamp_reset_seq();
+    ui.on_playback_state_changed(make_state("Paused", 60.25, true));
+    let reset_after_pause = ui.lyrics_view.animator.clamp_reset_seq();
+    assert!(
+        reset_after_pause > reset_before,
+        "Playing -> Paused must call lyrics_view.reset_on_pause_resume()"
+    );
+    // Uncalibrated resume arms post_resume_sync_until (2.5s window), and first calibrated Playing snaps
+    ui.on_playback_state_changed(make_state("Playing", 60.25, false));
+    assert!(ui.post_resume_sync_until.is_some());
+    assert!(ui.lyrics_view.animator.clamp_reset_seq() > reset_after_pause);
+
+    ui.on_playback_state_changed(make_state("Playing", 60.62, true));
+    assert!(
+        (ui.playhead_anchor_sec - 60.62).abs() < 0.05,
+        "post_resume_sync_until window must snap to first calibrated backend timestamp (got {})",
+        ui.playhead_anchor_sec
+    );
+    assert!(ui.post_resume_sync_until.is_none());
+}
+
+#[test]
+fn detail_kind_compatibility_allows_local_under_all_backends() {
+    let all_backends = [
+        PlaybackBackend::AppleMusicNative,
+        PlaybackBackend::AppleMusicWeb,
+        PlaybackBackend::NetEase,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::Local,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::Spotify,
+        PlaybackBackend::ExternalSmtc,
+    ];
+    for be in all_backends {
+        for kind in [
+            "local-album",
+            "local-artist",
+            "local-folder",
+            "local-playlist",
+            "webdav-folder",
+            "subsonic-album",
+        ] {
+            assert!(
+                AppUi::is_detail_kind_compatible_with_backend(kind, be),
+                "expected kind {kind:?} to be compatible with backend {be:?}"
+            );
+        }
+    }
+    assert!(!AppUi::is_detail_kind_compatible_with_backend(
+        "ne-playlist",
+        PlaybackBackend::Spotify
+    ));
+    assert!(!AppUi::is_detail_kind_compatible_with_backend(
+        "albums",
+        PlaybackBackend::Local
+    ));
+}
+
+#[test]
+fn community_feedback_settings_defaults_qq_cookie_diag_and_trad_zh_toggles() {
+    // 1. Legacy JSON missing new fields deserializes with expected defaults
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"us"}"#)
+        .expect("legacy AppSettings JSON should deserialize");
+    assert!(legacy.lyrics_library_dirs.is_empty());
+    assert!(legacy.lyrics_auto_hide_trad_zh_translation);
+    assert!(legacy.lyrics_show_translation);
+
+    // 2. apply_pasted_qq_cookie rejects incomplete document.cookie missing qm_keyst/qqmusic_key
+    let mut ui = AppUi::new(0);
+    let ok = ui.apply_pasted_qq_cookie("uin=o123456789; pgv_pvid=987654321");
+    assert!(!ok, "document.cookie without qm_keyst must be rejected");
+    assert!(ui.settings.qq_cookie.is_empty());
+    assert!(!ui.qq_account.logged_in);
+    assert!(
+        ui.banner_text
+            .as_ref()
+            .is_some_and(|(msg, is_err, _)| *is_err && msg.contains("qm_keyst")),
+        "must show explicit diagnostic banner error mentioning qm_keyst"
+    );
+
+    // 3. Trad-ZH auto-hide toggle & translation button sync cleanly with settings & lyrics_view
+    assert!(ui.settings.lyrics_auto_hide_trad_zh_translation);
+    assert!(ui.lyrics_view.auto_hide_trad_zh_translation);
+    assert!(ui.settings.lyrics_show_translation);
+    assert!(ui.lyrics_view.show_translation);
+
+    ui.execute_action(UiAction::ToggleLyricsAutoHideTradZhTranslation);
+    assert!(!ui.settings.lyrics_auto_hide_trad_zh_translation);
+    assert!(!ui.lyrics_view.auto_hide_trad_zh_translation);
+
+    ui.handle_lyrics_action(LyricsHitAction::ToggleTranslation);
+    assert!(!ui.lyrics_view.show_translation);
+    assert!(!ui.settings.lyrics_show_translation);
+}
+
+#[test]
+fn managed_settled_paused_sync_and_qq_qr_seq_poll_race_guards() {
+    // 1. Finding #3: Managed backends (`local`, `spotify`, `web-am`) accept exact settled `Paused`
+    //    positions even within <= 1.50s (clearing `optimistic_pause_until`), while external SMTC stays clamped.
+    let mut ui = AppUi::new(0);
+    for (be, mode) in [
+        (PlaybackBackend::Local, "local"),
+        (PlaybackBackend::Spotify, "spotify"),
+        (PlaybackBackend::AppleMusicWeb, "web-am"),
+    ] {
+        ui.settings.playback_backend = be;
+        ui.playing_backend = Some(be);
+        ui.smtc = SmtcState {
+            active: true,
+            status: "Paused".to_string(),
+            title: "Exact Pause".to_string(),
+            artist: "Artist".to_string(),
+            position_sec: 42.40,
+            duration_sec: 200.0,
+            backend_mode: mode.to_string(),
+            ..Default::default()
+        };
+        ui.playhead_anchor_sec = 42.40;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.optimistic_pause_until =
+            Some(Instant::now() + std::time::Duration::from_millis(500));
+
+        let settled = SmtcState {
+            active: true,
+            status: "Paused".to_string(),
+            title: "Exact Pause".to_string(),
+            artist: "Artist".to_string(),
+            position_sec: 42.12, // 0.28s exact WASAPI/Spotify pause offset (<= 1.50s!)
+            duration_sec: 200.0,
+            backend_mode: mode.to_string(),
+            position_is_calibrated: true,
+            ..Default::default()
+        };
+        ui.on_playback_state_changed(settled);
+        assert!(
+            (ui.smtc.position_sec - 42.12).abs() < 1e-6,
+            "{mode} settled Paused must accept exact position 42.12 (got {})",
+            ui.smtc.position_sec
+        );
+        assert!((ui.playhead_anchor_sec - 42.12).abs() < 1e-6);
+        assert!(ui.optimistic_pause_until.is_none());
+    }
+
+    // 2. Finding #5: Stale `QQQrSessionCreated` after Cancel/Switch/Paste is ignored, and stale
+    //    `QQQrPolled` does not clear the active session's `qq_qr_poll_in_flight` flag.
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightQrRaceTest"),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create hidden test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 64, 64, 1.0).expect("D2DRenderer::new");
+
+    let mut qr_ui = AppUi::new(0);
+    // Simulate StartQQQrLogin -> create_seq = 1, then user immediately clicks CancelQQQrLogin -> create_seq = 2
+    qr_ui.qq_qr_create_seq = 1;
+    qr_ui.execute_action(UiAction::CancelQQQrLogin);
+    assert_eq!(qr_ui.qq_qr_create_seq, 2);
+
+    let stale_sess = qq_api::QQQrSession {
+        qrsig: "stale-sig-1".to_string(),
+        qr_png_bytes: Vec::new(),
+        mode: qq_api::QQQrLoginMode::QQ,
+        status: qq_api::QQQrStatus::Waiting,
+        status_text: "等待扫码".to_string(),
+        last_code: None,
+    };
+    let _ = qr_ui
+        .tx
+        .send(AsyncMsg::QQQrSessionCreated(1, Ok(stale_sess)));
+    qr_ui.drain_messages(&mut renderer);
+    assert!(
+        qr_ui.qq_qr_session.is_none(),
+        "stale QQQrSessionCreated after CancelQQQrLogin must not reopen QR session"
+    );
+
+    // Valid session for current create_seq (2) opens cleanly
+    let active_sess = qq_api::QQQrSession {
+        qrsig: "active-sig-2".to_string(),
+        qr_png_bytes: Vec::new(),
+        mode: qq_api::QQQrLoginMode::WeChat,
+        status: qq_api::QQQrStatus::Waiting,
+        status_text: "等待微信扫码".to_string(),
+        last_code: None,
+    };
+    let _ = qr_ui
+        .tx
+        .send(AsyncMsg::QQQrSessionCreated(2, Ok(active_sess)));
+    qr_ui.drain_messages(&mut renderer);
+    assert_eq!(
+        qr_ui.qq_qr_session.as_ref().map(|s| s.qrsig.as_str()),
+        Some("active-sig-2")
+    );
+
+    // Stale poll for old qrsig must NOT clear `qq_qr_poll_in_flight` on active session!
+    qr_ui.qq_qr_poll_in_flight = true;
+    let _ = qr_ui.tx.send(AsyncMsg::QQQrPolled(
+        "stale-sig-1".to_string(),
+        Ok(qq_api::QQQrPollResult {
+            status: qq_api::QQQrStatus::Waiting,
+            message: "stale".to_string(),
+            cookie: None,
+            nickname: None,
+            next_last_code: None,
+        }),
+    ));
+    qr_ui.drain_messages(&mut renderer);
+    assert!(
+        qr_ui.qq_qr_poll_in_flight,
+        "stale QQQrPolled must NOT clear active session's qq_qr_poll_in_flight"
+    );
+
+    // Active poll for active-sig-2 clears `qq_qr_poll_in_flight` and updates status
+    let _ = qr_ui.tx.send(AsyncMsg::QQQrPolled(
+        "active-sig-2".to_string(),
+        Ok(qq_api::QQQrPollResult {
+            status: qq_api::QQQrStatus::Scanned,
+            message: "已扫码，请在手机确认".to_string(),
+            cookie: None,
+            nickname: None,
+            next_last_code: Some(404),
+        }),
+    ));
+    qr_ui.drain_messages(&mut renderer);
+    assert!(!qr_ui.qq_qr_poll_in_flight);
+    assert_eq!(
+        qr_ui.qq_qr_session.as_ref().map(|s| s.status),
+        Some(qq_api::QQQrStatus::Scanned)
+    );
+    assert_eq!(
+        qr_ui.qq_qr_session.as_ref().and_then(|s| s.last_code),
+        Some(404)
+    );
+
+    // 3. Finding #4: `LyricsLibraryIndexed { count, refetch_playing: true }` updates count and dispatches refetch
+    qr_ui.smtc.title = "Local Song".to_string();
+    qr_ui.smtc.artist = "Local Artist".to_string();
+    let req_before = qr_ui.lyrics_req_seq;
+    let _ = qr_ui.tx.send(AsyncMsg::LyricsLibraryIndexed {
+        count: 7,
+        refetch_playing: true,
+    });
+    qr_ui.drain_messages(&mut renderer);
+    assert_eq!(qr_ui.local_lyrics_indexed_count, 7);
+    assert!(
+        qr_ui.lyrics_req_seq > req_before,
+        "LyricsLibraryIndexed(refetch_playing=true) must trigger lyrics refetch after rebuild"
+    );
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn external_smtc_takeover_and_hot_shuffle_repeat_and_aurora_pipeline_toggle() {
+    let mut ui = AppUi::new(0);
+
+    // 1. Legacy AppSettings JSON without `lyrics_aurora_pipeline` defaults to HighPrecision
+    let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+    assert_eq!(
+        legacy.lyrics_aurora_pipeline,
+        LyricsAuroraPipeline::HighPrecision
+    );
+    assert_eq!(
+        ui.settings.lyrics_aurora_pipeline,
+        LyricsAuroraPipeline::HighPrecision
+    );
+    ui.execute_action(UiAction::SetLyricsAuroraPipeline(
+        LyricsAuroraPipeline::Legacy,
+    ));
+    assert_eq!(
+        ui.settings.lyrics_aurora_pipeline,
+        LyricsAuroraPipeline::Legacy
+    );
+    ui.execute_action(UiAction::ToggleLyricsAuroraPipeline);
+    assert_eq!(
+        ui.settings.lyrics_aurora_pipeline,
+        LyricsAuroraPipeline::HighPrecision
+    );
+
+    // 2. Switching to ExternalSmtc while another internal backend is active MUST take over
+    //    immediately instead of remaining pinned to the old playing backend!
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title = "Old Internal Song".to_string();
+    ui.switch_playback_backend(PlaybackBackend::ExternalSmtc);
+    assert_eq!(
+        ui.settings.playback_backend,
+        PlaybackBackend::ExternalSmtc
+    );
+    assert_eq!(
+        ui.effective_playing_backend(),
+        PlaybackBackend::ExternalSmtc,
+        "switching to ExternalSmtc must immediately release previous internal playing_backend"
+    );
+    assert!(
+        ui.smtc.title.is_empty(),
+        "stale internal track metadata must be cleared on ExternalSmtc takeover"
+    );
+
+    // 3. 3-state RepeatMode cycles Off -> All -> One -> Off and syncs engines
+    let prev_rep = native_player::get_repeat_mode();
+    let prev_shuf = native_player::get_shuffle();
+    assert_eq!(ui.repeat_mode, RepeatMode::Off);
+    assert!(!ui.repeat_on);
+    ui.execute_action(UiAction::ToggleRepeatMode);
+    assert_eq!(ui.repeat_mode, RepeatMode::All);
+    assert!(ui.repeat_on);
+    assert_eq!(native_player::get_repeat_mode(), RepeatMode::All);
+    assert_eq!(spotify_player::get_repeat_mode(), RepeatMode::All);
+    assert_eq!(am_agent::get_desired_repeat_mode(), RepeatMode::All);
+    ui.execute_action(UiAction::ToggleRepeatMode);
+    assert_eq!(ui.repeat_mode, RepeatMode::One);
+    assert!(ui.repeat_on);
+    assert_eq!(native_player::get_repeat_mode(), RepeatMode::One);
+    assert_eq!(spotify_player::get_repeat_mode(), RepeatMode::One);
+    assert_eq!(am_agent::get_desired_repeat_mode(), RepeatMode::One);
+    ui.execute_action(UiAction::ToggleRepeatMode);
+    assert_eq!(ui.repeat_mode, RepeatMode::Off);
+    assert!(!ui.repeat_on);
+    assert_eq!(native_player::get_repeat_mode(), RepeatMode::Off);
+
+    // 4. Hot ToggleShuffleMode on an active hybrid_queue preserves current track and restores order
+    let mk = |id: &str| AgentTrackInput {
+        id: id.to_string(),
+        name: id.to_string(),
+        artist_name: "Artist".to_string(),
+        ..Default::default()
+    };
+    ui.hybrid_queue = vec![
+        mk("ne:1"),
+        mk("qq:2"),
+        mk("ne:3"),
+        mk("qq:4"),
+        mk("local:5"),
+        mk("ne:6"),
+    ];
+    ui.hybrid_original_queue.clear();
+    ui.hybrid_queue_index = 2;
+    ui.hybrid_queue_active = true;
+    let ver_before = ui.hybrid_queue_ver;
+
+    ui.execute_action(UiAction::ToggleShuffleMode);
+    assert!(ui.shuffle_on);
+    assert_eq!(ui.hybrid_queue_index, 0);
+    assert_eq!(ui.hybrid_queue[0].id, "ne:3");
+    assert_eq!(ui.hybrid_original_queue.len(), 6);
+    assert!(ui.hybrid_queue_ver > ver_before);
+
+    ui.execute_action(UiAction::ToggleShuffleMode);
+    assert!(!ui.shuffle_on);
+    assert_eq!(ui.hybrid_queue_index, 2);
+    let restored_ids: Vec<&str> = ui.hybrid_queue.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(
+        restored_ids,
+        vec!["ne:1", "qq:2", "ne:3", "qq:4", "local:5", "ne:6"]
+    );
+
+    // Restore global engine flags so sibling tests see clean defaults
+    native_player::set_repeat_mode(prev_rep);
+    spotify_player::set_repeat_mode(prev_rep);
+    am_agent::set_desired_repeat_mode(prev_rep);
+    web_am_player::set_desired_repeat_mode(prev_rep);
+    native_player::set_shuffle(prev_shuf);
+    spotify_player::set_shuffle(prev_shuf);
+    am_agent::set_desired_shuffle(prev_shuf);
+    web_am_player::set_desired_shuffle(prev_shuf);
+}
+
+#[test]
+fn wave2_startup_silence_playhead_floor_viz_ambient_local_font_qq_bili_and_caches() {
+    // 1. Startup with non-Spotify backend & expired/invalid Spotify token emits ZERO BannerError
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.spotify_token = "invalid_expired_token_value".to_string();
+    ui.banner_text = None;
+    // Passive silent verification must NEVER emit BannerError
+    ui.verify_spotify_account_async("Bearer expired_dummy_token_1234567890".to_string(), false);
+    ui.verify_qq_account_async("uin=o000000; qm_keyst=expired".to_string(), false);
+    assert!(
+        ui.banner_text.is_none(),
+        "passive startup verification must never immediately raise an error banner"
+    );
+    // Verify startup gating: non-Spotify backend does not trigger Spotify error banners
+    assert_ne!(ui.settings.playback_backend, PlaybackBackend::Spotify);
+
+    // Passive captured Spotify token verification MUST also never show error banner
+    let _ = ui.apply_captured_spotify_token("sp_dc=AQ_passive_captured_cookie_token_1234567890");
+    assert!(
+        ui.banner_text.is_none(),
+        "passive apply_captured_spotify_token must not pop error banner"
+    );
+
+    // 2. Startup buffering onset guard (`Playing + pos=0.0 + !calibrated` -> zero drift, zero floor poison)
+    ui.settings.playback_backend = PlaybackBackend::Spotify;
+    ui.playback_loading = true;
+    ui.playback_loading_track_id = Some("sp:buffering-1".to_string());
+    ui.playback_loading_started = Some(Instant::now());
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Buffering Song".to_string(),
+        artist: "Buffer Artist".to_string(),
+        adam_id: Some("sp:buffering-1".to_string()),
+        backend_mode: "spotify".to_string(),
+        position_sec: 0.0,
+        duration_sec: 210.0,
+        position_is_calibrated: false,
+        sampled_at: None,
+        ..Default::default()
+    });
+    assert!(
+        ui.playback_loading,
+        "playback_loading must stay true at pos=0.0 before calibrated onset"
+    );
+    assert!(
+        ui.smtc.position_sec.abs() < 1e-6 && ui.playhead_startup_floor_sec.abs() < 1e-6,
+        "uncalibrated 0.0s buffering must not advance position or poison startup floor"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // Second buffering poll at 0.015s (<= 0.02s jitter threshold) must STILL keep loading & 0.0s
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Buffering Song".to_string(),
+        artist: "Buffer Artist".to_string(),
+        adam_id: Some("sp:buffering-1".to_string()),
+        backend_mode: "spotify".to_string(),
+        position_sec: 0.015,
+        duration_sec: 210.0,
+        position_is_calibrated: false,
+        sampled_at: None,
+        ..Default::default()
+    });
+    assert!(
+        ui.playback_loading && ui.smtc.position_sec <= 0.02 && ui.playhead_startup_floor_sec <= 0.02,
+        "sub-20ms uncalibrated jitter must not clear loading or drift playhead: loading={} pos={} floor={}",
+        ui.playback_loading,
+        ui.smtc.position_sec,
+        ui.playhead_startup_floor_sec
+    );
+    // Calibrated audio onset clears loading cleanly
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Buffering Song".to_string(),
+        artist: "Buffer Artist".to_string(),
+        adam_id: Some("sp:buffering-1".to_string()),
+        backend_mode: "spotify".to_string(),
+        position_sec: 0.05,
+        duration_sec: 210.0,
+        position_is_calibrated: true,
+        sampled_at: Some(Instant::now()),
+        ..Default::default()
+    });
+    assert!(
+        !ui.playback_loading && ui.smtc_anchor_calibrated,
+        "calibrated onset must clear playback_loading and mark anchor calibrated"
+    );
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+
+    // 2b. Unified loading progress bar & 3.5s startup monotonic floor blocks 0:01 -> 0:00 bounce
+    let pb = RectF::new(0.0, 0.0, 240.0, 3.0);
+    let (seg_a, alpha_a) =
+        crate::lyrics_view::eval_loading_progress_segment(pb, 1.2, false);
+    let (seg_b, alpha_b) =
+        crate::lyrics_view::eval_loading_progress_segment(pb, 1.2, true);
+    assert!(seg_a.w >= 24.0 && seg_a.w <= pb.w && (alpha_a - 0.88).abs() < 0.01);
+    assert!((seg_b.center_x() - pb.center_x()).abs() < 0.5 && (alpha_b - 0.72).abs() < 0.01);
+    assert!(
+        crate::lyrics_view::eval_smooth_progress_fill(
+            pb,
+            0.001,
+            Color::rgb(255, 255, 255)
+        )
+        .is_none()
+    );
+    let smooth_small = crate::lyrics_view::eval_smooth_progress_fill(
+        pb,
+        0.005,
+        Color::rgb(255, 255, 255),
+    )
+    .expect("smooth ramp should draw partial alpha without pop-in");
+    assert!(smooth_small.2.a < 0.99);
+
+    ui.reset_playhead_startup_floor(true);
+    assert!((ui.apply_playhead_startup_monotonic_floor(1.08, true) - 1.08).abs() < 1e-6);
+    // Simulated backend snap-back from 0:01 (1.08s) -> 0:00 (0.12s) must be blocked!
+    let guarded = ui.apply_playhead_startup_monotonic_floor(0.12, true);
+    assert!(
+        guarded >= 1.08,
+        "startup monotonic floor must block 0:01 -> 0:00 bounce, got {guarded}"
+    );
+    // Explicit reset (seek/prev) allows immediate jump back to 0.0
+    ui.reset_playhead_startup_floor(false);
+    assert!((ui.apply_playhead_startup_monotonic_floor(0.0, true) - 0.0).abs() < 1e-6);
+
+    // 3. Visualizer ambient idle cadence: animates when silent & !reduce_motion, stops under reduce_motion
+    ui.route = PageRoute::Visualizer;
+    ui.show_lyrics_overlay = false;
+    ui.is_window_minimized = false;
+    ui.smtc.status = "Paused".to_string();
+    ui.latest_viz_snap = LiveVisualizerSnapshot::default();
+    ui.settings.reduce_motion = false;
+    ui.current_monitor_hz = 144;
+    ui.settings.viz_fps_cap = FpsCap::VSync;
+    assert!(
+        ui.needs_continuous_animation(),
+        "Visualizer must stay continuously animating in silent ambient mode when !reduce_motion"
+    );
+    // Step silent frames until steady ambient crossfade engages (> 0.5)
+    for _ in 0..100 {
+        ui.viz_state.step(&ui.latest_viz_snap, 0.016, false);
+    }
+    assert!(
+        ui.viz_state.ambient_blend() > 0.5,
+        "silent frames must engage steady ambient_blend"
+    );
+    let (_, ambient_hz, _) = ui.effective_frame_pacing();
+    assert!(
+        ambient_hz <= 72,
+        "silent ambient Visualizer on 144Hz monitor should cap to 60-72Hz, got {ambient_hz}"
+    );
+    ui.settings.reduce_motion = true;
+    ui.viz_state.style = VizStyle::ChernobylRods;
+    assert!(
+        !ui.viz_state.wants_ambient_frame(true),
+        "wants_ambient_frame must respect reduce_motion"
+    );
+    ui.settings.reduce_motion = false;
+
+    // 4. Local Music 5th tab Playlists, collapsed-by-default drawer & LocalCoversMatched patching
+    assert!(!ui.local_sources_panel_open);
+    ui.execute_action(UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Playlists));
+    assert_eq!(ui.local_music_subtab, LocalMusicSubTab::Playlists);
+
+    ui.local_songs = vec![AgentTrackInput {
+        id: "local:C:\\Music\\AlbumA\\01.flac".to_string(),
+        name: "Track One".to_string(),
+        artist_name: "Artist Alpha".to_string(),
+        album_name: "Album Alpha".to_string(),
+        duration_sec: 210.0,
+        artwork_url: None,
+        ..Default::default()
+    }];
+    ui.local_albums = vec![MediaCardItem {
+        id: "alb-alpha".to_string(),
+        kind: "local-album".to_string(),
+        title: "Album Alpha".to_string(),
+        subtitle: "Artist Alpha".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    }];
+    ui.local_artists = vec![MediaCardItem {
+        id: "art-alpha".to_string(),
+        kind: "local-artist".to_string(),
+        title: "Artist Alpha".to_string(),
+        subtitle: "1 首歌曲".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    }];
+    ui.local_folders = vec![MediaCardItem {
+        id: "fld-alpha".to_string(),
+        kind: "local-folder".to_string(),
+        title: "AlbumA".to_string(),
+        subtitle: "1 首歌曲".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    }];
+    ui.local_playlists = vec![MediaCardItem {
+        id: "pl-alpha".to_string(),
+        kind: "local-playlist".to_string(),
+        title: "Album Alpha".to_string(),
+        subtitle: "M3U".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    }];
+    ui.smtc.adam_id = Some("local:C:\\Music\\AlbumA\\01.flac".to_string());
+    ui.smtc.artwork_url = None;
+
+    let rev_before = ui.local_lib_rev;
+    let mut matched = HashMap::new();
+    matched.insert(
+        "local:C:\\Music\\AlbumA\\01.flac".to_string(),
+        "https://is1-ssl.mzstatic.com/image/thumb/cover/600x600bb.jpg".to_string(),
+    );
+    let patched = ui.apply_local_covers_matched(&matched);
+    assert!(patched >= 5, "expected tracks + cards + smtc patched, got {patched}");
+    assert!(ui.local_lib_rev > rev_before);
+    assert!(ui.local_songs[0].artwork_url.is_some());
+    assert!(ui.local_albums[0].artwork_url.is_some());
+    assert!(ui.local_artists[0].artwork_url.is_some());
+    assert!(ui.local_folders[0].artwork_url.is_some());
+    assert!(ui.local_playlists[0].artwork_url.is_some());
+    assert!(ui.smtc.artwork_url.is_some());
+
+    // 5. LyricsFontStyle serde backwards compatibility & UI actions
+    let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+    assert_eq!(legacy.lyrics_font_style, d2d_renderer::LyricsFontStyle::default());
+    ui.execute_action(UiAction::SetLyricsFontScale(1.25));
+    assert!((ui.settings.lyrics_font_style.lyrics_font_scale - 1.25).abs() < 1e-4);
+    ui.execute_action(UiAction::SetLyricsFontWeight(
+        d2d_renderer::LyricsFontWeightPreset::SemiBold,
+    ));
+    assert_eq!(ui.settings.lyrics_font_style.lyrics_font_weight, 600);
+    ui.execute_action(UiAction::ToggleLyricsFontItalic);
+    assert!(ui.settings.lyrics_font_style.lyrics_font_italic);
+    ui.settings.lyrics_font_style.lyrics_custom_font_path = "C:\\fonts\\custom.ttf".to_string();
+    ui.settings.lyrics_font_style.lyrics_custom_font_family = "Custom Sans".to_string();
+    ui.execute_action(UiAction::ResetLyricsCustomFont);
+    assert!(!ui.settings.lyrics_font_style.has_custom_font());
+
+    // 6. Bilibili Hi-Res route & detail kind compatibility
+    assert!(AppUi::is_detail_kind_compatible_with_backend(
+        bilibili_api::BILI_HIRES_KIND,
+        PlaybackBackend::Bilibili
+    ));
+    assert!(!AppUi::is_detail_kind_compatible_with_backend(
+        bilibili_api::BILI_HIRES_KIND,
+        PlaybackBackend::AppleMusicNative
+    ));
+    let hires_route = PageRoute::ContainerDetail {
+        kind: bilibili_api::BILI_HIRES_KIND.to_string(),
+        id: bilibili_api::BILI_HIRES_DEFAULT_ID.to_string(),
+        title_hint: "Hi-Res 无损专区".to_string(),
+    };
+    assert!(AppUi::is_route_compatible_with_backend(
+        &hires_route,
+        PlaybackBackend::Bilibili
+    ));
+    assert!(!AppUi::is_route_compatible_with_backend(
+        &hires_route,
+        PlaybackBackend::NetEase
+    ));
+
+    // 7. QQ read-only collected playlist filter & foreign track guard
+    let qq_pls = vec![
+        MediaCardItem {
+            id: "201".to_string(),
+            kind: "qq-liked".to_string(),
+            title: "我喜欢".to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            badge: Some("我喜欢".to_string()),
+            track_input: None,
+        },
+        MediaCardItem {
+            id: "9001".to_string(),
+            kind: "qq-playlist".to_string(),
+            title: "官方精选收藏".to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            badge: Some("收藏歌单".to_string()),
+            track_input: None,
+        },
+        MediaCardItem {
+            id: "9002".to_string(),
+            kind: "qq-playlist".to_string(),
+            title: "我的自建歌单".to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            badge: Some("自建歌单".to_string()),
+            track_input: None,
+        },
+    ];
+    let writable = AppUi::filter_writable_context_playlists(PlaybackBackend::QQMusic, qq_pls);
+    let writable_ids: Vec<&str> = writable.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(writable_ids, vec!["201", "9002"]);
+    assert!(qq_api::is_qq_foreign_track_id("ne:12345"));
+    assert!(qq_api::is_qq_foreign_track_id("local:C:\\a.flac"));
+    assert!(!qq_api::is_qq_foreign_track_id("qq:001abc"));
+
+    // 8. Universal Playlist JSON Export document builder across backends
+    let det_sample = ContainerDetailData {
+        id: "pl-export-1".to_string(),
+        kind: "ne-playlist".to_string(),
+        title: "深夜 Hi-Fi".to_string(),
+        subtitle: "网易云歌单".to_string(),
+        description: "测试导出".to_string(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks: ui.local_songs.clone(),
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    };
+    let doc = AppUi::build_playlist_export_document(
+        PlaybackBackend::AppleMusicNative,
+        &det_sample,
+        &det_sample.tracks,
+        Some("Curator"),
+    );
+    assert_eq!(doc.source_backend, "netease");
+    assert_eq!(doc.playlist.title, "深夜 Hi-Fi");
+    assert_eq!(doc.playlist.creator_name.as_deref(), Some("Curator"));
+    assert_eq!(doc.tracks.len(), 1);
+
+    // 9. Zero-clone Arc<[AgentTrackInput]> caches reuse exact Arc pointer across repeated reads
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.lib_songs = (0..64)
+        .map(|i| AgentTrackInput {
+            id: format!("song-{i}"),
+            name: format!("Song {i}"),
+            artist_name: format!("Artist {}", i % 5),
+            album_name: format!("Album {}", i % 3),
+            duration_sec: 180.0,
+            ..Default::default()
+        })
+        .collect();
+    let lib_a = ui.lib_songs_with_hybrid_arc();
+    let lib_b = ui.lib_songs_with_hybrid_arc();
+    assert!(std::sync::Arc::ptr_eq(&lib_a, &lib_b));
+
+    ui.detail_data = Some(det_sample);
+    let det_a = ui.detail_tracks_with_hybrid_arc();
+    let det_b = ui.detail_tracks_with_hybrid_arc();
+    assert!(std::sync::Arc::ptr_eq(&det_a, &det_b));
+
+    ui.local_filter_query = "track one".to_string();
+    let loc_a = ui.filtered_local_songs_arc();
+    let loc_b = ui.filtered_local_songs_arc();
+    assert_eq!(loc_a.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&loc_a, &loc_b));
+    ui.local_filter_query = "nonexistent".to_string();
+    let loc_c = ui.filtered_local_songs_arc();
+    assert!(loc_c.is_empty());
+
+    // 10. Idle Lyrics open snaps center_layout_spring to 1.0 immediately
+    ui.current_lyrics = None;
+    ui.lyrics_loading = false;
+    ui.lyrics_view.show_queue = false;
+    ui.lyrics_view.center_layout_spring.snap(0.0);
+    ui.show_lyrics_overlay = false;
+    ui.execute_action(UiAction::ToggleLyricsOverlay);
+    assert!(ui.show_lyrics_overlay);
+    assert!((ui.lyrics_view.center_layout_spring.value - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn wave2_offscreen_d2d_visual_verification_renders_cleanly() {
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+
+    let make_cover = |c0: [u8; 3], c1: [u8; 3], accent: [u8; 3]| -> d2d_renderer::DecodedArtworkCpu {
+        let w = 128u32;
+        let h = 128u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = (x as f32) / ((w - 1) as f32);
+                let fy = (y as f32) / ((h - 1) as f32);
+                let dx = fx - 0.5;
+                let dy = fy - 0.5;
+                let ring = (dx * dx + dy * dy).sqrt();
+                let mix = ((fx * 0.65 + fy * 0.35)).clamp(0.0, 1.0);
+                let glow = (1.0 - (ring * 2.2).clamp(0.0, 1.0)).powi(2) * 0.55;
+                let r = ((c0[0] as f32) * (1.0 - mix) + (c1[0] as f32) * mix) * (1.0 - glow)
+                    + (accent[0] as f32) * glow;
+                let g = ((c0[1] as f32) * (1.0 - mix) + (c1[1] as f32) * mix) * (1.0 - glow)
+                    + (accent[1] as f32) * glow;
+                let b = ((c0[2] as f32) * (1.0 - mix) + (c1[2] as f32) * mix) * (1.0 - glow)
+                    + (accent[2] as f32) * glow;
+                let idx = ((y * w + x) * 4) as usize;
+                pixels[idx] = b.clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+        d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: w,
+            height: h,
+            palette: [
+                Color::rgb(c0[0], c0[1], c0[2]),
+                Color::rgb(c1[0], c1[1], c1[2]),
+                Color::rgb(accent[0], accent[1], accent[2]),
+                Color::rgb(28, 30, 38),
+            ],
+        }
+    };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightWave2Shot"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            800,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 800, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AMLIGHT_DUMP_WAVE2_SHOTS").map(PathBuf::from);
+
+    let cover_urls = [
+        "local-art://shot-cover-1",
+        "local-art://shot-cover-2",
+        "local-art://shot-cover-3",
+        "local-art://shot-cover-4",
+    ];
+    let palettes = [
+        ([20, 184, 166], [14, 116, 144], [153, 246, 228]),
+        ([236, 72, 153], [126, 34, 206], [251, 207, 232]),
+        ([245, 158, 11], [180, 83, 9], [254, 240, 138]),
+        ([59, 130, 246], [30, 58, 138], [191, 219, 254]),
+    ];
+    for (u, (c0, c1, ac)) in cover_urls.iter().zip(palettes.iter()) {
+        let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), false);
+        let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), true);
+    }
+
+    // Shot 1: Redesigned Local Music view (2x2 mosaic + 5 tabs + Hero Play CTA + populated tracks)
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.route = PageRoute::LocalMusic;
+    ui.local_sources_panel_open = false;
+    ui.local_lyrics_indexed_count = 310;
+    ui.settings.local_sources.push(LocalNasSource {
+        id: "src-1".to_string(),
+        name: "Hi-Fi Library".to_string(),
+        kind: LocalSourceKind::LocalFolder,
+        path_or_url: "D:\\Music\\Lossless".to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        recursive: true,
+    });
+    ui.local_albums = (0..4)
+        .map(|i| MediaCardItem {
+            id: format!("loc-alb-{i}"),
+            kind: "local-album".to_string(),
+            title: format!("Studio Master Vol. {}", i + 1),
+            subtitle: format!("Ensemble {}", i + 1),
+            description: String::new(),
+            artwork_url: Some(cover_urls[i].to_string()),
+            badge: None,
+            track_input: None,
+        })
+        .collect();
+    ui.local_artists = vec![MediaCardItem {
+        id: "loc-art-1".to_string(),
+        kind: "local-artist".to_string(),
+        title: "Midnight Quartet".to_string(),
+        subtitle: "12 首歌曲".to_string(),
+        description: String::new(),
+        artwork_url: Some(cover_urls[0].to_string()),
+        badge: None,
+        track_input: None,
+    }];
+    ui.local_playlists = vec![MediaCardItem {
+        id: "loc-pl-1".to_string(),
+        kind: "local-playlist".to_string(),
+        title: "Late Night FLAC".to_string(),
+        subtitle: "M3U8 · 24 首".to_string(),
+        description: String::new(),
+        artwork_url: Some(cover_urls[2].to_string()),
+        badge: None,
+        track_input: None,
+    }];
+    ui.local_songs = (0..8)
+        .map(|i| AgentTrackInput {
+            id: format!("local:D:\\Music\\track_{i}.flac"),
+            name: match i {
+                0 => "Midnight Resonance (24-bit/96kHz)".to_string(),
+                1 => "Ocean Glass Nocturne".to_string(),
+                2 => "Velvet Rain in Kyoto".to_string(),
+                3 => "Amber Horizon Suite".to_string(),
+                4 => "Silver Transit".to_string(),
+                _ => format!("Lossless Session #{}", i + 1),
+            },
+            artist_name: format!("Ensemble {}", (i % 4) + 1),
+            album_name: format!("Studio Master Vol. {}", (i % 4) + 1),
+            duration_sec: 215.0 + (i as f64) * 18.0,
+            artwork_url: Some(cover_urls[i % 4].to_string()),
+            ..Default::default()
+        })
+        .collect();
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title = "Midnight Resonance (24-bit/96kHz)".to_string();
+    ui.smtc.artist = "Ensemble 1".to_string();
+    ui.smtc.album = "Studio Master Vol. 1".to_string();
+    ui.smtc.duration_sec = 242.0;
+    ui.smtc.position_sec = 88.0;
+    ui.smtc.artwork_url = Some(cover_urls[0].to_string());
+    ui.shuffle_on = true;
+    ui.repeat_mode = RepeatMode::One;
+    ui.repeat_on = true;
+
+    // Render several frames so artwork fade-ins reach full opacity
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        ui.step_and_render_ex(&mut renderer, 0.06, false);
+    }
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+        renderer
+            .save_backbuffer_to_png(&dir.join("local_music_redesign.png"))
+            .expect("save local_music_redesign.png");
+    }
+
+    // Shot 2: Floating Mini-Player showing Shuffle On + Repeat One (zero red fill!)
+    ui.route = PageRoute::LocalMusic;
+    ui.local_music_subtab = LocalMusicSubTab::Albums;
+    ui.shuffle_on = true;
+    ui.repeat_mode = RepeatMode::One;
+    ui.repeat_on = true;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("mini_player_shuffle_repeat.png"))
+            .expect("save mini_player_shuffle_repeat.png");
+    }
+
+    // Shot 3: Idle Lyrics View (no song playing, zero icon clipping!)
+    ui.smtc = SmtcState::default();
+    ui.current_lyrics = None;
+    ui.lyrics_loading = false;
+    ui.lyrics_view.show_queue = false;
+    ui.shuffle_on = false;
+    ui.repeat_mode = RepeatMode::Off;
+    ui.repeat_on = false;
+    ui.show_lyrics_overlay = false;
+    ui.execute_action(UiAction::ToggleLyricsOverlay);
+    ui.lyrics_open_spring.snap(1.0);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("idle_lyrics_view.png"))
+            .expect("save idle_lyrics_view.png");
+    }
+
+    // Verify live render loop does NOT extrapolate `0.0 + elapsed` during uncalibrated startup buffering
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    ui.settings.playback_backend = PlaybackBackend::Spotify;
+    ui.playback_loading = true;
+    ui.smtc_anchor_calibrated = false;
+    ui.playhead_anchor_sec = 0.0;
+    ui.playhead_anchor_inst = Instant::now() - std::time::Duration::from_millis(600);
+    ui.playhead_startup_floor_sec = 0.0;
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.position_sec = 0.0;
+    ui.smtc.duration_sec = 200.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        ui.smtc.position_sec.abs() < 1e-6 && ui.playhead_startup_floor_sec.abs() < 1e-6,
+        "step_and_render_ex must hold 0.0s with zero floor poisoning during startup buffering, got pos={} floor={}",
+        ui.smtc.position_sec,
+        ui.playhead_startup_floor_sec
+    );
+
+    // Shot 4: English-locale Local Music redesign with Scanning badge (proves zero EN title/badge/button overlap)
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.settings.language = AppLanguage::En;
+    i18n::set_active_language(AppLanguage::En);
+    ui.route = PageRoute::LocalMusic;
+    ui.local_music_subtab = LocalMusicSubTab::Songs;
+    ui.local_sources_panel_open = false;
+    ui.local_scanning = true;
+    ui.playback_loading = false;
+    ui.smtc.status = "Paused".to_string();
+    ui.smtc.position_sec = 88.0;
+    ui.smtc.artwork_url = Some(cover_urls[0].to_string());
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("local_music_redesign_en.png"))
+            .expect("save local_music_redesign_en.png");
+    }
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}
+
+#[test]
+fn popover_morph_physics_overshoot_close_suckback_and_reduce_motion() {
+    let target = RectF::new(500.0, 260.0, 336.0, 368.0);
+    let anchor = RectF::new(804.0, 646.0, 32.0, 32.0);
+
+    // 1. Launch starts near trigger button as a circular/oval liquid droplet with boosted blur
+    let f_launch = compute_popover_morph(target, anchor, 18.0, 0.12, false, false);
+    assert!(!f_launch.is_settled);
+    assert!(f_launch.rect.w < target.w * 0.45);
+    assert!(f_launch.rect.h < target.h * 0.40);
+    assert!(f_launch.radius > 18.0, "early droplet radius must exceed target squircle");
+    assert!(f_launch.blur_boost > 5.0);
+    assert!(f_launch.glass_alpha > 0.5);
+    assert!(f_launch.content_alpha < 0.05);
+
+    // 2. Spring overshoot peak (+4.8%) expands width & height past target (NOT clamped to 1.0!)
+    let mut sp = lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0);
+    sp.target = 1.0;
+    let mut peak = 0.0f32;
+    for _ in 0..45 {
+        sp.step(1.0 / 60.0);
+        peak = peak.max(sp.value);
+    }
+    assert!(
+        peak >= 1.03 && peak <= 1.07,
+        "open spring 280/23 must peak at +3..7% overshoot, got {peak}"
+    );
+    let f_over = compute_popover_morph(target, anchor, 18.0, peak, false, false);
+    assert!(f_over.rect.w > target.w * 1.02);
+    assert!(f_over.rect.h > target.h * 1.02);
+    assert!((f_over.content_alpha - 1.0).abs() < 1e-4);
+
+    // 3. Settled frame locks exactly to target rect & radius
+    let f_done = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
+    assert!(f_done.is_settled);
+    assert_eq!(f_done.rect, target);
+    assert_eq!(f_done.radius, 18.0);
+    assert_eq!(f_done.blur_boost, 0.0);
+
+    // 4. Closing suck-back (420/40): fast content fade-out in first ~80ms, zero undershoot
+    let f_close_mid = compute_popover_morph(target, anchor, 18.0, 0.52, true, false);
+    assert!(
+        f_close_mid.content_alpha <= 0.001,
+        "content must already be gone by t=0.52 during close suck-back"
+    );
+    assert!(
+        f_close_mid.glass_alpha >= 0.99,
+        "empty liquid glass droplet must remain visible while retracting"
+    );
+    let mut sp_close = lyrics::Spring1D::new(1.0, 1.0, 420.0, 40.0);
+    sp_close.target = 0.0;
+    let mut min_val = 1.0f32;
+    let mut settled_frames = 0usize;
+    for frame in 1..=30 {
+        sp_close.step(1.0 / 60.0);
+        min_val = min_val.min(sp_close.value);
+        if sp_close.value <= 0.012 && settled_frames == 0 {
+            settled_frames = frame;
+        }
+    }
+    assert!(min_val >= -0.005, "close spring must have zero negative overshoot, got {min_val}");
+    assert!(
+        settled_frames > 0 && settled_frames <= 20,
+        "close spring should settle <= 0.012 within ~333ms (got {settled_frames} frames)"
+    );
+}
+
+#[test]
+fn settings_liquid_glass_enabled_album_bg_expand_and_custom_bg_settings_roundtrip() {
+    let mut ui = AppUi::new(0);
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.route = PageRoute::Settings;
+    ui.show_lyrics_overlay = false;
+
+    // 1. Settings page now runs live dynamic Liquid Glass!
+    assert!(
+        !ui.glass_off(),
+        "Settings page must NOT disable Liquid Glass when enabled"
+    );
+    ui.settings.reduce_transparency = true;
+    assert!(ui.glass_off());
+    ui.settings.reduce_transparency = false;
+    ui.settings.liquid_glass_enabled = false;
+    assert!(ui.glass_off());
+    ui.settings.liquid_glass_enabled = true;
+    assert!(!ui.glass_off());
+
+    // 2. Legacy settings JSON without custom_bg_* fields deserializes cleanly via #[serde(default)]
+    let legacy_json = r#"{"storefront":"us","liquid_glass_enabled":true}"#;
+    let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy AppSettings");
+    assert_eq!(parsed.custom_bg_mode, CustomBgMode::Default);
+    assert_eq!(parsed.custom_bg_color, [28, 74, 142]);
+    assert!(parsed.custom_bg_path.is_empty());
+    assert!((parsed.custom_bg_dim - 0.36).abs() < 1e-4);
+    assert!((parsed.custom_bg_blur - 0.0).abs() < 1e-4);
+
+    // 3. Custom background actions update state & fingerprint cleanly with zero disk pollution (wake_hwnd == 0)
+    let fp_def = ui.custom_bg_config().fingerprint();
+    ui.execute_action(UiAction::SetCustomBgColor([88, 24, 52]));
+    assert_eq!(ui.settings.custom_bg_mode, CustomBgMode::SolidColor);
+    assert_eq!(ui.settings.custom_bg_color, [88, 24, 52]);
+    assert!(ui.custom_bg_config().is_active());
+    assert_ne!(ui.custom_bg_config().fingerprint(), fp_def);
+
+    ui.settings.custom_bg_path = "C:\\wallpapers\\aurora.svg".to_string();
+    ui.execute_action(UiAction::SetCustomBgMode(CustomBgMode::CustomMedia));
+    assert_eq!(ui.settings.custom_bg_mode, CustomBgMode::CustomMedia);
+    assert!(ui.custom_bg_config().is_active());
+
+    ui.execute_action(UiAction::ClearCustomBgFile);
+    assert!(ui.settings.custom_bg_path.is_empty());
+    assert_eq!(ui.settings.custom_bg_mode, CustomBgMode::Default);
+    assert!(!ui.custom_bg_config().is_active());
+
+    // 4. Album click -> expanding album-color backdrop & smooth retract on NavigateBack
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+    let card = RectF::new(320.0, 240.0, 176.0, 176.0);
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "albums".to_string(),
+        id: "alb-99".to_string(),
+        title_hint: "Test Album".to_string(),
+        artwork_url: Some("https://example.com/alb.jpg".to_string()),
+        motion_video_url: None,
+        card_rect: card,
+        card_radius: 12.0,
+    });
+    let ab = ui.album_bg_expand.as_ref().expect("album_bg_expand armed");
+    assert_eq!(ab.target_id, "alb-99");
+    assert_eq!(ab.origin_rect, card);
+    assert!(!ab.is_closing);
+    assert!(ui.has_active_ui_motion());
+
+    // Simulate expansion settling, then NavigateBack -> enters smooth closing retract!
+    ui.album_bg_expand_spring.snap(1.0);
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::Home);
+    let ab_closing = ui
+        .album_bg_expand
+        .as_ref()
+        .expect("album_bg_expand must stay alive during smooth back retract");
+    assert!(ab_closing.is_closing);
+    assert_eq!(ui.album_bg_expand_spring.target, 0.0);
+    assert!(ui.has_active_ui_motion());
+
+    // With reduce_motion = true, NavigateBack snaps cleanly without lingering retract state
+    ui.settings.reduce_motion = true;
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "albums".to_string(),
+        id: "alb-100".to_string(),
+        title_hint: "Test Album 2".to_string(),
+        artwork_url: None,
+        motion_video_url: None,
+        card_rect: card,
+        card_radius: 12.0,
+    });
+    assert!((ui.album_bg_expand_spring.value - 1.0).abs() < 1e-4);
+    ui.execute_action(UiAction::NavigateBack);
+    assert!(ui.album_bg_expand.is_none());
+    assert!((ui.album_bg_expand_spring.value - 0.0).abs() < 1e-4);
+}
+
+#[test]
+fn cover_return_animation_arms_tracks_live_card_and_respects_reduce_motion() {
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = false;
+    ui.last_win_w = 1400.0;
+    ui.route = PageRoute::Home;
+    ui.nav_history.clear();
+
+    let origin_card = RectF::new(520.0, 280.0, 180.0, 180.0);
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "playlists".to_string(),
+        id: "pl-home-1".to_string(),
+        title_hint: "深夜歌单".to_string(),
+        artwork_url: Some("https://example.com/pl1.jpg".to_string()),
+        motion_video_url: None,
+        card_rect: origin_card,
+        card_radius: 14.0,
+    });
+    assert!(ui.cover_return_anim.is_none());
+
+    // Simulate settled detail page hero rect before navigating back
+    let hero_rect = RectF::new(280.0, 62.0, 228.0, 228.0);
+    ui.last_detail_hero_rect = Some(hero_rect);
+    ui.last_detail_hero_id = "pl-home-1".to_string();
+    ui.last_detail_hero_radius = 14.0;
+    ui.last_detail_hero_artwork = Some("https://example.com/pl1_hd.jpg".to_string());
+    ui.cover_launch_anim = None;
+    ui.album_bg_expand_spring.snap(1.0);
+
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::Home);
+    let cra = ui
+        .cover_return_anim
+        .as_ref()
+        .expect("NavigateBack from ContainerDetail must arm cover_return_anim");
+    assert_eq!(cra.target_id, "pl-home-1");
+    assert_eq!(cra.from_rect, hero_rect);
+    assert_eq!(cra.to_rect, origin_card);
+    assert!((cra.to_radius - 14.0).abs() < 1e-3);
+    assert!(cra.linked_album_expand);
+    assert!(ui.has_active_ui_motion());
+
+    // Live destination card tracking updates both cover_return_anim.to_rect and retracting origin_rect
+    let moved_card = RectF::new(560.0, 310.0, 192.0, 192.0);
+    assert!(!ui.track_cover_return_card_slot("other-id", moved_card, 12.0));
+    assert!(ui.track_cover_return_card_slot("pl-home-1", moved_card, 16.0));
+    let cra_live = ui.cover_return_anim.as_ref().unwrap();
+    assert_eq!(cra_live.to_rect, moved_card);
+    assert!((cra_live.to_radius - 16.0).abs() < 1e-3);
+    assert_eq!(ui.album_bg_expand.as_ref().unwrap().origin_rect, moved_card);
+
+    // Mid-launch interrupt reverses seamlessly from interpolated midpoint (zero teleport!)
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "artists".to_string(),
+        id: "art-7".to_string(),
+        title_hint: "Artist".to_string(),
+        artwork_url: Some("https://example.com/art7.jpg".to_string()),
+        motion_video_url: None,
+        card_rect: origin_card,
+        card_radius: 90.0,
+    });
+    ui.last_detail_hero_rect = Some(hero_rect);
+    ui.last_detail_hero_id = "art-7".to_string();
+    ui.last_detail_hero_is_artist = true;
+    ui.album_bg_expand_spring.snap(0.5);
+    ui.execute_action(UiAction::NavigateBack);
+    let cra_mid = ui.cover_return_anim.as_ref().expect("mid-launch return");
+    assert!(cra_mid.is_artist);
+    let expected_mid_x = origin_card.x + (hero_rect.x - origin_card.x) * 0.5;
+    assert!(
+        (cra_mid.from_rect.x - expected_mid_x).abs() < 1.0,
+        "mid-launch interrupt must reverse from interpolated rect (got {}, expected {})",
+        cra_mid.from_rect.x,
+        expected_mid_x
+    );
+
+    // reduce_motion skips cover_return_anim cleanly
+    ui.settings.reduce_motion = true;
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "albums".to_string(),
+        id: "alb-rm".to_string(),
+        title_hint: "RM".to_string(),
+        artwork_url: None,
+        motion_video_url: None,
+        card_rect: origin_card,
+        card_radius: 12.0,
+    });
+    ui.execute_action(UiAction::NavigateBack);
+    assert!(ui.cover_return_anim.is_none());
+}
+
+#[test]
+fn context_menu_close_uses_live_absolute_anchor_when_trigger_moves() {
+    let mut ui = AppUi::new(0);
+
+    // 1. Lyrics `···` opens while centered (x=810, y=590), then lyrics auto-expand and move `···` to (460, 620)
+    let old_dots = RectF::new(810.0, 590.0, 32.0, 32.0);
+    let moved_dots = RectF::new(460.0, 620.0, 32.0, 32.0);
+    let open_menu_rect = RectF::new(580.0, 300.0, 260.0, 280.0);
+    let cm_lyrics = ContextMenuState {
+        anchor: old_dots,
+        target: ContextMenuTarget::NowPlaying,
+        show_playlist_submenu: false,
+        show_artist_submenu: false,
+        from_lyrics: true,
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+        menu_rect: open_menu_rect,
+    };
+    ui.lyrics_view.last_draw_dots_btn_rect = moved_dots;
+    let resolved = ui.resolve_live_context_menu_anchor(&cm_lyrics);
+    assert_eq!(resolved, moved_dots, "closing Lyrics `···` menu must resolve moved absolute button rect");
+
+    let closed_morph = compute_popover_morph(open_menu_rect, resolved, 16.0, 0.0, true, false);
+    assert!(
+        (closed_morph.rect.center_x() - moved_dots.center_x()).abs() < 2.0,
+        "closing morph must converge to live moved button center_x (got {}, expected {})",
+        closed_morph.rect.center_x(),
+        moved_dots.center_x()
+    );
+    assert!(
+        (closed_morph.rect.center_y() - moved_dots.center_y()).abs() < 10.0,
+        "closing morph must converge near live moved button center_y"
+    );
+    assert!(
+        (closed_morph.rect.center_x() - old_dots.center_x()).abs() > 250.0,
+        "closing morph must NOT return to stale old open-time anchor"
+    );
+
+    // 2. Detail page `···` live anchor tracking
+    let moved_detail_dots = RectF::new(690.0, 250.0, 42.0, 42.0);
+    ui.last_detail_dots_btn_rect = Some(("alb-42".to_string(), moved_detail_dots));
+    let cm_det = ContextMenuState {
+        anchor: RectF::new(500.0, 250.0, 42.0, 42.0),
+        target: ContextMenuTarget::Container {
+            kind: "albums".to_string(),
+            id: "alb-42".to_string(),
+            title: "Album".to_string(),
+            subtitle: "Artist".to_string(),
+            artwork_url: None,
+            tracks: std::sync::Arc::from([]),
+        },
+        show_playlist_submenu: false,
+        show_artist_submenu: false,
+        from_lyrics: false,
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+        menu_rect: open_menu_rect,
+    };
+    assert_eq!(ui.resolve_live_context_menu_anchor(&cm_det), moved_detail_dots);
+
+    // 3. Track row & Playlist card `···` live anchor tracking (e.g. after scrolling!)
+    let tr = AgentTrackInput {
+        id: "song-9".to_string(),
+        catalog_id: None,
+        kind: Some("songs".to_string()),
+        name: "Track".to_string(),
+        artist_name: "Singer".to_string(),
+        album_name: "Album".to_string(),
+        duration_sec: 200.0,
+        artwork_url: None,
+        audio_traits: Vec::new(),
+    };
+    let cm_track = ContextMenuState {
+        anchor: RectF::new(1100.0, 400.0, 28.0, 28.0),
+        target: ContextMenuTarget::Track(tr.clone()),
+        show_playlist_submenu: false,
+        show_artist_submenu: false,
+        from_lyrics: false,
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+        menu_rect: open_menu_rect,
+    };
+    ui.closing_context_menu = Some(cm_track.clone());
+    let scrolled_track_dots = RectF::new(1100.0, 260.0, 28.0, 28.0);
+    ui.maybe_record_live_track_ctx_anchor(&tr, scrolled_track_dots);
+    assert_eq!(ui.resolve_live_context_menu_anchor(&cm_track), scrolled_track_dots);
+
+    // 4. Full-window album sheet geometry sweeps continuously from origin card across sidebar to x=0
+    let win_rect = RectF::new(0.0, 0.0, 1400.0, 880.0);
+    let card_rect = RectF::new(620.0, 340.0, 180.0, 180.0);
+    let (s0, _) = D2DRenderer::compute_album_expand_sheet_rect(win_rect, card_rect, 0.0);
+    let (s70, _) = D2DRenderer::compute_album_expand_sheet_rect(win_rect, card_rect, 0.70);
+    let (s100, r100) = D2DRenderer::compute_album_expand_sheet_rect(win_rect, card_rect, 1.0);
+    assert_eq!(s0, card_rect);
+    assert!(
+        s70.x < Theme::SIDEBAR_WIDTH,
+        "full-window expanding sheet at t=0.70 must sweep seamlessly into sidebar region (x={})",
+        s70.x
+    );
+    assert_eq!(s100, win_rect);
+    assert!(r100 <= 0.01);
+}

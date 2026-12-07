@@ -1,0 +1,3596 @@
+mod handlers;
+
+use super::*;
+
+impl AppUi {
+    pub fn execute_action(&mut self, act: UiAction) {
+        crate::watchdog::record_ui_action(ui_action_label(&act));
+        let _busy_action = crate::watchdog::begin_ui_busy(crate::watchdog::UiStage::Action, 0);
+        match act {
+            UiAction::SwallowClick => {}
+            UiAction::WindowMinimize => {
+                if self.wake_hwnd != 0 {
+                    unsafe {
+                        let hw = windows::Win32::Foundation::HWND(
+                            self.wake_hwnd as *mut std::ffi::c_void,
+                        );
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hw),
+                            windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND,
+                            windows::Win32::Foundation::WPARAM(
+                                windows::Win32::UI::WindowsAndMessaging::SC_MINIMIZE as usize,
+                            ),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            }
+            UiAction::WindowToggleMaximize => {
+                if self.wake_hwnd != 0 {
+                    unsafe {
+                        let hw = windows::Win32::Foundation::HWND(
+                            self.wake_hwnd as *mut std::ffi::c_void,
+                        );
+                        let zoomed =
+                            windows::Win32::UI::WindowsAndMessaging::IsZoomed(hw).as_bool();
+                        let sc = if zoomed {
+                            windows::Win32::UI::WindowsAndMessaging::SC_RESTORE
+                        } else {
+                            windows::Win32::UI::WindowsAndMessaging::SC_MAXIMIZE
+                        };
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hw),
+                            windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND,
+                            windows::Win32::Foundation::WPARAM(sc as usize),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            }
+            UiAction::WindowClose => {
+                let _ = self.request_close_window();
+            }
+            UiAction::ToggleMinimalMode => {
+                self.set_minimal_mode(!self.minimal_mode);
+            }
+            UiAction::ExitMinimalModeAndOpenLyrics => {
+                let exiting_from_narrow = self.minimal_mode && self.last_win_w < 640.0;
+                if self.minimal_mode {
+                    self.set_minimal_mode(false);
+                }
+                self.pending_open_lyrics_after_minimal_exit = exiting_from_narrow;
+                if !self.show_lyrics_overlay {
+                    self.execute_action(UiAction::ToggleLyricsOverlay);
+                }
+                if self.pending_open_lyrics_after_minimal_exit {
+                    // Hold the visual expand animation at 0.0 until the Win32 restore resize widens
+                    // the window to `>= 640` DIP so no squished minimal-mode Lyrics frame paints.
+                    self.lyrics_open_spring.snap(0.0);
+                }
+            }
+            UiAction::ToggleMinimalSectionDiscover => {
+                self.minimal_sec_discover_open = !self.minimal_sec_discover_open;
+                let t = if self.minimal_sec_discover_open { 1.0 } else { 0.0 };
+                self.minimal_sec_discover_spring.target = t;
+                if self.settings.reduce_motion {
+                    self.minimal_sec_discover_spring.snap(t);
+                }
+            }
+            UiAction::ToggleMinimalSectionLibrary => {
+                self.minimal_sec_library_open = !self.minimal_sec_library_open;
+                let t = if self.minimal_sec_library_open { 1.0 } else { 0.0 };
+                self.minimal_sec_library_spring.target = t;
+                if self.settings.reduce_motion {
+                    self.minimal_sec_library_spring.snap(t);
+                }
+            }
+            UiAction::ToggleMinimalSectionPlaylists => {
+                self.minimal_sec_playlists_open = !self.minimal_sec_playlists_open;
+                let t = if self.minimal_sec_playlists_open { 1.0 } else { 0.0 };
+                self.minimal_sec_playlists_spring.target = t;
+                if self.settings.reduce_motion {
+                    self.minimal_sec_playlists_spring.snap(t);
+                }
+            }
+            UiAction::MinimalOpenRoute(target_route) => {
+                self.minimal_open_route(target_route);
+            }
+            UiAction::MinimalNavigateBack => {
+                self.minimal_navigate_back();
+            }
+            UiAction::Navigate(r) => self.navigate_to(r),
+            UiAction::OpenContainerFromCard {
+                kind,
+                id,
+                title_hint,
+                artwork_url,
+                motion_video_url,
+                card_rect,
+                card_radius,
+            } => {
+                if kind == "stations"
+                    || kind == "station"
+                    || kind == "songs"
+                    || kind == "ne-station"
+                {
+                    self.execute_action(UiAction::PlayContainer {
+                        kind,
+                        id,
+                        shuffle: false,
+                    });
+                    return;
+                }
+                self.pending_detail_id = id.clone();
+                self.pending_detail_title = title_hint.clone();
+                self.pending_detail_artwork = artwork_url.clone();
+                self.pending_detail_motion_url = motion_video_url;
+                self.cover_return_anim = None;
+                if !self.settings.reduce_motion && card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    self.cover_launch_anim = Some(CoverLaunchAnimState {
+                        target_id: id.clone(),
+                        artwork_url: artwork_url.clone(),
+                        from_rect: card_rect,
+                        from_radius: card_radius,
+                        started_at: Instant::now(),
+                        duration_sec: 0.38,
+                        shown_loading_skeleton: false,
+                    });
+                } else {
+                    self.cover_launch_anim = None;
+                }
+                if card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    self.album_bg_expand = Some(AlbumBgExpandState {
+                        target_id: id.clone(),
+                        artwork_url,
+                        origin_rect: card_rect,
+                        origin_radius: card_radius,
+                        origin_from_card: true,
+                        palette: [
+                            Color::rgb(44, 34, 54),
+                            Color::rgb(64, 44, 78),
+                            Color::rgb(30, 26, 40),
+                            Color::rgb(82, 54, 96),
+                        ],
+                        palette_resolved: false,
+                        is_closing: false,
+                    });
+                    if self.settings.reduce_motion {
+                        self.album_bg_expand_spring.snap(1.0);
+                    } else {
+                        self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
+                        self.album_bg_expand_spring.target = 1.0;
+                    }
+                }
+                self.navigate_to(PageRoute::ContainerDetail {
+                    kind,
+                    id,
+                    title_hint,
+                });
+            }
+            UiAction::CoverFlowSelect(idx) => {
+                let count = self.lib_cards.get("albums").map(|v| v.len()).unwrap_or(0);
+                if count > 0 {
+                    self.cover_flow_target = idx.clamp(0, (count - 1) as i32);
+                    if self.settings.reduce_motion {
+                        self.cover_flow_index = self.cover_flow_target as f32;
+                    }
+                }
+            }
+            UiAction::ToggleAlbumsCoverFlow => {
+                self.albums_cover_flow = !self.albums_cover_flow;
+            }
+            UiAction::NavigateBack => {
+                self.handle_action_navigate_back();
+            }
+            UiAction::ToggleSidebar => {
+                if self.last_win_w > 0.0 && self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH {
+                    self.narrow_sidebar_overlay_open = !self.narrow_sidebar_overlay_open;
+                    self.sidebar_open_spring.target =
+                        if self.narrow_sidebar_overlay_open { 1.0 } else { 0.0 };
+                } else {
+                    self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+                    self.sidebar_open_spring.target = if self.settings.sidebar_collapsed {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::CloseNarrowSidebarOverlay => {
+                self.narrow_sidebar_overlay_open = false;
+                if self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH {
+                    self.sidebar_open_spring.target = 0.0;
+                }
+            }
+            UiAction::ToggleSidebarEdit => {
+                self.sidebar_edit_mode = !self.sidebar_edit_mode;
+                self.sidebar_edit_spring.target = if self.sidebar_edit_mode { 1.0 } else { 0.0 };
+            }
+            UiAction::ToggleSidebarItemHidden(k) => {
+                if let Some(pos) = self.settings.hidden_sidebar_keys.iter().position(|x| x == &k) {
+                    self.settings.hidden_sidebar_keys.remove(pos);
+                } else {
+                    self.settings.hidden_sidebar_keys.push(k);
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleSectionLibrary => {
+                self.sec_library_open = !self.sec_library_open;
+                self.sec_library_spring.target = if self.sec_library_open { 1.0 } else { 0.0 };
+            }
+            UiAction::ToggleSectionPlaylists => {
+                self.sec_playlists_open = !self.sec_playlists_open;
+                self.sec_playlists_spring.target = if self.sec_playlists_open { 1.0 } else { 0.0 };
+            }
+            UiAction::FocusSearch => {
+                self.search_focused = true;
+                self.search_cursor = self.search_query.len();
+                if self.route != PageRoute::Search {
+                    self.navigate_to(PageRoute::Search);
+                }
+            }
+            UiAction::ClearSearch => {
+                if let Some(h) = self.search_debounce_abort.take() {
+                    h.abort();
+                }
+                self.cancel_in_flight_search();
+                self.search_query.clear();
+                self.search_cursor = 0;
+                self.search_sel_anchor = None;
+                self.search_scroll_x = 0.0;
+                self.search_char_xs = vec![(0, 0.0)];
+                self.search_char_xs_query.clear();
+                self.last_search_typed = None;
+                self.last_dispatched_query.clear();
+                self.search_completed_query.clear();
+                self.search_error = None;
+                self.search_artists.clear();
+                self.search_albums.clear();
+                self.search_playlists.clear();
+                self.search_songs.clear();
+                self.search_local_cards.clear();
+                self.search_local_songs.clear();
+                self.search_results_rev = self.search_results_rev.wrapping_add(1);
+                self.search_focused = true;
+            }
+            UiAction::SetSearchFilter(f) => {
+                self.search_filter = f;
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+            }
+            UiAction::SetArtistReleaseTab(tab) => {
+                let max_tab = self
+                    .detail_data
+                    .as_ref()
+                    .map(|d| d.release_sections.len())
+                    .unwrap_or(0);
+                self.artist_release_tab = tab.min(max_tab);
+                self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            }
+            UiAction::RunSearchQuery(q) => {
+                let clean = q.trim().to_string();
+                if !clean.is_empty() {
+                    self.search_query = clean.clone();
+                    self.search_cursor = clean.len();
+                    self.search_sel_anchor = None;
+                    self.search_focused = false;
+                    self.dispatch_search(clean);
+                }
+            }
+            UiAction::ClearRecentSearches => {
+                self.search_recent_queries.clear();
+            }
+            UiAction::PlayContainer { kind, id, shuffle } => {
+                self.handle_action_play_container(kind, id, shuffle);
+            }
+            UiAction::PlayDetailTracks {
+                start_index,
+                shuffle,
+            } => {
+                let Some(ref detail) = self.detail_data else {
+                    return;
+                };
+                let det_id = detail.id.clone();
+                let list = self.detail_tracks_with_hybrid();
+                if list.is_empty() {
+                    return;
+                }
+                if shuffle {
+                    self.apply_shuffle_mode(true);
+                }
+                let idx = if shuffle && list.len() > 1 {
+                    random_start_index(list.len())
+                } else {
+                    start_index.min(list.len() - 1)
+                };
+                self.play_tracklist_unified(list, idx, Some(det_id));
+            }
+            UiAction::PlayTrackList { source, index } => {
+                let is_local_music_source = matches!(source, TrackListSource::LocalMusicSongs);
+                let list = match source {
+                    TrackListSource::HomeSongs => self.home_songs.clone(),
+                    TrackListSource::SearchSongs => self.search_songs.clone(),
+                    TrackListSource::SearchLocalSongs => self.search_local_songs.clone(),
+                    TrackListSource::LibrarySongs => self.lib_songs_with_hybrid(),
+                    TrackListSource::LocalMusicSongs => self.filtered_local_songs(),
+                    TrackListSource::DetailTracks => self.detail_tracks_with_hybrid(),
+                };
+                if !list.is_empty() {
+                    let idx = index.min(list.len() - 1);
+                    let clicked = list[idx].clone();
+                    // Check NetEase availability / VIP trial notice before starting playback
+                    if clicked.id.starts_with("ne:") {
+                        let acc = netease_api::inspect_ne_track_access(&clicked);
+                        match acc.play {
+                            netease_api::NePlayAccess::Unavailable => {
+                                self.set_banner(
+                                    format!("「{}」在网易云暂无版权，无法播放", clicked.name),
+                                    true,
+                                );
+                                return;
+                            }
+                            netease_api::NePlayAccess::TrialOnly => {
+                                let msg = if acc.is_paid_album {
+                                    format!(
+                                        "「{}」为网易云数字专辑，当前仅可试听片段且不可下载完整音频",
+                                        clicked.name
+                                    )
+                                } else {
+                                    format!(
+                                        "「{}」需要网易云黑胶 VIP，当前仅可试听片段且不可下载完整音频（可在设置登录 VIP 账号）",
+                                        clicked.name
+                                    )
+                                };
+                                self.set_banner(msg, false);
+                            }
+                            netease_api::NePlayAccess::Full => {}
+                        }
+                    }
+                    if is_local_music_source {
+                        self.play_tracks_async_for_backend(
+                            list,
+                            idx,
+                            None,
+                            Some(PlaybackBackend::Local),
+                        );
+                    } else {
+                        self.play_tracklist_unified(list, idx, None);
+                    }
+                }
+            }
+            UiAction::PlaySingleTrack(tr) => {
+                self.play_tracks_async(vec![tr], 0);
+            }
+            UiAction::AddContainerToLibrary { kind, id } => {
+                self.add_to_library_async(kind, id);
+            }
+            UiAction::AddSongToLibrary(id) => {
+                self.add_to_library_async("songs".to_string(), id);
+            }
+            UiAction::TogglePlayPause => {
+                self.control_player("toggle", None);
+            }
+            UiAction::PrevTrack => {
+                self.control_player("prev", None);
+            }
+            UiAction::NextTrack => {
+                self.control_player("next", None);
+                if self.netease_personal_fm_active {
+                    self.maybe_refill_netease_personal_fm();
+                }
+            }
+            UiAction::SeekRatio(ratio) => {
+                if self.smtc.duration_sec > 0.5 {
+                    let sec = ratio.clamp(0.0, 1.0) * self.smtc.duration_sec;
+                    self.smtc.position_sec = sec;
+                    self.playhead_anchor_sec = sec;
+                    self.playhead_anchor_inst = Instant::now();
+                    // P2-7: Immediately fold manual wheel scroll offset & release 3.2s scroll lock on progress click seek.
+                    self.lyrics_view.release_user_scroll_for_seek();
+                    self.lyrics_view.animator.reset_word_clamps();
+                    self.control_player("seek", Some(sec));
+                }
+            }
+            UiAction::SetVolumeRatio(vol) => {
+                let v = if vol.is_finite() {
+                    vol.clamp(0.0, 1.0)
+                } else {
+                    self.settings.playback_volume.clamp(0.0, 1.0)
+                };
+                self.settings.playback_volume = v;
+                self.smtc.volume = Some(v);
+                am_agent::set_saved_volume(v);
+                native_player::set_saved_volume(v);
+                web_am_player::set_saved_volume(v);
+                spotify_player::set_saved_volume(v);
+                let dragging_vol = matches!(
+                    self.active_drag,
+                    Some(ActiveDrag::LyricsVolume(_) | ActiveDrag::PopoverVolume(_))
+                );
+                if self.wake_hwnd != 0 && !dragging_vol {
+                    self.save_settings();
+                }
+                let backend = self.effective_playing_backend();
+                let sp_tok = non_empty_opt(&self.settings.spotify_token);
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = match backend {
+                        PlaybackBackend::NetEase
+                        | PlaybackBackend::QQMusic
+                        | PlaybackBackend::Local
+                        | PlaybackBackend::Bilibili => {
+                            tokio::task::spawn_blocking(move || native_player::control("volume", Some(v)))
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r)
+                        }
+                        PlaybackBackend::AppleMusicWeb => {
+                            web_am_player::control("volume", Some(v)).await
+                        }
+                        PlaybackBackend::Spotify => {
+                            spotify_player::control("volume", Some(v), sp_tok.as_deref()).await
+                        }
+                        PlaybackBackend::AppleMusicNative => {
+                            tokio::task::spawn_blocking(move || am_agent::control("volume", Some(v)))
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r)
+                        }
+                        PlaybackBackend::ExternalSmtc => return,
+                    };
+                    if let Ok(st) = res {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
+            }
+            UiAction::ScrubMiniPlayerSeek(bar) => {
+                let ratio = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                self.execute_action(UiAction::SeekRatio(ratio));
+            }
+            UiAction::ScrubPopoverVolume(bar) => {
+                let ratio = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                self.execute_action(UiAction::SetVolumeRatio(ratio));
+            }
+            UiAction::ScrubBinauralWidth(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.execute_action(UiAction::AdjustBinauralWidth(0.60 + t * 1.00));
+            }
+            UiAction::ScrubBinauralRoom(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.execute_action(UiAction::AdjustBinauralRoom(t * 0.80));
+            }
+            UiAction::ToggleShuffleMode => {
+                self.apply_shuffle_mode(!self.shuffle_on);
+            }
+            UiAction::ToggleRepeatMode => {
+                self.apply_repeat_mode(self.repeat_mode.cycle());
+            }
+            UiAction::ToggleLyricsOverlay => {
+                self.show_lyrics_overlay = !self.show_lyrics_overlay;
+                if self.show_lyrics_overlay
+                    && self.current_lyrics.is_none()
+                    && !self.lyrics_loading
+                    && !self.lyrics_view.show_queue
+                {
+                    // Snap centered cover layout immediately on idle Lyrics open (no diagonal slide jump!)
+                    self.lyrics_view.center_layout_spring.snap(1.0);
+                }
+                self.show_queue_popover = false;
+                self.show_more_popover = false;
+                self.show_output_device_popover = false;
+                self.update_viz_subscription();
+            }
+            UiAction::ToggleQueuePopover => {
+                self.show_queue_popover = !self.show_queue_popover;
+                self.show_more_popover = false;
+                if self.show_queue_popover {
+                    Self::trigger_open_spring(
+                        &mut self.queue_popover_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                    let q = self.active_queue_tracks();
+                    let cur_idx = self
+                        .smtc
+                        .adam_id
+                        .as_deref()
+                        .and_then(|aid| q.iter().position(|t| t.effective_adam_id() == aid))
+                        .unwrap_or(0);
+                    let content_h = (q.len() as f32) * 40.0;
+                    let max_scroll = (content_h - 292.0).max(0.0);
+                    self.queue_max_scroll_y = max_scroll;
+                    let init_q = ((cur_idx as f32) * 40.0 - 108.0).clamp(0.0, max_scroll);
+                    self.queue_scroll_y = init_q;
+                    self.queue_scroll_target_y = init_q;
+                    self.queue_scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::ToggleMorePopover => {
+                self.show_more_popover = !self.show_more_popover;
+                self.show_queue_popover = false;
+                if self.show_more_popover {
+                    Self::trigger_open_spring(
+                        &mut self.more_popover_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                }
+            }
+            UiAction::JumpQueueIndex(idx) => {
+                let (q, insert_at, base) = self.active_queue_tracks_with_offset();
+                let pn_len = self.play_next_queue.len();
+                if let Some(target) = resolve_queue_jump_target(idx, insert_at, pn_len, base.len()) {
+                    self.show_queue_popover = false;
+                    if self.hybrid_queue_active {
+                        match target {
+                            QueueJumpTarget::PlayNext(pn_idx) => {
+                                if let Some(tr) = self.play_next_queue.remove(pn_idx) {
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    let be =
+                                        track_playback_backend(&tr, self.settings.playback_backend);
+                                    self.play_tracks_async_for_backend_ex(
+                                        vec![tr],
+                                        0,
+                                        None,
+                                        Some(be),
+                                        true,
+                                    );
+                                }
+                            }
+                            QueueJumpTarget::Base(base_idx) => {
+                                self.play_single_hybrid_track_at(base_idx, None);
+                            }
+                        }
+                    } else {
+                        let playing_be = self.effective_playing_backend();
+                        match target {
+                            QueueJumpTarget::PlayNext(pn_idx) => {
+                                let homogeneous = q.iter().all(|t| {
+                                    track_playback_backend(t, playing_be) == playing_be
+                                });
+                                if homogeneous && idx < q.len() {
+                                    self.play_next_queue.clear();
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    self.play_tracks_async_for_backend(
+                                        q,
+                                        idx,
+                                        None,
+                                        Some(playing_be),
+                                    );
+                                } else if let Some(tr) = self.play_next_queue.remove(pn_idx) {
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    let be = track_playback_backend(&tr, playing_be);
+                                    self.play_tracks_async_for_backend(vec![tr], 0, None, Some(be));
+                                }
+                            }
+                            QueueJumpTarget::Base(base_idx) => {
+                                if pn_len > 0
+                                    && idx < insert_at
+                                    && q.iter().all(|t| {
+                                        track_playback_backend(t, playing_be) == playing_be
+                                    })
+                                {
+                                    self.play_next_queue.clear();
+                                    self.play_next_queue_ver =
+                                        self.play_next_queue_ver.wrapping_add(1);
+                                    self.play_tracks_async_for_backend(
+                                        q,
+                                        idx,
+                                        None,
+                                        Some(playing_be),
+                                    );
+                                } else {
+                                    self.play_tracks_async_for_backend(
+                                        base,
+                                        base_idx,
+                                        None,
+                                        Some(playing_be),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiAction::RefreshCurrentView => {
+                self.failed_art.clear();
+                let cur = self.route.clone();
+                match cur {
+                    PageRoute::Home | PageRoute::Browse => self.fetch_home_charts(),
+                    PageRoute::Radio => self.fetch_radio_mixes(),
+                    PageRoute::Search => {
+                        let q = self.search_query.trim().to_string();
+                        if !q.is_empty() {
+                            self.dispatch_search_ex(q, true);
+                        }
+                    }
+                    PageRoute::ContainerDetail {
+                        kind,
+                        id,
+                        title_hint,
+                    } => self.fetch_container_detail_ex(kind, id, title_hint, true),
+                    PageRoute::Settings | PageRoute::Visualizer => {
+                        self.fetch_home_charts();
+                        self.fetch_radio_mixes();
+                        self.fetch_sidebar_playlists();
+                        self.refresh_devices_and_prefs(false);
+                    }
+                    PageRoute::LocalMusic => {
+                        self.scan_local_library(true);
+                        self.sync_local_library_watcher_and_lyrics_index();
+                    }
+                    other => self.fetch_library_route(&other),
+                }
+                self.set_banner("正在刷新当前页面数据...".to_string(), false);
+            }
+            UiAction::OpenDownloadsFolder => {
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(|| {
+                        let hint = am_agent::get_cached_library_url();
+                        downloads::open_media_folder(hint.as_deref())
+                    })
+                    .await;
+                    if let Ok(Err(e)) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                });
+            }
+            UiAction::OpenLogsFolder => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(crate::logger::open_logs_folder)
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    if let Err(e) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
+            }
+            UiAction::TogglePauseDownloads(pause) => {
+                self.downloads_paused = pause;
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    if let Ok(Err(e)) =
+                        tokio::task::spawn_blocking(move || am_agent::control_downloads_queue(pause))
+                            .await
+                    {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                });
+            }
+            UiAction::RevealDownload(p) => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || downloads::reveal_in_explorer(&p))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    if let Err(e) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
+            }
+            UiAction::DeleteDownload(p) => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let hint = am_agent::get_cached_library_url();
+                        downloads::delete_download_item(&p, hint.as_deref())?;
+                        downloads::list_downloads(hint.as_deref())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    let _ = tx.send(AsyncMsg::DownloadsLoaded(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::SetPlaybackBackend(next) => {
+                self.switch_playback_backend(next);
+            }
+            UiAction::StartWebAmLogin => {
+                let sf = self.settings.storefront.clone();
+                let auto_hide = self.settings.web_am_hide_window;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                web_am_player::set_seed_user_token(&self.settings.user_token);
+                let opening_msg = if auto_hide {
+                    "正在打开 Apple Music 网页登录窗口（登录成功后将自动切回无窗后台模式）..."
+                } else {
+                    "正在打开 Apple Music 网页登录窗口（请在弹出窗口登录 Apple ID）..."
+                };
+                self.set_banner(opening_msg.to_string(), false);
+                self.rt.spawn(async move {
+                    match web_am_player::start_interactive_login(&sf, auto_hide).await {
+                        Ok(_) => {
+                            let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                            let notice = if auto_hide {
+                                "已打开 Apple Music 网页登录窗口，登录成功后将自动切换至后台零渲染引擎"
+                            } else {
+                                "已打开 Apple Music 网页登录窗口，登录后可点击「切回后台无窗」进入静默后台播放"
+                            };
+                            let _ = tx.send(AsyncMsg::BannerNotice(notice.to_string()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ToggleWebAmWindow => {
+                let next_vis = !self.web_am_status.window_visible;
+                self.settings.web_am_hide_window = !next_vis;
+                self.save_settings();
+                let running = self.web_am_status.running || web_am_player::is_active();
+                if !running {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            web_am_player::set_window_visible(next_vis);
+                        })
+                        .await;
+                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    let switching_msg = if next_vis {
+                        "正在切换为可见网页窗口..."
+                    } else {
+                        "正在切换至后台零渲染引擎..."
+                    };
+                    self.set_banner(switching_msg.to_string(), false);
+                    self.rt.spawn(async move {
+                        match web_am_player::set_window_visible_async(next_vis).await {
+                            Ok(()) => {
+                                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                                let done_msg = if next_vis {
+                                    "已切换为可见网页交互窗口"
+                                } else {
+                                    "已切换至后台零渲染引擎（无窗后台模式）"
+                                };
+                                let _ = tx.send(AsyncMsg::BannerNotice(done_msg.to_string()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                                let _ = tx.send(AsyncMsg::BannerError(e));
+                            }
+                        }
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+            UiAction::SyncWebAmToken => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let _ = web_am_player::poll_playback_state().await;
+                    let st = web_am_player::get_status();
+                    let _ = tx.send(AsyncMsg::WebAmStatusUpdated(st));
+                    let _ = tx.send(AsyncMsg::BannerNotice("已尝试从网页版 Apple Music 同步登录状态与 Token".to_string()));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ShutdownWebAm => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner("正在关闭网页版 Apple Music 引擎...".to_string(), false);
+                self.rt.spawn(async move {
+                    web_am_player::shutdown_async().await;
+                    let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                    let _ = tx.send(AsyncMsg::BannerNotice(
+                        "已关闭网页版 Apple Music 引擎进程".to_string(),
+                    ));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::StartSpotifyLogin => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner(
+                    "正在打开 Spotify 网页登录窗口（请在弹出的 Edge 窗口完成登录）...".to_string(),
+                    false,
+                );
+                self.rt.spawn(async move {
+                    match spotify_player::start_login_window().await {
+                        Ok(st) => {
+                            let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(st));
+                            let _ = tx.send(AsyncMsg::BannerNotice(
+                                "已打开 Spotify 网页窗口，登录后令牌将自动同步（也可点击「同步网页令牌」）".to_string(),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                                spotify_player::get_status(),
+                            ));
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ToggleSpotifyWindow => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    match spotify_player::toggle_window_visibility_async().await {
+                        Ok(vis) => {
+                            let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                                spotify_player::get_status(),
+                            ));
+                            let msg = if vis {
+                                "已显示 Spotify 网页窗口"
+                            } else {
+                                "已隐藏 Spotify 网页窗口（继续后台播放）"
+                            };
+                            let _ = tx.send(AsyncMsg::BannerNotice(msg.to_string()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                                spotify_player::get_status(),
+                            ));
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::SyncSpotifyToken => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                if !spotify_player::get_status().running {
+                    self.set_banner(
+                        "Spotify 音频引擎未启动，请先点击「打开 Spotify 登录窗口」".to_string(),
+                        true,
+                    );
+                    return;
+                }
+                self.set_banner(
+                    "正在从 Spotify 网页窗口同步令牌与播放状态...".to_string(),
+                    false,
+                );
+                self.rt.spawn(async move {
+                    let _ = spotify_player::poll_and_sync_state().await;
+                    let st = spotify_player::get_status();
+                    let captured = st.token_captured;
+                    let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(st));
+                    if captured {
+                        let _ = tx.send(AsyncMsg::BannerNotice(
+                            "已同步 Spotify 网页令牌并刷新账号状态".to_string(),
+                        ));
+                    } else {
+                        let _ = tx.send(AsyncMsg::BannerNotice(
+                            "已刷新 Spotify 网页状态（若尚未获取到令牌，请在网页窗口内登录或任意点击一首歌曲后重试）".to_string(),
+                        ));
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::PasteSpotifyToken => {
+                if let Some(clip) = read_clipboard_unicode_text() {
+                    if !self.apply_pasted_spotify_token(&clip) {
+                        self.set_banner(
+                            "剪贴板中未检测到有效的 Spotify Bearer 令牌".to_string(),
+                            true,
+                        );
+                    }
+                } else {
+                    self.set_banner("剪贴板为空，请先复制 Spotify Bearer 令牌".to_string(), true);
+                }
+            }
+            UiAction::VerifySpotifyAccount => {
+                if self.settings.spotify_token.trim().is_empty() && !spotify_api::has_saved_session() {
+                    self.set_banner(
+                        "尚未保存 Spotify 令牌，请先登录网页窗口或粘贴令牌".to_string(),
+                        true,
+                    );
+                } else {
+                    self.set_banner("正在验证 Spotify 账号状态...".to_string(), false);
+                    self.verify_spotify_account_async(self.settings.spotify_token.clone(), true);
+                }
+            }
+            UiAction::ShutdownSpotify => {
+                self.spotify_status.running = false;
+                self.spotify_status.window_visible = false;
+                if self.wake_hwnd != 0 {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.set_banner("正在关闭 Spotify 音频引擎...".to_string(), false);
+                    self.rt.spawn(async move {
+                        spotify_player::shutdown_async().await;
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        let _ = tx.send(AsyncMsg::BannerNotice(
+                            "已关闭 Spotify 音频引擎进程".to_string(),
+                        ));
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else {
+                    spotify_player::shutdown();
+                    self.spotify_status = spotify_player::get_status();
+                    self.set_banner("已关闭 Spotify 音频引擎进程".to_string(), false);
+                }
+            }
+            UiAction::LogoutSpotify => {
+                self.settings.spotify_token.clear();
+                self.settings.spotify_user_id.clear();
+                self.settings.spotify_display_name.clear();
+                self.settings.spotify_is_premium = false;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.spotify_account = None;
+                self.spotify_status.running = false;
+                self.spotify_status.logged_in = false;
+                self.spotify_status.token_captured = false;
+                self.spotify_status.window_visible = false;
+                if self.settings.playback_backend == PlaybackBackend::Spotify {
+                    self.sidebar_playlists.clear();
+                    self.recent_history_bundle = PlayHistoryBundle::default();
+                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                }
+                if self.wake_hwnd != 0 {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        spotify_player::logout_async().await;
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else {
+                    spotify_player::logout();
+                    self.spotify_status = spotify_player::get_status();
+                }
+                self.set_banner("已退出 Spotify 账号".to_string(), false);
+            }
+            UiAction::SetSpotifyQuality(q) => {
+                self.settings.spotify_quality = q;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(format!("Spotify 音质偏好已设为：{}", q.label()), false);
+            }
+            UiAction::StartNetEaseQrLogin => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner("正在生成网易云扫码登录二维码...".to_string(), false);
+                self.rt.spawn(async move {
+                    match netease_api::start_qr_login().await {
+                        Ok(qr) => {
+                            let key = qr.unikey.clone();
+                            let _ = tx.send(AsyncMsg::NetEaseQrStarted(qr));
+                            Self::post_ui_wake(hwnd);
+                            // Poll QR status cleanly in background (up to ~120s)
+                            for _ in 0..75 {
+                                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                                match netease_api::poll_qr_login(&key).await {
+                                    Ok(res) => {
+                                        let done = res.code == 800 || res.code == 803;
+                                        let _ = tx.send(AsyncMsg::NetEaseQrPolled {
+                                            unikey: key.clone(),
+                                            code: res.code,
+                                            message: res.message,
+                                            cookie: res.cookie,
+                                        });
+                                        Self::post_ui_wake(hwnd);
+                                        if done {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                            Self::post_ui_wake(hwnd);
+                        }
+                    }
+                });
+            }
+            UiAction::CancelNetEaseQrLogin => {
+                self.netease_qr = None;
+            }
+            UiAction::PasteNetEaseCookie => {
+                if let Some(clip) = read_clipboard_unicode_text() {
+                    if !self.apply_pasted_netease_cookie(&clip) {
+                        self.set_banner("剪贴板中未检测到有效的网易云 MUSIC_U Cookie".to_string(), true);
+                    }
+                } else {
+                    self.set_banner("剪贴板为空或无法读取".to_string(), true);
+                }
+            }
+            UiAction::ClearNetEaseAuth => {
+                self.settings.netease_cookie.clear();
+                self.settings.netease_uid = 0;
+                self.settings.netease_nickname.clear();
+                self.settings.netease_vip_label.clear();
+                self.settings.netease_vip_level = 0;
+                self.settings.netease_is_vip = false;
+                self.save_settings();
+                self.netease_qr = None;
+                self.netease_account = netease_api::NetEaseAccountInfo {
+                    logged_in: false,
+                    message: "已退出网易云账号".to_string(),
+                    ..Default::default()
+                };
+                self.stop_listen_together_poller();
+                self.listen_together.in_room = false;
+                self.listen_together.room_id.clear();
+                self.listen_together.users.clear();
+                self.listen_together.room_tracks.clear();
+                self.listen_together.mutual_friends.clear();
+                self.listen_together.inbox_invites.clear();
+                self.listen_together.vip_warning = None;
+                if self.settings.playback_backend == PlaybackBackend::NetEase {
+                    self.sidebar_playlists.clear();
+                }
+                self.set_banner("已清除网易云登录状态".to_string(), false);
+            }
+            UiAction::SetNetEaseQuality(q) => {
+                self.settings.netease_quality = q;
+                self.save_settings();
+                self.set_banner(format!("网易云音质偏好已设为：{}", q.label()), false);
+            }
+            UiAction::ToggleNetEaseScrobble => {
+                self.settings.netease_scrobble = !self.settings.netease_scrobble;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.netease_scrobble {
+                        "已开启网易云听歌记录上报 (Scrobble)".to_string()
+                    } else {
+                        "已关闭网易云听歌记录上报".to_string()
+                    },
+                    false,
+                );
+            }
+            UiAction::OpenWebNetEase => {
+                open_external_browser("https://music.163.com/");
+            }
+            UiAction::OpenWebQQMusic => {
+                open_external_browser("https://y.qq.com/");
+            }
+            UiAction::StartQQQrLogin(mode) => {
+                self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+                let create_seq = self.qq_qr_create_seq;
+                self.qq_qr_session = None;
+                self.qq_qr_art_key = None;
+                self.qq_qr_poll_in_flight = false;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner(
+                    match mode {
+                        qq_api::QQQrLoginMode::QQ => "正在生成 QQ 扫码登录二维码...",
+                        qq_api::QQQrLoginMode::WeChat => "正在生成微信扫码登录二维码...",
+                    }
+                    .to_string(),
+                    false,
+                );
+                self.rt.spawn(async move {
+                    let res = qq_api::create_qq_qr_session(mode).await;
+                    let _ = tx.send(AsyncMsg::QQQrSessionCreated(create_seq, res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::CancelQQQrLogin => {
+                self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+                self.qq_qr_session = None;
+                self.qq_qr_art_key = None;
+                self.qq_qr_poll_in_flight = false;
+            }
+            UiAction::PasteQQCookie => {
+                if let Some(clip) = read_clipboard_unicode_text() {
+                    if clip.trim().is_empty() {
+                        self.set_banner("剪贴板为空或无法读取".to_string(), true);
+                    } else {
+                        let _ = self.apply_pasted_qq_cookie(&clip);
+                    }
+                } else {
+                    self.set_banner("剪贴板为空或无法读取".to_string(), true);
+                }
+            }
+            UiAction::ClearQQAuth => {
+                self.settings.qq_cookie.clear();
+                self.settings.qq_uin.clear();
+                self.settings.qq_nickname.clear();
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
+                self.qq_qr_session = None;
+                self.qq_qr_art_key = None;
+                self.qq_qr_poll_in_flight = false;
+                self.qq_account = qq_api::QQAccountInfo {
+                    logged_in: false,
+                    message: "已清除 QQ 音乐登录 Cookie".to_string(),
+                    ..Default::default()
+                };
+                if self.settings.playback_backend == PlaybackBackend::QQMusic {
+                    self.sidebar_playlists.clear();
+                }
+                self.set_banner("已清除 QQ 音乐登录状态".to_string(), false);
+            }
+            UiAction::SetQQQuality(q) => {
+                self.settings.qq_quality = q;
+                self.save_settings();
+                self.set_banner(format!("QQ 音乐音质偏好已设为：{}", q.label()), false);
+            }
+            UiAction::PickLocalFolder => {
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    if let Some(folder) = pick_local_folder_dialog() {
+                        let _ = tx.send(AsyncMsg::LocalFolderPicked(folder));
+                    }
+                });
+            }
+            UiAction::PickLyricsLibraryDir => {
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    if let Some(folder) = pick_local_folder_dialog() {
+                        let _ = tx.send(AsyncMsg::LyricsLibraryDirPicked(folder));
+                    }
+                });
+            }
+            UiAction::RemoveLyricsLibraryDir(dir) => {
+                let prev_len = self.settings.lyrics_library_dirs.len();
+                self.settings
+                    .lyrics_library_dirs
+                    .retain(|d| !d.eq_ignore_ascii_case(&dir));
+                if self.settings.lyrics_library_dirs.len() != prev_len {
+                    self.save_settings();
+                    lyrics::invalidate_local_lyrics_cache();
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    self.sync_local_library_watcher_and_lyrics_index();
+                    self.set_banner("已移除歌词库目录".to_string(), false);
+                }
+            }
+            UiAction::SetLocalMusicSubTab(tab) => {
+                if self.local_music_subtab != tab {
+                    self.local_music_subtab = tab;
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::PlayLocalMusicShuffled => {
+                let list = self.filtered_local_songs();
+                if !list.is_empty() {
+                    self.apply_shuffle_mode(true);
+                    let idx = if list.len() > 1 {
+                        random_start_index(list.len())
+                    } else {
+                        0
+                    };
+                    self.play_tracks_async_for_backend(
+                        list,
+                        idx,
+                        None,
+                        Some(PlaybackBackend::Local),
+                    );
+                }
+            }
+            UiAction::FocusLocalFilter => {
+                self.local_filter_focused = true;
+                self.search_focused = false;
+                self.token_box_focused = false;
+                self.nas_editor.focused_field = None;
+            }
+            UiAction::ClearLocalFilter => {
+                self.local_filter_query.clear();
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            }
+            UiAction::ToggleLocalSourcesChips => {
+                self.local_sources_panel_open = !self.local_sources_panel_open;
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            }
+            UiAction::RevealLocalTrackInExplorer(track_id) => {
+                self.context_menu = None;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let Some(path) = local_media::find_local_track_path(&track_id) else {
+                            return Err("未找到该本地曲目对应的磁盘文件".to_string());
+                        };
+                        let p_str = path.to_string_lossy().to_string();
+                        downloads::reveal_in_explorer(&p_str)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    if let Err(e) = res {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
+            }
+            UiAction::PickLocalAudioFiles => {
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    let paths = pick_local_audio_files_dialog();
+                    if !paths.is_empty() {
+                        let _ = tx.send(AsyncMsg::LocalAudioFilesPicked(paths));
+                    }
+                });
+            }
+            UiAction::ToggleNasEditor => {
+                self.nas_editor.open = !self.nas_editor.open;
+                if self.nas_editor.open {
+                    if self.nas_editor.kind == LocalSourceKind::LocalFolder {
+                        self.nas_editor.kind = LocalSourceKind::SmbShare;
+                    }
+                    self.nas_editor.focused_field = Some(0);
+                    self.nas_editor.test_result = None;
+                } else {
+                    self.nas_editor.focused_field = None;
+                }
+            }
+            UiAction::SetNasEditorKind(kind) => {
+                self.nas_editor.kind = kind;
+                self.nas_editor.test_result = None;
+            }
+            UiAction::FocusNasField(idx) => {
+                self.nas_editor.open = true;
+                self.nas_editor.focused_field = Some(idx.min(2));
+                self.search_focused = false;
+                self.token_box_focused = false;
+            }
+            UiAction::TestNasConnection => {
+                let path_or_url = self.nas_editor.path_or_url.trim().to_string();
+                if path_or_url.is_empty() {
+                    self.set_banner("请先输入网络源路径或服务器地址".to_string(), true);
+                    return;
+                }
+                let kind = self.nas_editor.kind;
+                let source = LocalNasSource {
+                    id: local_media::make_source_id(kind, &path_or_url),
+                    name: infer_nas_source_name(kind, &path_or_url),
+                    kind,
+                    path_or_url,
+                    username: self.nas_editor.username.trim().to_string(),
+                    password: self.nas_editor.password.clone(),
+                    enabled: true,
+                    recursive: true,
+                };
+                self.nas_editor.testing = true;
+                self.nas_editor.test_result = None;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner("正在测试网络源连接...".to_string(), false);
+                self.rt.spawn(async move {
+                    let (ok, message) = match local_media::test_source_connection(&source).await {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, err),
+                    };
+                    let _ = tx.send(AsyncMsg::LocalSourceTested { ok, message });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::SaveNasSource => {
+                let path_or_url = self.nas_editor.path_or_url.trim().to_string();
+                if path_or_url.is_empty() {
+                    self.set_banner("请先输入网络源路径或服务器地址".to_string(), true);
+                    return;
+                }
+                let kind = self.nas_editor.kind;
+                let id = local_media::make_source_id(kind, &path_or_url);
+                let new_src = LocalNasSource {
+                    id: id.clone(),
+                    name: infer_nas_source_name(kind, &path_or_url),
+                    kind,
+                    path_or_url,
+                    username: self.nas_editor.username.trim().to_string(),
+                    password: self.nas_editor.password.clone(),
+                    enabled: true,
+                    recursive: true,
+                };
+                if let Some(existing) = self.settings.local_sources.iter_mut().find(|s| s.id == id) {
+                    *existing = new_src;
+                } else {
+                    self.settings.local_sources.push(new_src);
+                }
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.nas_editor.open = false;
+                self.nas_editor.focused_field = None;
+                self.nas_editor.path_or_url.clear();
+                self.nas_editor.username.clear();
+                self.nas_editor.password.clear();
+                self.nas_editor.test_result = None;
+                self.set_banner("已保存网络源，正在扫描曲库...".to_string(), false);
+                self.sync_local_library_watcher_and_lyrics_index();
+                self.scan_local_library(true);
+            }
+            UiAction::RemoveLocalSource(id) => {
+                let prev_len = self.settings.local_sources.len();
+                self.settings.local_sources.retain(|s| s.id != id);
+                if self.settings.local_sources.len() != prev_len {
+                    sync_backend_runtime_globals(&self.settings);
+                    self.save_settings();
+                    self.clear_page_mem_cache();
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    if self.settings.local_sources.is_empty() {
+                        self.local_songs.clear();
+                        self.local_albums.clear();
+                        self.local_artists.clear();
+                        self.local_folders.clear();
+                        self.local_playlists.clear();
+                        self.local_home_summary.clear();
+                        if self.settings.playback_backend == PlaybackBackend::Local {
+                            self.home_shelves.clear();
+                            self.browse_shelves.clear();
+                            self.home_albums.clear();
+                            self.home_playlists.clear();
+                            self.home_songs.clear();
+                            self.lib_cards.clear();
+                            self.lib_songs.clear();
+                            self.sidebar_playlists.clear();
+                        }
+                    }
+                    self.sync_local_library_watcher_and_lyrics_index();
+                    self.set_banner("已移除音乐源".to_string(), false);
+                    if !self.settings.local_sources.is_empty() {
+                        self.scan_local_library(true);
+                    }
+                }
+            }
+            UiAction::RescanLocalLibrary => {
+                if self.settings.local_sources.is_empty() {
+                    self.set_banner("请先添加至少一个本地文件夹或 NAS 网络源".to_string(), true);
+                } else {
+                    self.clear_page_mem_cache();
+                    self.set_banner("正在重新扫描本地与 NAS 音乐库...".to_string(), false);
+                    self.sync_local_library_watcher_and_lyrics_index();
+                    self.scan_local_library(true);
+                }
+            }
+            UiAction::OpenSettingsForLocalNas => {
+                self.navigate_to(PageRoute::Settings);
+                self.settings_scroll_to_local_nas = true;
+                self.nas_editor.open = true;
+                if self.nas_editor.kind == LocalSourceKind::LocalFolder {
+                    self.nas_editor.kind = LocalSourceKind::SmbShare;
+                }
+                self.nas_editor.focused_field = Some(0);
+            }
+            UiAction::StartBiliQrLogin => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.set_banner("正在生成 B 站扫码登录二维码...".to_string(), false);
+                self.rt.spawn(async move {
+                    match bilibili_api::generate_qr_login().await {
+                        Ok(qr) => {
+                            let key = qr.unikey.clone();
+                            let _ = tx.send(AsyncMsg::BiliQrStarted(qr));
+                            Self::post_ui_wake(hwnd);
+                            for _ in 0..90 {
+                                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                                match bilibili_api::poll_qr_login(&key).await {
+                                    Ok(res) => {
+                                        let done = res.code == 0 || res.code == 86038;
+                                        let _ = tx.send(AsyncMsg::BiliQrPolled {
+                                            unikey: key.clone(),
+                                            code: res.code,
+                                            message: res.message,
+                                            cookie: res.cookie,
+                                        });
+                                        Self::post_ui_wake(hwnd);
+                                        if done {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                            Self::post_ui_wake(hwnd);
+                        }
+                    }
+                });
+            }
+            UiAction::CancelBiliQrLogin => {
+                self.bili_qr = None;
+            }
+            UiAction::PasteBiliCookie => {
+                if let Some(clip) = read_clipboard_unicode_text() {
+                    if !self.apply_pasted_bili_cookie(&clip) {
+                        self.set_banner(
+                            "剪贴板中未检测到包含 SESSDATA / DedeUserID 的 B 站 Cookie".to_string(),
+                            true,
+                        );
+                    }
+                } else {
+                    self.set_banner("剪贴板为空或无法读取".to_string(), true);
+                }
+            }
+            UiAction::VerifyBiliAccount => {
+                if self.settings.bili_cookie.trim().is_empty() {
+                    self.set_banner("请先扫码登录或粘贴 B 站 Cookie".to_string(), true);
+                } else {
+                    self.set_banner("正在验证 B 站账号状态...".to_string(), false);
+                    self.verify_bili_account_async(self.settings.bili_cookie.clone(), true);
+                }
+            }
+            UiAction::ClearBiliAuth => {
+                self.settings.bili_cookie.clear();
+                self.settings.bili_nickname.clear();
+                self.settings.bili_uid = 0;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.bili_qr = None;
+                self.bili_account = bilibili_api::BiliAccountInfo {
+                    logged_in: false,
+                    message: "已退出 B 站账号（当前使用游客模式）".to_string(),
+                    ..Default::default()
+                };
+                if self.settings.playback_backend == PlaybackBackend::Bilibili {
+                    self.sidebar_playlists.clear();
+                }
+                self.set_banner("已退出 B 站账号".to_string(), false);
+            }
+            UiAction::SetBiliQuality(q) => {
+                self.settings.bili_quality = q;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(format!("B 站音频音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetBiliCdnPref(pref) => {
+                self.settings.bili_cdn_pref = pref;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(format!("B 站音频 CDN 偏好已设为：{}", pref.label()), false);
+            }
+            UiAction::ToggleBiliPreferDolby => {
+                self.settings.bili_prefer_dolby = !self.settings.bili_prefer_dolby;
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.bili_prefer_dolby {
+                        "已开启优先杜比音轨（需系统安装杜比解码器）".to_string()
+                    } else {
+                        "已关闭优先杜比音轨（优先 FLAC / 192k AAC）".to_string()
+                    },
+                    false,
+                );
+            }
+            UiAction::ToggleBiliReportHistory => {
+                self.settings.bili_report_history = !self.settings.bili_report_history;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.bili_report_history {
+                        "已开启 B 站观看历史同步上报".to_string()
+                    } else {
+                        "已关闭 B 站观看历史同步上报".to_string()
+                    },
+                    false,
+                );
+            }
+            UiAction::ToggleHomeShelfExpand(shelf_id) => {
+                if !self.expanded_shelf_ids.remove(&shelf_id) {
+                    self.expanded_shelf_ids.insert(shelf_id);
+                }
+                self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
+            }
+            UiAction::OpenShelfMore(target) => match target {
+                ShelfMoreTarget::None => {}
+                ShelfMoreTarget::ExpandInline => {}
+                ShelfMoreTarget::OpenContainer { kind, id, title } => {
+                    self.navigate_to(PageRoute::ContainerDetail {
+                        kind,
+                        id,
+                        title_hint: title,
+                    });
+                }
+                ShelfMoreTarget::OpenRoute(tab) => {
+                    let route = match tab {
+                        LibraryTabKind::RecentHistory => PageRoute::LibRecent,
+                        LibraryTabKind::Playlists => PageRoute::LibPlaylists,
+                        LibraryTabKind::Albums => PageRoute::LibAlbums,
+                        LibraryTabKind::Artists => PageRoute::LibArtists,
+                        LibraryTabKind::Songs => PageRoute::LibSongs,
+                        LibraryTabKind::ForYou => PageRoute::LibForYou,
+                    };
+                    self.navigate_to(route);
+                }
+            },
+            UiAction::PlayShelfTrack {
+                from_browse,
+                section_index,
+                track_index,
+            } => {
+                let sec_opt = if from_browse {
+                    self.browse_sections.get(section_index)
+                } else {
+                    self.home_sections.get(section_index)
+                };
+                let tracks = sec_opt.map(resolve_section_tracks).unwrap_or_default();
+                if !tracks.is_empty() {
+                    let idx = track_index.min(tracks.len() - 1);
+                    self.play_tracklist_unified(tracks, idx, None);
+                }
+            }
+            UiAction::SetPlayHistoryTab(tab) => {
+                if self.active_history_tab != tab {
+                    self.active_history_tab = tab;
+                    self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::ClearLocalPlayHistory => {
+                let be = self.settings.playback_backend;
+                self.play_history_store.clear_backend(be);
+                self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
+                self.save_play_history_async();
+                self.set_banner("已清空当前音源的本地听歌记录".to_string(), false);
+            }
+            UiAction::PlayHistoryTrackList { tab, index } => {
+                let entries = match tab {
+                    PlayHistoryTab::RecentTracks => self.merged_recent_history_tracks(),
+                    PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week.clone(),
+                    PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time.clone(),
+                    PlayHistoryTab::RecentContainers => Vec::new(),
+                };
+                let list: Vec<AgentTrackInput> =
+                    entries.into_iter().map(|e| e.track).collect();
+                if !list.is_empty() {
+                    let idx = index.min(list.len() - 1);
+                    self.play_tracklist_unified(list, idx, None);
+                }
+            }
+            UiAction::OpenWebBilibili => {
+                open_external_browser("https://www.bilibili.com/");
+            }
+            UiAction::SetSleepTimer(mins_code) => {
+                self.set_sleep_timer(mins_code);
+            }
+            UiAction::SetStorefront(sf) => {
+                self.settings.storefront = sf;
+                self.settings.storefront_customized = true;
+                self.save_settings();
+                self.fetch_home_charts();
+            }
+            UiAction::SyncOfficialClientAccount => {
+                if self.wake_hwnd != 0 {
+                    let need_legacy = self.settings.user_token.is_empty();
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.set_banner("正在异步扫描原装 Apple Music 客户端账号...".to_string(), false);
+                    self.rt.spawn(async move {
+                        let (official, legacy_token, legacy_storefront) =
+                            tokio::task::spawn_blocking(move || {
+                                let off = am_api::detect_official_am_account();
+                                let (ltok, lsf) = if need_legacy {
+                                    let leg = am_api::import_legacy_amlight_credentials();
+                                    (leg.user_token, leg.storefront)
+                                } else {
+                                    (None, None)
+                                };
+                                (off, ltok, lsf)
+                            })
+                            .await
+                            .unwrap_or_default();
+                        let _ = tx.send(AsyncMsg::OfficialAccountDetected {
+                            official,
+                            legacy_token,
+                            legacy_storefront,
+                            show_banner: true,
+                        });
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else {
+                    self.official_account = am_api::detect_official_am_account();
+                    if let Some(ref off_sf) = self.official_account.storefront {
+                        self.settings.storefront = off_sf.clone();
+                        self.settings.storefront_customized = false;
+                    }
+                }
+            }
+            UiAction::CheckDrmHealth => {
+                self.refresh_drm_health_async(true);
+            }
+            UiAction::RunDrmRepair => {
+                if self.drm_repair_running {
+                    return;
+                }
+                self.drm_repair_running = true;
+                self.set_banner("正在请求管理员权限并执行 DRM 修复（自动备份）...".to_string(), false);
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let banner = match tokio::task::spawn_blocking(|| {
+                        let _ = am_agent::disconnect_agent();
+                        drm_fix::run_elevated_drm_repair_blocking()
+                    })
+                    .await
+                    {
+                        Ok(Ok(msg)) => Some((msg, false)),
+                        Ok(Err(e)) => Some((e, true)),
+                        Err(e) => Some((format!("修复任务异常: {e}"), true)),
+                    };
+                    let report = tokio::task::spawn_blocking(drm_fix::check_apple_music_drm_health)
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx.send(AsyncMsg::DrmDiagUpdated { report, banner });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::OpenDrmFixRepo => {
+                open_external_browser(drm_fix::DRM_FIX_REPO_URL);
+            }
+            UiAction::OpenSettingsToDiagnostics => {
+                self.settings_scroll_to_compat_diag = true;
+                if self.route == PageRoute::Settings {
+                    self.refresh_amp_compat_async(false);
+                    if self.recent_playback_mismatches.is_empty() {
+                        let existing = am_agent::recent_playback_mismatches();
+                        if !existing.is_empty() {
+                            self.recent_playback_mismatches = existing;
+                        }
+                    }
+                } else {
+                    self.navigate_to(PageRoute::Settings);
+                }
+            }
+            UiAction::VerifyAmpCommandTable => {
+                if self.amp_compat_checking {
+                    return;
+                }
+                self.amp_compat_checking = true;
+                self.set_banner(
+                    "正在检测 Apple Music 版本与命令表并写入日志...".to_string(),
+                    false,
+                );
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let connect_if_needed = am_agent::is_agent_connected();
+                    let res = tokio::task::spawn_blocking(move || {
+                        am_agent::inspect_and_log_command_table(connect_if_needed)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(report)) => {
+                            let banner = Some(Self::format_amp_compat_verify_banner(&report));
+                            let _ = tx.send(AsyncMsg::AmpCompatUpdated { report, banner });
+                        }
+                        Ok(Err(e)) => {
+                            let fallback =
+                                tokio::task::spawn_blocking(amp_compat::detect_and_resolve_offline)
+                                    .await
+                                    .unwrap_or_else(|_| amp_compat::detect_and_resolve_offline());
+                            let _ = tx.send(AsyncMsg::AmpCompatUpdated {
+                                report: fallback,
+                                banner: Some((format!("命令表检测失败：{e}"), true)),
+                            });
+                        }
+                        Err(e) => {
+                            let fallback = amp_compat::detect_and_resolve_offline();
+                            let _ = tx.send(AsyncMsg::AmpCompatUpdated {
+                                report: fallback,
+                                banner: Some((format!("命令表检测任务异常：{e}"), true)),
+                            });
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::OpenAppleMusicStore => {
+                open_external_browser(amp_compat::APPLE_MUSIC_MS_STORE_URI);
+                self.set_banner(
+                    "正在打开 Microsoft Store（Apple Music 页面）...".to_string(),
+                    false,
+                );
+            }
+            UiAction::ClearPlaybackMismatchErrors => {
+                self.playback_mismatch_unread_count = 0;
+                self.recent_playback_mismatches.clear();
+                am_agent::clear_playback_mismatches();
+                self.settled_home_baseline_valid = false;
+                self.set_banner(
+                    "已清除播放异常提示（历史诊断记录仍保留在日志文件中）".to_string(),
+                    false,
+                );
+            }
+            UiAction::FocusTokenBox => {
+                self.token_box_focused = true;
+                self.search_focused = false;
+            }
+            UiAction::PasteUserToken => {
+                if let Some(clip) = read_clipboard_unicode_text() {
+                    if !self.apply_pasted_user_token(&clip) {
+                        self.set_banner("剪贴板中未识别到有效 Token 内容".to_string(), true);
+                    }
+                } else {
+                    self.set_banner("剪贴板为空或无法读取".to_string(), true);
+                }
+            }
+            UiAction::OpenWebAppleMusic => {
+                let url = format!("https://music.apple.com/{}/browse", self.settings.storefront);
+                open_external_browser(&url);
+            }
+            UiAction::VerifyUserToken => {
+                let utok = non_empty_opt(&self.settings.user_token);
+                let sf = Some(self.settings.storefront.clone());
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    match am_api::verify_am_auth(utok, sf).await {
+                        Ok(res) => {
+                            let _ = tx.send(AsyncMsg::AuthVerified(res));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ClearUserToken => {
+                self.settings.user_token.clear();
+                self.settings.token_cleared_by_user = true;
+                web_am_player::set_seed_user_token("");
+                self.save_settings();
+                self.sidebar_playlists.clear();
+                self.playlist_cache = PlaylistDiskCache::default();
+                if let Some(p) = PlaylistDiskCache::cache_path() {
+                    if self.wake_hwnd != 0 {
+                        self.rt.spawn(async move {
+                            let _ = tokio::task::spawn_blocking(move || fs::remove_file(p)).await;
+                        });
+                    } else {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+                self.lib_cards.clear();
+                self.lib_songs.clear();
+                self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+                self.auth_result = None;
+                self.set_banner("已清除 Media-User-Token".to_string(), false);
+            }
+            UiAction::SetUseBuiltinService(v) => {
+                self.settings.use_builtin_service = v;
+                self.save_settings();
+            }
+            UiAction::DisconnectBuiltinService => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(am_agent::disconnect_agent).await;
+                    let st = tokio::task::spawn_blocking(am_agent::get_agent_status)
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx.send(AsyncMsg::AgentStatusUpdated(st));
+                    let _ = tx.send(AsyncMsg::BannerNotice("已停止并释放播放服务会话".to_string()));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::SetStreamingQuality { lossless, quality } => {
+                let mut next = self.audio_prefs.clone();
+                next.lossless_enabled = lossless;
+                next.streaming_audio_quality = quality;
+                next.download_audio_quality = quality;
+                self.save_audio_prefs_async(next);
+            }
+            UiAction::SetAtmosMode(m) => {
+                let mut next = self.audio_prefs.clone();
+                next.dolby_atmos_setting = m;
+                self.save_audio_prefs_async(next);
+            }
+            UiAction::ToggleSoundCheck => {
+                let mut next = self.audio_prefs.clone();
+                next.sound_check_enabled = !next.sound_check_enabled;
+                self.save_audio_prefs_async(next);
+            }
+            UiAction::ToggleCrossfade => {
+                let mut next = self.audio_prefs.clone();
+                next.crossfade_songs_enabled = !next.crossfade_songs_enabled;
+                self.save_audio_prefs_async(next);
+            }
+            UiAction::ToggleSmtcPublish => {
+                self.settings.smtc_publish_enabled = !self.settings.smtc_publish_enabled;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.sync_smtc_publisher(true);
+            }
+            UiAction::SelectOutputDevice(dev_id) => {
+                if audio_viz::is_follow_system_default_device_id(&dev_id) {
+                    self.execute_action(UiAction::SelectFollowSystemDefaultOutput);
+                    return;
+                }
+                self.settings.follow_system_default_output = false;
+                self.settings.preferred_output_device_id = dev_id.clone();
+                self.show_output_device_popover = false;
+                audio_viz::set_preferred_output_device_id(Some(dev_id.clone()));
+                native_player::notify_output_device_changed();
+                if self.wake_hwnd == 0 {
+                    return;
+                }
+                self.save_settings();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let bst = binaural_dsp::get_binaural_status();
+                        if bst.active && dev_id.trim() != bst.config.capture_bus_id {
+                            let mut cfg = bst.config;
+                            cfg.target_device_id = dev_id;
+                            let _ = binaural_dsp::apply_binaural_config(cfg)?;
+                            audio_viz::list_output_devices()
+                        } else {
+                            if bst.active {
+                                binaural_dsp::shutdown_binaural_cleanly();
+                            }
+                            audio_viz::set_output_device(&dev_id)
+                        }
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(devs)) => {
+                            let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                        _ => {}
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ToggleOutputDevicePopover => {
+                self.show_output_device_popover = !self.show_output_device_popover;
+                if self.show_output_device_popover {
+                    self.show_queue_popover = false;
+                    self.show_more_popover = false;
+                    self.context_menu = None;
+                    self.output_device_scroll_y = 0.0;
+                    self.output_device_scroll_target_y = 0.0;
+                    self.output_device_scroll_vel_y = 0.0;
+                    Self::trigger_open_spring(
+                        &mut self.output_device_popover_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                    let stale = self.devices.is_empty()
+                        || self
+                            .last_devices_refreshed_at
+                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
+                    if stale && self.wake_hwnd != 0 {
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.rt.spawn(async move {
+                            if let Ok(Ok(devs)) =
+                                tokio::task::spawn_blocking(audio_viz::list_output_devices).await
+                            {
+                                let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                                Self::post_ui_wake(hwnd);
+                            }
+                        });
+                    }
+                }
+            }
+            UiAction::CloseOutputDevicePopover => {
+                self.show_output_device_popover = false;
+            }
+            UiAction::SelectFollowSystemDefaultOutput => {
+                self.settings.follow_system_default_output = true;
+                self.settings.preferred_output_device_id.clear();
+                self.show_output_device_popover = false;
+                audio_viz::set_preferred_output_device_id(None);
+                native_player::notify_output_device_changed();
+                self.set_banner("音频输出已设为：跟随系统默认".to_string(), false);
+                if self.wake_hwnd == 0 {
+                    return;
+                }
+                self.save_settings();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(|| {
+                        let bst = binaural_dsp::get_binaural_status();
+                        if bst.active {
+                            binaural_dsp::shutdown_binaural_cleanly();
+                        }
+                        audio_viz::apply_follow_system_default_output()
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(devs)) => {
+                            let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx.send(AsyncMsg::BannerError(e));
+                        }
+                        _ => {}
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::SetCloseWindowAction(act) => {
+                self.settings.close_window_action = act;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    self.flush_pending_disk_writes_sync();
+                }
+            }
+            UiAction::ClosePromptToggleRemember => {
+                self.close_prompt_remember = !self.close_prompt_remember;
+            }
+            UiAction::ClosePromptChoose(choice) => {
+                self.close_prompt_open = false;
+                if self.close_prompt_remember {
+                    self.settings.close_window_action = choice;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                        self.flush_pending_disk_writes_sync();
+                    }
+                }
+                match choice {
+                    CloseWindowAction::MinimizeToTray => {
+                        Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_HIDE_WINDOW);
+                    }
+                    CloseWindowAction::Exit => {
+                        Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_FORCE_EXIT);
+                    }
+                    CloseWindowAction::Ask => {}
+                }
+            }
+            UiAction::ClosePromptCancel => {
+                self.close_prompt_open = false;
+            }
+            UiAction::StartNetEaseHeartbeatMode {
+                song_id,
+                playlist_id,
+            } => {
+                self.handle_action_start_netease_heartbeat(song_id, playlist_id);
+            }
+            UiAction::SetVizFpsCap(cap) => {
+                self.settings.viz_fps_cap = cap;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsFpsCap(cap) => {
+                self.settings.lyrics_fps_cap = cap;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetVizCustomFps(fps) => {
+                self.settings.viz_fps_cap = FpsCap::Custom;
+                self.settings.viz_custom_fps = fps.clamp(30, 360);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubVizCustomFps(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.viz_fps_cap = FpsCap::Custom;
+                self.settings.viz_custom_fps = ((30.0 + t * 330.0).round() as u32).clamp(30, 360);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsCustomFps(fps) => {
+                self.settings.lyrics_fps_cap = FpsCap::Custom;
+                self.settings.lyrics_custom_fps = fps.clamp(30, 360);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLyricsCustomFps(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.lyrics_fps_cap = FpsCap::Custom;
+                self.settings.lyrics_custom_fps = ((30.0 + t * 330.0).round() as u32).clamp(30, 360);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsLimitUnfocusedFps => {
+                self.settings.lyrics_limit_unfocused_fps = !self.settings.lyrics_limit_unfocused_fps;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetWindowCornerRadius(rad) => {
+                self.settings.window_corner_radius = rad.clamp(0.0, 28.0).round();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubWindowCornerRadius(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.window_corner_radius = (t * 28.0).round();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLiquidGlass => {
+                self.settings.liquid_glass_enabled = !self.settings.liquid_glass_enabled;
+                self.settings.liquid_glass_v2_migrated = true;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLiquidGlassStyle(style) => {
+                self.settings.liquid_glass_style = style;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLiquidGlassRefraction(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 1.8) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_refraction = v.clamp(0.0, 1.8);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLiquidGlassDispersion(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 2.0) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_dispersion = v.clamp(0.0, 2.0);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetCustomBgMode(mode) => {
+                self.settings.custom_bg_mode = mode;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetCustomBgColor(rgb) => {
+                self.settings.custom_bg_color = rgb;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgRed(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[0] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgGreen(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[1] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgBlue(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.custom_bg_color[2] = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.settings.custom_bg_mode = CustomBgMode::SolidColor;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgDim(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = ((t * 0.85) * 100.0).round() / 100.0;
+                self.settings.custom_bg_dim = v.clamp(0.0, 0.85);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgBlur(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (t * 24.0).round();
+                self.settings.custom_bg_blur = v.clamp(0.0, 24.0);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::PickCustomBgFile => {
+                if self.wake_hwnd != 0 {
+                    self.spawn_pick_custom_bg_dialog();
+                }
+            }
+            UiAction::ClearCustomBgFile => {
+                self.settings.custom_bg_path.clear();
+                if self.settings.custom_bg_mode == CustomBgMode::CustomMedia {
+                    self.settings.custom_bg_mode = CustomBgMode::Default;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.set_banner("已恢复默认背景".to_string(), false);
+            }
+            UiAction::TogglePageCache => {
+                self.settings.page_cache_enabled = !self.settings.page_cache_enabled;
+                if !self.settings.page_cache_enabled {
+                    self.clear_page_mem_cache();
+                } else {
+                    self.schedule_background_prewarm();
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ClearPageCache => {
+                self.clear_page_mem_cache();
+                self.set_banner("已清空页面缓存，下次访问将重新拉取最新数据".to_string(), false);
+            }
+            UiAction::NudgeLyricsOffset(delta) => {
+                self.handle_lyrics_action(LyricsHitAction::NudgeLyricsOffset(delta));
+            }
+            UiAction::ResetLyricsOffset => {
+                self.handle_lyrics_action(LyricsHitAction::ResetLyricsOffset);
+            }
+            UiAction::ToggleLyricsLeftEnlarged => {
+                self.settings.lyrics_left_enlarged = !self.settings.lyrics_left_enlarged;
+                self.lyrics_view.left_enlarged = self.settings.lyrics_left_enlarged;
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsCenterAxis => {
+                self.settings.lyrics_center_axis = !self.settings.lyrics_center_axis;
+                self.lyrics_view.center_axis = self.settings.lyrics_center_axis;
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsAutoHideTradZhTranslation => {
+                self.settings.lyrics_auto_hide_trad_zh_translation =
+                    !self.settings.lyrics_auto_hide_trad_zh_translation;
+                self.lyrics_view.auto_hide_trad_zh_translation =
+                    self.settings.lyrics_auto_hide_trad_zh_translation;
+                self.lyrics_view.translation_track_override = None;
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsFontScale(scale) => {
+                let snapped = (scale * 20.0).round() / 20.0;
+                self.settings.lyrics_font_style.lyrics_font_scale = snapped.clamp(
+                    d2d_renderer::LYRICS_FONT_SCALE_MIN,
+                    d2d_renderer::LYRICS_FONT_SCALE_MAX,
+                );
+                self.settings.lyrics_font_style = self.settings.lyrics_font_style.normalized();
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLyricsFontScale(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = d2d_renderer::LYRICS_FONT_SCALE_MIN
+                    + t * (d2d_renderer::LYRICS_FONT_SCALE_MAX
+                        - d2d_renderer::LYRICS_FONT_SCALE_MIN);
+                self.execute_action(UiAction::SetLyricsFontScale(raw));
+            }
+            UiAction::SetLyricsFontWeight(preset) => {
+                self.settings.lyrics_font_style.set_weight_preset(preset);
+                self.settings.lyrics_font_style = self.settings.lyrics_font_style.normalized();
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsFontItalic => {
+                self.settings.lyrics_font_style.lyrics_font_italic =
+                    !self.settings.lyrics_font_style.lyrics_font_italic;
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ImportLyricsCustomFont => {
+                if FILE_DIALOG_OPEN
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let picked = tokio::task::spawn_blocking(move || {
+                        let res = d2d_renderer::pick_custom_font_file(hwnd);
+                        restore_foreground_window_best_effort(hwnd);
+                        res
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                    let Some(src_path) = picked else {
+                        return;
+                    };
+                    let imported = tokio::task::spawn_blocking(move || {
+                        d2d_renderer::import_custom_font_file(&src_path)
+                    })
+                    .await
+                    .map_err(|e| format!("字体导入任务异常: {e}"))
+                    .and_then(|r| r);
+                    let _ = tx.send(AsyncMsg::LyricsCustomFontImported(imported));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ResetLyricsCustomFont => {
+                self.settings.lyrics_font_style.lyrics_custom_font_path.clear();
+                self.settings.lyrics_font_style.lyrics_custom_font_family.clear();
+                self.lyrics_view.invalidate_layout_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.set_banner("已恢复默认歌词字体".to_string(), false);
+            }
+            UiAction::CycleLyricsSourceFromMenu => {
+                self.handle_lyrics_action(LyricsHitAction::CycleLyricsSource);
+            }
+            UiAction::ToggleLyricsLatinByWord => {
+                self.settings.lyrics_latin_by_word = !self.settings.lyrics_latin_by_word;
+                self.lyrics_view.animator.latin_by_word = self.settings.lyrics_latin_by_word;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsNonEmphasisEffect(fx) => {
+                self.settings.lyrics_non_emphasis_effect = fx;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsAutoEmphasis => {
+                self.settings.lyrics_auto_emphasis = !self.settings.lyrics_auto_emphasis;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsLatinLongWordFloat => {
+                self.settings.lyrics_latin_long_word_float =
+                    !self.settings.lyrics_latin_long_word_float;
+                self.lyrics_view.latin_long_word_float =
+                    self.settings.lyrics_latin_long_word_float;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsLatinLetterSpacing(spacing) => {
+                if self.settings.lyrics_latin_letter_spacing != spacing {
+                    self.settings.lyrics_latin_letter_spacing = spacing;
+                    self.lyrics_view.latin_letter_spacing = spacing;
+                    self.lyrics_view.invalidate_layout_cache();
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::SetLyricsLiftDistance(dist) => {
+                if self.settings.lyrics_lift_distance != dist {
+                    self.settings.lyrics_lift_distance = dist;
+                    self.lyrics_view.lift_distance = dist;
+                    self.lyrics_view.animator.lift_distance_scale = dist.scale();
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::ToggleLyricsFrontierWave => {
+                self.settings.lyrics_frontier_wave = !self.settings.lyrics_frontier_wave;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsCjkWaveShear => {
+                self.settings.lyrics_cjk_wave_shear = !self.settings.lyrics_cjk_wave_shear;
+                self.lyrics_view.cjk_wave_shear = self.settings.lyrics_cjk_wave_shear;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsEndHoldGlow => {
+                self.settings.lyrics_end_hold_glow = !self.settings.lyrics_end_hold_glow;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsBlurDownsample => {
+                self.settings.lyrics_blur_downsample = !self.settings.lyrics_blur_downsample;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsCoverClarity(mode) => {
+                if self.settings.lyrics_cover_clarity != mode {
+                    self.settings.lyrics_cover_clarity = mode;
+                    self.save_settings();
+                    self.flush_pending_disk_writes_sync();
+                }
+            }
+            UiAction::TogglePerfPolicyExpanded => {
+                self.perf_policy_expanded = !self.perf_policy_expanded;
+            }
+            UiAction::SetPerfPolicyMode(mode) => {
+                self.settings.perf_policy.mode = mode;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfHighLoadGuard => {
+                self.settings.perf_policy.high_load_guard_enabled =
+                    !self.settings.perf_policy.high_load_guard_enabled;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetPerfDropWindowSec(sec) => {
+                self.settings.perf_policy.drop_window_sec =
+                    sec.clamp(DROP_WINDOW_MIN_SEC, DROP_WINDOW_MAX_SEC);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetPerfHwLoadThresholdPct(pct) => {
+                self.settings.perf_policy.hw_load_threshold_pct = pct.clamp(60, 90);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfWatchGpu => {
+                self.settings.perf_policy.watch_gpu = !self.settings.perf_policy.watch_gpu;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfWatchCpu => {
+                self.settings.perf_policy.watch_cpu = !self.settings.perf_policy.watch_cpu;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfWatchVram => {
+                self.settings.perf_policy.watch_vram = !self.settings.perf_policy.watch_vram;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfWatchRam => {
+                self.settings.perf_policy.watch_ram = !self.settings.perf_policy.watch_ram;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfDegradeDisableGlass => {
+                self.settings.perf_policy.degrade_disable_glass =
+                    !self.settings.perf_policy.degrade_disable_glass;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfDegradeLyricsBlurDownsample => {
+                self.settings.perf_policy.degrade_lyrics_blur_downsample =
+                    !self.settings.perf_policy.degrade_lyrics_blur_downsample;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfDegradeLimitHomeMotionSlots => {
+                self.settings.perf_policy.degrade_limit_home_motion_slots =
+                    !self.settings.perf_policy.degrade_limit_home_motion_slots;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfMemPressureGuard => {
+                self.settings.perf_policy.mem_pressure_guard_enabled =
+                    !self.settings.perf_policy.mem_pressure_guard_enabled;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetPerfMemPressureThresholdPct(pct) => {
+                self.settings.perf_policy.mem_pressure_threshold_pct =
+                    pct.clamp(MEM_PRESSURE_THRESHOLD_MIN_PCT, MEM_PRESSURE_THRESHOLD_MAX_PCT);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubPerfMemPressureThreshold(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = MEM_PRESSURE_THRESHOLD_MIN_PCT as f32;
+                let hi = MEM_PRESSURE_THRESHOLD_MAX_PCT as f32;
+                let pct = (lo + t * (hi - lo)).round() as u8;
+                self.settings.perf_policy.mem_pressure_threshold_pct =
+                    pct.clamp(MEM_PRESSURE_THRESHOLD_MIN_PCT, MEM_PRESSURE_THRESHOLD_MAX_PCT);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetPerfCpuAmpleCeilingPct(pct) => {
+                self.settings.perf_policy.cpu_ample_ceiling_pct =
+                    pct.clamp(CPU_AMPLE_CEILING_MIN_PCT, CPU_AMPLE_CEILING_MAX_PCT);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubPerfCpuAmpleCeiling(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = CPU_AMPLE_CEILING_MIN_PCT as f32;
+                let hi = CPU_AMPLE_CEILING_MAX_PCT as f32;
+                let pct = (lo + t * (hi - lo)).round() as u8;
+                self.settings.perf_policy.cpu_ample_ceiling_pct =
+                    pct.clamp(CPU_AMPLE_CEILING_MIN_PCT, CPU_AMPLE_CEILING_MAX_PCT);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfMemEnableAggressiveTrim => {
+                self.settings.perf_policy.mem_enable_aggressive_trim =
+                    !self.settings.perf_policy.mem_enable_aggressive_trim;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfMemDisableHomeMotion => {
+                self.settings.perf_policy.mem_disable_home_motion =
+                    !self.settings.perf_policy.mem_disable_home_motion;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePerfMemDisableLyricsMotion => {
+                self.settings.perf_policy.mem_disable_lyrics_motion =
+                    !self.settings.perf_policy.mem_disable_lyrics_motion;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleMotionArtwork => {
+                self.settings.motion_artwork_enabled = !self.settings.motion_artwork_enabled;
+                self.motion_art.set_global_enabled(
+                    self.effective_home_motion_enabled() || self.effective_lyrics_motion_enabled(),
+                );
+                if self.settings.motion_artwork_enabled
+                    && self.can_use_track_motion_artwork()
+                    && self.wake_hwnd != 0
+                {
+                    let cur_key = self.current_lyrics_key.clone();
+                    if !cur_key.is_empty()
+                        && !self.track_motion_urls.contains_key(&cur_key)
+                        && self.pending_motion_tracks.insert(cur_key.clone())
+                    {
+                        let sf = self.settings.storefront.clone();
+                        let aid = self
+                            .smtc
+                            .adam_id
+                            .as_deref()
+                            .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()))
+                            .map(|s| s.to_string());
+                        let tt = self.smtc.title.clone();
+                        let ar = self.smtc.artist.clone();
+                        let al = self.smtc.album.clone();
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.abort_pending_track_motion_probe();
+                        let probe_key = cur_key.clone();
+                        let handle = self.rt.spawn(async move {
+                            let vurl = am_api::fetch_track_motion_video_url(
+                                &sf,
+                                aid.as_deref(),
+                                &tt,
+                                &ar,
+                                &al,
+                            )
+                            .await;
+                            let _ = tx.send(AsyncMsg::TrackMotionVideoResolved {
+                                track_key: cur_key,
+                                video_url: vurl,
+                            });
+                            Self::post_ui_wake(hwnd);
+                        });
+                        self.track_motion_task_abort = Some((probe_key, handle.abort_handle()));
+                    }
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::CheckForUpdates => {
+                self.trigger_update_check_async(true);
+            }
+            UiAction::ToggleAutoCheckUpdates => {
+                self.settings.auto_check_updates = !self.settings.auto_check_updates;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleAutoDownloadSilentInstall => {
+                self.settings.auto_download_silent_install =
+                    !self.settings.auto_download_silent_install;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::OpenUpdateAvailableModal => {
+                if let Some(info) = self.latest_release_info.clone() {
+                    let staged = if self.wake_hwnd != 0 {
+                        updater::find_staged_installer_for_version(&info.version)
+                    } else {
+                        None
+                    };
+                    let notes_lines = format_release_notes_preview(&info.notes, 6);
+                    let status_text = if staged.is_some() {
+                        Some("已下载就绪，点击「自动更新」立即静默安装".to_string())
+                    } else {
+                        None
+                    };
+                    self.update_modal = Some(UpdateAvailableModalState {
+                        info,
+                        notes_lines,
+                        downloading: false,
+                        download_progress: if staged.is_some() { 1.0 } else { 0.0 },
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        staged_installer_path: staged,
+                        error_msg: None,
+                        status_text,
+                    });
+                }
+            }
+            UiAction::CloseUpdateModal => {
+                if self.update_modal.as_ref().is_some_and(|m| m.downloading) {
+                    self.cancel_update_download();
+                }
+                self.update_modal = None;
+            }
+            UiAction::StartAutoUpdateNow => {
+                let Some((already_downloading, info, staged_opt)) =
+                    self.update_modal.as_ref().map(|m| {
+                        (
+                            m.downloading,
+                            m.info.clone(),
+                            m.staged_installer_path.clone(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                if already_downloading {
+                    return;
+                }
+                let staged = staged_opt.or_else(|| {
+                    if self.wake_hwnd != 0 {
+                        updater::find_staged_installer_for_version(&info.version)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(staged_path) = staged {
+                    if let Some(ref mut m) = self.update_modal {
+                        m.staged_installer_path = Some(staged_path.clone());
+                        m.download_progress = 1.0;
+                        m.error_msg = None;
+                        m.status_text = Some("正在准备静默更新并重启...".to_string());
+                    }
+                    if self.wake_hwnd != 0 {
+                        match updater::launch_installer_silent_now(&staged_path, None, Some(&info))
+                        {
+                            Ok(()) => {
+                                self.flush_pending_disk_writes_sync();
+                                Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_FORCE_EXIT);
+                            }
+                            Err(e) => {
+                                if let Some(ref mut m) = self.update_modal {
+                                    m.error_msg = Some(e);
+                                    m.status_text = None;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(ref mut m) = self.update_modal {
+                    m.downloading = true;
+                    m.error_msg = None;
+                    m.status_text = Some("正在下载更新安装包...".to_string());
+                }
+                if self.wake_hwnd != 0 {
+                    self.start_update_download_async(info, true);
+                }
+            }
+            UiAction::SkipThisUpdateVersion => {
+                if let Some(modal) = self.update_modal.take() {
+                    if modal.downloading {
+                        self.cancel_update_download();
+                    }
+                    self.settings.skipped_update_version = modal.info.tag;
+                    self.save_settings();
+                }
+            }
+            UiAction::DisableAutoCheckUpdates => {
+                self.cancel_update_download();
+                self.update_modal = None;
+                self.settings.auto_check_updates = false;
+                self.save_settings();
+            }
+            UiAction::DismissWhatsNewModal => {
+                self.whats_new_modal = None;
+                self.settings.last_seen_version = APP_VERSION.to_string();
+                self.save_settings();
+            }
+            UiAction::OpenUrl(url) => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    open_external_browser(&url);
+                }
+            }
+            UiAction::ToggleLiveEqIconSpectrum => {
+                self.settings.live_eq_icon_spectrum = !self.settings.live_eq_icon_spectrum;
+                self.update_viz_subscription();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleAggressiveMemoryRelease => {
+                self.settings.aggressive_memory_release = !self.settings.aggressive_memory_release;
+                self.pending_heavy_mem_trim = self.settings.aggressive_memory_release;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsBlurMode => {
+                self.settings.lyrics_free_blur = !self.settings.lyrics_free_blur;
+                self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
+                self.save_settings();
+            }
+            UiAction::SetLyricsAuroraPipeline(pipeline) => {
+                if self.settings.lyrics_aurora_pipeline != pipeline {
+                    self.settings.lyrics_aurora_pipeline = pipeline;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::ToggleLyricsAuroraPipeline => {
+                self.settings.lyrics_aurora_pipeline =
+                    self.settings.lyrics_aurora_pipeline.toggle();
+                self.context_menu = None;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsImmersiveMode => {
+                self.settings.lyrics_immersive_mode = !self.settings.lyrics_immersive_mode;
+                self.lyrics_view.immersive_mode = self.settings.lyrics_immersive_mode;
+                self.last_mouse_move_at = Instant::now();
+                self.context_menu = None;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.set_banner(
+                    if self.settings.lyrics_immersive_mode {
+                        "已开启歌词沉浸模式（鼠标移近四角时自动显示控件）".to_string()
+                    } else {
+                        "已关闭歌词沉浸模式".to_string()
+                    },
+                    false,
+                );
+            }
+            UiAction::SetAppLanguage(lang) => {
+                self.settings.language = lang;
+                i18n::set_active_language(lang);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    if self.settings.playback_backend.is_apple_music() {
+                        // Invalidate cached localized Apple Music editorial shelves so next visit refetches in new locale
+                        self.home_shelves.clear();
+                        self.radio_shelves.clear();
+                    }
+                }
+                let lbl = if lang == AppLanguage::Auto {
+                    "跟随系统"
+                } else {
+                    lang.autonym()
+                };
+                self.set_banner(format!("界面语言已切换为：{lbl}"), false);
+            }
+            UiAction::OpenTrackContextMenu { track, anchor } => {
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                self.context_menu = Some(ContextMenuState {
+                    anchor,
+                    target: ContextMenuTarget::Track(track),
+                    show_playlist_submenu: false,
+                    show_artist_submenu: false,
+                    from_lyrics: false,
+                    scroll_y: 0.0,
+                    max_scroll_y: 0.0,
+                    menu_rect: RectF::default(),
+                });
+                Self::trigger_open_spring(
+                    &mut self.context_menu_open_spring,
+                    self.settings.reduce_motion,
+                );
+            }
+            UiAction::OpenDetailContextMenu { anchor } => {
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                let hybrid_tracks = self.detail_tracks_with_hybrid();
+                if let Some(ref det) = self.detail_data {
+                    self.context_menu = Some(ContextMenuState {
+                        anchor,
+                        target: ContextMenuTarget::Container {
+                            kind: det.kind.clone(),
+                            id: det.id.clone(),
+                            title: det.title.clone(),
+                            subtitle: det.subtitle.clone(),
+                            artwork_url: det.artwork_url.clone(),
+                            tracks: std::sync::Arc::from(hybrid_tracks.as_slice()),
+                        },
+                        show_playlist_submenu: false,
+                        show_artist_submenu: false,
+                        from_lyrics: false,
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                        menu_rect: RectF::default(),
+                    });
+                    Self::trigger_open_spring(
+                        &mut self.context_menu_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                }
+            }
+            UiAction::OpenPlaylistCardContextMenu { card, anchor } => {
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                let backend = Self::infer_backend_for_container_kind(
+                    &card.kind,
+                    self.settings.playback_backend,
+                );
+                self.context_menu = Some(ContextMenuState {
+                    anchor,
+                    target: ContextMenuTarget::PlaylistCard { backend, card },
+                    show_playlist_submenu: false,
+                    show_artist_submenu: false,
+                    from_lyrics: false,
+                    scroll_y: 0.0,
+                    max_scroll_y: 0.0,
+                    menu_rect: RectF::default(),
+                });
+                Self::trigger_open_spring(
+                    &mut self.context_menu_open_spring,
+                    self.settings.reduce_motion,
+                );
+            }
+            UiAction::ExportCurrentDetailJson => {
+                self.context_menu = None;
+                self.export_current_detail_json_async();
+            }
+            UiAction::ExportPlaylistCardJson { backend, card } => {
+                self.context_menu = None;
+                self.export_playlist_card_json_async(backend, card);
+            }
+            UiAction::CloseContextMenu => {
+                self.context_menu = None;
+            }
+            UiAction::ToggleContextPlaylistSubmenu => {
+                if let Some(ref mut cm) = self.context_menu {
+                    cm.show_playlist_submenu = !cm.show_playlist_submenu;
+                    if cm.show_playlist_submenu {
+                        cm.show_artist_submenu = false;
+                        cm.scroll_y = 0.0;
+                    }
+                }
+            }
+            UiAction::ToggleContextArtistSubmenu => {
+                if let Some(ref mut cm) = self.context_menu {
+                    cm.show_artist_submenu = !cm.show_artist_submenu;
+                    if cm.show_artist_submenu {
+                        cm.show_playlist_submenu = false;
+                        cm.scroll_y = 0.0;
+                    }
+                }
+            }
+            UiAction::PlayNextTrack(track) => {
+                self.context_menu = None;
+                self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+                let tname = track.name.clone();
+                let track_be = track_playback_backend(&track, self.settings.playback_backend);
+                let playing_be = self.effective_playing_backend();
+                if self.smtc.title.is_empty() {
+                    self.play_tracks_async(vec![track], 0);
+                } else if !self.hybrid_queue_active
+                    && playing_be == PlaybackBackend::AppleMusicNative
+                    && track_be == PlaybackBackend::AppleMusicNative
+                    && self.settings.use_builtin_service
+                {
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            am_agent::queue_next_track(track)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(st)) => {
+                                let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                                let _ = tx.send(AsyncMsg::BannerNotice(format!(
+                                    "已将「{tname}」加入下一首播放"
+                                )));
+                            }
+                            Ok(Err(e)) => {
+                                let _ = tx.send(AsyncMsg::BannerError(e));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                            }
+                        }
+                        Self::post_ui_wake(hwnd);
+                    });
+                } else if !self.hybrid_queue_active
+                    && playing_be == track_be
+                    && track_be.uses_native_stream_player()
+                {
+                    if !native_player::insert_next_in_queue(track.clone()) {
+                        self.play_tracks_async(vec![track], 0);
+                    } else {
+                        self.set_banner(format!("已将「{tname}」加入下一首播放"), false);
+                    }
+                } else {
+                    self.play_next_queue.push_front(track);
+                    self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
+                    self.set_banner(format!("已将「{tname}」加入下一首播放"), false);
+                }
+            }
+            UiAction::AddTrackToPlaylist {
+                playlist_id,
+                playlist_name,
+                track,
+            } => {
+                self.handle_action_add_track_to_playlist(playlist_id, playlist_name, track);
+            }
+            UiAction::GoToArtistByName(artist_name) => {
+                self.context_menu = None;
+                self.show_more_popover = false;
+                let parsed = backends::split_artist_names(&artist_name, None);
+                if parsed.len() >= 2 {
+                    self.artist_picker_modal = Some(ArtistPickerModal {
+                        artists: parsed,
+                        source_title: String::new(),
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                    });
+                } else if let Some(single) = parsed.into_iter().next() {
+                    self.navigate_to_artist_exact(single);
+                } else {
+                    self.navigate_to_artist_exact(artist_name);
+                }
+            }
+            UiAction::GoToArtistExact(artist_name) => {
+                self.navigate_to_artist_exact(artist_name);
+            }
+            UiAction::OpenArtistPicker {
+                artists,
+                source_title,
+            } => {
+                self.context_menu = None;
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                self.show_output_device_popover = false;
+                if artists.len() == 1 {
+                    self.navigate_to_artist_exact(artists[0].clone());
+                } else if artists.len() >= 2 {
+                    self.artist_picker_modal = Some(ArtistPickerModal {
+                        artists,
+                        source_title,
+                        scroll_y: 0.0,
+                        max_scroll_y: 0.0,
+                    });
+                }
+            }
+            UiAction::CloseArtistPicker => {
+                self.artist_picker_modal = None;
+            }
+            UiAction::GoToAlbumByName {
+                album_name,
+                artist_name,
+            } => {
+                self.handle_action_go_to_album_by_name(album_name, artist_name);
+            }
+            UiAction::OpenPlaylistTransferModal => {
+                self.context_menu = None;
+                self.show_more_popover = false;
+                let hybrid_tracks = self.detail_tracks_with_hybrid();
+                let snap = self
+                    .detail_data
+                    .as_ref()
+                    .map(|det| (det.title.clone(), det.kind.clone(), hybrid_tracks));
+                if let Some((source_title, source_kind, source_tracks)) = snap {
+                    if source_tracks.is_empty() {
+                        self.set_banner("当前歌单/专辑没有可复制的歌曲".to_string(), true);
+                        return;
+                    }
+                    let default_target = if self.settings.playback_backend.is_apple_music() {
+                        PlaybackBackend::NetEase
+                    } else {
+                        PlaybackBackend::AppleMusicNative
+                    };
+                    let total = source_tracks.len();
+                    self.cancel_playlist_transfer();
+                    self.transfer_modal = Some(PlaylistTransferState {
+                        source_title,
+                        source_kind,
+                        source_tracks,
+                        target_backend: default_target,
+                        fallback_download_to_am_library: self.settings.transfer_fallback_am_upload,
+                        running: false,
+                        done: false,
+                        completed: 0,
+                        matched: 0,
+                        fallback_imported: 0,
+                        fallback_failed: 0,
+                        total,
+                        current_track_name: String::new(),
+                        result_msg: None,
+                        error_msg: None,
+                        created_playlist_id: None,
+                        matched_tracks: Vec::new(),
+                    });
+                }
+            }
+            UiAction::ClosePlaylistTransferModal => {
+                self.cancel_playlist_transfer();
+                self.transfer_modal = None;
+            }
+            UiAction::SelectTransferTarget(be) => {
+                if let Some(ref mut tm) = self.transfer_modal {
+                    if !tm.running {
+                        tm.target_backend = be;
+                        tm.done = false;
+                        tm.completed = 0;
+                        tm.fallback_imported = 0;
+                        tm.fallback_failed = 0;
+                        tm.result_msg = None;
+                        tm.error_msg = None;
+                    }
+                }
+            }
+            UiAction::ToggleTransferFallbackUpload => {
+                if let Some(ref mut tm) = self.transfer_modal {
+                    if !tm.running {
+                        tm.fallback_download_to_am_library = !tm.fallback_download_to_am_library;
+                        self.settings.transfer_fallback_am_upload =
+                            tm.fallback_download_to_am_library;
+                        if self.wake_hwnd != 0 {
+                            self.save_settings();
+                        }
+                    }
+                }
+            }
+            UiAction::OpenAmAutoAddFolder => {
+                let hint = self.audio_prefs.library_location_url.clone();
+                self.rt.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let dir = am_import::resolve_am_auto_add_dir(hint.as_deref());
+                        let _ = fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    })
+                    .await;
+                });
+            }
+            UiAction::UploadLocalFilesToAmLibrary => {
+                if self.local_am_upload_running {
+                    self.set_banner("正在转换并上传本地音频，请稍候...".to_string(), false);
+                    return;
+                }
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    let paths = pick_am_upload_audio_files_dialog();
+                    if !paths.is_empty() {
+                        let _ = tx.send(AsyncMsg::AmUploadAudioFilesPicked {
+                            target_playlist_id: None,
+                            paths,
+                        });
+                    }
+                });
+            }
+            UiAction::SyncStagedFilesToAppleMusic => {
+                self.sync_am_library_and_verify_async(None);
+            }
+            UiAction::SyncAmLibraryAndVerify { playlist_id } => {
+                self.sync_am_library_and_verify_async(playlist_id);
+            }
+            UiAction::CancelAmLibrarySync => {
+                self.cancel_am_library_sync(true);
+            }
+            UiAction::RetrySyncSinglePendingTrack(entry_id) => {
+                self.context_menu = None;
+                self.sync_am_library_and_verify_async_scoped(None, Some(entry_id));
+            }
+            UiAction::RemovePendingTrackFromPlaylist {
+                entry_id,
+                playlist_id,
+            } => {
+                self.context_menu = None;
+                if am_import::remove_pending_entry_from_playlist(
+                    &mut self.am_pending_sync,
+                    &entry_id,
+                    &playlist_id,
+                ) {
+                    sync_am_pending_runtime_paths(&self.am_pending_sync);
+                    self.save_pending_sync_if_live();
+                    self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                    self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+                    self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                    self.set_banner("已将该曲目移出当前虚拟/混合歌单".to_string(), false);
+                }
+            }
+            UiAction::DeletePendingSyncEntry(entry_id) => {
+                self.context_menu = None;
+                if am_import::delete_pending_entry(&mut self.am_pending_sync, &entry_id) {
+                    sync_am_pending_runtime_paths(&self.am_pending_sync);
+                    self.save_pending_sync_if_live();
+                    self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                    self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+                    self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                    self.refresh_am_auto_add_pending_count_async();
+                    self.set_banner("已移除待上传曲目并清理暂存文件".to_string(), false);
+                }
+            }
+            UiAction::DeleteVirtualPlaylist(playlist_id) => {
+                self.context_menu = None;
+                if am_import::delete_virtual_playlist(
+                    &mut self.am_virtual_playlists,
+                    &mut self.am_pending_sync,
+                    &playlist_id,
+                ) {
+                    self.save_virtual_playlists_if_live();
+                    self.save_pending_sync_if_live();
+                    self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                    self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                    if matches!(&self.route, PageRoute::ContainerDetail { id, .. } if id == &playlist_id) {
+                        self.navigate_to(PageRoute::LibPlaylists);
+                    }
+                    self.set_banner("已删除本地虚拟歌单".to_string(), false);
+                }
+            }
+            UiAction::ImportTrackToAmLibrary {
+                track,
+                target_playlist,
+            } => {
+                self.context_menu = None;
+                self.import_track_to_am_library_async(track, target_playlist);
+            }
+            UiAction::StartPlaylistTransfer => {
+                self.handle_action_start_playlist_transfer();
+            }
+            UiAction::PlayTransferMatchedTracks => {
+                self.cancel_playlist_transfer();
+                if let Some(tm) = self.transfer_modal.take() {
+                    if !tm.matched_tracks.is_empty() {
+                        if self.settings.playback_backend != tm.target_backend {
+                            self.switch_playback_backend(tm.target_backend);
+                        }
+                        self.play_tracks_async(tm.matched_tracks, 0);
+                    }
+                }
+            }
+            UiAction::OpenListenTogetherModal => {
+                self.context_menu = None;
+                self.show_more_popover = false;
+                self.show_queue_popover = false;
+                self.listen_together.modal_open = true;
+                self.listen_together.modal_scroll_y = 0.0;
+                self.listen_together.modal_scroll_target_y = 0.0;
+                self.listen_together.modal_scroll_vel_y = 0.0;
+                Self::trigger_open_spring(
+                    &mut self.lt_modal_open_spring,
+                    self.settings.reduce_motion,
+                );
+                if self.netease_account.logged_in && !self.settings.netease_cookie.is_empty() {
+                    self.execute_action(UiAction::LtFetchInboxInvites);
+                    if self.listen_together.mutual_friends.is_empty() {
+                        self.execute_action(UiAction::LtFetchMutualFriends);
+                    }
+                    self.execute_action(UiAction::LtRefreshStatus);
+                }
+            }
+            UiAction::CloseListenTogetherModal => {
+                self.listen_together.modal_open = false;
+            }
+            UiAction::LtCreateRoom => {
+                if self.settings.netease_cookie.trim().is_empty() {
+                    self.set_banner("请先在「设置 -> 网易云音乐」登录账号后再开启一起听".to_string(), true);
+                    return;
+                }
+                self.listen_together.busy = true;
+                self.listen_together.status_text = "正在创建一起听房间...".to_string();
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::create_room(&cookie).await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherCreated(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtJoinFromClipboard => {
+                let Some(clip) = read_clipboard_unicode_text() else {
+                    self.set_banner("剪贴板为空，请先复制好友发来的网易云「一起听」邀请口令或链接".to_string(), true);
+                    return;
+                };
+                if !self.join_listen_together_from_text(&clip) {
+                    self.set_banner(
+                        "未在剪贴板中识别到一起听邀请口令或房间号（支持 https://163cn.tv/...、完整分享链接或 房间号:邀请者ID）".to_string(),
+                        true,
+                    );
+                }
+            }
+            UiAction::LtJoinInvite {
+                room_id,
+                inviter_id,
+            } => {
+                if self.settings.netease_cookie.trim().is_empty() {
+                    self.set_banner("请先在「设置 -> 网易云音乐」登录账号后再加入房间".to_string(), true);
+                    return;
+                }
+                self.listen_together.busy = true;
+                self.listen_together.status_text = format!("正在加入房间 {room_id}...");
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = async {
+                        let st = listen_together::accept_invitation(&room_id, inviter_id, &cookie).await?;
+                        let tracks = listen_together::fetch_room_playlist(&st.room_id, &cookie)
+                            .await
+                            .unwrap_or_default();
+                        Ok::<_, String>((st, tracks))
+                    }
+                    .await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherJoined(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtRefreshStatus => {
+                if self.settings.netease_cookie.trim().is_empty() {
+                    return;
+                }
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::fetch_status(&cookie).await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherStatusPolled(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtForceResync => {
+                if self.settings.netease_cookie.trim().is_empty() {
+                    return;
+                }
+                if !self.listen_together.in_room || self.listen_together.room_id.is_empty() {
+                    self.execute_action(UiAction::LtRefreshStatus);
+                    return;
+                }
+                self.listen_together.busy = true;
+                self.listen_together.status_text = "正在与对方校准播放进度...".to_string();
+                let room_id = self.listen_together.room_id.clone();
+                let cookie = self.settings.netease_cookie.clone();
+                let snap = native_player::get_playback_state();
+                let sid = snap.adam_id.unwrap_or_else(|| "0".to_string());
+                let play_st = if snap.status == "Playing" { "PLAY" } else { "PAUSE" };
+                let prog_ms = (snap.position_sec.max(0.0) * 1000.0).round() as i64;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::poll_room_sync(
+                        &room_id,
+                        &sid,
+                        play_st,
+                        prog_ms,
+                        true,
+                        true,
+                        &cookie,
+                    )
+                    .await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherStatusPolled(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtFetchInboxInvites => {
+                if self.settings.netease_cookie.trim().is_empty() {
+                    return;
+                }
+                self.listen_together.busy = true;
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::fetch_inbox_invites(&cookie).await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherInvitesLoaded(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtFetchMutualFriends => {
+                if self.settings.netease_cookie.trim().is_empty() || self.settings.netease_uid == 0 {
+                    return;
+                }
+                let uid = self.settings.netease_uid;
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::fetch_mutual_friends(uid, &cookie).await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherMutualFriendsLoaded(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtInviteFriend {
+                friend_uid,
+                friend_name,
+            } => {
+                if self.settings.netease_cookie.trim().is_empty() {
+                    self.set_banner("请先在「设置 -> 网易云音乐」登录账号后再邀请好友".to_string(), true);
+                    return;
+                }
+                self.listen_together.busy = true;
+                self.listen_together.status_text = format!("正在邀请「{friend_name}」一起听...");
+                let in_room = self.listen_together.in_room && !self.listen_together.room_id.is_empty();
+                let existing_room_id = self.listen_together.room_id.clone();
+                let my_uid = self.listen_together.creator_id.max(self.settings.netease_uid);
+                let cur_sid = self.smtc.adam_id.clone();
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = if in_room {
+                        listen_together::send_room_invite_to_friend(
+                            friend_uid,
+                            &existing_room_id,
+                            my_uid,
+                            cur_sid.as_deref(),
+                            &cookie,
+                        )
+                        .await
+                        .map(|_| None)
+                    } else {
+                        async {
+                            let st = listen_together::create_room(&cookie).await?;
+                            let inviter = if st.creator_id != 0 {
+                                st.creator_id
+                            } else {
+                                my_uid
+                            };
+                            listen_together::send_room_invite_to_friend(
+                                friend_uid,
+                                &st.room_id,
+                                inviter,
+                                cur_sid.as_deref(),
+                                &cookie,
+                            )
+                            .await?;
+                            Ok::<_, String>(Some(st))
+                        }
+                        .await
+                    };
+                    let _ = tx.send(AsyncMsg::ListenTogetherFriendInvited {
+                        friend_uid,
+                        friend_name,
+                        res,
+                    });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtSetModalTab(tab) => {
+                self.listen_together.modal_tab = tab;
+                self.listen_together.modal_scroll_y = 0.0;
+                self.listen_together.modal_scroll_target_y = 0.0;
+                self.listen_together.modal_scroll_vel_y = 0.0;
+                if tab == 1 && self.listen_together.inbox_invites.is_empty() {
+                    self.execute_action(UiAction::LtFetchInboxInvites);
+                } else if tab == 0 && self.listen_together.mutual_friends.is_empty() {
+                    self.execute_action(UiAction::LtFetchMutualFriends);
+                }
+            }
+            UiAction::LtCopyShareUrl => {
+                if !self.listen_together.room_id.is_empty() {
+                    let url = listen_together::build_share_url(
+                        &self.listen_together.room_id,
+                        self.listen_together.creator_id.max(self.settings.netease_uid),
+                        self.smtc.adam_id.as_deref(),
+                    );
+                    self.listen_together.share_url = url.clone();
+                    if write_clipboard_unicode_text(&url) {
+                        self.set_banner("已复制一起听邀请链接，发给好友用网易云打开即可加入".to_string(), false);
+                    } else {
+                        self.set_banner("复制失败，请重试".to_string(), true);
+                    }
+                }
+            }
+            UiAction::LtSyncRoomPlaylist => {
+                if !self.listen_together.in_room || self.settings.netease_cookie.trim().is_empty() {
+                    return;
+                }
+                self.listen_together.busy = true;
+                let room_id = self.listen_together.room_id.clone();
+                let cookie = self.settings.netease_cookie.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::fetch_room_playlist(&room_id, &cookie).await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherPlaylistLoaded(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::LtPlayRoomTrack(idx) => {
+                let tracks = self.listen_together.room_tracks.clone();
+                if idx < tracks.len() {
+                    self.play_tracks_async(tracks, idx);
+                }
+            }
+            UiAction::LtEndOrLeaveRoom => {
+                let room_id = self.listen_together.room_id.clone();
+                let cookie = self.settings.netease_cookie.clone();
+                self.stop_listen_together_poller();
+                if room_id.is_empty() || cookie.trim().is_empty() {
+                    self.listen_together.in_room = false;
+                    self.listen_together.room_id.clear();
+                    self.listen_together.users.clear();
+                    self.listen_together.room_tracks.clear();
+                    return;
+                }
+                self.listen_together.busy = true;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = listen_together::end_room(&room_id, &cookie).await;
+                    let _ = tx.send(AsyncMsg::ListenTogetherEnded(res));
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ImportLocalLyricsFromMenu => {
+                self.context_menu = None;
+                self.spawn_pick_local_lyrics_dialog();
+            }
+            UiAction::RematchLocalTrackCover(tr) => {
+                self.context_menu = None;
+                self.enriched_adam_ids.remove(&format!("local_cover:{}", tr.id));
+                self.local_viewport_cover_enqueued.remove(&tr.id);
+                let title = tr.name.clone();
+                if self.wake_hwnd == 0 {
+                    local_media::clear_cover_cache_for_track(
+                        &tr.name,
+                        &tr.artist_name,
+                        &tr.album_name,
+                        Some(&tr.id),
+                    );
+                    self.set_banner(format!("已清除「{title}」的封面缓存"), false);
+                } else {
+                    self.set_banner(format!("正在为「{title}」重新匹配封面..."), false);
+                    let tid = tr.id.clone();
+                    let tt = tr.name.clone();
+                    let ar = tr.artist_name.clone();
+                    let al = tr.album_name.clone();
+                    let dur = tr.duration_sec;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let url = local_media::force_rematch_online_cover_for_local_track(
+                            &tid, &tt, &ar, &al, dur,
+                        )
+                        .await;
+                        let _ = tx.send(AsyncMsg::LocalTrackCoverRematched {
+                            track_id: tid,
+                            artwork_url: url,
+                            title: tt,
+                        });
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+            UiAction::RematchAllLocalCovers => {
+                self.context_menu = None;
+                self.local_viewport_cover_pending.clear();
+                self.local_viewport_cover_enqueued.clear();
+                self.local_viewport_cover_inflight = false;
+                let missing: Vec<AgentTrackInput> = self
+                    .local_songs
+                    .iter()
+                    .filter(|t| t.artwork_url.is_none())
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    self.set_banner("所有本地歌曲均已有封面".to_string(), false);
+                } else if self.wake_hwnd == 0 {
+                    local_media::clear_negative_cover_cache();
+                    self.set_banner("已清除本地封面未命中缓存".to_string(), false);
+                } else {
+                    self.set_banner(
+                        format!("正在为 {} 首缺失封面的本地歌曲重新匹配封面...", missing.len()),
+                        false,
+                    );
+                    let tx = self.tx.clone();
+                    let tx_done = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        local_media::clear_negative_cover_cache();
+                        let total = local_media::match_online_covers_for_tracks_streaming(
+                            &missing,
+                            160,
+                            move |batch| {
+                                if !batch.is_empty() {
+                                    let _ = tx.send(AsyncMsg::LocalCoversMatched(batch));
+                                    Self::post_ui_wake(hwnd);
+                                }
+                            },
+                        )
+                        .await;
+                        let _ = tx_done.send(AsyncMsg::LocalCoversBatchRematchFinished {
+                            matched_count: total.len(),
+                        });
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+            UiAction::RematchCurrentLyrics => {
+                self.context_menu = None;
+                if self.smtc.title.trim().is_empty() {
+                    self.set_banner("当前未在播放歌曲".to_string(), true);
+                } else {
+                    lyrics::invalidate_lyrics_cache_for_track(
+                        self.smtc.adam_id.as_deref(),
+                        &self.smtc.title,
+                        &self.smtc.artist,
+                    );
+                    self.lyrics_view.sync_offset_sec = 0.0;
+                    self.attach_current_lyrics(None);
+                    self.lyrics_view.invalidate_layout_cache();
+                    let key = lyrics::make_lyrics_cache_key(
+                        self.smtc.adam_id.as_deref(),
+                        &self.smtc.title,
+                        &self.smtc.artist,
+                    );
+                    self.current_lyrics_key = key.clone();
+                    self.dispatch_lyrics_fetch(
+                        key,
+                        self.smtc.adam_id.clone(),
+                        self.smtc.title.clone(),
+                        self.smtc.artist.clone(),
+                        self.smtc.album.clone(),
+                        self.smtc.duration_sec,
+                        true,
+                    );
+                    self.set_banner("正在重新匹配当前歌曲歌词...".to_string(), false);
+                }
+            }
+            UiAction::RematchLocalTrackLyrics(tr) => {
+                self.context_menu = None;
+                lyrics::invalidate_lyrics_cache_for_track(Some(&tr.id), &tr.name, &tr.artist_name);
+                let is_playing_this = self
+                    .smtc
+                    .adam_id
+                    .as_deref()
+                    .is_some_and(|aid| aid == tr.id);
+                if is_playing_this {
+                    self.lyrics_view.sync_offset_sec = 0.0;
+                    self.attach_current_lyrics(None);
+                    self.lyrics_view.invalidate_layout_cache();
+                    let key = lyrics::make_lyrics_cache_key(
+                        Some(&tr.id),
+                        &tr.name,
+                        &tr.artist_name,
+                    );
+                    self.current_lyrics_key = key.clone();
+                    self.dispatch_lyrics_fetch(
+                        key,
+                        Some(tr.id.clone()),
+                        tr.name.clone(),
+                        tr.artist_name.clone(),
+                        tr.album_name.clone(),
+                        if self.smtc.duration_sec > 1.0 {
+                            self.smtc.duration_sec
+                        } else {
+                            tr.duration_sec
+                        },
+                        true,
+                    );
+                    self.set_banner(format!("正在重新匹配「{}」的歌词...", tr.name), false);
+                } else {
+                    self.set_banner(
+                        format!("已清除「{}」的歌词缓存，播放时将重新匹配", tr.name),
+                        false,
+                    );
+                }
+            }
+            UiAction::ToggleReduceMotion => {
+                self.settings.reduce_motion = !self.settings.reduce_motion;
+                self.save_settings();
+            }
+            UiAction::ToggleReduceTransparency => {
+                self.settings.reduce_transparency = !self.settings.reduce_transparency;
+                self.save_settings();
+            }
+            UiAction::ToggleAdvancedSpatialDisclosure => {
+                self.show_advanced_spatial = !self.show_advanced_spatial;
+            }
+            UiAction::ToggleBinauralEnabled => {
+                let target_on = !self.binaural.active;
+                let def_id = self
+                    .devices
+                    .iter()
+                    .find(|d| d.is_default)
+                    .map(|d| d.id.clone())
+                    .unwrap_or_default();
+                let mut cfg = if self.binaural.config.preset.is_empty() {
+                    BinauralConfig::from_preset("apple_spatial", target_on, def_id, String::new())
+                } else {
+                    self.binaural.config.clone()
+                };
+                cfg.enabled = target_on;
+                if cfg.target_device_id.is_empty() {
+                    cfg.target_device_id = self
+                        .devices
+                        .iter()
+                        .find(|d| d.is_default)
+                        .map(|d| d.id.clone())
+                        .unwrap_or_default();
+                }
+                self.apply_binaural_async(cfg);
+            }
+            UiAction::ToggleBinauralBypass => {
+                let mut cfg = self.binaural.config.clone();
+                cfg.bypass = !cfg.bypass;
+                self.apply_binaural_async(cfg);
+            }
+            UiAction::SetBinauralPreset(preset) => {
+                let next = BinauralConfig::from_preset(
+                    &preset,
+                    self.binaural.active,
+                    self.binaural.config.target_device_id.clone(),
+                    self.binaural.config.capture_bus_id.clone(),
+                );
+                self.apply_binaural_async(next);
+            }
+            UiAction::AdjustBinauralWidth(w) => {
+                let mut cfg = self.binaural.config.clone();
+                cfg.spatial_width = w.clamp(0.6, 1.6);
+                self.apply_binaural_async(cfg);
+            }
+            UiAction::AdjustBinauralRoom(rm) => {
+                let mut cfg = self.binaural.config.clone();
+                cfg.room_ambience = rm.clamp(0.0, 0.8);
+                self.apply_binaural_async(cfg);
+            }
+            UiAction::DismissBanner => {
+                self.banner_text = None;
+            }
+        }
+    }
+}
