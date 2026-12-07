@@ -32,29 +32,13 @@ const QQ_TOPLIST_MAX_TRACKS: usize = 300;
 /// Safe upper cap on albums hydrated for an artist discography page.
 const QQ_ARTIST_MAX_ALBUMS: usize = 120;
 
-static QQ_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .pool_max_idle_per_host(16)
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .expect("qq music http client")
-});
+static QQ_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::browser_api().clone());
 
 /// Dedicated no-redirect HTTP client for QQ / WeChat QR login so every redirect host is validated
 /// against official Tencent auth domains and every `Set-Cookie` header is captured cleanly.
-static QQ_QR_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .expect("qq music qr http client")
-});
+static QQ_QR_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::browser_no_redirect().clone());
 
 /// Per-process pseudo-random 10-digit numeric GUID used by `musicu.fcg` stream & search requests.
 static QQ_SESSION_GUID: Lazy<String> = Lazy::new(|| {

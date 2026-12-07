@@ -246,3 +246,63 @@ fn recursive_lib_com_security_init_order_and_visualizer_isolation() {
         "detailed audio quality cards must ONLY be shown in AudioInspector style"
     );
 }
+
+#[test]
+fn recursive_http_client_centralization_and_cdn_isolation_gate() {
+    let mut files = Vec::new();
+    walk_rs_files(Path::new("src"), &mut files);
+    for path in &files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let norm = path.to_string_lossy().replace('\\', "/");
+        let full = std::fs::read_to_string(path).expect("read rs");
+        let prod = strip_inline_test_module(&full);
+        if norm.ends_with("src/http_client.rs") {
+            let has_cookie_store_code = prod.lines().any(|line| {
+                let t = line.trim_start();
+                !t.starts_with("//") && t.contains("cookie_store(true)")
+            });
+            assert!(
+                !has_cookie_store_code,
+                "src/http_client.rs must never enable shared cookie_store (preserves CDN zero-cookie isolation)"
+            );
+            assert!(
+                prod.contains("pub fn cdn_media()") && prod.contains("pub fn local_cdp()"),
+                "src/http_client.rs must expose isolated cdn_media and local_cdp pools"
+            );
+        } else {
+            let has_direct_builder = prod.lines().any(|line| {
+                let t = line.trim_start();
+                !t.starts_with("//")
+                    && (t.contains("reqwest::Client::builder()")
+                        || t.contains("reqwest::Client::new()"))
+            });
+            assert!(
+                !has_direct_builder,
+                "production HTTP client construction must be centralized in src/http_client.rs (found in {norm})"
+            );
+        }
+    }
+}
+
+#[test]
+fn recursive_app_paths_centralization_gate() {
+    let mut files = Vec::new();
+    walk_rs_files(Path::new("src"), &mut files);
+    for path in &files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let norm = path.to_string_lossy().replace('\\', "/");
+        if norm.ends_with("src/paths.rs") || norm.ends_with("src/binaural_dsp.rs") {
+            continue;
+        }
+        let full = std::fs::read_to_string(path).expect("read rs");
+        let prod = strip_inline_test_module(&full);
+        assert!(
+            !prod.contains(".join(\"AMLight\")") && !prod.contains(".join(\"AM-Light\")"),
+            "production AM-Light data directory assembly must route through src/paths.rs (found in {norm})"
+        );
+    }
+}

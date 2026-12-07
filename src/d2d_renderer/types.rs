@@ -220,11 +220,7 @@ impl LyricsFontStyle {
 
 /// Returns AM-Light's managed custom fonts directory (`%APPDATA%\AM-Light\fonts`).
 pub fn custom_fonts_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("AM-Light").join("fonts")
+    crate::paths::custom_fonts_dir()
 }
 
 /// Validates TrueType (`.ttf`), OpenType CFF (`.otf`), or TrueType Collection (`.ttc`) magic bytes.

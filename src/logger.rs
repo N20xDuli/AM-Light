@@ -189,10 +189,7 @@ fn test_sandbox_log_dir() -> PathBuf {
 }
 
 fn production_appdata_log_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)?;
-    Some(base.join("AMLight").join("logs"))
+    crate::paths::logs_dir()
 }
 
 pub fn log_dir() -> Option<PathBuf> {

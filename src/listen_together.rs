@@ -11,26 +11,11 @@ const EAPI_SEP: &str = "-36cd479b6b5-";
 const EAPI_PRIMARY_DOMAIN: &str = "https://interfacepc.music.163.com";
 const EAPI_FALLBACK_DOMAIN: &str = "https://interface.music.163.com";
 
-static LT_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(7))
-        .pool_max_idle_per_host(12)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 NeteaseMusicDesktop/3.0.18.203152")
-        .build()
-        .expect("listen_together http client")
-});
+static LT_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::listen_together_api().clone());
 
-static LT_REDIRECT_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
-        .build()
-        .expect("listen_together redirect client")
-});
+static LT_REDIRECT_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::listen_together_no_redirect().clone());
 
 // ============================================================================
 // Pure Rust RFC 1321 MD5 + FIPS 197 AES-128-ECB (Zero External Dependencies)

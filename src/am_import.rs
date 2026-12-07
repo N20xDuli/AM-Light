@@ -26,51 +26,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const AM_PENDING_ID_PREFIX: &str = "am-pending:";
 pub const VIRTUAL_PLAYLIST_ID_PREFIX: &str = "am-virtual:";
 
-static IMPORT_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(6)
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .expect("am_import http client")
-});
+static IMPORT_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::long_transfer().clone());
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn is_test_sandbox() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    if std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
-        || std::env::var_os("RUST_TEST_THREADS").is_some()
-    {
-        return true;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-        {
-            if parent.eq_ignore_ascii_case("deps") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn app_data_root_dir() -> PathBuf {
-    if is_test_sandbox() {
-        return std::env::temp_dir()
-            .join("AMLight_test_sandbox")
-            .join(format!("pid_{}", std::process::id()));
-    }
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("AMLight")
+    crate::paths::am_import_root_dir()
 }
 
 /// AM-Light's private staging directory (`%APPDATA%\AMLight\am_staging\`, or temp sandbox in tests).

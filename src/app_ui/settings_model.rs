@@ -544,18 +544,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn config_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::with_capacity(2);
-        for key in ["APPDATA", "LOCALAPPDATA"] {
-            if let Some(base) = std::env::var_os(key) {
-                let dir = PathBuf::from(base).join("AMLight");
-                let _ = fs::create_dir_all(&dir);
-                let p = dir.join("settings_v2.json");
-                if !paths.contains(&p) {
-                    paths.push(p);
-                }
-            }
-        }
-        paths
+        crate::paths::settings_v2_paths(true)
     }
 
     pub(in crate::app_ui) fn write_file_atomically(path: &PathBuf, content: &str) {

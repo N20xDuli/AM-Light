@@ -66,16 +66,8 @@ const RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-static SP_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(18))
-        .pool_max_idle_per_host(16)
-        .tcp_nodelay(true)
-        .user_agent(auth::SPOTIFY_WEB_UA)
-        .build()
-        .expect("spotify api http client")
-});
+static SP_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::spotify_api().clone());
 
 static SPOTIFY_URL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(

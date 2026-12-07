@@ -76,16 +76,8 @@ const MAX_TAG_READ_BYTES: usize = 16 * 1024 * 1024;
 const SUBSONIC_API_VERSION: &str = "1.16.1";
 const SUBSONIC_CLIENT_NAME: &str = "AM-Light";
 
-static LOCAL_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(12)
-        .tcp_nodelay(true)
-        .user_agent("AM-Light/0.2.13 (Local-NAS-Client)")
-        .build()
-        .expect("local_media http client")
-});
+static LOCAL_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::local_nas().clone());
 
 static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -249,12 +241,7 @@ fn local_disk_index_path() -> Option<PathBuf> {
     if is_test_sandbox() {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)?;
-    let dir = base.join("AMLight");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("local_library.json"))
+    crate::paths::local_library_index_path()
 }
 
 #[cfg(test)]
@@ -280,12 +267,7 @@ pub fn default_lyrics_library_dir() -> Option<PathBuf> {
     if is_test_sandbox() {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)?;
-    let dir = base.join("AMLight").join("lyrics");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir)
+    crate::paths::local_lyrics_library_dir()
 }
 
 fn is_lyrics_subfolder_name(name: &str) -> bool {
@@ -7444,12 +7426,7 @@ fn local_cover_cache_path() -> Option<PathBuf> {
     if is_test_sandbox() {
         return None;
     }
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)?;
-    let dir = base.join("AM-Light");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("local_cover_cache.json"))
+    crate::paths::local_cover_cache_path()
 }
 
 fn load_cover_cache_file_from_path(path: &Path) -> LocalCoverCacheFile {

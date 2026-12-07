@@ -11,19 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AMP_API_BASE: &str = "https://amp-api.music.apple.com/";
 const WEB_ORIGIN: &str = "https://music.apple.com";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const OFFICIAL_AM_PFN: &str = "AppleInc.AppleMusicWin_nzyj5cx40ttqa";
 
-static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(24)
-        .tcp_nodelay(true)
-        .user_agent(USER_AGENT)
-        .build()
-        .expect("failed to build reqwest client")
-});
+static HTTP_CLIENT: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::browser_api().clone());
 
 static HERO_ART_SEM: Lazy<tokio::sync::Semaphore> =
     Lazy::new(|| tokio::sync::Semaphore::new(2));
@@ -169,10 +160,7 @@ fn maybe_trigger_runtime_art_cache_prune(dir: std::path::PathBuf) {
 }
 
 static ART_DISK_DIR: Lazy<Option<std::path::PathBuf>> = Lazy::new(|| {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(std::path::PathBuf::from)?;
-    let dir = base.join("AM-Light").join("art_cache");
+    let dir = crate::paths::art_cache_dir()?;
     let _ = std::fs::create_dir_all(&dir);
     // Prune disk cache asynchronously off the Tokio worker thread using true mtime LRU!
     let prune_dir = dir.clone();
@@ -821,10 +809,7 @@ pub struct CachedDevToken {
 }
 
 fn dev_token_disk_path() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let dir = std::path::PathBuf::from(appdata).join("AMLight");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("dev_token.json"))
+    crate::paths::dev_token_disk_path()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1699,18 +1699,11 @@ fn motion_cache_dir() -> Option<PathBuf> {
     static DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR_CACHE
         .get_or_init(|| {
-            let local = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .or_else(dirs_fallback_local_appdata)?;
-            let dir = local.join("AM-Light").join("cache").join("motion_art");
+            let dir = crate::paths::motion_art_cache_dir()?;
             let _ = std::fs::create_dir_all(&dir);
             Some(dir)
         })
         .clone()
-}
-
-fn dirs_fallback_local_appdata() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Local"))
 }
 
 fn hash_url_key(url: &str) -> String {
@@ -4328,15 +4321,7 @@ fn motion_worker_loop(
     let Some(rt) = rt_guard.0.as_ref() else {
         return;
     };
-    let http = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(18))
-        .pool_max_idle_per_host(8)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+    let http = crate::http_client::cdn_media().clone();
 
     let mut mf: Option<MfRuntime> = None;
     let mut decoders: HashMap<String, ActiveDecoderSlot> = HashMap::new();

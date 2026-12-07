@@ -48,16 +48,8 @@ const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x0000_0002;
 const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x0000_0020;
 const MF_SOURCE_READERF_STREAMTICK: u32 = 0x0000_0100;
 
-static STREAM_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(8)
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .expect("native stream http client")
-});
+static STREAM_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::cdn_media().clone());
 
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1314,13 +1306,7 @@ pub fn get_playback_state() -> SmtcState {
 }
 
 fn stream_cache_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("AMLight").join("stream_cache");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    crate::paths::stream_cache_dir()
 }
 
 pub const STREAM_CACHE_EXTENSIONS: &[&str] = &["flac", "m4a", "mp3", "wav", "ogg", "opus", "aac", "wma"];

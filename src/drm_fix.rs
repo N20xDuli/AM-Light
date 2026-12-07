@@ -400,10 +400,7 @@ pub fn run_elevated_drm_repair_blocking() -> Result<String, String> {
         fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
-    let base_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("AMLight");
+    let base_dir = crate::paths::drm_fix_root_dir();
     let fix_dir = base_dir.join("drm-fix");
     let backup_root_parent = base_dir.join("drm-backups");
     fs::create_dir_all(&fix_dir).map_err(|e| format!("创建修复脚本目录失败: {e}"))?;

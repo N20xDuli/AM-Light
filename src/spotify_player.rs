@@ -55,24 +55,11 @@ const IDLE_SHUTDOWN_SECS: u64 = 300; // 5 minutes
 const PREFETCH_TTL_SECS: u64 = 600; // 10 minutes
 const MIRROR_TTL_SECS: u64 = 23 * 3600;
 
-static CDP_LOCAL_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .no_proxy()
-        .build()
-        .expect("spotify local cdp http client")
-});
+static CDP_LOCAL_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::local_cdp().clone());
 
-static CDN_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(8)
-        .tcp_nodelay(true)
-        .user_agent(auth::SPOTIFY_WEB_UA)
-        .build()
-        .expect("spotify cdn http client")
-});
+static CDN_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::spotify_cdn_media().clone());
 
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static SPOTIFY_ACTIVE: AtomicBool = AtomicBool::new(false);

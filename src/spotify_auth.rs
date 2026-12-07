@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SPOTIFY_WEB_ORIGIN: &str = "https://open.spotify.com";
 pub const SPOTIFY_LOGIN_URL: &str =
@@ -27,27 +27,11 @@ const CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS: u64 = 6 * 3600;
 const MAX_CLIENT_TOKEN_TTL_SECS: u64 = 24 * 3600;
 const DPAPI_FILE_MAGIC: &[u8; 6] = b"AMLSP1";
 
-static AUTH_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
-        .pool_max_idle_per_host(8)
-        .tcp_nodelay(true)
-        .user_agent(SPOTIFY_WEB_UA)
-        .build()
-        .expect("spotify auth http client")
-});
+static AUTH_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::spotify_api().clone());
 
-static CLIENT_TOKEN_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(4)
-        .tcp_nodelay(true)
-        .user_agent(SPOTIFY_WEB_UA)
-        .build()
-        .expect("spotify clienttoken http client")
-});
+static CLIENT_TOKEN_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::spotify_api().clone());
 
 /// Monotonically incremented on every sign-out so an in-flight renewal started
 /// before logout can never restore stale credentials.
@@ -281,11 +265,7 @@ pub fn spotify_accept_language() -> &'static str {
 }
 
 fn spotify_data_dir_readonly() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("AMLight")
+    crate::paths::spotify_data_dir_readonly()
 }
 
 pub fn spotify_data_dir() -> PathBuf {

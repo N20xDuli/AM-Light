@@ -29,13 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETTEXTLENGTH, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
-static WEB_AM_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .no_proxy()
-        .build()
-        .expect("web am local cdp http client")
-});
+static WEB_AM_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::local_cdp().clone());
 
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static WEB_AM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1354,11 +1349,7 @@ fn find_chromium_browser() -> Option<PathBuf> {
 }
 
 fn web_profile_dir_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("AMLight").join("web_am_profile")
+    crate::paths::web_am_profile_dir()
 }
 
 fn web_profile_dir() -> PathBuf {

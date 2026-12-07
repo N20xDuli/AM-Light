@@ -4614,13 +4614,8 @@ pub fn set_builtin_agent_lyrics_enabled(enabled: bool) {
     BUILTIN_AGENT_LYRICS_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-static LYRICS_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(9))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .expect("lyrics http client")
-});
+static LYRICS_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::browser_api().clone());
 
 pub fn make_lyrics_cache_key(adam_id: Option<&str>, title: &str, artist: &str) -> String {
     if let Some(aid) = adam_id.filter(|s| !s.trim().is_empty()) {
@@ -4709,12 +4704,7 @@ fn online_lyrics_cache_dir() -> Option<std::path::PathBuf> {
     if crate::local_media::is_test_sandbox() {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(std::path::PathBuf::from)?;
-    let dir = base.join("AMLight").join("lyrics_online_cache");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir)
+    crate::paths::lyrics_online_cache_dir()
 }
 
 fn online_lyrics_cache_key_hash_hex(key: &str) -> String {

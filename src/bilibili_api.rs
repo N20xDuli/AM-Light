@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BILI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const BILI_REFERER: &str = "https://www.bilibili.com";
 const BILI_ORIGIN: &str = "https://www.bilibili.com";
 const WBI_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -48,27 +47,11 @@ const RFC3986_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-static BILI_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(16)
-        .tcp_nodelay(true)
-        .user_agent(BILI_UA)
-        .build()
-        .expect("bilibili http client")
-});
+static BILI_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::browser_api().clone());
 
-static BILI_REDIRECT_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .tcp_nodelay(true)
-        .user_agent(BILI_UA)
-        .build()
-        .expect("bilibili redirect http client")
-});
+static BILI_REDIRECT_HTTP: Lazy<reqwest::Client> =
+    Lazy::new(|| crate::http_client::browser_no_redirect().clone());
 
 #[derive(Clone, Debug)]
 struct CachedBuvid {

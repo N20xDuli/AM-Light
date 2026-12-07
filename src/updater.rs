@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -102,9 +102,7 @@ fn current_unix_secs() -> u64 {
 // ============================================================================
 
 pub fn updates_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("AMLight").join("updates"))
+    crate::paths::updates_dir()
 }
 
 pub fn pending_update_manifest_path() -> Option<PathBuf> {
@@ -112,22 +110,11 @@ pub fn pending_update_manifest_path() -> Option<PathBuf> {
 }
 
 pub fn post_update_summary_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("AMLight").join(POST_UPDATE_SUMMARY_FILE))
+    crate::paths::post_update_summary_path(POST_UPDATE_SUMMARY_FILE)
 }
 
 pub fn app_settings_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(2);
-    for key in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(key) {
-            let p = PathBuf::from(base).join("AMLight").join("settings_v2.json");
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
-        }
-    }
-    paths
+    crate::paths::settings_v2_paths(false)
 }
 
 // ============================================================================
@@ -540,7 +527,6 @@ pub fn parse_github_release_json(json: &Value) -> Result<ReleaseUpdateInfo, Stri
     })
 }
 
-static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 struct DownloadInProgressGuard;
@@ -560,16 +546,7 @@ impl Drop for DownloadInProgressGuard {
 
 /// Returns a single process-wide shared `reqwest::Client` reused across all updater HTTP calls.
 pub fn shared_http_client() -> Result<&'static reqwest::Client, String> {
-    if let Some(client) = SHARED_HTTP_CLIENT.get() {
-        return Ok(client);
-    }
-    let built = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(4)
-        .user_agent(format!("AM-Light/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-    Ok(SHARED_HTTP_CLIENT.get_or_init(|| built))
+    crate::http_client::updater_client()
 }
 
 fn cleanup_stale_updates_on_check(info: &ReleaseUpdateInfo) {
