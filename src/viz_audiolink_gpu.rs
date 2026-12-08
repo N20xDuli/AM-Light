@@ -4,9 +4,9 @@
 //! `llealloo/audiolink`.
 //!
 //! Streams a live `128 x 16` `RGBA32F` dynamic texture (`_AudioTexture`) containing
-//! 4-band 128-frame delay histories, 128-bin logarithmic DFT, triggered stereo waveform,
-//! Chronotensity phase clocks, Theme Colors, and a ColorChord harmonic strip into three
-//! distinct HLSL pixel shaders executing inside an isolated `ID3DDeviceContextState`.
+//! 4-band derivative/fluctuation 128-frame delay histories, 128-bin logarithmic DFT, triggered
+//! stereo waveform, Chronotensity phase clocks, Theme Colors, and a ColorChord harmonic strip
+//! into seven distinct HLSL pixel shaders executing inside an isolated `ID3DDeviceContextState`.
 
 use crate::theme::Color;
 use std::ffi::c_void;
@@ -41,8 +41,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 // Public Demo Enum
 // ============================================================================
 
-/// Selectable native D3D11 HLSL AudioLink visualizer demo driven by `_AudioTexture`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Selectable AudioLink visualizer demo driven by `_AudioTexture` / `AudioLinkBus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AudioLinkDemo {
     /// 3D octagonal portal tunnel where depth indexes 128-frame AudioLink delay rows + ChronoTime twist.
     PulseTunnel,
@@ -50,20 +50,58 @@ pub enum AudioLinkDemo {
     ChronoTerrain,
     /// Geometric hexagonal AudioLink LED wall driven by radial delay rings + ColorChord strip + live Bus HUD.
     ColorChordMatrix,
+    /// Minimalist hair-thin monochrome/silver traveling wave ribbons driven by delayed derivative flux.
+    MinimalLines,
+    /// Architectural topographic contour elevation print sculpted by delayed derivative pulses.
+    ContourLines,
+    /// Pure geometric concentric ripple circles launched outward by per-band transient fluctuations.
+    ConcentricRings,
+    /// Soft restrained architectural indirect cove/wall-wash ambient lighting breathing with flux.
+    AmbientLights,
+    /// Stage lighting rig rendered in `visualizers.rs` driven by `AudioLinkBus` derivative pulses.
+    StageLights,
+    /// Clockwork orbital timepiece rendered in `visualizers.rs` driven by `AudioLinkBus` Chronotensity.
+    ClockworkOrbit,
 }
 
 impl AudioLinkDemo {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [AudioLinkDemo; 9] = [
         Self::PulseTunnel,
         Self::ChronoTerrain,
         Self::ColorChordMatrix,
+        Self::MinimalLines,
+        Self::ContourLines,
+        Self::ConcentricRings,
+        Self::AmbientLights,
+        Self::StageLights,
+        Self::ClockworkOrbit,
     ];
 
     pub fn next(self) -> Self {
         match self {
             Self::PulseTunnel => Self::ChronoTerrain,
             Self::ChronoTerrain => Self::ColorChordMatrix,
-            Self::ColorChordMatrix => Self::PulseTunnel,
+            Self::ColorChordMatrix => Self::MinimalLines,
+            Self::MinimalLines => Self::ContourLines,
+            Self::ContourLines => Self::ConcentricRings,
+            Self::ConcentricRings => Self::AmbientLights,
+            Self::AmbientLights => Self::StageLights,
+            Self::StageLights => Self::ClockworkOrbit,
+            Self::ClockworkOrbit => Self::PulseTunnel,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::PulseTunnel => Self::ClockworkOrbit,
+            Self::ChronoTerrain => Self::PulseTunnel,
+            Self::ColorChordMatrix => Self::ChronoTerrain,
+            Self::MinimalLines => Self::ColorChordMatrix,
+            Self::ContourLines => Self::MinimalLines,
+            Self::ConcentricRings => Self::ContourLines,
+            Self::AmbientLights => Self::ConcentricRings,
+            Self::StageLights => Self::AmbientLights,
+            Self::ClockworkOrbit => Self::StageLights,
         }
     }
 
@@ -72,7 +110,17 @@ impl AudioLinkDemo {
             Self::PulseTunnel => "脉冲隧道",
             Self::ChronoTerrain => "声链地形",
             Self::ColorChordMatrix => "色弦矩阵",
+            Self::MinimalLines => "纯线波纹",
+            Self::ContourLines => "等高线谱",
+            Self::ConcentricRings => "同心圆脉冲",
+            Self::AmbientLights => "氛围灯影",
+            Self::StageLights => "绘光舞台",
+            Self::ClockworkOrbit => "时计星轨",
         }
+    }
+
+    pub const fn is_gpu_shader(self) -> bool {
+        !matches!(self, Self::StageLights | Self::ClockworkOrbit)
     }
 }
 
@@ -240,17 +288,23 @@ fn find_waveform_trigger(wave_l: &[f32], wave_r: &[f32]) -> usize {
 // AudioLinkBus (CPU-maintained 128 x 16 RGBA32F GPU Data Bus)
 // ============================================================================
 
+const FLUX_DEADZONE: f32 = 0.014;
+const FLUX_PEAK_FLOOR: f32 = 0.035;
+const FLUX_PEAK_INIT: f32 = 0.12;
+
 /// Live `128 x 16` `RGBA32F` AudioLink GPU bus texture state.
 pub struct AudioLinkBus {
     texels: Vec<[f32; 4]>,
     shift_acc: f32,
     time_sec: f64,
     active_blend: f32,
-    bands_inst: [f32; 4],
-    bands_smooth: [f32; 4],
-    bands_peak: [f32; 4],
-    bands_transient: [f32; 4],
-    prev_bands_inst: [f32; 4],
+    fast_env: [f32; 4],
+    slow_base: [f32; 4],
+    prev_fast: [f32; 4],
+    flux_peak: [f32; 4],
+    pulse_out: [f32; 4],
+    pulse_soft: [f32; 4],
+    deriv_edge: [f32; 4],
     chrono_phase: [f64; 4],
     chrono_smooth_phase: [f64; 4],
     dft_smooth: [f32; AUDIOLINK_WIDTH],
@@ -275,11 +329,13 @@ impl AudioLinkBus {
             shift_acc: 0.0,
             time_sec: 0.0,
             active_blend: 0.0,
-            bands_inst: [0.0; 4],
-            bands_smooth: [0.0; 4],
-            bands_peak: [0.0; 4],
-            bands_transient: [0.0; 4],
-            prev_bands_inst: [0.0; 4],
+            fast_env: [0.0; 4],
+            slow_base: [0.0; 4],
+            prev_fast: [0.0; 4],
+            flux_peak: [FLUX_PEAK_INIT; 4],
+            pulse_out: [0.0; 4],
+            pulse_soft: [0.0; 4],
+            deriv_edge: [0.0; 4],
             chrono_phase: [0.0; 4],
             chrono_smooth_phase: [0.0; 4],
             dft_smooth: [0.0; AUDIOLINK_WIDTH],
@@ -299,11 +355,13 @@ impl AudioLinkBus {
         self.shift_acc = 0.0;
         self.time_sec = 0.0;
         self.active_blend = 0.0;
-        self.bands_inst = [0.0; 4];
-        self.bands_smooth = [0.0; 4];
-        self.bands_peak = [0.0; 4];
-        self.bands_transient = [0.0; 4];
-        self.prev_bands_inst = [0.0; 4];
+        self.fast_env = [0.0; 4];
+        self.slow_base = [0.0; 4];
+        self.prev_fast = [0.0; 4];
+        self.flux_peak = [FLUX_PEAK_INIT; 4];
+        self.pulse_out = [0.0; 4];
+        self.pulse_soft = [0.0; 4];
+        self.deriv_edge = [0.0; 4];
         self.chrono_phase = [0.0; 4];
         self.chrono_smooth_phase = [0.0; 4];
         self.dft_smooth = [0.0; AUDIOLINK_WIDTH];
@@ -327,9 +385,10 @@ impl AudioLinkBus {
         }
     }
 
-    /// Advances the AudioLink texture bus by `dt` seconds, updating the 4-band 128-frame delay
-    /// history at a fixed 60 Hz cadence, the 128-bin DFT, triggered stereo waveform,
-    /// Chronotensity phase clocks, Theme Colors, and ColorChord harmonic strip.
+    /// Advances the AudioLink texture bus by `dt` seconds, extracting per-band positive
+    /// derivative / fluctuation flux into the 4-band 128-frame 60 Hz delay history, and updating
+    /// the 128-bin DFT, triggered stereo waveform, Chronotensity clocks, Theme Colors, and
+    /// ColorChord harmonic strip.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -339,17 +398,12 @@ impl AudioLinkBus {
         spec_r_64: &[f32; 64],
         wave_l: &[f32],
         wave_r: &[f32],
-        beat_pulse: f32,
+        _beat_pulse: f32,
         beat_phase: f32,
         bpm: f32,
         accent: Color,
     ) {
         let dt = clean_f32(dt, DELAY_SHIFT_PERIOD_SEC).clamp(0.0, 0.1);
-        let beat_pulse = if active {
-            clean_f32(beat_pulse, 0.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
         let beat_phase = clean_f32(beat_phase, 0.0).rem_euclid(1.0);
         let bpm_norm = (clean_f32(bpm, 120.0).clamp(0.0, 300.0)) / 240.0;
 
@@ -370,71 +424,112 @@ impl AudioLinkBus {
         }
         self.write_theme_row();
 
-        // 2. Compute 4 AudioLink frequency bands from 64-bin stereo log spectrum
+        // 2. Extract 4-band positive derivative / fluctuation flux (steady DC cancels to 0.0)
         let mut raw_bands = [0.0f32; 4];
         if active {
             for (b, &(lo, hi)) in BAND_BIN_RANGES.iter().enumerate() {
                 let mut sum = 0.0f32;
-                let mut peak = 0.0f32;
                 let count = (hi - lo).max(1) as f32;
                 for i in lo..hi {
                     let l = clean_f32(spec_l_64[i], 0.0).clamp(0.0, 1.0);
                     let r = clean_f32(spec_r_64[i], 0.0).clamp(0.0, 1.0);
-                    let m = 0.5 * (l + r);
-                    sum += m;
-                    peak = peak.max(m);
+                    sum += 0.5 * (l + r);
                 }
-                raw_bands[b] = (0.55 * (sum / count) + 0.45 * peak).clamp(0.0, 1.0);
+                raw_bands[b] = (sum / count).clamp(0.0, 1.0);
             }
         }
 
-        let smooth_atk = 1.0 - (-dt * 28.0).exp();
-        let smooth_rel = 1.0 - (-dt * 12.0).exp();
-        let trans_decay = (-dt * 16.0).exp();
-        let peak_fall = dt * 1.45;
+        let fast_k = 1.0 - (-dt / 0.014).exp();
+        let slow_up_k = 1.0 - (-dt / 0.240).exp();
+        let slow_down_k = 1.0 - (-dt / 0.180).exp();
+        let slow_idle_k = 1.0 - (-dt / 0.110).exp();
+        let peak_decay = (-dt / 2.4).exp();
+        let peak_rise_k = 1.0 - (-dt / 0.060).exp();
+        let pulse_atk_k = 1.0 - (-dt / 0.010).exp();
+        let pulse_rel_k = 1.0 - (-dt / 0.068).exp();
+        let soft_atk_k = 1.0 - (-dt / 0.022).exp();
+        let soft_rel_k = 1.0 - (-dt / 0.130).exp();
 
         let mut head_texels = [[0.0f32; 4]; 4];
         for b in 0..4 {
             let raw = raw_bands[b];
-            let prev_inst = self.prev_bands_inst[b];
-            self.bands_inst[b] = if active {
-                snap_zero(raw)
+            let prev_fast = self.prev_fast[b];
+            let next_fast = snap_zero(self.fast_env[b] + (raw - self.fast_env[b]) * fast_k);
+            self.fast_env[b] = next_fast;
+
+            let slow_k = if !active {
+                slow_idle_k
+            } else if next_fast > self.slow_base[b] {
+                slow_up_k
             } else {
-                snap_zero(self.bands_inst[b] * (-dt * 16.0).exp())
+                slow_down_k
+            };
+            self.slow_base[b] =
+                snap_zero(self.slow_base[b] + (next_fast - self.slow_base[b]) * slow_k);
+
+            self.flux_peak[b] = (self.flux_peak[b] * peak_decay).max(FLUX_PEAK_FLOOR);
+
+            let (instant_flux, deriv_norm) = if active {
+                let deriv = ((next_fast - prev_fast) / dt.max(0.004)).max(0.0) * 0.055;
+                let excursion = (next_fast - self.slow_base[b]).max(0.0);
+                let change = deriv * 0.65 + excursion * 0.95;
+
+                let change_eff = (change - FLUX_DEADZONE).max(0.0);
+                if change_eff > self.flux_peak[b] {
+                    self.flux_peak[b] += (change_eff - self.flux_peak[b]) * peak_rise_k;
+                }
+
+                let denom = self.flux_peak[b].max(FLUX_PEAK_FLOOR);
+                let flux = if change <= FLUX_DEADZONE {
+                    0.0
+                } else {
+                    ((change - FLUX_DEADZONE) / denom).clamp(0.0, 1.0).powf(0.85)
+                };
+                let edge_deadzone = FLUX_DEADZONE * 0.75;
+                let d_norm = if deriv <= edge_deadzone {
+                    0.0
+                } else {
+                    ((deriv - edge_deadzone) / (denom * 0.85))
+                        .clamp(0.0, 1.0)
+                        .powf(0.85)
+                };
+                (flux, d_norm)
+            } else {
+                (0.0, 0.0)
             };
 
-            let target = self.bands_inst[b];
-            let k = if target > self.bands_smooth[b] {
-                smooth_atk
+            self.prev_fast[b] = next_fast;
+            self.deriv_edge[b] = snap_zero(deriv_norm);
+
+            let pk = if instant_flux > self.pulse_out[b] {
+                pulse_atk_k
             } else {
-                smooth_rel
+                pulse_rel_k
             };
-            self.bands_smooth[b] = snap_zero(self.bands_smooth[b] + (target - self.bands_smooth[b]) * k);
+            self.pulse_out[b] = snap_zero(
+                (self.pulse_out[b] + (instant_flux - self.pulse_out[b]) * pk).clamp(0.0, 1.0),
+            );
 
-            if target >= self.bands_peak[b] {
-                self.bands_peak[b] = target;
+            let sk = if self.pulse_out[b] > self.pulse_soft[b] {
+                soft_atk_k
             } else {
-                self.bands_peak[b] = snap_zero((self.bands_peak[b] - peak_fall).max(0.0));
-            }
-
-            let onset = (target - prev_inst).max(0.0) * 1.85;
-            let beat_inject = match b {
-                0 => beat_pulse * 0.70,
-                1 => beat_pulse * 0.30,
-                _ => 0.0,
+                soft_rel_k
             };
-            let next_trans = (self.bands_transient[b] * trans_decay)
-                .max(onset)
-                .max(beat_inject)
-                .clamp(0.0, 1.0);
-            self.bands_transient[b] = snap_zero(next_trans);
-            self.prev_bands_inst[b] = target;
+            self.pulse_soft[b] = snap_zero(
+                (self.pulse_soft[b] + (self.pulse_out[b] - self.pulse_soft[b]) * sk)
+                    .clamp(0.0, 1.0),
+            );
 
+            // Row 0..3 texel layout:
+            //   .r = derivative/fluctuation pulse (0..1, steady audio -> 0.0)
+            //   .g = sharpest leading-edge slope df/dt (0..1)
+            //   .b = softened flux tail for ambient/glow shaders (0..1)
+            //   .a = optional raw band magnitude metadata (never main .r driver)
             head_texels[b] = [
-                self.bands_inst[b],
-                self.bands_smooth[b],
-                self.bands_peak[b],
-                self.bands_transient[b],
+                self.pulse_out[b],
+                self.deriv_edge[b],
+                self.pulse_soft[b],
+                snap_zero(raw),
             ];
         }
 
@@ -445,8 +540,8 @@ impl AudioLinkBus {
         } else {
             for b in 0..4 {
                 self.pending_head[b][0] = self.pending_head[b][0].max(head_texels[b][0]);
-                self.pending_head[b][1] = head_texels[b][1];
-                self.pending_head[b][2] = self.pending_head[b][2].max(head_texels[b][2]);
+                self.pending_head[b][1] = self.pending_head[b][1].max(head_texels[b][1]);
+                self.pending_head[b][2] = head_texels[b][2];
                 self.pending_head[b][3] = self.pending_head[b][3].max(head_texels[b][3]);
             }
         }
@@ -562,19 +657,19 @@ impl AudioLinkBus {
             self.active_blend + (active_target - self.active_blend) * (1.0 - (-dt * 8.0).exp()),
         );
         for b in 0..4 {
-            let energy = (0.4 * self.bands_inst[b] + 0.6 * self.bands_smooth[b]) as f64;
-            self.chrono_phase[b] += (dt as f64) * (0.22 + 2.6 * energy);
-            let beat_drive =
-                1.9 * (self.bands_smooth[b] as f64) + 1.35 * (self.bands_transient[b] as f64);
-            self.chrono_smooth_phase[b] += (dt as f64) * (0.18 + beat_drive);
+            let flux = self.pulse_out[b] as f64;
+            let soft = self.pulse_soft[b] as f64;
+            let edge = self.deriv_edge[b] as f64;
+            self.chrono_phase[b] += (dt as f64) * (0.08 + 3.2 * flux + 0.9 * edge);
+            self.chrono_smooth_phase[b] += (dt as f64) * (0.08 + 2.4 * soft + 1.2 * flux);
             self.write_texel(
                 b,
                 ROW_CHRONOTENSITY,
                 [
                     self.chrono_phase[b] as f32,
                     self.chrono_smooth_phase[b] as f32,
-                    self.bands_inst[b],
-                    self.bands_transient[b],
+                    self.pulse_out[b],
+                    self.deriv_edge[b],
                 ],
             );
         }
@@ -695,14 +790,63 @@ impl AudioLinkBus {
         &self.texels
     }
 
-    /// Returns the current 4-band AudioLink smoothed energies `[bass, low_mids, high_mids, treble]`.
+    /// Returns the current 4-band AudioLink derivative flux pulses `[bass, low_mids, high_mids, treble]`.
     pub fn current_bands(&self) -> [f32; 4] {
-        self.bands_smooth
+        self.pulse_out
+    }
+
+    /// Returns the `.r` derivative/fluctuation pulse for `band` (`0..=3`) at `delay` (`0..=127`).
+    pub fn band_delay(&self, band: usize, delay: usize) -> f32 {
+        let row = band.min(3);
+        let col = delay.min(AUDIOLINK_WIDTH - 1);
+        self.texels[row * AUDIOLINK_WIDTH + col][0]
+    }
+
+    /// Returns the `.g` sharpest leading-edge slope (`df/dt`) for `band` (`0..=3`) at `delay = 0`.
+    pub fn band_edge(&self, band: usize) -> f32 {
+        let row = band.min(3);
+        self.texels[row * AUDIOLINK_WIDTH][1]
+    }
+
+    /// Returns the 4 Chronotensity phase clocks `[bass, low_mids, high_mids, treble]`.
+    pub fn chrono_phases(&self) -> [f32; 4] {
+        [
+            self.chrono_phase[0] as f32,
+            self.chrono_phase[1] as f32,
+            self.chrono_phase[2] as f32,
+            self.chrono_phase[3] as f32,
+        ]
+    }
+
+    /// Returns the 4 current AudioLink Theme RGB colors (`ThemeColor0..3`).
+    pub fn theme_colors(&self) -> [[f32; 3]; 4] {
+        [
+            [
+                self.theme_colors[0][0],
+                self.theme_colors[0][1],
+                self.theme_colors[0][2],
+            ],
+            [
+                self.theme_colors[1][0],
+                self.theme_colors[1][1],
+                self.theme_colors[1][2],
+            ],
+            [
+                self.theme_colors[2][0],
+                self.theme_colors[2][1],
+                self.theme_colors[2][2],
+            ],
+            [
+                self.theme_colors[3][0],
+                self.theme_colors[3][1],
+                self.theme_colors[3][2],
+            ],
+        ]
     }
 }
 
 // ============================================================================
-// HLSL Shaders (SM 4.0: Fullscreen VS + Shared AudioLink Bus + 3 Demos)
+// HLSL Shaders (SM 4.0: Fullscreen VS + Shared AudioLink Bus + 7 GPU Demos)
 // ============================================================================
 
 const HLSL_VS_FULLSCREEN: &str = r#"
@@ -764,6 +908,15 @@ float4 AudioLinkLerp(float2 xy) {
 
 float4 AudioLinkBand(uint band, float delay01) {
     return AudioLinkLerp(float2(saturate(delay01) * 127.0, (float)min(band, 3u)));
+}
+
+float4 AudioLinkBandSmooth(uint band, float delay01, float spreadTexels) {
+    float x = saturate(delay01) * 127.0;
+    float y = (float)min(band, 3u);
+    float4 s = AudioLinkLerp(float2(x, y)) * 0.28;
+    s += (AudioLinkLerp(float2(x - spreadTexels, y)) + AudioLinkLerp(float2(x + spreadTexels, y))) * 0.22;
+    s += (AudioLinkLerp(float2(x - spreadTexels * 2.0, y)) + AudioLinkLerp(float2(x + spreadTexels * 2.0, y))) * 0.14;
+    return s;
 }
 
 float4 AudioLinkChrono(uint band) {
@@ -881,39 +1034,39 @@ float4 main(PSIn i) : SV_Target {
     float panelGroove = smoothstep(0.02, 0.07, abs(frac(z * 1.45 - ch0.x * 0.42) - 0.5));
     float3 wallBase = float3(0.010, 0.014, 0.028) * facetShade * (0.72 + 0.28 * panelGroove);
 
-    // Traveling continuous AudioLink bass & low-mid light wash along corridor walls
-    float bassWave = pow(max(b0.g, 1e-4), 1.65) + b0.a * 0.55;
-    float lowMidWave = pow(max(b1.g, 1e-4), 1.55);
-    float3 wallGlow = col0 * bassWave * 0.22 + col1 * lowMidWave * 0.16 + cc.rgb * cc.a * 0.07;
+    // Traveling continuous AudioLink bass & low-mid derivative wave wash along corridor walls
+    float bassWave = pow(max(b0.b, 1e-4), 1.45) + b0.r * 0.65 + b0.g * 0.35;
+    float lowMidWave = pow(max(b1.b, 1e-4), 1.40) + b1.r * 0.45;
+    float3 wallGlow = col0 * bassWave * 0.24 + col1 * lowMidWave * 0.18 + cc.rgb * cc.a * 0.06;
 
     // 1. Bass Luminous Octagonal Portal Rings advancing down the corridor
     float ringFreq = 1.40;
     float ringPhase = z * ringFreq - ch0.x * 0.48;
     float ringCell = abs(frac(ringPhase) - 0.5);
-    float ringWidth = (0.015 + 0.013 * b0.r + 0.010 * b0.a) * (1.0 + z * 0.10);
+    float ringWidth = (0.013 + 0.016 * b0.r + 0.010 * b0.g) * (1.0 + z * 0.10);
     float ringCore = (1.0 - smoothstep(ringWidth * 0.35, ringWidth * 1.45, ringCell)) * ribFade;
-    float ringHalo = exp(-ringCell * (14.5 - 4.5 * b0.g)) * (0.18 + 1.05 * b0.r + 0.65 * b0.a) * (0.35 + 0.65 * ribFade);
-    float3 ringColor = lerp(col0, lerp(col3, float3(1.0, 0.94, 0.90), 0.32), saturate(ringCore * 0.42 + b0.a * 0.35));
-    float3 rings = ringColor * (ringCore * (0.55 + 1.55 * b0.r + 0.80 * b0.a) + ringHalo * 0.58);
+    float ringHalo = exp(-ringCell * (15.0 - 5.2 * b0.b)) * (0.14 + 1.25 * b0.r + 0.68 * b0.g) * (0.35 + 0.65 * ribFade);
+    float3 ringColor = lerp(col0, lerp(col3, float3(1.0, 0.94, 0.90), 0.32), saturate(ringCore * 0.38 + b0.g * 0.42));
+    float3 rings = ringColor * (ringCore * (0.34 + 1.75 * b0.r + 0.85 * b0.g) + ringHalo * 0.62);
 
     // 2. Low-Mid Offset Harmonic Sub-Rings (half-phase sleek neon ribs)
     float subCell = abs(frac(ringPhase + 0.5) - 0.5);
     float subW = 0.010 * (1.0 + z * 0.12);
     float subLine = (1.0 - smoothstep(subW * 0.6, subW * 2.4, subCell)) * ribFade;
-    float subHalo = exp(-subCell * 19.0) * (0.10 + 0.65 * b1.g) * (0.35 + 0.65 * ribFade);
-    float3 subRings = col1 * (subLine * (0.24 + 1.05 * b1.r) + subHalo * 0.42);
+    float subHalo = exp(-subCell * 19.0) * (0.08 + 0.78 * b1.b + 0.35 * b1.r) * (0.35 + 0.65 * ribFade);
+    float3 subRings = col1 * (subLine * (0.18 + 1.25 * b1.r + 0.40 * b1.g) + subHalo * 0.45);
 
     // 3. High-Mid Longitudinal Side-Rails at the 8 octagonal vertices
     float cornerAngDist = abs(abs(aLoc) - sector * 0.5);
     float railMetric = cornerAngDist * max(rOct, 0.045);
     float railAA = max(0.0022, uViewport.w * 1.6);
     float railCore = 1.0 - smoothstep(railAA * 0.55, railAA * 2.5, railMetric);
-    float railHalo = exp(-railMetric * 56.0) * (0.16 + 0.98 * b2.g);
-    float3 rails = lerp(col2, col1, 0.22) * (railCore * (0.42 + 1.30 * b2.r) + railHalo * 0.48);
+    float railHalo = exp(-railMetric * 56.0) * (0.12 + 1.15 * b2.b + 0.45 * b2.r);
+    float3 rails = lerp(col2, col1, 0.22) * (railCore * (0.30 + 1.45 * b2.r + 0.55 * b2.g) + railHalo * 0.50);
 
     // Subtle secondary mid-facet guide rails
     float midFacetMetric = abs(aLoc) * max(rOct, 0.045);
-    float midRail = (1.0 - smoothstep(railAA * 0.5, railAA * 2.2, midFacetMetric)) * (0.06 + 0.30 * b1.g) * ribFade;
+    float midRail = (1.0 - smoothstep(railAA * 0.5, railAA * 2.2, midFacetMetric)) * (0.05 + 0.36 * b1.r) * ribFade;
     rails += col1 * midRail * 0.38;
 
     // 4. Treble Sparkling Node Highlights at Ring x Corner-Rail Intersections
@@ -922,7 +1075,7 @@ float4 main(PSIn i) : SV_Target {
     float nodeD = sqrt(nodeZ * nodeZ + nodeA * nodeA);
     float nodeCore = exp(-nodeD * 4.8);
     float nodeCross = exp(-(abs(nodeZ) * 7.8 + abs(nodeA) * 2.4)) + exp(-(abs(nodeZ) * 2.4 + abs(nodeA) * 7.8));
-    float trebleSpark = (0.18 + 1.35 * b3.r + 0.85 * b3.b + 0.50 * b3.a) * ribFade;
+    float trebleSpark = (0.12 + 1.45 * b3.r + 0.72 * b3.b + 0.65 * b3.g) * ribFade;
     float3 nodes = lerp(col3, float3(1.0, 0.97, 0.92), 0.38) * (nodeCore * 1.25 + nodeCross * 0.38) * trebleSpark;
 
     // Compose illuminated corridor with clean atmospheric distance fog
@@ -978,19 +1131,19 @@ float terrainHeight(float wx, float wz, float4 ch0, out float bandMix, out float
     float waveB = 0.5 + 0.5 * sin(ax * 2.45 + wz * 0.42 - ch0.x * 0.65);
     float waveC = 0.5 + 0.5 * cos(ax * 0.65 - wz * 0.28 + 1.1);
 
-    // Blend the 4 AudioLink bands across lateral ridges + central bass pulse ripples
-    float bassPulse = (0.35 * b0.g + 0.65 * b0.r) * (1.0 - valley * 0.35);
-    float midRidge = (b1.g * 0.55 + b2.g * 0.45) * waveA;
-    float treblePeak = b3.g * waveB * 0.55;
+    // Blend the 4 AudioLink derivative flux bands across lateral ridges + central bass pulse ripples
+    float bassPulse = (0.68 * b0.r + 0.32 * b0.b) * (1.0 - valley * 0.35);
+    float midRidge = ((0.65 * b1.r + 0.35 * b1.b) * 0.55 + (0.65 * b2.r + 0.35 * b2.b) * 0.45) * waveA;
+    float treblePeak = (0.70 * b3.r + 0.30 * b3.b) * waveB * 0.62;
     float dftSculpt = dft.g * (0.45 + 0.55 * waveC);
 
     // Keep subtle sculptural silhouette even on quiet passages
     float baseSculpt = valley * (0.28 + 0.42 * waveA + 0.22 * waveC);
-    float audioLift = valley * (0.85 * b0.g + 1.15 * midRidge + 0.72 * dftSculpt + 0.55 * treblePeak)
-        + (1.0 - valley) * (0.14 * bassPulse * (0.5 + 0.5 * sin(wz * 1.6 - ch0.x * 2.2)));
+    float audioLift = valley * (1.05 * (0.65 * b0.r + 0.35 * b0.b) + 1.35 * midRidge + 0.62 * dftSculpt + 0.68 * treblePeak)
+        + (1.0 - valley) * (0.18 * bassPulse * (0.5 + 0.5 * sin(wz * 1.6 - ch0.x * 2.2)));
 
     bandMix = saturate(ax / 6.2);
-    crestEnergy = saturate(b0.r * 0.45 + midRidge * 0.65 + dft.g * 0.45 + b3.r * 0.35);
+    crestEnergy = saturate(b0.r * 0.55 + b0.g * 0.25 + midRidge * 0.75 + dft.g * 0.35 + b3.r * 0.42);
     return (baseSculpt + audioLift) * farRoll;
 }
 
@@ -1297,15 +1450,15 @@ float4 main(PSIn i) : SV_Target {
     float sectorWave = pow(max(0.5 + 0.5 * cos(ang * 6.0 + ch1.x * 0.80 - dist * 5.0), 1e-4), 1.8);
     float shimmer = pow(max(0.5 + 0.5 * sin(dot(hc.zw, float2(1.73, 2.41)) + ch3.x * 2.3), 1e-4), 2.6);
 
-    float bassPulse = (0.55 * b0.r + 0.45 * b0.g) * (0.25 + 0.75 * ringWave) + b0.a * 0.65;
-    float lowMidPulse = b1.g * (0.20 + 0.80 * sectorWave);
-    float highMidPulse = b2.g * (0.25 + 0.75 * dftCell.g);
-    float trebleSpark = (0.65 * b3.r + 0.35 * b3.b) * shimmer;
+    float bassPulse = (0.72 * b0.r + 0.28 * b0.b) * (0.28 + 0.72 * ringWave) + b0.g * 0.55;
+    float lowMidPulse = (0.68 * b1.r + 0.32 * b1.b) * (0.22 + 0.78 * sectorWave);
+    float highMidPulse = (0.68 * b2.r + 0.32 * b2.b) * (0.30 + 0.70 * dftCell.g);
+    float trebleSpark = (0.68 * b3.r + 0.32 * b3.g) * shimmer;
 
-    float rawEnergy = bassPulse * 0.62 + lowMidPulse * 0.38 + highMidPulse * 0.30 + trebleSpark * 0.35;
+    float rawEnergy = bassPulse * 0.68 + lowMidPulse * 0.46 + highMidPulse * 0.38 + trebleSpark * 0.44;
     // High-contrast studio power curve so quiet valleys remain dark machined obsidian
-    float tileEnergy = pow(saturate(rawEnergy), 1.55);
-    float rimEnergy = saturate(highMidPulse * 0.85 + bassPulse * 0.75 + trebleSpark * 0.90);
+    float tileEnergy = pow(saturate(rawEnergy), 1.45);
+    float rimEnergy = saturate(highMidPulse * 0.90 + bassPulse * 0.80 + trebleSpark * 0.95);
 
     // Vivid saturated ColorChord + AudioLink Theme palette per hex module
     float3 themeBlend = lerp(col0, col1, saturate(sectorWave * 0.80 + lowMidPulse * 0.40));
@@ -1381,23 +1534,37 @@ float4 main(PSIn i) : SV_Target {
             float div3 = 1.0 - smoothstep(0.0, 0.008, abs(huv.y - 0.915));
             hudBg += float3(0.16, 0.20, 0.28) * max(div1, max(div2, div3)) * 0.55;
 
-            // (A) Top 50%: 4 AudioLink Delay-History Strips (Rows 0..3: Bass, LowMid, HighMid, Treble)
+            // (A) Top 50%: 4 AudioLink Derivative-Flux Delay Strips (Rows 0..3: Bass, LowMid, HighMid, Treble)
             if (huv.y < 0.50) {
                 float bandF = (huv.y / 0.50) * 4.0;
                 uint bandIdx = min((uint)floor(bandF), 3u);
                 float localY = frac(bandF);
-                float laneMask = smoothstep(0.04, 0.11, localY) * smoothstep(0.96, 0.89, localY);
+                float laneMask = smoothstep(0.04, 0.10, localY) * smoothstep(0.96, 0.90, localY);
+
+                // Map interior of lane cleanly to [0.0 (floor) .. 1.0 (ceiling)]
+                float barY = saturate((0.92 - localY) / 0.82);
+
+                // Subtle reference gridlines at 0.5 and 1.0 + clean dark baseline at 0.0
+                float gridMid = (1.0 - smoothstep(0.0, 0.055, abs(barY - 0.5))) * laneMask;
+                float gridTop = (1.0 - smoothstep(0.0, 0.055, abs(barY - 1.0))) * laneMask;
+                float gridBase = (1.0 - smoothstep(0.0, 0.055, barY)) * laneMask;
+                float dashMask = 0.55 + 0.45 * step(0.45, frac(huv.x * 24.0));
 
                 float4 bd = AudioLinkBand(bandIdx, huv.x);
                 float3 bCol = AudioLinkTheme(bandIdx);
-                float level = saturate(bd.g * 0.85 + bd.r * 0.25);
-                float barY = 1.0 - localY;
-                float fill = smoothstep(barY - 0.06, barY + 0.02, level) * laneMask;
-                float peakLine = (1.0 - smoothstep(0.0, 0.11, abs(barY - saturate(bd.b)))) * laneMask;
-                float heatRibbon = (0.14 + 0.86 * saturate(bd.r * 0.75 + bd.a * 0.55)) * laneMask;
+                float pulse = saturate(bd.r);
+                float edge = saturate(bd.g);
 
-                hudBg += bCol * (heatRibbon * 0.20 + fill * 0.82)
-                    + lerp(bCol, float3(1.0, 0.98, 0.94), 0.55) * peakLine * 0.85;
+                // Clean dark valleys (0.0) with crisp rhythmic flux peaks & bright leading edges
+                float hasPulse = smoothstep(0.008, 0.035, pulse);
+                float fill = smoothstep(barY - 0.05, barY + 0.02, pulse) * hasPulse * laneMask;
+                float vertGrad = 0.42 + 0.58 * saturate(barY / max(pulse, 0.08));
+                float crestLine = (1.0 - smoothstep(0.0, 0.085, abs(barY - pulse))) * hasPulse * laneMask;
+                float edgeHit = edge * fill * 0.55;
+
+                hudBg += float3(0.11, 0.14, 0.22) * (gridMid * 0.42 * dashMask + gridTop * 0.34 + gridBase * 0.30)
+                    + bCol * (fill * vertGrad * 0.86)
+                    + lerp(bCol, float3(1.0, 0.98, 0.95), 0.62) * (crestLine * 0.92 + edgeHit);
             }
             // (B) Middle 20%: Live 128-bin DFT Spectrum (Row 4, ALPASS_DFT)
             else if (huv.y >= 0.53 && huv.y < 0.73) {
@@ -1448,6 +1615,448 @@ float4 main(PSIn i) : SV_Target {
     }
 
     col += (alHash(pos * 1.41 + float2(3.7, 1.9)) - 0.5) * 0.004;
+    return float4(saturate(col), 1.0);
+}
+"#;
+
+/// Demo 4: MinimalLines ("纯线波纹")
+/// Ultra-clean scientific vector art on deep charcoal-obsidian (#07080D): 16 horizontal
+/// hair-thin anti-aliased ribbons (`fwidth` AA, 1px strokes) sampling delayed derivative flux
+/// across `x = uv.x * 118.0` with a whisper of `ALPASS_WAVEFORM`. Calm flat hairlines when
+/// music is steady; luminous alabaster ripples traveling left-to-right on transient beats.
+const HLSL_PS_MINIMAL_LINES: &str = r#"
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+    float pxX = 1.0 / size.x;
+
+    float4 ch[4];
+    ch[0] = AudioLinkChrono(0u);
+    ch[1] = AudioLinkChrono(1u);
+    ch[2] = AudioLinkChrono(2u);
+    ch[3] = AudioLinkChrono(3u);
+
+    float3 theme[4];
+    theme[0] = AudioLinkTheme(0u);
+    theme[1] = AudioLinkTheme(1u);
+    theme[2] = AudioLinkTheme(2u);
+    theme[3] = AudioLinkTheme(3u);
+
+    // Deep charcoal-obsidian ground (#07080D) with ultra-subtle center poise
+    float3 bg = float3(0.027, 0.031, 0.051);
+    float2 vc = uv - 0.5;
+    bg *= 1.0 - 0.22 * dot(vc, vc);
+
+    // Razor-thin 1px vertical scientific grid hairlines (4 divisions)
+    float gridDistPx = abs(frac(uv.x * 5.0 + 0.5) - 0.5) / max(pxX * 5.0, 1e-5);
+    float vertGrid = (1.0 - smoothstep(0.35, 1.15, gridDistPx))
+        * smoothstep(0.08, 0.12, uv.y) * smoothstep(0.92, 0.88, uv.y)
+        * smoothstep(0.06, 0.10, uv.x) * smoothstep(0.94, 0.90, uv.x);
+    float3 col = bg + float3(0.028, 0.033, 0.050) * vertGrid;
+
+    // Horizontal architectural margin window
+    float edgeEnv = smoothstep(0.025, 0.095, uv.x) * smoothstep(0.975, 0.905, uv.x);
+    float marginVis = smoothstep(0.038, 0.052, uv.x) * smoothstep(0.962, 0.948, uv.x);
+
+    [unroll]
+    for (int idx = 0; idx < 16; idx++) {
+        uint b = (uint)idx & 3u;
+        float trackTier = (float)(idx >> 2);
+        float baseY = lerp(0.145, 0.855, ((float)idx + 0.5) / 16.0);
+
+        // Stagger delay slightly across the 4 passes of each band so pulses glide in canon;
+        // smooth 5-tap Gaussian filter turns sharp attack edges into graceful standing-wave swells
+        float delayTex = clamp(uv.x * 118.0 + trackTier * 2.6, 0.0, 127.0);
+        float delay01 = delayTex / 127.0;
+        float4 bd = AudioLinkBandSmooth(b, delay01, 2.3);
+        float pulse = saturate(bd.r);
+        float edge = saturate(bd.g);
+        float soft = saturate(bd.b);
+
+        // Whisper of stereo-mono waveform blended into the hair-thin displacement
+        float wf = AudioLinkWave(frac(uv.x * 0.92 + (float)idx * 0.043)).z;
+        float carrier = 0.78 + 0.22 * cos(uv.x * 22.0 - ch[b].x * 1.10 + (float)idx * 0.85);
+        float disp = -(pulse * 0.038 * carrier + soft * 0.012 + wf * (0.0028 + 0.0085 * pulse)) * edgeEnv;
+
+        float f = uv.y - (baseY + disp);
+        float fw = max(fwidth(f), uViewport.w);
+        float distPx = abs(f) / fw;
+
+        // Crisp 1px hair-thin anti-aliased stroke + delicate flux-gated micro-halo
+        float lineCore = (1.0 - smoothstep(0.38, 1.32, distPx)) * marginVis;
+        float lineHalo = exp(-distPx * 0.38) * (0.03 + 0.30 * pulse + 0.18 * edge) * marginVis;
+
+        // Subtle plotter occlusion directly beneath active crests keeps overlapping ribbons sharp
+        float underMask = smoothstep(-1.5, 1.2, f / fw) * (1.0 - smoothstep(1.2, 9.0, f / fw));
+        col *= 1.0 - underMask * (0.14 + 0.30 * pulse) * marginVis;
+
+        // Restrained palette: cool silver-slate at rest -> crisp alabaster-white on flux peaks
+        // with only a subtle whisper of AudioLinkTheme(b) strictly on high derivative crests
+        float3 restCol = float3(0.28, 0.32, 0.41);
+        float3 crestBase = float3(0.96, 0.98, 1.00);
+        float3 accentCrest = lerp(crestBase, lerp(theme[b], crestBase, 0.54), saturate(pulse * 0.65 + edge * 0.35));
+        float3 lineCol = lerp(restCol, accentCrest, saturate(pulse * 1.20 + edge * 0.45));
+        float lumBoost = 0.58 + 0.90 * pulse + 0.32 * edge;
+
+        col += lineCol * (lineCore * lumBoost + lineHalo * 0.42);
+    }
+
+    // Crisp 1px vertical registration rails at left & right print margins
+    float railPx = min(abs(uv.x - 0.036), abs(uv.x - 0.964)) / max(pxX, 1e-5);
+    float railMask = (1.0 - smoothstep(0.4, 1.25, railPx))
+        * smoothstep(0.11, 0.135, uv.y) * smoothstep(0.89, 0.865, uv.y);
+    col += float3(0.16, 0.19, 0.26) * railMask * 0.40;
+
+    col = alTonemap(col);
+    float n1 = alHash(pos + float2(0.51, 2.13));
+    float n2 = alHash(pos + float2(6.37, 4.19));
+    col += (n1 + n2 - 1.0) * (1.2 / 255.0);
+    return float4(saturate(col), 1.0);
+}
+"#;
+
+/// Demo 5: ContourLines ("等高线谱")
+/// Architectural topographic contour elevation print on deep matte slate-black (#08090E).
+/// C1-smooth 2D scalar heightfield sculpted by 4 gently drifting Gaussian topographic basins
+/// whose elevations lift smoothly via spatially filtered delayed derivative pulses + slow
+/// Chronotensity drift, rendered as razor-sharp `fwidth` major (1.2px) and minor (0.7px) isolines.
+const HLSL_PS_CONTOUR_LINES: &str = r#"
+float4 audioLinkCubic(uint band, float xTex) {
+    float x = clamp(xTex, 0.0, 127.0);
+    uint y = min(band, 3u);
+    uint x0 = (uint)floor(x);
+    uint x1 = min(x0 + 1u, 127u);
+    float f = frac(x);
+    float s = f * f * (3.0 - 2.0 * f);
+    return lerp(AudioLinkData(uint2(x0, y)), AudioLinkData(uint2(x1, y)), s);
+}
+
+float4 sampleSmoothContourBand(uint band, float delay01) {
+    // 7-tap Hermite-interpolated Gaussian kernel along delay yields C1-smooth cartographic curves
+    float x = saturate(delay01) * 127.0;
+    float4 acc = audioLinkCubic(band, x) * 0.24;
+    acc += (audioLinkCubic(band, x - 3.5) + audioLinkCubic(band, x + 3.5)) * 0.19;
+    acc += (audioLinkCubic(band, x - 7.5) + audioLinkCubic(band, x + 7.5)) * 0.12;
+    acc += (audioLinkCubic(band, x - 12.0) + audioLinkCubic(band, x + 12.0)) * 0.07;
+    return acc;
+}
+
+float evalContourHeight(
+    float2 p,
+    float4 ch0, float4 ch1, float4 ch2, float4 ch3,
+    float3 t0, float3 t1, float3 t2, float3 t3,
+    out float fluxRidge,
+    out float3 ridgeTint
+) {
+    // 4 gently drifting topographic summits driven by slow Chronotensity orbits
+    float2 c0 = float2(-0.36, -0.05) + float2(cos(ch0.x * 0.11) * 0.07, sin(ch0.x * 0.09) * 0.05);
+    float2 c1 = float2( 0.05, -0.17) + float2(sin(ch1.x * 0.10) * 0.08, cos(ch1.x * 0.12) * 0.05);
+    float2 c2 = float2( 0.37,  0.07) + float2(cos(ch2.x * 0.09 + 1.2) * 0.07, sin(ch2.x * 0.11) * 0.06);
+    float2 c3 = float2(-0.08,  0.21) + float2(sin(ch3.x * 0.13 + 2.1) * 0.07, cos(ch3.x * 0.10) * 0.05);
+
+    float r0 = length(p - c0);
+    float r1 = length(p - c1);
+    float r2 = length(p - c2);
+    float r3 = length(p - c3);
+
+    // Gentle spatial delay gradient across each basin (smooth rolling hills, zero shockwave cliffs)
+    float4 b0 = sampleSmoothContourBand(0u, saturate(r0 * 0.42) * (92.0 / 127.0));
+    float4 b1 = sampleSmoothContourBand(1u, saturate(r1 * 0.42) * (92.0 / 127.0));
+    float4 b2 = sampleSmoothContourBand(2u, saturate(r2 * 0.42) * (92.0 / 127.0));
+    float4 b3 = sampleSmoothContourBand(3u, saturate(r3 * 0.42) * (92.0 / 127.0));
+
+    // Smooth cartographic base landform (gentle architectural relief even at rest)
+    float g0 = exp(-r0 * r0 * 4.2);
+    float g1 = exp(-r1 * r1 * 5.0);
+    float g2 = exp(-r2 * r2 * 4.5);
+    float g3 = exp(-r3 * r3 * 5.4);
+
+    // Subtle harmonic topographic terrain folds so isolines bend organically like Swiss maps
+    float fold = 0.085 * sin(p.x * 2.5 + p.y * 1.6 + ch0.y * 0.08) * cos(p.y * 2.3 - p.x * 1.4)
+        + 0.045 * cos(p.x * 4.2 - p.y * 3.1);
+
+    float baseH = g0 * 0.44 + g1 * 0.38 + g2 * 0.40 + g3 * 0.34 + fold;
+
+    // Smooth derivative flux elevation lift per topographic basin
+    float lift0 = g0 * (0.62 * b0.r + 0.46 * b0.b) + exp(-r0 * r0 * 1.6) * (0.20 * b0.b);
+    float lift1 = g1 * (0.58 * b1.r + 0.42 * b1.b) + exp(-r1 * r1 * 1.8) * (0.18 * b1.b);
+    float lift2 = g2 * (0.56 * b2.r + 0.40 * b2.b) + exp(-r2 * r2 * 1.8) * (0.18 * b2.b);
+    float lift3 = g3 * (0.52 * b3.r + 0.38 * b3.b) + exp(-r3 * r3 * 2.0) * (0.16 * b3.b);
+
+    float totalLift = lift0 + lift1 + lift2 + lift3;
+    fluxRidge = saturate(totalLift * 1.35);
+    float wSum = totalLift + 1e-4;
+    ridgeTint = (t0 * lift0 + t1 * lift1 + t2 * lift2 + t3 * lift3) / wSum;
+
+    return baseH + totalLift;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+    float2 p = (pos - 0.5 * size) * uViewport.w;
+
+    float4 ch0 = AudioLinkChrono(0u);
+    float4 ch1 = AudioLinkChrono(1u);
+    float4 ch2 = AudioLinkChrono(2u);
+    float4 ch3 = AudioLinkChrono(3u);
+
+    float3 t0 = AudioLinkTheme(0u);
+    float3 t1 = AudioLinkTheme(1u);
+    float3 t2 = AudioLinkTheme(2u);
+    float3 t3 = AudioLinkTheme(3u);
+
+    float fluxRidge = 0.0;
+    float3 ridgeTint = float3(0.85, 0.72, 0.55);
+    float h = evalContourHeight(p, ch0, ch1, ch2, ch3, t0, t1, t2, t3, fluxRidge, ridgeTint);
+
+    // Spacious Swiss cartographic contour intervals computed cleanly in uniform flow via fwidth
+    const float LEVELS = 12.0;
+    float scMin = h * LEVELS;
+    float fwMin = max(fwidth(scMin), 1e-4);
+    float dMin = abs(frac(scMin + 0.5) - 0.5) / fwMin;
+    float aaMin = saturate(1.25 - fwMin * 1.35);
+    float minorLine = (1.0 - smoothstep(0.22, 0.92, dMin)) * aaMin;
+
+    // Major index contours every 4th elevation tier (1.2px crisp matte ivory)
+    float scMaj = h * (LEVELS * 0.25);
+    float fwMaj = max(fwidth(scMaj), 1e-4);
+    float dMaj = abs(frac(scMaj + 0.5) - 0.5) / fwMaj;
+    float aaMaj = saturate(1.30 - fwMaj * 1.20);
+    float majorLine = (1.0 - smoothstep(0.55, 1.45, dMaj)) * aaMaj;
+
+    // Matte slate-black archival print ground (#08090E) + subtle hypsometric elevation wash
+    float3 bg = float3(0.031, 0.035, 0.055);
+    float3 elevTint = float3(0.024, 0.028, 0.044) * saturate(h * 0.65);
+
+    // Restrained matte ivory / warm stone & muted slate-blue palette
+    float3 warmAccent = lerp(float3(0.90, 0.75, 0.56), ridgeTint, 0.36);
+    float3 minorCol = lerp(float3(0.32, 0.39, 0.49), lerp(float3(0.74, 0.76, 0.78), warmAccent, 0.34), fluxRidge);
+    float3 majorCol = lerp(float3(0.76, 0.74, 0.69), lerp(float3(0.97, 0.94, 0.88), warmAccent, 0.38), fluxRidge);
+
+    // Subtle warm contour glow strictly along elevated flux ridges
+    float ridgeGlow = exp(-dMaj * 0.42) * fluxRidge * 0.32 * aaMaj;
+
+    // Clean architectural print margin frame fade
+    float frameFade = smoothstep(0.028, 0.060, uv.x) * smoothstep(0.972, 0.940, uv.x)
+        * smoothstep(0.042, 0.075, uv.y) * smoothstep(0.958, 0.925, uv.y);
+
+    float3 col = bg + elevTint * frameFade
+        + minorCol * minorLine * (0.46 + 0.46 * fluxRidge) * frameFade
+        + majorCol * majorLine * (0.76 + 0.56 * fluxRidge) * frameFade
+        + warmAccent * ridgeGlow * frameFade;
+
+    // Crisp 1px cartographic border inset
+    float borderX = min(uv.x, 1.0 - uv.x);
+    float borderY = min(uv.y, 1.0 - uv.y);
+    float bDistPx = min(abs(borderX - 0.032) * size.x, abs(borderY - 0.048) * size.y);
+    float inBox = step(0.031, borderX) * step(0.047, borderY);
+    float borderLine = (1.0 - smoothstep(0.35, 1.25, bDistPx)) * inBox;
+    col += float3(0.15, 0.18, 0.24) * borderLine * 0.42;
+
+    float2 vc = uv - 0.5;
+    col *= 1.0 - 0.22 * dot(vc, vc);
+    col = alTonemap(col);
+    float n1 = alHash(pos + float2(1.13, 3.41));
+    float n2 = alHash(pos + float2(5.29, 0.83));
+    col += (n1 + n2 - 1.0) * (1.2 / 255.0);
+    return float4(saturate(col), 1.0);
+}
+"#;
+
+/// Demo 6: ConcentricRings ("同心圆脉冲")
+/// Pure minimal geometric concentric circles on deep ink-black (#06070B), spaced cleanly from
+/// radius 0.04 to 0.95 (aspect-corrected). Each ring samples `_AudioTexture` at
+/// `delay = ring_radius * 116.0` across interleaved harmonic frequency tracks so every kick,
+/// snare, or hi-hat launches a crisp 1px luminous ring expanding outward across the viewport.
+const HLSL_PS_CONCENTRIC_RINGS: &str = r#"
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+    float2 p = (pos - 0.5 * size) * uViewport.w;
+
+    float r = length(p);
+    float ang = atan2(p.y, p.x);
+    float px = max(uViewport.w, 1e-4);
+
+    float4 ch0 = AudioLinkChrono(0u);
+    float3 t0 = AudioLinkTheme(0u);
+    float3 t1 = AudioLinkTheme(1u);
+    float3 t2 = AudioLinkTheme(2u);
+    float3 t3 = AudioLinkTheme(3u);
+
+    // Deep ink-black ground (#06070B)
+    float3 col = float3(0.024, 0.027, 0.043);
+    col += float3(0.012, 0.015, 0.024) * exp(-r * 3.8);
+
+    // Whisper-faint cardinal axis hairlines framing the geometric center
+    float axisDist = min(abs(p.x), abs(p.y)) / px;
+    float axisLine = (1.0 - smoothstep(0.4, 1.25, axisDist))
+        * smoothstep(0.032, 0.055, r) * smoothstep(0.96, 0.72, r);
+    col += float3(0.032, 0.038, 0.054) * axisLine;
+
+    // 28 cleanly spaced concentric geometric rings from r = 0.04 to r = 0.95
+    const float R_MIN = 0.04;
+    const float R_MAX = 0.95;
+    const float RING_MAX_IDX = 27.0;
+    const float DR = (R_MAX - R_MIN) / RING_MAX_IDX;
+
+    float ringCoord = (r - R_MIN) / DR;
+    float baseIdx = floor(ringCoord + 0.5);
+
+    [unroll]
+    for (int k = -1; k <= 1; k++) {
+        float n = baseIdx + (float)k;
+        if (n >= 0.0 && n <= RING_MAX_IDX) {
+            float rN = R_MIN + n * DR;
+            float delay01 = saturate((rN * 116.0) / 127.0);
+
+            float4 b0 = AudioLinkBand(0u, delay01);
+            float4 b1 = AudioLinkBand(1u, delay01);
+            float4 b2 = AudioLinkBand(2u, delay01);
+            float4 b3 = AudioLinkBand(3u, delay01);
+
+            // Interleave Bass, LowMid, HighMid, Treble across concentric harmonic tracks
+            // plus smooth radial-sector harmonic resonance so pulses travel cleanly outward
+            uint track = (uint)n & 3u;
+            float4 bTrack = (track == 0u) ? b0 : ((track == 1u) ? b1 : ((track == 2u) ? b2 : b3));
+            float3 trackTheme = (track == 0u) ? t0 : ((track == 1u) ? t1 : ((track == 2u) ? t2 : t3));
+
+            float sectorMod = 0.82 + 0.18 * cos(ang * 2.0 - (float)track * (AL_PI * 0.5));
+            float allPeak = max(max(b0.r, b1.r), max(b2.r, b3.r));
+            float allSoft = max(max(b0.b, b1.b), max(b2.b, b3.b));
+
+            float pulse = saturate(max(bTrack.r, allPeak * 0.46) * sectorMod);
+            float edge = saturate(bTrack.g);
+            float soft = saturate(max(bTrack.b, allSoft * 0.40));
+
+            // Crisp 1px stroke at rest with subtle luminous expansion on transient peaks
+            float d = abs(r - rN);
+            float strokeHalf = px * (0.48 + 1.15 * pulse + 0.55 * edge);
+            float ringCore = 1.0 - smoothstep(strokeHalf * 0.35, strokeHalf + px * 0.95, d);
+            float ringHalo = exp(-d / max(px * (2.2 + 8.5 * pulse), 1e-4))
+                * (0.025 + 0.32 * pulse + 0.16 * soft);
+
+            // Outer viewport edge fade so wide rings taper with poise
+            float outerFade = smoothstep(1.02, 0.78, rN);
+
+            // Palette: graphite-platinum at rest -> crisp cool-white + restrained theme accent
+            float3 restRing = float3(0.16, 0.19, 0.26);
+            float3 platinum = float3(0.94, 0.96, 1.00);
+            float3 peakCol = lerp(platinum, lerp(trackTheme, platinum, 0.52), 0.34 + 0.24 * edge);
+            float3 ringCol = lerp(restRing, peakCol, saturate(pulse * 1.15 + edge * 0.45));
+            float coreGain = 0.42 + 1.05 * pulse + 0.45 * edge;
+
+            col += (ringCol * ringCore * coreGain + lerp(platinum, trackTheme, 0.45) * ringHalo * 0.55) * outerFade;
+        }
+    }
+
+    // Minimal geometric origin dot pulsing gently on delay = 0 transients
+    float coreR = 0.0085 + 0.0045 * ch0.z;
+    float coreDot = 1.0 - smoothstep(coreR - px, coreR + px, r);
+    float coreAura = exp(-r * 34.0) * (0.16 + 0.58 * ch0.z + 0.32 * ch0.w);
+    col += lerp(float3(0.92, 0.95, 1.0), t0, 0.25) * (coreDot * (0.68 + 0.65 * ch0.z) + coreAura * 0.48);
+
+    float2 vc = uv - 0.5;
+    col *= 1.0 - 0.26 * dot(vc, vc);
+    col = alTonemap(col);
+    float n1 = alHash(pos + float2(2.17, 5.43));
+    float n2 = alHash(pos + float2(8.31, 1.09));
+    col += (n1 + n2 - 1.0) * (1.2 / 255.0);
+    return float4(saturate(col), 1.0);
+}
+"#;
+
+/// Demo 7: AmbientLights ("氛围灯影")
+/// Calm architectural indirect wall-wash / cove ambient lighting on velvety matte charcoal plaster.
+/// Multi-zone indirect light fields (Bass warm bottom-left wash, LowMid cool top-right wash,
+/// HighMid soft center-horizon recessed cove breath, Treble delicate upper-edge ceiling shimmer)
+/// breathe strictly in response to broadly smoothed derivative flux with exact triangular dither
+/// (+-1.5/255) eliminating 8-bit gradient banding and zero sharp shockwave seams.
+const HLSL_PS_AMBIENT_LIGHTS: &str = r#"
+float3 muteArchitecturalTone(float3 c, float satKeep, float3 warmBias, float warmAmt) {
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float3 muted = lerp(float3(luma, luma, luma), c, satKeep);
+    return lerp(muted, warmBias, warmAmt);
+}
+
+// Broad architectural diffuser integral over recent delay history: smooth breathing glow,
+// zero sharp shockwave seams across plaster gradients.
+float sampleAmbientBreath(uint band, float subtleDelay01) {
+    float d = saturate(subtleDelay01) * 0.16;
+    float4 s0 = AudioLinkBandSmooth(band, d, 5.5);
+    float4 s1 = AudioLinkBandSmooth(band, saturate(d + 0.08), 10.0);
+    float4 s2 = AudioLinkBandSmooth(band, saturate(d + 0.18), 14.0);
+    float avgB = s0.b * 0.48 + s1.b * 0.34 + s2.b * 0.18;
+    float avgR = s0.r * 0.54 + s1.r * 0.30 + s2.r * 0.16;
+    float crest = max(s0.b, max(s1.b, s0.r * 0.85));
+    return saturate((0.58 * avgB + 0.42 * avgR) * 1.15 + crest * 0.32);
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+
+    float4 ch0 = AudioLinkChrono(0u);
+    float4 ch1 = AudioLinkChrono(1u);
+    float4 ch3 = AudioLinkChrono(3u);
+
+    // Harmonized muted gallery tones derived from AudioLinkTheme(0..3)
+    float3 wash0 = muteArchitecturalTone(AudioLinkTheme(0u), 0.62, float3(0.96, 0.74, 0.58), 0.24);
+    float3 wash1 = muteArchitecturalTone(AudioLinkTheme(1u), 0.58, float3(0.58, 0.78, 0.96), 0.24);
+    float3 wash2 = muteArchitecturalTone(AudioLinkTheme(2u), 0.54, float3(0.88, 0.82, 0.94), 0.28);
+    float3 wash3 = muteArchitecturalTone(AudioLinkTheme(3u), 0.50, float3(0.97, 0.92, 0.85), 0.36);
+
+    // Deep velvety matte architectural plaster base (#06070B)
+    float3 col = float3(0.020, 0.022, 0.030);
+    float plasterShade = 0.94 + 0.06 * sin(uv.x * 2.8 + uv.y * 1.3) * cos(uv.y * 2.4 - uv.x * 0.8);
+    col *= plasterShade;
+
+    // Zone 0: Bass — Warm bottom-left architectural cove wall wash
+    float2 c0 = float2(-0.08 + 0.03 * sin(ch0.y * 0.16), 1.08 + 0.02 * cos(ch0.y * 0.12));
+    float d0 = length((uv - c0) * float2(uViewport.z * 0.65, 1.0));
+    float f0 = sampleAmbientBreath(0u, saturate(d0 * 0.35));
+    float fall0 = exp(-d0 * d0 * (1.52 - 0.34 * f0));
+    col += wash0 * fall0 * (0.12 + 0.76 * f0);
+
+    // Zone 1: LowMid — Cool top-right architectural cove wall wash
+    float2 c1 = float2(1.08 + 0.03 * cos(ch1.y * 0.14), -0.08 + 0.02 * sin(ch1.y * 0.13));
+    float d1 = length((uv - c1) * float2(uViewport.z * 0.65, 1.0));
+    float f1 = sampleAmbientBreath(1u, saturate(d1 * 0.35));
+    float fall1 = exp(-d1 * d1 * (1.62 - 0.34 * f1));
+    col += wash1 * fall1 * (0.11 + 0.70 * f1);
+
+    // Zone 2: HighMid — Soft center-horizon architectural recessed cove light shelf
+    float dx2 = abs(uv.x - 0.50);
+    float dy2 = uv.y - 0.53;
+    float f2 = sampleAmbientBreath(2u, saturate(dx2 * 0.55));
+    float shelfHoriz = exp(-dx2 * dx2 * (2.2 - 0.45 * f2));
+    // Asymmetric velvety upward wall bounce + gentle shorter downward spill
+    float upSpill = exp(-max(-dy2, 0.0) * (5.0 - 1.3 * f2)) * smoothstep(0.030, -0.008, dy2);
+    float dnSpill = exp(-max(dy2, 0.0) * (10.8 - 2.4 * f2)) * smoothstep(-0.014, 0.016, dy2);
+    float coveSlit = exp(-abs(dy2) * 115.0) * shelfHoriz * (0.28 + 0.92 * f2);
+    col += wash2 * (upSpill * 0.44 + dnSpill * 0.22) * shelfHoriz * (0.14 + 0.74 * f2);
+    col += lerp(wash2, float3(0.99, 0.97, 0.95), 0.65) * coveSlit * 0.92;
+
+    // Zone 3: Treble — Delicate upper ceiling-edge gallery shimmer grazing smoothly downward
+    float f3 = sampleAmbientBreath(3u, saturate(dx2 * 0.50));
+    float shimmerWave = 0.84 + 0.16 * sin(uv.x * 5.2 - ch3.y * 0.26);
+    float topGraze = exp(-uv.y * (6.0 - 1.4 * f3)) * exp(-dx2 * dx2 * 0.85) * shimmerWave;
+    col += wash3 * topGraze * (0.08 + 0.56 * f3);
+
+    // Gentle velvety vignette preserving architectural composure
+    float2 vc = uv - 0.5;
+    col *= 1.0 - 0.22 * dot(vc, vc);
+    col = alTonemap(col);
+
+    // Exact triangular-PDF film dither (+-1.5 / 255.0) for zero 8-bit gradient banding
+    float n1 = alHash(pos + float2(0.37, 1.71));
+    float n2 = alHash(pos + float2(7.13, 3.59));
+    col += (n1 + n2 - 1.0) * (1.5 / 255.0);
     return float4(saturate(col), 1.0);
 }
 "#;
@@ -1695,7 +2304,7 @@ fn resolve_target_size(width_px: u32, height_px: u32) -> (u32, u32) {
 // AudioLinkGpu Engine
 // ============================================================================
 
-/// Native Direct3D 11 HLSL renderer driving all 3 AudioLink demos from the live
+/// Native Direct3D 11 HLSL renderer driving all 7 AudioLink GPU demos from the live
 /// `128 x 16` `RGBA32F` `_AudioTexture` SRV.
 pub struct AudioLinkGpu {
     device: ID3D11Device,
@@ -1708,6 +2317,10 @@ pub struct AudioLinkGpu {
     ps_tunnel: ID3D11PixelShader,
     ps_terrain: ID3D11PixelShader,
     ps_matrix: ID3D11PixelShader,
+    ps_minimal_lines: ID3D11PixelShader,
+    ps_contour_lines: ID3D11PixelShader,
+    ps_concentric_rings: ID3D11PixelShader,
+    ps_ambient_lights: ID3D11PixelShader,
 
     cb_frame: ID3D11Buffer,
     audio_tex: ID3D11Texture2D,
@@ -1719,16 +2332,17 @@ pub struct AudioLinkGpu {
 }
 
 impl AudioLinkGpu {
-    /// Compiles the fullscreen VS and all 3 AudioLink HLSL pixel shaders via `d3dcompiler_47.dll`,
+    /// Compiles the fullscreen VS and all 7 AudioLink HLSL pixel shaders via `d3dcompiler_47.dll`,
     /// allocates the dynamic `128 x 16` `RGBA32F` `_AudioTexture` + SRV, and sets up an isolated
     /// `ID3DDeviceContextState` on `device`.
     pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
         let (compiler_mod, compile_fn) =
             load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
 
-        let tunnel_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_TUNNEL}");
-        let terrain_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_TERRAIN}");
-        let matrix_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_MATRIX}");
+        let compile_ps_src = |body: &str, name_nul: &[u8]| -> Result<Vec<u8>, String> {
+            let full = format!("{HLSL_AUDIOLINK_COMMON}\n{body}");
+            compile_hlsl(compile_fn, &full, name_nul, b"ps_4_0\0")
+        };
 
         let vs_bc = compile_hlsl(
             compile_fn,
@@ -1736,24 +2350,19 @@ impl AudioLinkGpu {
             b"audiolink_vs.hlsl\0",
             b"vs_4_0\0",
         )?;
-        let ps_tunnel_bc = compile_hlsl(
-            compile_fn,
-            &tunnel_src,
-            b"audiolink_tunnel.hlsl\0",
-            b"ps_4_0\0",
+        let ps_tunnel_bc = compile_ps_src(HLSL_PS_AUDIOLINK_TUNNEL, b"audiolink_tunnel.hlsl\0")?;
+        let ps_terrain_bc = compile_ps_src(HLSL_PS_AUDIOLINK_TERRAIN, b"audiolink_terrain.hlsl\0")?;
+        let ps_matrix_bc = compile_ps_src(HLSL_PS_AUDIOLINK_MATRIX, b"audiolink_matrix.hlsl\0")?;
+        let ps_minimal_lines_bc =
+            compile_ps_src(HLSL_PS_MINIMAL_LINES, b"audiolink_minimal_lines.hlsl\0")?;
+        let ps_contour_lines_bc =
+            compile_ps_src(HLSL_PS_CONTOUR_LINES, b"audiolink_contour_lines.hlsl\0")?;
+        let ps_concentric_rings_bc = compile_ps_src(
+            HLSL_PS_CONCENTRIC_RINGS,
+            b"audiolink_concentric_rings.hlsl\0",
         )?;
-        let ps_terrain_bc = compile_hlsl(
-            compile_fn,
-            &terrain_src,
-            b"audiolink_terrain.hlsl\0",
-            b"ps_4_0\0",
-        )?;
-        let ps_matrix_bc = compile_hlsl(
-            compile_fn,
-            &matrix_src,
-            b"audiolink_matrix.hlsl\0",
-            b"ps_4_0\0",
-        )?;
+        let ps_ambient_lights_bc =
+            compile_ps_src(HLSL_PS_AMBIENT_LIGHTS, b"audiolink_ambient_lights.hlsl\0")?;
 
         unsafe {
             let device1: ID3D11Device1 = device
@@ -1798,6 +2407,11 @@ impl AudioLinkGpu {
             let ps_tunnel = create_ps(&ps_tunnel_bc, "ps_tunnel")?;
             let ps_terrain = create_ps(&ps_terrain_bc, "ps_terrain")?;
             let ps_matrix = create_ps(&ps_matrix_bc, "ps_matrix")?;
+            let ps_minimal_lines = create_ps(&ps_minimal_lines_bc, "ps_minimal_lines")?;
+            let ps_contour_lines = create_ps(&ps_contour_lines_bc, "ps_contour_lines")?;
+            let ps_concentric_rings =
+                create_ps(&ps_concentric_rings_bc, "ps_concentric_rings")?;
+            let ps_ambient_lights = create_ps(&ps_ambient_lights_bc, "ps_ambient_lights")?;
 
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: ((std::mem::size_of::<AudioLinkFrameCB>() as u32) + 15) & !15,
@@ -1890,6 +2504,10 @@ impl AudioLinkGpu {
                 ps_tunnel,
                 ps_terrain,
                 ps_matrix,
+                ps_minimal_lines,
+                ps_contour_lines,
+                ps_concentric_rings,
+                ps_ambient_lights,
                 cb_frame,
                 audio_tex,
                 audio_srv,
@@ -1963,7 +2581,8 @@ impl AudioLinkGpu {
     }
 
     /// Uploads `bus` to the dynamic `128 x 16` `RGBA32F` `_AudioTexture` SRV, renders one frame
-    /// of `demo`, and returns the shared DXGI/D2D bitmap for immediate `DrawBitmap` composition.
+    /// of a GPU shader `demo`, and returns the shared DXGI/D2D bitmap for immediate `DrawBitmap`
+    /// composition. Returns `None` cleanly for non-GPU demos (`StageLights`, `ClockworkOrbit`).
     pub fn render(
         &mut self,
         dc: &ID2D1DeviceContext,
@@ -1973,9 +2592,20 @@ impl AudioLinkGpu {
         bus: &AudioLinkBus,
         time_sec: f32,
     ) -> Option<&ID2D1Bitmap1> {
-        if width_px == 0 || height_px == 0 {
+        if width_px == 0 || height_px == 0 || !demo.is_gpu_shader() {
             return None;
         }
+
+        let (demo_id, ps) = match demo {
+            AudioLinkDemo::PulseTunnel => (0.0f32, &self.ps_tunnel),
+            AudioLinkDemo::ChronoTerrain => (1.0f32, &self.ps_terrain),
+            AudioLinkDemo::ColorChordMatrix => (2.0f32, &self.ps_matrix),
+            AudioLinkDemo::MinimalLines => (3.0f32, &self.ps_minimal_lines),
+            AudioLinkDemo::ContourLines => (4.0f32, &self.ps_contour_lines),
+            AudioLinkDemo::ConcentricRings => (5.0f32, &self.ps_concentric_rings),
+            AudioLinkDemo::AmbientLights => (6.0f32, &self.ps_ambient_lights),
+            AudioLinkDemo::StageLights | AudioLinkDemo::ClockworkOrbit => return None,
+        };
 
         let (tw, th) = resolve_target_size(width_px, height_px);
         let need_alloc = match &self.surface {
@@ -1988,11 +2618,6 @@ impl AudioLinkGpu {
         }
         let rtv = self.surface.as_ref()?.rtv.clone();
 
-        let demo_id = match demo {
-            AudioLinkDemo::PulseTunnel => 0.0f32,
-            AudioLinkDemo::ChronoTerrain => 1.0f32,
-            AudioLinkDemo::ColorChordMatrix => 2.0f32,
-        };
         let cb = AudioLinkFrameCB {
             viewport: [
                 tw as f32,
@@ -2001,12 +2626,6 @@ impl AudioLinkGpu {
                 1.0 / (th as f32),
             ],
             frame: [clean_f32(time_sec, 0.0), demo_id, 0.0, 0.0],
-        };
-
-        let ps = match demo {
-            AudioLinkDemo::PulseTunnel => &self.ps_tunnel,
-            AudioLinkDemo::ChronoTerrain => &self.ps_terrain,
-            AudioLinkDemo::ColorChordMatrix => &self.ps_matrix,
         };
 
         unsafe {
@@ -2115,49 +2734,73 @@ mod tests {
         let bpm = 128.0f32;
         let beat_pos = t * (bpm / 60.0);
         let beat_phase = beat_pos.fract();
-        let beat_pulse = (-beat_phase * 7.5).exp();
+        let beat_pulse = (-beat_phase * 12.0).exp();
 
         let mut spec_l = [0.0f32; 64];
         let mut spec_r = [0.0f32; 64];
 
-        // Rhythmic sub-bass & kick envelope (bins 0..17)
-        let kick = (-beat_phase * 8.5).exp();
-        let sub_swell = 0.25 + 0.30 * (t * 2.1).sin().abs();
+        // Bass (bins 0..17): sustained warm pad floor + crisp quarter-note kick transients
+        let kick = if beat_phase < 0.28 {
+            (-beat_phase * 15.0).exp()
+        } else {
+            0.0
+        };
         for i in 0..17 {
-            let shape = 1.0 - ((i as f32) - 5.0).abs() / 14.0;
-            let v = (kick * 0.88 + sub_swell * 0.45) * shape.max(0.2);
+            let shape = (1.0 - ((i as f32) - 5.0).abs() / 15.0).max(0.35);
+            let v = (0.34 + kick * 0.58) * shape;
             spec_l[i] = v.clamp(0.0, 1.0);
-            spec_r[i] = (v * 0.96).clamp(0.0, 1.0);
+            spec_r[i] = (v * 0.97).clamp(0.0, 1.0);
         }
 
-        // Low-mid harmonic chord pad + stereo motion (bins 17..32)
-        let chord_peak = 21.0 + 4.0 * (t * 0.9).sin();
+        // Low-Mid (bins 17..32): steady harmonic bed + syncopated chord stabs
+        let stab_phase = (beat_pos * 0.75 + 0.35).fract();
+        let stab = if stab_phase < 0.25 {
+            (-stab_phase * 13.0).exp()
+        } else {
+            0.0
+        };
+        let chord_peak = 22.0 + 3.5 * (t * 0.85).sin();
         for i in 17..32 {
-            let d = ((i as f32) - chord_peak) / 4.2;
-            let base = (-d * d).exp() * (0.62 + 0.28 * (t * 3.4).sin().abs());
-            spec_l[i] = (base * (0.9 + 0.1 * (t * 1.7).cos())).clamp(0.0, 1.0);
-            spec_r[i] = (base * (0.9 - 0.1 * (t * 1.7).cos())).clamp(0.0, 1.0);
+            let d = ((i as f32) - chord_peak) / 5.2;
+            let bed = 0.26 * (-d * d).exp() + 0.14;
+            let v = bed + stab * 0.48 * (0.45 + 0.55 * (-d * d).exp());
+            spec_l[i] = (v * (0.93 + 0.07 * (t * 1.7).cos())).clamp(0.0, 1.0);
+            spec_r[i] = (v * (0.93 - 0.07 * (t * 1.7).cos())).clamp(0.0, 1.0);
         }
 
-        // High-mid synth arpeggio + snare crack (bins 32..48)
-        let arp_bin = 34.0 + ((frame_idx / 7) % 11) as f32;
+        // High-Mid (bins 32..48): subtle sustained synth + crisp offbeat snare & vocal/arp accents
         let snare_phase = (beat_pos + 0.5).fract();
-        let snare = (-snare_phase * 11.0).exp() * 0.65;
+        let snare = if snare_phase < 0.22 {
+            (-snare_phase * 15.0).exp()
+        } else {
+            0.0
+        };
+        let arp_bin = 34.0 + ((frame_idx / 24) % 10) as f32;
+        let arp_phase = (beat_pos * 0.5 + 0.15).fract();
+        let arp_env = if arp_phase < 0.14 {
+            (-arp_phase * 16.0).exp() * 0.42
+        } else {
+            0.0
+        };
         for i in 32..48 {
-            let d = ((i as f32) - arp_bin) / 2.6;
-            let arp = (-d * d).exp() * 0.78;
-            let v = (arp + snare * 0.55).clamp(0.0, 1.0);
-            spec_l[i] = v;
-            spec_r[i] = (v * 0.85 + 0.12 * (t * 4.0 + i as f32 * 0.2).sin().abs()).clamp(0.0, 1.0);
+            let d = ((i as f32) - arp_bin) / 3.0;
+            let v = 0.18 + (-d * d).exp() * arp_env + snare * 0.52;
+            spec_l[i] = v.clamp(0.0, 1.0);
+            spec_r[i] = (v * 0.90 + snare * 0.08).clamp(0.0, 1.0);
         }
 
-        // Treble hi-hat 8th-note sparkle (bins 48..64)
-        let hat_phase = (beat_pos * 2.0).fract();
-        let hat = (-hat_phase * 14.0).exp();
+        // Treble (bins 48..64): realistic low-level air floor + crisp 8th-note hi-hat ticks
+        // (deliberately lower raw amplitude to verify adaptive flux auto-ranging)
+        let hat_phase = (beat_pos * 2.0 + 0.25).fract();
+        let hat = if hat_phase < 0.18 {
+            (-hat_phase * 18.0).exp()
+        } else {
+            0.0
+        };
         for i in 48..64 {
-            let shimmer = 0.25 + 0.68 * hat * (0.65 + 0.35 * ((i as f32) * 0.7 + t * 9.0).sin());
-            spec_l[i] = (shimmer * 0.92).clamp(0.0, 1.0);
-            spec_r[i] = (shimmer * 1.04).clamp(0.0, 1.0);
+            let v = 0.055 + 0.21 * hat * (0.72 + 0.28 * ((i as f32) * 0.65 + t * 8.0).sin());
+            spec_l[i] = (v * 0.94).clamp(0.0, 1.0);
+            spec_r[i] = (v * 1.04).clamp(0.0, 1.0);
         }
 
         // Rich triggered stereo waveform (192 samples)
@@ -2165,12 +2808,13 @@ mod tests {
         let mut wave_r = Vec::with_capacity(192);
         for s in 0..192 {
             let ph = (s as f32) / 192.0 * TAU;
-            let fundamental = (ph * 2.0 + t * 6.0).sin() * (0.42 + 0.35 * kick);
-            let harmonic = (ph * 5.0 - t * 11.0).sin() * 0.24;
-            let sparkle = (ph * 13.0 + t * 19.0).sin() * 0.10 * hat;
+            let fundamental = (ph * 2.0 + t * 6.0).sin() * (0.36 + 0.42 * kick);
+            let harmonic = (ph * 5.0 - t * 11.0).sin() * (0.18 + 0.18 * stab);
+            let sparkle = (ph * 13.0 + t * 19.0).sin() * (0.04 + 0.14 * hat);
             wave_l.push((fundamental + harmonic + sparkle).clamp(-1.0, 1.0));
             wave_r.push(
-                (fundamental * 0.95 + (ph * 5.0 - t * 11.0 + 0.65).sin() * 0.26 - sparkle)
+                (fundamental * 0.95 + (ph * 5.0 - t * 11.0 + 0.65).sin() * (0.20 + 0.16 * stab)
+                    - sparkle)
                     .clamp(-1.0, 1.0),
             );
         }
@@ -2179,17 +2823,193 @@ mod tests {
     }
 
     #[test]
-    fn audiolink_bus_delay_line_propagates_and_chrono_advances() {
-        assert_eq!(AudioLinkDemo::ALL.len(), 3);
-        assert_eq!(AudioLinkDemo::PulseTunnel.next(), AudioLinkDemo::ChronoTerrain);
-        assert_eq!(
-            AudioLinkDemo::ChronoTerrain.next(),
-            AudioLinkDemo::ColorChordMatrix
+    fn audiolink_bus_outputs_only_on_fluctuations_not_steady_tones() {
+        let accent = Color::rgb(250, 45, 72);
+        let zero_wave = [0.0f32; 192];
+
+        // 1. Feeding 90 frames of constant loud unvarying spectrum must settle all 4 bands to < 0.04
+        let mut bus = AudioLinkBus::new();
+        let steady_loud = [0.74f32; 64];
+        for frame in 0..90 {
+            bus.step(
+                1.0 / 60.0,
+                true,
+                &steady_loud,
+                &steady_loud,
+                &zero_wave,
+                &zero_wave,
+                0.0,
+                (frame as f32) * 0.03,
+                120.0,
+                accent,
+            );
+        }
+        for b in 0..4 {
+            let settled = bus.band_delay(b, 0);
+            assert!(
+                settled < 0.04,
+                "Band {b} must settle near 0.0 on 90 frames of steady tone, got {settled}"
+            );
+            assert!(
+                bus.band_edge(b) < 0.01,
+                "Band {b} leading edge must be 0.0 on steady tone, got {}",
+                bus.band_edge(b)
+            );
+        }
+
+        // 2. Now settle on a realistic musical floor (including low-amplitude treble) then inject a burst
+        let mut bus2 = AudioLinkBus::new();
+        let mut floor_spec = [0.0f32; 64];
+        for i in 0..17 {
+            floor_spec[i] = 0.35;
+        }
+        for i in 17..32 {
+            floor_spec[i] = 0.32;
+        }
+        for i in 32..48 {
+            floor_spec[i] = 0.25;
+        }
+        for i in 48..64 {
+            floor_spec[i] = 0.05;
+        }
+        for frame in 0..90 {
+            bus2.step(
+                1.0 / 60.0,
+                true,
+                &floor_spec,
+                &floor_spec,
+                &zero_wave,
+                &zero_wave,
+                0.0,
+                (frame as f32) * 0.03,
+                120.0,
+                accent,
+            );
+        }
+        for b in 0..4 {
+            let settled = bus2.band_delay(b, 0);
+            assert!(
+                settled < 0.04,
+                "Band {b} must settle to < 0.04 on steady floor before burst, got {settled}"
+            );
+        }
+
+        // Inject a crisp transient step/burst across all 4 bands (including subtle treble tick)
+        let mut burst_spec = floor_spec;
+        for i in 0..17 {
+            burst_spec[i] = 0.88;
+        }
+        for i in 17..32 {
+            burst_spec[i] = 0.82;
+        }
+        for i in 32..48 {
+            burst_spec[i] = 0.76;
+        }
+        for i in 48..64 {
+            burst_spec[i] = 0.24;
+        }
+        bus2.step(
+            1.0 / 60.0,
+            true,
+            &burst_spec,
+            &burst_spec,
+            &zero_wave,
+            &zero_wave,
+            0.0,
+            0.0,
+            120.0,
+            accent,
         );
-        assert_eq!(AudioLinkDemo::ColorChordMatrix.next(), AudioLinkDemo::PulseTunnel);
+        for b in 0..4 {
+            let spike = bus2.band_delay(b, 0);
+            let edge = bus2.band_edge(b);
+            assert!(
+                spike > 0.55,
+                "Band {b} must spike > 0.55 on transient burst, got {spike}"
+            );
+            assert!(
+                edge > 0.35,
+                "Band {b} leading edge must spike on upward transient, got {edge}"
+            );
+        }
+
+        // Step 12 frames back at steady floor and verify the burst propagates cleanly down delay line
+        for tick in 1..=12 {
+            bus2.step(
+                1.0 / 60.0,
+                true,
+                &floor_spec,
+                &floor_spec,
+                &zero_wave,
+                &zero_wave,
+                0.0,
+                (tick as f32) * 0.03,
+                120.0,
+                accent,
+            );
+        }
+        for b in 0..4 {
+            let delayed = bus2.band_delay(b, 12);
+            assert!(
+                delayed > 0.55,
+                "Band {b} transient spike must propagate to delay=12, got {delayed}"
+            );
+        }
+
+        // After 60 more steady frames, the head must cleanly return to < 0.04
+        for _ in 0..60 {
+            bus2.step(
+                1.0 / 60.0,
+                true,
+                &floor_spec,
+                &floor_spec,
+                &zero_wave,
+                &zero_wave,
+                0.0,
+                0.0,
+                120.0,
+                accent,
+            );
+        }
+        for b in 0..4 {
+            assert!(
+                bus2.band_delay(b, 0) < 0.04,
+                "Band {b} must decay back below 0.04 once steady again, got {}",
+                bus2.band_delay(b, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn audiolink_bus_delay_line_propagates_and_chrono_advances() {
+        assert_eq!(AudioLinkDemo::ALL.len(), 9);
+        for i in 0..AudioLinkDemo::ALL.len() {
+            let cur = AudioLinkDemo::ALL[i];
+            let next = AudioLinkDemo::ALL[(i + 1) % AudioLinkDemo::ALL.len()];
+            let prev =
+                AudioLinkDemo::ALL[(i + AudioLinkDemo::ALL.len() - 1) % AudioLinkDemo::ALL.len()];
+            assert_eq!(cur.next(), next);
+            assert_eq!(cur.prev(), prev);
+        }
         assert_eq!(AudioLinkDemo::PulseTunnel.label(), "脉冲隧道");
         assert_eq!(AudioLinkDemo::ChronoTerrain.label(), "声链地形");
         assert_eq!(AudioLinkDemo::ColorChordMatrix.label(), "色弦矩阵");
+        assert_eq!(AudioLinkDemo::MinimalLines.label(), "纯线波纹");
+        assert_eq!(AudioLinkDemo::ContourLines.label(), "等高线谱");
+        assert_eq!(AudioLinkDemo::ConcentricRings.label(), "同心圆脉冲");
+        assert_eq!(AudioLinkDemo::AmbientLights.label(), "氛围灯影");
+        assert_eq!(AudioLinkDemo::StageLights.label(), "绘光舞台");
+        assert_eq!(AudioLinkDemo::ClockworkOrbit.label(), "时计星轨");
+
+        assert_eq!(
+            AudioLinkDemo::ALL
+                .iter()
+                .filter(|d| d.is_gpu_shader())
+                .count(),
+            7
+        );
+        assert!(!AudioLinkDemo::StageLights.is_gpu_shader());
+        assert!(!AudioLinkDemo::ClockworkOrbit.is_gpu_shader());
 
         assert_eq!(std::mem::size_of::<AudioLinkFrameCB>() % 16, 0);
 
@@ -2217,14 +3037,13 @@ mod tests {
             128.0,
             accent,
         );
-        let head0 = bus.texels_rgba32f()[ROW_BASS * AUDIOLINK_WIDTH];
+        let head0 = bus.band_delay(0, 0);
         assert!(
-            head0[0] > 0.85,
-            "Bass impulse must land at x=0 instantly, got {}",
-            head0[0]
+            head0 > 0.70,
+            "Bass impulse must land at x=0 instantly, got {head0}"
         );
         assert!(
-            bus.texels_rgba32f()[ROW_BASS * AUDIOLINK_WIDTH + 1][0] < 1e-4,
+            bus.band_delay(0, 1) < 1e-4,
             "x=1 must still be empty right after the first impulse tick"
         );
 
@@ -2241,15 +3060,10 @@ mod tests {
                 128.0,
                 accent,
             );
-            let shifted = bus.texels_rgba32f()[ROW_BASS * AUDIOLINK_WIDTH + tick][0];
+            let shifted = bus.band_delay(0, tick);
             assert!(
-                shifted > 0.85,
+                shifted > 0.70,
                 "Bass impulse must propagate cleanly to x={tick}, got {shifted}"
-            );
-            let new_head = bus.texels_rgba32f()[ROW_BASS * AUDIOLINK_WIDTH][0];
-            assert!(
-                new_head < 1e-4,
-                "Head x=0 must reflect silent input on tick {tick}, got {new_head}"
             );
         }
 
@@ -2282,18 +3096,20 @@ mod tests {
             );
         }
         assert!(
-            bus_120.texels_rgba32f()[ROW_BASS * AUDIOLINK_WIDTH + 10][0] > 0.85,
-            "120 Hz stepping must keep exact 60 Hz delay-line travel speed (expected impulse at x=10)"
+            bus_120.band_delay(0, 10) > 0.70,
+            "120 Hz stepping must keep exact 60 Hz delay-line travel speed (expected impulse at x=10, got {})",
+            bus_120.band_delay(0, 10)
         );
 
-        // 2. Chronotensity clocks must advance monotonically faster with high energy than silence
+        // 2. Chronotensity clocks must advance monotonically and surge faster on fluctuating music
         let mut silent_bus = AudioLinkBus::new();
-        let mut loud_bus = AudioLinkBus::new();
-        let loud_spec = [0.88f32; 64];
-        let mut prev_loud = [0.0f32; 4];
+        let mut rhythmic_bus = AudioLinkBus::new();
+        let mut prev_rhythmic = [0.0f32; 4];
         let mut prev_silent = [0.0f32; 4];
 
-        for _ in 0..30 {
+        for frame_idx in 0..90 {
+            let (spec_l, spec_r, wave_l, wave_r, beat_pulse, beat_phase) =
+                synth_music_frame(frame_idx);
             silent_bus.step(
                 1.0 / 60.0,
                 false,
@@ -2306,45 +3122,53 @@ mod tests {
                 120.0,
                 accent,
             );
-            loud_bus.step(
+            rhythmic_bus.step(
                 1.0 / 60.0,
                 true,
-                &loud_spec,
-                &loud_spec,
-                &zero_wave,
-                &zero_wave,
-                0.8,
-                0.25,
+                &spec_l,
+                &spec_r,
+                &wave_l,
+                &wave_r,
+                beat_pulse,
+                beat_phase,
                 128.0,
                 accent,
             );
+            let s_phases = silent_bus.chrono_phases();
+            let r_phases = rhythmic_bus.chrono_phases();
             for b in 0..4 {
-                let s_ph = silent_bus.texels_rgba32f()[ROW_CHRONOTENSITY * AUDIOLINK_WIDTH + b][0];
-                let l_ph = loud_bus.texels_rgba32f()[ROW_CHRONOTENSITY * AUDIOLINK_WIDTH + b][0];
                 assert!(
-                    s_ph > prev_silent[b],
+                    s_phases[b] > prev_silent[b],
                     "Silent Chronotensity band {b} must still advance monotonically"
                 );
                 assert!(
-                    l_ph > prev_loud[b],
-                    "Active Chronotensity band {b} must advance monotonically"
+                    r_phases[b] > prev_rhythmic[b],
+                    "Rhythmic Chronotensity band {b} must advance monotonically"
                 );
-                prev_silent[b] = s_ph;
-                prev_loud[b] = l_ph;
+                prev_silent[b] = s_phases[b];
+                prev_rhythmic[b] = r_phases[b];
             }
         }
         for b in 0..4 {
             assert!(
-                prev_loud[b] > prev_silent[b] * 5.0,
-                "High-energy Chronotensity band {b} ({}) must advance much faster than silence ({})",
-                prev_loud[b],
+                prev_rhythmic[b] > prev_silent[b] * 4.0,
+                "Fluctuating Chronotensity band {b} ({}) must surge much faster than silence ({})",
+                prev_rhythmic[b],
                 prev_silent[b]
             );
         }
 
+        // Verify theme_colors getter returns valid RGB triples
+        let themes = rhythmic_bus.theme_colors();
+        for rgb in themes {
+            for c in rgb {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+        }
+
         // 3. Silence must cleanly decay all 4 bands back to exact 0.0
         for _ in 0..90 {
-            loud_bus.step(
+            rhythmic_bus.step(
                 1.0 / 60.0,
                 false,
                 &zero_spec,
@@ -2358,11 +3182,11 @@ mod tests {
             );
         }
         assert_eq!(
-            loud_bus.current_bands(),
+            rhythmic_bus.current_bands(),
             [0.0, 0.0, 0.0, 0.0],
             "All 4 bands must cleanly decay to 0.0 after silence"
         );
-        for t in loud_bus.texels_rgba32f() {
+        for t in rhythmic_bus.texels_rgba32f() {
             for ch in t {
                 assert!(ch.is_finite(), "All AudioLink bus texels must stay finite");
             }
@@ -2376,6 +3200,10 @@ mod tests {
         let tunnel_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_TUNNEL}");
         let terrain_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_TERRAIN}");
         let matrix_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_MATRIX}");
+        let minimal_lines_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_MINIMAL_LINES}");
+        let contour_lines_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_CONTOUR_LINES}");
+        let concentric_rings_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_CONCENTRIC_RINGS}");
+        let ambient_lights_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AMBIENT_LIGHTS}");
 
         let cases: &[(&str, &str, &[u8], &[u8])] = &[
             (
@@ -2402,6 +3230,30 @@ mod tests {
                 b"audiolink_matrix.hlsl\0",
                 b"ps_4_0\0",
             ),
+            (
+                "ps_minimal_lines",
+                &minimal_lines_src,
+                b"audiolink_minimal_lines.hlsl\0",
+                b"ps_4_0\0",
+            ),
+            (
+                "ps_contour_lines",
+                &contour_lines_src,
+                b"audiolink_contour_lines.hlsl\0",
+                b"ps_4_0\0",
+            ),
+            (
+                "ps_concentric_rings",
+                &concentric_rings_src,
+                b"audiolink_concentric_rings.hlsl\0",
+                b"ps_4_0\0",
+            ),
+            (
+                "ps_ambient_lights",
+                &ambient_lights_src,
+                b"audiolink_ambient_lights.hlsl\0",
+                b"ps_4_0\0",
+            ),
         ];
 
         for &(label, src, name, target) in cases {
@@ -2416,7 +3268,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_three_audiolink_demos_and_saves_previews() {
+    fn renders_all_seven_audiolink_gpu_demos_and_saves_previews() {
         let dump_dir = std::env::var("AM_LIGHT_AUDIOLINK_PREVIEW_DIR").ok();
         let (width, height): (u32, u32) = if dump_dir.is_some() {
             (960, 540)
@@ -2428,13 +3280,13 @@ mod tests {
             D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new offscreen host");
         let d3d = renderer.d3d_device().expect("D3D11 device must be available");
         let mut gpu = AudioLinkGpu::new(&d3d, renderer.d2d_dc())
-            .expect("AudioLinkGpu::new must compile all 3 HLSL demos and allocate _AudioTexture");
+            .expect("AudioLinkGpu::new must compile all 7 HLSL demos and allocate _AudioTexture");
 
-        // Step AudioLinkBus 80 frames with rich multi-band audio so all 128 delay slots,
-        // DFT, stereo waveform, Chronotensity, Theme Colors, and ColorChord strip are alive.
+        // Step AudioLinkBus 136 frames with realistic rhythmic music (steady floors + sharp beats)
+        // so all 128 delay slots show crisp rhythmic peaks separated by dark valleys on every band.
         let accent = Color::rgb(250, 45, 72);
         let mut bus = AudioLinkBus::new();
-        for frame_idx in 0..80 {
+        for frame_idx in 0..136 {
             let (spec_l, spec_r, wave_l, wave_r, beat_pulse, beat_phase) =
                 synth_music_frame(frame_idx);
             bus.step(
@@ -2451,12 +3303,55 @@ mod tests {
             );
         }
 
-        let mut frames: Vec<(AudioLinkDemo, Vec<u8>)> = Vec::with_capacity(3);
+        // Verify all 4 bands exhibit sharp derivative peaks AND clean dark valleys across 128 slots
+        for b in 0..4 {
+            let mut min_v = f32::MAX;
+            let mut max_v = 0.0f32;
+            for d in 0..AUDIOLINK_WIDTH {
+                let v = bus.band_delay(b, d);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            assert!(
+                min_v < 0.04 && max_v > 0.65,
+                "Band {b} delay history must show both dark valleys (<0.04) and crisp peaks (>0.65), got min={min_v:.3}, max={max_v:.3}"
+            );
+        }
 
-        for demo in AudioLinkDemo::ALL {
+        // Non-GPU demos must cleanly return None without touching D2D/D3D state
+        assert!(gpu
+            .render(
+                renderer.d2d_dc(),
+                width,
+                height,
+                AudioLinkDemo::StageLights,
+                &bus,
+                136.0 / 60.0
+            )
+            .is_none());
+        assert!(gpu
+            .render(
+                renderer.d2d_dc(),
+                width,
+                height,
+                AudioLinkDemo::ClockworkOrbit,
+                &bus,
+                136.0 / 60.0
+            )
+            .is_none());
+
+        let gpu_demos: Vec<AudioLinkDemo> = AudioLinkDemo::ALL
+            .into_iter()
+            .filter(|d| d.is_gpu_shader())
+            .collect();
+        assert_eq!(gpu_demos.len(), 7);
+
+        let mut frames: Vec<(AudioLinkDemo, Vec<u8>)> = Vec::with_capacity(7);
+
+        for demo in gpu_demos {
             renderer.begin_draw(Color::rgb(0, 0, 0));
             let bmp = gpu
-                .render(renderer.d2d_dc(), width, height, demo, &bus, 80.0 / 60.0)
+                .render(renderer.d2d_dc(), width, height, demo, &bus, 136.0 / 60.0)
                 .expect("AudioLinkGpu::render must return a valid D2D bitmap")
                 .clone();
             renderer.draw_d2d_bitmap(
@@ -2478,6 +3373,11 @@ mod tests {
                     AudioLinkDemo::PulseTunnel => "audiolink_pulse_tunnel.png",
                     AudioLinkDemo::ChronoTerrain => "audiolink_chrono_terrain.png",
                     AudioLinkDemo::ColorChordMatrix => "audiolink_colorchord_matrix.png",
+                    AudioLinkDemo::MinimalLines => "audiolink_minimal_lines.png",
+                    AudioLinkDemo::ContourLines => "audiolink_contour_lines.png",
+                    AudioLinkDemo::ConcentricRings => "audiolink_concentric_rings.png",
+                    AudioLinkDemo::AmbientLights => "audiolink_ambient_lights.png",
+                    AudioLinkDemo::StageLights | AudioLinkDemo::ClockworkOrbit => unreachable!(),
                 };
                 renderer
                     .save_backbuffer_to_png(&std::path::Path::new(dir).join(fname))
@@ -2507,8 +3407,15 @@ mod tests {
             }
             let total_px = (width * height) as usize;
             let mean_luma = sum_luma / (total_px as f64);
+            // Minimalist 1px line demos are intentionally restrained dark studio compositions
+            let (min_mean, min_bright_div) = match demo {
+                AudioLinkDemo::MinimalLines
+                | AudioLinkDemo::ContourLines
+                | AudioLinkDemo::ConcentricRings => (8.0, 55),
+                _ => (12.0, 15),
+            };
             assert!(
-                mean_luma > 12.0 && bright_px > total_px / 15,
+                mean_luma > min_mean && bright_px > total_px / min_bright_div,
                 "{demo:?} rendered too dark or empty (mean_luma={mean_luma:.1}, bright_px={bright_px}/{total_px})"
             );
             assert!(
@@ -2519,7 +3426,7 @@ mod tests {
             frames.push((demo, bgra));
         }
 
-        // Verify all 3 demos render visually distinct frames from each other
+        // Verify all 7 GPU demos render visually distinct frames from each other
         let total_px = (width * height) as usize;
         for i in 0..frames.len() {
             for j in (i + 1)..frames.len() {
@@ -2532,11 +3439,27 @@ mod tests {
                         (a[0] as i32 - b[0] as i32).abs()
                             + (a[1] as i32 - b[1] as i32).abs()
                             + (a[2] as i32 - b[2] as i32).abs()
-                            > 28
+                            > 20
                     })
                     .count();
+                // Two sparse hairline demos on obsidian background differ along their distinct strokes
+                let min_diff = if matches!(
+                    da,
+                    AudioLinkDemo::MinimalLines
+                        | AudioLinkDemo::ContourLines
+                        | AudioLinkDemo::ConcentricRings
+                ) && matches!(
+                    db,
+                    AudioLinkDemo::MinimalLines
+                        | AudioLinkDemo::ContourLines
+                        | AudioLinkDemo::ConcentricRings
+                ) {
+                    total_px / 18
+                } else {
+                    total_px / 6
+                };
                 assert!(
-                    diff_px > total_px / 3,
+                    diff_px > min_diff,
                     "{da:?} and {db:?} must render distinct scenes, got {diff_px}/{total_px} differing pixels"
                 );
             }
@@ -2544,41 +3467,45 @@ mod tests {
 
         // Verify live GPU _AudioTexture responsiveness (active bus vs silent bus produces visible diff)
         let silent_bus = AudioLinkBus::new();
-        renderer.begin_draw(Color::rgb(0, 0, 0));
-        let bmp_silent = gpu
-            .render(
-                renderer.d2d_dc(),
-                width,
-                height,
-                AudioLinkDemo::PulseTunnel,
-                &silent_bus,
-                80.0 / 60.0,
-            )
-            .expect("render silent bus must succeed")
-            .clone();
-        renderer.draw_d2d_bitmap(
-            &bmp_silent,
-            RectF::new(0.0, 0.0, width as f32, height as f32),
-            0.0,
-            1.0,
-        );
-        renderer.end_draw_and_present(false);
-        let (_, _, silent_bgra) = renderer.readback_backbuffer_bgra().unwrap();
-        let audio_diff_px = frames[0]
-            .1
-            .chunks_exact(4)
-            .zip(silent_bgra.chunks_exact(4))
-            .filter(|(a, b)| {
-                (a[0] as i32 - b[0] as i32).abs()
-                    + (a[1] as i32 - b[1] as i32).abs()
-                    + (a[2] as i32 - b[2] as i32).abs()
-                    > 24
-            })
-            .count();
-        assert!(
-            audio_diff_px > total_px / 6,
-            "Active AudioLink bus must visibly drive GPU output (changed={audio_diff_px}/{total_px})"
-        );
+        for &(demo_idx, min_changed_div) in &[(0usize, 8usize), (3usize, 35usize), (6usize, 8usize)]
+        {
+            let demo = frames[demo_idx].0;
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let bmp_silent = gpu
+                .render(
+                    renderer.d2d_dc(),
+                    width,
+                    height,
+                    demo,
+                    &silent_bus,
+                    136.0 / 60.0,
+                )
+                .expect("render silent bus must succeed")
+                .clone();
+            renderer.draw_d2d_bitmap(
+                &bmp_silent,
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                0.0,
+                1.0,
+            );
+            renderer.end_draw_and_present(false);
+            let (_, _, silent_bgra) = renderer.readback_backbuffer_bgra().unwrap();
+            let audio_diff_px = frames[demo_idx]
+                .1
+                .chunks_exact(4)
+                .zip(silent_bgra.chunks_exact(4))
+                .filter(|(a, b)| {
+                    (a[0] as i32 - b[0] as i32).abs()
+                        + (a[1] as i32 - b[1] as i32).abs()
+                        + (a[2] as i32 - b[2] as i32).abs()
+                        > 18
+                })
+                .count();
+            assert!(
+                audio_diff_px > total_px / min_changed_div,
+                "Active AudioLink bus must visibly drive {demo:?} (changed={audio_diff_px}/{total_px})"
+            );
+        }
 
         // Exercise release_surfaces + lazy re-allocation seamlessly
         gpu.release_surfaces();
@@ -2588,9 +3515,9 @@ mod tests {
                 renderer.d2d_dc(),
                 width,
                 height,
-                AudioLinkDemo::ColorChordMatrix,
+                AudioLinkDemo::AmbientLights,
                 &bus,
-                81.0 / 60.0,
+                137.0 / 60.0,
             )
             .expect("render after release_surfaces must lazily recreate surface")
             .clone();

@@ -189,6 +189,8 @@ pub struct LiveVisualizerSnapshot {
     pub beat_phase: f32,
     pub beat_triggered: bool,
     pub estimated_bpm: f32,
+    pub chorus_active: bool,
+    pub chorus_intensity: f32,
 }
 
 impl Default for LiveVisualizerSnapshot {
@@ -251,6 +253,8 @@ impl Default for LiveVisualizerSnapshot {
             beat_phase: 0.0,
             beat_triggered: false,
             estimated_bpm: 120.0,
+            chorus_active: false,
+            chorus_intensity: 0.0,
         }
     }
 }
@@ -2176,6 +2180,7 @@ pub struct TempoTracker {
     pub confidence: f32,
     pub beat_phase: f32,
     pub beat_seq: u64,
+    flux_ema: f32,
     refractory_hops: usize,
     acf_fft_re: Vec<f32>,
     acf_fft_im: Vec<f32>,
@@ -2261,6 +2266,7 @@ impl TempoTracker {
             confidence: 0.0,
             beat_phase: 0.0,
             beat_seq: 0,
+            flux_ema: 0.0,
             refractory_hops: 0,
             acf_fft_re: Vec::with_capacity(2048),
             acf_fft_im: Vec::with_capacity(2048),
@@ -2296,7 +2302,14 @@ impl TempoTracker {
         self.candidate_streak_cnt = 0;
         self.has_fourier_phase = false;
         self.confidence = 0.0;
+        self.beat_phase = 0.0;
+        self.flux_ema = 0.0;
         self.refractory_hops = 0;
+    }
+
+    #[inline]
+    pub fn recent_flux(&self) -> f32 {
+        self.flux_ema
     }
 
     pub fn observe_stereo_pcm(&mut self, samples_lr: &[[f32; 2]]) {
@@ -2328,10 +2341,10 @@ impl TempoTracker {
         }
         let frame_rms = (sum_sq / 2048.0).sqrt();
 
-        let onset = if frame_rms < 1.6e-4 {
+        let (onset, raw_flux) = if frame_rms < 1.6e-4 {
             self.prev_log.rotate_right(1);
             self.prev_log[0] = [0.0; Self::NUM_BANDS];
-            0.0
+            (0.0, 0.0)
         } else {
             // Volume-independent online RMS AGC so -34 dBFS quiet tracks and -4 dBFS EDM match identically!
             let rms_rate = if frame_rms > self.agc_rms { 0.04 } else { 0.012 };
@@ -2394,7 +2407,7 @@ impl TempoTracker {
             self.flux_window.push_back(raw_flux);
             let win_mean = self.flux_window.iter().copied().sum::<f32>()
                 / (self.flux_window.len().max(1) as f32);
-            (raw_flux - win_mean * 1.04).max(0.0)
+            ((raw_flux - win_mean * 1.04).max(0.0), raw_flux)
         };
 
         self.local_onset_peak = (self.local_onset_peak * 0.988).max(onset).max(0.06);
@@ -2403,9 +2416,14 @@ impl TempoTracker {
         }
         self.onset_hist.push_back(onset);
 
-        // Advance beat-phase PLL oscillator & align smoothly to musical beats
+        // Advance beat-phase PLL oscillator smoothly & monotonically toward musical beats
         let hop_dt = 1.0 / self.hop_hz.max(20.0);
-        self.beat_phase += hop_dt * (self.locked_bpm / 60.0);
+        let hop_flux = (onset + 0.35 * raw_flux).clamp(0.0, 1.5);
+        let flux_alpha = 1.0 - (-hop_dt / 0.15).exp();
+        self.flux_ema += (hop_flux - self.flux_ema) * flux_alpha;
+
+        let base_hop = hop_dt * (self.locked_bpm / 60.0);
+        let mut phase_corr = 0.0f32;
         self.refractory_hops = self.refractory_hops.saturating_sub(1);
 
         let beat_hops = (self.hop_hz * 60.0 / self.locked_bpm.max(55.0)).round() as usize;
@@ -2415,7 +2433,7 @@ impl TempoTracker {
             let frac = self.beat_phase.rem_euclid(1.0);
             let err = if frac > 0.5 { frac - 1.0 } else { frac };
             if err.abs() < 0.24 {
-                self.beat_phase -= err * 0.26;
+                phase_corr -= err * 0.18;
             }
         }
         if self.has_fourier_phase {
@@ -2426,10 +2444,13 @@ impl TempoTracker {
             } else if ferr < -0.5 {
                 ferr += 1.0;
             }
-            self.beat_phase -= ferr * 0.06;
+            phase_corr -= ferr * 0.06;
             self.fourier_phase_anchor =
-                (self.fourier_phase_anchor + hop_dt * (self.locked_bpm / 60.0)).rem_euclid(1.0);
+                (self.fourier_phase_anchor + base_hop).rem_euclid(1.0);
         }
+
+        let hop_step = (base_hop + phase_corr).clamp(base_hop * 0.55, base_hop * 1.55);
+        self.beat_phase += hop_step;
 
         let wrapped = self.beat_phase >= 1.0;
         if wrapped {
@@ -2442,9 +2463,6 @@ impl TempoTracker {
         {
             self.beat_seq = self.beat_seq.wrapping_add(1);
             self.refractory_hops = min_refrac;
-            if strong_hit && !wrapped {
-                self.beat_phase = 0.02;
-            }
         }
 
         self.hops_since_eval += 1;
@@ -2921,6 +2939,245 @@ pub fn compute_unbiased_autocorr_fft(x: &[f32], min_lag: usize, max_lag: usize) 
     acf
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChorusPhase {
+    Verse { enter_hold_sec: f32 },
+    Chorus { exit_hold_sec: f32 },
+}
+
+#[inline]
+fn chorus_ema_alpha(dt_sec: f32, tau_sec: f32) -> f32 {
+    if tau_sec <= 1e-6 || dt_sec <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - (-dt_sec / tau_sec).exp()).clamp(0.0, 1.0)
+}
+
+/// Real-time, system-volume-invariant Chorus (副歌 / Kiai Time) detector.
+///
+/// Combines pre-AGC relative loudness lift (`short_db - long_db`, which cancels
+/// any constant system volume offset), spectral fullness & upper-mid density,
+/// stereo width expansion, and rhythmic SuperFlux onset density with enter/exit
+/// hysteresis. Allocation-free and safe to invoke on every audio block.
+#[derive(Clone, Copy, Debug)]
+pub struct ChorusDetector {
+    initialized: bool,
+    active_elapsed_sec: f32,
+    short_db: f32,
+    long_db: f32,
+    short_spec: f32,
+    long_spec: f32,
+    short_width: f32,
+    long_width: f32,
+    short_flux: f32,
+    long_flux: f32,
+    score_ema: f32,
+    phase: ChorusPhase,
+    intensity: f32,
+}
+
+impl Default for ChorusDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChorusDetector {
+    const WARMUP_SEC: f32 = 2.5;
+    const WARMUP_LONG_TAU: f32 = 0.65;
+    const ENTER_SCORE: f32 = 0.48;
+    const ENTER_HOLD_SEC: f32 = 0.70;
+    const EXIT_SCORE: f32 = 0.30;
+    const EXIT_HOLD_SEC: f32 = 1.50;
+
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            active_elapsed_sec: 0.0,
+            short_db: -60.0,
+            long_db: -60.0,
+            short_spec: 0.0,
+            long_spec: 0.0,
+            short_width: 0.0,
+            long_width: 0.0,
+            short_flux: 0.0,
+            long_flux: 0.0,
+            score_ema: 0.0,
+            phase: ChorusPhase::Verse {
+                enter_hold_sec: 0.0,
+            },
+            intensity: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase, ChorusPhase::Chorus { .. })
+    }
+
+    #[inline]
+    pub fn intensity(&self) -> f32 {
+        self.intensity
+    }
+
+    #[inline]
+    pub fn score_ema(&self) -> f32 {
+        self.score_ema
+    }
+
+    pub fn observe(
+        &mut self,
+        dt_sec: f32,
+        raw_rms_db: f32,
+        stereo_width_pct: f32,
+        spec_64: &[f32; 64],
+        flux_energy: f32,
+    ) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let dt = dt_sec.clamp(1.0e-4, 2.0);
+        let db = if raw_rms_db.is_finite() {
+            raw_rms_db.clamp(-75.0, 0.0)
+        } else {
+            -75.0
+        };
+        let width = if stereo_width_pct.is_finite() {
+            stereo_width_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let flux = if flux_energy.is_finite() {
+            flux_energy.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+
+        let mut active_bins = 0u32;
+        for &v in spec_64.iter() {
+            if v.is_finite() && v > 0.26 {
+                active_bins += 1;
+            }
+        }
+        let fullness = (active_bins as f32) / 64.0;
+        let mut upper_sum = 0.0f32;
+        for &v in &spec_64[24..56] {
+            if v.is_finite() {
+                upper_sum += v.clamp(0.0, 1.0);
+            }
+        }
+        let upper_rich = upper_sum / 32.0;
+        let spec_metric = (0.55 * fullness + 0.45 * upper_rich).clamp(0.0, 1.0);
+
+        if !self.initialized {
+            self.initialized = true;
+            self.active_elapsed_sec = dt;
+            self.short_db = db;
+            self.long_db = db;
+            self.short_spec = spec_metric;
+            self.long_spec = spec_metric;
+            self.short_width = width;
+            self.long_width = width;
+            self.short_flux = flux;
+            self.long_flux = flux;
+            self.score_ema = 0.0;
+            return;
+        }
+
+        self.active_elapsed_sec += dt;
+        let warming_up = self.active_elapsed_sec < Self::WARMUP_SEC;
+
+        // 1. Relative Loudness Lift (pre-AGC short_db - long_db cancels constant volume offsets)
+        let a_short_db = chorus_ema_alpha(dt, 1.2);
+        self.short_db += (db - self.short_db) * a_short_db;
+        let tau_long_db = if warming_up {
+            Self::WARMUP_LONG_TAU
+        } else if db >= self.long_db {
+            24.0
+        } else {
+            18.0
+        };
+        let a_long_db = chorus_ema_alpha(dt, tau_long_db);
+        self.long_db += (db - self.long_db) * a_long_db;
+        let db_lift = (self.short_db - self.long_db).clamp(-6.0, 12.0);
+        let c_loud = ((db_lift - 1.1) / 3.2).clamp(0.0, 1.0);
+
+        // 2. Spectral Fullness & Upper-Mid Density
+        let a_short_spec = chorus_ema_alpha(dt, 1.2);
+        let a_long_spec = chorus_ema_alpha(dt, if warming_up { Self::WARMUP_LONG_TAU } else { 24.0 });
+        self.short_spec += (spec_metric - self.short_spec) * a_short_spec;
+        self.long_spec += (spec_metric - self.long_spec) * a_long_spec;
+        let spec_lift = (self.short_spec - self.long_spec).clamp(-0.5, 0.5);
+        let c_spec =
+            ((spec_lift / 0.14) * 0.65 + ((self.short_spec - 0.52) / 0.28) * 0.35).clamp(0.0, 1.0);
+
+        // 3. Stereo Width Expansion
+        let a_short_width = chorus_ema_alpha(dt, 1.4);
+        let a_long_width =
+            chorus_ema_alpha(dt, if warming_up { Self::WARMUP_LONG_TAU } else { 24.0 });
+        self.short_width += (width - self.short_width) * a_short_width;
+        self.long_width += (width - self.long_width) * a_long_width;
+        let c_width = (((self.short_width - self.long_width) - 4.0) / 18.0).clamp(0.0, 1.0);
+
+        // 4. Rhythmic Flux / High-Energy Density
+        let a_short_flux = chorus_ema_alpha(dt, 1.2);
+        let a_long_flux = chorus_ema_alpha(dt, if warming_up { Self::WARMUP_LONG_TAU } else { 24.0 });
+        self.short_flux += (flux - self.short_flux) * a_short_flux;
+        self.long_flux += (flux - self.long_flux) * a_long_flux;
+        let c_flux = ((self.short_flux - self.long_flux) / 0.12).clamp(0.0, 1.0);
+
+        // Composite score & hysteresis state machine
+        let score = (0.44 * c_loud + 0.28 * c_spec + 0.14 * c_width + 0.14 * c_flux).clamp(0.0, 1.0);
+        let a_score = chorus_ema_alpha(dt, 0.45);
+        self.score_ema += (score - self.score_ema) * a_score;
+
+        match &mut self.phase {
+            ChorusPhase::Verse { enter_hold_sec } => {
+                if !warming_up && self.score_ema >= Self::ENTER_SCORE {
+                    *enter_hold_sec += dt;
+                    if *enter_hold_sec >= Self::ENTER_HOLD_SEC {
+                        self.phase = ChorusPhase::Chorus { exit_hold_sec: 0.0 };
+                    }
+                } else {
+                    *enter_hold_sec = (*enter_hold_sec - dt * 2.0).max(0.0);
+                }
+            }
+            ChorusPhase::Chorus { exit_hold_sec } => {
+                if self.score_ema < Self::EXIT_SCORE {
+                    *exit_hold_sec += dt;
+                    if *exit_hold_sec >= Self::EXIT_HOLD_SEC {
+                        self.phase = ChorusPhase::Verse {
+                            enter_hold_sec: 0.0,
+                        };
+                    }
+                } else {
+                    *exit_hold_sec = 0.0;
+                }
+            }
+        }
+
+        match self.phase {
+            ChorusPhase::Chorus { .. } => {
+                let target = (0.65 + 0.35 * self.score_ema).clamp(0.65, 1.0);
+                let a_int = chorus_ema_alpha(dt, 0.45);
+                self.intensity += (target - self.intensity) * a_int;
+            }
+            ChorusPhase::Verse { .. } => {
+                let a_int = chorus_ema_alpha(dt, 0.65);
+                self.intensity += (0.0 - self.intensity) * a_int;
+                if self.intensity < 1e-4 {
+                    self.intensity = 0.0;
+                }
+            }
+        }
+        self.intensity = self.intensity.clamp(0.0, 1.0);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct SharedTempoSnapshot {
     bpm: f32,
@@ -2935,6 +3192,20 @@ static SHARED_TEMPO: Lazy<RwLock<SharedTempoSnapshot>> = Lazy::new(|| {
         beat_seq: 0,
     })
 });
+
+#[derive(Clone, Copy, Default)]
+struct SharedChorusSnapshot {
+    active: bool,
+    intensity: f32,
+}
+
+static SHARED_CHORUS: Lazy<RwLock<SharedChorusSnapshot>> =
+    Lazy::new(|| RwLock::new(SharedChorusSnapshot::default()));
+
+fn clear_shared_chorus() {
+    let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+    *cs = SharedChorusSnapshot::default();
+}
 
 /// Precomputed 48 kHz canonical stereo + mono spectrum bands (0.0..1.0).
 #[derive(Clone, Copy, Debug)]
@@ -3287,6 +3558,9 @@ struct RenderTimeSmoother {
     last_seen_beat_seq: u64,
     estimated_bpm: f32,
     beat_phase: f32,
+    beat_clock_synced: bool,
+    chorus_active: bool,
+    chorus_intensity: f32,
     last_soundstage_seq: u64,
     cached_soundstage_pts: Vec<[f32; 3]>,
     frozen_snapshot: Option<LiveVisualizerSnapshot>,
@@ -3307,6 +3581,9 @@ impl RenderTimeSmoother {
         self.last_seen_beat_seq = 0;
         self.estimated_bpm = 120.0;
         self.beat_phase = 0.0;
+        self.beat_clock_synced = false;
+        self.chorus_active = false;
+        self.chorus_intensity = 0.0;
         self.last_soundstage_seq = 0;
         self.cached_soundstage_pts.clear();
         self.frozen_snapshot = None;
@@ -3331,6 +3608,9 @@ impl Default for RenderTimeSmoother {
             last_seen_beat_seq: 0,
             estimated_bpm: 120.0,
             beat_phase: 0.0,
+            beat_clock_synced: false,
+            chorus_active: false,
+            chorus_intensity: 0.0,
             last_soundstage_seq: 0,
             cached_soundstage_pts: Vec::new(),
             frozen_snapshot: None,
@@ -3590,6 +3870,7 @@ pub fn trigger_inspector_reset() {
     INSPECTOR_RESET.store(true, Ordering::Release);
     TEMPO_RESET.store(true, Ordering::Release);
     clear_forensic_summary();
+    clear_shared_chorus();
     notify_worker_wake();
 }
 
@@ -3597,6 +3878,7 @@ pub fn trigger_inspector_reset() {
 /// whenever the active track changes so previous songs never bleed into a new song's BPM!
 pub fn trigger_tempo_reset() {
     TEMPO_RESET.store(true, Ordering::Release);
+    clear_shared_chorus();
     notify_worker_wake();
 }
 
@@ -3943,10 +4225,33 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
             sm.radial_120[i] += (raw - sm.radial_120[i]) * k;
         }
 
-        // Read sample-clocked Autocorrelation + Comb-Filter TempoTracker state
+        // Read sample-clocked Autocorrelation + Comb-Filter TempoTracker state and run a smooth,
+        // strictly monotonic render-rate BPM clock with gentle PLL correction toward SHARED_TEMPO.
         if let Ok(ts) = SHARED_TEMPO.read() {
-            sm.estimated_bpm = ts.bpm;
-            sm.beat_phase = ts.beat_phase;
+            if ts.bpm.is_finite() {
+                sm.estimated_bpm = ts.bpm.clamp(50.0, 210.0);
+            }
+            let bpm = sm.estimated_bpm.clamp(50.0, 210.0);
+            let base_step = dt * (bpm / 60.0);
+            let target_phase = if ts.beat_phase.is_finite() {
+                ts.beat_phase.rem_euclid(1.0)
+            } else {
+                sm.beat_phase
+            };
+            if !sm.beat_clock_synced {
+                sm.beat_phase = target_phase;
+                sm.beat_clock_synced = true;
+            } else {
+                let mut phase_err = target_phase - sm.beat_phase;
+                if phase_err > 0.5 {
+                    phase_err -= 1.0;
+                } else if phase_err < -0.5 {
+                    phase_err += 1.0;
+                }
+                let pll_pull = phase_err * (1.0 - (-3.5 * dt).exp());
+                let phase_step = (base_step + pll_pull).clamp(base_step * 0.65, base_step * 1.45);
+                sm.beat_phase = (sm.beat_phase + phase_step).rem_euclid(1.0);
+            }
             if ts.beat_seq != sm.last_seen_beat_seq {
                 sm.last_seen_beat_seq = ts.beat_seq;
                 beat_triggered = true;
@@ -3955,7 +4260,18 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
                 sm.beat_pulse *= (-8.5 * dt).exp();
             }
         } else {
+            let bpm = sm.estimated_bpm.clamp(50.0, 210.0);
+            sm.beat_phase = (sm.beat_phase + dt * (bpm / 60.0)).rem_euclid(1.0);
             sm.beat_pulse *= (-8.5 * dt).exp();
+        }
+
+        if let Ok(cs) = SHARED_CHORUS.read() {
+            sm.chorus_active = cs.active;
+            sm.chorus_intensity = if cs.intensity.is_finite() {
+                cs.intensity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
     } else {
         let decay = (-9.0 * dt).exp();
@@ -3987,6 +4303,12 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
             *v *= decay;
         }
         sm.beat_pulse *= decay;
+        sm.beat_clock_synced = false;
+        sm.chorus_active = false;
+        sm.chorus_intensity *= (-4.5 * dt).exp();
+        if sm.chorus_intensity < 1e-4 {
+            sm.chorus_intensity = 0.0;
+        }
         sm.last_soundstage_seq = 0;
         sm.cached_soundstage_pts.clear();
     }
@@ -4078,6 +4400,8 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         beat_phase: sm.beat_phase,
         beat_triggered,
         estimated_bpm: sm.estimated_bpm,
+        chorus_active: sm.chorus_active,
+        chorus_intensity: sm.chorus_intensity,
     };
 
     if paused {
@@ -5213,6 +5537,8 @@ mod win {
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
                 let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
+                let mut chorus = ChorusDetector::new();
+                let mut last_spec_64 = [0.0f32; 64];
                 let mut spec_analyzer = SharedSpectrumAnalyzer::new();
                 let mut spec_buf_4096: Vec<[f32; 2]> = vec![[0.0, 0.0]; 4096];
                 let mut canonical_scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
@@ -5280,6 +5606,9 @@ mod win {
                             old.close();
                         }
                         if !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                            chorus.reset();
+                            last_spec_64 = [0.0; 64];
+                            clear_shared_chorus();
                             {
                                 let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
                                 rs.active_signal = false;
@@ -5386,6 +5715,9 @@ mod win {
                         if let Some(ref c) = cap {
                             accum = ForensicAccumulator::new(c.sample_rate);
                             tempo.reset();
+                            chorus.reset();
+                            last_spec_64 = [0.0; 64];
+                            clear_shared_chorus();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
                             {
                                 let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5418,10 +5750,14 @@ mod win {
                     if INSPECTOR_RESET.swap(false, Ordering::AcqRel) {
                         accum.reset();
                         tempo.reset();
+                        chorus.reset();
                         clear_forensic_summary();
+                        clear_shared_chorus();
                     }
                     if TEMPO_RESET.swap(false, Ordering::AcqRel) {
                         tempo.reset();
+                        chorus.reset();
+                        clear_shared_chorus();
                     }
 
                     let mut peak_l = 0.0f32;
@@ -5545,6 +5881,9 @@ mod win {
                         // Commit raw stereo samples (for forensic FFT) and run canonical 48 kHz AGC pipeline
                         let mut mono_tail_for_fft = false;
                         let mut shared_fft_kind: u8 = 0; // 0=none, 1=mini2048 (~30Hz), 2=full4096 (~60Hz)
+                        let mut block_rms_db = -96.0f32;
+                        let mut block_width_pct = 0.0f32;
+                        let mut has_block_metrics = false;
                         canonical_scratch.clear();
                         {
                             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5614,6 +5953,9 @@ mod win {
                                     rs.dynamic_range_db = rs.dynamic_range_db * 0.65 + crest * 0.35;
                                     rs.phase_correlation = rs.phase_correlation * 0.6 + corr * 0.4;
                                     rs.stereo_width_pct = rs.stereo_width_pct * 0.6 + width * 0.4;
+                                    block_rms_db = drms;
+                                    block_width_pct = width;
+                                    has_block_metrics = true;
                                 } else if !is_live {
                                     rs.peak_db_l = -96.0;
                                     rs.peak_db_r = -96.0;
@@ -5641,7 +5983,9 @@ mod win {
                             if was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
                                 tempo.reset();
+                                chorus.reset();
                                 clear_forensic_summary();
+                                clear_shared_chorus();
                             }
                             was_silent_long = false;
                             last_packet_at = Instant::now();
@@ -5662,7 +6006,9 @@ mod win {
                             if !was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
                                 tempo.reset();
+                                chorus.reset();
                                 clear_forensic_summary();
+                                clear_shared_chorus();
                             }
                             was_silent_long = true;
                         }
@@ -5671,6 +6017,7 @@ mod win {
                         if shared_fft_kind == 2 {
                             last_shared_fft = Instant::now();
                             let bands = spec_analyzer.compute_canonical_stereo_4096(&spec_buf_4096);
+                            last_spec_64 = bands.raw_64;
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = bands.raw_32;
@@ -5686,12 +6033,29 @@ mod win {
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = r32;
                         } else if !is_live && was_live_prev {
+                            last_spec_64 = [0.0; 64];
+                            clear_shared_chorus();
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.raw_32 = [0.0; 32];
                             sp.raw_64 = [0.0; 64];
                             sp.raw_l_64 = [0.0; 64];
                             sp.raw_r_64 = [0.0; 64];
                             sp.raw_120 = [0.0; 120];
+                        }
+
+                        if full_viz && is_live && has_block_metrics {
+                            let block_dt =
+                                (total_frames as f32) / (c.sample_rate.max(8_000) as f32);
+                            chorus.observe(
+                                block_dt,
+                                block_rms_db,
+                                block_width_pct,
+                                &last_spec_64,
+                                tempo.recent_flux(),
+                            );
+                            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+                            cs.active = chorus.is_active();
+                            cs.intensity = chorus.intensity();
                         }
 
                         // Wake idle UI window immediately when audio transitions from silence -> active
@@ -5881,6 +6245,8 @@ pub use win::{
 struct SyntheticDspState {
     accum: ForensicAccumulator,
     tempo: TempoTracker,
+    chorus: ChorusDetector,
+    silent_sec: f32,
     spec_analyzer: SharedSpectrumAnalyzer,
     canonical_scratch: Vec<[f32; 2]>,
     fft_stereo_4096: Vec<[f32; 2]>,
@@ -5894,6 +6260,8 @@ impl Default for SyntheticDspState {
         Self {
             accum,
             tempo: TempoTracker::new(CANONICAL_VIZ_SR),
+            chorus: ChorusDetector::new(),
+            silent_sec: 0.0,
             spec_analyzer: SharedSpectrumAnalyzer::new(),
             canonical_scratch: Vec::with_capacity(2048),
             fft_stereo_4096: vec![[0.0, 0.0]; 4096],
@@ -5923,6 +6291,8 @@ pub fn push_synthetic_audio_batch(
         let new_flen = synth.accum.fft_len();
         synth.forensic_mono_buf.resize(new_flen, 0.0);
         synth.tempo.reset();
+        synth.chorus.reset();
+        synth.silent_sec = 0.0;
         {
             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
             rs.stereo.fill([0.0, 0.0]);
@@ -5947,6 +6317,7 @@ pub fn push_synthetic_audio_batch(
             ts.beat_seq = 0;
         }
         clear_forensic_summary();
+        clear_shared_chorus();
         if reset_state {
             let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
             sm.reset_visuals();
@@ -5976,6 +6347,9 @@ pub fn push_synthetic_audio_batch(
 
     let flen = synth.accum.fft_len();
     synth.forensic_mono_buf.resize(flen, 0.0);
+    let mut block_rms_db = -96.0f32;
+    let mut block_width_pct = 0.0f32;
+    let mut has_block_metrics = false;
     let is_live = {
         let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
         rs.device_id = "synthetic-dac".to_string();
@@ -6020,6 +6394,9 @@ pub fn push_synthetic_audio_batch(
             rs.dynamic_range_db = crest;
             rs.phase_correlation = corr;
             rs.stereo_width_pct = width;
+            block_rms_db = drms;
+            block_width_pct = width;
+            has_block_metrics = true;
 
             rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096);
             let start = (rs.write_pos + RING_LEN - flen) & RING_MASK;
@@ -6037,13 +6414,16 @@ pub fn push_synthetic_audio_batch(
     };
 
     if is_live {
+        synth.silent_sec = 0.0;
         let SyntheticDspState {
             ref mut accum,
             ref mut tempo,
+            ref mut chorus,
             ref mut spec_analyzer,
             ref canonical_scratch,
             ref fft_stereo_4096,
             ref forensic_mono_buf,
+            ..
         } = *synth;
 
         let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
@@ -6063,6 +6443,20 @@ pub fn push_synthetic_audio_batch(
             ts.bpm = tempo.locked_bpm;
             ts.beat_phase = tempo.beat_phase;
             ts.beat_seq = tempo.beat_seq;
+        }
+
+        if has_block_metrics {
+            let block_dt = (pcm_lr.len() as f32) / (sr as f32);
+            chorus.observe(
+                block_dt,
+                block_rms_db,
+                block_width_pct,
+                &bands.raw_64,
+                tempo.recent_flux(),
+            );
+            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+            cs.active = chorus.is_active();
+            cs.intensity = chorus.intensity();
         }
 
         accum.observe_pcm_samples(pcm_lr);
@@ -6098,6 +6492,11 @@ pub fn push_synthetic_audio_batch(
             fs.analyzed_frames = accum.analyzed_frames;
         }
     } else {
+        synth.silent_sec += (pcm_lr.len() as f32) / (sr as f32);
+        if synth.silent_sec >= 2.2 {
+            synth.chorus.reset();
+        }
+        clear_shared_chorus();
         let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
         sp.seq = sp.seq.wrapping_add(1).max(1);
         sp.raw_32 = [0.0; 32];
@@ -6738,5 +7137,283 @@ mod tests {
         assert_eq!(snap_sf.analyzed_frames, 0);
         assert!(snap_sf.inst_spectrum_db.is_empty());
         assert!(snap_sf.active_apps.is_empty());
+    }
+
+    #[test]
+    fn chorus_detector_distinguishes_verse_and_chorus_invariantly_across_volume() {
+        struct SyntheticModeGuard;
+        impl Drop for SyntheticModeGuard {
+            fn drop(&mut self) {
+                set_synthetic_mode_active(false);
+            }
+        }
+
+        let _lock = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = SyntheticModeGuard;
+        set_synthetic_mode_active(true);
+
+        let sr = 48_000u32;
+        let block_len = 1_200usize; // 25 ms per block (40 Hz block rate)
+        let block_dt = (block_len as f32) / (sr as f32);
+        let tau = std::f64::consts::TAU;
+
+        // Deterministic PRNG for realistic stereo hi-hat / snare transients
+        let synth_noise = |idx: u64| -> f32 {
+            let x = idx
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 33) as f32 / (u32::MAX as f32 * 0.5)) - 1.0
+        };
+
+        // Pre-render one canonical 3-section track:
+        //   Section 1: 6s Verse (-24 dBFS, narrow stereo, warm sparse fundamentals)
+        //   Section 2: 5s Chorus (-16 dBFS, wide stereo, rich multi-harmonics + kick/snare/hi-hat)
+        //   Section 3: 5s Verse (-24 dBFS, return to sparse verse)
+        let verse_target_rms = 10.0f32.powf(-24.0 / 20.0);
+        let chorus_target_rms = 10.0f32.powf(-16.0 / 20.0);
+
+        let make_verse_block = |block_idx: usize| -> Vec<[f32; 2]> {
+            let mut buf = vec![[0.0f32; 2]; block_len];
+            let mut sum_sq = 0.0f64;
+            for (k, slot) in buf.iter_mut().enumerate() {
+                let n = block_idx * block_len + k;
+                let t = (n as f64) / (sr as f64);
+                let base = 0.58 * (tau * 196.0 * t).sin()
+                    + 0.34 * (tau * 293.66 * t + 0.3).sin()
+                    + 0.22 * (tau * 392.0 * t + 0.7).sin();
+                // Narrow mono-ish stereo pad
+                let l = (base + 0.02 * (tau * 294.2 * t).sin()) as f32;
+                let r = (base - 0.02 * (tau * 294.2 * t).sin()) as f32;
+                *slot = [l, r];
+                sum_sq += 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
+            }
+            let rms = ((sum_sq / (block_len as f64)).sqrt() as f32).max(1e-6);
+            let gain = verse_target_rms / rms;
+            for s in &mut buf {
+                s[0] *= gain;
+                s[1] *= gain;
+            }
+            buf
+        };
+
+        let make_chorus_block = |block_idx: usize| -> Vec<[f32; 2]> {
+            let mut buf = vec![[0.0f32; 2]; block_len];
+            let beat_period = 60.0 / 128.0;
+            let eighth_period = beat_period * 0.5;
+            let mut sum_sq = 0.0f64;
+            for (k, slot) in buf.iter_mut().enumerate() {
+                let n = block_idx * block_len + k;
+                let t = (n as f64) / (sr as f64);
+                let beat_pos = t / beat_period;
+                let beat_idx = beat_pos.floor() as u64;
+                let within_beat = (beat_pos - beat_pos.floor()) * beat_period;
+                let eighth_pos = t / eighth_period;
+                let within_eighth = (eighth_pos - eighth_pos.floor()) * eighth_period;
+
+                // Punchy kick on beats 0,2 and crisp stereo snare on beats 1,3
+                let kick = if beat_idx % 2 == 0 {
+                    let env = (-within_beat * 26.0).exp();
+                    let freq = 55.0 + 110.0 * (-within_beat * 55.0).exp();
+                    (tau * freq * within_beat).sin() * env * 0.85
+                } else {
+                    0.0
+                };
+                let snare_env = if beat_idx % 2 == 1 {
+                    (-within_beat * 24.0).exp()
+                } else {
+                    0.0
+                };
+                let hat_env = (-within_eighth * 42.0).exp();
+                let n_l = synth_noise(n as u64 * 2 + 1) as f64;
+                let n_r = synth_noise(n as u64 * 2 + 17) as f64;
+
+                // Wide multi-harmonic supersaw/chord bed spanning 110 Hz .. 9 kHz
+                let mut bed_l = 0.0f64;
+                let mut bed_r = 0.0f64;
+                for &(fl, fr, amp) in &[
+                    (110.0, 110.8, 0.24),
+                    (220.0, 221.4, 0.22),
+                    (329.6, 331.8, 0.20),
+                    (440.0, 443.1, 0.20),
+                    (659.3, 663.5, 0.18),
+                    (880.0, 886.2, 0.18),
+                    (1318.5, 1327.0, 0.16),
+                    (1760.0, 1771.5, 0.15),
+                    (2637.0, 2652.0, 0.14),
+                    (3520.0, 3541.0, 0.13),
+                    (5274.0, 5305.0, 0.11),
+                    (7040.0, 7082.0, 0.10),
+                ] {
+                    bed_l += (tau * fl * t).sin() * amp;
+                    bed_r += (tau * fr * t + 1.15).sin() * amp;
+                }
+                let perc_l = kick + n_l * (0.48 * snare_env + 0.32 * hat_env);
+                let perc_r = kick + n_r * (0.48 * snare_env + 0.32 * hat_env);
+                let l = (bed_l + perc_l) as f32;
+                let r = (bed_r + perc_r) as f32;
+                *slot = [l, r];
+                sum_sq += 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
+            }
+            let rms = ((sum_sq / (block_len as f64)).sqrt() as f32).max(1e-6);
+            let gain = chorus_target_rms / rms;
+            for s in &mut buf {
+                s[0] *= gain;
+                s[1] *= gain;
+            }
+            buf
+        };
+
+        let sec1_blocks = 240usize; // 6.0 s
+        let sec2_blocks = 200usize; // 5.0 s
+        let sec3_blocks = 200usize; // 5.0 s
+
+        let run_sequence = |volume_scale: f32| -> (
+            LiveVisualizerSnapshot,
+            LiveVisualizerSnapshot,
+            LiveVisualizerSnapshot,
+        ) {
+            let mut scaled = vec![[0.0f32; 2]; block_len];
+            let mut feed = |raw: &[[f32; 2]], reset: bool| -> LiveVisualizerSnapshot {
+                for (dst, &[l, r]) in scaled.iter_mut().zip(raw.iter()) {
+                    *dst = [l * volume_scale, r * volume_scale];
+                }
+                push_synthetic_audio_batch("Synthetic Chorus DAC", sr, 24, &scaled, reset);
+                sample_live_visualizer(block_dt)
+            };
+
+            let mut snap_s1 = LiveVisualizerSnapshot::default();
+            for b in 0..sec1_blocks {
+                let raw = make_verse_block(b);
+                snap_s1 = feed(&raw, b == 0);
+            }
+            let mut snap_s2 = LiveVisualizerSnapshot::default();
+            for b in 0..sec2_blocks {
+                let raw = make_chorus_block(sec1_blocks + b);
+                snap_s2 = feed(&raw, false);
+            }
+            let mut snap_s3 = LiveVisualizerSnapshot::default();
+            for b in 0..sec3_blocks {
+                let raw = make_verse_block(sec1_blocks + sec2_blocks + b);
+                snap_s3 = feed(&raw, false);
+            }
+            (snap_s1, snap_s2, snap_s3)
+        };
+
+        let (v1_full, ch_full, v2_full) = run_sequence(1.0);
+        let (v1_quiet, ch_quiet, v2_quiet) = run_sequence(0.10);
+
+        for (label, s1, s2, s3) in [
+            ("100% volume (0 dB)", &v1_full, &ch_full, &v2_full),
+            ("10% volume (-20 dB)", &v1_quiet, &ch_quiet, &v2_quiet),
+        ] {
+            assert!(
+                s1.active_signal && s2.active_signal && s3.active_signal,
+                "{label}: all sections must keep active_signal=true"
+            );
+            assert!(
+                !s1.chorus_active && s1.chorus_intensity < 0.15,
+                "{label}: end of Section 1 (Verse) expected chorus_active=false, intensity<0.15, got active={}, intensity={:.4}",
+                s1.chorus_active,
+                s1.chorus_intensity
+            );
+            assert!(
+                s2.chorus_active && s2.chorus_intensity > 0.65,
+                "{label}: end of Section 2 (Chorus) expected chorus_active=true, intensity>0.65, got active={}, intensity={:.4}",
+                s2.chorus_active,
+                s2.chorus_intensity
+            );
+            assert!(
+                !s3.chorus_active && s3.chorus_intensity < 0.20,
+                "{label}: end of Section 3 (Verse return) expected chorus_active=false, intensity<0.20, got active={}, intensity={:.4}",
+                s3.chorus_active,
+                s3.chorus_intensity
+            );
+        }
+
+        // Volume invariance check: 100% vs 10% volume must yield nearly identical chorus intensity
+        assert!(
+            (ch_full.chorus_intensity - ch_quiet.chorus_intensity).abs() < 0.08,
+            "chorus_intensity must be volume-invariant: full={:.4}, quiet={:.4}",
+            ch_full.chorus_intensity,
+            ch_quiet.chorus_intensity
+        );
+
+        // Silence decay check: when !active_signal, chorus_active clears immediately and intensity decays smoothly to 0.0
+        let sil = vec![[0.0f32; 2]; sr as usize];
+        push_synthetic_audio_batch("Synthetic Chorus DAC", sr, 24, &sil, false);
+        let snap_sil = sample_live_visualizer(1.0 / 60.0);
+        assert!(!snap_sil.active_signal);
+        assert!(!snap_sil.chorus_active);
+        assert!(snap_sil.chorus_intensity <= v2_quiet.chorus_intensity);
+    }
+
+    #[test]
+    fn bpm_beat_phase_advances_monotonically_without_jumps() {
+        struct SyntheticModeGuard;
+        impl Drop for SyntheticModeGuard {
+            fn drop(&mut self) {
+                set_synthetic_mode_active(false);
+            }
+        }
+
+        let _lock = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = SyntheticModeGuard;
+        set_synthetic_mode_active(true);
+
+        let sr = 48_000u32;
+        let block_len = 1_200usize; // 25 ms audio packets (40 Hz)
+        let render_dt = 1.0 / 120.0; // 120 Hz UI frames (3 UI frames per audio packet)
+        let beat_period = 60.0 / 128.0;
+        let tau = std::f64::consts::TAU;
+
+        let mut prev_phase: Option<f32> = None;
+        let mut total_advance = 0.0f32;
+        let mut sample_count = 0usize;
+        let mut last_bpm = 120.0f32;
+
+        // Warm up 120 audio packets (3.0 s) while sampling 3x per audio packet (360 render frames)
+        for b in 0..120usize {
+            let mut batch = vec![[0.0f32; 2]; block_len];
+            for (k, slot) in batch.iter_mut().enumerate() {
+                let n = b * block_len + k;
+                let t = (n as f64) / (sr as f64);
+                let beat_pos = t / beat_period;
+                let within_beat = (beat_pos - beat_pos.floor()) * beat_period;
+                let env = (-within_beat * 28.0).exp();
+                let freq = 58.0 + 100.0 * (-within_beat * 55.0).exp();
+                let v = ((tau * freq * within_beat).sin() * env * 0.35
+                    + (tau * 220.0 * t).sin() * 0.04) as f32;
+                *slot = [v, v];
+            }
+            push_synthetic_audio_batch("Synthetic BPM DAC", sr, 24, &batch, b == 0);
+
+            for _ in 0..3 {
+                let snap = sample_live_visualizer(render_dt);
+                assert!(snap.active_signal);
+                assert!(snap.beat_phase.is_finite() && (0.0..1.0).contains(&snap.beat_phase));
+                if b >= 40 {
+                    if let Some(prev) = prev_phase {
+                        let step = (snap.beat_phase - prev).rem_euclid(1.0);
+                        let expected_step = render_dt * (snap.estimated_bpm / 60.0);
+                        assert!(
+                            step > expected_step * 0.50 && step < expected_step * 1.60,
+                            "beat_phase step must stay smooth & strictly monotonic forward: prev={prev:.4}, cur={:.4}, step={step:.4}, expected={expected_step:.4}",
+                            snap.beat_phase
+                        );
+                        total_advance += step;
+                        sample_count += 1;
+                    }
+                    prev_phase = Some(snap.beat_phase);
+                    last_bpm = snap.estimated_bpm;
+                }
+            }
+        }
+
+        let elapsed = (sample_count as f32) * render_dt;
+        let expected_beats = elapsed * (last_bpm / 60.0);
+        assert!(
+            (total_advance - expected_beats).abs() < 0.45,
+            "unwrapped beat_phase advance ({total_advance:.3}) must track BPM clock ({expected_beats:.3} beats @ {last_bpm:.1} BPM)"
+        );
     }
 }

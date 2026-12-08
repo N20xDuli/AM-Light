@@ -147,7 +147,7 @@ impl Default for OsuLazerParams {
             tri_scroll_disc: 0.0,
             rot_rad: 0.0,
             center_uv: [0.5, 0.5],
-            disc_radius_norm: 0.245,
+            disc_radius_norm: 0.315,
             vis_alpha: 0.50,
             kiai_blend: 0.0,
             bass: 0.0,
@@ -827,8 +827,8 @@ float4 main(PSIn i) : SV_Target {
 "#;
 
 /// Authentic osu!lazer single-pass pixel shader (`OsuLogo` + `LogoVisualisation` 200x5 additive
-/// sunburst + full-stage and in-disc rising hollow `TrianglesV2` + `ripple` + `impactContainer` +
-/// `flashLayer`).
+/// sunburst + full-stage and in-disc rising hollow `TrianglesV2` + `MenuGlow` + Kiai
+/// `MenuSideFlashes` + `ripple` + `impactContainer` + `flashLayer`).
 const HLSL_PS_OSU_LAZER: &str = r#"
 cbuffer OsuLazerCB : register(b0) {
     float4 uViewport;     // xy = size px, z = min(w, h) px, w = aspect
@@ -886,9 +886,9 @@ float sampleBar(int idx) {
     return (c == 0u) ? v.x : ((c == 1u) ? v.y : ((c == 2u) ? v.z : v.w));
 }
 
-// Evaluates a parallax layer of rising equilateral TrianglesV2 across a 3x3 cell neighborhood
-// so triangles never clip at cell boundaries.
-// Returns float4(fillAccum, borderAccum, brightBorderAccum, shadeAccum).
+// Evaluates a parallax layer of rising equilateral TrianglesV2 inside the circular cookie across a
+// 3x3 cell neighborhood so triangles never clip at cell boundaries.
+// Returns float4(fillDarkSum, fillLightSum, borderDarkSum, borderLightSum).
 float4 evalTriangleLayer(
     float2 worldPx,
     float cellPx,
@@ -932,7 +932,6 @@ float4 evalTriangleLayer(
             float inner = 1.0 - smoothstep(-borderW - 0.7, -borderW + 0.7, d);
             float border = saturate(outer - inner);
 
-            // Subtle per-triangle top-to-bottom luminosity modulation.
             float triTop = saturate(0.55 - local.y / max(halfBase * 2.2, 1.0));
             float weight = 0.68 + 0.32 * triTop;
 
@@ -949,60 +948,70 @@ float4 evalTriangleLayer(
     return float4(fillSum, fillLightSum, borderDarkSum, borderLightSum);
 }
 
-// Evaluates crisp outward-drifting radial starlight/sparkle dust motes around the sunburst.
-float evalStarlightMotes(float2 dPx, float rPx, float discR, float timeSec, float scrollBg) {
-    float rNorm = rPx / max(discR, 1.0);
-    if (rNorm < 0.98 || rNorm > 3.1) {
-        return 0.0;
-    }
-
-    float theta = atan2(dPx.y, dPx.x);
-    float radialFade = smoothstep(1.02, 1.18, rNorm) * (1.0 - smoothstep(2.15, 3.05, rNorm));
-    float accum = 0.0;
+// Evaluates a full-stage parallax layer of rising hollow TrianglesV2 with an edge rim glow channel
+// for Chorus / Kiai visual lift. Returns float4(fillSum, borderWarmSum, borderCoolSum, rimGlowSum).
+float4 evalStageTriangleLayer(
+    float2 worldPx,
+    float cellPx,
+    float minRFrac,
+    float maxRFrac,
+    float borderFrac,
+    float minBorderPx,
+    float density,
+    float2 seed
+) {
+    float2 grid = worldPx / cellPx;
+    float2 baseCell = floor(grid);
+    float fillSum = 0.0;
+    float borderWarmSum = 0.0;
+    float borderCoolSum = 0.0;
+    float rimGlowSum = 0.0;
 
     [unroll]
-    for (int layer = 0; layer < 2; layer++) {
-        float fl = (float)layer;
-        float sectors = (layer == 0) ? 38.0 : 54.0;
-        float ringSpan = discR * ((layer == 0) ? 0.56 : 0.42);
-        float drift = (timeSec * (0.20 + 0.11 * fl) + scrollBg * (0.14 + 0.06 * fl)) * discR;
+    for (int oy = -1; oy <= 1; oy++) {
+        [unroll]
+        for (int ox = -1; ox <= 1; ox++) {
+            float2 cell = baseCell + float2((float)ox, (float)oy);
+            float3 rnd = hash32(cell + seed);
+            if (rnd.x > density) {
+                continue;
+            }
+            float rSize = hash12(cell + seed + float2(19.7, 43.1));
+            float rPol = hash12(cell + seed + float2(71.3, 11.9));
+            float2 triCenter = (cell + 0.18 + 0.64 * rnd.yz) * cellPx;
+            float halfBase = lerp(minRFrac, maxRFrac, rSize) * cellPx;
+            float2 local = worldPx - triCenter;
 
-        float angNorm = frac((theta + fl * 0.41) / OSU_TAU);
-        float angId = floor(angNorm * sectors);
-        float radCoord = (rPx - drift) / ringSpan;
-        float radId = floor(radCoord);
+            float d = sdEquilateralTriangle(float2(local.x, -local.y), halfBase);
+            float borderW = max(halfBase * borderFrac, minBorderPx);
+            float glowReach = borderW * 3.0 + 4.0;
+            if (d > glowReach) {
+                continue;
+            }
 
-        float2 cell = float2(angId, radId) + float2(fl * 97.1, fl * 53.7);
-        float3 rnd = hash32(cell);
-        if (rnd.x > (0.56 - 0.08 * fl)) {
-            continue;
+            float outer = 1.0 - smoothstep(-0.7, 0.7, d);
+            float inner = 1.0 - smoothstep(-borderW - 0.7, -borderW + 0.7, d);
+            float border = saturate(outer - inner);
+
+            float triTop = saturate(0.55 - local.y / max(halfBase * 2.2, 1.0));
+            float weight = 0.68 + 0.32 * triTop;
+
+            float edgeDist = abs(d + borderW * 0.5);
+            float rimGlow = exp(-edgeDist / max(borderW * 1.9, 3.0))
+                * (1.0 - smoothstep(borderW * 0.5, glowReach, d))
+                * weight;
+
+            fillSum += outer * weight;
+            rimGlowSum += rimGlow;
+            if (rPol > 0.48) {
+                borderCoolSum += border * weight;
+            } else {
+                borderWarmSum += border * weight;
+            }
         }
-
-        float moteAng = ((angId + 0.24 + 0.52 * rnd.y) / sectors) * OSU_TAU - fl * 0.41;
-        float moteR = (radId + 0.24 + 0.52 * rnd.z) * ringSpan + drift;
-        float2 motePx = float2(cos(moteAng), sin(moteAng)) * moteR;
-        float2 rel = dPx - motePx;
-        float dist = length(rel);
-
-        float r2 = hash12(cell + float2(13.7, 29.3));
-        float tw = 0.55 + 0.45 * sin(timeSec * (1.8 + 2.4 * r2) + rnd.x * 40.0);
-        float moteRad = lerp(1.15, 2.35, r2) * (0.85 + 0.25 * tw);
-        float core = 1.0 - smoothstep(moteRad * 0.35, moteRad, dist);
-        float halo = exp(-(dist * dist) / max(moteRad * moteRad * 3.8, 2.0)) * 0.42;
-
-        // Tiny 4-point star glint on the brightest motes.
-        float glint = 0.0;
-        if (r2 > 0.62) {
-            float gLen = moteRad * 3.2;
-            float gx = exp(-abs(rel.x) / max(gLen, 1.0) * 2.2) * exp(-abs(rel.y) * 1.4);
-            float gy = exp(-abs(rel.y) / max(gLen, 1.0) * 2.2) * exp(-abs(rel.x) * 1.4);
-            glint = (gx + gy) * 0.45 * tw;
-        }
-
-        accum += (core * 0.92 + halo + glint) * (0.45 + 0.55 * tw) * (0.70 - 0.18 * fl);
     }
 
-    return accum * radialFade;
+    return float4(fillSum, borderWarmSum, borderCoolSum, rimGlowSum);
 }
 
 float4 main(PSIn i) : SV_Target {
@@ -1011,7 +1020,6 @@ float4 main(PSIn i) : SV_Target {
     float2 pos = i.pos.xy;
     float2 uv = pos / size;
 
-    float timeSec = uTiming.x;
     float scrollBg = uTiming.y;
     float scrollDisc = uTiming.z;
     float rotRad = uTiming.w;
@@ -1038,39 +1046,78 @@ float4 main(PSIn i) : SV_Target {
     float rNorm = rPx / discR;
 
     // ------------------------------------------------------------------------
-    // 1. Deep osu!lazer Menu Backdrop + Radiant MenuGlow Aurora
+    // 1. Deep osu!lazer Menu Backdrop + Radiant MenuGlow + Kiai MenuSideFlashes
     // ------------------------------------------------------------------------
-    float3 centerBg = float3(0.0471, 0.0510, 0.0863) + accent * 0.028;
-    float3 cornerBg = float3(0.0275, 0.0314, 0.0588);
+    // Verse (kiai = 0): calm deep obsidian-indigo (#0A0B14 -> #06070C).
+    // Chorus / Kiai (kiai -> 1): deeper plum-indigo ground so MenuGlow and MenuSideFlashes pop.
+    float3 verseCenterBg = float3(0.0392, 0.0431, 0.0784);
+    float3 verseCornerBg = float3(0.0235, 0.0275, 0.0471);
+    float3 kiaiCenterBg = float3(0.0540, 0.0300, 0.0820) + accent * 0.032;
+    float3 kiaiCornerBg = float3(0.0240, 0.0180, 0.0480) + accent * 0.008;
+    float3 centerBg = lerp(verseCenterBg, kiaiCenterBg, kiai);
+    float3 cornerBg = lerp(verseCornerBg, kiaiCornerBg, kiai);
     float vig = length((pos - centerPx) / max(size * 0.62, float2(1.0, 1.0)));
     float3 col = lerp(centerBg, cornerBg, smoothstep(0.0, 1.18, vig));
 
-    // Soft radiant MenuGlow aura behind logo pulsing with bass and kiai_blend.
-    float3 coolAura = lerp(float3(0.38, 0.46, 0.96), accent.brg * 0.65 + 0.16, 0.30);
-    float wideCool = exp(-rNorm * rNorm * 0.20) * (0.070 + 0.050 * kiai + 0.030 * bass);
-    float primaryAurora = exp(-rNorm * rNorm * 0.54) * (0.140 + 0.110 * bass + 0.115 * kiai + 0.060 * beat);
-    float coreBloom = exp(-max(rNorm - 0.96, 0.0) * 3.8) * (0.095 + 0.075 * beat + 0.065 * kiai);
-    col += coolAura * wideCool;
-    col += accent * primaryAurora;
-    col += lerp(accent, float3(1.0, 0.88, 0.94), 0.38) * coreBloom;
+    // Subtle cool ambient center halo in Verse; warm MenuGlow rose-magenta / accent aura
+    // blossoming behind the disc out to ~discR * 1.9 during Chorus / Kiai Time.
+    float3 coolAura = lerp(float3(0.30, 0.38, 0.86), accent.brg * 0.55 + 0.14, 0.22);
+    float verseCool = exp(-rNorm * rNorm * 0.36) * (0.068 + 0.024 * bass) * (1.0 - 0.35 * kiai);
+    float3 warmMenuGlow = lerp(accent, float3(1.0, 0.26, 0.62), 0.46);
+    float kiaiMenuGlow = exp(-rNorm * rNorm * 0.44)
+        * (0.028 + 0.032 * bass + kiai * (0.240 + 0.095 * beat + 0.065 * bass));
+    float midDist = max(rNorm - 0.94, 0.0) / 0.78;
+    float midBlossom = exp(-(midDist * midDist)) * kiai * (0.115 + 0.080 * beat);
+    float coreBloom = exp(-max(rNorm - 0.98, 0.0) * 4.6) * (0.065 + 0.085 * kiai + 0.065 * beat);
+    col += coolAura * verseCool;
+    col += warmMenuGlow * (kiaiMenuGlow + midBlossom);
+    col += lerp(accent, float3(1.0, 0.86, 0.94), 0.44) * coreBloom;
 
-    // Subtle kiai MenuSideFlashes glow along horizontal viewport edges.
-    float sideEdge = pow(abs(uv.x * 2.0 - 1.0), 4.0);
-    col += accent * sideEdge * (0.040 * kiai + 0.065 * kiai * beat);
+    // Authentic osu!lazer MenuSideFlashes: silky luminous pink/rose/accent light curtains
+    // blooming along the left and right screen edges during Kiai Time, pulsing with beat_pulse.
+    if (kiai > 0.001) {
+        float edgeDist = min(uv.x, 1.0 - uv.x);
+        float sideWide = 1.0 - smoothstep(0.0, 0.30, edgeDist);
+        float sideCore = 1.0 - smoothstep(0.0, 0.16, edgeDist);
+        float sideRim = 1.0 - smoothstep(0.0, 0.085, edgeDist);
+        float vertCurtain = 0.62 + 0.38 * (1.0 - smoothstep(0.0, 0.56, abs(uv.y - 0.5)));
+        float sidePulse = kiai * (0.46 + 0.54 * beat);
+
+        float3 sideRose = lerp(accent, float3(1.0, 0.30, 0.65), 0.48);
+        float3 sideBright = lerp(accent, float3(1.0, 0.78, 0.90), 0.45);
+        float3 sideWash = sideRose * (sideWide * sideWide * 0.22 + sideCore * sideCore * 0.34)
+            + sideBright * (sideRim * sideRim * 0.16);
+        col += sideWash * vertCurtain * sidePulse;
+    }
 
     // ------------------------------------------------------------------------
-    // 2. Full-Stage Rising TrianglesV2 Parallax Layer (Hollow + Soft Filled)
+    // 2. Full-Stage Rising TrianglesV2 Parallax Layer (Hollow + Subtle Depth)
     // ------------------------------------------------------------------------
     float stageV = uv.y;
-    float3 stageTriTop = lerp(accent, float3(1.0, 0.68, 0.84), 0.30);
-    float3 stageTriBot = lerp(accent * 0.48, float3(0.30, 0.25, 0.62), 0.48);
-    float3 stageTriCol = lerp(stageTriTop, stageTriBot, stageV);
-    float3 stageHollowCol = lerp(lerp(accent, float3(1.0, 0.82, 0.92), 0.38), stageTriBot * 1.10, stageV);
-    float stageDepth = 0.62 + 0.58 * exp(-rNorm * 0.55) + 0.20 * kiai + 0.10 * beat;
+    float3 verseTriTop = lerp(float3(0.42, 0.46, 0.78), accent, 0.28);
+    float3 verseTriBot = float3(0.20, 0.22, 0.44);
+    float3 kiaiTriTop = lerp(accent, float3(1.0, 0.72, 0.88), 0.38);
+    float3 kiaiTriBot = lerp(accent * 0.62, float3(0.42, 0.30, 0.76), 0.42);
+    float3 stageTriCol = lerp(
+        lerp(verseTriTop, verseTriBot, stageV),
+        lerp(kiaiTriTop, kiaiTriBot, stageV),
+        kiai
+    );
+
+    float3 verseHollow = lerp(float3(0.56, 0.62, 0.92), lerp(accent, float3(0.92, 0.86, 0.98), 0.45), 0.32);
+    float3 kiaiWarmBorder = lerp(accent, float3(1.0, 0.78, 0.90), 0.46);
+    float3 kiaiCoolBorder = lerp(float3(0.74, 0.88, 1.0), float3(1.0, 0.88, 0.96), 0.42);
+    float3 borderWarmCol = lerp(verseHollow, kiaiWarmBorder, kiai);
+    float3 borderCoolCol = lerp(verseHollow * 0.92, kiaiCoolBorder, kiai);
+    float3 kiaiRimTint = lerp(accent, float3(0.82, 0.76, 1.0), 0.38);
+
+    float stageDepth = 0.56 + 0.46 * exp(-rNorm * 0.52);
+    float borderLift = lerp(0.86, 1.88, kiai) * (1.0 + 0.20 * kiai * beat);
+    float rimLift = kiai * (0.14 + 0.10 * beat);
 
     // Stage Layer 0 (Far / Large geometric depth + crisp hollow borders).
     float2 stageP0 = float2(pos.x, pos.y + scrollBg * minDim * 0.24);
-    float4 st0 = evalTriangleLayer(
+    float4 st0 = evalStageTriangleLayer(
         stageP0,
         minDim * 0.275,
         0.24,
@@ -1080,14 +1127,14 @@ float4 main(PSIn i) : SV_Target {
         0.58,
         float2(11.3, 27.9)
     );
-    float st0Fill = saturate(st0.x + st0.y);
-    float st0Border = saturate(st0.z + st0.w);
-    col += stageTriCol * (st0Fill * 0.042 * stageDepth);
-    col += stageHollowCol * (st0Border * 0.095 * stageDepth);
+    col += stageTriCol * (saturate(st0.x) * lerp(0.024, 0.046, kiai) * stageDepth);
+    col += borderWarmCol * (saturate(st0.y) * 0.088 * stageDepth * borderLift);
+    col += borderCoolCol * (saturate(st0.z) * 0.095 * stageDepth * borderLift);
+    col += kiaiRimTint * (saturate(st0.w) * 0.55 * stageDepth * rimLift);
 
     // Stage Layer 1 (Near / Medium-small razor-sharp hollow TriangleBorder).
     float2 stageP1 = float2(pos.x, pos.y + scrollBg * minDim * 0.44);
-    float4 st1 = evalTriangleLayer(
+    float4 st1 = evalStageTriangleLayer(
         stageP1,
         minDim * 0.155,
         0.22,
@@ -1097,10 +1144,10 @@ float4 main(PSIn i) : SV_Target {
         0.56,
         float2(63.1, 41.7)
     );
-    float st1Fill = saturate(st1.x + st1.y);
-    float st1Border = saturate(st1.z + st1.w);
-    col += stageTriCol * (st1Fill * 0.024 * stageDepth);
-    col += lerp(stageHollowCol, float3(1.0, 0.88, 0.95), 0.22) * (st1Border * 0.135 * stageDepth);
+    col += stageTriCol * (saturate(st1.x) * lerp(0.015, 0.030, kiai) * stageDepth);
+    col += lerp(borderWarmCol, float3(1.0, 0.90, 0.96), 0.24 * kiai) * (saturate(st1.y) * 0.125 * stageDepth * borderLift);
+    col += lerp(borderCoolCol, float3(0.92, 0.96, 1.0), 0.24 * kiai) * (saturate(st1.z) * 0.132 * stageDepth * borderLift);
+    col += lerp(kiaiRimTint, float3(1.0, 0.72, 0.92), 0.45) * (saturate(st1.w) * 0.68 * stageDepth * rimLift);
 
     // ------------------------------------------------------------------------
     // 3. Expanding Additive `ripple` Ghost Ring (OsuLogo.cs:140, 326)
@@ -1108,9 +1155,15 @@ float4 main(PSIn i) : SV_Target {
     if (rippleAlpha > 0.001) {
         float rippleR = discR * rippleScale;
         float rd = abs(rPx - rippleR);
-        float ripCore = exp(-pow(rd / max(discR * 0.022, 2.5), 2.0)) * 0.65;
-        float ripHalo = exp(-pow(rd / max(discR * 0.065, 6.5), 2.0)) * 0.24;
-        float3 ripCol = lerp(accent, float3(1.0, 1.0, 1.0), 0.68);
+        float rc = rd / max(discR * 0.017, 2.2);
+        float rh = rd / max(discR * 0.050, 5.5);
+        float ripCore = exp(-(rc * rc)) * 0.62;
+        float ripHalo = exp(-(rh * rh)) * 0.22;
+        float3 ripCol = lerp(
+            lerp(float3(0.75, 0.82, 1.0), accent, 0.35 + 0.45 * kiai),
+            float3(1.0, 1.0, 1.0),
+            0.64
+        );
         col += ripCol * (ripCore + ripHalo) * rippleAlpha;
     }
 
@@ -1125,10 +1178,11 @@ float4 main(PSIn i) : SV_Target {
             centerSlot -= 200;
         }
 
-        // Constant pixel-width rectangular bars matching LogoVisualisation.cs:220, leaving
-        // razor-crisp hairline dark gaps between adjacent rays as they radiate outward.
-        float halfW = max(discR * OSU_DTHETA * 0.39, 0.80);
-        float barMaxLenPx = discR * (0.82 + 0.20 * kiai);
+        // Constant pixel-width rectangular bars matching LogoVisualisation.cs:220, framed in
+        // minDim units so the larger disc (0.315..0.328) + 200x5 sunburst stays unclipped in
+        // 16:10 and 16:9 viewports.
+        float halfW = max(discR * OSU_DTHETA * 0.37, 0.80);
+        float barMaxLenPx = minDim * (0.175 + 0.008 * kiai);
         float visCore = 0.0;
         float visGlow = 0.0;
 
@@ -1148,7 +1202,7 @@ float4 main(PSIn i) : SV_Target {
             float along = dot(dPx, rayDir) - discR * 0.985;
             float perp = abs(dot(dPx, rayTan));
             float widthMask = 1.0 - smoothstep(halfW - 0.55, halfW + 0.55, perp);
-            float glowWidth = exp(-(perp * perp) / max(halfW * halfW * 4.5, 2.0));
+            float glowWidth = exp(-(perp * perp) / max(halfW * halfW * 5.2, 2.0));
 
             if (along > -1.0 && (widthMask > 0.001 || glowWidth > 0.01)) {
                 float innerEdge = smoothstep(-0.8, 0.8, along);
@@ -1165,34 +1219,41 @@ float4 main(PSIn i) : SV_Target {
                         float barLen = amp * barMaxLenPx;
                         float tipMask = 1.0 - smoothstep(barLen - 1.0, barLen + 0.8, along);
                         float barMask = widthMask * innerEdge * tipMask;
-                        visCore += barMask * (0.24 * visAlpha);
+                        visCore += barMask * (0.25 * visAlpha);
 
-                        float glowTip = 1.0 - smoothstep(barLen * 0.72, barLen * 1.10 + 5.0, along);
-                        visGlow += glowWidth * innerEdge * glowTip * (0.048 * visAlpha) * (0.35 + 0.65 * amp);
+                        float glowTip = 1.0 - smoothstep(barLen * 0.68, barLen * 1.12 + 6.0, along);
+                        visGlow += glowWidth * innerEdge * glowTip * (0.046 * visAlpha) * (0.35 + 0.65 * amp);
                     }
                 }
             }
         }
 
-        // Delicate prismatic pink-white feather halo + pure snow-white additive bar summation.
-        float3 rayHaloTint = lerp(lerp(accent, float3(1.0, 0.60, 0.82), 0.45), float3(1.0, 1.0, 1.0), 0.42);
-        col += rayHaloTint * visGlow;
-        col += float3(1.0, 1.0, 1.0) * visCore;
+        // Restrained cool-white feather in Verse; brighter prismatic feather glow behind the 200x5
+        // snow-white sunburst during Chorus / Kiai Time.
+        float prismPhase = theta * 3.0 + rotRad * 2.0;
+        float3 prismTint = 0.66 + 0.34 * float3(
+            cos(prismPhase),
+            cos(prismPhase + 2.0943951),
+            cos(prismPhase + 4.1887902)
+        );
+        float3 verseHaloTint = lerp(accent, float3(0.86, 0.90, 1.0), 0.68);
+        float3 kiaiHaloTint = lerp(lerp(accent, float3(1.0, 0.58, 0.84), 0.42), prismTint, 0.44);
+        float3 rayHaloTint = lerp(verseHaloTint, kiaiHaloTint, kiai);
+        float glowBoost = lerp(0.70, 1.85, kiai) * (1.0 + 0.24 * kiai * beat);
 
-        // Crisp outward-drifting starlight/sparkle dust motes around the sunburst.
-        float motes = evalStarlightMotes(dPx, rPx, discR, timeSec, scrollBg);
-        col += float3(1.0, 0.94, 0.98) * motes * (0.62 + 0.30 * kiai + 0.16 * beat);
+        col += rayHaloTint * (visGlow * glowBoost);
+        col += float3(1.0, 1.0, 1.0) * visCore;
     }
 
     // ------------------------------------------------------------------------
-    // 5. Center Circular Cookie (OsuLogo.cs:172-213) + Thick Pure-White Rim
+    // 5. Center Circular Cookie (OsuLogo.cs:172-213) + Crisp Pure-White Rim
     // ------------------------------------------------------------------------
-    // Tight refined white outer drop-bloom so the thick white ring pops cleanly from the rays.
+    // Tight refined white outer drop-bloom so the white ring pops cleanly from the rays.
     float outerRimDist = max(rPx - discR, 0.0);
-    float outerDropBloom = exp(-outerRimDist / max(discR * 0.060, 6.0)) * (0.19 + 0.09 * beat + 0.06 * kiai);
-    col += lerp(accent, float3(1.0, 1.0, 1.0), 0.82) * outerDropBloom;
+    float outerDropBloom = exp(-outerRimDist / max(discR * 0.050, 5.5)) * (0.16 + 0.09 * beat + 0.08 * kiai);
+    col += lerp(accent, float3(1.0, 1.0, 1.0), 0.84) * outerDropBloom;
 
-    float ringThick = max(discR * 0.072, 4.0);
+    float ringThick = max(discR * 0.064, 4.0);
     float innerR = discR - ringThick;
     float cookieMask = 1.0 - smoothstep(discR - 0.75, discR + 0.75, rPx);
     float innerMask = 1.0 - smoothstep(innerR - 0.75, innerR + 0.75, rPx);
@@ -1245,7 +1306,7 @@ float4 main(PSIn i) : SV_Target {
             float3 pinkBot = float3(0.8000, 0.3216, 0.5373);
             discCol = lerp(pinkTop, pinkBot, discV);
 
-            // Soft vibrant magenta geometric triangles behind hollow borders (authentic osu! depth).
+            // Soft magenta geometric triangles behind hollow borders (authentic osu! depth).
             float3 triDeep = lerp(float3(0.92, 0.29, 0.58), float3(0.7137, 0.2039, 0.4353), discV);
             float3 triBright = lerp(float3(1.0, 0.56, 0.78), float3(0.95, 0.40, 0.67), discV);
             discCol = lerp(discCol, triDeep, saturate(dt0.x * 0.28 + dt1.x * 0.10));
@@ -1258,13 +1319,13 @@ float4 main(PSIn i) : SV_Target {
 
             discCol = lerp(discCol, hollowDeep, saturate(dt0.z * 0.52 + dt1.z * 0.56));
             discCol = lerp(discCol, hollowLight, saturate(dt0.w * 0.54 + dt1.w * 0.58));
-            discCol = lerp(discCol, hollowSpark, saturate((dt2.z + dt2.w) * 0.42));
+            discCol = lerp(discCol, hollowSpark, saturate((dt2.z + dt2.w) * (0.42 + 0.16 * kiai)));
 
             // Subtle upper-left specular rim sheen + gentle inner edge grounding under white rim.
             float2 nDisc = dPx / max(innerR, 1.0);
             float topLit = saturate(dot(-nDisc, normalize(float2(0.45, 0.89))));
             float edgeCurve = smoothstep(0.62, 0.98, length(nDisc));
-            discCol += float3(1.0, 0.93, 0.97) * (pow(topLit, 2.2) * 0.055 + topLit * edgeCurve * 0.085);
+            discCol += float3(1.0, 0.93, 0.97) * (pow(max(topLit, 1e-6), 2.2) * 0.055 + topLit * edgeCurve * 0.085);
             float innerShadow = smoothstep(innerR - discR * 0.045, innerR, rPx);
             discCol *= (1.0 - innerShadow * 0.06);
         } else {
@@ -1274,7 +1335,7 @@ float4 main(PSIn i) : SV_Target {
             float3 artBot = float3(0.035, 0.040, 0.070) + accent * 0.05;
             discCol = lerp(artTop, artBot, discV);
             float hollowArt = saturate(dt1.z + dt1.w + (dt2.z + dt2.w) * 0.75);
-            discCol += lerp(accent, float3(1.0, 1.0, 1.0), 0.55) * (hollowArt * 0.14);
+            discCol += lerp(accent, float3(1.0, 1.0, 1.0), 0.55) * (hollowArt * (0.14 + 0.06 * kiai));
         }
 
         // Pure-white additive beat flash inside disc (OsuLogo.cs:205).
@@ -1282,7 +1343,7 @@ float4 main(PSIn i) : SV_Target {
         col = lerp(col, discCol, innerMask);
     }
 
-    // Thick razor-crisp pure-white osu! outer ring (`thickness = disc_r * 0.072`).
+    // Crisp pure-white osu! outer ring (`thickness = disc_r * 0.064`).
     col = lerp(col, float3(1.0, 1.0, 1.0), ringMask);
 
     // ------------------------------------------------------------------------
@@ -1290,11 +1351,17 @@ float4 main(PSIn i) : SV_Target {
     // ------------------------------------------------------------------------
     if (impactAlpha > 0.001) {
         float impactR = discR * impactScale;
-        float impactHalfW = clamp(discR * 0.022, 2.0, 3.2);
+        float impactHalfW = clamp(discR * lerp(0.011, 0.014, kiai), 2.0, 3.8);
         float impactD = abs(rPx - impactR) - impactHalfW;
-        float impactCore = 1.0 - smoothstep(-0.7, 0.7, impactD);
-        float impactHalo = exp(-max(impactD, 0.0) * 0.22) * 0.26;
-        col += float3(1.0, 1.0, 1.0) * (impactCore * 0.95 + impactHalo) * impactAlpha;
+        float impactCore = 1.0 - smoothstep(-0.75, 0.75, impactD);
+        float impactHalo = exp(-max(impactD, 0.0) / lerp(4.0, 6.0, kiai)) * lerp(0.22, 0.36, kiai);
+        float3 impactHaloCol = lerp(
+            float3(1.0, 1.0, 1.0),
+            lerp(accent, float3(1.0, 0.80, 0.92), 0.52),
+            0.46 * kiai
+        );
+        col += float3(1.0, 1.0, 1.0) * (impactCore * lerp(0.94, 1.12, kiai)) * impactAlpha;
+        col += impactHaloCol * impactHalo * impactAlpha;
     }
 
     // Subtle anti-banding dither (skipped on pure-white rim).
@@ -1972,7 +2039,7 @@ impl VizShadersGpu {
             disc_geom: [
                 clean_f32(params.center_uv[0], 0.5).clamp(0.05, 0.95),
                 clean_f32(params.center_uv[1], 0.5).clamp(0.05, 0.95),
-                clean_f32(params.disc_radius_norm, 0.245).clamp(0.05, 0.48),
+                clean_f32(params.disc_radius_norm, 0.315).clamp(0.05, 0.48),
                 if params.has_artwork { 1.0 } else { 0.0 },
             ],
             audio: [
@@ -2369,6 +2436,10 @@ mod tests {
         assert_eq!(resolve_osu_lazer_target_size(1920, 1200), (1440, 900));
         assert_eq!(resolve_osu_lazer_target_size(1280, 800), (1280, 800));
         assert_eq!(resolve_osu_lazer_target_size(16, 16), (64, 64));
+        assert!(
+            (OsuLazerParams::default().disc_radius_norm - 0.315).abs() < 1e-6,
+            "default disc_radius_norm must be 0.315"
+        );
 
         let width: u32 = 1280;
         let height: u32 = 800;
@@ -2403,172 +2474,368 @@ mod tests {
             *slot = (bass_crest + low_mid + mid_peak + high_glint + needle).clamp(0.0, 0.96);
         }
 
-        let params = OsuLazerParams {
+        let verse_params = OsuLazerParams {
             time_sec: 4.25,
             tri_scroll_bg: 1.40,
             tri_scroll_disc: 1.95,
             rot_rad: 0.12,
             center_uv: [0.5, 0.5],
-            disc_radius_norm: 0.245,
-            vis_alpha: 0.82,
-            kiai_blend: 0.72,
-            bass: 0.68,
-            beat_pulse: 0.55,
-            ripple_scale: 1.09,
-            ripple_alpha: 0.18,
-            impact_scale: 1.24,
-            impact_alpha: 0.52,
-            flash_alpha: 0.06,
+            disc_radius_norm: 0.315,
+            vis_alpha: 0.54,
+            kiai_blend: 0.0,
+            bass: 0.42,
+            beat_pulse: 0.16,
+            ripple_scale: 1.08,
+            ripple_alpha: 0.22,
+            impact_scale: 0.94,
+            impact_alpha: 0.0,
+            flash_alpha: 0.0,
             has_artwork: false,
             accent_rgb: [1.0, 0.4, 171.0 / 255.0],
             bars_200: bars,
         };
 
-        renderer.begin_draw(Color::rgb(0, 0, 0));
-        let bmp = gpu
-            .render_osu_lazer(renderer.d2d_dc(), width, height, &params)
-            .expect("VizShadersGpu::render_osu_lazer must return a valid D2D bitmap")
-            .clone();
-        renderer.draw_d2d_bitmap(&bmp, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
-        renderer.end_draw_and_present(false);
-        assert_eq!(
-            renderer.total_d2d_end_draw_errors(),
-            0,
-            "D2D EndDraw must have zero errors after rendering osu_lazer"
-        );
+        let kiai_params = OsuLazerParams {
+            time_sec: 4.25,
+            tri_scroll_bg: 1.40,
+            tri_scroll_disc: 1.95,
+            rot_rad: 0.12,
+            center_uv: [0.5, 0.5],
+            disc_radius_norm: 0.328,
+            vis_alpha: 0.90,
+            kiai_blend: 1.0,
+            bass: 0.78,
+            beat_pulse: 0.85,
+            ripple_scale: 1.10,
+            ripple_alpha: 0.20,
+            impact_scale: 1.12,
+            impact_alpha: 0.88,
+            flash_alpha: 0.08,
+            has_artwork: false,
+            accent_rgb: [1.0, 0.4, 171.0 / 255.0],
+            bars_200: bars,
+        };
 
-        if let Ok(preview_path) = std::env::var("AM_LIGHT_OSU_PREVIEW_PATH") {
-            let p = std::path::Path::new(&preview_path);
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            renderer
-                .save_backbuffer_to_png(p)
-                .expect("save_backbuffer_to_png for osu_lazer preview must succeed");
-        } else if let Ok(dir) = std::env::var("AM_LIGHT_TEST_VIZ_DIR") {
-            let _ = renderer.save_backbuffer_to_png(
-                &std::path::Path::new(&dir).join("preview_osu_lazer.png"),
+        let render_frame = |renderer: &mut D2DRenderer,
+                            gpu: &mut VizShadersGpu,
+                            params: &OsuLazerParams,
+                            png_name: Option<&str>|
+         -> Vec<u8> {
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let bmp = gpu
+                .render_osu_lazer(renderer.d2d_dc(), width, height, params)
+                .expect("VizShadersGpu::render_osu_lazer must return a valid D2D bitmap")
+                .clone();
+            renderer.draw_d2d_bitmap(&bmp, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+            renderer.end_draw_and_present(false);
+            assert_eq!(
+                renderer.total_d2d_end_draw_errors(),
+                0,
+                "D2D EndDraw must have zero errors after rendering osu_lazer"
             );
-        }
+            if let Some(fname) = png_name {
+                if let Ok(dir) = std::env::var("AM_LIGHT_TEST_VIZ_DIR") {
+                    let out_dir = std::path::Path::new(&dir);
+                    let _ = std::fs::create_dir_all(out_dir);
+                    renderer
+                        .save_backbuffer_to_png(&out_dir.join(fname))
+                        .expect("save_backbuffer_to_png for osu_lazer preview must succeed");
+                } else if fname == "preview_osu_kiai.png" {
+                    if let Ok(preview_path) = std::env::var("AM_LIGHT_OSU_PREVIEW_PATH") {
+                        let p = std::path::Path::new(&preview_path);
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        renderer
+                            .save_backbuffer_to_png(p)
+                            .expect("save_backbuffer_to_png for osu_lazer preview must succeed");
+                    }
+                }
+            }
+            let (rw, rh, bgra) = renderer
+                .readback_backbuffer_bgra()
+                .expect("readback_backbuffer_bgra must succeed");
+            assert_eq!((rw, rh), (width, height));
+            bgra
+        };
 
-        let (rw, rh, bgra) = renderer
-            .readback_backbuffer_bgra()
-            .expect("readback_backbuffer_bgra must succeed");
-        assert_eq!((rw, rh), (width, height));
+        let verse_bgra = render_frame(&mut renderer, &mut gpu, &verse_params, Some("preview_osu_verse.png"));
+        let kiai_bgra = render_frame(&mut renderer, &mut gpu, &kiai_params, Some("preview_osu_kiai.png"));
+
+        let luma_at = |buf: &[u8], x: u32, y: u32| -> u8 {
+            let idx = ((y * width + x) * 4) as usize;
+            let b = buf[idx] as u32;
+            let g = buf[idx + 1] as u32;
+            let r = buf[idx + 2] as u32;
+            ((r * 299 + g * 587 + b * 114) / 1000) as u8
+        };
 
         let cx = width as f32 * 0.5;
         let cy = height as f32 * 0.5;
-        let disc_r = (width.min(height) as f32) * params.disc_radius_norm;
-        let ring_mid_r = disc_r * (1.0 - 0.036);
+        let min_dim = width.min(height) as f32;
+        let verse_disc_r = min_dim * verse_params.disc_radius_norm;
+        let kiai_disc_r = min_dim * kiai_params.disc_radius_norm;
+        let verse_ring_mid_r = verse_disc_r * (1.0 - 0.032);
+        let kiai_ring_mid_r = kiai_disc_r * (1.0 - 0.032);
 
-        let mut disc_pink_px = 0usize;
-        let mut disc_min_luma = 255u8;
-        let mut disc_max_luma = 0u8;
-        let mut rim_white_px = 0usize;
-        let mut rim_total_px = 0usize;
-        let mut ray_bright_px = 0usize;
-        let mut ray_dark_px = 0usize;
-        let mut stage_luma_sum = 0.0f64;
-        let mut stage_px = 0usize;
-        let mut stage_min_luma = 255u8;
-        let mut stage_max_luma = 0u8;
+        let mut verse_pink_px = 0usize;
+        let mut expanded_annulus_pink_px = 0usize;
+        let mut expanded_annulus_total_px = 0usize;
+        let mut verse_disc_min_luma = 255u8;
+        let mut verse_disc_max_luma = 0u8;
+        let mut verse_rim_white_px = 0usize;
+        let mut verse_rim_total_px = 0usize;
+        let mut kiai_rim_white_px = 0usize;
+        let mut kiai_rim_total_px = 0usize;
+        let mut verse_ray_bright_px = 0usize;
+        let mut verse_ray_dark_px = 0usize;
+        let mut verse_ray_luma_sum = 0.0f64;
+        let mut verse_ray_px = 0usize;
+        let mut kiai_ray_luma_sum = 0.0f64;
+        let mut kiai_ray_px = 0usize;
+        let mut kiai_impact_white_px = 0usize;
+        let mut kiai_impact_total_px = 0usize;
+        let mut verse_stage_luma_sum = 0.0f64;
+        let mut verse_stage_px = 0usize;
+        let mut verse_stage_min_luma = 255u8;
+        let mut verse_stage_max_luma = 0u8;
+        let mut verse_stray_bright_dots = 0usize;
+        let mut verse_left_luma_sum = 0.0f64;
+        let mut verse_right_luma_sum = 0.0f64;
+        let mut kiai_left_luma_sum = 0.0f64;
+        let mut kiai_right_luma_sum = 0.0f64;
+        let mut side_px_each = 0usize;
+        let mut top_bottom_clipped_bars = 0usize;
 
         for y in 0..height {
             for x in 0..width {
                 let idx = ((y * width + x) * 4) as usize;
-                let b = bgra[idx] as u32;
-                let g = bgra[idx + 1] as u32;
-                let r = bgra[idx + 2] as u32;
-                let luma = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+                let vb = verse_bgra[idx] as u32;
+                let vg = verse_bgra[idx + 1] as u32;
+                let vr = verse_bgra[idx + 2] as u32;
+                let vluma = ((vr * 299 + vg * 587 + vb * 114) / 1000) as u8;
+
+                let kb = kiai_bgra[idx] as u32;
+                let kg = kiai_bgra[idx + 1] as u32;
+                let kr = kiai_bgra[idx + 2] as u32;
+                let kluma = ((kr * 299 + kg * 587 + kb * 114) / 1000) as u8;
+
                 let dx = x as f32 + 0.5 - cx;
                 let dy = y as f32 + 0.5 - cy;
                 let dist = dx.hypot(dy);
 
-                if dist < disc_r * 0.78 {
-                    if r > g + 70 && b > g + 25 {
-                        disc_pink_px += 1;
+                if dist < verse_disc_r * 0.88 {
+                    if vr > vg + 70 && vb > vg + 25 {
+                        verse_pink_px += 1;
                     }
-                    disc_min_luma = disc_min_luma.min(luma);
-                    disc_max_luma = disc_max_luma.max(luma);
-                } else if (dist - ring_mid_r).abs() < disc_r * 0.018 {
-                    rim_total_px += 1;
-                    if r >= 245 && g >= 245 && b >= 245 {
-                        rim_white_px += 1;
+                    verse_disc_min_luma = verse_disc_min_luma.min(vluma);
+                    verse_disc_max_luma = verse_disc_max_luma.max(vluma);
+                }
+                if dist > min_dim * 0.245 && dist < min_dim * 0.288 {
+                    expanded_annulus_total_px += 1;
+                    if vr > vg + 70 && vb > vg + 25 {
+                        expanded_annulus_pink_px += 1;
                     }
-                } else if dist > disc_r * 1.10 && dist < disc_r * 1.65 {
-                    if r >= 200 && g >= 185 && b >= 195 {
-                        ray_bright_px += 1;
-                    } else if luma < 90 {
-                        ray_dark_px += 1;
+                }
+                if (dist - verse_ring_mid_r).abs() < verse_disc_r * 0.015 {
+                    verse_rim_total_px += 1;
+                    if vr >= 245 && vg >= 245 && vb >= 245 {
+                        verse_rim_white_px += 1;
                     }
-                } else if dist > disc_r * 2.15 {
-                    stage_luma_sum += luma as f64;
-                    stage_px += 1;
-                    stage_min_luma = stage_min_luma.min(luma);
-                    stage_max_luma = stage_max_luma.max(luma);
+                }
+                if (dist - kiai_ring_mid_r).abs() < kiai_disc_r * 0.015 {
+                    kiai_rim_total_px += 1;
+                    if kr >= 245 && kg >= 245 && kb >= 245 {
+                        kiai_rim_white_px += 1;
+                    }
+                }
+                if dist > verse_disc_r * 1.06 && dist < verse_disc_r + min_dim * 0.15 {
+                    verse_ray_luma_sum += vluma as f64;
+                    verse_ray_px += 1;
+                    if vr >= 145 && vg >= 140 && vb >= 145 {
+                        verse_ray_bright_px += 1;
+                    } else if vluma < 85 {
+                        verse_ray_dark_px += 1;
+                    }
+                }
+                if dist > kiai_disc_r * 1.06 && dist < kiai_disc_r + min_dim * 0.16 {
+                    kiai_ray_luma_sum += kluma as f64;
+                    kiai_ray_px += 1;
+                }
+                if (dist - kiai_disc_r * kiai_params.impact_scale).abs() < 2.2 {
+                    kiai_impact_total_px += 1;
+                    if kr >= 235 && kg >= 225 && kb >= 235 {
+                        kiai_impact_white_px += 1;
+                    }
+                }
+                if dist > verse_disc_r + min_dim * 0.185 {
+                    verse_stage_luma_sum += vluma as f64;
+                    verse_stage_px += 1;
+                    verse_stage_min_luma = verse_stage_min_luma.min(vluma);
+                    verse_stage_max_luma = verse_stage_max_luma.max(vluma);
+                    if vluma > 85 {
+                        verse_stray_bright_dots += 1;
+                    }
+                }
+                if y >= height / 5 && y < height * 4 / 5 {
+                    if x < width / 10 {
+                        verse_left_luma_sum += vluma as f64;
+                        kiai_left_luma_sum += kluma as f64;
+                        side_px_each += 1;
+                    } else if x >= width * 9 / 10 {
+                        verse_right_luma_sum += vluma as f64;
+                        kiai_right_luma_sum += kluma as f64;
+                    }
+                }
+                if (y == 0 || y == height - 1)
+                    && dx.abs() < 180.0
+                    && ((vr >= 235 && vg >= 235 && vb >= 235)
+                        || (kr >= 235 && kg >= 235 && kb >= 235))
+                {
+                    top_bottom_clipped_bars += 1;
                 }
             }
         }
 
+        // 1. Larger center circle (0.315 * minDim in Verse, 0.328 * minDim in Kiai) + crisp white rim.
         assert!(
-            disc_pink_px > 50_000,
-            "pink osu! cookie interior must render vibrant pink pixels, got {disc_pink_px}"
+            verse_pink_px > 120_000,
+            "larger osu! cookie interior must render vibrant pink pixels, got {verse_pink_px}"
         );
         assert!(
-            disc_max_luma.saturating_sub(disc_min_luma) >= 18,
-            "in-disc gradient + hollow TrianglesV2 must create real interior luminance variation (min={disc_min_luma}, max={disc_max_luma})"
+            expanded_annulus_total_px > 10_000
+                && expanded_annulus_pink_px > expanded_annulus_total_px * 95 / 100,
+            "expanded disc annulus (0.245..0.288 * minDim) must be solid pink interior ({expanded_annulus_pink_px}/{expanded_annulus_total_px})"
         );
         assert!(
-            rim_total_px > 100 && rim_white_px > rim_total_px * 9 / 10,
-            "thick pure-white osu! outer ring must stay crisp white ({rim_white_px}/{rim_total_px})"
+            verse_disc_max_luma.saturating_sub(verse_disc_min_luma) >= 18,
+            "in-disc gradient + hollow TrianglesV2 must create real interior luminance variation (min={verse_disc_min_luma}, max={verse_disc_max_luma})"
         );
         assert!(
-            ray_bright_px > 1500 && ray_dark_px > 5000,
-            "additive 200x5 sunburst rays must show radiant white rays separated by dark stage gaps (bright={ray_bright_px}, dark={ray_dark_px})"
-        );
-        let stage_mean_luma = stage_luma_sum / (stage_px.max(1) as f64);
-        assert!(
-            stage_mean_luma > 6.0 && stage_mean_luma < 58.0,
-            "outer osu!lazer stage must remain deep dark obsidian-indigo, got mean_luma={stage_mean_luma:.1}"
+            verse_rim_total_px > 100 && verse_rim_white_px > verse_rim_total_px * 9 / 10,
+            "verse pure-white osu! outer ring at r=0.315*minDim must stay crisp white ({verse_rim_white_px}/{verse_rim_total_px})"
         );
         assert!(
-            stage_max_luma.saturating_sub(stage_min_luma) >= 12,
-            "full-stage TrianglesV2 + MenuGlow must produce visible stage variation (min={stage_min_luma}, max={stage_max_luma})"
+            kiai_rim_total_px > 100 && kiai_rim_white_px > kiai_rim_total_px * 9 / 10,
+            "kiai pure-white osu! outer ring at r=0.328*minDim must stay crisp white ({kiai_rim_white_px}/{kiai_rim_total_px})"
+        );
+        assert_eq!(
+            top_bottom_clipped_bars, 0,
+            "verse and kiai 200x5 sunburst rays must stay framed without top/bottom viewport clipping"
         );
 
-        // Behavioral check 1: `has_artwork = true` prepares dark interior instead of pink cookie.
-        let mut art_params = params;
+        // 2. Additive sunburst rays + Chorus/Kiai visual lift + MenuSideFlashes + impactContainer.
+        assert!(
+            verse_ray_bright_px > 1200 && verse_ray_dark_px > 5000,
+            "additive 200x5 sunburst rays must show crisp white rays separated by dark gaps (bright={verse_ray_bright_px}, dark={verse_ray_dark_px})"
+        );
+        let verse_ray_mean = verse_ray_luma_sum / (verse_ray_px.max(1) as f64);
+        let kiai_ray_mean = kiai_ray_luma_sum / (kiai_ray_px.max(1) as f64);
+        assert!(
+            kiai_ray_mean > verse_ray_mean + 18.0,
+            "kiai sunburst + MenuGlow must be strictly brighter than verse (verse={verse_ray_mean:.1}, kiai={kiai_ray_mean:.1})"
+        );
+        assert!(
+            kiai_impact_total_px > 100 && kiai_impact_white_px > kiai_impact_total_px * 85 / 100,
+            "kiai impactContainer shock ring must render crisp pure-white ring ({kiai_impact_white_px}/{kiai_impact_total_px})"
+        );
+
+        let verse_left_luma = verse_left_luma_sum / (side_px_each.max(1) as f64);
+        let verse_right_luma = verse_right_luma_sum / (side_px_each.max(1) as f64);
+        let kiai_left_luma = kiai_left_luma_sum / (side_px_each.max(1) as f64);
+        let kiai_right_luma = kiai_right_luma_sum / (side_px_each.max(1) as f64);
+        assert!(
+            verse_left_luma < 24.0 && verse_right_luma < 24.0,
+            "verse outer left/right edges must stay deep obsidian-indigo (left={verse_left_luma:.1}, right={verse_right_luma:.1})"
+        );
+        assert!(
+            kiai_left_luma > verse_left_luma + 18.0 && kiai_right_luma > verse_right_luma + 18.0,
+            "kiai MenuSideFlashes must brighten both left and right edges (verse L/R={verse_left_luma:.1}/{verse_right_luma:.1}, kiai L/R={kiai_left_luma:.1}/{kiai_right_luma:.1})"
+        );
+
+        let verse_stage_mean_luma = verse_stage_luma_sum / (verse_stage_px.max(1) as f64);
+        assert!(
+            verse_stage_mean_luma > 5.0 && verse_stage_mean_luma < 28.0,
+            "verse outer osu!lazer stage must remain calm deep obsidian-indigo, got mean_luma={verse_stage_mean_luma:.1}"
+        );
+        assert!(
+            verse_stage_max_luma.saturating_sub(verse_stage_min_luma) >= 10,
+            "full-stage TrianglesV2 must remain cleanly visible in verse stage (min={verse_stage_min_luma}, max={verse_stage_max_luma})"
+        );
+
+        // 3. Zero center-emanating particles / isolated bright sparkle dots in dark mid-outer stage
+        // where triangles are absent. A stray ~2px circular mote spikes brightly inside an 11x11
+        // box whose entire perimeter is uniform dark background (max_perim - min_perim <= 20),
+        // whereas triangle edges and crossings always extend brightly across the box perimeter.
+        assert_eq!(
+            verse_stray_bright_dots, 0,
+            "verse mid-outer stage beyond sunburst must have zero stray bright sparkle dots (luma > 85), got {verse_stray_bright_dots}"
+        );
+        let count_isolated_sparkles = |buf: &[u8], min_r: f32| -> usize {
+            let mut count = 0usize;
+            for y in 6..(height - 6) {
+                for x in (width * 14 / 100)..(width * 86 / 100) {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
+                    if dx.hypot(dy) <= min_r {
+                        continue;
+                    }
+                    let c = luma_at(buf, x, y);
+                    if c < 75 {
+                        continue;
+                    }
+                    let mut max_perim = 0u8;
+                    let mut min_perim = 255u8;
+                    for d in -5..=5i32 {
+                        for p in [
+                            luma_at(buf, (x as i32 + d) as u32, y - 5),
+                            luma_at(buf, (x as i32 + d) as u32, y + 5),
+                            luma_at(buf, x - 5, (y as i32 + d) as u32),
+                            luma_at(buf, x + 5, (y as i32 + d) as u32),
+                        ] {
+                            max_perim = max_perim.max(p);
+                            min_perim = min_perim.min(p);
+                        }
+                    }
+                    if max_perim.saturating_sub(min_perim) <= 20
+                        && c.saturating_sub(max_perim) >= 35
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let verse_sparkles = count_isolated_sparkles(&verse_bgra, verse_disc_r + min_dim * 0.185);
+        let kiai_sparkles = count_isolated_sparkles(&kiai_bgra, kiai_disc_r + min_dim * 0.205);
+        assert_eq!(
+            verse_sparkles, 0,
+            "verse dark mid-outer stage must have zero isolated sparkle dots, got {verse_sparkles}"
+        );
+        assert_eq!(
+            kiai_sparkles, 0,
+            "kiai dark mid-outer stage must have zero isolated sparkle dots, got {kiai_sparkles}"
+        );
+
+        // Behavioral check 4: `has_artwork = true` prepares dark interior instead of pink cookie.
+        let mut art_params = verse_params;
         art_params.has_artwork = true;
         art_params.flash_alpha = 0.0;
-        renderer.begin_draw(Color::rgb(0, 0, 0));
-        let bmp_art = gpu
-            .render_osu_lazer(renderer.d2d_dc(), width, height, &art_params)
-            .expect("render_osu_lazer with has_artwork=true must succeed")
-            .clone();
-        renderer.draw_d2d_bitmap(&bmp_art, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
-        renderer.end_draw_and_present(false);
-        let (_, _, art_bgra) = renderer.readback_backbuffer_bgra().unwrap();
+        let art_bgra = render_frame(&mut renderer, &mut gpu, &art_params, None);
         let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
         assert!(
-            art_bgra[center_idx + 2] < 120 && bgra[center_idx + 2] > 180,
+            art_bgra[center_idx + 2] < 120 && verse_bgra[center_idx + 2] > 180,
             "has_artwork=true must drop bright osu pink interior (center red: pink={}, artwork={})",
-            bgra[center_idx + 2],
+            verse_bgra[center_idx + 2],
             art_bgra[center_idx + 2]
         );
 
-        // Behavioral check 2: scrolling tri_scroll_bg & tri_scroll_disc visibly animates triangles.
-        let mut scrolled_params = params;
+        // Behavioral check 5: scrolling tri_scroll_bg & tri_scroll_disc visibly animates triangles.
+        let mut scrolled_params = kiai_params;
         scrolled_params.tri_scroll_bg += 0.65;
         scrolled_params.tri_scroll_disc += 0.75;
-        renderer.begin_draw(Color::rgb(0, 0, 0));
-        let bmp_scroll = gpu
-            .render_osu_lazer(renderer.d2d_dc(), width, height, &scrolled_params)
-            .expect("render_osu_lazer scrolled must succeed")
-            .clone();
-        renderer.draw_d2d_bitmap(&bmp_scroll, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
-        renderer.end_draw_and_present(false);
-        let (_, _, scroll_bgra) = renderer.readback_backbuffer_bgra().unwrap();
-        let tri_diff = bgra
+        let scroll_bgra = render_frame(&mut renderer, &mut gpu, &scrolled_params, None);
+        let tri_diff = kiai_bgra
             .chunks_exact(4)
             .zip(scroll_bgra.chunks_exact(4))
             .filter(|(a, b)| {
