@@ -1,15 +1,17 @@
 //! Pure-Rust causal streaming chorus / Kiai detector.
 //!
 //! Four-stage zero-allocation streaming pipeline:
-//! 1. [`RawFeatureExtractor`] — resamples arbitrary stereo PCM to 24 kHz and emits 10 Hz
+//! 1. [`RawFeatureExtractor`] — resamples arbitrary stereo PCM to 24 kHz and emits 20 Hz
 //!    [`RawChorusFrame`] features (32 log-mel bands, 12-bin chroma, RMS dB, stereo width,
-//!    spectral flux, flatness, centroid).
+//!    spectral flux, flatness, centroid) over overlapping 85.33 ms Hann windows.
 //! 2. [`CausalNormalizer`] — transforms raw frames into 48 strictly causal, volume-invariant
 //!    features with multi-timescale EMAs and a 150-second self-similarity ring buffer.
-//! 3. [`NeuralChorusWeights`] / [`NeuralChorusState`] — loads `AMK1` f16 binary weights and
-//!    runs a causal depthwise-separable TCN + 1-layer PyTorch-compatible GRU.
-//! 4. [`ChorusHysteresis`] / [`ChorusEngine`] — applies asymmetric smoothing and enter/exit
-//!    hold hysteresis to emit stable [`ChorusOutput`] states.
+//! 3. [`NeuralChorusWeights`] / [`NeuralChorusState`] — loads 3-head `AMK2` (and legacy
+//!    1-head `AMK1`) f16 binary weights and runs a causal depthwise-separable TCN + 1-layer
+//!    PyTorch-compatible GRU.
+//! 4. [`ChorusHysteresis`] / [`ChorusEngine`] — runs parallel Aggressive and Conservative
+//!    hysteresis state machines with zero-hold Snap Gate and single-owner target intensity
+//!    for zero-warmup sensitivity switching.
 
 use std::f32::consts::PI as PI_F32;
 use std::f64::consts::{PI as PI_F64, SQRT_2};
@@ -20,18 +22,20 @@ use once_cell::sync::Lazy;
 use crate::audio_viz::fft_radix2_in_place;
 
 pub const CHORUS_SR: u32 = 24_000;
-pub const CHORUS_HOP: usize = 2_400;
+pub const CHORUS_HOP: usize = 1_200;
 pub const CHORUS_FFT: usize = 2_048;
+pub const CHORUS_DT_SEC: f32 = 0.05;
 pub const MEL_BANDS: usize = 32;
 pub const CHROMA_BINS: usize = 12;
 pub const NORM_FEATURE_DIM: usize = 48;
 pub const AMK1_MAGIC: [u8; 4] = *b"AMK1";
-pub const EMBEDDED_CHORUS_WEIGHTS_BYTES: &[u8] = include_bytes!("assets/chorus_kiai_v1.bin");
+pub const AMK2_MAGIC: [u8; 4] = *b"AMK2";
+pub const EMBEDDED_CHORUS_WEIGHTS_BYTES: &[u8] = include_bytes!("assets/chorus_kiai_v2.bin");
 
 static EMBEDDED_CHORUS_WEIGHTS: Lazy<Arc<NeuralChorusWeights>> = Lazy::new(|| {
     Arc::new(
         NeuralChorusWeights::from_bytes(EMBEDDED_CHORUS_WEIGHTS_BYTES)
-            .expect("embedded assets/chorus_kiai_v1.bin must be valid AMK1 weights"),
+            .expect("embedded assets/chorus_kiai_v2.bin must be valid AMK weights"),
     )
 });
 
@@ -39,7 +43,6 @@ pub fn embedded_chorus_weights() -> Arc<NeuralChorusWeights> {
     Arc::clone(&EMBEDDED_CHORUS_WEIGHTS)
 }
 
-const CHORUS_DT_SEC: f32 = (CHORUS_HOP as f32) / (CHORUS_SR as f32);
 const HALF_FFT_BINS: usize = CHORUS_FFT / 2 + 1;
 const LPF_CUTOFF_HZ: f64 = 10_800.0;
 const MEL_MIN_HZ: f64 = 40.0;
@@ -51,14 +54,16 @@ const AUDIBLE_RMS_DB_GATE: f32 = -72.0;
 
 const SIM_WINDOW_FRAMES: usize = 20;
 const SIM_EMB_DIM: usize = CHROMA_BINS + 8;
-const SIM_STRIDE_FRAMES: u64 = 5;
+const SIM_STRIDE_FRAMES: u64 = 10;
 const SIM_RING_CAP: usize = 300;
 const SIM_MIN_AGE_SLOTS: usize = 24;
 
 const AMK1_VERSION: u32 = 1;
+const AMK2_VERSION: u32 = 2;
 const MAX_HIDDEN_DIM: usize = 256;
 const MAX_TCN_BLOCKS: usize = 12;
-const MAX_DILATION: usize = 4_096;
+const AMK1_MAX_DILATION: usize = 4_096;
+const AMK2_MAX_DILATION: usize = 128;
 const LAYER_NORM_EPS: f32 = 1e-5;
 
 // ============================================================================
@@ -658,7 +663,7 @@ impl CausalNormalizer {
             self.audible_frames = 1;
         } else {
             self.audible_frames += 1;
-            let a_fast = ema_alpha(0.6);
+            let a_fast = ema_alpha(0.12);
             let a_mid = ema_alpha(12.0);
             let a_slow = ema_alpha(45.0);
             let a_mel30 = ema_alpha(30.0);
@@ -668,7 +673,7 @@ impl CausalNormalizer {
             self.e_mid += a_mid * (mean_log_mel - self.e_mid);
             self.e_slow += a_slow * (mean_log_mel - self.e_slow);
 
-            let n = (self.audible_frames as f32).min(1_800.0);
+            let n = (self.audible_frames as f32).min(3_600.0);
             self.e_song += (mean_log_mel - self.e_song) / n;
 
             for b in 0..MEL_BANDS {
@@ -679,7 +684,7 @@ impl CausalNormalizer {
             self.centroid_ema_20s += a_20 * (frame.centroid - self.centroid_ema_20s);
         }
 
-        // Update 2.0s rolling raw embedding window.
+        // Update 1.0s rolling raw embedding window (20 frames at 20 Hz).
         let mut emb = [0.0f32; SIM_EMB_DIM];
         emb[..CHROMA_BINS].copy_from_slice(&frame.chroma);
         for j in 0..8 {
@@ -774,7 +779,7 @@ impl CausalNormalizer {
         out[44] = sim_max;
         out[45] = sim_mean;
         out[46] = sim_contrast;
-        out[47] = ((self.audible_frames as f32) / 150.0).min(1.0);
+        out[47] = ((self.audible_frames as f32) / 300.0).min(1.0);
         out
     }
 }
@@ -785,7 +790,7 @@ fn slice_mean(xs: &[f32]) -> f32 {
 }
 
 // ============================================================================
-// Stage 3: IEEE-754 f16, AMK1 Weights Loader & Streaming TCN + GRU
+// Stage 3: IEEE-754 f16, AMK1/AMK2 Weights Loader & Streaming TCN + GRU
 // ============================================================================
 
 /// Pure-Rust IEEE-754 binary16 (`u16`) to `f32` conversion.
@@ -858,26 +863,148 @@ pub fn f32_to_f16(v: f32) -> u16 {
     sign
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum ChorusSensitivity {
+    #[default]
+    Aggressive = 0,
+    Conservative = 1,
+}
+
+impl ChorusSensitivity {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Aggressive => Self::Conservative,
+            Self::Conservative => Self::Aggressive,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Conservative,
+            _ => Self::Aggressive,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Aggressive => "激进",
+            Self::Conservative => "保守",
+        }
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Aggressive => "响应 · 激进",
+            Self::Conservative => "响应 · 保守",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NeuralStepOutput {
+    pub kiai_prob: f32,
+    pub onset_prob: f32,
+    pub offset_prob: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HysteresisConfig {
     pub enter_prob: f32,
     pub exit_prob: f32,
+    pub fast_enter_prob: f32,
+    pub fast_exit_prob: f32,
     pub enter_hold_sec: f32,
     pub exit_hold_sec: f32,
     pub tau_up_sec: f32,
     pub tau_down_sec: f32,
+    pub onset_snap_thresh: f32,
+    pub onset_min_kiai: f32,
+    pub offset_snap_thresh: f32,
+    pub offset_max_kiai: f32,
+    pub delta_enter_jump: f32,
+    pub delta_enter_min_kiai: f32,
+    pub pre_glow_start: f32,
+    pub pre_glow_max: f32,
+    pub active_floor: f32,
+}
+
+impl HysteresisConfig {
+    pub fn for_sensitivity(
+        base_enter: f32,
+        base_exit: f32,
+        onset_thresh: f32,
+        offset_thresh: f32,
+        sensitivity: ChorusSensitivity,
+    ) -> Self {
+        match sensitivity {
+            ChorusSensitivity::Aggressive => {
+                let enter_prob = (base_enter - 0.05).clamp(0.32, 0.72);
+                let exit_prob = (base_exit - 0.04).clamp(0.18, enter_prob - 0.06);
+                let fast_enter_prob = (enter_prob + 0.16).clamp(0.56, 0.85);
+                let fast_exit_prob = (exit_prob - 0.14).clamp(0.10, exit_prob - 0.04);
+                Self {
+                    enter_prob,
+                    exit_prob,
+                    fast_enter_prob,
+                    fast_exit_prob,
+                    enter_hold_sec: 0.05,
+                    exit_hold_sec: 0.15,
+                    tau_up_sec: 0.03,
+                    tau_down_sec: 0.08,
+                    onset_snap_thresh: onset_thresh,
+                    onset_min_kiai: (enter_prob - 0.10).clamp(0.25, 0.50),
+                    offset_snap_thresh: offset_thresh,
+                    offset_max_kiai: (exit_prob + 0.12).clamp(0.35, 0.65),
+                    delta_enter_jump: 0.20,
+                    delta_enter_min_kiai: (enter_prob - 0.04).clamp(0.30, 0.55),
+                    pre_glow_start: 0.28,
+                    pre_glow_max: 0.25,
+                    active_floor: 0.70,
+                }
+            }
+            ChorusSensitivity::Conservative => {
+                let enter_prob = (base_enter + 0.07).clamp(0.45, 0.82);
+                let exit_prob = (base_exit - 0.02).clamp(0.20, enter_prob - 0.10);
+                let fast_enter_prob = (enter_prob + 0.20).clamp(0.72, 0.92);
+                let fast_exit_prob = (exit_prob - 0.18).clamp(0.08, exit_prob - 0.06);
+                let onset_snap_thresh = if onset_thresh > 1.0 {
+                    onset_thresh
+                } else {
+                    (onset_thresh + 0.15).min(0.95)
+                };
+                let offset_snap_thresh = if offset_thresh > 1.0 {
+                    offset_thresh
+                } else {
+                    (offset_thresh + 0.15).min(0.95)
+                };
+                Self {
+                    enter_prob,
+                    exit_prob,
+                    fast_enter_prob,
+                    fast_exit_prob,
+                    enter_hold_sec: 0.20,
+                    exit_hold_sec: 0.45,
+                    tau_up_sec: 0.08,
+                    tau_down_sec: 0.18,
+                    onset_snap_thresh,
+                    onset_min_kiai: enter_prob,
+                    offset_snap_thresh,
+                    offset_max_kiai: exit_prob,
+                    delta_enter_jump: 0.35,
+                    delta_enter_min_kiai: enter_prob,
+                    pre_glow_start: 1.0,
+                    pre_glow_max: 0.0,
+                    active_floor: 0.65,
+                }
+            }
+        }
+    }
 }
 
 impl Default for HysteresisConfig {
     fn default() -> Self {
-        Self {
-            enter_prob: 0.60,
-            exit_prob: 0.40,
-            enter_hold_sec: 0.60,
-            exit_hold_sec: 1.00,
-            tau_up_sec: 0.12,
-            tau_down_sec: 0.35,
-        }
+        Self::for_sensitivity(0.60, 0.40, 0.55, 0.55, ChorusSensitivity::Aggressive)
     }
 }
 
@@ -896,8 +1023,14 @@ struct TcnBlockWeights {
 pub struct NeuralChorusWeights {
     in_dim: usize,
     hidden_dim: usize,
-    temperature: f32,
-    hysteresis: HysteresisConfig,
+    has_edge_heads: bool,
+    temp_kiai: f32,
+    temp_onset: f32,
+    temp_offset: f32,
+    base_enter_prob: f32,
+    base_exit_prob: f32,
+    onset_thresh: f32,
+    offset_thresh: f32,
     stem_w: Vec<f32>, // [hidden * in_dim], row-major [out, in]
     stem_b: Vec<f32>,
     stem_ln_gamma: Vec<f32>,
@@ -909,18 +1042,31 @@ pub struct NeuralChorusWeights {
     gru_b_hh: Vec<f32>, // [3 * hidden]
     head_ln_gamma: Vec<f32>,
     head_ln_beta: Vec<f32>,
-    head_w: Vec<f32>, // [hidden]
-    head_b: f32,
+    head_kiai_w: Vec<f32>, // [hidden]
+    head_kiai_b: f32,
+    head_onset_w: Vec<f32>, // [hidden]
+    head_onset_b: f32,
+    head_offset_w: Vec<f32>, // [hidden]
+    head_offset_b: f32,
 }
 
 struct ByteReader<'a> {
     data: &'a [u8],
     pos: usize,
+    tag: &'static str,
 }
 
 impl<'a> ByteReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            tag: "AMK",
+        }
+    }
+
+    fn set_tag(&mut self, tag: &'static str) {
+        self.tag = tag;
     }
 
     fn remaining(&self) -> usize {
@@ -930,7 +1076,8 @@ impl<'a> ByteReader<'a> {
     fn read_exact<const N: usize>(&mut self, label: &str) -> Result<[u8; N], String> {
         if self.remaining() < N {
             return Err(format!(
-                "AMK1 truncated while reading {label}: need {N} bytes, {} remaining",
+                "{} truncated while reading {label}: need {N} bytes, {} remaining",
+                self.tag,
                 self.remaining()
             ));
         }
@@ -947,18 +1094,30 @@ impl<'a> ByteReader<'a> {
     fn read_f32_finite(&mut self, label: &str) -> Result<f32, String> {
         let v = f32::from_le_bytes(self.read_exact::<4>(label)?);
         if !v.is_finite() {
-            return Err(format!("AMK1 non-finite header field {label}: {v}"));
+            return Err(format!("{} non-finite header field {label}: {v}", self.tag));
         }
         Ok(v)
+    }
+
+    fn read_positive_temp(&mut self, label: &str) -> Result<f32, String> {
+        let raw = self.read_f32_finite(label)?;
+        if raw <= 0.0 {
+            return Err(format!(
+                "{} non-positive {label}: {raw} (expected > 0)",
+                self.tag
+            ));
+        }
+        Ok(raw.max(1e-3))
     }
 
     fn read_f16_vec(&mut self, len: usize, label: &str) -> Result<Vec<f32>, String> {
         let byte_len = len
             .checked_mul(2)
-            .ok_or_else(|| format!("AMK1 tensor {label} size overflow"))?;
+            .ok_or_else(|| format!("{} tensor {label} size overflow", self.tag))?;
         if self.remaining() < byte_len {
             return Err(format!(
-                "AMK1 truncated while reading tensor {label}: need {byte_len} bytes, {} remaining",
+                "{} truncated while reading tensor {label}: need {byte_len} bytes, {} remaining",
+                self.tag,
                 self.remaining()
             ));
         }
@@ -971,7 +1130,8 @@ impl<'a> ByteReader<'a> {
             let val = f16_to_f32(bits);
             if !val.is_finite() {
                 return Err(format!(
-                    "AMK1 non-finite f16 weight in {label}[{idx}] (bits=0x{bits:04X})"
+                    "{} non-finite f16 weight in {label}[{idx}] (bits=0x{bits:04X})",
+                    self.tag
                 ));
             }
             out.push(val);
@@ -985,74 +1145,145 @@ impl NeuralChorusWeights {
         let mut reader = ByteReader::new(bytes);
 
         let magic = reader.read_exact::<4>("magic")?;
-        if magic != AMK1_MAGIC {
-            return Err(format!("AMK1 invalid magic: {magic:?}"));
-        }
+        let has_edge_heads = match magic {
+            AMK1_MAGIC => {
+                reader.set_tag("AMK1");
+                false
+            }
+            AMK2_MAGIC => {
+                reader.set_tag("AMK2");
+                true
+            }
+            _ => return Err(format!("AMK invalid magic: {magic:?}")),
+        };
 
+        let expected_version = if has_edge_heads {
+            AMK2_VERSION
+        } else {
+            AMK1_VERSION
+        };
         let version = reader.read_u32("version")?;
-        if version != AMK1_VERSION {
+        if version != expected_version {
             return Err(format!(
-                "AMK1 unsupported version {version} (expected {AMK1_VERSION})"
+                "{} unsupported version {version} (expected {expected_version})",
+                reader.tag
             ));
         }
 
         let in_dim = reader.read_u32("in_dim")? as usize;
         if in_dim != NORM_FEATURE_DIM {
             return Err(format!(
-                "AMK1 in_dim mismatch: got {in_dim}, expected {NORM_FEATURE_DIM}"
+                "{} in_dim mismatch: got {in_dim}, expected {NORM_FEATURE_DIM}",
+                reader.tag
             ));
         }
 
         let hidden_dim = reader.read_u32("hidden_dim")? as usize;
         if !(1..=MAX_HIDDEN_DIM).contains(&hidden_dim) {
             return Err(format!(
-                "AMK1 hidden_dim out of range 1..={MAX_HIDDEN_DIM}: {hidden_dim}"
+                "{} hidden_dim out of range 1..={MAX_HIDDEN_DIM}: {hidden_dim}",
+                reader.tag
             ));
         }
 
         let num_tcn_blocks = reader.read_u32("num_tcn_blocks")? as usize;
         if num_tcn_blocks > MAX_TCN_BLOCKS {
             return Err(format!(
-                "AMK1 num_tcn_blocks out of range 0..={MAX_TCN_BLOCKS}: {num_tcn_blocks}"
+                "{} num_tcn_blocks out of range 0..={MAX_TCN_BLOCKS}: {num_tcn_blocks}",
+                reader.tag
             ));
         }
 
+        let max_dilation = if has_edge_heads {
+            AMK2_MAX_DILATION
+        } else {
+            AMK1_MAX_DILATION
+        };
         let mut dilations = Vec::with_capacity(num_tcn_blocks);
         for i in 0..num_tcn_blocks {
             let d = reader.read_u32("dilation")? as usize;
-            if !(1..=MAX_DILATION).contains(&d) {
+            if !(1..=max_dilation).contains(&d) {
                 return Err(format!(
-                    "AMK1 dilations[{i}] out of range 1..={MAX_DILATION}: {d}"
+                    "{} dilations[{i}] out of range 1..={max_dilation}: {d}",
+                    reader.tag
                 ));
             }
             dilations.push(d);
         }
 
-        let raw_temp = reader.read_f32_finite("temperature")?;
-        if raw_temp <= 0.0 {
-            return Err(format!(
-                "AMK1 non-positive temperature: {raw_temp} (expected > 0)"
-            ));
-        }
-        let temperature = raw_temp.max(1e-3);
-        let enter_prob = reader.read_f32_finite("enter_prob")?;
-        let exit_prob = reader.read_f32_finite("exit_prob")?;
-        let enter_hold_sec = reader.read_f32_finite("enter_hold_sec")?;
-        let exit_hold_sec = reader.read_f32_finite("exit_hold_sec")?;
+        let (
+            temp_kiai,
+            temp_onset,
+            temp_offset,
+            enter_prob,
+            exit_prob,
+            enter_hold_sec,
+            exit_hold_sec,
+            onset_thresh,
+            offset_thresh,
+        ) = if has_edge_heads {
+            let temp_kiai = reader.read_positive_temp("temp_kiai")?;
+            let temp_onset = reader.read_positive_temp("temp_onset")?;
+            let temp_offset = reader.read_positive_temp("temp_offset")?;
+            let enter_prob = reader.read_f32_finite("enter_prob")?;
+            let exit_prob = reader.read_f32_finite("exit_prob")?;
+            let enter_hold_sec = reader.read_f32_finite("enter_hold_sec")?;
+            let exit_hold_sec = reader.read_f32_finite("exit_hold_sec")?;
+            let onset_thresh = reader.read_f32_finite("onset_thresh")?;
+            let offset_thresh = reader.read_f32_finite("offset_thresh")?;
+            let _reserved_pad = reader.read_f32_finite("reserved_pad")?;
+
+            if !(0.0..=1.0).contains(&onset_thresh) || !(0.0..=1.0).contains(&offset_thresh) {
+                return Err(format!(
+                    "AMK2 onset_thresh/offset_thresh out of [0, 1]: ({onset_thresh}, {offset_thresh})"
+                ));
+            }
+            (
+                temp_kiai,
+                temp_onset,
+                temp_offset,
+                enter_prob,
+                exit_prob,
+                enter_hold_sec,
+                exit_hold_sec,
+                onset_thresh,
+                offset_thresh,
+            )
+        } else {
+            let temp_kiai = reader.read_positive_temp("temperature")?;
+            let enter_prob = reader.read_f32_finite("enter_prob")?;
+            let exit_prob = reader.read_f32_finite("exit_prob")?;
+            let enter_hold_sec = reader.read_f32_finite("enter_hold_sec")?;
+            let exit_hold_sec = reader.read_f32_finite("exit_hold_sec")?;
+            (
+                temp_kiai,
+                1.0,
+                1.0,
+                enter_prob,
+                exit_prob,
+                enter_hold_sec,
+                exit_hold_sec,
+                1.1,
+                1.1,
+            )
+        };
 
         if !(0.0..=1.0).contains(&enter_prob) || !(0.0..=1.0).contains(&exit_prob) {
             return Err(format!(
-                "AMK1 enter_prob/exit_prob out of [0, 1]: ({enter_prob}, {exit_prob})"
+                "{} enter_prob/exit_prob out of [0, 1]: ({enter_prob}, {exit_prob})",
+                reader.tag
             ));
         }
         if exit_prob >= enter_prob {
             return Err(format!(
-                "AMK1 requires exit_prob < enter_prob: ({exit_prob}, {enter_prob})"
+                "{} requires exit_prob < enter_prob: ({exit_prob}, {enter_prob})",
+                reader.tag
             ));
         }
         if enter_hold_sec < 0.0 || exit_hold_sec < 0.0 {
             return Err(format!(
-                "AMK1 negative hold duration: ({enter_hold_sec}, {exit_hold_sec})"
+                "{} negative hold duration: ({enter_hold_sec}, {exit_hold_sec})",
+                reader.tag
             ));
         }
 
@@ -1087,12 +1318,23 @@ impl NeuralChorusWeights {
 
         let head_ln_gamma = reader.read_f16_vec(hidden_dim, "head_ln_gamma")?;
         let head_ln_beta = reader.read_f16_vec(hidden_dim, "head_ln_beta")?;
-        let head_w = reader.read_f16_vec(hidden_dim, "head_w")?;
-        let head_b_vec = reader.read_f16_vec(1, "head_b")?;
+        let head_kiai_w = reader.read_f16_vec(hidden_dim, "head_kiai_w")?;
+        let head_kiai_b_vec = reader.read_f16_vec(1, "head_kiai_b")?;
+
+        let (head_onset_w, head_onset_b, head_offset_w, head_offset_b) = if has_edge_heads {
+            let onset_w = reader.read_f16_vec(hidden_dim, "head_onset_w")?;
+            let onset_b = reader.read_f16_vec(1, "head_onset_b")?;
+            let offset_w = reader.read_f16_vec(hidden_dim, "head_offset_w")?;
+            let offset_b = reader.read_f16_vec(1, "head_offset_b")?;
+            (onset_w, onset_b[0], offset_w, offset_b[0])
+        } else {
+            (vec![0.0; hidden_dim], 0.0, vec![0.0; hidden_dim], 0.0)
+        };
 
         if reader.remaining() != 0 {
             return Err(format!(
-                "AMK1 unexpected trailing bytes: {} unread",
+                "{} unexpected trailing bytes: {} unread",
+                reader.tag,
                 reader.remaining()
             ));
         }
@@ -1100,14 +1342,14 @@ impl NeuralChorusWeights {
         Ok(Self {
             in_dim,
             hidden_dim,
-            temperature,
-            hysteresis: HysteresisConfig {
-                enter_prob,
-                exit_prob,
-                enter_hold_sec,
-                exit_hold_sec,
-                ..HysteresisConfig::default()
-            },
+            has_edge_heads,
+            temp_kiai,
+            temp_onset,
+            temp_offset,
+            base_enter_prob: enter_prob,
+            base_exit_prob: exit_prob,
+            onset_thresh,
+            offset_thresh,
             stem_w,
             stem_b,
             stem_ln_gamma,
@@ -1119,8 +1361,12 @@ impl NeuralChorusWeights {
             gru_b_hh,
             head_ln_gamma,
             head_ln_beta,
-            head_w,
-            head_b: head_b_vec[0],
+            head_kiai_w,
+            head_kiai_b: head_kiai_b_vec[0],
+            head_onset_w,
+            head_onset_b,
+            head_offset_w,
+            head_offset_b,
         })
     }
 
@@ -1140,12 +1386,42 @@ impl NeuralChorusWeights {
         self.tcn_blocks.iter().map(|b| b.dilation).collect()
     }
 
+    pub fn has_edge_heads(&self) -> bool {
+        self.has_edge_heads
+    }
+
     pub fn temperature(&self) -> f32 {
-        self.temperature
+        self.temp_kiai
+    }
+
+    pub fn temp_onset(&self) -> f32 {
+        self.temp_onset
+    }
+
+    pub fn temp_offset(&self) -> f32 {
+        self.temp_offset
+    }
+
+    pub fn onset_thresh(&self) -> f32 {
+        self.onset_thresh
+    }
+
+    pub fn offset_thresh(&self) -> f32 {
+        self.offset_thresh
     }
 
     pub fn hysteresis_config(&self) -> HysteresisConfig {
-        self.hysteresis
+        self.hysteresis_config_for(ChorusSensitivity::default())
+    }
+
+    pub fn hysteresis_config_for(&self, sensitivity: ChorusSensitivity) -> HysteresisConfig {
+        HysteresisConfig::for_sensitivity(
+            self.base_enter_prob,
+            self.base_exit_prob,
+            self.onset_thresh,
+            self.offset_thresh,
+            sensitivity,
+        )
     }
 }
 
@@ -1224,6 +1500,13 @@ impl NeuralChorusState {
     /// Runs one causal streaming step and returns the calibrated chorus probability in `(0, 1)`.
     /// Performs zero heap allocations.
     pub fn step(&mut self, features: &[f32; NORM_FEATURE_DIM]) -> f32 {
+        self.step_all(features).kiai_prob
+    }
+
+    /// Runs one causal streaming step across the shared backbone and all three heads
+    /// (`kiai`, `onset`, `offset`). For legacy `AMK1` weights (`has_edge_heads == false`),
+    /// `onset_prob` and `offset_prob` are `0.0`. Performs zero heap allocations.
+    pub fn step_all(&mut self, features: &[f32; NORM_FEATURE_DIM]) -> NeuralStepOutput {
         let w = &self.weights;
         let h = w.hidden_dim;
 
@@ -1315,18 +1598,40 @@ impl NeuralChorusState {
             self.gru_h[c] = (1.0 - z) * n + z * self.gru_h[c];
         }
 
-        // 4. Head LayerNorm + Linear + temperature-scaled sigmoid.
+        // 4. Shared Head LayerNorm + Kiai / Onset / Offset linear heads.
         layer_norm(
             &self.gru_h,
             &w.head_ln_gamma,
             &w.head_ln_beta,
             &mut self.buf_norm,
         );
-        let mut logit = w.head_b;
+        let mut kiai_logit = w.head_kiai_b;
         for c in 0..h {
-            logit += w.head_w[c] * self.buf_norm[c];
+            kiai_logit += w.head_kiai_w[c] * self.buf_norm[c];
         }
-        sigmoid(logit / w.temperature)
+        let kiai_prob = sigmoid(kiai_logit / w.temp_kiai);
+
+        let (onset_prob, offset_prob) = if w.has_edge_heads {
+            let mut onset_logit = w.head_onset_b;
+            let mut offset_logit = w.head_offset_b;
+            for c in 0..h {
+                let x = self.buf_norm[c];
+                onset_logit += w.head_onset_w[c] * x;
+                offset_logit += w.head_offset_w[c] * x;
+            }
+            (
+                sigmoid(onset_logit / w.temp_onset),
+                sigmoid(offset_logit / w.temp_offset),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        NeuralStepOutput {
+            kiai_prob,
+            onset_prob,
+            offset_prob,
+        }
     }
 }
 
@@ -1376,7 +1681,7 @@ fn silu(x: f32) -> f32 {
 }
 
 // ============================================================================
-// Stage 4: ChorusHysteresis, ChorusOutput & ChorusEngine
+// Stage 4: ChorusHysteresis, ChorusOutput, ChorusDualOutput & ChorusEngine
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1384,6 +1689,22 @@ pub struct ChorusOutput {
     pub active: bool,
     pub probability: f32,
     pub intensity: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChorusDualOutput {
+    pub aggressive: ChorusOutput,
+    pub conservative: ChorusOutput,
+    pub raw: NeuralStepOutput,
+}
+
+impl ChorusDualOutput {
+    pub fn output_for(self, sensitivity: ChorusSensitivity) -> ChorusOutput {
+        match sensitivity {
+            ChorusSensitivity::Aggressive => self.aggressive,
+            ChorusSensitivity::Conservative => self.conservative,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1397,7 +1718,7 @@ pub struct ChorusHysteresis {
     config: HysteresisConfig,
     phase: ChorusPhase,
     smooth_prob: f32,
-    intensity: f32,
+    prev_raw_prob: f32,
 }
 
 impl Default for ChorusHysteresis {
@@ -1414,7 +1735,7 @@ impl ChorusHysteresis {
                 enter_hold_sec: 0.0,
             },
             smooth_prob: 0.0,
-            intensity: 0.0,
+            prev_raw_prob: 0.0,
         }
     }
 
@@ -1423,7 +1744,7 @@ impl ChorusHysteresis {
             enter_hold_sec: 0.0,
         };
         self.smooth_prob = 0.0;
-        self.intensity = 0.0;
+        self.prev_raw_prob = 0.0;
     }
 
     pub fn config(&self) -> HysteresisConfig {
@@ -1431,8 +1752,29 @@ impl ChorusHysteresis {
     }
 
     pub fn update(&mut self, raw_prob: f32, dt_sec: f32) -> ChorusOutput {
-        let p = if raw_prob.is_finite() {
-            raw_prob.clamp(0.0, 1.0)
+        self.update_step(
+            NeuralStepOutput {
+                kiai_prob: raw_prob,
+                onset_prob: 0.0,
+                offset_prob: 0.0,
+            },
+            dt_sec,
+        )
+    }
+
+    pub fn update_step(&mut self, step: NeuralStepOutput, dt_sec: f32) -> ChorusOutput {
+        let p = if step.kiai_prob.is_finite() {
+            step.kiai_prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let onset = if step.onset_prob.is_finite() {
+            step.onset_prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let offset = if step.offset_prob.is_finite() {
+            step.offset_prob.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1441,6 +1783,9 @@ impl ChorusHysteresis {
         } else {
             0.0
         };
+
+        let delta_p = p - self.prev_raw_prob;
+        self.prev_raw_prob = p;
 
         let prob_tau = if p >= self.smooth_prob {
             self.config.tau_up_sec
@@ -1456,7 +1801,14 @@ impl ChorusHysteresis {
 
         self.phase = match self.phase {
             ChorusPhase::Verse { enter_hold_sec } => {
-                if self.smooth_prob >= self.config.enter_prob {
+                let fast_enter = p >= self.config.fast_enter_prob
+                    || (onset >= self.config.onset_snap_thresh && p >= self.config.onset_min_kiai)
+                    || (delta_p >= self.config.delta_enter_jump
+                        && p >= self.config.delta_enter_min_kiai);
+                if fast_enter {
+                    self.smooth_prob = self.smooth_prob.max(p);
+                    ChorusPhase::Chorus { exit_hold_sec: 0.0 }
+                } else if self.smooth_prob >= self.config.enter_prob {
                     let next_hold = enter_hold_sec + dt;
                     if next_hold + 1e-5 >= self.config.enter_hold_sec {
                         ChorusPhase::Chorus { exit_hold_sec: 0.0 }
@@ -1472,7 +1824,15 @@ impl ChorusHysteresis {
                 }
             }
             ChorusPhase::Chorus { exit_hold_sec } => {
-                if self.smooth_prob <= self.config.exit_prob {
+                let fast_exit = p <= self.config.fast_exit_prob
+                    || (offset >= self.config.offset_snap_thresh
+                        && p <= self.config.offset_max_kiai);
+                if fast_exit {
+                    self.smooth_prob = self.smooth_prob.min(p);
+                    ChorusPhase::Verse {
+                        enter_hold_sec: 0.0,
+                    }
+                } else if self.smooth_prob <= self.config.exit_prob {
                     let next_hold = exit_hold_sec + dt;
                     if next_hold + 1e-5 >= self.config.exit_hold_sec {
                         ChorusPhase::Verse {
@@ -1490,30 +1850,23 @@ impl ChorusHysteresis {
         };
 
         let active = matches!(self.phase, ChorusPhase::Chorus { .. });
-        let target_intensity = if active {
+        let intensity = if active {
             let span = (1.0 - self.config.exit_prob).max(1e-3);
             let norm_p = ((self.smooth_prob - self.config.exit_prob) / span).clamp(0.0, 1.0);
-            0.65 + 0.35 * norm_p
+            (self.config.active_floor + (1.0 - self.config.active_floor) * norm_p).clamp(0.0, 1.0)
+        } else if self.config.pre_glow_max > 0.0 && self.smooth_prob > self.config.pre_glow_start {
+            let span = (self.config.enter_prob - self.config.pre_glow_start).max(1e-3);
+            let norm_pre =
+                ((self.smooth_prob - self.config.pre_glow_start) / span).clamp(0.0, 1.0);
+            (self.config.pre_glow_max * norm_pre).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let int_tau = if target_intensity >= self.intensity {
-            self.config.tau_up_sec
-        } else {
-            self.config.tau_down_sec
-        };
-        let int_alpha = if int_tau <= 1e-6 {
-            1.0
-        } else {
-            1.0 - (-dt / int_tau).exp()
-        };
-        self.intensity =
-            (self.intensity + int_alpha * (target_intensity - self.intensity)).clamp(0.0, 1.0);
 
         ChorusOutput {
             active,
             probability: self.smooth_prob,
-            intensity: self.intensity,
+            intensity,
         }
     }
 }
@@ -1529,9 +1882,9 @@ impl ChorusBackend {
         }
     }
 
-    fn step(&mut self, features: &[f32; NORM_FEATURE_DIM]) -> f32 {
+    fn step_all(&mut self, features: &[f32; NORM_FEATURE_DIM]) -> NeuralStepOutput {
         match self {
-            ChorusBackend::Neural(state) => state.step(features),
+            ChorusBackend::Neural(state) => state.step_all(features),
         }
     }
 }
@@ -1540,8 +1893,9 @@ pub struct ChorusEngine {
     extractor: RawFeatureExtractor,
     normalizer: CausalNormalizer,
     backend: ChorusBackend,
-    hysteresis: ChorusHysteresis,
-    current: ChorusOutput,
+    hysteresis_aggressive: ChorusHysteresis,
+    hysteresis_conservative: ChorusHysteresis,
+    current: ChorusDualOutput,
 }
 
 impl ChorusEngine {
@@ -1550,52 +1904,84 @@ impl ChorusEngine {
     }
 
     pub fn new_neural(weights: Arc<NeuralChorusWeights>) -> Self {
-        let hysteresis_cfg = weights.hysteresis_config();
+        let aggressive_cfg = weights.hysteresis_config_for(ChorusSensitivity::Aggressive);
+        let conservative_cfg = weights.hysteresis_config_for(ChorusSensitivity::Conservative);
         Self {
             extractor: RawFeatureExtractor::new(),
             normalizer: CausalNormalizer::new(),
             backend: ChorusBackend::Neural(NeuralChorusState::new(weights)),
-            hysteresis: ChorusHysteresis::new(hysteresis_cfg),
-            current: ChorusOutput::default(),
+            hysteresis_aggressive: ChorusHysteresis::new(aggressive_cfg),
+            hysteresis_conservative: ChorusHysteresis::new(conservative_cfg),
+            current: ChorusDualOutput::default(),
         }
     }
 
     pub fn push_pcm(&mut self, stereo_pcm: &[[f32; 2]], sample_rate: u32) -> Option<ChorusOutput> {
-        let mut latest: Option<ChorusOutput> = None;
+        self.push_pcm_dual(stereo_pcm, sample_rate)
+            .map(|dual| dual.aggressive)
+    }
+
+    pub fn push_pcm_dual(
+        &mut self,
+        stereo_pcm: &[[f32; 2]],
+        sample_rate: u32,
+    ) -> Option<ChorusDualOutput> {
+        let mut latest: Option<ChorusDualOutput> = None;
         let normalizer = &mut self.normalizer;
         let backend = &mut self.backend;
-        let hysteresis = &mut self.hysteresis;
+        let hysteresis_aggressive = &mut self.hysteresis_aggressive;
+        let hysteresis_conservative = &mut self.hysteresis_conservative;
         let current = &mut self.current;
 
         self.extractor.push_pcm(stereo_pcm, sample_rate, |frame| {
-            let out = eval_raw_frame(&frame, normalizer, backend, hysteresis);
-            *current = out;
-            latest = Some(out);
+            let dual = eval_raw_frame(
+                &frame,
+                normalizer,
+                backend,
+                hysteresis_aggressive,
+                hysteresis_conservative,
+            );
+            *current = dual;
+            latest = Some(dual);
         });
         latest
     }
 
     pub fn push_raw_frame(&mut self, frame: &RawChorusFrame) -> ChorusOutput {
-        let out = eval_raw_frame(
+        self.push_raw_frame_dual(frame).aggressive
+    }
+
+    pub fn push_raw_frame_dual(&mut self, frame: &RawChorusFrame) -> ChorusDualOutput {
+        let dual = eval_raw_frame(
             frame,
             &mut self.normalizer,
             &mut self.backend,
-            &mut self.hysteresis,
+            &mut self.hysteresis_aggressive,
+            &mut self.hysteresis_conservative,
         );
-        self.current = out;
-        out
+        self.current = dual;
+        dual
     }
 
     pub fn reset(&mut self) {
         self.extractor.reset();
         self.normalizer.reset();
         self.backend.reset();
-        self.hysteresis.reset();
-        self.current = ChorusOutput::default();
+        self.hysteresis_aggressive.reset();
+        self.hysteresis_conservative.reset();
+        self.current = ChorusDualOutput::default();
     }
 
     pub fn current(&self) -> ChorusOutput {
+        self.current.aggressive
+    }
+
+    pub fn current_dual(&self) -> ChorusDualOutput {
         self.current
+    }
+
+    pub fn output_for(&self, sensitivity: ChorusSensitivity) -> ChorusOutput {
+        self.current.output_for(sensitivity)
     }
 }
 
@@ -1603,14 +1989,22 @@ fn eval_raw_frame(
     frame: &RawChorusFrame,
     normalizer: &mut CausalNormalizer,
     backend: &mut ChorusBackend,
-    hysteresis: &mut ChorusHysteresis,
-) -> ChorusOutput {
-    if !frame.rms_db.is_finite() || frame.rms_db <= AUDIBLE_RMS_DB_GATE {
-        return hysteresis.update(0.0, CHORUS_DT_SEC);
+    hysteresis_aggressive: &mut ChorusHysteresis,
+    hysteresis_conservative: &mut ChorusHysteresis,
+) -> ChorusDualOutput {
+    let raw = if !frame.rms_db.is_finite() || frame.rms_db <= AUDIBLE_RMS_DB_GATE {
+        NeuralStepOutput::default()
+    } else {
+        let features = normalizer.push_frame(frame);
+        backend.step_all(&features)
+    };
+    let aggressive = hysteresis_aggressive.update_step(raw, CHORUS_DT_SEC);
+    let conservative = hysteresis_conservative.update_step(raw, CHORUS_DT_SEC);
+    ChorusDualOutput {
+        aggressive,
+        conservative,
+        raw,
     }
-    let features = normalizer.push_frame(frame);
-    let raw_prob = backend.step(&features);
-    hysteresis.update(raw_prob, CHORUS_DT_SEC)
 }
 
 // ============================================================================
@@ -1731,6 +2125,214 @@ mod tests {
         out
     }
 
+    fn build_test_amk2_bytes(
+        hidden_dim: usize,
+        dilations: &[usize],
+        temp_kiai: f32,
+        temp_onset: f32,
+        temp_offset: f32,
+        enter_prob: f32,
+        exit_prob: f32,
+        enter_hold_sec: f32,
+        exit_hold_sec: f32,
+        onset_thresh: f32,
+        offset_thresh: f32,
+        reserved_pad: f32,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&AMK2_MAGIC);
+        out.extend_from_slice(&AMK2_VERSION.to_le_bytes());
+        out.extend_from_slice(&(NORM_FEATURE_DIM as u32).to_le_bytes());
+        out.extend_from_slice(&(hidden_dim as u32).to_le_bytes());
+        out.extend_from_slice(&(dilations.len() as u32).to_le_bytes());
+        for &d in dilations {
+            out.extend_from_slice(&(d as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&temp_kiai.to_le_bytes());
+        out.extend_from_slice(&temp_onset.to_le_bytes());
+        out.extend_from_slice(&temp_offset.to_le_bytes());
+        out.extend_from_slice(&enter_prob.to_le_bytes());
+        out.extend_from_slice(&exit_prob.to_le_bytes());
+        out.extend_from_slice(&enter_hold_sec.to_le_bytes());
+        out.extend_from_slice(&exit_hold_sec.to_le_bytes());
+        out.extend_from_slice(&onset_thresh.to_le_bytes());
+        out.extend_from_slice(&offset_thresh.to_le_bytes());
+        out.extend_from_slice(&reserved_pad.to_le_bytes());
+
+        let mut seed: u64 = 0xDEAD_BEEF_9182_7364;
+        let mut push_weights = |buf: &mut Vec<u8>, count: usize, scale: f32, bias_offset: f32| {
+            for _ in 0..count {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (((seed >> 33) as f32) / ((1u64 << 31) as f32)) * 2.0 - 1.0;
+                let v = u * scale + bias_offset;
+                buf.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+        };
+
+        // Stem linear + LN
+        push_weights(&mut out, hidden_dim * NORM_FEATURE_DIM, 0.15, 0.0);
+        push_weights(&mut out, hidden_dim, 0.05, 0.0);
+        push_weights(&mut out, hidden_dim, 0.10, 1.0);
+        push_weights(&mut out, hidden_dim, 0.05, 0.0);
+
+        // TCN blocks
+        for _ in dilations {
+            push_weights(&mut out, hidden_dim, 0.10, 1.0); // ln_gamma
+            push_weights(&mut out, hidden_dim, 0.05, 0.0); // ln_beta
+            push_weights(&mut out, hidden_dim * 3, 0.25, 0.0); // dw_w
+            push_weights(&mut out, hidden_dim, 0.05, 0.0); // dw_b
+            push_weights(&mut out, hidden_dim * hidden_dim, 0.15, 0.0); // pw_w
+            push_weights(&mut out, hidden_dim, 0.05, 0.0); // pw_b
+        }
+
+        // GRU
+        push_weights(&mut out, 3 * hidden_dim * hidden_dim, 0.15, 0.0);
+        push_weights(&mut out, 3 * hidden_dim * hidden_dim, 0.15, 0.0);
+        push_weights(&mut out, 3 * hidden_dim, 0.05, 0.0);
+        push_weights(&mut out, 3 * hidden_dim, 0.05, 0.0);
+
+        // Head LN + Kiai + Onset + Offset
+        push_weights(&mut out, hidden_dim, 0.10, 1.0);
+        push_weights(&mut out, hidden_dim, 0.05, 0.0);
+        push_weights(&mut out, hidden_dim, 0.25, 0.0);
+        push_weights(&mut out, 1, 0.10, 0.0);
+        push_weights(&mut out, hidden_dim, 0.25, 0.0);
+        push_weights(&mut out, 1, 0.10, -0.3);
+        push_weights(&mut out, hidden_dim, 0.25, 0.0);
+        push_weights(&mut out, 1, 0.10, 0.2);
+
+        out
+    }
+
+    fn offline_batch_reference(
+        weights: &NeuralChorusWeights,
+        seq: &[[f32; NORM_FEATURE_DIM]],
+    ) -> Vec<NeuralStepOutput> {
+        let hidden = weights.hidden_dim;
+        let t_len = seq.len();
+        let mut seq_h = vec![vec![0.0f32; hidden]; t_len];
+        for t in 0..t_len {
+            let mut lin = vec![0.0f32; hidden];
+            linear_add(
+                &seq[t],
+                &weights.stem_w,
+                &weights.stem_b,
+                &mut lin,
+                hidden,
+                NORM_FEATURE_DIM,
+            );
+            layer_norm(
+                &lin,
+                &weights.stem_ln_gamma,
+                &weights.stem_ln_beta,
+                &mut seq_h[t],
+            );
+            for v in &mut seq_h[t] {
+                *v = silu(*v);
+            }
+        }
+        for block in &weights.tcn_blocks {
+            let mut normed = vec![vec![0.0f32; hidden]; t_len];
+            for t in 0..t_len {
+                layer_norm(&seq_h[t], &block.ln_gamma, &block.ln_beta, &mut normed[t]);
+            }
+            let d = block.dilation;
+            for t in 0..t_len {
+                let mut dw = vec![0.0f32; hidden];
+                for c in 0..hidden {
+                    let x_t2d = if t >= 2 * d { normed[t - 2 * d][c] } else { 0.0 };
+                    let x_td = if t >= d { normed[t - d][c] } else { 0.0 };
+                    let x_t = normed[t][c];
+                    let k = c * 3;
+                    dw[c] = silu(
+                        block.dw_b[c]
+                            + block.dw_w[k] * x_t2d
+                            + block.dw_w[k + 1] * x_td
+                            + block.dw_w[k + 2] * x_t,
+                    );
+                }
+                let mut pw = vec![0.0f32; hidden];
+                linear_add(&dw, &block.pw_w, &block.pw_b, &mut pw, hidden, hidden);
+                for c in 0..hidden {
+                    seq_h[t][c] += pw[c];
+                }
+            }
+        }
+        let mut ref_h = vec![0.0f32; hidden];
+        let mut outputs = Vec::with_capacity(t_len);
+        for t in 0..t_len {
+            let mut gi = vec![0.0f32; 3 * hidden];
+            let mut gh = vec![0.0f32; 3 * hidden];
+            linear_add(
+                &seq_h[t],
+                &weights.gru_w_ih,
+                &weights.gru_b_ih,
+                &mut gi,
+                3 * hidden,
+                hidden,
+            );
+            linear_add(
+                &ref_h,
+                &weights.gru_w_hh,
+                &weights.gru_b_hh,
+                &mut gh,
+                3 * hidden,
+                hidden,
+            );
+            for c in 0..hidden {
+                let r = sigmoid(gi[c] + gh[c]);
+                let z = sigmoid(gi[hidden + c] + gh[hidden + c]);
+                let n = (gi[2 * hidden + c] + r * gh[2 * hidden + c]).tanh();
+                ref_h[c] = (1.0 - z) * n + z * ref_h[c];
+            }
+            let mut head_in = vec![0.0f32; hidden];
+            layer_norm(
+                &ref_h,
+                &weights.head_ln_gamma,
+                &weights.head_ln_beta,
+                &mut head_in,
+            );
+            let kiai_logit: f32 = weights.head_kiai_b
+                + weights
+                    .head_kiai_w
+                    .iter()
+                    .zip(head_in.iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>();
+            let kiai_prob = sigmoid(kiai_logit / weights.temp_kiai);
+            let (onset_prob, offset_prob) = if weights.has_edge_heads {
+                let onset_logit: f32 = weights.head_onset_b
+                    + weights
+                        .head_onset_w
+                        .iter()
+                        .zip(head_in.iter())
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>();
+                let offset_logit: f32 = weights.head_offset_b
+                    + weights
+                        .head_offset_w
+                        .iter()
+                        .zip(head_in.iter())
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>();
+                (
+                    sigmoid(onset_logit / weights.temp_onset),
+                    sigmoid(offset_logit / weights.temp_offset),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            outputs.push(NeuralStepOutput {
+                kiai_prob,
+                onset_prob,
+                offset_prob,
+            });
+        }
+        outputs
+    }
+
     #[test]
     fn f16_roundtrip_accuracy() {
         assert_eq!(f16_to_f32(f32_to_f16(0.0)).to_bits(), 0.0f32.to_bits());
@@ -1799,7 +2401,11 @@ mod tests {
             });
 
             assert_eq!(feats_loud.len(), feats_quiet.len());
-            assert!(feats_loud.len() >= 195);
+            assert!(
+                feats_loud.len() >= 390,
+                "expected ~400 frames at 20 Hz for 20s, got {}",
+                feats_loud.len()
+            );
 
             let mut max_diff = 0.0f32;
             for (t, (fl, fq)) in feats_loud.iter().zip(feats_quiet.iter()).enumerate() {
@@ -1865,21 +2471,32 @@ mod tests {
         let mut ext = RawFeatureExtractor::new();
         let mut norm = CausalNormalizer::new();
         let mut sim_max_series = Vec::new();
+        let mut warmup_series = Vec::new();
         ext.push_pcm(&pcm, sr, |frame| {
             let feat = norm.push_frame(&frame);
             sim_max_series.push(feat[44]);
+            warmup_series.push(feat[47]);
         });
 
-        assert_eq!(sim_max_series.len(), 250);
-        // Strictly zero before 12.5s (no history slot has age >= 24 slots yet).
-        for (idx, &val) in sim_max_series[..120].iter().enumerate() {
+        assert_eq!(sim_max_series.len(), 500);
+        // Warmup feature reaches 1.0 at 300 audible frames (15.0s at 20 Hz).
+        assert!((warmup_series[149] - 0.5).abs() < 1e-6);
+        assert_eq!(warmup_series[299], 1.0);
+        // Strictly zero before 12.5s (no history slot has age >= 24 slots yet at 0.5s stride).
+        for (idx, &val) in sim_max_series[..240].iter().enumerate() {
             assert_eq!(val, 0.0, "expected 0.0 similarity before 12s at frame {idx}");
         }
-        // At t = 22.0s (frame index 219, covering 20.0s..22.0s), hook matches t = 0.0s..2.0s.
-        let sim_at_22s = sim_max_series[219];
+        // With 1.0s rolling window at 20 Hz, t = 21.0s (frame 419, covering 20.0s..21.0s)
+        // matches t = 0.0s..1.0s (stored at t = 1.0s, age = 40 slots >= 24).
+        let sim_at_21s = sim_max_series[419];
+        assert!(
+            sim_at_21s > 0.85,
+            "expected sim_max > 0.85 at t=21.0s (1.0s window), got {sim_at_21s}"
+        );
+        let sim_at_22s = sim_max_series[439];
         assert!(
             sim_at_22s > 0.85,
-            "expected sim_max > 0.85 at t=22s, got {sim_at_22s}"
+            "expected sim_max > 0.85 at t=22.0s, got {sim_at_22s}"
         );
     }
 
@@ -1893,7 +2510,22 @@ mod tests {
         assert_eq!(weights.in_dim(), NORM_FEATURE_DIM);
         assert_eq!(weights.hidden_dim(), hidden);
         assert_eq!(weights.num_tcn_blocks(), 3);
+        assert!(!weights.has_edge_heads());
         assert!((weights.temperature() - 1.25).abs() < 1e-6);
+        assert!(weights.onset_thresh() > 1.0);
+        assert!(weights.offset_thresh() > 1.0);
+        assert!(
+            weights
+                .hysteresis_config_for(ChorusSensitivity::Aggressive)
+                .onset_snap_thresh
+                > 1.0
+        );
+        assert!(
+            weights
+                .hysteresis_config_for(ChorusSensitivity::Conservative)
+                .onset_snap_thresh
+                > 1.0
+        );
 
         let mut seq = Vec::new();
         for t in 0..20usize {
@@ -1905,122 +2537,105 @@ mod tests {
         }
 
         let mut state = NeuralChorusState::new(Arc::clone(&weights));
-        let mut probs_run1 = Vec::new();
+        let mut outs_run1 = Vec::new();
         for x in &seq {
-            let p = state.step(x);
-            assert!(p.is_finite() && p > 0.0 && p < 1.0, "invalid prob {p}");
-            probs_run1.push(p);
+            let o = state.step_all(x);
+            assert!(o.kiai_prob.is_finite() && o.kiai_prob > 0.0 && o.kiai_prob < 1.0);
+            assert_eq!(o.onset_prob, 0.0);
+            assert_eq!(o.offset_prob, 0.0);
+            outs_run1.push(o);
         }
 
-        // Exact bit-identical determinism after reset().
+        // Exact bit-identical determinism after reset(), and step() matches step_all().kiai_prob.
         state.reset();
-        let mut probs_run2 = Vec::new();
-        for x in &seq {
-            probs_run2.push(state.step(x));
-        }
-        for t in 0..seq.len() {
+        for (t, x) in seq.iter().enumerate() {
+            let p = state.step(x);
             assert_eq!(
-                probs_run1[t].to_bits(),
-                probs_run2[t].to_bits(),
-                "reset determinism mismatch at step {t}"
+                outs_run1[t].kiai_prob.to_bits(),
+                p.to_bits(),
+                "reset / step() mismatch at step {t}"
             );
         }
 
-        // Independent offline causal batch reference to prove TCN ring buffer + GRU gate order.
-        let t_len = seq.len();
-        let mut seq_h = vec![vec![0.0f32; hidden]; t_len];
-        for t in 0..t_len {
-            let mut lin = vec![0.0f32; hidden];
-            linear_add(
-                &seq[t],
-                &weights.stem_w,
-                &weights.stem_b,
-                &mut lin,
-                hidden,
-                NORM_FEATURE_DIM,
-            );
-            layer_norm(
-                &lin,
-                &weights.stem_ln_gamma,
-                &weights.stem_ln_beta,
-                &mut seq_h[t],
-            );
-            for v in &mut seq_h[t] {
-                *v = silu(*v);
-            }
-        }
-        for block in &weights.tcn_blocks {
-            let mut normed = vec![vec![0.0f32; hidden]; t_len];
-            for t in 0..t_len {
-                layer_norm(&seq_h[t], &block.ln_gamma, &block.ln_beta, &mut normed[t]);
-            }
-            let d = block.dilation;
-            for t in 0..t_len {
-                let mut dw = vec![0.0f32; hidden];
-                for c in 0..hidden {
-                    let x_t2d = if t >= 2 * d { normed[t - 2 * d][c] } else { 0.0 };
-                    let x_td = if t >= d { normed[t - d][c] } else { 0.0 };
-                    let x_t = normed[t][c];
-                    let k = c * 3;
-                    dw[c] = silu(
-                        block.dw_b[c]
-                            + block.dw_w[k] * x_t2d
-                            + block.dw_w[k + 1] * x_td
-                            + block.dw_w[k + 2] * x_t,
-                    );
-                }
-                let mut pw = vec![0.0f32; hidden];
-                linear_add(&dw, &block.pw_w, &block.pw_b, &mut pw, hidden, hidden);
-                for c in 0..hidden {
-                    seq_h[t][c] += pw[c];
-                }
-            }
-        }
-        let mut ref_h = vec![0.0f32; hidden];
-        for t in 0..t_len {
-            let mut gi = vec![0.0f32; 3 * hidden];
-            let mut gh = vec![0.0f32; 3 * hidden];
-            linear_add(
-                &seq_h[t],
-                &weights.gru_w_ih,
-                &weights.gru_b_ih,
-                &mut gi,
-                3 * hidden,
-                hidden,
-            );
-            linear_add(
-                &ref_h,
-                &weights.gru_w_hh,
-                &weights.gru_b_hh,
-                &mut gh,
-                3 * hidden,
-                hidden,
-            );
-            for c in 0..hidden {
-                let r = sigmoid(gi[c] + gh[c]);
-                let z = sigmoid(gi[hidden + c] + gh[hidden + c]);
-                let n = (gi[2 * hidden + c] + r * gh[2 * hidden + c]).tanh();
-                ref_h[c] = (1.0 - z) * n + z * ref_h[c];
-            }
-            let mut head_in = vec![0.0f32; hidden];
-            layer_norm(
-                &ref_h,
-                &weights.head_ln_gamma,
-                &weights.head_ln_beta,
-                &mut head_in,
-            );
-            let logit: f32 = weights.head_b
-                + weights
-                    .head_w
-                    .iter()
-                    .zip(head_in.iter())
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>();
-            let ref_prob = sigmoid(logit / weights.temperature);
+        let ref_outs = offline_batch_reference(&weights, &seq);
+        for (t, (s, r)) in outs_run1.iter().zip(ref_outs.iter()).enumerate() {
             assert!(
-                (probs_run1[t] - ref_prob).abs() < 1e-6,
-                "streaming vs batch mismatch at t={t}: stream={} ref={ref_prob}",
-                probs_run1[t]
+                (s.kiai_prob - r.kiai_prob).abs() < 1e-6,
+                "AMK1 streaming vs batch mismatch at t={t}: stream={} ref={}",
+                s.kiai_prob,
+                r.kiai_prob
+            );
+        }
+    }
+
+    #[test]
+    fn amk2_roundtrip_and_three_head_streaming_exactness() {
+        let hidden = 16;
+        let dilations = [1usize, 2, 4, 8];
+        let blob = build_test_amk2_bytes(
+            hidden, &dilations, 1.25, 0.85, 1.40, 0.62, 0.38, 0.05, 0.15, 0.52, 0.48, 0.0,
+        );
+        let weights = Arc::new(NeuralChorusWeights::from_bytes(&blob).expect("valid AMK2"));
+
+        assert_eq!(weights.in_dim(), NORM_FEATURE_DIM);
+        assert_eq!(weights.hidden_dim(), hidden);
+        assert_eq!(weights.num_tcn_blocks(), 4);
+        assert_eq!(weights.dilations(), dilations);
+        assert!(weights.has_edge_heads());
+        assert!((weights.temperature() - 1.25).abs() < 1e-6);
+        assert!((weights.temp_onset() - 0.85).abs() < 1e-6);
+        assert!((weights.temp_offset() - 1.40).abs() < 1e-6);
+        assert!((weights.onset_thresh() - 0.52).abs() < 1e-6);
+        assert!((weights.offset_thresh() - 0.48).abs() < 1e-6);
+
+        let mut seq = Vec::new();
+        for t in 0..24usize {
+            let mut x = [0.0f32; NORM_FEATURE_DIM];
+            for (d, slot) in x.iter_mut().enumerate() {
+                *slot = (((t * 29 + d * 13) as f32) * 0.11).cos() * 0.75;
+            }
+            seq.push(x);
+        }
+
+        let mut state = NeuralChorusState::new(Arc::clone(&weights));
+        let mut outs_run1 = Vec::new();
+        for x in &seq {
+            let o = state.step_all(x);
+            assert!(o.kiai_prob.is_finite() && o.kiai_prob > 0.0 && o.kiai_prob < 1.0);
+            assert!(o.onset_prob.is_finite() && o.onset_prob > 0.0 && o.onset_prob < 1.0);
+            assert!(o.offset_prob.is_finite() && o.offset_prob > 0.0 && o.offset_prob < 1.0);
+            outs_run1.push(o);
+        }
+
+        // Exact bit-identical determinism across all 3 heads after reset().
+        state.reset();
+        for (t, x) in seq.iter().enumerate() {
+            let o2 = state.step_all(x);
+            assert_eq!(outs_run1[t].kiai_prob.to_bits(), o2.kiai_prob.to_bits());
+            assert_eq!(outs_run1[t].onset_prob.to_bits(), o2.onset_prob.to_bits());
+            assert_eq!(outs_run1[t].offset_prob.to_bits(), o2.offset_prob.to_bits());
+        }
+
+        // Compare all 3 heads against independent offline causal batch reference.
+        let ref_outs = offline_batch_reference(&weights, &seq);
+        for (t, (s, r)) in outs_run1.iter().zip(ref_outs.iter()).enumerate() {
+            assert!(
+                (s.kiai_prob - r.kiai_prob).abs() < 1e-6,
+                "AMK2 kiai mismatch at t={t}: stream={} ref={}",
+                s.kiai_prob,
+                r.kiai_prob
+            );
+            assert!(
+                (s.onset_prob - r.onset_prob).abs() < 1e-6,
+                "AMK2 onset mismatch at t={t}: stream={} ref={}",
+                s.onset_prob,
+                r.onset_prob
+            );
+            assert!(
+                (s.offset_prob - r.offset_prob).abs() < 1e-6,
+                "AMK2 offset mismatch at t={t}: stream={} ref={}",
+                s.offset_prob,
+                r.offset_prob
             );
         }
     }
@@ -2066,7 +2681,7 @@ mod tests {
         trailing.push(0);
         assert!(NeuralChorusWeights::from_bytes(&trailing).is_err());
 
-        // NaN weight in payload (last 2 bytes = head_b)
+        // NaN weight in payload (last 2 bytes = head_kiai_b)
         let mut nan_weight = valid.clone();
         let len = nan_weight.len();
         nan_weight[len - 2..len].copy_from_slice(&0x7E00u16.to_le_bytes());
@@ -2074,62 +2689,329 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_state_machine_and_engine_chunk_invariance() {
-        let cfg = HysteresisConfig {
-            enter_prob: 0.65,
-            exit_prob: 0.35,
-            enter_hold_sec: 0.30,
-            exit_hold_sec: 0.40,
-            tau_up_sec: 0.12,
-            tau_down_sec: 0.35,
-        };
-        let mut hyst = ChorusHysteresis::new(cfg);
+    fn amk2_rejects_invalid_headers_and_truncated_bytes() {
+        let valid = build_test_amk2_bytes(
+            8,
+            &[1, 2],
+            1.0,
+            1.1,
+            0.9,
+            0.60,
+            0.40,
+            0.05,
+            0.15,
+            0.55,
+            0.55,
+            0.0,
+        );
+        assert!(NeuralChorusWeights::from_bytes(&valid).is_ok());
 
-        // Short spike below enter_hold_sec must not enter chorus.
-        let mut out = hyst.update(0.95, 0.1);
-        assert!(!out.active);
-        out = hyst.update(0.95, 0.1);
-        assert!(!out.active);
-        out = hyst.update(0.10, 0.1);
-        assert!(!out.active);
+        // Tail starts at byte 20 + 2 * 4 = 28.
+        let tail_off = 28usize;
 
-        // Sustained high probability enters chorus after hold duration.
-        for _ in 0..8 {
-            out = hyst.update(0.95, 0.1);
+        // Wrong version for AMK2
+        let mut bad_ver = valid.clone();
+        bad_ver[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&bad_ver).is_err());
+
+        // Dilation out of 1..=128 range
+        let mut bad_dil_zero = valid.clone();
+        bad_dil_zero[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&bad_dil_zero).is_err());
+        let mut bad_dil_hi = valid.clone();
+        bad_dil_hi[20..24].copy_from_slice(&129u32.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&bad_dil_hi).is_err());
+
+        // Non-positive temperatures (kiai, onset, offset)
+        for temp_idx in 0..3usize {
+            let off = tail_off + temp_idx * 4;
+            let mut zero_t = valid.clone();
+            zero_t[off..off + 4].copy_from_slice(&0.0f32.to_le_bytes());
+            assert!(NeuralChorusWeights::from_bytes(&zero_t).is_err());
+            let mut neg_t = valid.clone();
+            neg_t[off..off + 4].copy_from_slice(&(-0.5f32).to_le_bytes());
+            assert!(NeuralChorusWeights::from_bytes(&neg_t).is_err());
         }
-        assert!(out.active);
-        assert!(out.intensity > 0.5);
 
-        // Brief dip does not immediately exit chorus.
-        out = hyst.update(0.10, 0.1);
-        assert!(out.active);
+        // exit_prob >= enter_prob (equal and greater)
+        let mut eq_prob = valid.clone();
+        eq_prob[tail_off + 16..tail_off + 20].copy_from_slice(&0.60f32.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&eq_prob).is_err());
+        let mut inv_prob = valid.clone();
+        inv_prob[tail_off + 16..tail_off + 20].copy_from_slice(&0.70f32.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&inv_prob).is_err());
 
-        // Sustained low probability exits chorus and decays intensity.
-        for _ in 0..25 {
-            out = hyst.update(0.05, 0.1);
+        // Negative hold duration
+        let mut neg_hold = valid.clone();
+        neg_hold[tail_off + 20..tail_off + 24].copy_from_slice(&(-0.01f32).to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&neg_hold).is_err());
+
+        // Out-of-range onset/offset thresholds
+        let mut bad_onset_t = valid.clone();
+        bad_onset_t[tail_off + 28..tail_off + 32].copy_from_slice(&1.05f32.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&bad_onset_t).is_err());
+        let mut bad_offset_t = valid.clone();
+        bad_offset_t[tail_off + 32..tail_off + 36].copy_from_slice(&(-0.1f32).to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&bad_offset_t).is_err());
+
+        // Non-finite reserved_pad
+        let mut nan_pad = valid.clone();
+        nan_pad[tail_off + 36..tail_off + 40].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&nan_pad).is_err());
+
+        // Truncated (missing last 2 bytes of head_offset_b) and extra trailing byte
+        assert!(NeuralChorusWeights::from_bytes(&valid[..valid.len() - 2]).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(NeuralChorusWeights::from_bytes(&trailing).is_err());
+
+        // NaN weight in offset head
+        let mut nan_w = valid.clone();
+        let len = nan_w.len();
+        nan_w[len - 2..len].copy_from_slice(&0x7E00u16.to_le_bytes());
+        assert!(NeuralChorusWeights::from_bytes(&nan_w).is_err());
+    }
+
+    #[test]
+    fn hysteresis_snap_gate_single_owner_and_dual_sensitivity() {
+        // Sensitivity enum helpers and serde roundtrip.
+        assert_eq!(ChorusSensitivity::default(), ChorusSensitivity::Aggressive);
+        assert_eq!(
+            ChorusSensitivity::Aggressive.toggle(),
+            ChorusSensitivity::Conservative
+        );
+        assert_eq!(
+            ChorusSensitivity::Conservative.toggle(),
+            ChorusSensitivity::Aggressive
+        );
+        assert_eq!(ChorusSensitivity::from_u8(0), ChorusSensitivity::Aggressive);
+        assert_eq!(ChorusSensitivity::from_u8(1), ChorusSensitivity::Conservative);
+        assert_eq!(ChorusSensitivity::from_u8(99), ChorusSensitivity::Aggressive);
+        assert_eq!(ChorusSensitivity::Aggressive.label(), "激进");
+        assert_eq!(ChorusSensitivity::Conservative.label(), "保守");
+        assert_eq!(ChorusSensitivity::Aggressive.badge_label(), "响应 · 激进");
+        assert_eq!(ChorusSensitivity::Conservative.badge_label(), "响应 · 保守");
+        let serialized = serde_json::to_string(&ChorusSensitivity::Conservative).expect("json");
+        let decoded: ChorusSensitivity = serde_json::from_str(&serialized).expect("json");
+        assert_eq!(decoded, ChorusSensitivity::Conservative);
+
+        let agg_cfg = HysteresisConfig::for_sensitivity(
+            0.60,
+            0.40,
+            0.55,
+            0.55,
+            ChorusSensitivity::Aggressive,
+        );
+        let con_cfg = HysteresisConfig::for_sensitivity(
+            0.60,
+            0.40,
+            0.55,
+            0.55,
+            ChorusSensitivity::Conservative,
+        );
+
+        // 1. Snap Gate instant entry (0 ms hold) via high confidence (p >= fast_enter_prob),
+        //    and single-owner intensity reaches >= active_floor on the exact transition frame.
+        let mut h = ChorusHysteresis::new(agg_cfg);
+        let out = h.update(0.85, CHORUS_DT_SEC);
+        assert!(out.active, "high confidence must snap enter on frame 0");
+        assert!(out.probability >= 0.85);
+        assert!(
+            out.intensity >= agg_cfg.active_floor,
+            "single-owner intensity must reach active_floor immediately, got {}",
+            out.intensity
+        );
+
+        // 2. Snap Gate instant exit (0 ms hold) via cliff drop (p <= fast_exit_prob),
+        //    with intensity dropping straight to 0.0 (no duplicate intensity EMA lag).
+        let out_exit = h.update(0.10, CHORUS_DT_SEC);
+        assert!(!out_exit.active, "cliff drop must snap exit on frame 0");
+        assert!(out_exit.probability <= 0.10);
+        assert_eq!(out_exit.intensity, 0.0);
+
+        // 3. Snap Gate instant entry via onset head (and negative check when kiai < onset_min_kiai).
+        h.reset();
+        let _ = h.update(0.35, CHORUS_DT_SEC);
+        // High onset_prob with kiai_prob below onset_min_kiai must NOT snap enter.
+        let blocked = h.update_step(
+            NeuralStepOutput {
+                kiai_prob: agg_cfg.onset_min_kiai - 0.05,
+                onset_prob: 0.90,
+                offset_prob: 0.0,
+            },
+            CHORUS_DT_SEC,
+        );
+        assert!(!blocked.active);
+        // High onset_prob with kiai_prob >= onset_min_kiai (still below enter_prob) snaps immediately.
+        let snapped = h.update_step(
+            NeuralStepOutput {
+                kiai_prob: (agg_cfg.onset_min_kiai + agg_cfg.enter_prob) * 0.5,
+                onset_prob: agg_cfg.onset_snap_thresh + 0.05,
+                offset_prob: 0.0,
+            },
+            CHORUS_DT_SEC,
+        );
+        assert!(snapped.active, "onset head must snap enter when kiai >= onset_min_kiai");
+        assert!(snapped.intensity >= agg_cfg.active_floor);
+
+        // 4. Snap Gate instant exit via offset head (and negative check when kiai > offset_max_kiai).
+        let _ = h.update(0.85, CHORUS_DT_SEC);
+        let stay_active = h.update_step(
+            NeuralStepOutput {
+                kiai_prob: agg_cfg.offset_max_kiai + 0.10,
+                onset_prob: 0.0,
+                offset_prob: 0.95,
+            },
+            CHORUS_DT_SEC,
+        );
+        assert!(stay_active.active, "offset head must not exit while kiai > offset_max_kiai");
+        let snapped_exit = h.update_step(
+            NeuralStepOutput {
+                kiai_prob: (agg_cfg.exit_prob + agg_cfg.offset_max_kiai) * 0.5,
+                onset_prob: 0.0,
+                offset_prob: agg_cfg.offset_snap_thresh + 0.05,
+            },
+            CHORUS_DT_SEC,
+        );
+        assert!(!snapped_exit.active, "offset head must snap exit when kiai <= offset_max_kiai");
+
+        // 5. Snap Gate instant entry via positive jump (delta_p >= delta_enter_jump).
+        h.reset();
+        let _ = h.update(0.20, CHORUS_DT_SEC);
+        let jumped = h.update(agg_cfg.delta_enter_min_kiai + 0.02, CHORUS_DT_SEC);
+        assert!(jumped.active, "large positive jump must snap enter immediately");
+
+        // 6. Pre-chorus glow exists in Aggressive Verse, strictly 0.0 in Conservative Verse.
+        let mut h_agg = ChorusHysteresis::new(agg_cfg);
+        let mut h_con = ChorusHysteresis::new(con_cfg);
+        let mut pre_agg = ChorusOutput::default();
+        let mut pre_con = ChorusOutput::default();
+        for &p in &[0.20, 0.30, 0.40, 0.44] {
+            pre_agg = h_agg.update(p, CHORUS_DT_SEC);
+            pre_con = h_con.update(p, CHORUS_DT_SEC);
         }
-        assert!(!out.active);
-        assert!(out.intensity < 0.05);
+        assert!(!pre_agg.active);
+        assert!(
+            pre_agg.intensity > 0.0 && pre_agg.intensity <= agg_cfg.pre_glow_max,
+            "expected pre-chorus glow in (0, {}], got {}",
+            agg_cfg.pre_glow_max,
+            pre_agg.intensity
+        );
+        assert!(!pre_con.active);
+        assert_eq!(pre_con.intensity, 0.0);
 
-        // ChorusEngine streaming chunk-size invariance (single buffer vs 137-sample chunks).
-        let blob = build_test_amk1_bytes(8, &[1, 2], 1.0, 0.6, 0.4, 0.3, 0.5);
-        let weights = Arc::new(NeuralChorusWeights::from_bytes(&blob).expect("valid AMK1"));
+        // 7. Aggressive vs Conservative divergence on borderline signal (0.60 sustained for 0.15s)
+        //    and gray-zone hold protection in Conservative.
+        h_agg.reset();
+        h_con.reset();
+        // Gentle ramp avoids delta_enter_jump while staying below fast_enter_prob.
+        for &p in &[0.30, 0.45, 0.58, 0.60, 0.60, 0.60] {
+            pre_agg = h_agg.update(p, CHORUS_DT_SEC);
+            pre_con = h_con.update(p, CHORUS_DT_SEC);
+        }
+        assert!(
+            pre_agg.active,
+            "Aggressive must enter on borderline 0.60 signal"
+        );
+        assert!(
+            !pre_con.active,
+            "Conservative must stay in Verse on borderline 0.60 signal"
+        );
+
+        // Conservative enters once gray-zone probability exceeds enter_prob for enter_hold_sec (0.20s),
+        // and resists a brief dip below exit_prob (above fast_exit_prob) shorter than exit_hold_sec (0.45s).
+        for &p in &[0.70, 0.72, 0.72, 0.72, 0.72, 0.72] {
+            pre_con = h_con.update(p, CHORUS_DT_SEC);
+        }
+        assert!(pre_con.active, "Conservative should enter after sustained gray-zone hold");
+        let brief_dip = h_con.update(0.32, CHORUS_DT_SEC);
+        assert!(brief_dip.active, "brief gray-zone dip must not exit Conservative");
+        for _ in 0..15 {
+            pre_con = h_con.update(0.32, CHORUS_DT_SEC);
+        }
+        assert!(!pre_con.active, "sustained gray-zone drop must exit Conservative");
+    }
+
+    #[test]
+    fn engine_chunk_invariance_and_zero_warmup_dual_output() {
+        let blob = build_test_amk2_bytes(
+            8,
+            &[1, 2],
+            1.0,
+            1.0,
+            1.0,
+            0.60,
+            0.40,
+            0.05,
+            0.15,
+            0.55,
+            0.55,
+            0.0,
+        );
+        let weights = Arc::new(NeuralChorusWeights::from_bytes(&blob).expect("valid AMK2"));
         let pcm = synth_multi_section_stereo(44_100, 3, 0.5);
 
         let mut eng_bulk = ChorusEngine::new_neural(Arc::clone(&weights));
-        let bulk_out = eng_bulk.push_pcm(&pcm, 44_100).expect("frames emitted");
+        let bulk_dual = eng_bulk
+            .push_pcm_dual(&pcm, 44_100)
+            .expect("frames emitted");
 
+        assert_eq!(eng_bulk.current_dual(), bulk_dual);
+        assert_eq!(eng_bulk.current(), bulk_dual.aggressive);
+        assert_eq!(
+            eng_bulk.output_for(ChorusSensitivity::Aggressive),
+            bulk_dual.aggressive
+        );
+        assert_eq!(
+            eng_bulk.output_for(ChorusSensitivity::Conservative),
+            bulk_dual.conservative
+        );
+        assert!(bulk_dual.raw.kiai_prob > 0.0 && bulk_dual.raw.kiai_prob < 1.0);
+        assert!(bulk_dual.raw.onset_prob > 0.0 && bulk_dual.raw.onset_prob < 1.0);
+        assert!(bulk_dual.raw.offset_prob > 0.0 && bulk_dual.raw.offset_prob < 1.0);
+
+        // Streaming chunk-size invariance across bulk vs 137-sample chunks for BOTH profiles & all 3 heads.
         let mut eng_chunked = ChorusEngine::new_neural(weights);
         let mut last_chunked = None;
         for chunk in pcm.chunks(137) {
-            if let Some(o) = eng_chunked.push_pcm(chunk, 44_100) {
+            if let Some(o) = eng_chunked.push_pcm_dual(chunk, 44_100) {
                 last_chunked = Some(o);
             }
         }
-        let chunked_out = last_chunked.expect("frames emitted");
-        assert_eq!(bulk_out.active, chunked_out.active);
-        assert_eq!(bulk_out.probability.to_bits(), chunked_out.probability.to_bits());
-        assert_eq!(bulk_out.intensity.to_bits(), chunked_out.intensity.to_bits());
+        let chunked_dual = last_chunked.expect("frames emitted");
+        assert_eq!(bulk_dual.aggressive.active, chunked_dual.aggressive.active);
+        assert_eq!(
+            bulk_dual.aggressive.probability.to_bits(),
+            chunked_dual.aggressive.probability.to_bits()
+        );
+        assert_eq!(
+            bulk_dual.aggressive.intensity.to_bits(),
+            chunked_dual.aggressive.intensity.to_bits()
+        );
+        assert_eq!(
+            bulk_dual.conservative.active,
+            chunked_dual.conservative.active
+        );
+        assert_eq!(
+            bulk_dual.conservative.probability.to_bits(),
+            chunked_dual.conservative.probability.to_bits()
+        );
+        assert_eq!(
+            bulk_dual.conservative.intensity.to_bits(),
+            chunked_dual.conservative.intensity.to_bits()
+        );
+        assert_eq!(
+            bulk_dual.raw.kiai_prob.to_bits(),
+            chunked_dual.raw.kiai_prob.to_bits()
+        );
+        assert_eq!(
+            bulk_dual.raw.onset_prob.to_bits(),
+            chunked_dual.raw.onset_prob.to_bits()
+        );
+        assert_eq!(
+            bulk_dual.raw.offset_prob.to_bits(),
+            chunked_dual.raw.offset_prob.to_bits()
+        );
     }
 
     #[test]
@@ -2145,7 +3027,11 @@ mod tests {
         ext.push_pcm(&pcm_16k, 16_000, |f| frames.push(f));
         ext.push_pcm(&pcm_48k, 48_000, |f| frames.push(f));
 
-        assert!(frames.len() >= 18, "expected ~20 frames, got {}", frames.len());
+        assert!(
+            frames.len() >= 36,
+            "expected ~40 frames at 20 Hz for 2s, got {}",
+            frames.len()
+        );
         for f in &frames {
             assert!(f.rms_db.is_finite() && f.stereo_width.is_finite());
             assert!(f.flux.is_finite() && f.flatness.is_finite() && f.centroid.is_finite());
@@ -2175,11 +3061,12 @@ mod tests {
     }
 
     #[test]
-    fn embedded_amk1_weights_load_and_volume_invariance() {
+    fn embedded_amk2_weights_load_and_volume_invariance() {
         let weights = embedded_chorus_weights();
         assert_eq!(weights.in_dim(), 48);
         assert_eq!(weights.hidden_dim(), 64);
-        assert_eq!(weights.dilations(), [1, 2, 4, 8, 16, 32]);
+        assert_eq!(weights.dilations(), [1, 2, 4, 8, 16, 32, 64]);
+        assert!(weights.has_edge_heads());
 
         let sr = 48_000u32;
         let pcm_loud = synth_multi_section_stereo(sr, 20, 1.0);
@@ -2191,26 +3078,42 @@ mod tests {
         let mut hop_count = 0usize;
         let mut max_prob_diff = 0.0f32;
         for (chunk_l, chunk_q) in pcm_loud.chunks(1_200).zip(pcm_quiet.chunks(1_200)) {
-            let out_l = eng_loud.push_pcm(chunk_l, sr);
-            let out_q = eng_quiet.push_pcm(chunk_q, sr);
+            let out_l = eng_loud.push_pcm_dual(chunk_l, sr);
+            let out_q = eng_quiet.push_pcm_dual(chunk_q, sr);
             assert_eq!(out_l.is_some(), out_q.is_some());
             if let (Some(ol), Some(oq)) = (out_l, out_q) {
-                assert!(ol.probability.is_finite() && oq.probability.is_finite());
-                assert!(ol.intensity.is_finite() && oq.intensity.is_finite());
-                let diff = (ol.probability - oq.probability).abs();
+                assert!(ol.raw.onset_prob.is_finite() && (0.0..=1.0).contains(&ol.raw.onset_prob));
+                assert!(ol.raw.offset_prob.is_finite() && (0.0..=1.0).contains(&ol.raw.offset_prob));
+                assert!(ol.aggressive.probability.is_finite() && oq.aggressive.probability.is_finite());
+                assert!(ol.conservative.probability.is_finite() && oq.conservative.probability.is_finite());
+                assert!(ol.aggressive.intensity.is_finite() && oq.aggressive.intensity.is_finite());
+                assert!(
+                    ol.conservative.intensity.is_finite() && oq.conservative.intensity.is_finite()
+                );
+                let diff_agg = (ol.aggressive.probability - oq.aggressive.probability).abs();
+                let diff_con = (ol.conservative.probability - oq.conservative.probability).abs();
+                let diff_on = (ol.raw.onset_prob - oq.raw.onset_prob).abs();
+                let diff_off = (ol.raw.offset_prob - oq.raw.offset_prob).abs();
+                let diff = diff_agg.max(diff_con).max(diff_on).max(diff_off);
                 if diff > max_prob_diff {
                     max_prob_diff = diff;
                 }
                 assert!(
                     diff < 1e-3,
-                    "hop {hop_count}: loud_prob={} quiet_prob={} diff={diff}",
-                    ol.probability,
-                    oq.probability
+                    "hop {hop_count}: agg=({}, {}) con=({}, {}) on=({}, {}) off=({}, {}) diff={diff}",
+                    ol.aggressive.probability,
+                    oq.aggressive.probability,
+                    ol.conservative.probability,
+                    oq.conservative.probability,
+                    ol.raw.onset_prob,
+                    oq.raw.onset_prob,
+                    ol.raw.offset_prob,
+                    oq.raw.offset_prob,
                 );
                 hop_count += 1;
             }
         }
-        assert!(hop_count >= 195, "expected >= 195 hops, got {hop_count}");
+        assert!(hop_count >= 390, "expected >= 390 hops at 20 Hz, got {hop_count}");
         assert!(max_prob_diff < 1e-3, "max_prob_diff={max_prob_diff}");
     }
 }

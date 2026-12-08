@@ -760,6 +760,9 @@ pub struct AppSettings {
     /// Active Kiai / chorus detector scheme (`Neural` embedded model vs `Heuristic` baseline).
     #[serde(default)]
     pub kiai_detector_mode: crate::audio_viz::KiaiDetectorMode,
+    /// Neural chorus detector sensitivity preset (`Aggressive` vs `Conservative`).
+    #[serde(default)]
+    pub kiai_sensitivity: crate::audio_viz::ChorusSensitivity,
 }
 
 impl Default for AppSettings {
@@ -856,6 +859,7 @@ impl Default for AppSettings {
             custom_bg_dim: default_custom_bg_dim(),
             custom_bg_blur: default_custom_bg_blur(),
             kiai_detector_mode: crate::audio_viz::KiaiDetectorMode::Neural,
+            kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
         }
     }
 }
@@ -3747,6 +3751,7 @@ impl AppUi {
         let mut viz_state = VisualizerState::default();
         viz_state.style = settings.viz_default_style;
         crate::audio_viz::set_kiai_detector_mode(settings.kiai_detector_mode);
+        crate::audio_viz::set_kiai_sensitivity(settings.kiai_sensitivity);
 
         let mut lyrics_view = LyricsViewState::default();
         lyrics_view.music_free_blur = settings.lyrics_free_blur;
@@ -19022,6 +19027,12 @@ impl AppUi {
             }
             VizHitAction::ToggleKiaiDetectorMode => {
                 self.settings.kiai_detector_mode = crate::audio_viz::get_kiai_detector_mode();
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
+                self.save_settings();
+            }
+            VizHitAction::ToggleKiaiSensitivity => {
+                self.settings.kiai_sensitivity = crate::audio_viz::get_kiai_sensitivity();
                 self.immersive_viz_hud_alpha = 1.0;
                 self.last_mouse_move_at = Instant::now();
                 self.save_settings();

@@ -148,6 +148,7 @@ pub enum VizHitAction {
     ToggleReactorSubStyle,
     ToggleSoundstageColorMode,
     ToggleKiaiDetectorMode,
+    ToggleKiaiSensitivity,
 }
 
 #[derive(Clone, Debug)]
@@ -1930,6 +1931,11 @@ impl VisualizerState {
                 crate::audio_viz::set_kiai_detector_mode(next);
                 true
             }
+            VizHitAction::ToggleKiaiSensitivity => {
+                let next = crate::audio_viz::get_kiai_sensitivity().toggle();
+                crate::audio_viz::set_kiai_sensitivity(next);
+                true
+            }
             VizHitAction::InspectorReset => {
                 self.soundstage_surface.clear();
                 self.soundfield_lab.clear();
@@ -2806,13 +2812,32 @@ impl VisualizerState {
                 self.osu_drag_vel = [0.0, 0.0];
                 self.osu_dragging = false;
             } else {
-                // Smooth Chorus / Kiai intensity tracking (tau ~ 0.22s)
+                // Single-owner asymmetric visual smoothing for Chorus / Kiai intensity
                 let kiai_target = if is_audible && snap.chorus_intensity.is_finite() {
                     snap.chorus_intensity.clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let kiai_k = (1.0 - (-dt / 0.22).exp()).clamp(0.02, 1.0);
+                let (tau_attack, tau_release) = match (
+                    crate::audio_viz::get_kiai_detector_mode(),
+                    crate::audio_viz::get_kiai_sensitivity(),
+                ) {
+                    (
+                        crate::audio_viz::KiaiDetectorMode::Neural,
+                        crate::audio_viz::ChorusSensitivity::Aggressive,
+                    ) => (0.05f32, 0.14f32),
+                    (
+                        crate::audio_viz::KiaiDetectorMode::Neural,
+                        crate::audio_viz::ChorusSensitivity::Conservative,
+                    ) => (0.09f32, 0.20f32),
+                    (crate::audio_viz::KiaiDetectorMode::Heuristic, _) => (0.14f32, 0.22f32),
+                };
+                let tau = if kiai_target >= self.osu_kiai_blend {
+                    tau_attack
+                } else {
+                    tau_release
+                };
+                let kiai_k = (1.0 - (-dt / tau).exp()).clamp(0.02, 1.0);
                 self.osu_kiai_blend += (kiai_target - self.osu_kiai_blend) * kiai_k;
                 if !is_audible && self.osu_kiai_blend < 1e-4 {
                     self.osu_kiai_blend = 0.0;
@@ -5283,6 +5308,56 @@ impl VisualizerState {
             rect: mode_pill,
             action: VizHitAction::ToggleKiaiDetectorMode,
         });
+
+        if mode == crate::audio_viz::KiaiDetectorMode::Neural {
+            let sens = crate::audio_viz::get_kiai_sensitivity();
+            let sens_pill_w = 104.0;
+            let sens_pill = RectF::new(
+                mode_pill.x - 8.0 - sens_pill_w,
+                hud_sub_y,
+                sens_pill_w,
+                26.0,
+            );
+            let sens_hov = sens_pill.contains(hovered_pt.0, hovered_pt.1);
+            r.draw_liquid_glass_button(
+                sens_pill,
+                13.0,
+                GlassBtnVariant::Subtle,
+                sens_hov,
+                mouse_down,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let sens_dot_col = match sens {
+                crate::audio_viz::ChorusSensitivity::Aggressive => Color::rgb(255, 148, 77),
+                crate::audio_viz::ChorusSensitivity::Conservative => Color::rgb(112, 198, 255),
+            };
+            r.fill_circle(sens_pill.x + 14.0, sens_pill.center_y(), 3.0, sens_dot_col);
+            let sens_label_rect = RectF::new(
+                sens_pill.x + 22.0,
+                sens_pill.y,
+                sens_pill.w - 28.0,
+                sens_pill.h,
+            );
+            r.draw_text(
+                sens.badge_label(),
+                sens_label_rect,
+                11.2,
+                500,
+                if sens_hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_zones.push(VizHitZone {
+                rect: sens_pill,
+                action: VizHitAction::ToggleKiaiSensitivity,
+            });
+        }
 
         let show_kiai = snap.chorus_active || self.osu_kiai_blend > 0.45;
         let pill_w = if show_kiai { 188.0 } else { 92.0 };
@@ -8600,6 +8675,7 @@ mod tests {
             crate::audio_viz::set_active_viz_style_inspector(true);
             crate::audio_viz::set_active_viz_style_soundfield(false);
             crate::audio_viz::set_kiai_detector_mode(crate::audio_viz::KiaiDetectorMode::Neural);
+            crate::audio_viz::set_kiai_sensitivity(crate::audio_viz::ChorusSensitivity::Aggressive);
         }
     }
 
@@ -8856,6 +8932,81 @@ mod tests {
             viz_low_bass.osu_tri_vel > verse_vel + 0.80,
             "Chorus must accelerate rising TrianglesV2 velocity: verse={verse_vel}, chorus={}",
             viz_low_bass.osu_tri_vel
+        );
+    }
+
+    #[test]
+    fn osu_kiai_asymmetric_visual_smoothing_tracks_sensitivity_presets() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
+        let dt = 1.0 / 60.0;
+
+        let measure_attack_release = |mode: crate::audio_viz::KiaiDetectorMode,
+                                      sens: crate::audio_viz::ChorusSensitivity|
+         -> (f32, f32) {
+            crate::audio_viz::set_kiai_detector_mode(mode);
+            crate::audio_viz::set_kiai_sensitivity(sens);
+
+            let mut viz = VisualizerState::default();
+            viz.style = VizStyle::OsuCircle;
+            let high = LiveVisualizerSnapshot {
+                active_signal: true,
+                audio_seq: 1,
+                estimated_bpm: 128.0,
+                chorus_active: true,
+                chorus_intensity: 1.0,
+                ..LiveVisualizerSnapshot::default()
+            };
+            let low = LiveVisualizerSnapshot {
+                active_signal: true,
+                audio_seq: 2,
+                estimated_bpm: 128.0,
+                chorus_active: false,
+                chorus_intensity: 0.0,
+                ..LiveVisualizerSnapshot::default()
+            };
+
+            // Measure 3-frame attack from 0.0 toward 1.0.
+            for _ in 0..3 {
+                viz.step_active(&high, dt, false);
+            }
+            let attack_3f = viz.osu_kiai_blend();
+
+            // Saturate near 1.0, then measure 3-frame release drop toward 0.0.
+            for _ in 0..180 {
+                viz.step_active(&high, dt, false);
+            }
+            let peak = viz.osu_kiai_blend();
+            for _ in 0..3 {
+                viz.step_active(&low, dt, false);
+            }
+            let release_drop_3f = peak - viz.osu_kiai_blend();
+            (attack_3f, release_drop_3f)
+        };
+
+        let (agg_att, agg_rel) = measure_attack_release(
+            crate::audio_viz::KiaiDetectorMode::Neural,
+            crate::audio_viz::ChorusSensitivity::Aggressive,
+        );
+        let (cons_att, cons_rel) = measure_attack_release(
+            crate::audio_viz::KiaiDetectorMode::Neural,
+            crate::audio_viz::ChorusSensitivity::Conservative,
+        );
+        let (heur_att, heur_rel) = measure_attack_release(
+            crate::audio_viz::KiaiDetectorMode::Heuristic,
+            crate::audio_viz::ChorusSensitivity::Aggressive,
+        );
+
+        assert!(agg_att > agg_rel, "Aggressive attack ({agg_att:.4}) must exceed release ({agg_rel:.4})");
+        assert!(cons_att > cons_rel, "Conservative attack ({cons_att:.4}) must exceed release ({cons_rel:.4})");
+        assert!(heur_att > heur_rel, "Heuristic attack ({heur_att:.4}) must exceed release ({heur_rel:.4})");
+        assert!(
+            agg_att > cons_att && cons_att > heur_att,
+            "attack speed must order Aggressive ({agg_att:.4}) > Conservative ({cons_att:.4}) > Heuristic ({heur_att:.4})"
+        );
+        assert!(
+            agg_rel > cons_rel && cons_rel > heur_rel,
+            "release speed must order Aggressive ({agg_rel:.4}) > Conservative ({cons_rel:.4}) > Heuristic ({heur_rel:.4})"
         );
     }
 
@@ -9289,17 +9440,64 @@ mod tests {
                     .find(|hz| matches!(hz.action, VizHitAction::ToggleKiaiDetectorMode))
                     .expect("OsuCircle HUD must expose ToggleKiaiDetectorMode hit zone")
                     .rect;
+                let sens_pill_rect = viz
+                    .hit_zones
+                    .iter()
+                    .find(|hz| matches!(hz.action, VizHitAction::ToggleKiaiSensitivity))
+                    .expect("OsuCircle HUD must expose ToggleKiaiSensitivity hit zone in Neural mode")
+                    .rect;
                 assert!(mode_pill_rect.w >= 130.0 && mode_pill_rect.h >= 24.0);
+                assert!(sens_pill_rect.w >= 100.0 && sens_pill_rect.h >= 24.0);
+                assert!(
+                    (mode_pill_rect.x - sens_pill_rect.right() - 8.0).abs() < 1e-3,
+                    "sensitivity pill must sit 8 DIP left of mode pill: sens={sens_pill_rect:?}, mode={mode_pill_rect:?}"
+                );
                 assert_eq!(
                     crate::audio_viz::get_kiai_detector_mode(),
                     crate::audio_viz::KiaiDetectorMode::Neural
                 );
+                assert_eq!(
+                    crate::audio_viz::get_kiai_sensitivity(),
+                    crate::audio_viz::ChorusSensitivity::Aggressive
+                );
+                assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiSensitivity));
+                assert_eq!(
+                    crate::audio_viz::get_kiai_sensitivity(),
+                    crate::audio_viz::ChorusSensitivity::Conservative
+                );
+                // Re-render in Conservative sensitivity to verify hover + label render cleanly
+                renderer.begin_draw(Color::rgb(12, 12, 16));
+                viz.draw(
+                    &mut renderer,
+                    area,
+                    &snap,
+                    &track,
+                    None,
+                    None,
+                    &prefs,
+                    &devices,
+                    None,
+                    60.0,
+                    true,
+                    "VSync",
+                    false,
+                    (sens_pill_rect.center_x(), sens_pill_rect.center_y()),
+                    false,
+                    false,
+                );
+                renderer.end_draw_and_present(false);
+                assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiSensitivity));
+                assert_eq!(
+                    crate::audio_viz::get_kiai_sensitivity(),
+                    crate::audio_viz::ChorusSensitivity::Aggressive
+                );
+
                 assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiDetectorMode));
                 assert_eq!(
                     crate::audio_viz::get_kiai_detector_mode(),
                     crate::audio_viz::KiaiDetectorMode::Heuristic
                 );
-                // Re-render in Heuristic mode to verify both pill states produce zero D2D errors
+                // Re-render in Heuristic mode: sensitivity pill must vanish cleanly with zero D2D errors
                 renderer.begin_draw(Color::rgb(12, 12, 16));
                 viz.draw(
                     &mut renderer,
@@ -9320,6 +9518,12 @@ mod tests {
                     false,
                 );
                 renderer.end_draw_and_present(false);
+                assert!(
+                    !viz.hit_zones
+                        .iter()
+                        .any(|hz| matches!(hz.action, VizHitAction::ToggleKiaiSensitivity)),
+                    "ToggleKiaiSensitivity hit zone must not exist in Heuristic mode"
+                );
                 assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiDetectorMode));
                 assert_eq!(
                     crate::audio_viz::get_kiai_detector_mode(),

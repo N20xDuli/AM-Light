@@ -3240,7 +3240,10 @@ impl KiaiDetectorMode {
     }
 }
 
+pub use crate::chorus_detector::ChorusSensitivity;
+
 static KIAI_DETECTOR_MODE: AtomicU8 = AtomicU8::new(KiaiDetectorMode::Neural as u8);
+static KIAI_SENSITIVITY: AtomicU8 = AtomicU8::new(ChorusSensitivity::Aggressive as u8);
 
 pub fn set_kiai_detector_mode(mode: KiaiDetectorMode) {
     KIAI_DETECTOR_MODE.store(mode as u8, Ordering::Release);
@@ -3250,10 +3253,20 @@ pub fn get_kiai_detector_mode() -> KiaiDetectorMode {
     KiaiDetectorMode::from_u8(KIAI_DETECTOR_MODE.load(Ordering::Acquire))
 }
 
+pub fn set_kiai_sensitivity(s: ChorusSensitivity) {
+    KIAI_SENSITIVITY.store(s as u8, Ordering::Release);
+}
+
+pub fn get_kiai_sensitivity() -> ChorusSensitivity {
+    ChorusSensitivity::from_u8(KIAI_SENSITIVITY.load(Ordering::Acquire))
+}
+
 #[derive(Clone, Copy, Default)]
 struct SharedChorusSnapshot {
-    neural_active: bool,
-    neural_intensity: f32,
+    neural_aggressive_active: bool,
+    neural_aggressive_intensity: f32,
+    neural_conservative_active: bool,
+    neural_conservative_intensity: f32,
     heuristic_active: bool,
     heuristic_intensity: f32,
 }
@@ -4326,7 +4339,16 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
 
         if let Ok(cs) = SHARED_CHORUS.read() {
             let (active, intensity) = match get_kiai_detector_mode() {
-                KiaiDetectorMode::Neural => (cs.neural_active, cs.neural_intensity),
+                KiaiDetectorMode::Neural => match get_kiai_sensitivity() {
+                    ChorusSensitivity::Aggressive => (
+                        cs.neural_aggressive_active,
+                        cs.neural_aggressive_intensity,
+                    ),
+                    ChorusSensitivity::Conservative => (
+                        cs.neural_conservative_active,
+                        cs.neural_conservative_intensity,
+                    ),
+                },
                 KiaiDetectorMode::Heuristic => (cs.heuristic_active, cs.heuristic_intensity),
             };
             sm.chorus_active = active;
@@ -6119,8 +6141,8 @@ mod win {
                         }
 
                         if full_viz && is_live {
-                            let neural_out = if !pcm_scratch.is_empty() {
-                                chorus_neural.push_pcm(&pcm_scratch, c.sample_rate)
+                            let neural_dual = if !pcm_scratch.is_empty() {
+                                chorus_neural.push_pcm_dual(&pcm_scratch, c.sample_rate)
                             } else {
                                 None
                             };
@@ -6135,11 +6157,13 @@ mod win {
                                     tempo.recent_flux(),
                                 );
                             }
-                            if neural_out.is_some() || has_block_metrics {
+                            if neural_dual.is_some() || has_block_metrics {
                                 let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-                                if let Some(out) = neural_out {
-                                    cs.neural_active = out.active;
-                                    cs.neural_intensity = out.intensity;
+                                if let Some(dual) = neural_dual {
+                                    cs.neural_aggressive_active = dual.aggressive.active;
+                                    cs.neural_aggressive_intensity = dual.aggressive.intensity;
+                                    cs.neural_conservative_active = dual.conservative.active;
+                                    cs.neural_conservative_intensity = dual.conservative.intensity;
                                 }
                                 if has_block_metrics {
                                     cs.heuristic_active = chorus_heuristic.is_active();
@@ -6545,8 +6569,8 @@ pub fn push_synthetic_audio_batch(
             ts.beat_seq = tempo.beat_seq;
         }
 
-        let neural_out = if !pcm_lr.is_empty() {
-            chorus_neural.push_pcm(pcm_lr, sr)
+        let neural_dual = if !pcm_lr.is_empty() {
+            chorus_neural.push_pcm_dual(pcm_lr, sr)
         } else {
             None
         };
@@ -6560,11 +6584,13 @@ pub fn push_synthetic_audio_batch(
                 tempo.recent_flux(),
             );
         }
-        if neural_out.is_some() || has_block_metrics {
+        if neural_dual.is_some() || has_block_metrics {
             let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-            if let Some(out) = neural_out {
-                cs.neural_active = out.active;
-                cs.neural_intensity = out.intensity;
+            if let Some(dual) = neural_dual {
+                cs.neural_aggressive_active = dual.aggressive.active;
+                cs.neural_aggressive_intensity = dual.aggressive.intensity;
+                cs.neural_conservative_active = dual.conservative.active;
+                cs.neural_conservative_intensity = dual.conservative.intensity;
             }
             if has_block_metrics {
                 cs.heuristic_active = chorus_heuristic.is_active();
@@ -6775,6 +6801,7 @@ mod tests {
         prev_inspector: bool,
         prev_soundfield: bool,
         prev_kiai_mode: KiaiDetectorMode,
+        prev_kiai_sensitivity: ChorusSensitivity,
     }
 
     impl SynthStyleGuard {
@@ -6783,6 +6810,7 @@ mod tests {
                 prev_inspector: is_active_viz_style_inspector(),
                 prev_soundfield: is_active_viz_style_soundfield(),
                 prev_kiai_mode: get_kiai_detector_mode(),
+                prev_kiai_sensitivity: get_kiai_sensitivity(),
             }
         }
     }
@@ -6792,6 +6820,7 @@ mod tests {
             set_active_viz_style_inspector(self.prev_inspector);
             set_active_viz_style_soundfield(self.prev_soundfield);
             set_kiai_detector_mode(self.prev_kiai_mode);
+            set_kiai_sensitivity(self.prev_kiai_sensitivity);
             set_synthetic_mode_active(false);
         }
     }
@@ -7610,8 +7639,10 @@ mod tests {
         //    clears active immediately on silence, and smoothly decays intensity to 0.0.
         {
             let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-            cs.neural_active = true;
-            cs.neural_intensity = 0.85;
+            cs.neural_aggressive_active = true;
+            cs.neural_aggressive_intensity = 0.85;
+            cs.neural_conservative_active = true;
+            cs.neural_conservative_intensity = 0.85;
             cs.heuristic_active = true;
             cs.heuristic_intensity = 0.85;
         }
@@ -7704,6 +7735,70 @@ mod tests {
             snap_heur_verse_return.chorus_active,
             snap_heur_verse_return.chorus_intensity
         );
+    }
+
+    #[test]
+    fn kiai_sensitivity_switches_instantly_without_warmup() {
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        set_synthetic_mode_active(true);
+        set_kiai_detector_mode(KiaiDetectorMode::Neural);
+
+        assert_eq!(ChorusSensitivity::default(), ChorusSensitivity::Aggressive);
+        assert_eq!(get_kiai_sensitivity(), ChorusSensitivity::Aggressive);
+        assert_eq!(
+            ChorusSensitivity::Aggressive.toggle(),
+            ChorusSensitivity::Conservative
+        );
+        assert_eq!(
+            ChorusSensitivity::Conservative.toggle(),
+            ChorusSensitivity::Aggressive
+        );
+        assert_eq!(ChorusSensitivity::from_u8(0), ChorusSensitivity::Aggressive);
+        assert_eq!(ChorusSensitivity::from_u8(1), ChorusSensitivity::Conservative);
+        assert_eq!(ChorusSensitivity::from_u8(99), ChorusSensitivity::Aggressive);
+
+        let sr = 48_000u32;
+        let block_len = 1_200usize;
+        let block_dt = (block_len as f32) / (sr as f32);
+        let tone: Vec<[f32; 2]> = (0..block_len)
+            .map(|i| {
+                let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.25;
+                [s, s]
+            })
+            .collect();
+        push_synthetic_audio_batch("Dual Sensitivity DAC", sr, 24, &tone, true);
+        let _ = sample_live_visualizer(block_dt);
+
+        {
+            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+            cs.neural_aggressive_active = true;
+            cs.neural_aggressive_intensity = 0.88;
+            cs.neural_conservative_active = false;
+            cs.neural_conservative_intensity = 0.14;
+            cs.heuristic_active = false;
+            cs.heuristic_intensity = 0.05;
+        }
+
+        let snap_agg = sample_live_visualizer(block_dt);
+        assert!(snap_agg.active_signal);
+        assert!(snap_agg.chorus_active);
+        assert!((snap_agg.chorus_intensity - 0.88).abs() < 1e-6);
+
+        set_kiai_sensitivity(ChorusSensitivity::Conservative);
+        let snap_cons = sample_live_visualizer(block_dt);
+        assert!(!snap_cons.chorus_active);
+        assert!((snap_cons.chorus_intensity - 0.14).abs() < 1e-6);
+
+        set_kiai_sensitivity(ChorusSensitivity::Aggressive);
+        let snap_agg_again = sample_live_visualizer(block_dt);
+        assert!(snap_agg_again.chorus_active);
+        assert!((snap_agg_again.chorus_intensity - 0.88).abs() < 1e-6);
+
+        set_kiai_detector_mode(KiaiDetectorMode::Heuristic);
+        let snap_heur = sample_live_visualizer(block_dt);
+        assert!(!snap_heur.chorus_active);
+        assert!((snap_heur.chorus_intensity - 0.05).abs() < 1e-6);
     }
 
     #[test]
