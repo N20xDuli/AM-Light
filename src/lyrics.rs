@@ -876,7 +876,14 @@ impl LyricsAnimator {
     pub const LINE_SPACING_IPAD: f32 = 28.0; // Specs.lineSpacing = 25.0+ (+80)
 
     pub fn bind_lyrics(&mut self, key: &str, lyrics: &ParsedLyrics) {
-        let chash = lyrics.content_hash();
+        self.bind_lyrics_with_hash(key, lyrics, lyrics.content_hash());
+    }
+
+    /// Same as [`Self::bind_lyrics`], but reuses a caller-cached `lyrics.content_hash()` so the
+    /// per-frame bind check stays O(1) instead of re-hashing every syllable of the whole song.
+    /// `content_hash` MUST equal `lyrics.content_hash()`.
+    pub fn bind_lyrics_with_hash(&mut self, key: &str, lyrics: &ParsedLyrics, content_hash: u64) {
+        let chash = content_hash;
         if self.track_key == key
             && self.bound_content_hash == chash
             && self.line_states.len() == lyrics.lines.len()
@@ -9109,5 +9116,64 @@ mod tests {
 
         set_test_online_lyrics_cache_dir_override(None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[cfg(test)]
+mod bind_lyrics_hash_tests {
+    use super::*;
+
+    fn sample_lrc(extra: &str) -> ParsedLyrics {
+        let lrc = format!(
+            "[00:01.00]First line here\n[00:04.00]Second line here\n[00:08.00]Third line{extra}\n"
+        );
+        parse_lrc_lyrics(&lrc, None, "test").expect("parse lrc")
+    }
+
+    #[test]
+    fn lyrics_bind_with_hash_matches_bind_lyrics_and_skips_rebind() {
+        let parsed = sample_lrc("");
+        let hash = parsed.content_hash();
+
+        let mut a = LyricsAnimator::default();
+        let mut b = LyricsAnimator::default();
+        a.bind_lyrics("track:1", &parsed);
+        b.bind_lyrics_with_hash("track:1", &parsed, hash);
+        assert_eq!(a.track_key, b.track_key);
+        assert_eq!(a.bound_content_hash, b.bound_content_hash);
+        assert_eq!(b.bound_content_hash, hash);
+        assert_eq!(a.line_states.len(), b.line_states.len());
+        assert_eq!(b.line_states.len(), parsed.lines.len());
+
+        // Advance playback so state diverges from a fresh bind; identical key + hash must be a no-op.
+        for i in 0..90 {
+            a.step(&parsed, 1.0 + i as f64 / 30.0, 760.0, 1.0 / 30.0);
+            b.step(&parsed, 1.0 + i as f64 / 30.0, 760.0, 1.0 / 30.0);
+        }
+        let (pa_a, pa_b) = (a.primary_active_idx, b.primary_active_idx);
+        assert!(pa_b.is_some());
+        assert_eq!(pa_a, pa_b);
+        let layout_init = b.layout_initialized;
+        b.bind_lyrics_with_hash("track:1", &parsed, hash);
+        a.bind_lyrics("track:1", &parsed);
+        assert_eq!(b.primary_active_idx, pa_b, "same key+hash must not rebind");
+        assert_eq!(b.layout_initialized, layout_init);
+        assert_eq!(a.primary_active_idx, pa_a);
+
+        // Changed content (same track) rebinds identically through both entry points.
+        let edited = sample_lrc(" (edited)");
+        let edited_hash = edited.content_hash();
+        assert_ne!(edited_hash, hash);
+        a.bind_lyrics("track:1", &edited);
+        b.bind_lyrics_with_hash("track:1", &edited, edited_hash);
+        assert_eq!(a.bound_content_hash, edited_hash);
+        assert_eq!(b.bound_content_hash, edited_hash);
+        assert_eq!(a.primary_active_idx, None);
+        assert_eq!(b.primary_active_idx, None);
+        assert!(!b.layout_initialized);
+
+        // New track key rebinds even with the same content hash.
+        b.bind_lyrics_with_hash("track:2", &edited, edited_hash);
+        assert_eq!(b.track_key, "track:2");
     }
 }

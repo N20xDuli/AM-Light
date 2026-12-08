@@ -1726,6 +1726,19 @@ impl LyricsViewState {
         (start, end)
     }
 
+    /// Active-line glow bake reuse window `(max bake age, max |Δ line_t_sweep|)` per render tier.
+    #[inline]
+    pub(crate) fn glow_reuse_window(
+        tier: crate::d2d_renderer::VisualRenderTier,
+    ) -> (std::time::Duration, f64) {
+        use crate::d2d_renderer::VisualRenderTier;
+        match tier {
+            VisualRenderTier::Lossless => (std::time::Duration::from_millis(18), 0.004),
+            VisualRenderTier::Balanced => (std::time::Duration::from_millis(18), 0.018),
+            VisualRenderTier::Eco => (std::time::Duration::from_millis(33), 0.025),
+        }
+    }
+
     /// O(1) cached `(content_hash, is_effectively_instrumental_or_empty)` avoiding per-frame
     /// 150-line hashing & lowercase String allocations (~61.9 ms/s saved at 144Hz!).
     fn lyrics_meta_cached(&mut self, lyrics: Option<&ParsedLyrics>) -> (u64, bool) {
@@ -2463,7 +2476,7 @@ impl LyricsViewState {
         // - Queue open -> NEVER center cover (split layout for right-column Up Next queue!)
         // - Lyrics explicitly hidden (and queue closed) -> smoothly center album cover + controls!
         // - Otherwise -> hold split up to 6.0s while fetching, then center if instrumental/no lyrics
-        let (_, is_no_lyrics) = self.lyrics_meta_cached(lyrics);
+        let (lyr_hash, is_no_lyrics) = self.lyrics_meta_cached(lyrics);
         let has_synced_lyrics = lyrics.is_some_and(|l| !l.lines.is_empty()) && !is_no_lyrics;
         if self.show_queue {
             self.loading_hold_sec = 0.0;
@@ -2673,7 +2686,8 @@ impl LyricsViewState {
         self.last_calibrated_offset_sec = self.sync_offset_sec;
         self.synced_playhead_sec = self.calibrated_playhead(effective_playhead);
         if let Some(lyr) = lyrics {
-            self.animator.bind_lyrics(track_key, lyr);
+            // Reuse the O(1) cached content hash (no per-frame full-song FNV-1a re-hash).
+            self.animator.bind_lyrics_with_hash(track_key, lyr, lyr_hash);
             self.animator
                 .step(lyr, self.synced_playhead_sec, viewport_h, dt);
         }
@@ -4098,24 +4112,28 @@ impl LyricsViewState {
                     let slot = next_glow_slot;
                     let vis_mul = active_w * col_alpha * edge_fade;
                     let active_w_q = (vis_mul * 255.0).round().clamp(0.0, 255.0) as u16;
+                    let visual_tier = r.visual_render_tier();
                     let fx_flags: u8 = ((non_emph_fx.glow() as u8) << 0)
                         | ((non_emph_fx.scale() as u8) << 1)
                         | ((auto_emphasis as u8) << 2)
                         | ((cjk_wave_on as u8) << 3)
                         | ((end_hold_glow as u8) << 4)
                         | ((by_word as u8) << 5)
-                        | ((latin_float_on as u8) << 6);
+                        | ((latin_float_on as u8) << 6)
+                        | (((visual_tier == crate::d2d_renderer::VisualRenderTier::Eco) as u8)
+                            << 7);
                     let gc = self.glow_slot_cache[slot];
+                    // Tiered glow bake TTL: 18 ms keeps 60 Hz (16.67 ms) frames reusing held
+                    // lines; Eco re-bakes glow at ~30 fps.
+                    let (glow_ttl, glow_sweep_eps) = Self::glow_reuse_window(visual_tier);
                     let can_reuse_baked_glow = gc.valid
                         && gc.line_idx == i
                         && gc.content_hash == lyr_content_hash
                         && gc.max_w_q == max_w_q
                         && gc.flags == fx_flags
                         && gc.active_w_q.abs_diff(active_w_q) <= 2
-                        && (line_t_sweep - gc.last_t_sweep).abs() < 0.018
-                        && gc
-                            .last_baked_at
-                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(16))
+                        && (line_t_sweep - gc.last_t_sweep).abs() < glow_sweep_eps
+                        && gc.last_baked_at.is_some_and(|t| t.elapsed() < glow_ttl)
                         && r.has_active_lyrics_glow_slot_baked(slot);
                     if can_reuse_baked_glow {
                         glow_peak = gc.last_peak;
@@ -7110,5 +7128,31 @@ mod lyrics_ux_polish_tests {
         let mut override_toggled = base_key.clone();
         override_toggled.trad_manual_override_on = true;
         assert_ne!(base_key, override_toggled);
+    }
+}
+
+#[cfg(test)]
+mod glow_tier_ttl_tests {
+    use super::*;
+    use crate::d2d_renderer::VisualRenderTier;
+    use std::time::Duration;
+
+    #[test]
+    fn lyrics_glow_reuse_window_per_tier_covers_60hz_frames() {
+        let frame_60hz = Duration::from_micros(16_667);
+        let (ttl_l, eps_l) = LyricsViewState::glow_reuse_window(VisualRenderTier::Lossless);
+        let (ttl_b, eps_b) = LyricsViewState::glow_reuse_window(VisualRenderTier::Balanced);
+        let (ttl_e, eps_e) = LyricsViewState::glow_reuse_window(VisualRenderTier::Eco);
+        assert_eq!(ttl_l, Duration::from_millis(18));
+        assert_eq!(ttl_b, Duration::from_millis(18));
+        assert_eq!(ttl_e, Duration::from_millis(33));
+        // A 60 Hz frame (16.67 ms) must fall inside every tier's TTL (old 16 ms TTL always missed).
+        assert!(frame_60hz < ttl_l && frame_60hz < ttl_b && frame_60hz < ttl_e);
+        // Eco re-bakes at ~30 fps: every 2nd 60 Hz frame (33.33 ms > 33 ms) refreshes the glow.
+        assert!(frame_60hz < ttl_e && frame_60hz * 2 > ttl_e);
+        assert!((eps_l - 0.004).abs() < 1e-12);
+        assert!((eps_b - 0.018).abs() < 1e-12);
+        assert!((eps_e - 0.025).abs() < 1e-12);
+        assert!(eps_l < eps_b && eps_b < eps_e);
     }
 }
