@@ -5172,6 +5172,9 @@ mod win {
     }
 
     pub fn ensure_loopback_worker() {
+        if std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some() {
+            return;
+        }
         let mut started = WORKER_STARTED.lock().unwrap_or_else(|e| {
             crate::logger::error(
                 "audio_viz",

@@ -696,9 +696,9 @@ impl Default for VisualizerState {
 
         let mut osu_triangles = Vec::with_capacity(28);
         for i in 0..28 {
-            let f = i as f32;
-            let x_norm = (((f * 0.618_034).fract()) * 1.92) - 0.96;
-            let y_norm = (((f * 0.381_966 + 0.17).fract()) * 2.4) - 1.2;
+            let f = (i + 1) as f32;
+            let x_norm = ((f * 0.754_877_7 + 0.13).fract() * 1.92) - 0.96;
+            let y_norm = ((f * 0.569_840_3 + 0.29).fract() * 2.4) - 1.2;
             let size_norm = 0.15 + ((i * 11 % 9) as f32) * 0.032;
             let speed = 0.10 + ((i * 7 % 11) as f32) * 0.020;
             let alpha = 0.14 + ((i * 5 % 7) as f32) * 0.035;
