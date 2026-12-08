@@ -147,6 +147,7 @@ pub enum VizHitAction {
     SelectAudioLinkDemo(AudioLinkDemo),
     ToggleReactorSubStyle,
     ToggleSoundstageColorMode,
+    ToggleKiaiDetectorMode,
 }
 
 #[derive(Clone, Debug)]
@@ -1922,6 +1923,11 @@ impl VisualizerState {
             }
             VizHitAction::ToggleSoundstageColorMode => {
                 self.soundstage_multicolor = !self.soundstage_multicolor;
+                true
+            }
+            VizHitAction::ToggleKiaiDetectorMode => {
+                let next = crate::audio_viz::get_kiai_detector_mode().toggle();
+                crate::audio_viz::set_kiai_detector_mode(next);
                 true
             }
             VizHitAction::InspectorReset => {
@@ -3727,7 +3733,16 @@ impl VisualizerState {
 
                 match self.style {
                     VizStyle::OsuCircle => {
-                        self.draw_osu_hud(r, area, snap, bottom_safe_y);
+                        self.draw_osu_hud(
+                            r,
+                            area,
+                            snap,
+                            hud_sub_y,
+                            bottom_safe_y,
+                            hovered_pt,
+                            mouse_down,
+                            reduce_transparency,
+                        );
                     }
                     VizStyle::AudioLink => {
                         self.draw_audiolink_hud(
@@ -5213,13 +5228,62 @@ impl VisualizerState {
         r.pop_clip();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_osu_hud(
-        &self,
+        &mut self,
         r: &mut D2DRenderer,
         area: RectF,
         snap: &LiveVisualizerSnapshot,
+        hud_sub_y: f32,
         bottom_safe_y: f32,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
     ) {
+        let pad = 22.0;
+        let mode = crate::audio_viz::get_kiai_detector_mode();
+        let mode_pill_w = 136.0;
+        let mode_pill = RectF::new(area.right() - pad - mode_pill_w, hud_sub_y, mode_pill_w, 26.0);
+        let hov = mode_pill.contains(hovered_pt.0, hovered_pt.1);
+        r.draw_liquid_glass_button(
+            mode_pill,
+            13.0,
+            GlassBtnVariant::Subtle,
+            hov,
+            mouse_down,
+            hovered_pt,
+            reduce_transparency,
+        );
+        let dot_col = match mode {
+            crate::audio_viz::KiaiDetectorMode::Neural => Color::rgb(255, 102, 171),
+            crate::audio_viz::KiaiDetectorMode::Heuristic => Theme::SIGNAL_CYAN,
+        };
+        r.fill_circle(mode_pill.x + 14.0, mode_pill.center_y(), 3.0, dot_col);
+        let label_rect = RectF::new(
+            mode_pill.x + 22.0,
+            mode_pill.y,
+            mode_pill.w - 28.0,
+            mode_pill.h,
+        );
+        r.draw_text(
+            mode.badge_label(),
+            label_rect,
+            11.2,
+            500,
+            if hov {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_SECONDARY
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_zones.push(VizHitZone {
+            rect: mode_pill,
+            action: VizHitAction::ToggleKiaiDetectorMode,
+        });
+
         let show_kiai = snap.chorus_active || self.osu_kiai_blend > 0.45;
         let pill_w = if show_kiai { 188.0 } else { 92.0 };
         let pill_y = (bottom_safe_y - 28.0).max(area.y + 104.0);
@@ -8535,6 +8599,7 @@ mod tests {
         fn drop(&mut self) {
             crate::audio_viz::set_active_viz_style_inspector(true);
             crate::audio_viz::set_active_viz_style_soundfield(false);
+            crate::audio_viz::set_kiai_detector_mode(crate::audio_viz::KiaiDetectorMode::Neural);
         }
     }
 
@@ -9217,6 +9282,50 @@ mod tests {
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
                 .count();
             assert_eq!(style_pills, 7, "wide switcher must expose all 7 style pills for {st:?}");
+            if st == VizStyle::OsuCircle {
+                let mode_pill_rect = viz
+                    .hit_zones
+                    .iter()
+                    .find(|hz| matches!(hz.action, VizHitAction::ToggleKiaiDetectorMode))
+                    .expect("OsuCircle HUD must expose ToggleKiaiDetectorMode hit zone")
+                    .rect;
+                assert!(mode_pill_rect.w >= 130.0 && mode_pill_rect.h >= 24.0);
+                assert_eq!(
+                    crate::audio_viz::get_kiai_detector_mode(),
+                    crate::audio_viz::KiaiDetectorMode::Neural
+                );
+                assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiDetectorMode));
+                assert_eq!(
+                    crate::audio_viz::get_kiai_detector_mode(),
+                    crate::audio_viz::KiaiDetectorMode::Heuristic
+                );
+                // Re-render in Heuristic mode to verify both pill states produce zero D2D errors
+                renderer.begin_draw(Color::rgb(12, 12, 16));
+                viz.draw(
+                    &mut renderer,
+                    area,
+                    &snap,
+                    &track,
+                    None,
+                    None,
+                    &prefs,
+                    &devices,
+                    None,
+                    60.0,
+                    true,
+                    "VSync",
+                    false,
+                    (mode_pill_rect.center_x(), mode_pill_rect.center_y()),
+                    false,
+                    false,
+                );
+                renderer.end_draw_and_present(false);
+                assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiDetectorMode));
+                assert_eq!(
+                    crate::audio_viz::get_kiai_detector_mode(),
+                    crate::audio_viz::KiaiDetectorMode::Neural
+                );
+            }
             assert_eq!(
                 renderer.total_d2d_end_draw_errors(),
                 0,

@@ -789,7 +789,6 @@ mod studio {
         last_mouse_move_at: Instant,
         immersive_hud_alpha: f32,
         force_hud_alpha: Option<f32>,
-        force_chorus_override: Option<(bool, f32)>,
         is_maximized: bool,
         hit_regions: Vec<(RectF, StudioAction)>,
         fps_ema: f32,
@@ -817,7 +816,6 @@ mod studio {
                 last_mouse_move_at: Instant::now(),
                 immersive_hud_alpha: 1.0,
                 force_hud_alpha: None,
-                force_chorus_override: None,
                 is_maximized: false,
                 hit_regions: Vec::with_capacity(16),
                 fps_ema: 60.0,
@@ -861,10 +859,6 @@ mod studio {
             }
 
             self.snap = audio_viz::sample_live_visualizer(dt);
-            if let Some((active, intensity)) = self.force_chorus_override {
-                self.snap.chorus_active = active;
-                self.snap.chorus_intensity = intensity;
-            }
             self.viz.step_active(&self.snap, dt, false);
         }
 
@@ -1333,6 +1327,7 @@ mod studio {
                     _ => Some(VizHitAction::CycleAudioLinkDemo),
                 },
                 VizStyle::ChernobylRods => Some(VizHitAction::ToggleReactorSubStyle),
+                VizStyle::OsuCircle => Some(VizHitAction::ToggleKiaiDetectorMode),
                 VizStyle::WmpBarsWaves => Some(VizHitAction::CycleWmpBarsPreset),
                 _ => None,
             };
@@ -1434,6 +1429,9 @@ mod studio {
                     }
                 }
                 VizHitAction::CycleAudioLinkDemo | VizHitAction::SelectAudioLinkDemo(_) => {
+                    self.viz.apply_local_action(&action);
+                }
+                VizHitAction::ToggleKiaiDetectorMode => {
                     self.viz.apply_local_action(&action);
                 }
                 other => {
@@ -2392,7 +2390,8 @@ mod studio {
             app.viz.soundstage_centroid_pan()
         );
 
-        // 02. OsuCircle Immersive — 5.0s sparse calm Verse (-24 dBFS): authentic 0.5x translucent layered white fan
+        // 02. OsuCircle Immersive — 5.0s sparse calm Verse (-24 dBFS) in default Neural mode ("副歌 · 神经模型")
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
         app.viz.style = VizStyle::OsuCircle;
         app.force_hud_alpha = Some(1.0);
         app.source = AudioSourceMode::SynthChorus;
@@ -2417,7 +2416,8 @@ mod studio {
         app.render_frame(&mut renderer, dt, 0.0, false, 0);
         renderer.save_backbuffer_to_png(&out_dir.join("02_osu_lazer_verse.png"))?;
         println!(
-            "SCENE_02_OSU_VERSE: chorus_active={} intensity={:.3} kiai_blend={:.3} disc_r_norm={:.3} rms={:.1}dB",
+            "SCENE_02_OSU_VERSE: mode={:?} chorus_active={} intensity={:.3} kiai_blend={:.3} disc_r_norm={:.3} rms={:.1}dB",
+            audio_viz::get_kiai_detector_mode(),
             app.snap.chorus_active,
             app.snap.chorus_intensity,
             app.viz.osu_kiai_blend(),
@@ -2425,7 +2425,9 @@ mod studio {
             app.snap.rms_db
         );
 
-        // 03. OsuCircle Immersive — continuing into dense rhythmic Chorus (-16 dBFS) for Kiai translucent layered fan
+        // 03. OsuCircle Immersive — continue into dense rhythmic Chorus (-16 dBFS) with both detectors
+        // warming in parallel, then switch live via ToggleKiaiDetectorMode to Heuristic ("副歌 · 启发式")
+        // with zero re-feed so the warm Heuristic engine triggers authentic Kiai immediately.
         app.synth.chorus_override = ChorusPhaseOverride::ForceChorus;
         for _ in 0..270 {
             app.step_audio_and_viz(dt, Some(1.0));
@@ -2436,20 +2438,23 @@ mod studio {
             osu_prev_audible = app.snap.active_signal;
             osu_prev_phase = ph;
         }
-        // If the streaming neural chorus detector didn't classify the short synthetic chord loop as a
-        // pop chorus, drive Kiai state explicitly for visual QA of OsuCircle's Kiai rendering & bars.
-        let neural_triggered = app.snap.chorus_active && app.snap.chorus_intensity > 0.70;
-        if !neural_triggered {
-            app.force_chorus_override = Some((true, 0.92));
-            for _ in 0..60 {
-                app.step_audio_and_viz(dt, Some(1.0));
-                let ph = app.snap.beat_phase.rem_euclid(1.0);
-                if app.snap.active_signal && osu_prev_audible && osu_prev_phase > 0.75 && ph < 0.25 {
-                    osu_wraps = osu_wraps.wrapping_add(1);
-                }
-                osu_prev_audible = app.snap.active_signal;
-                osu_prev_phase = ph;
+        app.apply_viz_action(VizHitAction::ToggleKiaiDetectorMode, &mut renderer);
+        let instant_heur = audio_viz::sample_live_visualizer(dt);
+        if !instant_heur.chorus_active {
+            return Err(format!(
+                "Scene 03 zero-refeed Heuristic switch expected chorus_active=true, got intensity={:.3}",
+                instant_heur.chorus_intensity
+            ));
+        }
+        // Let visual kiai_blend ramp cleanly (tau = 0.22s -> ~99% after 60 frames) on real Heuristic output.
+        for _ in 0..60 {
+            app.step_audio_and_viz(dt, Some(1.0));
+            let ph = app.snap.beat_phase.rem_euclid(1.0);
+            if app.snap.active_signal && osu_prev_audible && osu_prev_phase > 0.75 && ph < 0.25 {
+                osu_wraps = osu_wraps.wrapping_add(1);
             }
+            osu_prev_audible = app.snap.active_signal;
+            osu_prev_phase = ph;
         }
         let mut hit_chorus_impact_wrap = false;
         for _ in 0..90 {
@@ -2477,16 +2482,18 @@ mod studio {
             false,
         )?;
         println!(
-            "SCENE_03_OSU_CHORUS: chorus_active={} intensity={:.3} kiai_blend={:.3} impact_wrap={} bpm={:.1} rms={:.1}dB neural_triggered={}",
+            "SCENE_03_OSU_CHORUS: mode={:?} instant_active={} instant_intensity={:.3} chorus_active={} intensity={:.3} kiai_blend={:.3} impact_wrap={} bpm={:.1} rms={:.1}dB",
+            audio_viz::get_kiai_detector_mode(),
+            instant_heur.chorus_active,
+            instant_heur.chorus_intensity,
             app.snap.chorus_active,
             app.snap.chorus_intensity,
             app.viz.osu_kiai_blend(),
             hit_chorus_impact_wrap,
             app.snap.estimated_bpm,
-            app.snap.rms_db,
-            neural_triggered
+            app.snap.rms_db
         );
-        app.force_chorus_override = None;
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
 
         // Switch to rhythmic pulsed 48 kHz SynthMusic @ 100% volume for AudioLink Wave 4 scenes
         app.viz.style = VizStyle::AudioLink;
@@ -2607,6 +2614,7 @@ mod studio {
 
         // Run & print live-pipeline numeric parity across 100% vs 5% volume and 48 kHz vs 192 kHz
         print_numeric_parity_report();
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
         audio_viz::set_synthetic_mode_active(false);
 
         if d2d_errors != 0 {

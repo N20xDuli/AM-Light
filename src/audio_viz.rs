@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -2953,10 +2953,12 @@ fn chorus_ema_alpha(dt_sec: f32, tau_sec: f32) -> f32 {
     (1.0 - (-dt_sec / tau_sec).exp()).clamp(0.0, 1.0)
 }
 
-/// Legacy heuristic Chorus (副歌 / Kiai Time) baseline detector.
+/// Heuristic Chorus (副歌 / Kiai Time) detector baseline.
 ///
-/// Retained as a public baseline (used by `E:\am-light-kiai\extractor`); AM-Light
-/// production live and synthetic pipelines use [`crate::chorus_detector::ChorusEngine`].
+/// Runs alongside the embedded neural [`crate::chorus_detector::ChorusEngine`] so
+/// users can switch between `KiaiDetectorMode::Neural` and `KiaiDetectorMode::Heuristic`
+/// instantaneously with zero warmup, and also serves as the public baseline for
+/// `E:\am-light-kiai\extractor`.
 ///
 /// Combines pre-AGC relative loudness lift (`short_db - long_db`, which cancels
 /// any constant system volume offset), spectral fullness & upper-mid density,
@@ -3196,10 +3198,64 @@ static SHARED_TEMPO: Lazy<RwLock<SharedTempoSnapshot>> = Lazy::new(|| {
     })
 });
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum KiaiDetectorMode {
+    #[default]
+    Neural = 0,
+    Heuristic = 1,
+}
+
+impl KiaiDetectorMode {
+    #[inline]
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Neural => Self::Heuristic,
+            Self::Heuristic => Self::Neural,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neural => "神经模型",
+            Self::Heuristic => "启发式",
+        }
+    }
+
+    #[inline]
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Neural => "副歌 · 神经模型",
+            Self::Heuristic => "副歌 · 启发式",
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Heuristic,
+            _ => Self::Neural,
+        }
+    }
+}
+
+static KIAI_DETECTOR_MODE: AtomicU8 = AtomicU8::new(KiaiDetectorMode::Neural as u8);
+
+pub fn set_kiai_detector_mode(mode: KiaiDetectorMode) {
+    KIAI_DETECTOR_MODE.store(mode as u8, Ordering::Release);
+}
+
+pub fn get_kiai_detector_mode() -> KiaiDetectorMode {
+    KiaiDetectorMode::from_u8(KIAI_DETECTOR_MODE.load(Ordering::Acquire))
+}
+
 #[derive(Clone, Copy, Default)]
 struct SharedChorusSnapshot {
-    active: bool,
-    intensity: f32,
+    neural_active: bool,
+    neural_intensity: f32,
+    heuristic_active: bool,
+    heuristic_intensity: f32,
 }
 
 static SHARED_CHORUS: Lazy<RwLock<SharedChorusSnapshot>> =
@@ -4269,9 +4325,13 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         }
 
         if let Ok(cs) = SHARED_CHORUS.read() {
-            sm.chorus_active = cs.active;
-            sm.chorus_intensity = if cs.intensity.is_finite() {
-                cs.intensity.clamp(0.0, 1.0)
+            let (active, intensity) = match get_kiai_detector_mode() {
+                KiaiDetectorMode::Neural => (cs.neural_active, cs.neural_intensity),
+                KiaiDetectorMode::Heuristic => (cs.heuristic_active, cs.heuristic_intensity),
+            };
+            sm.chorus_active = active;
+            sm.chorus_intensity = if intensity.is_finite() {
+                intensity.clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -5540,7 +5600,9 @@ mod win {
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
                 let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
-                let mut chorus = crate::chorus_detector::ChorusEngine::new_embedded();
+                let mut chorus_neural = crate::chorus_detector::ChorusEngine::new_embedded();
+                let mut chorus_heuristic = ChorusDetector::new();
+                let mut last_spec_64 = [0.0f32; 64];
                 let mut spec_analyzer = SharedSpectrumAnalyzer::new();
                 let mut spec_buf_4096: Vec<[f32; 2]> = vec![[0.0, 0.0]; 4096];
                 let mut canonical_scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
@@ -5609,7 +5671,9 @@ mod win {
                             old.close();
                         }
                         if !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
-                            chorus.reset();
+                            chorus_neural.reset();
+                            chorus_heuristic.reset();
+                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                             {
                                 let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5717,7 +5781,9 @@ mod win {
                         if let Some(ref c) = cap {
                             accum = ForensicAccumulator::new(c.sample_rate);
                             tempo.reset();
-                            chorus.reset();
+                            chorus_neural.reset();
+                            chorus_heuristic.reset();
+                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
                             {
@@ -5751,13 +5817,17 @@ mod win {
                     if INSPECTOR_RESET.swap(false, Ordering::AcqRel) {
                         accum.reset();
                         tempo.reset();
-                        chorus.reset();
+                        chorus_neural.reset();
+                        chorus_heuristic.reset();
+                        last_spec_64 = [0.0; 64];
                         clear_forensic_summary();
                         clear_shared_chorus();
                     }
                     if TEMPO_RESET.swap(false, Ordering::AcqRel) {
                         tempo.reset();
-                        chorus.reset();
+                        chorus_neural.reset();
+                        chorus_heuristic.reset();
+                        last_spec_64 = [0.0; 64];
                         clear_shared_chorus();
                     }
 
@@ -5882,6 +5952,9 @@ mod win {
                         // Commit raw stereo samples (for forensic FFT) and run canonical 48 kHz AGC pipeline
                         let mut mono_tail_for_fft = false;
                         let mut shared_fft_kind: u8 = 0; // 0=none, 1=mini2048 (~30Hz), 2=full4096 (~60Hz)
+                        let mut block_rms_db = -96.0f32;
+                        let mut block_width_pct = 0.0f32;
+                        let mut has_block_metrics = false;
                         canonical_scratch.clear();
                         {
                             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5951,6 +6024,9 @@ mod win {
                                     rs.dynamic_range_db = rs.dynamic_range_db * 0.65 + crest * 0.35;
                                     rs.phase_correlation = rs.phase_correlation * 0.6 + corr * 0.4;
                                     rs.stereo_width_pct = rs.stereo_width_pct * 0.6 + width * 0.4;
+                                    block_rms_db = drms;
+                                    block_width_pct = width;
+                                    has_block_metrics = true;
                                 } else if !is_live {
                                     rs.peak_db_l = -96.0;
                                     rs.peak_db_r = -96.0;
@@ -5978,7 +6054,9 @@ mod win {
                             if was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
                                 tempo.reset();
-                                chorus.reset();
+                                chorus_neural.reset();
+                                chorus_heuristic.reset();
+                                last_spec_64 = [0.0; 64];
                                 clear_forensic_summary();
                                 clear_shared_chorus();
                             }
@@ -6001,7 +6079,9 @@ mod win {
                             if !was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
                                 tempo.reset();
-                                chorus.reset();
+                                chorus_neural.reset();
+                                chorus_heuristic.reset();
+                                last_spec_64 = [0.0; 64];
                                 clear_forensic_summary();
                                 clear_shared_chorus();
                             }
@@ -6012,6 +6092,7 @@ mod win {
                         if shared_fft_kind == 2 {
                             last_shared_fft = Instant::now();
                             let bands = spec_analyzer.compute_canonical_stereo_4096(&spec_buf_4096);
+                            last_spec_64 = bands.raw_64;
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = bands.raw_32;
@@ -6027,6 +6108,7 @@ mod win {
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = r32;
                         } else if !is_live && was_live_prev {
+                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.raw_32 = [0.0; 32];
@@ -6036,14 +6118,38 @@ mod win {
                             sp.raw_120 = [0.0; 120];
                         }
 
-                        if full_viz && is_live && !pcm_scratch.is_empty() {
-                            if let Some(out) = chorus.push_pcm(&pcm_scratch, c.sample_rate) {
+                        if full_viz && is_live {
+                            let neural_out = if !pcm_scratch.is_empty() {
+                                chorus_neural.push_pcm(&pcm_scratch, c.sample_rate)
+                            } else {
+                                None
+                            };
+                            if has_block_metrics {
+                                let block_dt =
+                                    (total_frames as f32) / (c.sample_rate.max(8_000) as f32);
+                                chorus_heuristic.observe(
+                                    block_dt,
+                                    block_rms_db,
+                                    block_width_pct,
+                                    &last_spec_64,
+                                    tempo.recent_flux(),
+                                );
+                            }
+                            if neural_out.is_some() || has_block_metrics {
                                 let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-                                cs.active = out.active;
-                                cs.intensity = out.intensity;
+                                if let Some(out) = neural_out {
+                                    cs.neural_active = out.active;
+                                    cs.neural_intensity = out.intensity;
+                                }
+                                if has_block_metrics {
+                                    cs.heuristic_active = chorus_heuristic.is_active();
+                                    cs.heuristic_intensity = chorus_heuristic.intensity();
+                                }
                             }
                         } else if !full_viz && was_full_viz {
-                            chorus.reset();
+                            chorus_neural.reset();
+                            chorus_heuristic.reset();
+                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                         }
                         was_full_viz = full_viz;
@@ -6235,7 +6341,8 @@ pub use win::{
 struct SyntheticDspState {
     accum: ForensicAccumulator,
     tempo: TempoTracker,
-    chorus: crate::chorus_detector::ChorusEngine,
+    chorus_neural: crate::chorus_detector::ChorusEngine,
+    chorus_heuristic: ChorusDetector,
     silent_sec: f32,
     spec_analyzer: SharedSpectrumAnalyzer,
     canonical_scratch: Vec<[f32; 2]>,
@@ -6250,7 +6357,8 @@ impl Default for SyntheticDspState {
         Self {
             accum,
             tempo: TempoTracker::new(CANONICAL_VIZ_SR),
-            chorus: crate::chorus_detector::ChorusEngine::new_embedded(),
+            chorus_neural: crate::chorus_detector::ChorusEngine::new_embedded(),
+            chorus_heuristic: ChorusDetector::new(),
             silent_sec: 0.0,
             spec_analyzer: SharedSpectrumAnalyzer::new(),
             canonical_scratch: Vec::with_capacity(2048),
@@ -6281,7 +6389,8 @@ pub fn push_synthetic_audio_batch(
         let new_flen = synth.accum.fft_len();
         synth.forensic_mono_buf.resize(new_flen, 0.0);
         synth.tempo.reset();
-        synth.chorus.reset();
+        synth.chorus_neural.reset();
+        synth.chorus_heuristic.reset();
         synth.silent_sec = 0.0;
         {
             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -6337,6 +6446,9 @@ pub fn push_synthetic_audio_batch(
 
     let flen = synth.accum.fft_len();
     synth.forensic_mono_buf.resize(flen, 0.0);
+    let mut block_rms_db = -96.0f32;
+    let mut block_width_pct = 0.0f32;
+    let mut has_block_metrics = false;
     let is_live = {
         let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
         rs.device_id = "synthetic-dac".to_string();
@@ -6381,6 +6493,9 @@ pub fn push_synthetic_audio_batch(
             rs.dynamic_range_db = crest;
             rs.phase_correlation = corr;
             rs.stereo_width_pct = width;
+            block_rms_db = drms;
+            block_width_pct = width;
+            has_block_metrics = true;
 
             rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096);
             let start = (rs.write_pos + RING_LEN - flen) & RING_MASK;
@@ -6402,7 +6517,8 @@ pub fn push_synthetic_audio_batch(
         let SyntheticDspState {
             ref mut accum,
             ref mut tempo,
-            ref mut chorus,
+            ref mut chorus_neural,
+            ref mut chorus_heuristic,
             ref mut spec_analyzer,
             ref canonical_scratch,
             ref fft_stereo_4096,
@@ -6429,11 +6545,30 @@ pub fn push_synthetic_audio_batch(
             ts.beat_seq = tempo.beat_seq;
         }
 
-        if !pcm_lr.is_empty() {
-            if let Some(out) = chorus.push_pcm(pcm_lr, sr) {
-                let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-                cs.active = out.active;
-                cs.intensity = out.intensity;
+        let neural_out = if !pcm_lr.is_empty() {
+            chorus_neural.push_pcm(pcm_lr, sr)
+        } else {
+            None
+        };
+        if has_block_metrics {
+            let block_dt = (pcm_lr.len() as f32) / (sr as f32);
+            chorus_heuristic.observe(
+                block_dt,
+                block_rms_db,
+                block_width_pct,
+                &bands.raw_64,
+                tempo.recent_flux(),
+            );
+        }
+        if neural_out.is_some() || has_block_metrics {
+            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+            if let Some(out) = neural_out {
+                cs.neural_active = out.active;
+                cs.neural_intensity = out.intensity;
+            }
+            if has_block_metrics {
+                cs.heuristic_active = chorus_heuristic.is_active();
+                cs.heuristic_intensity = chorus_heuristic.intensity();
             }
         }
 
@@ -6472,7 +6607,8 @@ pub fn push_synthetic_audio_batch(
     } else {
         synth.silent_sec += (pcm_lr.len() as f32) / (sr as f32);
         if synth.silent_sec >= 2.2 {
-            synth.chorus.reset();
+            synth.chorus_neural.reset();
+            synth.chorus_heuristic.reset();
         }
         clear_shared_chorus();
         let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
@@ -6638,6 +6774,7 @@ mod tests {
     struct SynthStyleGuard {
         prev_inspector: bool,
         prev_soundfield: bool,
+        prev_kiai_mode: KiaiDetectorMode,
     }
 
     impl SynthStyleGuard {
@@ -6645,6 +6782,7 @@ mod tests {
             Self {
                 prev_inspector: is_active_viz_style_inspector(),
                 prev_soundfield: is_active_viz_style_soundfield(),
+                prev_kiai_mode: get_kiai_detector_mode(),
             }
         }
     }
@@ -6653,6 +6791,7 @@ mod tests {
         fn drop(&mut self) {
             set_active_viz_style_inspector(self.prev_inspector);
             set_active_viz_style_soundfield(self.prev_soundfield);
+            set_kiai_detector_mode(self.prev_kiai_mode);
             set_synthetic_mode_active(false);
         }
     }
@@ -7471,8 +7610,10 @@ mod tests {
         //    clears active immediately on silence, and smoothly decays intensity to 0.0.
         {
             let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-            cs.active = true;
-            cs.intensity = 0.85;
+            cs.neural_active = true;
+            cs.neural_intensity = 0.85;
+            cs.heuristic_active = true;
+            cs.heuristic_intensity = 0.85;
         }
         let snap_seeded = sample_live_visualizer(1.0 / 60.0);
         assert!(snap_seeded.active_signal);
@@ -7492,6 +7633,77 @@ mod tests {
         }
         assert!(!snap_decayed.chorus_active);
         assert!(snap_decayed.chorus_intensity < 0.01);
+    }
+
+    #[test]
+    fn kiai_detector_mode_switches_instantly_between_neural_and_heuristic() {
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        set_synthetic_mode_active(true);
+
+        assert_eq!(KiaiDetectorMode::default(), KiaiDetectorMode::Neural);
+        assert_eq!(get_kiai_detector_mode(), KiaiDetectorMode::Neural);
+        assert_eq!(KiaiDetectorMode::Neural.toggle(), KiaiDetectorMode::Heuristic);
+        assert_eq!(KiaiDetectorMode::Heuristic.toggle(), KiaiDetectorMode::Neural);
+        assert_eq!(KiaiDetectorMode::Neural.label(), "神经模型");
+        assert_eq!(KiaiDetectorMode::Heuristic.label(), "启发式");
+        assert_eq!(KiaiDetectorMode::Neural.badge_label(), "副歌 · 神经模型");
+        assert_eq!(KiaiDetectorMode::Heuristic.badge_label(), "副歌 · 启发式");
+        assert_eq!(KiaiDetectorMode::from_u8(0), KiaiDetectorMode::Neural);
+        assert_eq!(KiaiDetectorMode::from_u8(1), KiaiDetectorMode::Heuristic);
+        assert_eq!(KiaiDetectorMode::from_u8(99), KiaiDetectorMode::Neural);
+
+        let sr = 48_000u32;
+        let block_len = 1_200usize;
+        let block_dt = (block_len as f32) / (sr as f32);
+        let (sec1, sec2, sec3) = synth_verse_chorus_blocks(sr, block_len);
+
+        // Warm both detectors in parallel while Neural mode is selected.
+        for (i, raw) in sec1.iter().enumerate() {
+            push_synthetic_audio_batch("Dual Kiai DAC", sr, 24, raw, i == 0);
+            let _ = sample_live_visualizer(block_dt);
+        }
+        let mut snap_neural_chorus = LiveVisualizerSnapshot::default();
+        for raw in &sec2 {
+            push_synthetic_audio_batch("Dual Kiai DAC", sr, 24, raw, false);
+            snap_neural_chorus = sample_live_visualizer(block_dt);
+        }
+
+        // Switch to Heuristic mid-song with ZERO re-feed and sample immediately.
+        set_kiai_detector_mode(KiaiDetectorMode::Heuristic);
+        let snap_heur_chorus = sample_live_visualizer(block_dt);
+        assert!(
+            snap_heur_chorus.chorus_active && snap_heur_chorus.chorus_intensity > 0.65,
+            "switching to Heuristic must immediately expose warm chorus state without re-feed: active={}, intensity={:.4}",
+            snap_heur_chorus.chorus_active,
+            snap_heur_chorus.chorus_intensity
+        );
+
+        // Switch back to Neural with ZERO re-feed and confirm instant reflection of neural state.
+        set_kiai_detector_mode(KiaiDetectorMode::Neural);
+        let snap_neural_again = sample_live_visualizer(block_dt);
+        assert_eq!(snap_neural_again.chorus_active, snap_neural_chorus.chorus_active);
+        assert!(
+            (snap_neural_again.chorus_intensity - snap_neural_chorus.chorus_intensity).abs() < 1e-6,
+            "switching back to Neural must reflect neural output immediately: before={:.4}, after={:.4}",
+            snap_neural_chorus.chorus_intensity,
+            snap_neural_again.chorus_intensity
+        );
+
+        // Continue Section 3 (Verse return) while Neural is selected, then toggle to Heuristic
+        // with zero re-feed to confirm Heuristic also exited chorus in parallel.
+        for raw in &sec3 {
+            push_synthetic_audio_batch("Dual Kiai DAC", sr, 24, raw, false);
+            let _ = sample_live_visualizer(block_dt);
+        }
+        set_kiai_detector_mode(KiaiDetectorMode::Heuristic);
+        let snap_heur_verse_return = sample_live_visualizer(block_dt);
+        assert!(
+            !snap_heur_verse_return.chorus_active && snap_heur_verse_return.chorus_intensity < 0.20,
+            "Heuristic must exit chorus in parallel during Verse return: active={}, intensity={:.4}",
+            snap_heur_verse_return.chorus_active,
+            snap_heur_verse_return.chorus_intensity
+        );
     }
 
     #[test]
