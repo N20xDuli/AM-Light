@@ -391,6 +391,10 @@ pub struct AppSettings {
     pub lyrics_free_blur: bool,
     #[serde(default)]
     pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
+    /// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
+    /// Missing in legacy `settings_v2.json` files -> `VisualRenderTier::Balanced`.
+    #[serde(default)]
+    pub visual_render_tier: d2d_renderer::VisualRenderTier,
     #[serde(default)]
     pub lyrics_immersive_mode: bool,
     #[serde(default = "default_true")]
@@ -517,6 +521,7 @@ impl Default for AppSettings {
             reduce_transparency: false,
             lyrics_free_blur: false,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
+            visual_render_tier: d2d_renderer::VisualRenderTier::Balanced,
             lyrics_immersive_mode: false,
             lyrics_auto_hide_trad_zh_translation: true,
             lyrics_show_translation: true,
@@ -814,5 +819,58 @@ impl AppSettings {
         i18n::set_active_language(self.language);
         sync_backend_runtime_globals(self);
         self.save_to_paths(&Self::config_paths());
+    }
+}
+
+#[cfg(test)]
+mod visual_render_tier_settings_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_v2_json_defaults_visual_render_tier_to_balanced() {
+        // Legacy settings payload without `visual_render_tier` key
+        let legacy_json = r#"{
+            "storefront": "cn",
+            "liquid_glass_enabled": true,
+            "lyrics_aurora_pipeline": "HighPrecision"
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("legacy settings_v2.json must deserialize");
+        assert_eq!(parsed.visual_render_tier, crate::VisualRenderTier::Balanced);
+        assert_eq!(
+            AppSettings::default().visual_render_tier,
+            VisualRenderTier::Balanced
+        );
+    }
+
+    #[test]
+    fn app_settings_round_trips_all_three_visual_render_tiers() {
+        let dir = std::env::temp_dir().join(format!(
+            "amlight_tier_settings_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings_v2.json");
+
+        for tier in crate::VisualRenderTier::all() {
+            let mut s = AppSettings::default();
+            s.visual_render_tier = tier;
+
+            let json = serde_json::to_string(&s).expect("serialize AppSettings");
+            let from_str: AppSettings =
+                serde_json::from_str(&json).expect("deserialize AppSettings");
+            assert_eq!(from_str.visual_render_tier, tier);
+
+            s.save_to_paths(&[file.clone()]);
+            let from_disk = AppSettings::load_from_paths(&[file.clone()])
+                .expect("load_from_paths must succeed");
+            assert_eq!(from_disk.visual_render_tier, tier);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

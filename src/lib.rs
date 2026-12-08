@@ -46,6 +46,10 @@ pub mod visualizers;
 #[cfg(target_os = "windows")]
 pub mod web_am_player;
 
+/// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
+#[cfg(target_os = "windows")]
+pub use crate::d2d_renderer::VisualRenderTier;
+
 /// Windows 11 EcoQoS / background timer-resolution power throttling mode for the UI process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EcoQosState {

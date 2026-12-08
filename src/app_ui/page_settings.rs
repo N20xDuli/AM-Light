@@ -2769,7 +2769,9 @@ impl AppUi {
             } else {
                 0.0
             };
-            let card_h = 48.0 * 5.0 + perf_expanded_h;
+            // 3-tier visual render switch row: title + 3-segment control + 1-line description.
+            const VISUAL_TIER_ROW_H: f32 = 106.0;
+            let card_h = 48.0 * 5.0 + VISUAL_TIER_ROW_H + perf_expanded_h;
             let foot_h = 32.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -2800,6 +2802,40 @@ impl AppUi {
                     UiAction::ToggleAggressiveMemoryRelease,
                 );
                 py += 48.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                // 视觉渲染档位 (无损画质 / 均衡优化 / 极致省电) + live 1-line description
+                let tier = self.settings.visual_render_tier;
+                r.draw_text(
+                    "视觉渲染档位",
+                    RectF::new(cx + 18.0, py + 10.0, cw - 36.0, 22.0),
+                    14.2,
+                    400,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + 18.0, py + 38.0, cw - 36.0, 32.0),
+                    VisualRenderTier::all().map(|t| {
+                        (t.label_zh(), tier == t, UiAction::SetVisualRenderTier(t))
+                    }),
+                    11.8,
+                    false,
+                );
+                r.draw_text(
+                    visual_render_tier_description(tier),
+                    RectF::new(cx + 18.0, py + 76.0, cw - 36.0, 20.0),
+                    11.8,
+                    400,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                py += VISUAL_TIER_ROW_H;
                 Self::draw_ipad_divider(r, cx, cw, py);
 
                 // Collapsible 性能策略 row (collapsed by default, shows active mode + degradation badge)
@@ -4367,5 +4403,15 @@ impl AppUi {
         }
 
         y
+    }
+}
+
+/// One-line description of what the active 3-tier visual render profile does (zh-CN source;
+/// translated at draw time via `i18n::translate_ui_text`).
+pub(in crate::app_ui) const fn visual_render_tier_description(tier: VisualRenderTier) -> &'static str {
+    match tier {
+        VisualRenderTier::Lossless => "仅启用像素等效优化，保留完整液态玻璃与高精度极光",
+        VisualRenderTier::Balanced => "推荐：视觉近乎无损，显著降低 GPU 占用",
+        VisualRenderTier::Eco => "5-tap 玻璃、128px 极光与 0.5x 发光，适合核显与笔记本",
     }
 }

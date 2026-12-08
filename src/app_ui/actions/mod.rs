@@ -2686,6 +2686,17 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::SetVisualRenderTier(tier) => {
+                if self.settings.visual_render_tier != tier {
+                    self.settings.visual_render_tier = tier;
+                    self.settled_home_baseline_valid = false;
+                    self.backdrop_fp.valid = false;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                        Self::post_ui_wake(self.wake_hwnd);
+                    }
+                }
+            }
             UiAction::ToggleLyricsImmersiveMode => {
                 self.settings.lyrics_immersive_mode = !self.settings.lyrics_immersive_mode;
                 self.lyrics_view.immersive_mode = self.settings.lyrics_immersive_mode;
@@ -3592,5 +3603,40 @@ impl AppUi {
                 self.banner_text = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod visual_render_tier_action_tests {
+    use super::*;
+
+    #[test]
+    fn set_visual_render_tier_action_updates_settings_and_marks_ui_dirty() {
+        let mut ui = AppUi::new(0);
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Balanced);
+
+        // Switching to Lossless updates setting and clears settled/backdrop caches.
+        ui.settled_home_baseline_valid = true;
+        ui.backdrop_fp.valid = true;
+        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Lossless));
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Lossless);
+        assert!(!ui.settled_home_baseline_valid);
+        assert!(!ui.backdrop_fp.valid);
+
+        // Re-selecting same tier is a no-op (keeps caches intact).
+        ui.settled_home_baseline_valid = true;
+        ui.backdrop_fp.valid = true;
+        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Lossless));
+        assert!(ui.settled_home_baseline_valid);
+        assert!(ui.backdrop_fp.valid);
+
+        // Switching to Eco and back to Balanced updates setting cleanly.
+        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Eco));
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Eco);
+        assert!(!ui.settled_home_baseline_valid);
+        assert!(!ui.backdrop_fp.valid);
+
+        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Balanced));
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Balanced);
     }
 }

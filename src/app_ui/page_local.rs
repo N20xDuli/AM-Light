@@ -1,5 +1,30 @@
 use super::*;
 
+thread_local! {
+    /// `(track_slice_o1_sig(local_songs, local_lib_rev), any_missing_artwork)` so the Local Music
+    /// header does not scan every track per frame. Every local library / cover mutation bumps
+    /// `local_lib_rev` (and replacement changes the slice pointer/len), invalidating the entry.
+    static LOCAL_MISSING_ART_CACHE: std::cell::Cell<Option<((u64, usize, usize, u64, u64), bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl AppUi {
+    /// O(1) amortized: whether any local track still lacks artwork (drives the `匹配封面` button).
+    pub(in crate::app_ui) fn local_has_missing_artwork(&self) -> bool {
+        let sig = track_slice_o1_sig(&self.local_songs, self.local_lib_rev);
+        LOCAL_MISSING_ART_CACHE.with(|cache| {
+            if let Some((cached_sig, v)) = cache.get() {
+                if cached_sig == sig {
+                    return v;
+                }
+            }
+            let v = self.local_songs.iter().any(|t| t.artwork_url.is_none());
+            cache.set(Some((sig, v)));
+            v
+        })
+    }
+}
+
 impl AppUi {
     pub(in crate::app_ui) fn draw_library_songs_page(
         &mut self,
@@ -598,7 +623,7 @@ impl AppUi {
             });
             ax += scan_w + 8.0;
 
-            if self.local_songs.iter().any(|t| t.artwork_url.is_none()) {
+            if self.local_has_missing_artwork() {
                 let cov_lbl_tr = i18n::translate_ui_text("匹配封面");
                 let cov_w = (r
                     .measure_single_line_text_width(cov_lbl_tr.as_ref(), 12.2, 600)
@@ -2379,5 +2404,41 @@ impl AppUi {
         }
         self.downloads_info.items = items;
         y
+    }
+}
+
+#[cfg(test)]
+mod local_missing_art_cache_tests {
+    use super::*;
+
+    fn mk_local_track(id: &str, art: Option<&str>) -> AgentTrackInput {
+        AgentTrackInput {
+            id: id.to_string(),
+            name: format!("Track {id}"),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            artwork_url: art.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_has_missing_artwork_caches_and_invalidates_on_rev_bump() {
+        let mut ui = AppUi::new(0);
+        assert!(!ui.local_has_missing_artwork());
+
+        ui.local_songs = vec![
+            mk_local_track("local:1", Some("local-art://1")),
+            mk_local_track("local:2", None),
+        ];
+        ui.local_lib_rev = ui.local_lib_rev.wrapping_add(1);
+        assert!(ui.local_has_missing_artwork());
+        // Repeat call hits O(1) cache cleanly.
+        assert!(ui.local_has_missing_artwork());
+
+        // Patching artwork + bumping `local_lib_rev` invalidates cache.
+        ui.local_songs[1].artwork_url = Some("local-art://2".to_string());
+        ui.local_lib_rev = ui.local_lib_rev.wrapping_add(1);
+        assert!(!ui.local_has_missing_artwork());
     }
 }

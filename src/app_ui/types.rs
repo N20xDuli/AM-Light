@@ -1119,6 +1119,7 @@ pub enum UiAction {
     ToggleAggressiveMemoryRelease,
     ToggleLyricsBlurMode,
     SetLyricsAuroraPipeline(LyricsAuroraPipeline),
+    SetVisualRenderTier(VisualRenderTier),
     ToggleLyricsAuroraPipeline,
     ToggleLyricsImmersiveMode,
     ToggleLyricsAutoHideTradZhTranslation,

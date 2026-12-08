@@ -281,36 +281,18 @@ impl AppUi {
             }
             PageRoute::LibPlaylists => {
                 let mut c = self.lib_cards.remove("playlists").unwrap_or_default();
-                let mut display = c.clone();
-                if self.settings.playback_backend.is_apple_music()
-                    && !self.am_virtual_playlists.is_empty()
-                {
-                    for vp in &self.am_virtual_playlists {
-                        if !display.iter().any(|p| p.id == vp.id) {
-                            let cnt = self.pending_sync_count_for_playlist(&vp.id);
-                            display.push(MediaCardItem {
-                                id: vp.id.clone(),
-                                kind: "am-virtual-playlist".to_string(),
-                                title: vp.name.clone(),
-                                subtitle: if cnt > 0 {
-                                    format!("虚拟歌单 · {cnt} 首")
-                                } else {
-                                    "本地虚拟歌单".to_string()
-                                },
-                                description: String::new(),
-                                artwork_url: None,
-                                badge: None,
-                                track_input: None,
-                            });
-                        }
-                    }
-                }
-                let heading = if display.is_empty() {
+                // Zero-copy: temporarily append local AM virtual playlists to the owned list and
+                // truncate afterwards instead of deep-cloning every playlist card each frame.
+                let base_len = c.len();
+                let extras = self.sidebar_virtual_playlist_extras(&c);
+                c.extend(extras);
+                let heading = if c.is_empty() {
                     "所有播放列表".to_string()
                 } else {
-                    format!("所有播放列表 · {}", display.len())
+                    format!("所有播放列表 · {}", c.len())
                 };
-                let out_y = self.draw_cards_page(r, x0, start_y, inner_w, &heading, &display, true);
+                let out_y = self.draw_cards_page(r, x0, start_y, inner_w, &heading, &c, true);
+                c.truncate(base_len);
                 if !c.is_empty() {
                     self.lib_cards.insert("playlists".to_string(), std::mem::take(&mut c));
                 }

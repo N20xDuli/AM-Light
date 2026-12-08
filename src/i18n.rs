@@ -2236,6 +2236,28 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("直接退出", ["直接結束", "Quit App", "今すぐ終了", "바로 종료"]),
         ("关闭窗口时", ["關閉視窗時", "When Closing Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
         ("每次询问", ["每次詢問", "Always Ask", "毎回確認", "매번 묻기"]),
+        ("视觉渲染档位", ["視覺渲染檔位", "Visual Render Tier", "ビジュアル描画レベル", "시각 렌더링 등급"]),
+        ("无损画质", ["無損畫質", "Lossless", "ロスレス画質", "무손실 화질"]),
+        ("均衡优化", ["均衡最佳化", "Balanced", "バランス", "균형 최적화"]),
+        ("极致省电", ["極致省電", "Power Saver", "最大省電力", "최대 절전"]),
+        ("仅启用像素等效优化，保留完整液态玻璃与高精度极光", [
+            "僅啟用像素等效最佳化，保留完整液態玻璃與高精度極光",
+            "Pixel-identical optimizations only; full Liquid Glass and high-precision aurora",
+            "ピクセル等価の最適化のみ。液体ガラスと高精度オーロラを完全に維持",
+            "픽셀 동일 최적화만 적용, 리퀴드 글래스와 고정밀 오로라 완전 유지"
+        ]),
+        ("推荐：视觉近乎无损，显著降低 GPU 占用", [
+            "推薦：視覺近乎無損，顯著降低 GPU 佔用",
+            "Recommended: near-lossless visuals with much lower GPU usage",
+            "推奨：見た目はほぼ無損のまま GPU 使用率を大幅に削減",
+            "권장: 거의 무손실 화질로 GPU 사용량을 크게 절감"
+        ]),
+        ("5-tap 玻璃、128px 极光与 0.5x 发光，适合核显与笔记本", [
+            "5-tap 玻璃、128px 極光與 0.5x 發光，適合內顯與筆電",
+            "5-tap glass, 128px aurora and 0.5x glow; for iGPUs and laptops",
+            "5-tap ガラス、128px オーロラ、0.5x グロー。内蔵 GPU やノート PC 向け",
+            "5-tap 글래스, 128px 오로라, 0.5x 글로우. 내장 GPU 및 노트북에 적합"
+        ]),
         ("AM Light 已最小化到系统托盘", [
             "AM Light 已最小化到系統匣",
             "AM Light minimized to system tray",
@@ -5063,6 +5085,33 @@ mod tests {
             }
             let en = translate_ui_text_for(sample, ResolvedLang::En);
             assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn visual_render_tier_strings_translate_in_all_five_locales() {
+        let keys = [
+            "视觉渲染档位",
+            "无损画质",
+            "均衡优化",
+            "极致省电",
+            "仅启用像素等效优化，保留完整液态玻璃与高精度极光",
+            "推荐：视觉近乎无损，显著降低 GPU 占用",
+            "5-tap 玻璃、128px 极光与 0.5x 发光，适合核显与笔记本",
+        ];
+        for key in keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
         }
     }
 

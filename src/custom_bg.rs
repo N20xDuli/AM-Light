@@ -3309,9 +3309,10 @@ pub mod win_engine {
     };
     use windows::Win32::Graphics::Direct2D::{
         CLSID_D2D1GaussianBlur, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect,
-        ID2D1Factory1, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+        ID2D1Factory1, ID2D1Image, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
         ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
-        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE,
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+        D2D1_ELLIPSE,
         D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY,
         D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
@@ -3334,6 +3335,77 @@ pub mod win_engine {
     const MAX_ANIM_IMG_DIM: u32 = 1280;
     const MAX_ANIM_IMG_FRAMES: usize = 180;
     const MAX_VIDEO_DIM: u32 = 1280;
+    /// Total decoded premultiplied-BGRA budget across ALL animated GIF/WebP frames.
+    pub(crate) const ANIM_DECODE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+    /// Lower bound for the adaptive animated decode long edge.
+    const MIN_ANIM_IMG_DIM: u32 = 256;
+    /// Minimum interval between on-disk `fs::metadata` re-checks of an already-loaded media path.
+    pub(crate) const STAT_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// Adaptive long-edge cap for animated GIF/WebP decode so that `frame_count` frames of
+    /// `max_dim x max_dim` RGBA stay within `ANIM_DECODE_BUDGET_BYTES`
+    /// (`sqrt(budget / (4 * frames))`, clamped to `MIN_ANIM_IMG_DIM..=MAX_ANIM_IMG_DIM`).
+    pub(crate) fn anim_decode_max_dim(frame_count: usize) -> u32 {
+        let frames = frame_count.clamp(1, MAX_ANIM_IMG_FRAMES) as f64;
+        let dim = (ANIM_DECODE_BUDGET_BYTES as f64 / (4.0 * frames)).sqrt().floor();
+        (dim as u32).clamp(MIN_ANIM_IMG_DIM, MAX_ANIM_IMG_DIM)
+    }
+
+    /// Scales logical `(w, h)` so the long edge fits `max_dim` (never upscales).
+    pub(crate) fn fit_long_edge(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+        let scale = (max_dim as f32 / w.max(h).max(1) as f32).min(1.0);
+        (
+            ((w as f32 * scale).round() as u32).max(1),
+            ((h as f32 * scale).round() as u32).max(1),
+        )
+    }
+
+    /// Max frames that fit the decode budget at `out_w x out_h` (hard guarantee even when the
+    /// adaptive dimension hits its lower clamp).
+    pub(crate) fn anim_frame_cap_for_budget(out_w: u32, out_h: u32) -> usize {
+        let per_frame = (out_w as u64).max(1) * (out_h as u64).max(1) * 4;
+        ((ANIM_DECODE_BUDGET_BYTES / per_frame) as usize).clamp(1, MAX_ANIM_IMG_FRAMES)
+    }
+
+    /// Frame index active at `eval_t` seconds for a looping animation with per-frame delays.
+    pub(crate) fn animated_frame_index<I: IntoIterator<Item = u32>>(
+        delays_ms: I,
+        total_ms: u64,
+        eval_t: f64,
+    ) -> usize {
+        let t_ms = ((eval_t.max(0.0) * 1000.0) as u64) % total_ms.max(1);
+        let mut acc = 0u64;
+        for (idx, d) in delays_ms.into_iter().enumerate() {
+            acc += d as u64;
+            if t_ms < acc {
+                return idx;
+            }
+        }
+        0
+    }
+
+    /// Offscreen blur downsample divisor: full-res below 0.5 DIP, 0.5x from 0.5 DIP, 0.25x from 6 DIP.
+    #[inline]
+    pub(crate) fn blur_downsample_div(blur_dip: f32) -> f32 {
+        if blur_dip >= 6.0 {
+            4.0
+        } else if blur_dip >= 0.5 {
+            2.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Result of the throttled on-disk freshness probe in `CustomBgEngine::ensure_loaded`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum DiskPoll {
+        /// Loaded media is current (or the re-stat throttle window has not elapsed).
+        Unchanged,
+        /// Path changed or the file was modified on disk -> reload with these stats.
+        Changed { len: u64, mtime_ns: u128 },
+        /// `fs::metadata` failed (file missing / inaccessible).
+        Missing,
+    }
 
     #[inline]
     fn to_mat3x2(m: Mat2D) -> Matrix3x2 {
@@ -3879,7 +3951,25 @@ pub mod win_engine {
         blur_out_bmp: Option<ID2D1Bitmap1>,
         blur_w: u32,
         blur_h: u32,
-        blur_static_cache_key: Option<(u64, u32, u32, u16)>,
+        /// `(media_gen, source_frame_key, blur_q, dim_q, dst_w, dst_h)` of the blurred bitmap
+        /// currently held in `blur_out_bmp` (`None` = not reusable, e.g. continuous SVG animation).
+        blur_cache_key: Option<(u64, u64, u16, u16, u32, u32)>,
+
+        /// Offscreen raster (`ID2D1Bitmap1`) of a static SVG keyed by `(media_gen, w_px, h_px, dpr_q)`.
+        svg_raster_bmp: Option<ID2D1Bitmap1>,
+        /// Lazily-created secondary DC on the same `ID2D1Device` so static SVG baking never
+        /// disturbs the main DC's target, DPI, transform, or pushed dirty clips.
+        svg_raster_dc: Option<ID2D1DeviceContext>,
+        svg_raster_brush: Option<ID2D1SolidColorBrush>,
+        svg_raster_key: Option<(u64, u32, u32, u16)>,
+        /// Diagnostics/tests: number of offscreen static SVG bakes and blur bakes executed.
+        svg_raster_bakes: u64,
+        blur_bakes: u64,
+
+        /// Last on-disk `fs::metadata` probe of `loaded_path` (throttled to `STAT_RECHECK_INTERVAL`).
+        last_stat_check: Option<Instant>,
+        /// Number of `fs::metadata` syscalls issued by `poll_disk_change` (diagnostics/tests).
+        stat_calls: u64,
     }
 
     impl Default for CustomBgEngine {
@@ -3897,7 +3987,15 @@ pub mod win_engine {
                 blur_out_bmp: None,
                 blur_w: 0,
                 blur_h: 0,
-                blur_static_cache_key: None,
+                blur_cache_key: None,
+                svg_raster_bmp: None,
+                svg_raster_dc: None,
+                svg_raster_brush: None,
+                svg_raster_key: None,
+                svg_raster_bakes: 0,
+                blur_bakes: 0,
+                last_stat_check: None,
+                stat_calls: 0,
             }
         }
     }
@@ -3919,11 +4017,56 @@ pub mod win_engine {
             self.loaded_len = 0;
             self.media_kind = CustomBgMediaKind::None;
             self.media = LoadedMedia::Empty;
+            if let Some(ref fx) = self.blur_effect {
+                unsafe {
+                    fx.SetInput(0, None::<&ID2D1Image>, true);
+                }
+            }
             self.blur_src_bmp = None;
             self.blur_out_bmp = None;
             self.blur_w = 0;
             self.blur_h = 0;
-            self.blur_static_cache_key = None;
+            self.blur_cache_key = None;
+            self.svg_raster_bmp = None;
+            self.svg_raster_dc = None;
+            self.svg_raster_brush = None;
+            self.svg_raster_key = None;
+            self.last_stat_check = None;
+        }
+
+        /// Throttled freshness probe: when `trimmed` is already the loaded path, `fs::metadata`
+        /// runs at most once per `STAT_RECHECK_INTERVAL` (zero UI-thread stat syscalls per frame
+        /// in steady state). A path change always probes immediately.
+        pub(crate) fn poll_disk_change(&mut self, trimmed: &str, now: Instant) -> DiskPoll {
+            if self.loaded_path == trimmed {
+                if let Some(t) = self.last_stat_check {
+                    if now.saturating_duration_since(t) < STAT_RECHECK_INTERVAL {
+                        return DiskPoll::Unchanged;
+                    }
+                }
+            }
+            self.stat_calls = self.stat_calls.wrapping_add(1);
+            self.last_stat_check = Some(now);
+            match std::fs::metadata(trimmed) {
+                Ok(m) => {
+                    let mtime_ns = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let len = m.len();
+                    if self.loaded_path == trimmed
+                        && self.loaded_len == len
+                        && self.loaded_mtime_ns == mtime_ns
+                    {
+                        DiskPoll::Unchanged
+                    } else {
+                        DiskPoll::Changed { len, mtime_ns }
+                    }
+                }
+                Err(_) => DiskPoll::Missing,
+            }
         }
 
         pub fn has_active_animation(&self, cfg: &CustomBgConfig, reduce_motion: bool) -> bool {
@@ -3961,36 +4104,25 @@ pub mod win_engine {
                 }
                 return;
             }
-            let (file_len, mtime_ns) = match std::fs::metadata(trimmed) {
-                Ok(m) => {
-                    let mt = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    (m.len(), mt)
-                }
-                Err(_) => {
+            let now = Instant::now();
+            let (file_len, mtime_ns) = match self.poll_disk_change(trimmed, now) {
+                DiskPoll::Unchanged => return,
+                DiskPoll::Changed { len, mtime_ns } => (len, mtime_ns),
+                DiskPoll::Missing => {
                     if self.loaded_path != trimmed {
                         self.release_all();
                         self.loaded_path = trimmed.to_string();
+                        self.last_stat_check = Some(now);
                     }
                     return;
                 }
             };
 
-            if self.loaded_path == trimmed
-                && self.loaded_len == file_len
-                && self.loaded_mtime_ns == mtime_ns
-            {
-                return;
-            }
-
             self.release_all();
             self.loaded_path = trimmed.to_string();
             self.loaded_len = file_len;
             self.loaded_mtime_ns = mtime_ns;
+            self.last_stat_check = Some(now);
             self.media_gen = self.media_gen.wrapping_add(1);
             self.epoch = Instant::now();
 
@@ -4162,15 +4294,17 @@ pub mod win_engine {
                     }
                 }
 
-                let scale = (MAX_ANIM_IMG_DIM as f32 / log_w.max(log_h) as f32).min(1.0);
-                let out_w = ((log_w as f32 * scale).round() as u32).max(1);
-                let out_h = ((log_h as f32 * scale).round() as u32).max(1);
+                // Adaptive decode size bounded by the 64 MiB all-frames budget (instead of up to
+                // 180 x 1280 x 1280 x 4 = 1.18 GB for long high-res animations).
+                let frames_req = (frame_count as usize).min(MAX_ANIM_IMG_FRAMES);
+                let (out_w, out_h) =
+                    fit_long_edge(log_w, log_h, anim_decode_max_dim(frames_req));
 
                 let mut canvas = vec![0u8; (log_w as usize) * (log_h as usize) * 4];
                 let mut prev_canvas = vec![0u8; canvas.len()];
                 let mut frames = Vec::new();
                 let mut total_ms = 0u64;
-                let max_f = (frame_count as usize).min(MAX_ANIM_IMG_FRAMES);
+                let max_f = frames_req.min(anim_frame_cap_for_budget(out_w, out_h));
 
                 for fi in 0..max_f {
                     let Ok(frame) = decoder.GetFrame(fi as u32) else {
@@ -4380,19 +4514,25 @@ pub mod win_engine {
             if use_blur {
                 let is_static = !self.media_kind.is_animated() || reduce_motion;
                 let s = dpi_scale.max(1.0);
-                // Half-res target when blur >= 3 DIP for silky 60/120 FPS performance; full-res for light blur
-                let div = if clean.blur_dip >= 3.0 { 2.0 } else { 1.0 };
+                // 0.5x offscreen target from 0.5 DIP blur, 0.25x from 6 DIP (the Gaussian hides
+                // the resolution loss); full-res only for very light blur.
+                let div = blur_downsample_div(clean.blur_dip);
                 let bw = (((area.w * s) / div).ceil() as u32).clamp(16, 2048);
                 let bh = (((area.h * s) / div).ceil() as u32).clamp(16, 2048);
                 let blur_q = (clean.blur_dip * 10.0).round() as u16;
-                let static_key = (self.media_gen, bw, bh, blur_q);
+                let dim_q = (clean.dim * 1000.0).round() as u16;
+                // Reuse the blurred bitmap across identical source frames (e.g. a 10 fps GIF
+                // drawn at 144 Hz re-blurs only on frame changes).
+                let cache_key = self
+                    .blur_source_frame_key(eval_t, reduce_motion)
+                    .map(|fk| (self.media_gen, fk, blur_q, dim_q, bw, bh));
 
-                let cache_hit = is_static
-                    && self.blur_static_cache_key == Some(static_key)
+                let cache_hit = cache_key.is_some()
+                    && self.blur_cache_key == cache_key
                     && self.blur_out_bmp.is_some();
 
                 if !cache_hit {
-                    self.bake_blurred_media(
+                    let baked = self.bake_blurred_media(
                         bw,
                         bh,
                         clean.blur_dip * s / div,
@@ -4405,7 +4545,7 @@ pub mod win_engine {
                         solid_brush,
                         round_stroke,
                     );
-                    self.blur_static_cache_key = if is_static { Some(static_key) } else { None };
+                    self.blur_cache_key = if baked { cache_key } else { None };
                 }
 
                 if let Some(ref out_bmp) = self.blur_out_bmp {
@@ -4430,6 +4570,24 @@ pub mod win_engine {
                 }
             }
 
+            // Static SVG: replay a cached offscreen raster instead of re-issuing every DOM shape,
+            // gradient brush and path geometry each frame.
+            let svg_static = matches!(self.media, LoadedMedia::Svg(_))
+                && (self.media_kind == CustomBgMediaKind::StaticSvg || reduce_motion);
+            if svg_static
+                && self.draw_svg_raster_cached(
+                    area,
+                    eval_t,
+                    dpi_scale,
+                    d2d_factory,
+                    dc,
+                    round_stroke,
+                )
+            {
+                self.draw_dim_scrim(area, clean.dim, dc, solid_brush);
+                return true;
+            }
+
             // Direct crisp unblurred draw clipped strictly to `area`
             let drew = self.draw_media_raw(
                 area,
@@ -4443,6 +4601,175 @@ pub mod win_engine {
                 self.draw_dim_scrim(area, clean.dim, dc, solid_brush);
             }
             drew
+        }
+
+        /// Identity of the source frame that `bake_blurred_media` would render at `eval_t`.
+        /// `None` = not cacheable (continuously animating SVG / missing video frame).
+        fn blur_source_frame_key(&self, eval_t: f64, reduce_motion: bool) -> Option<u64> {
+            match &self.media {
+                LoadedMedia::Empty => None,
+                LoadedMedia::StaticBitmap { .. } => Some(0),
+                LoadedMedia::AnimatedImage(asset) => {
+                    if reduce_motion {
+                        return Some(0);
+                    }
+                    Some(animated_frame_index(
+                        asset.frames.iter().map(|f| f.delay_ms),
+                        asset.total_ms,
+                        eval_t,
+                    ) as u64)
+                }
+                LoadedMedia::Video(vp) => {
+                    if reduce_motion {
+                        // Freeze on the first uploaded frame; keep re-baking until one exists.
+                        return vp.gpu_bmp.as_ref().map(|_| 0);
+                    }
+                    vp.shared.lock().ok().map(|g| g.seq)
+                }
+                LoadedMedia::Svg(_) => {
+                    if reduce_motion || self.media_kind == CustomBgMediaKind::StaticSvg {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+
+        /// Draws a static SVG through an offscreen `ID2D1Bitmap1` raster cached by
+        /// `(media_gen, w_px, h_px, dpr_q)`. Renders via a secondary `ID2D1DeviceContext` on the
+        /// same `ID2D1Device` so the main DC's target, DPI, transform, and pushed dirty clips stay
+        /// completely untouched. Returns `false` on failure so caller falls back to vector drawing.
+        #[allow(clippy::too_many_arguments)]
+        fn draw_svg_raster_cached(
+            &mut self,
+            area: RectF,
+            eval_t: f64,
+            dpi_scale: f32,
+            d2d_factory: &ID2D1Factory1,
+            dc: &ID2D1DeviceContext,
+            round_stroke: &ID2D1StrokeStyle,
+        ) -> bool {
+            let s = dpi_scale.max(1.0);
+            let w_px = ((area.w * s).ceil() as u32).clamp(1, 4096);
+            let h_px = ((area.h * s).ceil() as u32).clamp(1, 4096);
+            let dpr_q = (s * 100.0).round() as u16;
+            let key = (self.media_gen, w_px, h_px, dpr_q);
+            unsafe {
+                if self.svg_raster_key != Some(key) || self.svg_raster_bmp.is_none() {
+                    self.svg_raster_key = None;
+                    if self.svg_raster_dc.is_none() {
+                        let Ok(dev) = dc.GetDevice() else {
+                            return false;
+                        };
+                        let Ok(off_dc) =
+                            dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                        else {
+                            return false;
+                        };
+                        self.svg_raster_dc = Some(off_dc);
+                        self.svg_raster_brush = None;
+                    }
+                    let Some(off_dc) = self.svg_raster_dc.clone() else {
+                        return false;
+                    };
+                    if self.svg_raster_brush.is_none() {
+                        let Ok(br) = off_dc.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 1.0,
+                            },
+                            None,
+                        ) else {
+                            return false;
+                        };
+                        self.svg_raster_brush = Some(br);
+                    }
+                    let Some(off_brush) = self.svg_raster_brush.clone() else {
+                        return false;
+                    };
+                    let reuse = self.svg_raster_bmp.as_ref().is_some_and(|bmp| {
+                        let sz = bmp.GetPixelSize();
+                        sz.width == w_px && sz.height == h_px
+                    });
+                    if !reuse {
+                        self.svg_raster_bmp = None;
+                        let props = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        };
+                        let Ok(bmp) = off_dc.CreateBitmap(
+                            D2D_SIZE_U {
+                                width: w_px,
+                                height: h_px,
+                            },
+                            None,
+                            0,
+                            &props,
+                        ) else {
+                            return false;
+                        };
+                        self.svg_raster_bmp = Some(bmp);
+                    }
+                    let Some(bmp) = self.svg_raster_bmp.clone() else {
+                        return false;
+                    };
+                    off_dc.SetTarget(&bmp);
+                    off_dc.BeginDraw();
+                    off_dc.SetDpi(96.0, 96.0);
+                    off_dc.SetTransform(&Matrix3x2::identity());
+                    off_dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    let local = RectF::new(0.0, 0.0, w_px as f32, h_px as f32);
+                    self.draw_media_raw(local, eval_t, d2d_factory, &off_dc, &off_brush, round_stroke);
+                    let end_ok = off_dc.EndDraw(None, None).is_ok();
+                    off_dc.SetTarget(None::<&ID2D1Image>);
+                    if !end_ok {
+                        self.svg_raster_bmp = None;
+                        return false;
+                    }
+                    self.svg_raster_key = Some(key);
+                    self.svg_raster_bakes = self.svg_raster_bakes.wrapping_add(1);
+                }
+                let Some(ref bmp) = self.svg_raster_bmp else {
+                    return false;
+                };
+                let dst = D2D_RECT_F {
+                    left: area.x,
+                    top: area.y,
+                    right: area.x + w_px as f32 / s,
+                    bottom: area.y + h_px as f32 / s,
+                };
+                let clip_rc = D2D_RECT_F {
+                    left: area.x,
+                    top: area.y,
+                    right: area.right(),
+                    bottom: area.bottom(),
+                };
+                dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                dc.PopAxisAlignedClip();
+            }
+            true
         }
 
         fn draw_dim_scrim(
@@ -4482,7 +4809,7 @@ pub mod win_engine {
             dc: &ID2D1DeviceContext,
             solid_brush: &ID2D1SolidColorBrush,
             round_stroke: &ID2D1StrokeStyle,
-        ) {
+        ) -> bool {
             unsafe {
                 if self.blur_effect.is_none() {
                     self.blur_effect = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
@@ -4515,7 +4842,9 @@ pub mod win_engine {
                         self.blur_w = bw;
                         self.blur_h = bh;
                     } else {
-                        return;
+                        self.blur_src_bmp = None;
+                        self.blur_out_bmp = None;
+                        return false;
                     }
                 }
 
@@ -4524,11 +4853,16 @@ pub mod win_engine {
                     self.blur_out_bmp.clone(),
                     self.blur_effect.clone(),
                 ) else {
-                    return;
+                    return false;
                 };
 
                 let mut saved_xf = Matrix3x2::identity();
                 dc.GetTransform(&mut saved_xf);
+
+                // Detach any prior input binding BEFORE binding `src_bmp` as render target
+                // (never detach right after `DrawImage` without a `Flush`, because D2D evaluates
+                // the effect graph when the batch flushes at `EndDraw`).
+                blur_fx.SetInput(0, None::<&ID2D1Image>, true);
 
                 // Step 1: Render raw media into `src_bmp` at 96 DPI
                 dc.SetTarget(&src_bmp);
@@ -4537,7 +4871,8 @@ pub mod win_engine {
                 dc.Clear(Some(&to_d2d_color(Color::rgb(12, 12, 16))));
                 let local_area = RectF::new(0.0, 0.0, bw as f32, bh as f32);
                 self.draw_media_raw(local_area, eval_t, d2d_factory, dc, solid_brush, round_stroke);
-                let _ = dc.Flush(None, None);
+                // No explicit `Flush`: switching targets via `SetTarget` lets D2D order the
+                // src -> blur -> out dependency inside the same batch.
 
                 // Step 2: Apply Gaussian blur (`BORDER_MODE_HARD`) -> `out_bmp`
                 dc.SetTarget(&out_bmp);
@@ -4582,8 +4917,6 @@ pub mod win_engine {
                         D2D1_COMPOSITE_MODE_SOURCE_OVER,
                     );
                 }
-                blur_fx.SetInput(0, None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>, true);
-                let _ = dc.Flush(None, None);
 
                 // Restore main render target, DPI & transform
                 dc.SetTarget(active_target);
@@ -4591,6 +4924,8 @@ pub mod win_engine {
                 dc.SetDpi(main_dpi, main_dpi);
                 dc.SetTransform(&saved_xf);
             }
+            self.blur_bakes = self.blur_bakes.wrapping_add(1);
+            true
         }
 
         fn draw_media_raw(
@@ -4632,16 +4967,11 @@ pub mod win_engine {
                         true
                     }
                     LoadedMedia::AnimatedImage(asset) => {
-                        let t_ms = ((eval_t * 1000.0) as u64) % asset.total_ms.max(1);
-                        let mut acc = 0u64;
-                        let mut target_idx = 0usize;
-                        for (idx, f) in asset.frames.iter().enumerate() {
-                            acc += f.delay_ms as u64;
-                            if t_ms < acc {
-                                target_idx = idx;
-                                break;
-                            }
-                        }
+                        let target_idx = animated_frame_index(
+                            asset.frames.iter().map(|f| f.delay_ms),
+                            asset.total_ms,
+                            eval_t,
+                        );
                         if target_idx != asset.uploaded_idx {
                             if let Some(frame) = asset.frames.get(target_idx) {
                                 let _ = asset.gpu_bmp.CopyFromMemory(
@@ -5204,6 +5534,360 @@ pub mod win_engine {
             }
         }
         dc.SetTransform(&saved_xf);
+    }
+
+    #[cfg(test)]
+    mod engine_tests {
+        use super::*;
+
+        #[test]
+        fn ensure_loaded_stat_probe_is_throttled_for_unchanged_path() {
+            let dir = std::env::temp_dir().join(format!(
+                "amlight_custom_bg_stat_{}_{}",
+                std::process::id(),
+                Instant::now().elapsed().as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("bg.png");
+            std::fs::write(&file, b"not-really-a-png").unwrap();
+            let path = file.to_string_lossy().to_string();
+
+            let mut eng = CustomBgEngine::default();
+            let t0 = Instant::now();
+            // New path: probes immediately and reports a change.
+            let DiskPoll::Changed { len, mtime_ns } = eng.poll_disk_change(&path, t0) else {
+                panic!("first probe of a new path must report Changed");
+            };
+            assert_eq!(eng.stat_calls, 1);
+            // Simulate `ensure_loaded` committing the load.
+            eng.loaded_path = path.clone();
+            eng.loaded_len = len;
+            eng.loaded_mtime_ns = mtime_ns;
+            eng.last_stat_check = Some(t0);
+
+            // Within the 2 s window: zero additional `fs::metadata` calls across many frames.
+            for i in 1..=600u64 {
+                let now = t0 + Duration::from_micros(i * 3_000);
+                assert_eq!(eng.poll_disk_change(&path, now), DiskPoll::Unchanged);
+            }
+            assert_eq!(eng.stat_calls, 1, "per-frame stat storm must be throttled");
+
+            // After the window: exactly one re-probe, still unchanged.
+            let later = t0 + STAT_RECHECK_INTERVAL + Duration::from_millis(1);
+            assert_eq!(eng.poll_disk_change(&path, later), DiskPoll::Unchanged);
+            assert_eq!(eng.stat_calls, 2);
+
+            // File modified on disk -> detected at the next allowed probe.
+            std::fs::write(&file, b"changed-contents-with-a-different-length").unwrap();
+            let later2 = later + STAT_RECHECK_INTERVAL;
+            assert!(matches!(
+                eng.poll_disk_change(&path, later2),
+                DiskPoll::Changed { .. }
+            ));
+            assert_eq!(eng.stat_calls, 3);
+
+            // A different path always probes immediately (no throttle).
+            let missing = dir.join("missing.gif").to_string_lossy().to_string();
+            assert_eq!(eng.poll_disk_change(&missing, later2), DiskPoll::Missing);
+            assert_eq!(eng.stat_calls, 4);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn animated_decode_memory_stays_within_64_mib_budget() {
+            for frames in [2usize, 8, 24, 60, 120, 180, 500, 10_000] {
+                let max_dim = anim_decode_max_dim(frames);
+                assert!((MIN_ANIM_IMG_DIM..=MAX_ANIM_IMG_DIM).contains(&max_dim));
+                for (lw, lh) in [(4096u32, 4096u32), (3840, 2160), (1080, 1920), (640, 480)] {
+                    let (ow, oh) = fit_long_edge(lw, lh, max_dim);
+                    assert!(ow.max(oh) <= max_dim);
+                    let kept = frames
+                        .min(MAX_ANIM_IMG_FRAMES)
+                        .min(anim_frame_cap_for_budget(ow, oh));
+                    let total = kept as u64 * ow as u64 * oh as u64 * 4;
+                    assert!(
+                        total <= ANIM_DECODE_BUDGET_BYTES,
+                        "{frames} frames @ {ow}x{oh} = {total} B exceeds budget"
+                    );
+                }
+            }
+            // Short animations keep full 1280px fidelity; the old worst case (1.18 GB) is gone.
+            assert_eq!(anim_decode_max_dim(2), MAX_ANIM_IMG_DIM);
+            assert!(anim_decode_max_dim(180) < 320);
+        }
+
+        #[test]
+        fn animated_frame_index_and_blur_downsample_policy() {
+            let delays = [100u32, 100, 100];
+            assert_eq!(animated_frame_index(delays, 300, 0.0), 0);
+            assert_eq!(animated_frame_index(delays, 300, 0.099), 0);
+            assert_eq!(animated_frame_index(delays, 300, 0.15), 1);
+            assert_eq!(animated_frame_index(delays, 300, 0.25), 2);
+            assert_eq!(animated_frame_index(delays, 300, 0.35), 0);
+            // 144 Hz frames within one 100 ms GIF frame map to the same index (blur cache reuse).
+            let idxs: std::collections::HashSet<usize> = (0..14)
+                .map(|i| animated_frame_index(delays, 300, 1.0 + i as f64 / 144.0 * 0.99))
+                .collect();
+            assert_eq!(idxs.len(), 1);
+
+            assert_eq!(blur_downsample_div(0.3), 1.0);
+            assert_eq!(blur_downsample_div(0.5), 2.0);
+            assert_eq!(blur_downsample_div(5.9), 2.0);
+            assert_eq!(blur_downsample_div(6.0), 4.0);
+            assert_eq!(blur_downsample_div(24.0), 4.0);
+        }
+
+        #[test]
+        fn static_svg_raster_cache_and_zero_flush_blur_enddraw_ok() {
+            use windows::Win32::Graphics::Direct2D::{
+                D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_MAP_OPTIONS_READ,
+                D2D1_STROKE_STYLE_PROPERTIES1,
+            };
+            use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_SDK_VERSION,
+            };
+            use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+            use windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory;
+            use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+            let dir = std::env::temp_dir().join(format!(
+                "amlight_custom_bg_d2d_{}_{}",
+                std::process::id(),
+                Instant::now().elapsed().as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let svg_file = dir.join("solid_red.svg");
+            std::fs::write(
+                &svg_file,
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 120"><rect width="160" height="120" fill="#ff2020"/></svg>"##,
+            )
+            .unwrap();
+            let path = svg_file.to_string_lossy().to_string();
+
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let d2d_factory: ID2D1Factory1 =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                        .expect("D2D1CreateFactory");
+                let mut d3d_dev: Option<ID3D11Device> = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_dev),
+                    None,
+                    None,
+                )
+                .expect("D3D11CreateDevice WARP");
+                let dxgi_dev: IDXGIDevice = d3d_dev.unwrap().cast().expect("IDXGIDevice");
+                let d2d_dev = d2d_factory.CreateDevice(&dxgi_dev).expect("CreateDevice");
+                let dc = d2d_dev
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                    .expect("CreateDeviceContext");
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                        .expect("WIC factory");
+                let solid_brush = dc
+                    .CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        None,
+                    )
+                    .expect("solid brush");
+                let round_stroke: ID2D1StrokeStyle = d2d_factory
+                    .CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1::default(), None)
+                    .expect("stroke style")
+                    .into();
+                let target_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let target = dc
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: 160,
+                            height: 120,
+                        },
+                        None,
+                        0,
+                        &target_props,
+                    )
+                    .expect("target bmp");
+                let readback_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let readback = dc
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: 160,
+                            height: 120,
+                        },
+                        None,
+                        0,
+                        &readback_props,
+                    )
+                    .expect("readback bmp");
+
+                let mut eng = CustomBgEngine::default();
+                let area = RectF::new(0.0, 0.0, 160.0, 120.0);
+
+                // 1. StaticSvg offscreen ID2D1Bitmap1 raster cache with an active clip pushed on `dc`
+                let cfg_crisp = CustomBgConfig {
+                    mode: CustomBgMode::CustomMedia,
+                    color_rgb: [0, 0, 0],
+                    media_path: path.clone(),
+                    dim: 0.0,
+                    blur_dip: 0.0,
+                };
+                for frame in 0..2 {
+                    dc.SetTarget(&target);
+                    dc.BeginDraw();
+                    dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }));
+                    let dirty_clip = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 160.0,
+                        bottom: 120.0,
+                    };
+                    dc.PushAxisAlignedClip(&dirty_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let drew = eng.draw_media(
+                        area,
+                        &cfg_crisp,
+                        frame as f64 * 0.016,
+                        false,
+                        1.0,
+                        &target,
+                        &wic,
+                        &d2d_factory,
+                        &dc,
+                        &solid_brush,
+                        &round_stroke,
+                    );
+                    dc.PopAxisAlignedClip();
+                    dc.EndDraw(None, None)
+                        .expect("EndDraw must succeed with StaticSvg raster cache + active clip");
+                    assert!(drew);
+                }
+                assert_eq!(eng.svg_raster_bakes, 1, "StaticSvg must hit raster cache on frame 2");
+                assert!(eng.svg_raster_bmp.is_some());
+                assert_eq!(eng.stat_calls, 1, "ensure_loaded must not re-stat on frame 2");
+
+                // Verify center pixel is bright red (BGRA: R at byte 2)
+                readback.CopyFromBitmap(None, &target, None).expect("CopyFromBitmap crisp");
+                let mapped = readback.Map(D2D1_MAP_OPTIONS_READ).expect("Map crisp");
+                let center = std::slice::from_raw_parts(
+                    mapped.bits.add(60 * mapped.pitch as usize + 80 * 4),
+                    4,
+                );
+                assert!(center[2] > 200 && center[0] < 60, "expected red pixel, got BGRA={center:?}");
+                readback.Unmap().expect("Unmap crisp");
+
+                // 2. Blurred media with zero dc.Flush() calls + 0.25x downsample at blur_dip=8.0
+                let cfg_blur = CustomBgConfig {
+                    mode: CustomBgMode::CustomMedia,
+                    color_rgb: [0, 0, 0],
+                    media_path: path.clone(),
+                    dim: 0.0,
+                    blur_dip: 8.0,
+                };
+                for frame in 0..2 {
+                    dc.SetTarget(&target);
+                    dc.BeginDraw();
+                    dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }));
+                    let drew = eng.draw_media(
+                        area,
+                        &cfg_blur,
+                        frame as f64 * 0.016,
+                        false,
+                        1.0,
+                        &target,
+                        &wic,
+                        &d2d_factory,
+                        &dc,
+                        &solid_brush,
+                        &round_stroke,
+                    );
+                    dc.EndDraw(None, None)
+                        .expect("EndDraw must succeed for zero-flush blurred CustomBg");
+                    assert!(drew);
+                }
+                assert_eq!(eng.blur_bakes, 1, "blurred static media must hit blur cache on frame 2");
+                assert_eq!((eng.blur_w, eng.blur_h), (40, 30), "blur_dip >= 6 must use 0.25x");
+
+                // Verify blurred center pixel is still bright red (not blanked by deferred SetInput)
+                readback.CopyFromBitmap(None, &target, None).expect("CopyFromBitmap blur");
+                let mapped = readback.Map(D2D1_MAP_OPTIONS_READ).expect("Map blur");
+                let center = std::slice::from_raw_parts(
+                    mapped.bits.add(60 * mapped.pitch as usize + 80 * 4),
+                    4,
+                );
+                assert!(center[2] > 180 && center[0] < 80, "expected blurred red pixel, got BGRA={center:?}");
+                readback.Unmap().expect("Unmap blur");
+
+                // 3. Changing blur_dip to 2.0 switches downsample to 0.5x and re-bakes cleanly
+                let cfg_blur2 = CustomBgConfig {
+                    blur_dip: 2.0,
+                    ..cfg_blur
+                };
+                dc.SetTarget(&target);
+                dc.BeginDraw();
+                let drew = eng.draw_media(
+                    area,
+                    &cfg_blur2,
+                    0.05,
+                    false,
+                    1.0,
+                    &target,
+                    &wic,
+                    &d2d_factory,
+                    &dc,
+                    &solid_brush,
+                    &round_stroke,
+                );
+                dc.EndDraw(None, None).expect("EndDraw after blur_dip change");
+                assert!(drew);
+                assert_eq!(eng.blur_bakes, 2);
+                assert_eq!((eng.blur_w, eng.blur_h), (80, 60), "blur_dip in [0.5, 6) must use 0.5x");
+
+                eng.release_all();
+                dc.SetTarget(None::<&ID2D1Image>);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

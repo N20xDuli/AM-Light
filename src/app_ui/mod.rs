@@ -85,6 +85,9 @@ pub use runtime_ctx::{
 };
 use runtime_ctx::sync_backend_runtime_globals;
 
+/// 3-tier visual rendering optimization profile persisted in `AppSettings::visual_render_tier`.
+pub use crate::d2d_renderer::VisualRenderTier;
+
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
     b.to_u8()
 }

@@ -1,5 +1,10 @@
 use super::*;
 
+/// Minimal Mode media row height (`draw_minimal_media_row`).
+const MINIMAL_ROW_H: f32 = 38.0;
+/// Minimal Mode media row vertical stride (row height + 2 DIP gap).
+const MINIMAL_ROW_STRIDE: f32 = MINIMAL_ROW_H + 2.0;
+
 impl AppUi {
     /// Draws ONLY the docked sidebar base backdrop surface (no right hairline yet) so it can sit
     /// cleanly at Z=0 beneath a full-window expanding/retracting album-color sheet.
@@ -171,6 +176,40 @@ impl AppUi {
     }
 
     #[inline]
+    /// Local Apple Music virtual playlists missing from `base` (mirrors the merge done by
+    /// `sidebar_playlists_with_virtual`). Lets per-frame sidebar drawing iterate
+    /// `base.iter().chain(extras.iter())` without deep-cloning every playlist card.
+    pub(in crate::app_ui) fn sidebar_virtual_playlist_extras(
+        &self,
+        base: &[MediaCardItem],
+    ) -> Vec<MediaCardItem> {
+        if !self.settings.playback_backend.is_apple_music() || self.am_virtual_playlists.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<MediaCardItem> = Vec::new();
+        for vp in &self.am_virtual_playlists {
+            if base.iter().any(|p| p.id == vp.id) || out.iter().any(|p| p.id == vp.id) {
+                continue;
+            }
+            let cnt = self.pending_sync_count_for_playlist(&vp.id);
+            out.push(MediaCardItem {
+                id: vp.id.clone(),
+                kind: "am-virtual-playlist".to_string(),
+                title: vp.name.clone(),
+                subtitle: if cnt > 0 {
+                    format!("虚拟歌单 · {cnt} 首")
+                } else {
+                    "本地虚拟歌单".to_string()
+                },
+                description: String::new(),
+                artwork_url: None,
+                badge: None,
+                track_input: None,
+            });
+        }
+        out
+    }
+
     pub(in crate::app_ui) fn maybe_record_live_playlist_ctx_anchor(&mut self, card_id: &str, dots_rect: RectF) {
         if card_id.is_empty() {
             return;
@@ -633,8 +672,11 @@ impl AppUi {
                 .hidden_sidebar_keys
                 .iter()
                 .any(|k| k == "pl_all");
-            let pls_all = self.sidebar_playlists_with_virtual();
-            let pls_count = pls_all.len();
+            // Zero-copy: borrow `sidebar_playlists` out for the row loop (restored right after)
+            // instead of deep-cloning every playlist card each frame.
+            let pls_own = std::mem::take(&mut self.sidebar_playlists);
+            let pls_extra = self.sidebar_virtual_playlist_extras(&pls_own);
+            let pls_count = pls_own.len() + pls_extra.len();
             let mut full_pl_h = (pls_count as f32) * 37.0;
             if !hidden_all {
                 full_pl_h += 37.0;
@@ -678,7 +720,7 @@ impl AppUi {
                     );
                 }
 
-                for pl in pls_all.iter() {
+                for pl in pls_own.iter().chain(pls_extra.iter()) {
                     let row = RectF::new(x0 + 10.0, inner_y, sb.w - 20.0, 36.0);
                     let is_sel = !self.sidebar_edit_mode
                         && matches!(
@@ -817,6 +859,7 @@ impl AppUi {
                     inner_y += 37.0;
                 }
             }
+            self.sidebar_playlists = pls_own;
             if pushed_sec && sec_clip.h > 0.5 {
                 r.pop_clip();
             }
@@ -1620,8 +1663,9 @@ impl AppUi {
             UiAction::ToggleMinimalSectionPlaylists,
         );
         if pl_t > 0.004 {
-            let pls_all = self.sidebar_playlists_with_virtual();
-            let pls_count = pls_all.len();
+            let pls_own = std::mem::take(&mut self.sidebar_playlists);
+            let pls_extra = self.sidebar_virtual_playlist_extras(&pls_own);
+            let pls_count = pls_own.len() + pls_extra.len();
             let full_h = if pls_count == 0 {
                 34.0
             } else {
@@ -1649,7 +1693,7 @@ impl AppUi {
                         false,
                     );
                 } else {
-                    for pl in pls_all.iter() {
+                    for pl in pls_own.iter().chain(pls_extra.iter()) {
                         let row = RectF::new(10.0, iy, clip.w - 20.0, 32.0);
                         if row.bottom() >= active_clip.y && row.y <= active_clip.bottom() {
                             let hov = active_clip.h > 1.0
@@ -1732,6 +1776,7 @@ impl AppUi {
                     }
                 }
             }
+            self.sidebar_playlists = pls_own;
             if pushed && sec_clip.h > 0.5 {
                 r.pop_clip();
             }
@@ -1755,7 +1800,7 @@ impl AppUi {
         show_chevron: bool,
         action: UiAction,
     ) -> f32 {
-        let row_h = 38.0f32;
+        let row_h = MINIMAL_ROW_H;
         let row = RectF::new(8.0, y, clip.w - 16.0, row_h);
         if row.bottom() >= clip.y && row.y <= clip.bottom() {
             let hov = clip.contains(self.mouse_pos.0, self.mouse_pos.1)
@@ -1849,7 +1894,7 @@ impl AppUi {
         &mut self,
         r: &mut D2DRenderer,
         clip: RectF,
-        shelves: Vec<EditorialShelf>,
+        shelves: &[EditorialShelf],
         fallback_cards: &[MediaCardItem],
         is_loading: bool,
     ) -> f32 {
@@ -1879,6 +1924,11 @@ impl AppUi {
                 y += 24.0;
             }
             for (i_idx, item) in shelf.items.iter().enumerate() {
+                // Off-screen rows: advance layout only (no key/action string allocations).
+                if y + MINIMAL_ROW_H < clip.y || y > clip.bottom() {
+                    y += MINIMAL_ROW_STRIDE;
+                    continue;
+                }
                 let is_direct = matches!(
                     item.kind.as_str(),
                     "songs" | "song" | "stations" | "station" | "ne-song" | "qq-song"
@@ -1921,6 +1971,10 @@ impl AppUi {
         if !drew_any && !fallback_cards.is_empty() {
             drew_any = true;
             for (idx, c) in fallback_cards.iter().enumerate() {
+                if y + MINIMAL_ROW_H < clip.y || y > clip.bottom() {
+                    y += MINIMAL_ROW_STRIDE;
+                    continue;
+                }
                 let is_direct = matches!(
                     c.kind.as_str(),
                     "songs" | "song" | "stations" | "station" | "ne-song" | "qq-song"
@@ -1980,27 +2034,37 @@ impl AppUi {
     ) -> f32 {
         match route {
             PageRoute::Home => {
-                let shelves = self.home_shelves.clone();
-                let fb = self.home_playlists.clone();
+                let shelves = std::mem::take(&mut self.home_shelves);
+                let fb = std::mem::take(&mut self.home_playlists);
                 let loading = self.home_in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0;
-                self.draw_minimal_editorial_list(r, clip, shelves, &fb, loading)
+                let h = self.draw_minimal_editorial_list(r, clip, &shelves, &fb, loading);
+                self.home_shelves = shelves;
+                self.home_playlists = fb;
+                h
             }
             PageRoute::Browse => {
-                let shelves = self.browse_shelves.clone();
-                let fb = self.home_albums.clone();
+                let shelves = std::mem::take(&mut self.browse_shelves);
+                let fb = std::mem::take(&mut self.home_albums);
                 let loading = self.browse_in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0;
-                self.draw_minimal_editorial_list(r, clip, shelves, &fb, loading)
+                let h = self.draw_minimal_editorial_list(r, clip, &shelves, &fb, loading);
+                self.browse_shelves = shelves;
+                self.home_albums = fb;
+                h
             }
             PageRoute::Radio => {
-                let shelves = self.radio_shelves.clone();
-                let fb = self.radio_cards.clone();
+                let shelves = std::mem::take(&mut self.radio_shelves);
+                let fb = std::mem::take(&mut self.radio_cards);
                 let loading = self.radio_in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0;
-                self.draw_minimal_editorial_list(r, clip, shelves, &fb, loading)
+                let h = self.draw_minimal_editorial_list(r, clip, &shelves, &fb, loading);
+                self.radio_shelves = shelves;
+                self.radio_cards = fb;
+                h
             }
             PageRoute::ContainerDetail { .. } => {
                 let origin_y = clip.y + 6.0;
                 let mut y = origin_y - self.minimal_scroll_y;
-                let Some(detail) = self.detail_data.clone() else {
+                // Zero-copy: move the detail out for this frame and restore it below.
+                let Some(detail) = self.detail_data.take() else {
                     r.draw_text(
                         if self.detail_loading { "加载中…" } else { "暂无内容" },
                         RectF::new(14.0, clip.y + 24.0, clip.w - 28.0, 26.0),
@@ -2122,14 +2186,14 @@ impl AppUi {
                     );
                 }
                 y += (total as f32) * row_stride;
+                self.detail_data = Some(detail);
                 (y + self.minimal_scroll_y) - origin_y + 12.0
             }
             PageRoute::LibSongs => {
                 let origin_y = clip.y + 6.0;
                 let y0 = origin_y - self.minimal_scroll_y;
-                let songs = self.lib_songs.clone();
                 let row_stride = 40.0f32;
-                let total = songs.len();
+                let total = self.lib_songs.len();
                 if total == 0 {
                     let loading = self
                         .lib_in_flight
@@ -2151,6 +2215,7 @@ impl AppUi {
                 let last_vis =
                     ((((clip.bottom() - y0) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
                 let cur_title = self.smtc.title.clone();
+                let songs = std::mem::take(&mut self.lib_songs);
                 for idx in first_vis..last_vis {
                     let tr = &songs[idx];
                     let ry = y0 + (idx as f32) * row_stride;
@@ -2172,14 +2237,14 @@ impl AppUi {
                         },
                     );
                 }
+                self.lib_songs = songs;
                 (total as f32) * row_stride + 12.0
             }
             PageRoute::LibDownloads => {
                 let origin_y = clip.y + 6.0;
                 let y0 = origin_y - self.minimal_scroll_y;
-                let items = self.downloads_info.items.clone();
                 let row_stride = 40.0f32;
-                let total = items.len();
+                let total = self.downloads_info.items.len();
                 if total == 0 {
                     r.draw_text(
                         "暂无内容",
@@ -2196,6 +2261,7 @@ impl AppUi {
                 let first_vis = (((clip.y - y0) / row_stride).floor().max(0.0) as usize).min(total);
                 let last_vis =
                     ((((clip.bottom() - y0) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
+                let items = std::mem::take(&mut self.downloads_info.items);
                 for idx in first_vis..last_vis {
                     let dl = &items[idx];
                     let ry = y0 + (idx as f32) * row_stride;
@@ -2213,12 +2279,13 @@ impl AppUi {
                         UiAction::RevealDownload(dl.path.clone()),
                     );
                 }
+                self.downloads_info.items = items;
                 (total as f32) * row_stride + 12.0
             }
             PageRoute::LocalMusic => {
                 let origin_y = clip.y + 6.0;
                 let y0 = origin_y - self.minimal_scroll_y;
-                let songs = self.filtered_local_songs();
+                let songs = self.filtered_local_songs_arc();
                 let row_stride = 40.0f32;
                 let total = songs.len();
                 if total == 0 {
@@ -2275,7 +2342,7 @@ impl AppUi {
                     PageRoute::LibPlaylists => "playlists",
                     _ => "recent",
                 };
-                let cards = self.lib_cards.get(key).cloned().unwrap_or_default();
+                let cards_total = self.lib_cards.get(key).map_or(0, |v| v.len());
                 let loading = self
                     .lib_in_flight
                     .get(key)
@@ -2283,7 +2350,7 @@ impl AppUi {
                 let origin_y = clip.y + 6.0;
                 let y0 = origin_y - self.minimal_scroll_y;
                 let row_stride = 40.0f32;
-                let total = cards.len();
+                let total = cards_total;
                 if total == 0 {
                     r.draw_text(
                         if loading { "加载中…" } else { "暂无内容" },
@@ -2300,8 +2367,15 @@ impl AppUi {
                 let first_vis = (((clip.y - y0) / row_stride).floor().max(0.0) as usize).min(total);
                 let last_vis =
                     ((((clip.bottom() - y0) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
-                for idx in first_vis..last_vis {
-                    let c = &cards[idx];
+                // Clone only the ~10 visible cards (not the whole library list) per frame.
+                let vis_cards: Vec<MediaCardItem> = self
+                    .lib_cards
+                    .get(key)
+                    .and_then(|v| v.get(first_vis..last_vis.min(v.len())))
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                for (vi, c) in vis_cards.iter().enumerate() {
+                    let idx = first_vis + vi;
                     let ry = y0 + (idx as f32) * row_stride;
                     let is_direct = c.track_input.is_some()
                         || matches!(c.kind.as_str(), "songs" | "song" | "stations" | "station");
@@ -3245,5 +3319,66 @@ impl AppUi {
                 action: act,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod sidebar_zero_copy_tests {
+    use super::*;
+
+    fn mk_pl(id: &str, title: &str) -> MediaCardItem {
+        MediaCardItem {
+            id: id.to_string(),
+            kind: "library-playlists".to_string(),
+            title: title.to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }
+    }
+
+    #[test]
+    fn sidebar_virtual_playlist_extras_matches_merged_list_and_deduplicates() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.sidebar_playlists = vec![mk_pl("p.1", "Cloud One"), mk_pl("p.2", "Cloud Two")];
+
+        // No virtual playlists -> empty extras (zero allocations for sidebar playlists)
+        assert!(ui.sidebar_virtual_playlist_extras(&ui.sidebar_playlists).is_empty());
+
+        ui.am_virtual_playlists = vec![
+            am_import::VirtualPlaylist {
+                id: "p.2".to_string(), // duplicates existing sidebar playlist
+                name: "Cloud Two Dup".to_string(),
+                created_at_ms: 1,
+            },
+            am_import::VirtualPlaylist {
+                id: "am-vp-99".to_string(),
+                name: "Local Virtual".to_string(),
+                created_at_ms: 2,
+            },
+        ];
+
+        let extras = ui.sidebar_virtual_playlist_extras(&ui.sidebar_playlists);
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].id, "am-vp-99");
+        assert_eq!(extras[0].kind, "am-virtual-playlist");
+
+        // Combined stream matches `sidebar_playlists_with_virtual()` exactly.
+        let full = ui.sidebar_playlists_with_virtual();
+        let combined_ids: Vec<&str> = ui
+            .sidebar_playlists
+            .iter()
+            .chain(extras.iter())
+            .map(|p| p.id.as_str())
+            .collect();
+        let full_ids: Vec<&str> = full.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(combined_ids, full_ids);
+
+        // Non-Apple Music backend returns no virtual extras.
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        assert!(ui.sidebar_virtual_playlist_extras(&ui.sidebar_playlists).is_empty());
     }
 }
