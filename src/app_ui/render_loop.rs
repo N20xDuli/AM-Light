@@ -1746,26 +1746,35 @@ impl AppUi {
         if settings_dock_visible {
             let dock_a = self.settings_nav.dock_alpha_spring.value.clamp(0.0, 1.0);
             if dock_a > 0.01 {
-                let top_a = if custom_bg_active_now {
-                    0.66 * dock_a
+                let (top_a, mid_a) = if custom_bg_active_now {
+                    (0.78 * dock_a, 0.64 * dock_a)
                 } else {
-                    0.92 * dock_a
+                    (0.98 * dock_a, 0.90 * dock_a)
                 };
-                let feather = RectF::new(content_area.x, 0.0, content_area.w, 108.0);
+                let upper = RectF::new(content_area.x, 0.0, content_area.w, 56.0);
                 r.fill_linear_gradient_rect(
-                    feather,
+                    upper,
                     0.0,
-                    feather.x,
+                    upper.x,
                     0.0,
-                    feather.x,
-                    feather.h,
+                    upper.x,
+                    upper.bottom(),
                     Color::rgba(8, 8, 10, top_a),
+                    Color::rgba(8, 8, 10, mid_a),
+                );
+                let lower = RectF::new(content_area.x, 56.0, content_area.w, 56.0);
+                r.fill_linear_gradient_rect(
+                    lower,
+                    0.0,
+                    lower.x,
+                    lower.y,
+                    lower.x,
+                    lower.bottom(),
+                    Color::rgba(8, 8, 10, mid_a),
                     Color::rgba(8, 8, 10, 0.0),
                 );
             }
         }
-        // Single per-frame GPU backdrop snapshot shared by floating top-bar buttons + Settings Dock + MiniPlayer
-        // across ALL main pages including Settings (refracting scrolling Settings cards & custom background in real time!).
         let glass_off_now = self.glass_off();
         if !glass_off_now {
             let has_hero_launch = self.cover_launch_anim.is_some()

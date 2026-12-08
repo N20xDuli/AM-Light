@@ -104,7 +104,7 @@ impl AppUi {
             }
         }
         let pad_x = 32.0;
-        let start_y = 62.0 - self.scroll_y + trans_dy;
+        let start_y = MAIN_CONTENT_TOP_Y - self.scroll_y + trans_dy;
         let inner_w = (area.w - pad_x * 2.0).max(200.0);
         let x0 = area.x + pad_x;
 

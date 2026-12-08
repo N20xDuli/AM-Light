@@ -4344,7 +4344,6 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
     ui.route = PageRoute::Settings;
     ui.route_trans = 1.0;
 
-    // 1. Stage 1 Overview (1280x820)
     for _ in 0..3 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
@@ -4372,7 +4371,6 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
             .expect("save 01_overview_1280x820.png");
     }
 
-    // 2. Mid-flight Morph (Overview -> Docked via clicking Lyrics Bento card)
     ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Lyrics));
     for _ in 0..5 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
@@ -4389,7 +4387,6 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
             .expect("save 02_midflight_1280x820.png");
     }
 
-    // 3. Stage 2 Docked Settled (1280x820)
     for _ in 0..90 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
@@ -4416,7 +4413,6 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
             .expect("save 03_docked_1280x820.png");
     }
 
-    // 4. Compact Docked (960x760)
     renderer.resize(960, 760, 1.0);
     ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
     for _ in 0..60 {
@@ -4435,7 +4431,6 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
             .expect("save 04_compact_docked_960x760.png");
     }
 
-    // 5. Reverse Bloom back to Overview (1280x820)
     renderer.resize(1280, 820, 1.0);
     ui.step_and_render_ex(&mut renderer, 0.016, false);
     ui.execute_action(UiAction::SettingsExpandOverview);

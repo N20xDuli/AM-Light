@@ -189,6 +189,7 @@ pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
 ];
 
 pub const TOP_BAR_GUARD_H: f32 = 58.0;
+pub const MAIN_CONTENT_TOP_Y: f32 = 62.0;
 pub const AM_LIBRARY_ARTISTS_PATH: &str =
     "v1/me/library/artists?limit=100&include=catalog&l=zh-Hans-CN";
 

@@ -1,38 +1,21 @@
-use super::settings_model::TOP_BAR_GUARD_H;
+use super::settings_model::{MAIN_CONTENT_TOP_Y, TOP_BAR_GUARD_H};
 use crate::d2d_renderer::SfIcon;
 use crate::lyrics;
 use crate::theme::RectF;
 
-/// Corner radius of Stage 1 Overview Bento cards (DIP).
 pub const HERO_CARD_RADIUS: f32 = 14.0;
-/// Corner radius of Stage 2 Docked pill buttons (DIP).
 pub const DOCK_PILL_RADIUS: f32 = 15.0;
-/// Corner radius of Stage 2 Docked Liquid Glass capsule shell (DIP).
 pub const DOCK_BAR_RADIUS: f32 = 19.0;
-/// Screen Y of Stage 2 Docked capsule (10px below floating top chrome `y = 14..48`).
-pub const DOCK_BAR_Y: f32 = 58.0;
-/// Height of Stage 2 Docked capsule (`y = 58..96`).
+pub const DOCK_BAR_Y: f32 = TOP_BAR_GUARD_H;
 pub const DOCK_BAR_H: f32 = 38.0;
-/// Top hit-test / hover guard height while Docked (`2px` below capsule bottom `96.0`).
-pub const TOP_GUARD_DOCKED_H: f32 = 98.0;
-/// Content-layer Y origin in `draw_main_content_layer` (`start_y` at `scroll_y = 0`).
-pub const SETTINGS_CONTENT_START_Y: f32 = 62.0;
-/// Vertical spacer above Section 1 in Docked mode (`62 + 46 = 108`, 12px below capsule bottom `96`).
-/// Matches the `46px` Overview title block height so `Overview - Docked == hero_h + HERO_BOTTOM_GAP`.
-pub const DOCKED_CONTENT_TOP_SPACER: f32 = 46.0;
-/// Vertical gap between Stage 1 Bento Grid and Section 1 (DIP).
+pub const TOP_GUARD_DOCKED_H: f32 = DOCK_BAR_Y + DOCK_BAR_H + 2.0;
+pub const SETTINGS_HEADER_SPACER_H: f32 = 46.0;
 pub const HERO_BOTTOM_GAP: f32 = 16.0;
-/// Downward scroll threshold (DIP) that auto-docks Overview into Stage 2.
 pub const DOCK_SCROLL_THRESHOLD_Y: f32 = 52.0;
-/// Minimum seconds spent Docked before an upward wheel at `scroll_y == 0` blooms back to Overview.
 pub const WHEEL_BLOOM_COOLDOWN_SEC: f32 = 0.42;
-/// Upward wheel pixel accumulation required at `scroll_y == 0` to bloom back to Overview.
 pub const WHEEL_BLOOM_THRESHOLD_PX: f32 = 45.0;
-/// Per-card spring stagger delay (seconds) during Overview <-> Docked flight.
 pub const STAGGER_PER_CARD_SEC: f32 = 0.014;
-/// Width breakpoint below which Overview switches from 3+4 Bento to 2x4 Compact grid.
 pub const HERO_COMPACT_BREAKPOINT_W: f32 = 520.0;
-/// Dock bar width breakpoint below which inactive pills drop icons so all 7 labels fit cleanly.
 pub const DOCK_COMPACT_PILLS_BREAKPOINT_W: f32 = 560.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,6 +73,34 @@ impl SettingsSectionId {
             Self::About => SfIcon::Gear,
         }
     }
+
+    #[inline]
+    pub const fn dock_pill_weight(self) -> f32 {
+        match self {
+            Self::Sources => 1.02,
+            Self::Audio => 0.90,
+            Self::Appearance => 1.12,
+            Self::Performance => 1.14,
+            Self::Lyrics => 0.94,
+            Self::Visualizer => 1.06,
+            Self::About => 0.82,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DockBarLayout {
+    pub bar_rect: RectF,
+    pub overview_btn_rect: RectF,
+    pub pill_rects: [RectF; SettingsSectionId::COUNT],
+    pub compact_pills: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FlightCardSample {
+    pub rect: RectF,
+    pub radius: f32,
+    pub progress: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,10 +211,6 @@ impl SettingsNavState {
         }
     }
 
-    /// Computes deterministic Stage 1 Overview Bento card rectangles and total grid height.
-    /// - Regular (`cw >= 520.0`): Row 1 = 3 cards (`Sources`, `Audio`, `Appearance`),
-    ///   Row 2 = 4 cards (`Performance`, `Lyrics`, `Visualizer`, `About`), `card_h = 60.0`, `gap = 8.0`, total `128.0`.
-    /// - Compact (`cw < 520.0`): 2 columns x 4 rows (row 4 spans full `cw`), `card_h = 54.0`, `gap = 8.0`, total `240.0`.
     pub fn compute_hero_layout(
         cx: f32,
         top_y: f32,
@@ -216,14 +223,12 @@ impl SettingsNavState {
 
         if width >= HERO_COMPACT_BREAKPOINT_W {
             let card_h = 60.0f32;
-            // Row 1: 3 equal cards
             let w1 = ((width - gap * 2.0) / 3.0).max(40.0);
             for i in 0..3 {
                 let x = cx + (i as f32) * (w1 + gap);
                 let w = if i == 2 { (right - x).max(1.0) } else { w1 };
                 rects[i] = RectF::new(x, top_y, w, card_h);
             }
-            // Row 2: 4 equal cards
             let y2 = top_y + card_h + gap;
             let w2 = ((width - gap * 3.0) / 4.0).max(40.0);
             for j in 0..4 {
@@ -249,11 +254,7 @@ impl SettingsNavState {
         }
     }
 
-    /// Computes deterministic Stage 2 Docked horizontal capsule layout:
-    /// `(bar_rect, overview_btn_rect, pill_rects, compact_pills)`.
-    pub fn compute_dock_layout(
-        content_area: RectF,
-    ) -> (RectF, RectF, [RectF; SettingsSectionId::COUNT], bool) {
+    pub fn compute_dock_layout(content_area: RectF) -> DockBarLayout {
         let safe_area_w = content_area.w.max(200.0);
         let min_bar_w = 260.0f32.min(safe_area_w);
         let bar_w = (safe_area_w - 28.0).clamp(min_bar_w, 700.0).min(safe_area_w);
@@ -271,37 +272,51 @@ impl SettingsNavState {
         let pill_gap = if compact_pills { 2.0f32 } else { 4.0f32 };
         let usable_w = (pills_right - pills_x0 - pill_gap * 6.0).max(70.0);
 
-        // Mild proportional weights (sum = 7.0) so longer English/CJK labels like "Appearance"
-        // and "Performance" get comfortable breathing room while keeping rhythm uniform.
-        const WEIGHTS: [f32; SettingsSectionId::COUNT] = [1.02, 0.90, 1.12, 1.14, 0.94, 1.06, 0.82];
-        const WEIGHT_SUM: f32 = 7.0;
+        let weight_sum: f32 = SettingsSectionId::ALL
+            .iter()
+            .map(|s| s.dock_pill_weight())
+            .sum();
 
         let mut pill_rects = [RectF::default(); SettingsSectionId::COUNT];
         let mut cursor_x = pills_x0;
-        for i in 0..SettingsSectionId::COUNT {
+        for (i, &sec) in SettingsSectionId::ALL.iter().enumerate() {
             let w = if i == SettingsSectionId::COUNT - 1 {
                 (pills_right - cursor_x).max(10.0)
             } else {
-                usable_w * (WEIGHTS[i] / WEIGHT_SUM)
+                usable_w * (sec.dock_pill_weight() / weight_sum)
             };
             pill_rects[i] = RectF::new(cursor_x, item_y, w, item_h);
             cursor_x += w + pill_gap;
         }
 
-        (bar_rect, overview_btn_rect, pill_rects, compact_pills)
+        DockBarLayout {
+            bar_rect,
+            overview_btn_rect,
+            pill_rects,
+            compact_pills,
+        }
     }
 
     pub fn sync_dock_layout(&mut self, content_area: RectF) {
-        let (bar, btn, pills, compact) = Self::compute_dock_layout(content_area);
-        self.dock_bar_rect = bar;
-        self.overview_btn_rect = btn;
-        self.dock_pill_rects = pills;
-        self.compact_pills = compact;
+        let layout = Self::compute_dock_layout(content_area);
+        self.dock_bar_rect = layout.bar_rect;
+        self.overview_btn_rect = layout.overview_btn_rect;
+        self.dock_pill_rects = layout.pill_rects;
+        self.compact_pills = layout.compact_pills;
     }
 
     pub fn sync_hero_layout(&mut self, rects: [RectF; SettingsSectionId::COUNT], hero_h: f32) {
         self.hero_rects = rects;
         self.hero_height = hero_h.max(54.0);
+    }
+
+    pub fn sync_resting_hero_layout(&mut self, cx: f32, cw: f32) {
+        let (rects, hero_h) = Self::compute_hero_layout(
+            cx,
+            MAIN_CONTENT_TOP_Y + SETTINGS_HEADER_SPACER_H,
+            cw,
+        );
+        self.sync_hero_layout(rects, hero_h);
     }
 
     #[inline]
@@ -327,15 +342,17 @@ impl SettingsNavState {
         }
     }
 
-    /// Samples live `(rect, radius, clamped_progress_t)` for all 7 morph surfaces during flight
-    /// (used both for rendering and for zero-teleport mid-flight reversal).
     pub fn sample_flight_rects(
         &self,
         target_rects: &[RectF; SettingsSectionId::COUNT],
         target_radius: f32,
-    ) -> [(RectF, f32, f32); SettingsSectionId::COUNT] {
+    ) -> [FlightCardSample; SettingsSectionId::COUNT] {
         let Some(ref fl) = self.flight else {
-            return std::array::from_fn(|i| (target_rects[i], target_radius, 1.0));
+            return std::array::from_fn(|i| FlightCardSample {
+                rect: target_rects[i],
+                radius: target_radius,
+                progress: 1.0,
+            });
         };
         let arc_amp = match fl.to_mode {
             SettingsDockMode::Docked => -10.0f32,
@@ -351,8 +368,12 @@ impl SettingsNavState {
             let y = from.y + (to.y - from.y) * raw_t + arc_dy;
             let w = (from.w + (to.w - from.w) * raw_t).max(1.0);
             let h = (from.h + (to.h - from.h) * raw_t).max(1.0);
-            let rad = (fl.from_radii[i] + (target_radius - fl.from_radii[i]) * t_norm).max(0.0);
-            (RectF::new(x, y, w, h), rad, t_norm)
+            let radius = (fl.from_radii[i] + (target_radius - fl.from_radii[i]) * t_norm).max(0.0);
+            FlightCardSample {
+                rect: RectF::new(x, y, w, h),
+                radius,
+                progress: t_norm,
+            }
         })
     }
 
@@ -389,8 +410,8 @@ impl SettingsNavState {
         if self.flight.is_some() {
             let (prev_targets, prev_rad) = self.flight_target_rects_and_radius();
             let samples = self.sample_flight_rects(prev_targets, prev_rad);
-            let rects = std::array::from_fn(|i| samples[i].0);
-            let radii = std::array::from_fn(|i| samples[i].1);
+            let rects = std::array::from_fn(|i| samples[i].rect);
+            let radii = std::array::from_fn(|i| samples[i].radius);
             if rects[0].w > 1.0 && rects[0].h > 1.0 {
                 return Some((rects, radii));
             }
@@ -435,8 +456,6 @@ impl SettingsNavState {
         self.flight = origins.map(|(rects, radii)| SettingsMorphFlight::new(to_mode, rects, radii));
     }
 
-    /// Auto-docks from `Overview` into `Docked` when scrolling down past `DOCK_SCROLL_THRESHOLD_Y`,
-    /// absorbing the collapsed Bento height in `content_settle_spring` so Section 1 has 0px jump.
     pub fn dock_from_scroll(
         &mut self,
         scroll_y: &mut f32,
@@ -450,13 +469,13 @@ impl SettingsNavState {
             return false;
         }
         let removed_h = self.hero_height + HERO_BOTTOM_GAP;
-        let old_sec1_y = SETTINGS_CONTENT_START_Y - *scroll_y
-            + DOCKED_CONTENT_TOP_SPACER
+        let old_sec1_y = MAIN_CONTENT_TOP_Y - *scroll_y
+            + SETTINGS_HEADER_SPACER_H
             + removed_h
             + self.content_settle_spring.value;
         *scroll_y = (*scroll_y - removed_h).max(0.0);
         *scroll_target_y = (*scroll_target_y - removed_h).max(0.0);
-        let new_base_sec1_y = SETTINGS_CONTENT_START_Y - *scroll_y + DOCKED_CONTENT_TOP_SPACER;
+        let new_base_sec1_y = MAIN_CONTENT_TOP_Y - *scroll_y + SETTINGS_HEADER_SPACER_H;
         let needed_settle = old_sec1_y - new_base_sec1_y;
 
         self.begin_mode_transition(SettingsDockMode::Docked, reduce_motion);
@@ -471,7 +490,6 @@ impl SettingsNavState {
         true
     }
 
-    /// Immediately docks without morph flight for deep-link scroll hooks (e.g. diagnostics / NAS).
     pub fn dock_instant(&mut self, section: SettingsSectionId) {
         self.mode = SettingsDockMode::Docked;
         self.active_section = section;
@@ -484,8 +502,6 @@ impl SettingsNavState {
         self.suppress_spy_until_scroll_settled = true;
     }
 
-    /// Jumps to a section from either a Stage 1 Bento card (docking with morph flight)
-    /// or a Stage 2 Docked pill (smooth-scrolling directly).
     pub fn jump_to_section(
         &mut self,
         section: SettingsSectionId,
@@ -500,12 +516,12 @@ impl SettingsNavState {
 
         if self.mode == SettingsDockMode::Overview {
             let removed_h = self.hero_height + HERO_BOTTOM_GAP;
-            let old_sec1_y = SETTINGS_CONTENT_START_Y - *scroll_y
-                + DOCKED_CONTENT_TOP_SPACER
+            let old_sec1_y = MAIN_CONTENT_TOP_Y - *scroll_y
+                + SETTINGS_HEADER_SPACER_H
                 + removed_h
                 + self.content_settle_spring.value;
             *scroll_y = (*scroll_y - removed_h).max(0.0);
-            let new_base_sec1_y = SETTINGS_CONTENT_START_Y - *scroll_y + DOCKED_CONTENT_TOP_SPACER;
+            let new_base_sec1_y = MAIN_CONTENT_TOP_Y - *scroll_y + SETTINGS_HEADER_SPACER_H;
             let needed_settle = old_sec1_y - new_base_sec1_y;
 
             self.begin_mode_transition(SettingsDockMode::Docked, reduce_motion);
@@ -531,7 +547,6 @@ impl SettingsNavState {
         self.last_spy_scroll_y = *scroll_y;
     }
 
-    /// Resolves any queued section jump once `draw_settings_page` has populated `section_offsets_y`.
     pub fn resolve_pending_jump(
         &mut self,
         scroll_y: &mut f32,
@@ -553,7 +568,6 @@ impl SettingsNavState {
         }
     }
 
-    /// Blooms from `Docked` back into `Overview` (via `[⊞]`, `Esc`, or upward wheel at top).
     pub fn expand_overview(
         &mut self,
         scroll_y: &mut f32,
@@ -565,13 +579,13 @@ impl SettingsNavState {
             return false;
         }
         let removed_h = self.hero_height + HERO_BOTTOM_GAP;
-        let old_sec1_y = SETTINGS_CONTENT_START_Y - *scroll_y
-            + DOCKED_CONTENT_TOP_SPACER
+        let old_sec1_y = MAIN_CONTENT_TOP_Y - *scroll_y
+            + SETTINGS_HEADER_SPACER_H
             + self.content_settle_spring.value;
         *scroll_y = 0.0;
         *scroll_target_y = 0.0;
         *scroll_vel_y = 0.0;
-        let new_base_sec1_y = SETTINGS_CONTENT_START_Y + DOCKED_CONTENT_TOP_SPACER + removed_h;
+        let new_base_sec1_y = MAIN_CONTENT_TOP_Y + SETTINGS_HEADER_SPACER_H + removed_h;
         let needed_settle = (old_sec1_y - new_base_sec1_y).clamp(-removed_h, 0.0);
 
         self.begin_mode_transition(SettingsDockMode::Overview, reduce_motion);
@@ -588,8 +602,6 @@ impl SettingsNavState {
         true
     }
 
-    /// Handles upward mouse wheel (`px > 0.0`) while `Docked` at the very top of Settings.
-    /// Returns `true` if the threshold was crossed and Overview bloomed.
     pub fn on_upward_wheel_at_top(
         &mut self,
         px: f32,
@@ -616,7 +628,6 @@ impl SettingsNavState {
         false
     }
 
-    /// Advances springs, morph flight, cooldown timers, and Scroll-Spy each frame on Settings.
     pub fn step(
         &mut self,
         dt_sec: f32,
@@ -679,7 +690,6 @@ impl SettingsNavState {
         }
     }
 
-    /// Computes which section corresponds to the current scroll offset in Docked mode.
     pub fn section_for_scroll(&self, scroll_y: f32, max_scroll_y: f32) -> SettingsSectionId {
         if max_scroll_y > 16.0 && scroll_y >= max_scroll_y - 4.0 {
             return SettingsSectionId::About;
@@ -693,7 +703,6 @@ impl SettingsNavState {
         SettingsSectionId::Sources
     }
 
-    /// Cleans up transient flight & wheel accumulation when navigating away from Settings.
     pub fn on_leave_settings(&mut self) {
         self.flight = None;
         self.up_wheel_accum = 0.0;
@@ -718,7 +727,7 @@ mod tests {
         let cx = content_area.x + 32.0 + ((inner_w - cw) * 0.5).max(0.0);
         let (hero_rects, hero_h) = SettingsNavState::compute_hero_layout(
             cx,
-            SETTINGS_CONTENT_START_Y + DOCKED_CONTENT_TOP_SPACER,
+            MAIN_CONTENT_TOP_Y + SETTINGS_HEADER_SPACER_H,
             cw,
         );
         nav.sync_hero_layout(hero_rects, hero_h);
@@ -756,7 +765,13 @@ mod tests {
                 }
             }
 
-            let (bar, btn, pills, compact) = SettingsNavState::compute_dock_layout(content_area);
+            let dock = SettingsNavState::compute_dock_layout(content_area);
+            let (bar, btn, pills, compact) = (
+                dock.bar_rect,
+                dock.overview_btn_rect,
+                dock.pill_rects,
+                dock.compact_pills,
+            );
             assert_eq!(compact, bar.w < DOCK_COMPACT_PILLS_BREAKPOINT_W);
             assert!(bar.x >= content_area.x - 0.01);
             assert!(bar.right() <= content_area.right() + 0.01);
@@ -784,8 +799,8 @@ mod tests {
         let mut scroll_y = 60.0f32;
         let mut scroll_target_y = 110.0f32;
         let removed_h = nav.hero_height + HERO_BOTTOM_GAP;
-        let sec1_before = SETTINGS_CONTENT_START_Y - scroll_y
-            + DOCKED_CONTENT_TOP_SPACER
+        let sec1_before = MAIN_CONTENT_TOP_Y - scroll_y
+            + SETTINGS_HEADER_SPACER_H
             + removed_h
             + nav.content_settle_spring.value;
 
@@ -793,15 +808,14 @@ mod tests {
         assert_eq!(nav.mode, SettingsDockMode::Docked);
         assert!(nav.flight.is_some());
 
-        let sec1_after = SETTINGS_CONTENT_START_Y - scroll_y
-            + DOCKED_CONTENT_TOP_SPACER
+        let sec1_after = MAIN_CONTENT_TOP_Y - scroll_y
+            + SETTINGS_HEADER_SPACER_H
             + nav.content_settle_spring.value;
         assert!(
             (sec1_after - sec1_before).abs() < 0.01,
             "Section 1 jumped from {sec1_before} to {sec1_after}"
         );
 
-        // Step until settled
         for _ in 0..120 {
             nav.step(0.016, false, scroll_y, scroll_target_y, 0.0, 3500.0);
         }
@@ -832,19 +846,16 @@ mod tests {
         assert!((scroll_target_y - 2310.0).abs() < 0.01);
         assert!(nav.flight.is_some());
 
-        // While scrolling toward Lyrics, scroll-spy must NOT clobber active_section back to Sources
         scroll_y = 400.0;
         nav.step(0.016, false, scroll_y, scroll_target_y, 1200.0, 3500.0);
         assert_eq!(nav.active_section, SettingsSectionId::Lyrics);
         assert!(nav.suppress_spy_until_scroll_settled);
 
-        // Once settled at Lyrics, suppression clears cleanly
         scroll_y = scroll_target_y;
         nav.step(0.016, false, scroll_y, scroll_target_y, 0.0, 3500.0);
         assert!(!nav.suppress_spy_until_scroll_settled);
         assert_eq!(nav.active_section, SettingsSectionId::Lyrics);
 
-        // Subsequent manual scroll updates active_section via scroll-spy
         scroll_y = 900.0;
         scroll_target_y = 900.0;
         nav.step(0.016, false, scroll_y, scroll_target_y, -200.0, 3500.0);
@@ -865,7 +876,6 @@ mod tests {
             &mut scroll_vel_y,
             false,
         );
-        // Advance 6 frames into Overview -> Docked flight
         for _ in 0..6 {
             nav.step(0.016, false, scroll_y, scroll_target_y, 0.0, 3500.0);
         }
@@ -873,7 +883,6 @@ mod tests {
         let (prev_targets, prev_rad) = nav.flight_target_rects_and_radius();
         let before_rev = nav.sample_flight_rects(prev_targets, prev_rad);
 
-        // Reverse mid-flight back to Overview
         assert!(nav.expand_overview(&mut scroll_y, &mut scroll_target_y, &mut scroll_vel_y, false));
         assert_eq!(nav.mode, SettingsDockMode::Overview);
         let fl = nav.flight.as_ref().expect("reverse flight active");
@@ -881,14 +890,13 @@ mod tests {
         let after_rev = nav.sample_flight_rects(&nav.hero_rects, HERO_CARD_RADIUS);
 
         for i in 0..SettingsSectionId::COUNT {
-            assert!((after_rev[i].0.x - before_rev[i].0.x).abs() < 0.01);
-            assert!((after_rev[i].0.y - before_rev[i].0.y).abs() < 0.01);
-            assert!((after_rev[i].0.w - before_rev[i].0.w).abs() < 0.01);
-            assert!((after_rev[i].0.h - before_rev[i].0.h).abs() < 0.01);
-            assert!((after_rev[i].1 - before_rev[i].1).abs() < 0.01);
+            assert!((after_rev[i].rect.x - before_rev[i].rect.x).abs() < 0.01);
+            assert!((after_rev[i].rect.y - before_rev[i].rect.y).abs() < 0.01);
+            assert!((after_rev[i].rect.w - before_rev[i].rect.w).abs() < 0.01);
+            assert!((after_rev[i].rect.h - before_rev[i].rect.h).abs() < 0.01);
+            assert!((after_rev[i].radius - before_rev[i].radius).abs() < 0.01);
         }
 
-        // Complete bloom flight back to Overview
         for _ in 0..120 {
             nav.step(0.016, false, scroll_y, scroll_target_y, 0.0, 3500.0);
         }
@@ -906,24 +914,20 @@ mod tests {
         scroll_y = 0.0;
         scroll_target_y = 0.0;
 
-        // Before 0.42s cooldown expires, upward wheel must NOT bloom or accumulate
         nav.step(0.08, false, 0.0, 0.0, 0.0, 3500.0);
         assert!(!nav.on_upward_wheel_at_top(84.0, &mut scroll_y, &mut scroll_target_y, &mut scroll_vel_y, false));
         assert_eq!(nav.mode, SettingsDockMode::Docked);
         assert!(nav.up_wheel_accum.abs() < 0.01);
 
-        // Advance past 0.42s cooldown
         for _ in 0..6 {
             nav.step(0.08, false, 0.0, 0.0, 0.0, 3500.0);
         }
         assert!(nav.docked_elapsed_sec >= WHEEL_BLOOM_COOLDOWN_SEC);
 
-        // Small upward wheel below 45px accumulates without blooming yet
         assert!(!nav.on_upward_wheel_at_top(25.0, &mut scroll_y, &mut scroll_target_y, &mut scroll_vel_y, false));
         assert_eq!(nav.mode, SettingsDockMode::Docked);
         assert!((nav.up_wheel_accum - 25.0).abs() < 0.01);
 
-        // Second upward wheel pushes total >= 45px -> blooms back to Overview!
         assert!(nav.on_upward_wheel_at_top(25.0, &mut scroll_y, &mut scroll_target_y, &mut scroll_vel_y, false));
         assert_eq!(nav.mode, SettingsDockMode::Overview);
         assert!(nav.flight.is_some());
