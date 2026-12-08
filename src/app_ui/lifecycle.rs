@@ -3348,6 +3348,20 @@ impl AppUi {
         let local_sources = self.settings.local_sources.clone();
         let bili_ck = self.settings.bili_cookie.clone();
         let sp_tok = self.settings.spotify_token.clone();
+        // `dispatch_background_playlist_sync` already fetches `v1/me/library/playlists` for this
+        // backend and publishes both the sidebar and the Library "playlists" route; don't repeat it.
+        let sync_in_flight_for_backend = backend.is_apple_music()
+            && self
+                .playlist_sync_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
+            && super::navigation::playlist_sync_running_for(backend);
+        let playlists_recently_fetched = backend.is_apple_music()
+            && self
+                .lib_route_fetched_at
+                .get(&Self::lib_route_cache_key(backend, "playlists"))
+                .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(30));
+        let prewarm_am_playlists =
+            should_prewarm_am_playlists(sync_in_flight_for_backend, playlists_recently_fetched);
 
         self.rt.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(420)).await;
@@ -3358,13 +3372,25 @@ impl AppUi {
                 PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
                     let radio_fut = am_api::fetch_official_radio_shelves(&sf, utok.clone());
                     if let Some(tok) = utok {
-                        let pl_fut = am_api::fetch_am_paginated_data(
-                            "v1/me/library/playlists?limit=100&l=zh-Hans-CN",
-                            Some(tok.clone()),
-                            Some(sf.clone()),
-                            20,
-                            true,
-                        );
+                        let pl_tok = tok.clone();
+                        let pl_sf = sf.clone();
+                        let pl_fut = async move {
+                            if !prewarm_am_playlists
+                                || super::navigation::playlist_sync_running_for(backend)
+                            {
+                                return None;
+                            }
+                            Some(
+                                am_api::fetch_am_paginated_data(
+                                    "v1/me/library/playlists?limit=100&l=zh-Hans-CN",
+                                    Some(pl_tok),
+                                    Some(pl_sf),
+                                    20,
+                                    true,
+                                )
+                                .await,
+                            )
+                        };
                         let alb_fut = am_api::fetch_am_paginated_data(
                             "v1/me/library/albums?limit=100&l=zh-Hans-CN",
                             Some(tok.clone()),
@@ -3387,7 +3413,7 @@ impl AppUi {
                         if let Ok(rshelves) = r_res {
                             let _ = tx.send(AsyncMsg::RadioShelvesLoaded(rshelves));
                         }
-                        if let Ok(items) = pl_res {
+                        if let Some(Ok(items)) = pl_res {
                             let cards = parse_media_cards_slice(&items, "library-playlists");
                             let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                                 backend,
@@ -4227,5 +4253,26 @@ impl AppUi {
             }
         }
         self.track_motion_urls.insert(track_key, video_url);
+    }
+}
+
+#[inline]
+pub(in crate::app_ui) fn should_prewarm_am_playlists(
+    sync_in_flight_for_backend: bool,
+    playlists_recently_fetched: bool,
+) -> bool {
+    !sync_in_flight_for_backend && !playlists_recently_fetched
+}
+
+#[cfg(test)]
+mod prewarm_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn prewarm_skips_am_playlists_when_sync_in_flight_or_recent() {
+        assert!(!should_prewarm_am_playlists(true, false));
+        assert!(!should_prewarm_am_playlists(false, true));
+        assert!(!should_prewarm_am_playlists(true, true));
+        assert!(should_prewarm_am_playlists(false, false));
     }
 }

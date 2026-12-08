@@ -8,7 +8,7 @@ use crate::backends::{
 use crate::smtc::SmtcState;
 use crate::sync_guard::{LockFault, TrackedMutex};
 use once_cell::sync::Lazy;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -117,6 +117,8 @@ enum ActiveSourceSpec {
     },
     RangeStream {
         stream: ResolvedAudioStream,
+        /// Persistent keyed stream-cache key for progressive write-through (NetEase / QQ).
+        write_through_key: Option<u64>,
     },
 }
 
@@ -1516,22 +1518,7 @@ async fn download_stream_to_cache_with_key_for_gen(
         return Ok(hit);
     }
 
-    let ext = stream
-        .file_ext
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
-    let safe_ext: &'static str = match ext.as_str() {
-        "flac" => "flac",
-        "mp3" => "mp3",
-        "m4a" | "m4s" | "mp4" | "m4b" | "alac" => "m4a",
-        "aac" => "aac",
-        "wav" => "wav",
-        "ogg" => "ogg",
-        "opus" => "opus",
-        "wma" => "wma",
-        _ => "mp3",
-    };
+    let safe_ext = stream_cache_safe_ext(stream);
 
     let candidate_urls = build_candidate_urls(stream);
     if candidate_urls.is_empty() {
@@ -1748,6 +1735,47 @@ async fn download_stream_to_cache_with_key_for_gen(
     res
 }
 
+/// Fallback cache-file extension for a stream when its magic bytes are not recognized.
+fn stream_cache_safe_ext(stream: &ResolvedAudioStream) -> &'static str {
+    let ext = stream
+        .file_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "flac" => "flac",
+        "mp3" => "mp3",
+        "m4a" | "m4s" | "mp4" | "m4b" | "alac" => "m4a",
+        "aac" => "aac",
+        "wav" => "wav",
+        "ogg" => "ogg",
+        "opus" => "opus",
+        "wma" => "wma",
+        _ => "mp3",
+    }
+}
+
+/// Persistent stream-cache key for `(backend, track_id, quality)` (trial streams keyed apart),
+/// identical to the one `download_stream_to_cache_keyed_for_gen` commits under.
+pub fn stream_cache_key_for(
+    stream: &ResolvedAudioStream,
+    backend_tag: &str,
+    track_id: &str,
+    quality_tag: &str,
+) -> u64 {
+    let eff_q = if stream.is_trial {
+        format!("{}|trial", quality_tag.trim())
+    } else {
+        quality_tag.trim().to_string()
+    };
+    stable_stream_cache_key(backend_tag, track_id, &eff_q)
+}
+
+/// Returns the committed persistent cache file for `key`, if any (blocking disk probe).
+pub fn find_cached_stream_for_key(key: u64) -> Option<PathBuf> {
+    find_cached_stream_file(&stream_cache_dir(), key)
+}
+
 /// Downloads a resolved audio stream into a bounded local cache using a deterministic semantic
 /// `(backend, track_id, quality)` cache key and generation-scoped cancellation.
 pub async fn download_stream_to_cache_keyed_for_gen(
@@ -1757,12 +1785,7 @@ pub async fn download_stream_to_cache_keyed_for_gen(
     quality_tag: &str,
     expected_gen: Option<u64>,
 ) -> Result<PathBuf, String> {
-    let eff_q = if stream.is_trial {
-        format!("{}|trial", quality_tag.trim())
-    } else {
-        quality_tag.trim().to_string()
-    };
-    let key = stable_stream_cache_key(backend_tag, track_id, &eff_q);
+    let key = stream_cache_key_for(stream, backend_tag, track_id, quality_tag);
     download_stream_to_cache_with_key_for_gen(stream, key, expected_gen).await
 }
 
@@ -2128,6 +2151,7 @@ impl Default for RangeProxyObserved {
 struct RangeProxyServer {
     local_url: String,
     stop: Arc<AtomicBool>,
+    expected_session_gen: Arc<AtomicU64>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     observed: Arc<Mutex<RangeProxyObserved>>,
     join: Option<JoinHandle<()>>,
@@ -2136,6 +2160,22 @@ struct RangeProxyServer {
 
 impl RangeProxyServer {
     fn start(stream: ResolvedAudioStream) -> Result<Self, String> {
+        Self::start_ex(stream, None, None)
+    }
+
+    /// Binds this proxy to an active playback session generation so any subsequent
+    /// `PLAY_SESSION_GEN` bump immediately closes keep-alive sockets and aborts upstream reads.
+    fn bind_session_gen(&self, gen: u64) {
+        self.expected_session_gen.store(gen, Ordering::Release);
+    }
+
+    /// Starts the proxy with an optional write-through persistent cache (`write_through`) and an
+    /// optional pre-fetched first block (`seed`) so the first Media Foundation reads cost 0 RTTs.
+    fn start_ex(
+        stream: ResolvedAudioStream,
+        write_through: Option<RangeProxyWriteThrough>,
+        seed: Option<ProgressiveSeed>,
+    ) -> Result<Self, String> {
         let candidate_urls = build_candidate_urls(&stream);
         if candidate_urls.is_empty() {
             return Err("音频流地址为空".to_string());
@@ -2152,6 +2192,7 @@ impl RangeProxyServer {
 
         let local_url = format!("http://127.0.0.1:{}/stream.{url_ext}", addr.port());
         let stop = Arc::new(AtomicBool::new(false));
+        let expected_session_gen = Arc::new(AtomicU64::new(0));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let observed = Arc::new(Mutex::new(RangeProxyObserved::default()));
         let cfg = Arc::new(RangeProxyConfig {
@@ -2161,9 +2202,17 @@ impl RangeProxyServer {
             extra_headers: stream.extra_headers,
             default_content_type: default_ct,
         });
+        let ctx = ProxyCtx {
+            cfg,
+            obs: Arc::clone(&observed),
+            shared: Arc::new(RangeProxyShared::new(write_through)),
+            stop: Arc::clone(&stop),
+            expected_session_gen: Arc::clone(&expected_session_gen),
+        };
+        if let Some(seed) = seed {
+            ctx.apply_seed(seed);
+        }
 
-        let stop_bg = Arc::clone(&stop);
-        let obs_bg = Arc::clone(&observed);
         let join = thread::Builder::new()
             .name(format!("am-range-proxy-{}", addr.port()))
             .spawn(move || {
@@ -2179,7 +2228,7 @@ impl RangeProxyServer {
                     };
                     let mut rx = shutdown_rx;
                     loop {
-                        if stop_bg.load(Ordering::Acquire) || *rx.borrow() {
+                        if ctx.is_stopped(&rx) {
                             break;
                         }
                         let accepted = tokio::select! {
@@ -2188,17 +2237,18 @@ impl RangeProxyServer {
                         };
                         match accepted {
                             Ok((socket, _peer)) => {
+                                if ctx.is_stopped(&rx) {
+                                    break;
+                                }
                                 let _ = socket.set_nodelay(true);
-                                let cfg_c = Arc::clone(&cfg);
-                                let obs_c = Arc::clone(&obs_bg);
-                                let stop_c = Arc::clone(&stop_bg);
+                                let ctx_c = ctx.clone();
                                 let rx_c = rx.clone();
                                 tokio::spawn(async move {
-                                    handle_range_proxy_conn(socket, cfg_c, obs_c, stop_c, rx_c).await;
+                                    handle_range_proxy_conn(socket, ctx_c, rx_c).await;
                                 });
                             }
                             Err(_) => {
-                                if stop_bg.load(Ordering::Acquire) || *rx.borrow() {
+                                if ctx.is_stopped(&rx) {
                                     break;
                                 }
                                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2214,6 +2264,7 @@ impl RangeProxyServer {
         Ok(Self {
             local_url,
             stop,
+            expected_session_gen,
             shutdown_tx,
             observed,
             join: Some(join),
@@ -2504,194 +2555,1151 @@ async fn write_http_error(
     let _ = write_all_bounded(socket, resp.as_bytes(), shutdown_rx).await;
 }
 
-async fn handle_range_proxy_conn(
-    mut socket: tokio::net::TcpStream,
-    cfg: Arc<RangeProxyConfig>,
-    obs: Arc<Mutex<RangeProxyObserved>>,
-    stop: Arc<AtomicBool>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) {
-    // 1. Read HTTP/1.x request header up to \r\n\r\n (bounded to 16 KiB)
-    let mut req_buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        if stop.load(Ordering::Acquire) || *shutdown_rx.borrow() || req_buf.len() >= 16_384 {
-            return;
-        }
-        let read_res = tokio::select! {
-            _ = shutdown_rx.wait_for(|&v| v) => return,
-            res = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut tmp)) => res,
-        };
-        match read_res {
-            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return,
-            Ok(Ok(n)) => {
-                req_buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos;
-                }
-            }
-        }
-    };
+// ----------------------------------------------------------------------------
+// Range proxy: keep-alive request loop, aligned read-ahead block cache with optional
+// write-through persistent cache, and single-GET spool for upstreams that ignore `Range`.
+// ----------------------------------------------------------------------------
 
-    let header_text = String::from_utf8_lossy(&req_buf[..header_end]);
-    let mut lines = header_text.lines();
-    let Some(req_line) = lines.next() else {
-        write_http_error(&mut socket, 400, &mut shutdown_rx).await;
-        return;
-    };
-    let mut parts = req_line.split_whitespace();
-    let method_str = parts.next().unwrap_or("");
-    let _path_str = parts.next().unwrap_or("/");
+/// Aligned upstream fetch granularity (one upstream request serves many small MF reads).
+const RANGE_PROXY_BLOCK_BYTES: u64 = 1024 * 1024;
+/// RAM read-ahead cache bound per stream (8 x 1 MiB).
+const RANGE_PROXY_RAM_BLOCKS: usize = 8;
+/// Max bytes copied from the spool file per socket write.
+const RANGE_PROXY_SPOOL_SLICE: u64 = 256 * 1024;
+const RANGE_PROXY_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const RANGE_PROXY_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+static RANGE_PROXY_NONCE: AtomicU64 = AtomicU64::new(1);
 
-    let mut range_hdr: Option<String> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
-                let rv = v.trim();
-                if !rv.is_empty() {
-                    range_hdr = Some(rv.to_string());
-                }
+fn file_write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+fn file_read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(f, buf, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(f, buf, off)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Temp/`.part` file owned by a proxy. Deleted on drop unless promoted (`keep`).
+struct ProxyDiskFile {
+    file: Option<File>,
+    path: PathBuf,
+    keep: bool,
+}
+
+impl ProxyDiskFile {
+    fn create(path: PathBuf) -> Option<Self> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .ok()?;
+        Some(Self {
+            file: Some(file),
+            path,
+            keep: false,
+        })
+    }
+}
+
+impl Drop for ProxyDiskFile {
+    fn drop(&mut self) {
+        // Close the handle first so Windows allows the delete.
+        drop(self.file.take());
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Write-through target: fully downloaded streams are promoted to `dir/trk_{key:016x}.{ext}`,
+/// the same layout `download_stream_to_cache_keyed_for_gen` / `find_cached_stream_file` use.
+#[derive(Clone, Debug)]
+struct RangeProxyWriteThrough {
+    dir: PathBuf,
+    key: u64,
+    fallback_ext: &'static str,
+}
+
+impl RangeProxyWriteThrough {
+    fn for_stream(stream: &ResolvedAudioStream, key: u64) -> Self {
+        Self {
+            dir: stream_cache_dir(),
+            key,
+            fallback_ext: stream_cache_safe_ext(stream),
+        }
+    }
+
+    fn part_path(&self, tag: &str, nonce: u64) -> PathBuf {
+        self.dir
+            .join(format!("trk_{:016x}_{tag}{nonce}.part", self.key))
+    }
+}
+
+/// Atomically promotes a fully downloaded `.part` file (length verified) to the persistent keyed
+/// stream cache. On success the handle is reopened read-only on the final path.
+fn promote_disk_file(
+    disk: &mut ProxyDiskFile,
+    wt: &RangeProxyWriteThrough,
+    expected_len: u64,
+) -> Option<PathBuf> {
+    if disk.keep {
+        return Some(disk.path.clone());
+    }
+    let f = disk.file.take()?;
+    let head_len = expected_len.min(64) as usize;
+    let mut head = [0u8; 64];
+    let read_ok = file_read_exact_at(&f, &mut head[..head_len], 0).is_ok();
+    drop(f);
+    let len_ok = fs::metadata(&disk.path)
+        .map(|m| m.len() == expected_len)
+        .unwrap_or(false);
+    let reopen = |p: &Path| fs::OpenOptions::new().read(true).write(true).open(p).ok();
+    if !read_ok || !len_ok || expected_len <= 8192 {
+        disk.file = reopen(&disk.path);
+        return None;
+    }
+    let ext = detect_audio_magic_ext(&head[..head_len]).unwrap_or(wt.fallback_ext);
+    let dst = wt.dir.join(format!("trk_{:016x}.{ext}", wt.key));
+    for &old_ext in STREAM_CACHE_EXTENSIONS {
+        let old_p = wt.dir.join(format!("trk_{:016x}.{old_ext}", wt.key));
+        if old_p != dst {
+            let _ = fs::remove_file(&old_p);
+        }
+    }
+    let _ = fs::remove_file(&dst);
+    match fs::rename(&disk.path, &dst) {
+        Ok(()) => {
+            disk.path = dst.clone();
+            disk.keep = true;
+            disk.file = File::open(&dst).ok();
+            prune_stream_cache(&wt.dir);
+            Some(dst)
+        }
+        Err(_) => {
+            disk.file = reopen(&disk.path);
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProxyBlocks {
+    ram: HashMap<u64, Arc<Vec<u8>>>,
+    lru: VecDeque<u64>,
+    on_disk: HashSet<u64>,
+    disk: Option<ProxyDiskFile>,
+    disk_disabled: bool,
+    promote_tried: bool,
+}
+
+impl ProxyBlocks {
+    fn touch(&mut self, blk: u64) {
+        if let Some(pos) = self.lru.iter().position(|&b| b == blk) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(blk);
+    }
+
+    fn insert_ram(&mut self, blk: u64, data: Arc<Vec<u8>>) {
+        self.ram.insert(blk, data);
+        self.touch(blk);
+        while self.lru.len() > RANGE_PROXY_RAM_BLOCKS {
+            if let Some(old) = self.lru.pop_front() {
+                self.ram.remove(&old);
             }
         }
     }
 
-    if method_str.eq_ignore_ascii_case("HEAD") {
-        // Check cached metadata first
-        let cached = obs
+    fn lookup(&mut self, blk: u64, expected_len: Option<usize>) -> Option<Arc<Vec<u8>>> {
+        if let Some(d) = self.ram.get(&blk).cloned() {
+            self.touch(blk);
+            return Some(d);
+        }
+        let len = expected_len?;
+        if !self.on_disk.contains(&blk) {
+            return None;
+        }
+        let f = self.disk.as_ref().and_then(|d| d.file.as_ref())?;
+        let mut v = vec![0u8; len];
+        if file_read_exact_at(f, &mut v, blk * RANGE_PROXY_BLOCK_BYTES).is_err() {
+            return None;
+        }
+        let d = Arc::new(v);
+        self.insert_ram(blk, Arc::clone(&d));
+        Some(d)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpoolProgress {
+    available: u64,
+    eof: bool,
+    failed: bool,
+}
+
+/// Single sequential `0..EOF` download for an upstream that answers `200 OK` to `Range`.
+struct ProxySpool {
+    disk: Mutex<ProxyDiskFile>,
+    progress: tokio::sync::watch::Receiver<SpoolProgress>,
+    total: Option<u64>,
+}
+
+impl ProxySpool {
+    fn read_at(&self, off: u64, len: usize) -> Option<Vec<u8>> {
+        let g = self.disk.lock().ok()?;
+        let f = g.file.as_ref()?;
+        let mut v = vec![0u8; len];
+        file_read_exact_at(f, &mut v, off).ok()?;
+        Some(v)
+    }
+
+    /// Waits until byte `want` is available (or EOF / failure). `None` on proxy shutdown.
+    async fn wait_for(
+        &self,
+        want: u64,
+        shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<SpoolProgress> {
+        let mut rx = self.progress.clone();
+        loop {
+            let p = *rx.borrow_and_update();
+            if p.available > want || p.eof || p.failed {
+                return Some(p);
+            }
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|&v| v) => return None,
+                res = rx.changed() => {
+                    if res.is_err() {
+                        let last = *rx.borrow();
+                        return Some(SpoolProgress { failed: !last.eof, ..last });
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct RangeProxyShared {
+    blocks: Mutex<ProxyBlocks>,
+    inflight: Mutex<HashMap<u64, (Arc<tokio::sync::Mutex<()>>, usize)>>,
+    spool: Mutex<Option<Arc<ProxySpool>>>,
+    passthrough_only: AtomicBool,
+    write_through: Option<RangeProxyWriteThrough>,
+    nonce: u64,
+}
+
+impl RangeProxyShared {
+    fn new(write_through: Option<RangeProxyWriteThrough>) -> Self {
+        Self {
+            blocks: Mutex::new(ProxyBlocks::default()),
+            inflight: Mutex::new(HashMap::new()),
+            spool: Mutex::new(None),
+            passthrough_only: AtomicBool::new(false),
+            write_through,
+            nonce: RANGE_PROXY_NONCE.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+/// First block pre-fetched (and validated as audio) before playback starts.
+pub struct ProgressiveSeed {
+    /// First `min(1 MiB, total)` bytes; when `upstream_ignores_range` only the head bytes.
+    data: Vec<u8>,
+    total: Option<u64>,
+    content_type: Option<String>,
+    url_idx: usize,
+    upstream_ignores_range: bool,
+}
+
+#[derive(Clone)]
+struct ProxyCtx {
+    cfg: Arc<RangeProxyConfig>,
+    obs: Arc<Mutex<RangeProxyObserved>>,
+    shared: Arc<RangeProxyShared>,
+    stop: Arc<AtomicBool>,
+    expected_session_gen: Arc<AtomicU64>,
+}
+
+enum BlockFetchError {
+    Status(u16),
+    SwitchedToSpool,
+    Passthrough,
+    Cancelled,
+}
+
+enum ConnOutcome {
+    KeepAlive,
+    Close,
+}
+
+fn block_expected_len(blk: u64, total: Option<u64>) -> Option<usize> {
+    let t = total?;
+    let start = blk.checked_mul(RANGE_PROXY_BLOCK_BYTES)?;
+    if start >= t {
+        return None;
+    }
+    Some((t - start).min(RANGE_PROXY_BLOCK_BYTES) as usize)
+}
+
+/// Resolves a parsed client `Range` against `total`. `Err(())` -> `416`.
+fn resolve_request_range(
+    range: Option<(Option<u64>, Option<u64>)>,
+    total: u64,
+) -> Result<(u64, u64), ()> {
+    if total == 0 {
+        return Err(());
+    }
+    match range {
+        None => Ok((0, total - 1)),
+        Some((Some(s), e)) => {
+            if s >= total {
+                return Err(());
+            }
+            let end = e.map(|e| e.min(total - 1)).unwrap_or(total - 1);
+            if end < s {
+                Err(())
+            } else {
+                Ok((s, end))
+            }
+        }
+        Some((None, Some(n))) => {
+            if n == 0 {
+                Err(())
+            } else {
+                Ok((total - n.min(total), total - 1))
+            }
+        }
+        Some((None, None)) => Err(()),
+    }
+}
+
+fn proxy_conn_header(keep_alive: bool) -> &'static str {
+    if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=60\r\n"
+    } else {
+        "Connection: close\r\n"
+    }
+}
+
+impl ProxyCtx {
+    fn is_stopped(&self, shutdown_rx: &tokio::sync::watch::Receiver<bool>) -> bool {
+        if self.stop.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            return true;
+        }
+        let eg = self.expected_session_gen.load(Ordering::Acquire);
+        eg != 0 && PLAY_SESSION_GEN.load(Ordering::Acquire) != eg
+    }
+
+    fn known_total(&self) -> Option<u64> {
+        self.obs.lock().ok().and_then(|g| g.content_length)
+    }
+
+    fn content_type(&self) -> String {
+        self.obs
             .lock()
             .ok()
-            .and_then(|g| g.content_length.map(|cl| (cl, g.content_type.clone())));
-        if let Some((cl, ct_opt)) = cached {
-            let ct = ct_opt.unwrap_or_else(|| cfg.default_content_type.to_string());
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
-            );
-            let _ = write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx).await;
+            .and_then(|g| g.content_type.clone())
+            .unwrap_or_else(|| self.cfg.default_content_type.to_string())
+    }
+
+    fn current_spool(&self) -> Option<Arc<ProxySpool>> {
+        self.shared.spool.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn note_head(&self, head: &[u8]) {
+        if head.is_empty() {
+            return;
+        }
+        let n = head.len().min(4096);
+        if let Ok(mut g) = self.obs.lock() {
+            if g.head_buf.len() < n {
+                g.head_buf = head[..n].to_vec();
+            }
+        }
+    }
+
+    fn apply_seed(&self, seed: ProgressiveSeed) {
+        if let Ok(mut g) = self.obs.lock() {
+            g.active_url_idx = seed.url_idx;
+            if seed.total.is_some() {
+                g.content_length = seed.total;
+            }
+            if seed.content_type.is_some() {
+                g.content_type = seed.content_type.clone();
+            }
+        }
+        self.note_head(&seed.data);
+        if !seed.upstream_ignores_range
+            && block_expected_len(0, seed.total) == Some(seed.data.len())
+        {
+            self.store_block(0, Arc::new(seed.data), seed.total);
+        }
+    }
+
+    fn lookup_block(&self, blk: u64) -> Option<Arc<Vec<u8>>> {
+        let expected = block_expected_len(blk, self.known_total());
+        self.shared.blocks.lock().ok()?.lookup(blk, expected)
+    }
+
+    /// Inserts a complete aligned block into the RAM LRU and, when configured, writes it through
+    /// to the `.part` file; promotes the file once every block of `[0, total)` is on disk.
+    fn store_block(&self, blk: u64, data: Arc<Vec<u8>>, total: Option<u64>) {
+        if blk == 0 {
+            self.note_head(&data);
+        }
+        let Ok(mut guard) = self.shared.blocks.lock() else {
+            return;
+        };
+        let b = &mut *guard;
+        b.insert_ram(blk, Arc::clone(&data));
+        let (Some(wt), Some(total)) = (self.shared.write_through.as_ref(), total) else {
+            return;
+        };
+        if b.disk_disabled || b.promote_tried || b.on_disk.contains(&blk) {
+            return;
+        }
+        if b.disk.is_none() {
+            match ProxyDiskFile::create(wt.part_path("r", self.shared.nonce)) {
+                Some(d) => b.disk = Some(d),
+                None => {
+                    b.disk_disabled = true;
+                    return;
+                }
+            }
+        }
+        let ok = b
+            .disk
+            .as_ref()
+            .and_then(|d| d.file.as_ref())
+            .is_some_and(|f| file_write_all_at(f, &data, blk * RANGE_PROXY_BLOCK_BYTES).is_ok());
+        if !ok {
+            b.disk_disabled = true;
+            b.disk = None;
+            b.on_disk.clear();
+            return;
+        }
+        b.on_disk.insert(blk);
+        let n_blocks = total.div_ceil(RANGE_PROXY_BLOCK_BYTES);
+        if b.on_disk.len() as u64 >= n_blocks {
+            b.promote_tried = true;
+            if let Some(d) = b.disk.as_mut() {
+                let _ = promote_disk_file(d, wt, total);
+            }
+        }
+    }
+
+    /// Starts (at most once per stream) the background spool for an upstream that ignores `Range`.
+    fn start_spool(
+        &self,
+        resp: reqwest::Response,
+        ct: String,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<Arc<ProxySpool>> {
+        let mut slot = self.shared.spool.lock().ok()?;
+        if let Some(existing) = slot.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| resp.content_length())
+            .filter(|&n| n > 0);
+        let nonce = self.shared.nonce;
+        let path = match self.shared.write_through.as_ref() {
+            Some(wt) => wt.part_path("s", nonce),
+            None => std::env::temp_dir().join(format!(
+                "amlight_spool_{}_{nonce}.part",
+                std::process::id()
+            )),
+        };
+        let disk = ProxyDiskFile::create(path)?;
+        if let Ok(mut g) = self.obs.lock() {
+            if total.is_some() {
+                g.content_length = total;
+            }
+            g.content_type = Some(ct);
+        }
+        let (tx, rx) = tokio::sync::watch::channel(SpoolProgress::default());
+        let spool = Arc::new(ProxySpool {
+            disk: Mutex::new(disk),
+            progress: rx,
+            total,
+        });
+        *slot = Some(Arc::clone(&spool));
+        drop(slot);
+        tokio::spawn(run_range_proxy_spool(
+            self.clone(),
+            Arc::clone(&spool),
+            resp,
+            tx,
+            shutdown_rx,
+        ));
+        Some(spool)
+    }
+}
+
+async fn run_range_proxy_spool(
+    ctx: ProxyCtx,
+    spool: Arc<ProxySpool>,
+    mut resp: reqwest::Response,
+    tx: tokio::sync::watch::Sender<SpoolProgress>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut avail = 0u64;
+    let mut head: Vec<u8> = Vec::with_capacity(4096);
+    let clean_eof = loop {
+        if ctx.is_stopped(&shutdown_rx) {
+            break false;
+        }
+        let next = tokio::select! {
+            _ = shutdown_rx.wait_for(|&v| v) => break false,
+            res = resp.chunk() => res,
+        };
+        match next {
+            Ok(Some(chunk)) => {
+                if head.len() < 4096 {
+                    let need = 4096 - head.len();
+                    head.extend_from_slice(&chunk[..need.min(chunk.len())]);
+                    if head.len() >= 64 {
+                        ctx.note_head(&head);
+                    }
+                }
+                let ok = spool
+                    .disk
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.file.as_ref().is_some_and(|f| file_write_all_at(f, &chunk, avail).is_ok()));
+                if !ok {
+                    break false;
+                }
+                avail = avail.saturating_add(chunk.len() as u64);
+                tx.send_modify(|p| p.available = avail);
+            }
+            Ok(None) => break true,
+            Err(_) => break false,
+        }
+    };
+    ctx.note_head(&head);
+    let complete = clean_eof && avail > 0 && spool.total.map_or(true, |t| avail == t);
+    if complete {
+        if spool.total.is_none() {
+            if let Ok(mut g) = ctx.obs.lock() {
+                g.content_length = Some(avail);
+            }
+        }
+        if let Some(wt) = ctx.shared.write_through.as_ref() {
+            if let Ok(mut g) = spool.disk.lock() {
+                let _ = promote_disk_file(&mut g, wt, avail);
+            }
+        }
+    }
+    tx.send_replace(SpoolProgress {
+        available: avail,
+        eof: complete,
+        failed: !complete,
+    });
+}
+
+/// Returns an aligned block from RAM / write-through disk, or fetches it from upstream once
+/// (concurrent requests for the same block are deduplicated).
+async fn proxy_get_block(
+    ctx: &ProxyCtx,
+    blk: u64,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Arc<Vec<u8>>, BlockFetchError> {
+    if let Some(d) = ctx.lookup_block(blk) {
+        return Ok(d);
+    }
+    struct InflightCleanup<'a> {
+        shared: &'a RangeProxyShared,
+        blk: u64,
+    }
+    impl Drop for InflightCleanup<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut m) = self.shared.inflight.lock() {
+                if let Some((_, waiters)) = m.get_mut(&self.blk) {
+                    *waiters = waiters.saturating_sub(1);
+                    if *waiters == 0 {
+                        m.remove(&self.blk);
+                    }
+                }
+            }
+        }
+    }
+    let lock = {
+        let Ok(mut m) = ctx.shared.inflight.lock() else {
+            return Err(BlockFetchError::Status(500));
+        };
+        let entry = m
+            .entry(blk)
+            .or_insert_with(|| (Arc::new(tokio::sync::Mutex::new(())), 0));
+        entry.1 += 1;
+        Arc::clone(&entry.0)
+    };
+    let _cleanup = InflightCleanup {
+        shared: &ctx.shared,
+        blk,
+    };
+    let _held = tokio::select! {
+        _ = shutdown_rx.wait_for(|&v| v) => return Err(BlockFetchError::Cancelled),
+        g = lock.lock_owned() => g,
+    };
+    if ctx.is_stopped(shutdown_rx) {
+        return Err(BlockFetchError::Cancelled);
+    }
+    if let Some(d) = ctx.lookup_block(blk) {
+        return Ok(d);
+    }
+    if ctx.current_spool().is_some() {
+        return Err(BlockFetchError::SwitchedToSpool);
+    }
+    if ctx.shared.passthrough_only.load(Ordering::Acquire) {
+        return Err(BlockFetchError::Passthrough);
+    }
+    let total = ctx.known_total();
+    let blk_start = blk * RANGE_PROXY_BLOCK_BYTES;
+    let blk_end = match total {
+        Some(t) if blk_start >= t => return Err(BlockFetchError::Status(416)),
+        Some(t) => (blk_start + RANGE_PROXY_BLOCK_BYTES).min(t) - 1,
+        None => blk_start + RANGE_PROXY_BLOCK_BYTES - 1,
+    };
+    let range = format!("bytes={blk_start}-{blk_end}");
+    let mut resp = match send_upstream_with_failover(
+        &ctx.cfg,
+        &ctx.obs,
+        reqwest::Method::GET,
+        Some(&range),
+        &ctx.stop,
+        shutdown_rx,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) if ctx.is_stopped(shutdown_rx) => return Err(BlockFetchError::Cancelled),
+        Err((code, _)) => return Err(BlockFetchError::Status(code)),
+    };
+    let status = resp.status().as_u16();
+    let ct = pick_proxy_content_type(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        ctx.cfg.default_content_type,
+    );
+    if status == 200 {
+        // Upstream ignores `Range`: switch the whole stream to ONE sequential spool download.
+        return if ctx.start_spool(resp, ct, shutdown_rx.clone()).is_some() {
+            Err(BlockFetchError::SwitchedToSpool)
+        } else {
+            ctx.shared.passthrough_only.store(true, Ordering::Release);
+            Err(BlockFetchError::Passthrough)
+        };
+    }
+    if status != 206 {
+        return Err(BlockFetchError::Status(502));
+    }
+    let (bounds, cr_total) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(parse_content_range_bounds)
+        .unwrap_or((None, None));
+    let new_total = total.or(cr_total);
+    let Some((s, e)) = bounds else {
+        return Err(BlockFetchError::Status(502));
+    };
+    let full_end = new_total.map(|t| (blk_start + RANGE_PROXY_BLOCK_BYTES).min(t) - 1);
+    if s != blk_start || new_total.is_none() || Some(e) != full_end {
+        // Unaligned / capped / unknown-length `206`s: fall back to plain passthrough.
+        ctx.shared.passthrough_only.store(true, Ordering::Release);
+        return Err(BlockFetchError::Passthrough);
+    }
+    if let Ok(mut g) = ctx.obs.lock() {
+        g.content_length = new_total;
+        g.content_type = Some(ct);
+    }
+    let expected = (e - s + 1) as usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(expected);
+    while buf.len() < expected {
+        if ctx.is_stopped(shutdown_rx) {
+            return Err(BlockFetchError::Cancelled);
+        }
+        let next = tokio::select! {
+            _ = shutdown_rx.wait_for(|&v| v) => return Err(BlockFetchError::Cancelled),
+            res = resp.chunk() => res,
+        };
+        match next {
+            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) => return Err(BlockFetchError::Status(502)),
+        }
+    }
+    if buf.len() < expected {
+        return Err(BlockFetchError::Status(502));
+    }
+    buf.truncate(expected);
+    let data = Arc::new(buf);
+    ctx.store_block(blk, Arc::clone(&data), new_total);
+    Ok(data)
+}
+
+async fn handle_range_proxy_conn(
+    mut socket: tokio::net::TcpStream,
+    ctx: ProxyCtx,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut req_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let mut first = true;
+    loop {
+        // 1. Read one HTTP/1.x request header up to \r\n\r\n (bounded to 16 KiB).
+        let header_end = loop {
+            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if ctx.is_stopped(&shutdown_rx) || req_buf.len() >= 16_384 {
+                return;
+            }
+            let idle = if first {
+                RANGE_PROXY_FIRST_REQUEST_TIMEOUT
+            } else {
+                RANGE_PROXY_KEEPALIVE_IDLE_TIMEOUT
+            };
+            let read_res = tokio::select! {
+                _ = shutdown_rx.wait_for(|&v| v) => return,
+                res = tokio::time::timeout(idle, socket.read(&mut tmp)) => res,
+            };
+            match read_res {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return,
+                Ok(Ok(n)) => req_buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let header_text = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+        req_buf.drain(..header_end + 4);
+        first = false;
+        if ctx.is_stopped(&shutdown_rx) {
             return;
         }
 
-        // Probe upstream via HEAD first; if rejected (405/501) or missing Content-Length, probe GET bytes=0-0
-        let mut resolved_len: Option<u64> = None;
-        let mut resolved_ct: Option<String> = None;
-        let mut last_err_code = 502u16;
+        let mut lines = header_text.lines();
+        let Some(req_line) = lines.next() else {
+            write_http_error(&mut socket, 400, &mut shutdown_rx).await;
+            return;
+        };
+        let mut parts = req_line.split_whitespace();
+        let method_str = parts.next().unwrap_or("").to_string();
+        let _path_str = parts.next().unwrap_or("/");
+        let version = parts.next().unwrap_or("HTTP/1.0");
 
-        match send_upstream_with_failover(
-            &cfg,
-            &obs,
+        let mut range_hdr: Option<String> = None;
+        let mut conn_hdr = String::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("range") {
+                    let rv = v.trim();
+                    if !rv.is_empty() {
+                        range_hdr = Some(rv.to_string());
+                    }
+                } else if k.eq_ignore_ascii_case("connection") {
+                    conn_hdr = v.trim().to_ascii_lowercase();
+                }
+            }
+        }
+        let keep_alive_req = if version.eq_ignore_ascii_case("HTTP/1.0") {
+            conn_hdr.contains("keep-alive")
+        } else {
+            !conn_hdr.contains("close")
+        };
+
+        let is_head = method_str.eq_ignore_ascii_case("HEAD");
+        if !is_head && !method_str.eq_ignore_ascii_case("GET") {
+            write_http_error(&mut socket, 405, &mut shutdown_rx).await;
+            return;
+        }
+        let outcome = serve_range_proxy_request(
+            &mut socket,
+            &ctx,
+            is_head,
+            range_hdr,
+            keep_alive_req,
+            &mut shutdown_rx,
+        )
+        .await;
+        match outcome {
+            ConnOutcome::KeepAlive if !ctx.is_stopped(&shutdown_rx) => continue,
+            _ => return,
+        }
+    }
+}
+
+async fn serve_range_proxy_request(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &ProxyCtx,
+    is_head: bool,
+    range_hdr: Option<String>,
+    keep_alive_req: bool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> ConnOutcome {
+    if ctx.shared.passthrough_only.load(Ordering::Acquire) {
+        return serve_range_proxy_passthrough(socket, ctx, is_head, range_hdr, shutdown_rx).await;
+    }
+    if let Some(spool) = ctx.current_spool() {
+        return serve_from_spool(socket, ctx, &spool, is_head, range_hdr, keep_alive_req, shutdown_rx)
+            .await;
+    }
+    let parsed = range_hdr.as_deref().and_then(parse_byte_range_header);
+
+    // 0. For metadata-only HEAD probes when length is still unknown, try upstream HEAD first so
+    //    we never download 1 MiB or spawn a full-file spool just to answer HEAD.
+    if is_head && ctx.known_total().is_none() {
+        if let Ok(resp) = send_upstream_with_failover(
+            &ctx.cfg,
+            &ctx.obs,
             reqwest::Method::HEAD,
             None,
-            &stop,
-            &mut shutdown_rx,
+            &ctx.stop,
+            shutdown_rx,
         )
         .await
         {
-            Ok(resp) => {
-                let up_ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok());
-                resolved_ct = Some(pick_proxy_content_type(up_ct, cfg.default_content_type));
-                resolved_len = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .or_else(|| resp.content_length())
-                    .filter(|&n| n > 0);
-            }
-            Err((code, _)) => {
-                last_err_code = code;
-            }
-        }
-
-        if resolved_len.is_none() {
-            match send_upstream_with_failover(
-                &cfg,
-                &obs,
-                reqwest::Method::GET,
-                Some("bytes=0-0"),
-                &stop,
-                &mut shutdown_rx,
-            )
-            .await
-            {
-                Ok(resp) => {
-                    let up_ct = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok());
-                    resolved_ct = Some(pick_proxy_content_type(up_ct, cfg.default_content_type));
-                    if let Some(cr) = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        let (_, total) = parse_content_range_bounds(cr);
-                        if total.is_some() {
-                            resolved_len = total;
-                        }
-                    }
-                    if resolved_len.is_none() && resp.status().as_u16() == 200 {
-                        resolved_len = resp
-                            .headers()
-                            .get(reqwest::header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                            .or_else(|| resp.content_length())
-                            .filter(|&n| n > 0);
-                    }
+            let up_ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            let ct = pick_proxy_content_type(up_ct, ctx.cfg.default_content_type);
+            let cl = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| resp.content_length())
+                .filter(|&n| n > 0);
+            if let Ok(mut g) = ctx.obs.lock() {
+                if let Some(n) = cl {
+                    g.content_length = Some(n);
                 }
-                Err((code, _)) => {
-                    if resolved_ct.is_none() {
-                        write_http_error(
-                            &mut socket,
-                            if code != 0 { code } else { last_err_code },
-                            &mut shutdown_rx,
-                        )
-                        .await;
-                        return;
-                    }
-                }
+                g.content_type = Some(ct);
             }
         }
+        if ctx.is_stopped(shutdown_rx) {
+            return ConnOutcome::Close;
+        }
+    }
 
-        let ct = resolved_ct.unwrap_or_else(|| cfg.default_content_type.to_string());
-        if let Ok(mut g) = obs.lock() {
-            if let Some(cl) = resolved_len {
-                g.content_length = Some(cl);
+    // 1. Learn the total length (and prime the block holding `start`) if still unknown.
+    let mut primed: Option<(u64, Arc<Vec<u8>>)> = None;
+    if ctx.known_total().is_none() {
+        let hint_blk = match parsed {
+            Some((Some(s), _)) => s / RANGE_PROXY_BLOCK_BYTES,
+            _ => 0,
+        };
+        match proxy_get_block(ctx, hint_blk, shutdown_rx).await {
+            Ok(d) => primed = Some((hint_blk, d)),
+            Err(err) => {
+                return handle_block_error(socket, ctx, err, is_head, range_hdr, keep_alive_req, shutdown_rx)
+                    .await
             }
-            g.content_type = Some(ct.clone());
         }
-        let mut hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n"
+    }
+    let Some(total) = ctx.known_total() else {
+        return serve_range_proxy_passthrough(socket, ctx, is_head, range_hdr, shutdown_rx).await;
+    };
+    let ct = ctx.content_type();
+    let (start, end) = match resolve_request_range(parsed, total) {
+        Ok(r) => r,
+        Err(()) => {
+            let resp = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n{}\r\n",
+                proxy_conn_header(keep_alive_req)
+            );
+            return if write_all_bounded(socket, resp.as_bytes(), shutdown_rx).await.is_ok() && keep_alive_req {
+                ConnOutcome::KeepAlive
+            } else {
+                ConnOutcome::Close
+            };
+        }
+    };
+    if is_head {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n{}\r\n",
+            proxy_conn_header(keep_alive_req)
         );
-        if let Some(cl) = resolved_len {
+        return if write_all_bounded(socket, hdr.as_bytes(), shutdown_rx).await.is_ok() && keep_alive_req {
+            ConnOutcome::KeepAlive
+        } else {
+            ConnOutcome::Close
+        };
+    }
+
+    // 2. Make sure the first block is available before committing a status line.
+    let first_blk = start / RANGE_PROXY_BLOCK_BYTES;
+    let first_data = match primed {
+        Some((b, d)) if b == first_blk => d,
+        _ => match proxy_get_block(ctx, first_blk, shutdown_rx).await {
+            Ok(d) => d,
+            Err(err) => {
+                return handle_block_error(socket, ctx, err, is_head, range_hdr, keep_alive_req, shutdown_rx)
+                    .await
+            }
+        },
+    };
+
+    let body_len = end - start + 1;
+    let mut hdr = if parsed.is_some() {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\n"
+        )
+    } else {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n")
+    };
+    hdr.push_str(&format!("Content-Length: {body_len}\r\n"));
+    hdr.push_str(proxy_conn_header(keep_alive_req));
+    hdr.push_str("\r\n");
+    if write_all_bounded(socket, hdr.as_bytes(), shutdown_rx).await.is_err() {
+        return ConnOutcome::Close;
+    }
+
+    // 3. Body: aligned blocks from RAM / disk / upstream.
+    let mut pos = start;
+    let mut cur = Some((first_blk, first_data));
+    while pos <= end {
+        if ctx.is_stopped(shutdown_rx) {
+            return ConnOutcome::Close;
+        }
+        let blk = pos / RANGE_PROXY_BLOCK_BYTES;
+        let data = match cur.take() {
+            Some((b, d)) if b == blk => d,
+            _ => match proxy_get_block(ctx, blk, shutdown_rx).await {
+                Ok(d) => d,
+                Err(_) => return ConnOutcome::Close,
+            },
+        };
+        let blk_start = blk * RANGE_PROXY_BLOCK_BYTES;
+        let lo = (pos - blk_start) as usize;
+        let hi = ((end + 1 - blk_start) as usize).min(data.len());
+        if lo >= hi {
+            return ConnOutcome::Close;
+        }
+        if write_all_bounded(socket, &data[lo..hi], shutdown_rx).await.is_err() {
+            return ConnOutcome::Close;
+        }
+        pos += (hi - lo) as u64;
+    }
+    if keep_alive_req {
+        ConnOutcome::KeepAlive
+    } else {
+        ConnOutcome::Close
+    }
+}
+
+async fn handle_block_error(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &ProxyCtx,
+    err: BlockFetchError,
+    is_head: bool,
+    range_hdr: Option<String>,
+    keep_alive_req: bool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> ConnOutcome {
+    match err {
+        BlockFetchError::Cancelled => ConnOutcome::Close,
+        BlockFetchError::SwitchedToSpool => match ctx.current_spool() {
+            Some(spool) => {
+                serve_from_spool(socket, ctx, &spool, is_head, range_hdr, keep_alive_req, shutdown_rx)
+                    .await
+            }
+            None => {
+                write_http_error(socket, 502, shutdown_rx).await;
+                ConnOutcome::Close
+            }
+        },
+        BlockFetchError::Passthrough => {
+            serve_range_proxy_passthrough(socket, ctx, is_head, range_hdr, shutdown_rx).await
+        }
+        BlockFetchError::Status(code) => {
+            write_http_error(socket, if code == 0 { 502 } else { code }, shutdown_rx).await;
+            ConnOutcome::Close
+        }
+    }
+}
+
+/// Serves a request from the single background spool (`O(S)` upstream bandwidth no matter how
+/// many Range reads Media Foundation issues). Streams progressively as bytes arrive.
+async fn serve_from_spool(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &ProxyCtx,
+    spool: &ProxySpool,
+    is_head: bool,
+    range_hdr: Option<String>,
+    keep_alive_req: bool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> ConnOutcome {
+    let parsed = range_hdr.as_deref().and_then(parse_byte_range_header);
+    let ct = ctx.content_type();
+    let mut total = spool.total.or_else(|| ctx.known_total());
+    if total.is_none() {
+        let from_zero = matches!(parsed, None | Some((Some(0), None)));
+        if from_zero {
+            // Unknown length (chunked upstream): stream 0..EOF and close the connection.
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            );
+            if write_all_bounded(socket, hdr.as_bytes(), shutdown_rx).await.is_err() || is_head {
+                return ConnOutcome::Close;
+            }
+            let mut pos = 0u64;
+            loop {
+                let Some(p) = spool.wait_for(pos, shutdown_rx).await else {
+                    return ConnOutcome::Close;
+                };
+                if p.available <= pos {
+                    return ConnOutcome::Close;
+                }
+                let n = (p.available - pos).min(RANGE_PROXY_SPOOL_SLICE) as usize;
+                let Some(chunk) = spool.read_at(pos, n) else {
+                    return ConnOutcome::Close;
+                };
+                if write_all_bounded(socket, &chunk, shutdown_rx).await.is_err() {
+                    return ConnOutcome::Close;
+                }
+                pos += n as u64;
+            }
+        }
+        match spool.wait_for(u64::MAX, shutdown_rx).await {
+            Some(p) if p.eof => total = Some(p.available),
+            Some(_) => {
+                write_http_error(socket, 502, shutdown_rx).await;
+                return ConnOutcome::Close;
+            }
+            None => return ConnOutcome::Close,
+        }
+    }
+    let total = total.unwrap_or(0);
+    let (start, end) = match resolve_request_range(parsed, total) {
+        Ok(r) => r,
+        Err(()) => {
+            let resp = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n{}\r\n",
+                proxy_conn_header(keep_alive_req)
+            );
+            return if write_all_bounded(socket, resp.as_bytes(), shutdown_rx).await.is_ok() && keep_alive_req {
+                ConnOutcome::KeepAlive
+            } else {
+                ConnOutcome::Close
+            };
+        }
+    };
+    let (status, content_len) = if is_head {
+        ("HTTP/1.1 200 OK\r\n".to_string(), total)
+    } else if parsed.is_some() {
+        (
+            format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\n"),
+            end - start + 1,
+        )
+    } else {
+        ("HTTP/1.1 200 OK\r\n".to_string(), total)
+    };
+    let hdr = format!(
+        "{status}Content-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\n{}\r\n",
+        proxy_conn_header(keep_alive_req)
+    );
+    if write_all_bounded(socket, hdr.as_bytes(), shutdown_rx).await.is_err() {
+        return ConnOutcome::Close;
+    }
+    if !is_head {
+        let mut pos = start;
+        while pos <= end {
+            if ctx.is_stopped(shutdown_rx) {
+                return ConnOutcome::Close;
+            }
+            let Some(p) = spool.wait_for(pos, shutdown_rx).await else {
+                return ConnOutcome::Close;
+            };
+            if p.available <= pos {
+                return ConnOutcome::Close;
+            }
+            let upto = p.available.min(end + 1);
+            let n = (upto - pos).min(RANGE_PROXY_SPOOL_SLICE) as usize;
+            let Some(chunk) = spool.read_at(pos, n) else {
+                return ConnOutcome::Close;
+            };
+            if write_all_bounded(socket, &chunk, shutdown_rx).await.is_err() {
+                return ConnOutcome::Close;
+            }
+            pos += n as u64;
+        }
+    }
+    if keep_alive_req {
+        ConnOutcome::KeepAlive
+    } else {
+        ConnOutcome::Close
+    }
+}
+
+/// Legacy one-request-per-connection passthrough, used only for upstreams whose `206` replies are
+/// capped/unaligned/unknown-length (or when no spool file can be created).
+async fn serve_range_proxy_passthrough(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &ProxyCtx,
+    is_head: bool,
+    range_hdr: Option<String>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> ConnOutcome {
+    let cfg = &ctx.cfg;
+    let obs = &ctx.obs;
+    let stop = &ctx.stop;
+    if is_head {
+        let ct = ctx.content_type();
+        let mut hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n");
+        if let Some(cl) = ctx.known_total() {
             hdr.push_str(&format!("Content-Length: {cl}\r\n"));
         }
         hdr.push_str("Connection: close\r\n\r\n");
-        let _ = write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx).await;
-        return;
-    }
-
-    if !method_str.eq_ignore_ascii_case("GET") {
-        write_http_error(&mut socket, 405, &mut shutdown_rx).await;
-        return;
+        let _ = write_all_bounded(socket, hdr.as_bytes(), shutdown_rx).await;
+        return ConnOutcome::Close;
     }
 
     let mut resp = match send_upstream_with_failover(
-        &cfg,
-        &obs,
+        cfg,
+        obs,
         reqwest::Method::GET,
         range_hdr.as_deref(),
-        &stop,
-        &mut shutdown_rx,
+        stop,
+        shutdown_rx,
     )
     .await
     {
         Ok(r) => r,
         Err((code, _)) => {
-            write_http_error(&mut socket, code, &mut shutdown_rx).await;
-            return;
+            write_http_error(socket, code, shutdown_rx).await;
+            return ConnOutcome::Close;
         }
     };
 
@@ -2735,7 +3743,7 @@ async fn handle_range_proxy_conn(
         }
     }
 
-    // Fallback emulation if client asked for Range: bytes=start-end, but upstream ignored Range and returned 200 OK
+    // Emulate the requested slice if the upstream ignored `Range` and returned `200 OK`.
     if let (Some(ref r_hdr), 200) = (&range_hdr, up_status) {
         if let Some((Some(req_start), req_end_opt)) = parse_byte_range_header(r_hdr) {
             if req_start > 0 || req_end_opt.is_some() {
@@ -2744,8 +3752,8 @@ async fn handle_range_proxy_conn(
                         let resp_416 = format!(
                             "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         );
-                        let _ = write_all_bounded(&mut socket, resp_416.as_bytes(), &mut shutdown_rx).await;
-                        return;
+                        let _ = write_all_bounded(socket, resp_416.as_bytes(), shutdown_rx).await;
+                        return ConnOutcome::Close;
                     }
                     let actual_end = req_end_opt.map(|e| e.min(total - 1)).unwrap_or(total - 1);
                     if actual_end >= req_start {
@@ -2753,11 +3761,11 @@ async fn handle_range_proxy_conn(
                         let hdr = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {req_start}-{actual_end}/{total}\r\nContent-Length: {slice_len}\r\nConnection: close\r\n\r\n"
                         );
-                        if write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx)
+                        if write_all_bounded(socket, hdr.as_bytes(), shutdown_rx)
                             .await
                             .is_err()
                         {
-                            return;
+                            return ConnOutcome::Close;
                         }
                         let mut stream_pos = 0u64;
                         let mut sent = 0u64;
@@ -2781,13 +3789,9 @@ async fn handle_range_proxy_conn(
                                     if want_start < want_end {
                                         let lo = (want_start - c_start) as usize;
                                         let hi = (want_end - c_start) as usize;
-                                        if write_all_bounded(
-                                            &mut socket,
-                                            &chunk[lo..hi],
-                                            &mut shutdown_rx,
-                                        )
-                                        .await
-                                        .is_err()
+                                        if write_all_bounded(socket, &chunk[lo..hi], shutdown_rx)
+                                            .await
+                                            .is_err()
                                         {
                                             break;
                                         }
@@ -2797,14 +3801,8 @@ async fn handle_range_proxy_conn(
                                 Ok(None) | Err(_) => break,
                             }
                         }
-                        if !cap_head.is_empty() {
-                            if let Ok(mut g) = obs.lock() {
-                                if g.head_buf.len() < cap_head.len() {
-                                    g.head_buf = cap_head;
-                                }
-                            }
-                        }
-                        return;
+                        ctx.note_head(&cap_head);
+                        return ConnOutcome::Close;
                     }
                 }
             }
@@ -2827,23 +3825,18 @@ async fn handle_range_proxy_conn(
         hdr.push_str(&format!("Content-Length: {cl}\r\n"));
     }
     hdr.push_str("Connection: close\r\n\r\n");
-    if write_all_bounded(&mut socket, hdr.as_bytes(), &mut shutdown_rx)
+    if write_all_bounded(socket, hdr.as_bytes(), shutdown_rx)
         .await
         .is_err()
     {
-        return;
+        return ConnOutcome::Close;
     }
 
     let starts_at_zero = up_status == 200
         || up_content_range
             .as_deref()
             .is_some_and(|cr| parse_content_range_bounds(cr).0.is_some_and(|(s, _)| s == 0));
-    let mut cap_head: Vec<u8> = if starts_at_zero {
-        Vec::with_capacity(4096)
-    } else {
-        Vec::new()
-    };
-
+    let mut cap_head: Vec<u8> = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) || *shutdown_rx.borrow() {
             break;
@@ -2858,30 +3851,209 @@ async fn handle_range_proxy_conn(
                     let need = 4096 - cap_head.len();
                     cap_head.extend_from_slice(&chunk[..need.min(chunk.len())]);
                     if cap_head.len() >= 64 {
-                        if let Ok(mut g) = obs.lock() {
-                            if g.head_buf.len() < cap_head.len() {
-                                g.head_buf = cap_head.clone();
-                            }
-                        }
+                        ctx.note_head(&cap_head);
                     }
                 }
-                if write_all_bounded(&mut socket, &chunk, &mut shutdown_rx)
-                    .await
-                    .is_err()
-                {
+                if write_all_bounded(socket, &chunk, shutdown_rx).await.is_err() {
                     break;
                 }
             }
             Ok(None) | Err(_) => break,
         }
     }
-    if starts_at_zero && !cap_head.is_empty() {
-        if let Ok(mut g) = obs.lock() {
-            if g.head_buf.len() < cap_head.len() {
-                g.head_buf = cap_head;
+    if starts_at_zero {
+        ctx.note_head(&cap_head);
+    }
+    ConnOutcome::Close
+}
+
+/// Plaintext HTTP(S) audio that Media Foundation can decode directly from the proxy.
+pub fn is_progressive_stream_eligible(stream: &ResolvedAudioStream) -> bool {
+    if stream
+        .local_path
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+    {
+        return false;
+    }
+    let url = stream.url.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    let ext = stream
+        .file_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    !matches!(
+        ext.as_str(),
+        "mflac" | "mgg" | "qmc" | "qmc0" | "qmc3" | "qmcflac" | "qmcogg" | "mmp4" | "ncm" | "kgm" | "kwm"
+    )
+}
+
+/// Fetches and validates the first aligned block of a progressive stream (magic bytes must be a
+/// known plaintext audio container). The result seeds `RangeProxyServer` so MF's first reads hit RAM.
+/// Registered in `ACTIVE_DOWNLOAD_ABORT` so rapid track skips abort in-flight probes immediately.
+pub async fn probe_progressive_stream(
+    stream: &ResolvedAudioStream,
+    expected_gen: Option<u64>,
+) -> Result<ProgressiveSeed, String> {
+    if !is_progressive_stream_eligible(stream) {
+        return Err("stream not eligible for progressive playback".to_string());
+    }
+    let my_session_gen =
+        expected_gen.unwrap_or_else(|| PLAY_SESSION_GEN.load(Ordering::Acquire));
+    if expected_gen.is_some_and(|eg| PLAY_SESSION_GEN.load(Ordering::Acquire) != eg)
+        || my_session_gen < MIN_VALID_DOWNLOAD_SESSION_GEN.load(Ordering::Acquire)
+    {
+        return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+    }
+    let candidate_urls = build_candidate_urls(stream);
+    if candidate_urls.is_empty() {
+        return Err("音频流地址为空".to_string());
+    }
+    let my_gen = claim_download_gen_for_session(my_session_gen, expected_gen)?;
+    let referer = stream.referer.clone();
+    let cookie = stream.cookie.clone();
+    let extra_headers = stream.extra_headers.clone();
+    let default_ct = range_proxy_ext_and_mime(stream).1;
+
+    let join_handle = tokio::spawn(async move {
+        let mut last_err = "音频流地址为空".to_string();
+        for (idx, url) in candidate_urls.iter().enumerate() {
+            if is_download_superseded(my_gen, my_session_gen) {
+                return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+            let req = apply_stream_headers(
+                STREAM_HTTP.get(url),
+                &referer,
+                cookie.as_deref(),
+                &extra_headers,
+            )
+            .header("Range", format!("bytes=0-{}", RANGE_PROXY_BLOCK_BYTES - 1));
+            let attempt = async {
+                let mut resp = req
+                    .send()
+                    .await
+                    .map_err(|e| (true, format!("拉取音频流失败: {e}")))?;
+                let code = resp.status().as_u16();
+                if code != 200 && code != 206 {
+                    return Err((
+                        is_failover_http_status(code),
+                        format!("音频流返回 HTTP {code}"),
+                    ));
+                }
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let (bounds, cr_total) = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(parse_content_range_bounds)
+                    .unwrap_or((None, None));
+                let ignores_range = code == 200;
+                let total = if ignores_range {
+                    resp.content_length().filter(|&n| n > 0)
+                } else {
+                    cr_total
+                };
+                if total.is_some_and(|t| t < 4096) {
+                    return Err((false, "音频流内容过小或已失效".to_string()));
+                }
+                let want = if ignores_range {
+                    4096usize
+                } else {
+                    match (bounds, total) {
+                        (Some((0, e)), Some(t))
+                            if Some(e + 1) == Some(RANGE_PROXY_BLOCK_BYTES.min(t)) =>
+                        {
+                            (e + 1) as usize
+                        }
+                        _ => return Err((false, "上游 Range 响应不规范".to_string())),
+                    }
+                };
+                let mut data: Vec<u8> = Vec::with_capacity(want);
+                while data.len() < want {
+                    if is_download_superseded(my_gen, my_session_gen) {
+                        return Err((false, DOWNLOAD_CANCELLED_ERR.to_string()));
+                    }
+                    match resp.chunk().await {
+                        Ok(Some(c)) => data.extend_from_slice(&c),
+                        Ok(None) => break,
+                        Err(e) => return Err((true, format!("读取音频流分块失败: {e}"))),
+                    }
+                }
+                drop(resp);
+                if !ignores_range && data.len() < want {
+                    return Err((true, "音频流首块不完整".to_string()));
+                }
+                data.truncate(want);
+                if data.len() < 64 || detect_audio_magic_ext(&data[..64]).is_none() {
+                    return Err((false, "音频流格式无法渐进播放".to_string()));
+                }
+                let content_type =
+                    ct.map(|c| pick_proxy_content_type(Some(&c), default_ct));
+                Ok(ProgressiveSeed {
+                    data,
+                    total,
+                    content_type,
+                    url_idx: idx,
+                    upstream_ignores_range: ignores_range,
+                })
+            };
+            match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+                Ok(Ok(seed)) => {
+                    if is_download_superseded(my_gen, my_session_gen) {
+                        return Err(DOWNLOAD_CANCELLED_ERR.to_string());
+                    }
+                    return Ok(seed);
+                }
+                Ok(Err((retryable, e))) => {
+                    if is_download_cancelled_err(&e) {
+                        return Err(e);
+                    }
+                    last_err = e;
+                    if !retryable {
+                        return Err(last_err);
+                    }
+                }
+                Err(_) => last_err = "音频流首块请求超时".to_string(),
             }
         }
+        Err(last_err)
+    });
+
+    let abort_handle = join_handle.abort_handle();
+    {
+        let mut slot = ACTIVE_DOWNLOAD_ABORT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !is_download_superseded(my_gen, my_session_gen) {
+            *slot = Some((my_gen, my_session_gen, abort_handle));
+        } else {
+            abort_handle.abort();
+        }
     }
+
+    let res = match join_handle.await {
+        Ok(inner) => inner,
+        Err(e) if e.is_cancelled() => Err(format!("{STREAM_DOWNLOAD_CANCELLED_PREFIX}aborted")),
+        Err(e) => Err(format!("音频流探测任务异常: {e}")),
+    };
+
+    {
+        let mut slot = ACTIVE_DOWNLOAD_ABORT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(g, _, _)| *g == my_gen) {
+            *slot = None;
+        }
+    }
+    res
 }
 
 struct ProxyExitGuard(Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>);
@@ -3187,6 +4359,41 @@ pub fn start_playback_range_stream_for_gen(
     stream: ResolvedAudioStream,
     expected_gen: Option<u64>,
 ) -> Result<SmtcState, String> {
+    start_playback_range_stream_inner(backend_tag, tracks, jump_index, stream, None, None, expected_gen)
+}
+
+/// Progressive playback for direct HTTP(S) streams (NetEase / QQ): plays through the keep-alive
+/// `RangeProxyServer` seeded with the validated first block, writing every fetched block through
+/// to the persistent keyed stream cache (`cache_key`) and promoting it once fully downloaded.
+pub fn start_playback_progressive_for_gen(
+    backend_tag: &str,
+    tracks: Option<(Vec<AgentTrackInput>, usize)>,
+    jump_index: Option<usize>,
+    stream: ResolvedAudioStream,
+    cache_key: u64,
+    seed: ProgressiveSeed,
+    expected_gen: Option<u64>,
+) -> Result<SmtcState, String> {
+    start_playback_range_stream_inner(
+        backend_tag,
+        tracks,
+        jump_index,
+        stream,
+        Some(cache_key),
+        Some(seed),
+        expected_gen,
+    )
+}
+
+fn start_playback_range_stream_inner(
+    backend_tag: &str,
+    tracks: Option<(Vec<AgentTrackInput>, usize)>,
+    jump_index: Option<usize>,
+    stream: ResolvedAudioStream,
+    write_through_key: Option<u64>,
+    seed: Option<ProgressiveSeed>,
+    expected_gen: Option<u64>,
+) -> Result<SmtcState, String> {
     if let Some(eg) = expected_gen {
         if PLAY_SESSION_GEN.load(Ordering::Acquire) != eg {
             return Err(DOWNLOAD_CANCELLED_ERR.to_string());
@@ -3196,7 +4403,15 @@ pub fn start_playback_range_stream_for_gen(
     // Start RangeProxyServer BEFORE mutating `PLAYER` or bumping `PLAY_SESSION_GEN`.
     // `RangeProxyServer` stays armed so if `expected_gen` is superseded before lock commit,
     // dropping `proxy` shuts it down cleanly without disturbing the active track.
-    let mut proxy = RangeProxyServer::start(stream.clone())?;
+    let mut proxy = if write_through_key.is_none() && seed.is_none() {
+        RangeProxyServer::start(stream.clone())?
+    } else {
+        RangeProxyServer::start_ex(
+            stream.clone(),
+            write_through_key.map(|k| RangeProxyWriteThrough::for_stream(&stream, k)),
+            seed,
+        )?
+    };
 
     let preview_dur_sec = if let Some((ref q, idx)) = tracks {
         q.get(idx.min(q.len().saturating_sub(1)))
@@ -3228,6 +4443,7 @@ pub fn start_playback_range_stream_for_gen(
     let stream_clone = stream.clone();
     let active_source_spec = ActiveSourceSpec::RangeStream {
         stream: stream.clone(),
+        write_through_key,
     };
     let tag_owned = backend_tag.to_string();
 
@@ -3243,11 +4459,6 @@ pub fn start_playback_range_stream_for_gen(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
-        let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
-            proxy.disarm_and_take_parts();
-        let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
-        let proxy_exit_guard = ProxyExitGuard(Some((proxy_stop_flag, proxy_shutdown_tx)));
-
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
@@ -3255,6 +4466,11 @@ pub fn start_playback_range_stream_for_gen(
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         cancel_downloads_older_than_inner(gen);
+        proxy.bind_session_gen(gen);
+        let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
+            proxy.disarm_and_take_parts();
+        let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
+        let proxy_exit_guard = ProxyExitGuard(Some((proxy_stop_flag, proxy_shutdown_tx)));
 
         if let Some((q, idx)) = tracks {
             if !q.is_empty() {
@@ -3393,7 +4609,14 @@ fn respawn_worker_from_spec(
 ) -> Result<SmtcState, String> {
     let target_sec = initial_seek_sec.max(0.0);
     let mut proxy_opt = match &spec {
-        ActiveSourceSpec::RangeStream { stream } => Some(RangeProxyServer::start(stream.clone())?),
+        ActiveSourceSpec::RangeStream {
+            stream,
+            write_through_key,
+        } => Some(RangeProxyServer::start_ex(
+            stream.clone(),
+            write_through_key.map(|k| RangeProxyWriteThrough::for_stream(stream, k)),
+            None,
+        )?),
         ActiveSourceSpec::LocalFile { .. } => None,
     };
 
@@ -3460,10 +4683,11 @@ fn respawn_worker_from_spec(
                         None,
                         None,
                     ),
-                    ActiveSourceSpec::RangeStream { stream } => {
+                    ActiveSourceSpec::RangeStream { stream, .. } => {
                         let mut proxy = proxy_opt
                             .take()
                             .ok_or_else(|| "本地流代理初始化失败".to_string())?;
+                        proxy.bind_session_gen(gen);
                         let (local_url, observed, p_stop, p_tx, p_join) =
                             proxy.disarm_and_take_parts();
                         let pair = (Arc::clone(&p_stop), p_tx.clone());
@@ -5656,12 +6880,18 @@ mod tests {
             assert_eq!(&full_bytes[..], &payload[..]);
         });
 
-        // Verify custom headers forwarded to healthy fallback upstream & 403 primary was only hit once
+        // Verify custom headers forwarded to healthy fallback upstream & 403 primary was only hit once.
+        // With the 1 MiB aligned read-ahead cache, Range GET caches the whole 4096-byte block 0 so
+        // the subsequent Full GET hits RAM (2 upstream hits total: HEAD + block 0).
         {
             let h403 = rec_403.lock().unwrap();
             assert_eq!(h403.len(), 1, "primary 403 URL should be bypassed after failover");
             let hok = rec_ok.lock().unwrap();
-            assert!(hok.len() >= 3);
+            assert_eq!(
+                hok.len(),
+                2,
+                "expected HEAD + single block-0 fetch (Full GET served from RAM cache)"
+            );
             for h in hok.iter() {
                 assert_eq!(
                     h.get("referer").map(String::as_str),
@@ -5723,6 +6953,385 @@ mod tests {
             );
             let bytes = resp.bytes().await.expect("bytes");
             assert_eq!(&bytes[..], &payload[100..200]);
+        });
+
+        proxy.shutdown();
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_ok.join();
+    }
+
+    async fn read_http_response_on_socket(
+        sock: &mut tokio::net::TcpStream,
+        buf: &mut Vec<u8>,
+    ) -> Option<(String, HashMap<String, String>, Vec<u8>)> {
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut tmp))
+                .await
+                .ok()?
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let hdr_text = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+        buf.drain(..hdr_end + 4);
+        let mut lines = hdr_text.lines();
+        let status_line = lines.next()?.to_string();
+        let mut hdrs = HashMap::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let cl = hdrs
+            .get("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < cl {
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut tmp))
+                .await
+                .ok()?
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body: Vec<u8> = buf.drain(..cl).collect();
+        Some((status_line, hdrs, body))
+    }
+
+    #[test]
+    fn range_proxy_keep_alive_serves_multiple_ranges_on_single_tcp_socket() {
+        let payload: Vec<u8> = (0..65_536u32).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, false, Arc::clone(&rec));
+
+        let stream = ResolvedAudioStream {
+            url: url_ok,
+            file_ext: "flac".to_string(),
+            codec: "FLAC".to_string(),
+            use_range_stream: true,
+            ..Default::default()
+        };
+        let mut proxy = RangeProxyServer::start(stream).expect("start proxy");
+        let addr_str = proxy
+            .local_url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            // Single TCP connection reused across 4 keep-alive Range requests + 1 Connection: close
+            let mut sock = tokio::net::TcpStream::connect(&addr_str)
+                .await
+                .expect("connect proxy");
+            let mut rbuf = Vec::new();
+            let ranges: [(usize, usize); 4] = [
+                (0, 1023),
+                (1024, 4095),
+                (16_384, 24_575),
+                (60_000, 65_535),
+            ];
+            for (s, e) in ranges {
+                let req = format!(
+                    "GET /stream.flac HTTP/1.1\r\nHost: {addr_str}\r\nRange: bytes={s}-{e}\r\n\r\n"
+                );
+                sock.write_all(req.as_bytes()).await.expect("write req");
+                let (status, hdrs, body) = read_http_response_on_socket(&mut sock, &mut rbuf)
+                    .await
+                    .expect("keep-alive response");
+                assert!(status.starts_with("HTTP/1.1 206"), "status={status}");
+                assert_eq!(
+                    hdrs.get("connection").map(String::as_str),
+                    Some("keep-alive")
+                );
+                assert_eq!(
+                    hdrs.get("content-range").map(String::as_str),
+                    Some(format!("bytes {s}-{e}/65536").as_str())
+                );
+                assert_eq!(&body[..], &payload[s..=e]);
+            }
+
+            // Explicit `Connection: close` finishes cleanly and closes the socket
+            let close_req = format!(
+                "GET /stream.flac HTTP/1.1\r\nHost: {addr_str}\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(close_req.as_bytes())
+                .await
+                .expect("write close req");
+            let (status, hdrs, body) = read_http_response_on_socket(&mut sock, &mut rbuf)
+                .await
+                .expect("close response");
+            assert!(status.starts_with("HTTP/1.1 206"));
+            assert_eq!(hdrs.get("connection").map(String::as_str), Some("close"));
+            assert_eq!(&body[..], &payload[0..64]);
+
+            let mut eof_probe = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut eof_probe))
+                .await
+                .expect("eof timeout")
+                .expect("eof read");
+            assert_eq!(n, 0, "proxy must close socket after Connection: close");
+        });
+
+        // All 5 reads fell inside block 0 -> only 1 upstream fetch!
+        assert_eq!(rec.lock().unwrap().len(), 1);
+
+        proxy.shutdown();
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_ok.join();
+    }
+
+    #[test]
+    fn range_proxy_read_ahead_cache_coalesces_reads_and_promotes_write_through() {
+        // 1.5 MiB payload starting with valid `fLaC` magic so write-through promotes to `.flac`
+        let total = 1536 * 1024usize;
+        let mut payload: Vec<u8> = (0..total).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        payload[0..4].copy_from_slice(b"fLaC");
+
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, false, Arc::clone(&rec));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_wt_test_{}_{}",
+            std::process::id(),
+            RANGE_PROXY_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cache_key = stable_stream_cache_key("netease", "ne:12345", "lossless");
+        let wt = RangeProxyWriteThrough {
+            dir: tmp_dir.clone(),
+            key: cache_key,
+            fallback_ext: "flac",
+        };
+
+        let stream = ResolvedAudioStream {
+            url: url_ok,
+            file_ext: "flac".to_string(),
+            codec: "FLAC".to_string(),
+            use_range_stream: true,
+            ..Default::default()
+        };
+        let mut proxy = RangeProxyServer::start_ex(stream, Some(wt), None).expect("start proxy");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("client");
+
+            // 8 x 64 KiB reads inside the first 1 MiB -> EXACTLY 1 upstream 1 MiB block fetch!
+            for idx in 0..8usize {
+                let s = idx * 65_536;
+                let e = s + 65_535;
+                let resp = client
+                    .get(&proxy.local_url)
+                    .header("Range", format!("bytes={s}-{e}"))
+                    .send()
+                    .await
+                    .expect("64k read");
+                assert_eq!(resp.status().as_u16(), 206);
+                let bytes = resp.bytes().await.expect("64k bytes");
+                assert_eq!(&bytes[..], &payload[s..=e]);
+            }
+            assert_eq!(
+                rec.lock().unwrap().len(),
+                1,
+                "8 x 64 KiB reads must coalesce into a single 1 MiB upstream fetch"
+            );
+            assert!(
+                find_cached_stream_file(&tmp_dir, cache_key).is_none(),
+                "incomplete stream must NOT be promoted to persistent cache yet"
+            );
+
+            // Read across block 1 boundary -> triggers 2nd upstream fetch and completes [0..total)
+            let s2 = 1024 * 1024;
+            let e2 = total - 1;
+            let resp2 = client
+                .get(&proxy.local_url)
+                .header("Range", format!("bytes={s2}-{e2}"))
+                .send()
+                .await
+                .expect("tail read");
+            assert_eq!(resp2.status().as_u16(), 206);
+            let bytes2 = resp2.bytes().await.expect("tail bytes");
+            assert_eq!(&bytes2[..], &payload[s2..=e2]);
+            assert_eq!(rec.lock().unwrap().len(), 2);
+        });
+
+        let promoted = find_cached_stream_file(&tmp_dir, cache_key)
+            .expect("fully downloaded stream must be promoted to persistent cache");
+        assert!(promoted.to_string_lossy().ends_with(".flac"));
+        let disk_bytes = fs::read(&promoted).expect("read promoted cache");
+        assert_eq!(disk_bytes, payload);
+
+        proxy.shutdown();
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_ok.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn range_proxy_non_range_200_ok_spools_once_for_ten_range_reads() {
+        let payload: Vec<u8> = (0..262_144u32).map(|i| ((i * 53 + 19) & 0xFF) as u8).collect();
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        // ignore_range = true -> upstream always answers 200 OK with the full body
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, true, Arc::clone(&rec));
+
+        let stream = ResolvedAudioStream {
+            url: url_ok,
+            file_ext: "mp3".to_string(),
+            codec: "MP3".to_string(),
+            use_range_stream: true,
+            ..Default::default()
+        };
+        let mut proxy = RangeProxyServer::start(stream).expect("start proxy");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("client");
+
+            // 10 sequential Range reads across the file (including backward seek on #9)
+            let windows: [(usize, usize); 10] = [
+                (0, 16_383),
+                (16_384, 32_767),
+                (32_768, 65_535),
+                (65_536, 98_303),
+                (98_304, 131_071),
+                (131_072, 163_839),
+                (163_840, 196_607),
+                (196_608, 229_375),
+                (4_096, 20_479),
+                (229_376, 262_143),
+            ];
+            for (s, e) in windows {
+                let resp = client
+                    .get(&proxy.local_url)
+                    .header("Range", format!("bytes={s}-{e}"))
+                    .send()
+                    .await
+                    .expect("spooled range GET");
+                assert_eq!(resp.status().as_u16(), 206);
+                assert_eq!(
+                    resp.headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok()),
+                    Some(format!("bytes {s}-{e}/262144").as_str())
+                );
+                let bytes = resp.bytes().await.expect("spooled bytes");
+                assert_eq!(&bytes[..], &payload[s..=e]);
+            }
+        });
+
+        // O(S) guarantee: upstream hit EXACTLY ONCE across all 10 Range reads!
+        assert_eq!(
+            rec.lock().unwrap().len(),
+            1,
+            "non-Range 200 OK upstream must be hit exactly once (single spool)"
+        );
+
+        proxy.shutdown();
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_ok.join();
+    }
+
+    #[test]
+    fn range_proxy_closes_keep_alive_on_session_gen_mismatch_and_progressive_eligibility() {
+        // 1. Progressive eligibility guardrails
+        let mut s = ResolvedAudioStream {
+            url: "https://m8.music.126.net/song.flac".to_string(),
+            file_ext: "flac".to_string(),
+            ..Default::default()
+        };
+        assert!(is_progressive_stream_eligible(&s));
+        s.file_ext = "mflac".to_string();
+        assert!(!is_progressive_stream_eligible(&s));
+        s.file_ext = "ncm".to_string();
+        assert!(!is_progressive_stream_eligible(&s));
+        s.file_ext = "mp3".to_string();
+        s.local_path = Some("C:\\music\\a.mp3".to_string());
+        assert!(!is_progressive_stream_eligible(&s));
+
+        // 2. Keep-alive closes immediately once PLAY_SESSION_GEN moves past bound session_gen
+        let payload: Vec<u8> = (0..16_384u32).map(|i| (i & 0xFF) as u8).collect();
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, false, Arc::clone(&rec));
+
+        let stream = ResolvedAudioStream {
+            url: url_ok,
+            file_ext: "mp3".to_string(),
+            use_range_stream: true,
+            ..Default::default()
+        };
+        let mut proxy = RangeProxyServer::start(stream).expect("start proxy");
+        let bound_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        proxy.bind_session_gen(bound_gen);
+        let addr_str = proxy
+            .local_url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let mut sock = tokio::net::TcpStream::connect(&addr_str)
+                .await
+                .expect("connect");
+            let mut rbuf = Vec::new();
+            let req1 = format!(
+                "GET /stream.mp3 HTTP/1.1\r\nHost: {addr_str}\r\nRange: bytes=0-511\r\n\r\n"
+            );
+            sock.write_all(req1.as_bytes()).await.expect("write req1");
+            let (status, _, body) = read_http_response_on_socket(&mut sock, &mut rbuf)
+                .await
+                .expect("resp1");
+            assert!(status.starts_with("HTTP/1.1 206"));
+            assert_eq!(&body[..], &payload[0..512]);
+
+            // Simulate track skip bumping PLAY_SESSION_GEN
+            let _next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            let req2 = format!(
+                "GET /stream.mp3 HTTP/1.1\r\nHost: {addr_str}\r\nRange: bytes=512-1023\r\n\r\n"
+            );
+            let _ = sock.write_all(req2.as_bytes()).await;
+            let second = read_http_response_on_socket(&mut sock, &mut rbuf).await;
+            assert!(
+                second.is_none(),
+                "keep-alive connection must close cleanly after session_gen mismatch"
+            );
         });
 
         proxy.shutdown();

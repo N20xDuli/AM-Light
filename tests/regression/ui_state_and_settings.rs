@@ -1528,6 +1528,7 @@ fn test_phase2_perf_ui_revisions_zero_clone_idle_cadence_and_search() {
         artwork_url: Some("https://is1-ssl.mzstatic.com/a/600x600bb.jpg".to_string()),
         tracks: Vec::new(),
         updated_unix_sec: 1_700_000_000,
+        last_modified_date: None,
     };
     cache
         .details

@@ -1699,6 +1699,40 @@ pub struct CachedPlaylistDetail {
     pub artwork_url: Option<String>,
     pub tracks: Vec<AgentTrackInput>,
     pub updated_unix_sec: u64,
+    /// Apple Music `attributes.lastModifiedDate` observed for this library playlist when it was
+    /// last synced. Used to skip refetching unchanged playlists during background sync.
+    /// `#[serde(default)]` keeps legacy `playlists_cache_v1.json` files loading cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_date: Option<String>,
+}
+
+/// Process-wide hand-off of Apple Music `lastModifiedDate` values captured by the background
+/// playlist sync, consumed by `PlaylistDiskCache::upsert_detail` when the matching detail lands.
+static NOTED_PLAYLIST_LAST_MODIFIED: once_cell::sync::Lazy<
+    std::sync::Mutex<HashMap<String, String>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Records the remote `lastModifiedDate` of a playlist whose detail is about to be delivered via
+/// `AsyncMsg::PlaylistBackgroundUpdated`, so the next cache upsert persists it.
+pub(crate) fn note_playlist_last_modified(id: &str, ts: &str) {
+    if id.is_empty() || ts.is_empty() {
+        return;
+    }
+    let mut g = NOTED_PLAYLIST_LAST_MODIFIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Bounded: stale notes (backend switched before delivery) never grow without limit.
+    if g.len() >= 512 && !g.contains_key(id) {
+        g.clear();
+    }
+    g.insert(id.to_string(), ts.to_string());
+}
+
+fn take_noted_playlist_last_modified(id: &str) -> Option<String> {
+    NOTED_PLAYLIST_LAST_MODIFIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
 }
 
 impl CachedPlaylistDetail {
@@ -1712,6 +1746,7 @@ impl CachedPlaylistDetail {
             artwork_url: d.artwork_url.clone(),
             tracks: d.tracks.clone(),
             updated_unix_sec: now_unix,
+            last_modified_date: None,
         }
     }
 
@@ -1797,11 +1832,18 @@ impl PlaylistDiskCache {
     }
 
     pub fn upsert_detail(&mut self, detail: &ContainerDetailData, now_unix: u64) {
+        // A freshly noted remote `lastModifiedDate` wins; otherwise keep the previous value. The
+        // incoming detail is always at least as fresh as the previously recorded timestamp, so a
+        // retained timestamp can only cause an extra (never a missed) refetch on the next sync.
+        let prev_lmd = self
+            .details
+            .get(&detail.id)
+            .and_then(|p| p.last_modified_date.clone());
+        let mut entry = CachedPlaylistDetail::from_detail(detail, now_unix);
+        entry.last_modified_date = take_noted_playlist_last_modified(&detail.id).or(prev_lmd);
         self.details.insert(
             detail.id.clone(),
-            SharedPlaylistDetail(std::sync::Arc::new(CachedPlaylistDetail::from_detail(
-                detail, now_unix,
-            ))),
+            SharedPlaylistDetail(std::sync::Arc::new(entry)),
         );
         if self.details.len() > 64 {
             let mut ages: Vec<(String, u64)> = self
@@ -2074,5 +2116,75 @@ impl Drop for InFlightGuard {
         self.counter
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         AppUi::post_ui_wake(self.wake_hwnd);
+    }
+}
+
+#[cfg(test)]
+mod playlist_cache_lmd_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_cached_playlist_detail_json_without_last_modified_loads() {
+        let legacy = r#"{
+            "schema_version": 3,
+            "sidebar_playlists": [],
+            "details": {
+                "p.legacy": {
+                    "id": "p.legacy",
+                    "kind": "library-playlists",
+                    "title": "Legacy",
+                    "subtitle": "",
+                    "description": "",
+                    "artwork_url": null,
+                    "tracks": [],
+                    "updated_unix_sec": 42
+                }
+            },
+            "last_sync_unix_sec": 42
+        }"#;
+        let cache: PlaylistDiskCache = serde_json::from_str(legacy).expect("legacy cache parses");
+        let det = cache.details.get("p.legacy").expect("legacy detail present");
+        assert_eq!(det.title, "Legacy");
+        assert_eq!(det.updated_unix_sec, 42);
+        assert_eq!(det.last_modified_date, None);
+
+        // Round-trip: absent value is not serialized, present value survives.
+        let txt = serde_json::to_string(&cache).expect("serialize");
+        assert!(!txt.contains("last_modified_date"));
+        let mut d2 = (**det).clone();
+        d2.last_modified_date = Some("2026-01-02T03:04:05Z".to_string());
+        let back: CachedPlaylistDetail =
+            serde_json::from_str(&serde_json::to_string(&d2).unwrap()).unwrap();
+        assert_eq!(back.last_modified_date.as_deref(), Some("2026-01-02T03:04:05Z"));
+    }
+
+    #[test]
+    fn upsert_detail_persists_noted_last_modified_and_retains_previous() {
+        let id = "p.lmd-upsert-test";
+        let detail = CachedPlaylistDetail {
+            id: id.to_string(),
+            kind: "library-playlists".to_string(),
+            tracks: vec![AgentTrackInput::default()],
+            ..Default::default()
+        }
+        .to_detail();
+        let mut cache = PlaylistDiskCache::default();
+        cache.upsert_detail(&detail, 1);
+        assert_eq!(cache.details[id].last_modified_date, None);
+
+        note_playlist_last_modified(id, "2026-05-05T00:00:00Z");
+        cache.upsert_detail(&detail, 2);
+        assert_eq!(
+            cache.details[id].last_modified_date.as_deref(),
+            Some("2026-05-05T00:00:00Z")
+        );
+
+        // Note consumed; a later (user-opened) refresh keeps the recorded timestamp.
+        cache.upsert_detail(&detail, 3);
+        assert_eq!(
+            cache.details[id].last_modified_date.as_deref(),
+            Some("2026-05-05T00:00:00Z")
+        );
+        assert_eq!(cache.details[id].updated_unix_sec, 3);
     }
 }

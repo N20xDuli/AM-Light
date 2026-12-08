@@ -1235,6 +1235,9 @@ impl AppUi {
         }
         let in_flight_flag = std::sync::Arc::clone(&self.playlist_sync_in_flight);
         let backend = self.settings.playback_backend;
+        *ACTIVE_PLAYLIST_SYNC_BACKEND
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(backend);
         let sf = self.settings.storefront.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
@@ -1262,15 +1265,42 @@ impl AppUi {
             }
         }
 
+        // Snapshot of what is already cached so the async task can skip unchanged playlists.
+        let cached_state = Self::snapshot_cached_playlist_sync_state(
+            &self.playlist_cache,
+            &self.detail_mem_cache,
+            backend,
+        );
+        // The open detail view keeps its catalog `editorialVideo` probe; everything else skips it.
+        let open_route_id = match self.route {
+            PageRoute::ContainerDetail { ref id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        // `schedule_background_prewarm` skips its own `v1/me/library/playlists` request while this
+        // sync is in flight, so publish the result to the Library route cache as well.
+        let publish_library_route = self.settings.page_cache_enabled;
+
         self.rt.spawn(async move {
-            struct SyncInFlightGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            struct SyncInFlightGuard(
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+                PlaybackBackend,
+            );
             impl Drop for SyncInFlightGuard {
                 fn drop(&mut self) {
+                    {
+                        let mut g = ACTIVE_PLAYLIST_SYNC_BACKEND
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *g == Some(self.1) {
+                            *g = None;
+                        }
+                    }
                     self.0.store(false, std::sync::atomic::Ordering::Release);
                 }
             }
-            let _sync_guard = SyncInFlightGuard(in_flight_flag);
+            let _sync_guard = SyncInFlightGuard(in_flight_flag, backend);
 
+            let mut remote_lmd: HashMap<String, String> = HashMap::new();
             if let Ok(items) = am_api::fetch_am_paginated_data(
                 "v1/me/library/playlists?limit=100&l=zh-Hans-CN",
                 Some(utok.clone()),
@@ -1280,11 +1310,23 @@ impl AppUi {
             )
             .await
             {
+                remote_lmd = extract_playlist_last_modified_map(&items);
                 let cards = parse_media_cards_slice(&items, "library-playlists");
+                drop(items);
                 for c in &cards {
                     if c.kind.contains("playlist") && seen_ids.insert(c.id.clone()) {
                         targets.push((c.kind.clone(), c.id.clone(), c.title.clone()));
                     }
+                }
+                if get_active_playback_backend() != backend {
+                    return;
+                }
+                if publish_library_route {
+                    let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                        backend,
+                        route_key: "playlists".to_string(),
+                        cards: cards.clone(),
+                    });
                 }
                 let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                     backend,
@@ -1292,19 +1334,57 @@ impl AppUi {
                 });
                 Self::post_ui_wake(hwnd);
             }
-            targets.truncate(64);
-            for (kind, id, title_hint) in targets {
-                if get_active_playback_backend() != backend {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                if get_active_playback_backend() != backend {
-                    return;
-                }
-                if let Ok(detail) =
-                    Self::fetch_container_detail_api(sf.clone(), Some(utok.clone()), kind, id, title_hint)
+
+            let mut to_fetch = select_playlists_needing_sync(targets, &remote_lmd, &cached_state);
+            to_fetch.truncate(64);
+            if to_fetch.is_empty() {
+                return;
+            }
+
+            // Bounded concurrency (no artificial inter-request sleep).
+            let mut queue = to_fetch.into_iter();
+            let mut set: tokio::task::JoinSet<Option<(ContainerDetailData, Option<String>)>> =
+                tokio::task::JoinSet::new();
+            loop {
+                while set.len() < PLAYLIST_SYNC_CONCURRENCY {
+                    let Some(target) = queue.next() else {
+                        break;
+                    };
+                    if get_active_playback_backend() != backend {
+                        set.abort_all();
+                        return;
+                    }
+                    let skip_editorial_video = open_route_id.as_deref() != Some(target.id.as_str());
+                    let sf_t = sf.clone();
+                    let utok_t = utok.clone();
+                    set.spawn(async move {
+                        if get_active_playback_backend() != backend {
+                            return None;
+                        }
+                        Self::fetch_container_detail_api_ex(
+                            sf_t,
+                            Some(utok_t),
+                            target.kind,
+                            target.id,
+                            target.title_hint,
+                            skip_editorial_video,
+                        )
                         .await
-                {
+                        .ok()
+                        .map(|d| (d, target.remote_lmd))
+                    });
+                }
+                let Some(joined) = set.join_next().await else {
+                    break;
+                };
+                if get_active_playback_backend() != backend {
+                    set.abort_all();
+                    return;
+                }
+                if let Ok(Some((detail, lmd))) = joined {
+                    if let Some(ts) = lmd.as_deref() {
+                        note_playlist_last_modified(&detail.id, ts);
+                    }
                     let _ = tx.send(AsyncMsg::PlaylistBackgroundUpdated {
                         backend,
                         data: detail,
@@ -1313,6 +1393,26 @@ impl AppUi {
                 }
             }
         });
+    }
+
+    /// Builds `playlist_id -> (cached lastModifiedDate, cached tracks non-empty)` from the disk
+    /// playlist cache, also counting tracks found in the in-memory detail cache.
+    pub(in crate::app_ui) fn snapshot_cached_playlist_sync_state(
+        disk: &PlaylistDiskCache,
+        mem: &HashMap<String, (std::sync::Arc<ContainerDetailData>, Instant)>,
+        backend: PlaybackBackend,
+    ) -> HashMap<String, (Option<String>, bool)> {
+        let mut out: HashMap<String, (Option<String>, bool)> =
+            HashMap::with_capacity(disk.details.len());
+        for (id, det) in &disk.details {
+            let mut has_tracks = !det.tracks.is_empty();
+            if !has_tracks {
+                let k = Self::detail_cache_key(backend, &det.kind, id);
+                has_tracks = mem.get(&k).is_some_and(|(d, _)| !d.tracks.is_empty());
+            }
+            out.insert(id.clone(), (det.last_modified_date.clone(), has_tracks));
+        }
+        out
     }
 
     pub fn fetch_container_detail(&mut self, kind: String, id: String, title_hint: String) {
@@ -1662,6 +1762,19 @@ impl AppUi {
         id: String,
         title_hint: String,
     ) -> Result<ContainerDetailData, String> {
+        Self::fetch_container_detail_api_ex(sf, utok, kind, id, title_hint, false).await
+    }
+
+    /// Same as `fetch_container_detail_api`; `skip_editorial_video` skips the extra catalog
+    /// `editorialVideo` probe for library containers (background sync never shows motion covers).
+    pub async fn fetch_container_detail_api_ex(
+        sf: String,
+        utok: Option<String>,
+        kind: String,
+        id: String,
+        title_hint: String,
+        skip_editorial_video: bool,
+    ) -> Result<ContainerDetailData, String> {
                 if let Some(be) = Self::platform_detail_backend_for_kind(&kind) {
                     let ctx = runtime_ctx::fetch_context_for(be);
                     let det = backends::backend_for(be)
@@ -1818,20 +1931,35 @@ impl AppUi {
                     } else {
                         20
                     };
-                    let meta_path = format!(
-                        "v1/me/library/{sub}/{id}?include=catalog&extend=editorialVideo&extend%5Balbums%5D=editorialVideo&extend%5Bplaylists%5D=editorialVideo&l=zh-Hans-CN"
-                    );
+                    let meta_path = if skip_editorial_video {
+                        format!("v1/me/library/{sub}/{id}?include=catalog&l=zh-Hans-CN")
+                    } else {
+                        format!(
+                            "v1/me/library/{sub}/{id}?include=catalog&extend=editorialVideo&extend%5Balbums%5D=editorialVideo&extend%5Bplaylists%5D=editorialVideo&l=zh-Hans-CN"
+                        )
+                    };
                     let tracks_path = format!(
                         "v1/me/library/{sub}/{id}/tracks?include=catalog&extend=audioTraits&limit=100&l=zh-Hans-CN"
                     );
                     let sf_m = sf.clone();
                     let utok_m = utok.clone();
+                    let id_m = id.clone();
                     let meta_and_motion_fut = async move {
                         let meta_json =
                             am_api::fetch_am_api(meta_path, utok_m.clone(), None, Some(sf_m.clone()))
                                 .await
                                 .ok();
                         let root = meta_json.as_ref().and_then(|j| j.pointer("/data/0"));
+                        if sub == "playlists" {
+                            if let Some(lmd) = root
+                                .and_then(|r| r.pointer("/attributes/lastModifiedDate"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                note_playlist_last_modified(&id_m, lmd);
+                            }
+                        }
                         let cat_id = root.and_then(|r| {
                             r.pointer("/relationships/catalog/data/0/id")
                                 .or_else(|| r.pointer("/attributes/playParams/globalId"))
@@ -1847,7 +1975,7 @@ impl AppUi {
                                 root.and_then(|r| r.get("attributes"))
                                     .and_then(am_api::extract_editorial_motion_video_from_attrs)
                             });
-                        if motion_video_url.is_none() {
+                        if motion_video_url.is_none() && !skip_editorial_video {
                             if let Some(ref cid) = cat_id {
                                 let cat_path = format!(
                                     "v1/catalog/{sf_m}/{sub}/{cid}?extend=editorialVideo&l=zh-Hans-CN"
@@ -2496,5 +2624,156 @@ impl AppUi {
             return true;
         }
         false
+    }
+}
+
+/// Maximum concurrent detail requests during Apple Music background playlist sync.
+pub(in crate::app_ui) const PLAYLIST_SYNC_CONCURRENCY: usize = 4;
+
+/// Backend of the currently running background playlist sync (if any).
+static ACTIVE_PLAYLIST_SYNC_BACKEND: once_cell::sync::Lazy<std::sync::Mutex<Option<PlaybackBackend>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+/// True while `dispatch_background_playlist_sync` is fetching `v1/me/library/playlists` (and the
+/// details after it) for `backend`.
+pub(in crate::app_ui) fn playlist_sync_running_for(backend: PlaybackBackend) -> bool {
+    *ACTIVE_PLAYLIST_SYNC_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        == Some(backend)
+}
+
+/// One playlist the background sync decided to (re)fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app_ui) struct PlaylistSyncTarget {
+    pub kind: String,
+    pub id: String,
+    pub title_hint: String,
+    /// Remote `attributes.lastModifiedDate` from `v1/me/library/playlists`, when known.
+    pub remote_lmd: Option<String>,
+}
+
+/// Extracts `id -> attributes.lastModifiedDate` from raw `v1/me/library/playlists` items.
+pub(in crate::app_ui) fn extract_playlist_last_modified_map(items: &[Value]) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(items.len());
+    for it in items {
+        let Some(id) = it.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(ts) = it
+            .pointer("/attributes/lastModifiedDate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(id.to_string(), ts.to_string());
+        }
+    }
+    out
+}
+
+/// Incremental diff: keeps only playlists whose remote `lastModifiedDate` is unknown, differs from
+/// the cached value, or whose cached copy has no tracks. Unchanged playlists produce 0 requests.
+pub(in crate::app_ui) fn select_playlists_needing_sync(
+    targets: Vec<(String, String, String)>,
+    remote_lmd: &HashMap<String, String>,
+    cached: &HashMap<String, (Option<String>, bool)>,
+) -> Vec<PlaylistSyncTarget> {
+    targets
+        .into_iter()
+        .filter_map(|(kind, id, title_hint)| {
+            let remote = remote_lmd.get(&id).cloned();
+            let unchanged = match (remote.as_deref(), cached.get(&id)) {
+                (Some(r), Some((Some(c), true))) => r == c,
+                _ => false,
+            };
+            if unchanged {
+                None
+            } else {
+                Some(PlaylistSyncTarget {
+                    kind,
+                    id,
+                    title_hint,
+                    remote_lmd: remote,
+                })
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod playlist_sync_diff_tests {
+    use super::*;
+
+    fn t(id: &str) -> (String, String, String) {
+        ("library-playlists".to_string(), id.to_string(), format!("T {id}"))
+    }
+
+    #[test]
+    fn extract_lmd_map_reads_attributes() {
+        let items = vec![
+            serde_json::json!({"id": "p.A", "attributes": {"name": "A", "lastModifiedDate": "2026-01-01T00:00:00Z"}}),
+            serde_json::json!({"id": "p.B", "attributes": {"name": "B"}}),
+            serde_json::json!({"attributes": {"lastModifiedDate": "x"}}),
+        ];
+        let m = extract_playlist_last_modified_map(&items);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("p.A").map(String::as_str), Some("2026-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn unchanged_playlists_yield_zero_fetches() {
+        let remote: HashMap<String, String> = [
+            ("p.A".to_string(), "ts1".to_string()),
+            ("p.B".to_string(), "ts2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let cached: HashMap<String, (Option<String>, bool)> = [
+            ("p.A".to_string(), (Some("ts1".to_string()), true)),
+            ("p.B".to_string(), (Some("ts2".to_string()), true)),
+        ]
+        .into_iter()
+        .collect();
+        let out = select_playlists_needing_sync(vec![t("p.A"), t("p.B")], &remote, &cached);
+        assert!(out.is_empty(), "no playlist changed -> 0 detail requests");
+    }
+
+    #[test]
+    fn selects_only_modified_uncached_or_trackless() {
+        let remote: HashMap<String, String> = [
+            ("p.Same".to_string(), "ts1".to_string()),
+            ("p.Changed".to_string(), "ts-new".to_string()),
+            ("p.New".to_string(), "ts3".to_string()),
+            ("p.Empty".to_string(), "ts4".to_string()),
+            ("p.Legacy".to_string(), "ts5".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let cached: HashMap<String, (Option<String>, bool)> = [
+            ("p.Same".to_string(), (Some("ts1".to_string()), true)),
+            ("p.Changed".to_string(), (Some("ts-old".to_string()), true)),
+            ("p.Empty".to_string(), (Some("ts4".to_string()), false)),
+            ("p.Legacy".to_string(), (None, true)),
+            ("p.NoRemote".to_string(), (Some("ts9".to_string()), true)),
+        ]
+        .into_iter()
+        .collect();
+        let out = select_playlists_needing_sync(
+            vec![
+                t("p.Same"),
+                t("p.Changed"),
+                t("p.New"),
+                t("p.Empty"),
+                t("p.Legacy"),
+                t("p.NoRemote"),
+            ],
+            &remote,
+            &cached,
+        );
+        let ids: Vec<&str> = out.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["p.Changed", "p.New", "p.Empty", "p.Legacy", "p.NoRemote"]);
+        assert_eq!(out[0].remote_lmd.as_deref(), Some("ts-new"));
+        assert_eq!(out[4].remote_lmd, None);
     }
 }
