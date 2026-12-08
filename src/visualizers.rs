@@ -3,7 +3,10 @@
 use crate::audio_viz::{AudioOutputDevice, LiveVisualizerSnapshot, StreamAudioSpecs};
 use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant, SfIcon, TextAlign};
 use crate::theme::{Color, RectF, Theme};
-use crate::viz_shaders_gpu::{palette_from_accent, CloudyBackdropPreset, VizBackdropParams};
+use crate::viz_audiolink_gpu::{AudioLinkBus, AudioLinkDemo};
+use crate::viz_shaders_gpu::{
+    palette_from_accent, CloudyBackdropPreset, OsuLazerParams, VizBackdropParams,
+};
 use crate::viz_support::{AudioPrefs, VizTrackMeta};
 use crate::viz_wmp::{WmpAlchemyEngine, WmpAlchemyPreset, WmpBarsPreset, WmpBarsWavesEngine};
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -12,9 +15,17 @@ const SLOT_SOUNDSTAGE: usize = 0;
 const SLOT_WMP_BARS: usize = 1;
 const SLOT_WMP_ALCHEMY: usize = 2;
 const SLOT_CLOUDY_GRAM: usize = 3;
+const SLOT_SF_LISSAJOUS: usize = 4;
+const SLOT_SF_PAN_WATERFALL: usize = 5;
 
-const SOUNDSTAGE_SURF_W: usize = 280;
-const SOUNDSTAGE_SURF_H: usize = 168;
+const SOUNDSTAGE_SURF_W: usize = 640;
+const SOUNDSTAGE_SURF_H: usize = 384;
+
+const SF_LISSAJOUS_W: usize = 360;
+const SF_LISSAJOUS_H: usize = 360;
+
+const SF_PAN_WF_W: usize = 160;
+const SF_PAN_WF_H: usize = 112;
 
 const CLOUDY_GRAM_W: usize = 220;
 const CLOUDY_GRAM_H: usize = 48;
@@ -39,10 +50,28 @@ pub fn map_lr_to_semicircle(l: f32, r: f32, gain: f32) -> (f32, f32) {
     (s * scale, (m * scale).max(0.0))
 }
 
+/// Maps stereo `(L, R)` samples into an unfolded 360-degree M/S Lissajous coordinate `(sx, sy)`
+/// with `sx^2 + sy^2 <= 0.95^2`, preserving negative mid in the lower quadrants so out-of-phase
+/// energy is directly readable without semicircle folding.
+#[inline]
+pub fn map_lr_to_full_lissajous(l: f32, r: f32, gain: f32) -> (f32, f32) {
+    let sx = (r - l) * FRAC_1_SQRT_2 * gain;
+    let sy = (l + r) * FRAC_1_SQRT_2 * gain;
+    let rad = (sx * sx + sy * sy).sqrt();
+    if rad <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let comp = rad.tanh().min(0.95);
+    let scale = comp / rad;
+    (sx * scale, sy * scale)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum VizStyle {
     AudioInspector,
+    SoundfieldLab,
     OsuCircle,
+    AudioLink,
     ChernobylRods,
     WmpBarsWaves,
     WmpAlchemy,
@@ -53,9 +82,11 @@ pub enum VizStyle {
 }
 
 impl VizStyle {
-    pub const ALL: [VizStyle; 9] = [
+    pub const ALL: [VizStyle; 11] = [
         VizStyle::AudioInspector,
+        VizStyle::SoundfieldLab,
         VizStyle::OsuCircle,
+        VizStyle::AudioLink,
         VizStyle::ChernobylRods,
         VizStyle::WmpBarsWaves,
         VizStyle::WmpAlchemy,
@@ -68,7 +99,9 @@ impl VizStyle {
     pub fn label(self) -> &'static str {
         match self {
             VizStyle::AudioInspector => "音质鉴真",
+            VizStyle::SoundfieldLab => "全景声场",
             VizStyle::OsuCircle => "律动圆环",
+            VizStyle::AudioLink => "声链脉冲",
             VizStyle::ChernobylRods => "反应堆芯",
             VizStyle::WmpBarsWaves => "XP 波形",
             VizStyle::WmpAlchemy => "XP 炼金",
@@ -88,7 +121,9 @@ impl<'de> serde::Deserialize<'de> for VizStyle {
         let raw = String::deserialize(deserializer)?;
         Ok(match raw.as_str() {
             "AudioInspector" => VizStyle::AudioInspector,
+            "SoundfieldLab" => VizStyle::SoundfieldLab,
             "OsuCircle" => VizStyle::OsuCircle,
+            "AudioLink" => VizStyle::AudioLink,
             "ChernobylRods" => VizStyle::ChernobylRods,
             "WmpBarsWaves" | "WinXpRetro" => VizStyle::WmpBarsWaves,
             "WmpAlchemy" => VizStyle::WmpAlchemy,
@@ -112,6 +147,7 @@ pub enum VizHitAction {
     CycleWmpBarsPreset,
     CycleWmpAlchemyPreset,
     CycleCloudyBackdropPreset,
+    CycleAudioLinkDemo,
     ToggleReactorSubStyle,
     ToggleSoundstageColorMode,
 }
@@ -127,20 +163,6 @@ struct OsuParticle {
     dist_norm: f32,
     speed: f32,
     size: f32,
-    alpha: f32,
-}
-
-struct OsuDiscTriangle {
-    x_norm: f32,
-    y_norm: f32,
-    size_norm: f32,
-    speed: f32,
-    alpha: f32,
-    is_light: bool,
-}
-
-struct ShockwaveRing {
-    radius_extra: f32,
     alpha: f32,
 }
 
@@ -233,7 +255,7 @@ impl SoundstagePhosphorSurface {
         if !had_energy {
             return false;
         }
-        let k = (-3.4 * dt).exp();
+        let k = (-7.8 * dt).exp();
         let mut max_e = 0.0f32;
         let mut lit = 0usize;
         for px in &mut self.accum_rgb {
@@ -265,17 +287,7 @@ impl SoundstagePhosphorSurface {
 
     fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
         const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
-        const KERNEL: [(isize, isize, f32); 9] = [
-            (0, 0, 1.00 * 0.34),
-            (-1, 0, 0.42 * 0.34),
-            (1, 0, 0.42 * 0.34),
-            (0, -1, 0.42 * 0.34),
-            (0, 1, 0.42 * 0.34),
-            (-1, -1, 0.18 * 0.34),
-            (1, -1, 0.18 * 0.34),
-            (-1, 1, 0.18 * 0.34),
-            (1, 1, 0.18 * 0.34),
-        ];
+        const ENERGY: f32 = 0.36;
 
         let w = self.w;
         let h = self.h;
@@ -308,12 +320,23 @@ impl SoundstagePhosphorSurface {
 
             let u = (sx + 1.0) * 0.5;
             let v = 1.0 - sy.clamp(0.0, 1.0);
-            let cx = (1.0 + u * span_x).round().clamp(1.0, max_x) as isize;
-            let cy = (1.0 + v * span_y).round().clamp(1.0, max_y) as isize;
+            let fx = (1.0 + u * span_x).clamp(1.0, max_x);
+            let fy = (1.0 + v * span_y).clamp(1.0, max_y);
+            let x0 = (fx.floor() as usize).min(w - 2);
+            let y0 = (fy.floor() as usize).min(h - 2);
+            let tx = (fx - (x0 as f32)).clamp(0.0, 1.0);
+            let ty = (fy - (y0 as f32)).clamp(0.0, 1.0);
 
-            for &(dx, dy, weight) in &KERNEL {
-                let px_x = (cx + dx) as usize;
-                let px_y = (cy + dy) as usize;
+            let taps = [
+                (x0, y0, ENERGY * (1.0 - tx) * (1.0 - ty)),
+                (x0 + 1, y0, ENERGY * tx * (1.0 - ty)),
+                (x0, y0 + 1, ENERGY * (1.0 - tx) * ty),
+                (x0 + 1, y0 + 1, ENERGY * tx * ty),
+            ];
+            for (px_x, px_y, weight) in taps {
+                if weight <= 1e-5 {
+                    continue;
+                }
                 let idx = px_y * w + px_x;
                 let cell = &mut self.accum_rgb[idx];
                 let was_lit = cell[0].max(cell[1]).max(cell[2]) > 0.005;
@@ -341,9 +364,9 @@ impl SoundstagePhosphorSurface {
                 out[3] = 0;
                 continue;
             }
-            let a = (1.0 - (-lum * 1.65).exp()).clamp(0.0, 0.96);
+            let a = (1.0 - (-lum * 1.15).exp()).clamp(0.0, 0.94);
             let inv = 1.0 / lum;
-            let core_lift = (1.0 - (-lum * 0.50).exp()).clamp(0.0, 0.42);
+            let core_lift = (1.0 - (-lum * 0.28).exp()).clamp(0.0, 0.28);
             let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
             let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
             let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
@@ -391,6 +414,455 @@ impl SoundstagePhosphorSurface {
             }
         }
         out
+    }
+}
+
+/// Full-circle 360-degree unfolded M/S Lissajous pinpoint phosphor surface for `SoundfieldLab`.
+struct LissajousPhosphorSurface {
+    w: usize,
+    h: usize,
+    accum_rgb: Vec<[f32; 3]>,
+    bgra_out: Vec<u8>,
+    max_energy: f32,
+    last_audio_seq: u64,
+    lit_pixels: usize,
+}
+
+impl LissajousPhosphorSurface {
+    fn new() -> Self {
+        let count = SF_LISSAJOUS_W * SF_LISSAJOUS_H;
+        Self {
+            w: SF_LISSAJOUS_W,
+            h: SF_LISSAJOUS_H,
+            accum_rgb: vec![[0.0; 3]; count],
+            bgra_out: vec![0u8; count * 4],
+            max_energy: 0.0,
+            last_audio_seq: 0,
+            lit_pixels: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.accum_rgb.fill([0.0; 3]);
+        self.bgra_out.fill(0);
+        self.max_energy = 0.0;
+        self.last_audio_seq = 0;
+        self.lit_pixels = 0;
+    }
+
+    fn decay(&mut self, dt: f32) -> bool {
+        if self.max_energy <= 0.0 {
+            return false;
+        }
+        let k = (-7.8 * dt).exp();
+        let mut max_e = 0.0f32;
+        let mut lit = 0usize;
+        for px in &mut self.accum_rgb {
+            if px[0] == 0.0 && px[1] == 0.0 && px[2] == 0.0 {
+                continue;
+            }
+            px[0] *= k;
+            px[1] *= k;
+            px[2] *= k;
+            let e = px[0].max(px[1]).max(px[2]);
+            if e < 1e-4 {
+                *px = [0.0, 0.0, 0.0];
+            } else {
+                if e > max_e {
+                    max_e = e;
+                }
+                if e > 0.005 {
+                    lit += 1;
+                }
+            }
+        }
+        self.max_energy = max_e;
+        self.lit_pixels = lit;
+        true
+    }
+
+    fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
+        const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
+        const ENERGY: f32 = 0.36;
+
+        let w = self.w;
+        let h = self.h;
+        let max_x = (w - 2) as f32;
+        let max_y = (h - 2) as f32;
+        let span_x = (w - 3) as f32;
+        let span_y = (h - 3) as f32;
+
+        for &[l, r, bf] in band_pts {
+            if !l.is_finite() || !r.is_finite() {
+                continue;
+            }
+            let (sx, sy) = map_lr_to_full_lissajous(l, r, gain);
+            if sx.abs() + sy.abs() < 0.008 {
+                continue;
+            }
+            let band = if bf.is_finite() {
+                (bf.round() as usize).min(4)
+            } else {
+                0
+            };
+            let rgb = if multicolor {
+                let c = SOUNDSTAGE_BAND_COLORS[band];
+                [c.r, c.g, c.b]
+            } else {
+                MONO_RGB
+            };
+
+            let u = (sx + 1.0) * 0.5;
+            let v = (1.0 - sy) * 0.5;
+            let fx = (1.0 + u * span_x).clamp(1.0, max_x);
+            let fy = (1.0 + v * span_y).clamp(1.0, max_y);
+            let x0 = (fx.floor() as usize).min(w - 2);
+            let y0 = (fy.floor() as usize).min(h - 2);
+            let tx = (fx - (x0 as f32)).clamp(0.0, 1.0);
+            let ty = (fy - (y0 as f32)).clamp(0.0, 1.0);
+
+            let taps = [
+                (x0, y0, ENERGY * (1.0 - tx) * (1.0 - ty)),
+                (x0 + 1, y0, ENERGY * tx * (1.0 - ty)),
+                (x0, y0 + 1, ENERGY * (1.0 - tx) * ty),
+                (x0 + 1, y0 + 1, ENERGY * tx * ty),
+            ];
+            for (px_x, px_y, weight) in taps {
+                if weight <= 1e-5 {
+                    continue;
+                }
+                let idx = px_y * w + px_x;
+                let cell = &mut self.accum_rgb[idx];
+                let was_lit = cell[0].max(cell[1]).max(cell[2]) > 0.005;
+                cell[0] = (cell[0] + rgb[0] * weight).min(6.0);
+                cell[1] = (cell[1] + rgb[1] * weight).min(6.0);
+                cell[2] = (cell[2] + rgb[2] * weight).min(6.0);
+                let e = cell[0].max(cell[1]).max(cell[2]);
+                if e > self.max_energy {
+                    self.max_energy = e;
+                }
+                if !was_lit && e > 0.005 {
+                    self.lit_pixels += 1;
+                }
+            }
+        }
+    }
+
+    fn pack_bgra(&mut self) {
+        for (px, out) in self.accum_rgb.iter().zip(self.bgra_out.chunks_exact_mut(4)) {
+            let lum = px[0].max(px[1]).max(px[2]);
+            if lum <= 1e-4 {
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
+                out[3] = 0;
+                continue;
+            }
+            let a = (1.0 - (-lum * 1.15).exp()).clamp(0.0, 0.94);
+            let inv = 1.0 / lum;
+            let core_lift = (1.0 - (-lum * 0.28).exp()).clamp(0.0, 0.28);
+            let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
+            let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
+            let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
+            out[0] = (nb * a * 255.0 + 0.5).min(255.0) as u8;
+            out[1] = (ng * a * 255.0 + 0.5).min(255.0) as u8;
+            out[2] = (nr * a * 255.0 + 0.5).min(255.0) as u8;
+            out[3] = (a * 255.0 + 0.5).min(255.0) as u8;
+        }
+    }
+
+    #[cfg(test)]
+    fn lower_half_max_energy(&self) -> f32 {
+        let mut best = 0.0f32;
+        for y in (self.h / 2 + 4)..self.h {
+            let row = y * self.w;
+            for x in 0..self.w {
+                let p = self.accum_rgb[row + x];
+                let e = p[0].max(p[1]).max(p[2]);
+                if e > best {
+                    best = e;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Scrolling 160x112 stereo azimuth pan history waterfall (`声像瀑布`) with zero per-frame allocations.
+struct PanWaterfallSurface {
+    w: usize,
+    h: usize,
+    bgra_out: Vec<u8>,
+    row_rgb: Vec<[f32; 3]>,
+    last_audio_seq: u64,
+    idle_acc: f32,
+    has_content: bool,
+}
+
+impl PanWaterfallSurface {
+    fn new() -> Self {
+        Self {
+            w: SF_PAN_WF_W,
+            h: SF_PAN_WF_H,
+            bgra_out: vec![0u8; SF_PAN_WF_W * SF_PAN_WF_H * 4],
+            row_rgb: vec![[0.0; 3]; SF_PAN_WF_W],
+            last_audio_seq: 0,
+            idle_acc: 0.0,
+            has_content: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bgra_out.fill(0);
+        self.row_rgb.fill([0.0; 3]);
+        self.last_audio_seq = 0;
+        self.idle_acc = 0.0;
+        self.has_content = false;
+    }
+
+    fn shift_down_one_row(&mut self) {
+        let row_bytes = self.w * 4;
+        self.bgra_out
+            .copy_within(0..((self.h - 1) * row_bytes), row_bytes);
+        self.bgra_out[0..row_bytes].fill(0);
+    }
+
+    fn push_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
+        const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
+        self.shift_down_one_row();
+        self.row_rgb.fill([0.0; 3]);
+
+        let max_bin = (self.w - 2) as f32;
+        for &[l, r, bf] in band_pts {
+            if !l.is_finite() || !r.is_finite() {
+                continue;
+            }
+            let (sx, sy) = map_lr_to_semicircle(l, r, gain);
+            let mag = (sx * sx + sy * sy).sqrt();
+            if mag < 0.008 {
+                continue;
+            }
+            let band = if bf.is_finite() {
+                (bf.round() as usize).min(4)
+            } else {
+                0
+            };
+            let rgb = if multicolor {
+                let c = SOUNDSTAGE_BAND_COLORS[band];
+                [c.r, c.g, c.b]
+            } else {
+                MONO_RGB
+            };
+            let pan = (sx.atan2(sy.max(1e-5)) / (PI * 0.42)).clamp(-1.0, 1.0);
+            let fbin = ((pan + 1.0) * 0.5 * max_bin).clamp(0.0, max_bin);
+            let b0 = fbin.floor() as usize;
+            let frac = fbin - (b0 as f32);
+            let w0 = mag * 0.34 * (1.0 - frac);
+            let w1 = mag * 0.34 * frac;
+            for ch in 0..3 {
+                self.row_rgb[b0][ch] = (self.row_rgb[b0][ch] + rgb[ch] * w0).min(4.0);
+                self.row_rgb[b0 + 1][ch] = (self.row_rgb[b0 + 1][ch] + rgb[ch] * w1).min(4.0);
+            }
+        }
+
+        let mut any_lit = false;
+        for (x, px) in self.row_rgb.iter().enumerate() {
+            let lum = px[0].max(px[1]).max(px[2]);
+            let dst = x * 4;
+            if lum <= 1e-4 {
+                self.bgra_out[dst] = 0;
+                self.bgra_out[dst + 1] = 0;
+                self.bgra_out[dst + 2] = 0;
+                self.bgra_out[dst + 3] = 0;
+                continue;
+            }
+            any_lit = true;
+            let a = (1.0 - (-lum * 1.35).exp()).clamp(0.0, 0.95);
+            let inv = 1.0 / lum;
+            let lift = (1.0 - (-lum * 0.28).exp()).clamp(0.0, 0.28);
+            let nr = (px[0] * inv * (1.0 - lift) + lift).clamp(0.0, 1.0);
+            let ng = (px[1] * inv * (1.0 - lift) + lift).clamp(0.0, 1.0);
+            let nb = (px[2] * inv * (1.0 - lift) + lift).clamp(0.0, 1.0);
+            self.bgra_out[dst] = (nb * a * 255.0 + 0.5).min(255.0) as u8;
+            self.bgra_out[dst + 1] = (ng * a * 255.0 + 0.5).min(255.0) as u8;
+            self.bgra_out[dst + 2] = (nr * a * 255.0 + 0.5).min(255.0) as u8;
+            self.bgra_out[dst + 3] = (a * 255.0 + 0.5).min(255.0) as u8;
+        }
+        if any_lit {
+            self.has_content = true;
+        }
+        self.idle_acc = 0.0;
+    }
+
+    fn step_idle(&mut self, dt: f32) {
+        if !self.has_content {
+            return;
+        }
+        self.idle_acc += dt;
+        while self.idle_acc >= (1.0 / 30.0) {
+            self.idle_acc -= 1.0 / 30.0;
+            self.shift_down_one_row();
+            if self.bgra_out.iter().skip(3).step_by(4).all(|&a| a == 0) {
+                self.has_content = false;
+                self.idle_acc = 0.0;
+                break;
+            }
+        }
+    }
+
+    fn non_zero_alpha_count(&self) -> usize {
+        self.bgra_out.iter().skip(3).step_by(4).filter(|&&a| a > 0).count()
+    }
+}
+
+/// Dedicated state for `VizStyle::SoundfieldLab` (`全景声场`) multi-instrument studio.
+struct SoundfieldLabState {
+    lissajous: LissajousPhosphorSurface,
+    pan_wf: PanWaterfallSurface,
+    rose_pan: [f32; 32],
+    rose_mag: [f32; 32],
+    rose_centroid_pan: f32,
+    raw_band_corr: [f32; 5],
+    raw_band_width: [f32; 5],
+    raw_band_balance: [f32; 5],
+    raw_band_energy: [f32; 5],
+    band_corr: [f32; 5],
+    band_width: [f32; 5],
+    band_balance: [f32; 5],
+    band_energy: [f32; 5],
+    last_metrics_seq: u64,
+}
+
+impl SoundfieldLabState {
+    fn new() -> Self {
+        Self {
+            lissajous: LissajousPhosphorSurface::new(),
+            pan_wf: PanWaterfallSurface::new(),
+            rose_pan: [0.0; 32],
+            rose_mag: [0.0; 32],
+            rose_centroid_pan: 0.0,
+            raw_band_corr: [0.0; 5],
+            raw_band_width: [0.0; 5],
+            raw_band_balance: [0.0; 5],
+            raw_band_energy: [0.0; 5],
+            band_corr: [0.0; 5],
+            band_width: [0.0; 5],
+            band_balance: [0.0; 5],
+            band_energy: [0.0; 5],
+            last_metrics_seq: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.lissajous.clear();
+        self.pan_wf.clear();
+        self.rose_pan.fill(0.0);
+        self.rose_mag.fill(0.0);
+        self.rose_centroid_pan = 0.0;
+        self.raw_band_corr.fill(0.0);
+        self.raw_band_width.fill(0.0);
+        self.raw_band_balance.fill(0.0);
+        self.raw_band_energy.fill(0.0);
+        self.band_corr.fill(0.0);
+        self.band_width.fill(0.0);
+        self.band_balance.fill(0.0);
+        self.band_energy.fill(0.0);
+        self.last_metrics_seq = 0;
+    }
+
+    fn has_settling(&self) -> bool {
+        self.lissajous.max_energy > 0.005
+            || self.rose_mag.iter().any(|&v| v > 0.008)
+            || self.band_energy.iter().any(|&v| v > 0.008)
+            || self.band_width.iter().any(|&v| v > 0.5)
+    }
+
+    fn ingest_band_metrics(&mut self, band_pts: &[[f32; 3]]) {
+        let mut sum_lr = [0.0f32; 5];
+        let mut sum_l2 = [0.0f32; 5];
+        let mut sum_r2 = [0.0f32; 5];
+        let mut sum_m2 = [0.0f32; 5];
+        let mut sum_s2 = [0.0f32; 5];
+        let mut counts = [0u32; 5];
+
+        for &[l, r, bf] in band_pts {
+            if !l.is_finite() || !r.is_finite() {
+                continue;
+            }
+            let b = if bf.is_finite() {
+                (bf.round() as usize).min(4)
+            } else {
+                0
+            };
+            sum_lr[b] += l * r;
+            sum_l2[b] += l * l;
+            sum_r2[b] += r * r;
+            let m = l + r;
+            let s = r - l;
+            sum_m2[b] += m * m;
+            sum_s2[b] += s * s;
+            counts[b] += 1;
+        }
+
+        for b in 0..5 {
+            if counts[b] > 0 && (sum_l2[b] + sum_r2[b]) > 1e-8 {
+                let denom = (sum_l2[b] * sum_r2[b]).sqrt();
+                self.raw_band_corr[b] = if denom > 1e-8 {
+                    (sum_lr[b] / denom).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.raw_band_width[b] =
+                    ((sum_s2[b] / (sum_m2[b] + sum_s2[b] + 1e-8)).sqrt() * 140.0).clamp(0.0, 100.0);
+                let inv_n = 1.0 / (counts[b] as f32);
+                let rms_l = (sum_l2[b] * inv_n).sqrt();
+                let rms_r = (sum_r2[b] * inv_n).sqrt();
+                self.raw_band_balance[b] =
+                    ((rms_r - rms_l) / (rms_l + rms_r + 1e-6)).clamp(-1.0, 1.0);
+                self.raw_band_energy[b] = ((rms_l + rms_r) * 1.4).clamp(0.0, 1.0);
+            } else {
+                self.raw_band_energy[b] = 0.0;
+                self.raw_band_width[b] = 0.0;
+                self.raw_band_balance[b] = 0.0;
+                self.raw_band_corr[b] = 0.0;
+            }
+        }
+    }
+
+    fn smooth_band_metrics(&mut self, dt: f32, active: bool) {
+        let k = (1.0 - (-8.5 * dt).exp()).clamp(0.04, 1.0);
+        let rel = (1.0 - (-4.5 * dt).exp()).clamp(0.02, 1.0);
+        for b in 0..5 {
+            let (tc, tw, tb, te) = if active {
+                (
+                    self.raw_band_corr[b],
+                    self.raw_band_width[b],
+                    self.raw_band_balance[b],
+                    self.raw_band_energy[b],
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let fk = if active { k } else { rel };
+            self.band_corr[b] += (tc - self.band_corr[b]) * fk;
+            self.band_width[b] += (tw - self.band_width[b]) * fk;
+            self.band_balance[b] += (tb - self.band_balance[b]) * fk;
+            self.band_energy[b] += (te - self.band_energy[b]) * fk;
+            if !active {
+                if self.band_corr[b].abs() < 1e-3 {
+                    self.band_corr[b] = 0.0;
+                }
+                if self.band_width[b] < 0.05 {
+                    self.band_width[b] = 0.0;
+                }
+                if self.band_balance[b].abs() < 1e-3 {
+                    self.band_balance[b] = 0.0;
+                }
+                if self.band_energy[b] < 1e-3 {
+                    self.band_energy[b] = 0.0;
+                }
+            }
+        }
     }
 }
 
@@ -601,8 +1073,9 @@ pub struct VisualizerState {
     inertia_spec_32: [f32; 32],
     last_reduce_motion: bool,
 
-    // Style 0: Audio Quality Inspector + Soundstage CRT Phosphor Surface
+    // Style 0 & 1: Audio Quality Inspector + Dedicated Soundfield Lab
     soundstage_surface: SoundstagePhosphorSurface,
+    soundfield_lab: SoundfieldLabState,
     /// `false` (default) = clean studio blue monochrome dots; `true` = 5 frequency-band colors.
     pub soundstage_multicolor: bool,
     soundstage_gain: f32,
@@ -615,16 +1088,37 @@ pub struct VisualizerState {
     last_wave_r: Vec<f32>,
     soundstage_arcs_cache: (u32, u32, u32, [Vec<(f32, f32)>; 3]),
 
-    // Style 1: osu! Pulse Ring (200-bar x 5-round LogoVisualisation + rising disc triangles)
+    // Style 2: Authentic osu!lazer (GPU shader + OsuLogo.cs / LogoVisualisation.cs physics)
     osu_bars: [f32; 200],
     osu_index_offset: usize,
     osu_update_acc: f32,
     osu_rot: f32,
     emblem_scale: f32,
     emblem_vel: f32,
-    osu_triangles: Vec<OsuDiscTriangle>,
+    osu_tri_scroll_bg: f32,
+    osu_tri_scroll_disc: f32,
+    osu_tri_vel: f32,
+    osu_beat_tuck: f32,
+    osu_beat_tuck_age: f32,
+    osu_beat_tuck_amp: f32,
+    osu_amp_scale: f32,
+    osu_hover_scale: f32,
+    osu_hover_vel: f32,
+    osu_drag_offset: [f32; 2],
+    osu_drag_vel: [f32; 2],
+    osu_dragging: bool,
+    osu_ripple_age: f32,
+    osu_impact_age: f32,
+    osu_flash_alpha: f32,
+    osu_vis_alpha: f32,
+    osu_beat_count: u64,
     particles: Vec<OsuParticle>,
-    ripples: Vec<ShockwaveRing>,
+
+    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 3 Selectable Demos
+    audiolink_bus: AudioLinkBus,
+    audiolink_demo: AudioLinkDemo,
+    audiolink_time: f32,
+    audiolink_last_accent: Color,
 
     // Style 2: Reactor Core (3D Matrix Core + RBMK-1000 Control Rods)
     rods: Vec<ReactorRod>,
@@ -691,24 +1185,6 @@ impl Default for VisualizerState {
                 speed: 0.14 + ((i * 7 % 13) as f32) * 0.018,
                 size: 1.3 + ((i * 3 % 5) as f32) * 0.50,
                 alpha: 0.28 + ((i * 5 % 7) as f32) * 0.08,
-            });
-        }
-
-        let mut osu_triangles = Vec::with_capacity(28);
-        for i in 0..28 {
-            let f = (i + 1) as f32;
-            let x_norm = ((f * 0.754_877_7 + 0.13).fract() * 1.92) - 0.96;
-            let y_norm = ((f * 0.569_840_3 + 0.29).fract() * 2.4) - 1.2;
-            let size_norm = 0.15 + ((i * 11 % 9) as f32) * 0.032;
-            let speed = 0.10 + ((i * 7 % 11) as f32) * 0.020;
-            let alpha = 0.14 + ((i * 5 % 7) as f32) * 0.035;
-            osu_triangles.push(OsuDiscTriangle {
-                x_norm,
-                y_norm,
-                size_norm,
-                speed,
-                alpha,
-                is_light: i % 3 != 0,
             });
         }
 
@@ -841,8 +1317,9 @@ impl Default for VisualizerState {
             inertia_spec_32: [0.0; 32],
             last_reduce_motion: false,
             soundstage_surface: SoundstagePhosphorSurface::new(),
+            soundfield_lab: SoundfieldLabState::new(),
             soundstage_multicolor: false,
-            soundstage_gain: 1.18,
+            soundstage_gain: 1.28,
             soundstage_rms_ema: 0.18,
             adaptive_max_hz: 24_000.0,
             smooth_lvl_l: 0.0,
@@ -857,9 +1334,28 @@ impl Default for VisualizerState {
             osu_rot: 0.0,
             emblem_scale: 1.0,
             emblem_vel: 0.0,
-            osu_triangles,
+            osu_tri_scroll_bg: 0.0,
+            osu_tri_scroll_disc: 0.0,
+            osu_tri_vel: 0.50,
+            osu_beat_tuck: 0.0,
+            osu_beat_tuck_age: 10.0,
+            osu_beat_tuck_amp: 0.0,
+            osu_amp_scale: 1.0,
+            osu_hover_scale: 1.0,
+            osu_hover_vel: 0.0,
+            osu_drag_offset: [0.0, 0.0],
+            osu_drag_vel: [0.0, 0.0],
+            osu_dragging: false,
+            osu_ripple_age: 10.0,
+            osu_impact_age: 10.0,
+            osu_flash_alpha: 0.0,
+            osu_vis_alpha: 0.50,
+            osu_beat_count: 0,
             particles,
-            ripples: Vec::with_capacity(8),
+            audiolink_bus: AudioLinkBus::new(),
+            audiolink_demo: AudioLinkDemo::PulseTunnel,
+            audiolink_time: 0.0,
+            audiolink_last_accent: Color::rgb(255, 62, 118),
             rods,
             matrix_pillars,
             reactor_agc: 0.24,
@@ -1074,6 +1570,10 @@ impl VisualizerState {
                 self.cloudy_preset = self.cloudy_preset.next();
                 true
             }
+            VizHitAction::CycleAudioLinkDemo => {
+                self.audiolink_demo = self.audiolink_demo.next();
+                true
+            }
             VizHitAction::ToggleReactorSubStyle => {
                 self.reactor_sub_style = (self.reactor_sub_style + 1) % 2;
                 true
@@ -1084,6 +1584,7 @@ impl VisualizerState {
             }
             VizHitAction::InspectorReset => {
                 self.soundstage_surface.clear();
+                self.soundfield_lab.clear();
                 self.cloudy_analysis.clear();
                 self.adaptive_max_hz = 24_000.0;
                 true
@@ -1102,6 +1603,32 @@ impl VisualizerState {
 
     pub fn cloudy_backdrop_preset(&self) -> CloudyBackdropPreset {
         self.cloudy_preset
+    }
+
+    pub fn audiolink_demo(&self) -> AudioLinkDemo {
+        self.audiolink_demo
+    }
+
+    /// Exposes `(band_corr, band_width_pct, band_balance)` for Soundfield Lab verification.
+    pub fn soundfield_band_metrics(&self) -> ([f32; 5], [f32; 5], [f32; 5]) {
+        (
+            self.soundfield_lab.band_corr,
+            self.soundfield_lab.band_width,
+            self.soundfield_lab.band_balance,
+        )
+    }
+
+    /// Exposes `(max_energy, lit_pixels)` of the 360-degree Lissajous pinpoint surface.
+    pub fn soundfield_lissajous_stats(&self) -> (f32, usize) {
+        (
+            self.soundfield_lab.lissajous.max_energy,
+            self.soundfield_lab.lissajous.lit_pixels,
+        )
+    }
+
+    /// Returns count of lit pixels currently inside the 160x112 stereo azimuth pan waterfall.
+    pub fn soundfield_pan_waterfall_non_zero(&self) -> usize {
+        self.soundfield_lab.pan_wf.non_zero_alpha_count()
     }
 
     /// Returns `(mean_lift_px, max_lift_px)` across all 3D Luminescent Matrix Core pillars.
@@ -1257,6 +1784,12 @@ impl VisualizerState {
                     || self.wave_fade > 0.01
                     || self.inertia_spec_32.iter().any(|&v| v > 0.008)
             }
+            VizStyle::SoundfieldLab => {
+                self.soundstage_surface.max_energy > 0.005
+                    || self.smooth_lvl_l > 0.006
+                    || self.smooth_lvl_r > 0.006
+                    || self.soundfield_lab.has_settling()
+            }
             VizStyle::ChernobylRods => {
                 if self.reactor_sub_style == 0 {
                     self.matrix_pillars
@@ -1272,12 +1805,22 @@ impl VisualizerState {
                 } else {
                     1.0 + 0.014 * (self.ambient_phase * 0.92).sin() * self.ambient_blend
                 };
-                !self.ripples.is_empty()
+                self.osu_ripple_age < 0.52
+                    || self.osu_impact_age < 0.46
+                    || self.osu_flash_alpha > 0.01
+                    || self.osu_beat_tuck.abs() > 0.002
+                    || (self.osu_vis_alpha - 0.50).abs() > 0.012
                     || (self.emblem_scale - ambient_rest).abs() > 0.006
                     || self.inertia_groove > 0.003
                     || self.inertia_bass > 0.006
                     || self.inertia_beat_pulse > 0.006
                     || self.osu_bars.iter().any(|&v| v > 0.008)
+            }
+            VizStyle::AudioLink => {
+                self.inertia_bass > 0.006
+                    || self.inertia_mid > 0.006
+                    || self.inertia_high > 0.006
+                    || self.inertia_beat_pulse > 0.006
             }
             VizStyle::WmpBarsWaves | VizStyle::WmpAlchemy => {
                 self.inertia_bass > 0.006
@@ -1319,6 +1862,7 @@ impl VisualizerState {
     /// Production hot-path stepper: steps ONLY the active `self.style` (and active Reactor sub-style).
     pub fn step_active(&mut self, snap: &LiveVisualizerSnapshot, dt_sec: f32, reduce_motion: bool) {
         crate::audio_viz::set_active_viz_style_inspector(self.style == VizStyle::AudioInspector);
+        crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
         self.step_impl(snap, dt_sec, reduce_motion, false);
     }
 
@@ -1435,7 +1979,10 @@ impl VisualizerState {
         }
 
         let run_inspector = step_all_styles || self.style == VizStyle::AudioInspector;
+        let run_soundfield = step_all_styles || self.style == VizStyle::SoundfieldLab;
+        let run_soundstage = run_inspector || run_soundfield;
         let run_osu = step_all_styles || self.style == VizStyle::OsuCircle;
+        let run_audiolink = step_all_styles || self.style == VizStyle::AudioLink;
         let run_reactor = step_all_styles || self.style == VizStyle::ChernobylRods;
         let run_matrix = step_all_styles || (run_reactor && self.reactor_sub_style == 0);
         let run_rods = step_all_styles || (run_reactor && self.reactor_sub_style != 0);
@@ -1478,7 +2025,7 @@ impl VisualizerState {
             }
         }
 
-        // ---- Style 0: Audio Quality Inspector + Soundstage CRT Phosphor Surface ----
+        // ---- Style 0: Audio Quality Inspector (FFT/Waterfall/Scope) ----
         if run_inspector {
             self.adaptive_max_hz = compute_adaptive_display_max_hz(
                 self.adaptive_max_hz,
@@ -1504,10 +2051,19 @@ impl VisualizerState {
                     self.wave_fade = 0.0;
                 }
             }
+        }
 
-            // Continuous CRT Phosphor decay EVERY frame (playing, quiet, or stopped)
+        // ---- Shared Soundstage Pinpoint Surface (AudioInspector + SoundfieldLab) ----
+        if run_soundstage {
+            // Continuous pinpoint phosphor decay EVERY frame (playing, quiet, or stopped)
             let decayed = self.soundstage_surface.decay(dt);
             let mut injected = false;
+            let liss_decayed = if run_soundfield {
+                self.soundfield_lab.lissajous.decay(dt)
+            } else {
+                false
+            };
+            let mut liss_injected = false;
 
             if is_audible {
                 // Volume-independent L/R level bars derived from AGC-normalized canonical energy
@@ -1624,18 +2180,33 @@ impl VisualizerState {
                     self.soundstage_gain += (target_gain - self.soundstage_gain) * gain_rate;
                 }
 
-                // Inject fresh audio points ONLY when `audio_seq` advances (never duplicate-inject at 144Hz!),
-                // or when `audio_seq == 0` in synthetic unit-test snapshots.
-                let should_inject = if snap.audio_seq > 0 {
+                let has_pts =
+                    !snap.soundstage_band_pts.is_empty() || !snap.soundstage_lr.is_empty();
+                let need_semi = if snap.audio_seq > 0 {
                     snap.audio_seq != self.soundstage_surface.last_audio_seq
                 } else {
-                    !snap.soundstage_band_pts.is_empty() || !snap.soundstage_lr.is_empty()
+                    has_pts
                 };
+                let need_liss = run_soundfield
+                    && if snap.audio_seq > 0 {
+                        snap.audio_seq != self.soundfield_lab.lissajous.last_audio_seq
+                    } else {
+                        has_pts
+                    };
+                let need_wf = run_soundfield
+                    && if snap.audio_seq > 0 {
+                        snap.audio_seq != self.soundfield_lab.pan_wf.last_audio_seq
+                    } else {
+                        has_pts
+                    };
+                let need_metrics = run_soundfield
+                    && if snap.audio_seq > 0 {
+                        snap.audio_seq != self.soundfield_lab.last_metrics_seq
+                    } else {
+                        has_pts
+                    };
 
-                if should_inject {
-                    if snap.audio_seq > 0 {
-                        self.soundstage_surface.last_audio_seq = snap.audio_seq;
-                    }
+                if need_semi || need_liss || need_wf || need_metrics {
                     let fallback_bands;
                     let band_pts: &[[f32; 3]] = if !snap.soundstage_band_pts.is_empty() {
                         &snap.soundstage_band_pts
@@ -1648,18 +2219,57 @@ impl VisualizerState {
                     } else {
                         &[]
                     };
-                    if !band_pts.is_empty() {
-                        let splat_gain = if snap.audio_seq > 0 {
-                            1.18
-                        } else {
-                            self.soundstage_gain
-                        };
-                        self.soundstage_surface.splat_points(
-                            band_pts,
-                            splat_gain,
-                            self.soundstage_multicolor,
-                        );
-                        injected = true;
+                    let splat_gain = if snap.audio_seq > 0 {
+                        1.28
+                    } else {
+                        self.soundstage_gain
+                    };
+
+                    if need_semi {
+                        if snap.audio_seq > 0 {
+                            self.soundstage_surface.last_audio_seq = snap.audio_seq;
+                        }
+                        if !band_pts.is_empty() {
+                            self.soundstage_surface.splat_points(
+                                band_pts,
+                                splat_gain,
+                                self.soundstage_multicolor,
+                            );
+                            injected = true;
+                        }
+                    }
+                    if need_liss {
+                        if snap.audio_seq > 0 {
+                            self.soundfield_lab.lissajous.last_audio_seq = snap.audio_seq;
+                        }
+                        if !band_pts.is_empty() {
+                            self.soundfield_lab.lissajous.splat_points(
+                                band_pts,
+                                splat_gain,
+                                self.soundstage_multicolor,
+                            );
+                            liss_injected = true;
+                        }
+                    }
+                    if need_wf {
+                        if snap.audio_seq > 0 {
+                            self.soundfield_lab.pan_wf.last_audio_seq = snap.audio_seq;
+                        }
+                        if !band_pts.is_empty() {
+                            self.soundfield_lab.pan_wf.push_points(
+                                band_pts,
+                                splat_gain,
+                                self.soundstage_multicolor,
+                            );
+                        }
+                    }
+                    if need_metrics {
+                        if snap.audio_seq > 0 {
+                            self.soundfield_lab.last_metrics_seq = snap.audio_seq;
+                        }
+                        if !band_pts.is_empty() {
+                            self.soundfield_lab.ingest_band_metrics(band_pts);
+                        }
                     }
                 }
             } else {
@@ -1672,14 +2282,87 @@ impl VisualizerState {
                 if self.smooth_lvl_r < 0.003 {
                     self.smooth_lvl_r = 0.0;
                 }
+                if run_soundfield {
+                    self.soundfield_lab.pan_wf.step_idle(dt);
+                }
             }
 
             if decayed || injected {
                 self.soundstage_surface.pack_bgra();
             }
+            if run_soundfield {
+                if liss_decayed || liss_injected {
+                    self.soundfield_lab.lissajous.pack_bgra();
+                }
+
+                // 32-Band Polar Stereo Frequency Rose smoothing
+                let has_lr = snap.spectrum_l_64.iter().any(|&v| v.is_finite() && v > 1e-5)
+                    || snap.spectrum_r_64.iter().any(|&v| v.is_finite() && v > 1e-5);
+                let spec_l = if has_lr {
+                    &snap.spectrum_l_64
+                } else {
+                    &snap.spectrum_64
+                };
+                let spec_r = if has_lr {
+                    &snap.spectrum_r_64
+                } else {
+                    &snap.spectrum_64
+                };
+                let rose_atk = (1.0 - (-20.0 * dt).exp()).clamp(0.05, 1.0);
+                let rose_rel = (1.0 - (-5.8 * dt).exp()).clamp(0.02, 1.0);
+                let pan_k = (1.0 - (-12.0 * dt).exp()).clamp(0.04, 1.0);
+                let mut cent_num = 0.0f32;
+                let mut cent_den = 0.0f32;
+                for k in 0..32 {
+                    let b0 = k * 2;
+                    let b1 = b0 + 1;
+                    let (mag_t, pan_t) = if is_audible {
+                        let le = 0.5 * (clean_unit(spec_l[b0]) + clean_unit(spec_l[b1]));
+                        let re = 0.5 * (clean_unit(spec_r[b0]) + clean_unit(spec_r[b1]));
+                        let m = (0.5 * (le + re)).clamp(0.0, 1.0);
+                        let p = if le + re > 1e-4 {
+                            ((re - le) / (le + re + 1e-4)).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        (m, p)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let mk = if mag_t > self.soundfield_lab.rose_mag[k] {
+                        rose_atk
+                    } else {
+                        rose_rel
+                    };
+                    self.soundfield_lab.rose_mag[k] += (mag_t - self.soundfield_lab.rose_mag[k]) * mk;
+                    if !is_audible && self.soundfield_lab.rose_mag[k] < 1e-4 {
+                        self.soundfield_lab.rose_mag[k] = 0.0;
+                    }
+                    self.soundfield_lab.rose_pan[k] +=
+                        (pan_t - self.soundfield_lab.rose_pan[k]) * pan_k;
+                    if !is_audible && self.soundfield_lab.rose_pan[k].abs() < 1e-4 {
+                        self.soundfield_lab.rose_pan[k] = 0.0;
+                    }
+                    let w = self.soundfield_lab.rose_mag[k];
+                    cent_num += self.soundfield_lab.rose_pan[k] * w;
+                    cent_den += w;
+                }
+                let cent_t = if cent_den > 1e-4 {
+                    (cent_num / cent_den).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.soundfield_lab.rose_centroid_pan +=
+                    (cent_t - self.soundfield_lab.rose_centroid_pan) * pan_k;
+                if !is_audible && self.soundfield_lab.rose_centroid_pan.abs() < 1e-4 {
+                    self.soundfield_lab.rose_centroid_pan = 0.0;
+                }
+
+                self.soundfield_lab.smooth_band_metrics(dt, is_audible);
+            }
         }
 
-        // ---- Style 1: osu! Pulse Ring (LogoVisualisation.cs 200-bar x 5-round) ----
+        // ---- Style 2: Authentic osu!lazer (OsuLogo.cs + LogoVisualisation.cs 200x5 physics) ----
         if run_osu {
             let decay = dt * 2.4;
             for b in &mut self.osu_bars {
@@ -1711,20 +2394,94 @@ impl VisualizerState {
                 self.emblem_scale = 1.0 + self.inertia_bass * 0.03;
                 self.emblem_vel = 0.0;
                 self.inertia_groove = 0.0;
-                self.ripples.clear();
+                self.osu_beat_tuck = 0.0;
+                self.osu_beat_tuck_age = 10.0;
+                self.osu_beat_tuck_amp = 0.0;
+                self.osu_amp_scale = 1.0;
+                self.osu_tri_vel = 0.50;
+                self.osu_ripple_age = 10.0;
+                self.osu_impact_age = 10.0;
+                self.osu_flash_alpha = 0.0;
+                self.osu_vis_alpha = 0.50;
+                self.osu_hover_scale = 1.0;
+                self.osu_hover_vel = 0.0;
+                self.osu_drag_offset = [0.0, 0.0];
+                self.osu_drag_vel = [0.0, 0.0];
+                self.osu_dragging = false;
             } else {
                 self.osu_rot = (self.osu_rot
                     + dt * (0.11 + self.inertia_bass * 0.22 + self.inertia_bpm_norm * 0.06))
                     % TAU;
+                let kiai_blend =
+                    (self.inertia_bass * 0.58 + self.inertia_mid * 0.42 + self.inertia_beat_pulse * 0.24 - 0.30)
+                        .clamp(0.0, 1.0);
+
                 if snap.beat_triggered && is_audible {
+                    self.osu_beat_count = self.osu_beat_count.wrapping_add(1);
                     self.emblem_vel += 2.65 + self.inertia_bass * 1.45;
-                    if self.ripples.len() < 7 {
-                        self.ripples.push(ShockwaveRing {
-                            radius_extra: 0.0,
-                            alpha: 0.62,
-                        });
+                    let amp_adj = (0.45 + self.inertia_bass * 0.55).clamp(0.45, 1.0);
+                    self.osu_beat_tuck_age = 0.0;
+                    self.osu_beat_tuck_amp = (0.024 + 0.021 * amp_adj).clamp(0.020, 0.045);
+                    self.osu_ripple_age = 0.0;
+                    if self.osu_beat_count % 4 == 0 || self.inertia_bass > 0.58 {
+                        self.osu_impact_age = 0.0;
                     }
+                    self.osu_flash_alpha =
+                        (self.osu_flash_alpha + 0.16 + 0.15 * amp_adj * (0.4 + 0.6 * kiai_blend))
+                            .min(0.35);
+                    self.osu_vis_alpha = self
+                        .osu_vis_alpha
+                        .max(0.50 + 0.40 * amp_adj * (0.45 + 0.55 * kiai_blend))
+                        .min(0.90);
+                    self.osu_tri_vel =
+                        (self.osu_tri_vel + amp_adj * (0.85 + 1.05 * kiai_blend)).min(2.40);
                 }
+
+                // OsuLogo.cs logoBeatContainer tuck (-0.045 attack, OutQuint rebound to 0.0)
+                self.osu_beat_tuck_age = (self.osu_beat_tuck_age + dt).min(10.0);
+                let tuck_target = if self.osu_beat_tuck_age < 0.06 {
+                    let t = (self.osu_beat_tuck_age / 0.06).clamp(0.0, 1.0);
+                    -self.osu_beat_tuck_amp * (1.0 - (1.0 - t) * (1.0 - t))
+                } else if self.osu_beat_tuck_age < 0.54 {
+                    let u = ((self.osu_beat_tuck_age - 0.06) / 0.48).clamp(0.0, 1.0);
+                    -self.osu_beat_tuck_amp * (1.0 - u).powi(5)
+                } else {
+                    0.0
+                };
+                let tuck_k = (1.0 - (-42.0 * dt).exp()).clamp(0.08, 1.0);
+                self.osu_beat_tuck += (tuck_target - self.osu_beat_tuck) * tuck_k;
+                if self.osu_beat_tuck_age >= 0.54 && self.osu_beat_tuck.abs() < 1e-4 {
+                    self.osu_beat_tuck = 0.0;
+                }
+
+                // OsuLogo.cs logoAmplitudeContainer (1.0 - 0.04 * bass)
+                let amp_target = 1.0 - 0.04 * self.inertia_bass;
+                self.osu_amp_scale +=
+                    (amp_target - self.osu_amp_scale) * (1.0 - (-12.0 * dt).exp());
+
+                // OsuLogo.cs:343-380 TrianglesV2 velocity surges on beat/kiai, damps toward 0.50
+                let vel_target = 0.50 + 0.42 * kiai_blend;
+                self.osu_tri_vel +=
+                    (vel_target - self.osu_tri_vel) * (1.0 - (-3.2 * dt).exp());
+                self.osu_tri_scroll_bg =
+                    (self.osu_tri_scroll_bg + self.osu_tri_vel * dt * 0.42) % 4096.0;
+                self.osu_tri_scroll_disc =
+                    (self.osu_tri_scroll_disc + self.osu_tri_vel * dt * 0.58) % 4096.0;
+
+                // Expanding ghost ripple, crisp white impact shock ring, additive flash, vis alpha
+                self.osu_ripple_age = (self.osu_ripple_age + dt).min(10.0);
+                self.osu_impact_age = (self.osu_impact_age + dt).min(10.0);
+                self.osu_flash_alpha *= (-7.5 * dt).exp();
+                if self.osu_flash_alpha < 1e-4 {
+                    self.osu_flash_alpha = 0.0;
+                }
+                let vis_target = 0.50 + 0.14 * kiai_blend;
+                self.osu_vis_alpha +=
+                    (vis_target - self.osu_vis_alpha) * (1.0 - (-5.2 * dt).exp());
+                if kiai_blend < 1e-4 && (self.osu_vis_alpha - 0.50).abs() < 1e-4 {
+                    self.osu_vis_alpha = 0.50;
+                }
+
                 let groove_target = if is_audible && snap.beat_phase.is_finite() {
                     (-snap.beat_phase.clamp(0.0, 1.0) * 5.4).exp() * 0.055
                 } else {
@@ -1746,20 +2503,6 @@ impl VisualizerState {
                 self.emblem_vel += force * dt;
                 self.emblem_scale = (self.emblem_scale + self.emblem_vel * dt).clamp(0.94, 1.28);
 
-                for rip in &mut self.ripples {
-                    rip.radius_extra += (145.0 + self.inertia_bass * 165.0) * dt;
-                    rip.alpha -= 0.68 * dt;
-                }
-                self.ripples.retain(|r| r.alpha > 0.01);
-
-                let tri_boost = 0.55 + self.inertia_bass * 1.45 + self.inertia_beat_pulse * 0.85;
-                for tri in &mut self.osu_triangles {
-                    tri.y_norm -= tri.speed * tri_boost * dt;
-                    if tri.y_norm < -1.25 {
-                        tri.y_norm = 1.25;
-                    }
-                }
-
                 let ambient_drift =
                     0.15 * (0.5 + 0.5 * (self.ambient_phase * 0.72).sin()) * self.ambient_blend;
                 let energy_boost = 0.85
@@ -1772,6 +2515,92 @@ impl VisualizerState {
                         p.dist_norm -= 1.0;
                     }
                 }
+            }
+        }
+
+        // ---- Style 3: Native D3D11 HLSL AudioLink 128x16 GPU Bus ----
+        if run_audiolink {
+            if !reduce_motion {
+                self.audiolink_time = (self.audiolink_time + dt) % 10_000.0;
+            }
+            if is_audible {
+                let has_lr = snap.spectrum_l_64.iter().any(|&v| v.is_finite() && v > 1e-5)
+                    || snap.spectrum_r_64.iter().any(|&v| v.is_finite() && v > 1e-5);
+                let spec_l = if has_lr {
+                    &snap.spectrum_l_64
+                } else {
+                    &snap.spectrum_64
+                };
+                let spec_r = if has_lr {
+                    &snap.spectrum_r_64
+                } else {
+                    &snap.spectrum_64
+                };
+                self.audiolink_bus.step(
+                    dt,
+                    true,
+                    spec_l,
+                    spec_r,
+                    &snap.wave_l,
+                    &snap.wave_r,
+                    self.inertia_beat_pulse,
+                    snap.beat_phase,
+                    snap.estimated_bpm,
+                    self.audiolink_last_accent,
+                );
+            } else if !reduce_motion && self.ambient_blend > 0.02 {
+                // Gentle low-amplitude ambient breathing harmonics during silence so all 3 demos stay alive
+                let amb = self.ambient_blend;
+                let ph = self.ambient_phase;
+                let mut amb_l = [0.0f32; 64];
+                let mut amb_r = [0.0f32; 64];
+                for i in 0..64 {
+                    let u = (i as f32) / 63.0;
+                    let w1 = (u * 5.0 * PI - ph * 1.15).sin() * 0.5 + 0.5;
+                    let w2 = (u * 9.0 * PI + ph * 0.72).cos() * 0.5 + 0.5;
+                    let env = (1.0 - u * 0.55).max(0.25);
+                    amb_l[i] = (amb * env * (0.04 + 0.11 * w1 + 0.05 * w2)).clamp(0.0, 0.26);
+                    let w1r = (u * 5.0 * PI - ph * 1.15 + 0.55).sin() * 0.5 + 0.5;
+                    amb_r[i] = (amb * env * (0.04 + 0.11 * w1r + 0.05 * w2)).clamp(0.0, 0.26);
+                }
+                let mut wave_amb_l = [0.0f32; 128];
+                let mut wave_amb_r = [0.0f32; 128];
+                for i in 0..128 {
+                    let t = (i as f32) / 127.0;
+                    let win = (t * PI).sin();
+                    wave_amb_l[i] =
+                        (t * 4.0 * PI - ph * 1.35).sin() * 0.14 * amb * win;
+                    wave_amb_r[i] =
+                        (t * 4.0 * PI - ph * 1.35 + 0.60).sin() * 0.13 * amb * win;
+                }
+                let idle_pulse = (0.5 + 0.5 * (ph * 0.85).sin()) * 0.16 * amb;
+                let idle_phase = (ph / TAU).fract();
+                self.audiolink_bus.step(
+                    dt,
+                    true,
+                    &amb_l,
+                    &amb_r,
+                    &wave_amb_l,
+                    &wave_amb_r,
+                    idle_pulse,
+                    idle_phase,
+                    92.0,
+                    self.audiolink_last_accent,
+                );
+            } else {
+                let zero_spec = [0.0f32; 64];
+                self.audiolink_bus.step(
+                    dt,
+                    false,
+                    &zero_spec,
+                    &zero_spec,
+                    &[],
+                    &[],
+                    0.0,
+                    0.0,
+                    120.0,
+                    self.audiolink_last_accent,
+                );
             }
         }
 
@@ -2336,6 +3165,7 @@ impl VisualizerState {
     ) {
         self.hit_zones.clear();
         crate::audio_viz::set_active_viz_style_inspector(self.style == VizStyle::AudioInspector);
+        crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
 
         let pad = 22.0;
         let top_y = area.y + 56.0;
@@ -2360,7 +3190,7 @@ impl VisualizerState {
         } else {
             format!("60+ Hz · {}", fps_cap_label)
         };
-        let fps_w = if area.w >= 1040.0 { 168.0 } else { 118.0 };
+        let fps_w = if area.w >= 1200.0 { 154.0 } else { 118.0 };
         r.draw_mono_text(
             &fps_txt,
             RectF::new(area.right() - pad - fps_w, top_y, fps_w, 34.0),
@@ -2371,10 +3201,10 @@ impl VisualizerState {
             true,
         );
 
-        // Responsive 9-style Liquid Glass Switcher Bar (1 row >= 860px, balanced 2 rows 5+4 < 860px)
-        let extra_body_shift = if area.w >= 860.0 {
-            let max_avail = (area.w - pad * 2.0 - 96.0 - fps_w - 16.0).max(520.0);
-            let seg_w = (area.w - 220.0).clamp(590.0, 820.0).min(max_avail);
+        // Responsive 11-style Liquid Glass Switcher Bar (1 row >= 1040px, balanced 2 rows 6+5 < 1040px)
+        let extra_body_shift = if area.w >= 1040.0 {
+            let max_avail = (area.w - pad * 2.0 - 96.0 - fps_w - 16.0).max(660.0);
+            let seg_w = (area.w - 220.0).clamp(740.0, 968.0).min(max_avail);
             let seg_x = (area.center_x() - seg_w * 0.5).clamp(
                 area.x + pad + 96.0,
                 (area.right() - pad - fps_w - 8.0 - seg_w).max(area.x + pad + 96.0),
@@ -2390,7 +3220,7 @@ impl VisualizerState {
                 reduce_transparency,
             );
             let pill_w = (seg_w - 8.0) / (VizStyle::ALL.len() as f32);
-            let font_sz = if pill_w < 78.0 { 11.4 } else { 12.0 };
+            let font_sz = if pill_w < 76.0 { 10.6 } else { 11.4 };
             for (idx, &st) in VizStyle::ALL.iter().enumerate() {
                 let ir = RectF::new(
                     seg_rect.x + 4.0 + (idx as f32) * pill_w,
@@ -2404,8 +3234,8 @@ impl VisualizerState {
         } else {
             let row_h = 30.0;
             let row_gap = 4.0;
-            let avail_w = (area.w - pad * 2.0 - 96.0 - fps_w - 12.0).max(310.0);
-            let row1_w = avail_w.min(480.0);
+            let avail_w = (area.w - pad * 2.0 - 96.0 - fps_w - 12.0).max(340.0);
+            let row1_w = avail_w.min(588.0);
             let row1_x = (area.center_x() - row1_w * 0.5).clamp(
                 area.x + pad + 96.0,
                 (area.right() - pad - fps_w - 6.0 - row1_w).max(area.x + pad + 96.0),
@@ -2420,9 +3250,9 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw1 = (row1_w - 8.0) / 5.0;
-            let fs1 = if pw1 < 78.0 { 11.2 } else { 11.8 };
-            for idx in 0..5 {
+            let pw1 = (row1_w - 8.0) / 6.0;
+            let fs1 = if pw1 < 76.0 { 10.6 } else { 11.4 };
+            for idx in 0..6 {
                 let st = VizStyle::ALL[idx];
                 let ir = RectF::new(
                     row1_rect.x + 4.0 + (idx as f32) * pw1,
@@ -2433,7 +3263,7 @@ impl VisualizerState {
                 self.draw_style_pill(r, ir, st, fs1, hovered_pt, mouse_down, reduce_transparency);
             }
 
-            let row2_w = (row1_w * 0.82).clamp(260.0, row1_w);
+            let row2_w = (row1_w * (5.0 / 6.0)).clamp(290.0, row1_w);
             let row2_x = area.center_x() - row2_w * 0.5;
             let row2_rect = RectF::new(row2_x, top_y + row_h + row_gap, row2_w, row_h);
             r.draw_liquid_glass_button(
@@ -2445,10 +3275,10 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw2 = (row2_w - 8.0) / 4.0;
-            let fs2 = if pw2 < 78.0 { 11.2 } else { 11.8 };
-            for idx in 0..4 {
-                let st = VizStyle::ALL[5 + idx];
+            let pw2 = (row2_w - 8.0) / 5.0;
+            let fs2 = if pw2 < 76.0 { 10.6 } else { 11.4 };
+            for idx in 0..5 {
+                let st = VizStyle::ALL[6 + idx];
                 let ir = RectF::new(
                     row2_rect.x + 4.0 + (idx as f32) * pw2,
                     row2_rect.y + 3.0,
@@ -2485,8 +3315,28 @@ impl VisualizerState {
                     reduce_transparency,
                 );
             }
+            VizStyle::SoundfieldLab => {
+                self.draw_soundfield_lab_style(
+                    r,
+                    body,
+                    snap,
+                    hovered_pt,
+                    mouse_down,
+                    reduce_transparency,
+                );
+            }
             VizStyle::OsuCircle => {
-                self.draw_osu_circle_style(r, body, snap, artwork_key);
+                self.draw_osu_circle_style(r, body, snap, artwork_key, hovered_pt, mouse_down);
+            }
+            VizStyle::AudioLink => {
+                self.draw_audiolink_style(
+                    r,
+                    body,
+                    artwork_key,
+                    hovered_pt,
+                    mouse_down,
+                    reduce_transparency,
+                );
             }
             VizStyle::ChernobylRods => {
                 if self.reactor_sub_style == 0 {
@@ -2496,7 +3346,14 @@ impl VisualizerState {
                 }
             }
             VizStyle::WmpBarsWaves => {
-                self.draw_wmp_bars_style(r, body, hovered_pt, mouse_down, reduce_transparency);
+                self.draw_wmp_bars_style(
+                    r,
+                    body,
+                    snap,
+                    hovered_pt,
+                    mouse_down,
+                    reduce_transparency,
+                );
             }
             VizStyle::WmpAlchemy => {
                 self.draw_wmp_alchemy_style(r, body, hovered_pt, mouse_down, reduce_transparency);
@@ -3539,178 +4396,229 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 1: osu! Pulse Ring (律动圆环 — Faithful 200-bar x 5-round LogoVisualisation)
+    // Style 2: Authentic osu!lazer (律动圆环 — D3D11 HLSL TrianglesV2 + 200x5 Sunburst + OsuLogo physics)
     // ========================================================================
     fn draw_osu_circle_style(
-        &self,
+        &mut self,
         r: &mut D2DRenderer,
         body: RectF,
         snap: &LiveVisualizerSnapshot,
         artwork_key: Option<&str>,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
     ) {
-        r.fill_rounded_rect(body, 16.0, Color::rgb(10, 11, 18));
-        r.stroke_rounded_rect(body, 16.0, Theme::SEPARATOR, 1.0);
-        r.push_clip(body);
+        let stage = body;
+        let min_dim = stage.w.min(stage.h).max(1.0);
+        let base_cx = stage.center_x();
+        let base_cy = stage.center_y() - stage.h * 0.012;
+        let base_disc_r = min_dim * 0.235;
 
-        let cx = body.center_x();
-        let cy = body.center_y() - body.h * 0.015;
-        let min_dim = body.w.min(body.h);
-        let base_r = (min_dim * 0.225).clamp(62.0, 148.0);
-        let pulse_r = base_r * self.emblem_scale;
-        let ring_w = (pulse_r * 0.068).clamp(6.5, 13.0);
-
-        let art_pal = artwork_key
-            .filter(|k| !k.is_empty())
-            .and_then(|k| r.get_artwork_palette(k));
-        let bloom_primary = art_pal
-            .map(|p| p[0])
-            .unwrap_or(Color::rgb(255, 102, 170));
-        let bloom_secondary = art_pal
-            .map(|p| p[1])
-            .unwrap_or(Color::rgb(138, 168, 255));
-
-        let ambient_glow = if !self.last_reduce_motion {
-            0.038 * (0.5 + 0.5 * (self.ambient_phase * 0.85).sin()) * self.ambient_blend
+        // Smooth interactive elastic hover (1.0 -> 1.06, mouse_down -> 0.95) & +-24 DIP rubber-band drag
+        let dt = self.last_dt_sec.clamp(0.001, 0.05);
+        if self.last_reduce_motion {
+            self.osu_hover_scale = 1.0;
+            self.osu_hover_vel = 0.0;
+            self.osu_drag_offset = [0.0, 0.0];
+            self.osu_drag_vel = [0.0, 0.0];
+            self.osu_dragging = false;
         } else {
-            0.0
-        };
+            let cur_cx = base_cx + self.osu_drag_offset[0];
+            let cur_cy = base_cy + self.osu_drag_offset[1];
+            let dx_c = hovered_pt.0 - cur_cx;
+            let dy_c = hovered_pt.1 - cur_cy;
+            let in_disc = stage.contains(hovered_pt.0, hovered_pt.1)
+                && (dx_c * dx_c + dy_c * dy_c).sqrt() <= base_disc_r * 1.16;
 
-        // Deep soft rose-pink + cool periwinkle radial aura behind the disc
-        r.fill_radial_glow(
-            cx,
-            cy,
-            pulse_r * 3.0,
-            pulse_r * 3.0,
-            bloom_secondary.with_alpha((0.12 + self.inertia_mid * 0.08 + ambient_glow).clamp(0.0, 0.30)),
-            Color::rgba(10, 11, 18, 0.0),
-        );
-        r.fill_radial_glow(
-            cx,
-            cy,
-            pulse_r * 2.35,
-            pulse_r * 2.35,
-            bloom_primary.with_alpha((0.16 + self.inertia_beat_pulse * 0.14 + ambient_glow).clamp(0.0, 0.38)),
-            Color::rgba(10, 11, 18, 0.0),
-        );
+            if !mouse_down {
+                self.osu_dragging = false;
+            } else if in_disc {
+                self.osu_dragging = true;
+            }
 
-        // 64 crisp starlight motes bursting outward around the sunburst
-        let max_p_dist = min_dim * 0.54;
-        for p in &self.particles {
-            let d = pulse_r * 0.96 + p.dist_norm * max_p_dist;
-            let px = cx + d * p.angle.cos();
-            let py = cy + d * p.angle.sin();
-            let fade = (1.0 - p.dist_norm).max(0.0).powf(0.75) * p.alpha;
-            r.fill_circle(px, py, p.size, Color::rgba(255, 240, 248, fade));
-        }
+            let hover_target = if self.osu_dragging {
+                0.95
+            } else if in_disc {
+                1.06
+            } else {
+                1.0
+            };
+            let h_force =
+                -220.0 * (self.osu_hover_scale - hover_target) - 18.0 * self.osu_hover_vel;
+            self.osu_hover_vel += h_force * dt;
+            self.osu_hover_scale = (self.osu_hover_scale + self.osu_hover_vel * dt).clamp(0.90, 1.12);
+            if (self.osu_hover_scale - hover_target).abs() < 1e-4 && self.osu_hover_vel.abs() < 1e-3
+            {
+                self.osu_hover_scale = hover_target;
+                self.osu_hover_vel = 0.0;
+            }
 
-        // Expanding beat shockwave rings
-        for rip in &self.ripples {
-            r.stroke_circle(
-                cx,
-                cy,
-                pulse_r + rip.radius_extra,
-                Color::rgba(255, 255, 255, rip.alpha * 0.45),
-                1.8,
-            );
-        }
-
-        // Luminous silky-white corona ring glow right behind the rim
-        r.fill_radial_glow(
-            cx,
-            cy,
-            pulse_r * 1.46,
-            pulse_r * 1.46,
-            Color::rgba(
-                255,
-                255,
-                255,
-                (0.24 + self.inertia_beat_pulse * 0.18 + ambient_glow * 1.2).clamp(0.18, 0.48),
-            ),
-            Color::rgba(255, 255, 255, 0.0),
-        );
-
-        // Exact osu! LogoVisualisation: 5-round overlapping translucent white radial sunburst (200 bars)
-        let r_inner = pulse_r + ring_w * 0.20;
-        let bar_max_len = (min_dim * 0.25).clamp(52.0, 168.0);
-        let bar_w = ((TAU * r_inner / 200.0) * 0.72).clamp(1.6, 4.2);
-        let base_rot = -PI * 0.5 + self.osu_rot * 0.35;
-
-        for round in 0..5usize {
-            let round_ang = (round as f32) * (TAU / 5.0);
-            for i in 0..200usize {
-                let amb = self.eval_ambient_ripple(((i + round * 40) % 200) as f32 / 200.0) * 0.50;
-                let amp = self.osu_bars[i].max(amb);
-                if amp < 0.004 {
-                    continue;
+            if self.osu_dragging {
+                let pull_x = ((hovered_pt.0 - base_cx) * 0.28).clamp(-24.0, 24.0);
+                let pull_y = ((hovered_pt.1 - base_cy) * 0.28).clamp(-24.0, 24.0);
+                let dk = (1.0 - (-18.0 * dt).exp()).clamp(0.05, 1.0);
+                self.osu_drag_offset[0] =
+                    (self.osu_drag_offset[0] + (pull_x - self.osu_drag_offset[0]) * dk)
+                        .clamp(-24.0, 24.0);
+                self.osu_drag_offset[1] =
+                    (self.osu_drag_offset[1] + (pull_y - self.osu_drag_offset[1]) * dk)
+                        .clamp(-24.0, 24.0);
+                self.osu_drag_vel = [0.0, 0.0];
+            } else if self.osu_drag_offset[0].abs() > 0.04
+                || self.osu_drag_offset[1].abs() > 0.04
+                || self.osu_drag_vel[0].abs() > 0.1
+                || self.osu_drag_vel[1].abs() > 0.1
+            {
+                for ax in 0..2 {
+                    let f = -210.0 * self.osu_drag_offset[ax] - 16.0 * self.osu_drag_vel[ax];
+                    self.osu_drag_vel[ax] += f * dt;
+                    self.osu_drag_offset[ax] =
+                        (self.osu_drag_offset[ax] + self.osu_drag_vel[ax] * dt).clamp(-24.0, 24.0);
                 }
-                let len = amp * bar_max_len;
-                let ang = base_rot + (i as f32 / 200.0) * TAU + round_ang;
-                let (sa, ca) = ang.sin_cos();
-                let x0 = cx + r_inner * ca;
-                let y0 = cy + r_inner * sa;
-                let x1 = cx + (r_inner + len) * ca;
-                let y1 = cy + (r_inner + len) * sa;
-                let alpha = (0.16 + 0.08 * amp).clamp(0.16, 0.24);
-                r.draw_line(x0, y0, x1, y1, Color::rgba(255, 255, 255, alpha), bar_w);
+            } else {
+                self.osu_drag_offset = [0.0, 0.0];
+                self.osu_drag_vel = [0.0, 0.0];
             }
         }
 
-        // Center Circular Disc clipped cleanly with rising translucent equilateral triangles
-        let disc_rect = RectF::new(cx - pulse_r, cy - pulse_r, pulse_r * 2.0, pulse_r * 2.0);
-        let clipped = r.push_rounded_clip(disc_rect, pulse_r);
-        let drew_art = artwork_key
-            .filter(|k| !k.is_empty())
-            .map(|k| r.draw_rounded_artwork(k, true, disc_rect, pulse_r, 1.0))
-            .unwrap_or(false);
+        let center_uv = [
+            ((base_cx + self.osu_drag_offset[0] - stage.x) / stage.w.max(1.0)).clamp(0.25, 0.75),
+            ((base_cy + self.osu_drag_offset[1] - stage.y) / stage.h.max(1.0)).clamp(0.25, 0.75),
+        ];
+        let ambient_mul = if self.last_reduce_motion {
+            1.0
+        } else {
+            1.0 + 0.008 * (self.ambient_phase * 0.92).sin() * self.ambient_blend
+        };
+        let disc_radius_norm = (0.235
+            * (1.0 + self.osu_beat_tuck)
+            * self.osu_amp_scale
+            * self.osu_hover_scale
+            * ambient_mul)
+            .clamp(0.14, 0.34);
 
-        if !drew_art {
-            r.fill_circle(cx, cy, pulse_r, Color::rgb(223, 76, 148));
-            r.fill_radial_glow(
-                cx,
-                cy - pulse_r * 0.14,
-                pulse_r * 1.08,
-                pulse_r * 1.08,
-                Color::rgb(255, 108, 174),
-                Color::rgb(223, 76, 148),
-            );
+        let (ripple_scale, ripple_alpha) = if self.osu_ripple_age < 0.52 {
+            let u = (self.osu_ripple_age / 0.52).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - u).powi(5);
+            (1.0 + 0.12 * ease, 0.28 * (1.0 - ease))
+        } else {
+            (1.0, 0.0)
+        };
+        let (impact_scale, impact_alpha) = if self.osu_impact_age < 0.46 {
+            let u = (self.osu_impact_age / 0.46).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - u).powi(5);
+            (0.94 + 0.30 * ease, 0.88 * (1.0 - ease))
+        } else {
+            (0.94, 0.0)
+        };
+
+        let mut bars_200 = [0.0f32; 200];
+        for (i, dst) in bars_200.iter_mut().enumerate() {
+            let amb = self.eval_ambient_ripple((i as f32) / 200.0) * 0.65;
+            *dst = self.osu_bars[i].max(amb).clamp(0.0, 1.0);
         }
 
-        // 28 rising equilateral triangles inside the disc
-        for tri in &self.osu_triangles {
-            let tx = cx + tri.x_norm * pulse_r;
-            let ty = cy + tri.y_norm * pulse_r;
-            let side = tri.size_norm * pulse_r;
-            let h_tri = side * 0.866_025_4;
-            let pts = [
-                (tx, ty - h_tri * 0.62),
-                (tx - side * 0.5, ty + h_tri * 0.38),
-                (tx + side * 0.5, ty + h_tri * 0.38),
-            ];
-            let col = if drew_art {
-                Color::rgba(255, 255, 255, (tri.alpha * 0.35).clamp(0.04, 0.10))
-            } else if tri.is_light {
-                Color::rgba(255, 214, 236, (tri.alpha * 0.72).clamp(0.08, 0.24))
+        let art_key = artwork_key.filter(|k| !k.is_empty());
+        let has_artwork = art_key.is_some_and(|k| r.has_artwork(k, false));
+        let accent_rgb = art_key
+            .and_then(|k| r.get_artwork_palette(k))
+            .map(|p| [p[0].r, p[0].g, p[0].b])
+            .unwrap_or([1.0, 0.4, 0.67]);
+        let kiai_blend =
+            (self.inertia_bass * 0.58 + self.inertia_mid * 0.42 + self.inertia_beat_pulse * 0.24 - 0.30)
+                .clamp(0.0, 1.0);
+
+        let params = OsuLazerParams {
+            time_sec: if self.last_reduce_motion {
+                0.0
             } else {
-                Color::rgba(198, 48, 118, (tri.alpha * 0.78).clamp(0.10, 0.26))
-            };
-            r.fill_polygon(&pts, col);
+                self.time_sec
+            },
+            tri_scroll_bg: self.osu_tri_scroll_bg,
+            tri_scroll_disc: self.osu_tri_scroll_disc,
+            rot_rad: self.osu_rot * 0.35,
+            center_uv,
+            disc_radius_norm,
+            vis_alpha: self.osu_vis_alpha,
+            kiai_blend,
+            bass: self.inertia_bass,
+            beat_pulse: self.inertia_beat_pulse,
+            ripple_scale,
+            ripple_alpha,
+            impact_scale,
+            impact_alpha,
+            flash_alpha: self.osu_flash_alpha,
+            has_artwork,
+            accent_rgb,
+            bars_200,
+        };
+
+        let cx = stage.x + center_uv[0] * stage.w;
+        let cy = stage.y + center_uv[1] * stage.h;
+        let disc_r = (disc_radius_norm * min_dim).max(16.0);
+        let ring_w = (disc_r * 0.072).max(4.0);
+
+        let drew_gpu = r.draw_osu_lazer_stage(stage, 16.0, &params);
+        r.push_clip(stage);
+        if !drew_gpu {
+            r.fill_rounded_rect(stage, 16.0, Color::rgb(10, 11, 18));
+            let max_p_dist = min_dim * 0.54;
+            for p in &self.particles {
+                let d = disc_r * 0.96 + p.dist_norm * max_p_dist;
+                let px = cx + d * p.angle.cos();
+                let py = cy + d * p.angle.sin();
+                let fade = (1.0 - p.dist_norm).max(0.0).powf(0.75) * p.alpha;
+                r.fill_circle(px, py, p.size, Color::rgba(255, 240, 248, fade));
+            }
+            r.fill_circle(cx, cy, disc_r, Color::rgb(235, 88, 158));
+            r.stroke_circle(cx, cy, disc_r - ring_w * 0.5, Color::rgb(255, 255, 255), ring_w);
         }
 
-        if !drew_art {
-            let em_sz = (pulse_r * 0.46).clamp(26.0, 68.0);
+        if has_artwork {
+            let inner_r = (disc_r * 0.964).max(8.0);
+            let disc_rect = RectF::new(cx - inner_r, cy - inner_r, inner_r * 2.0, inner_r * 2.0);
+            let clipped = r.push_rounded_clip(disc_rect, inner_r);
+            if let Some(k) = art_key {
+                let _ = r.draw_rounded_artwork(k, true, disc_rect, inner_r, 1.0);
+            }
+            if self.osu_flash_alpha > 0.004 {
+                r.fill_circle(
+                    cx,
+                    cy,
+                    inner_r,
+                    Color::rgba(255, 255, 255, self.osu_flash_alpha * 0.65),
+                );
+            }
+            if clipped {
+                r.pop_layer();
+            }
+            // Crisp pure-white outer rim overlay seamlessly framing circular cover art
+            r.stroke_circle(
+                cx,
+                cy,
+                disc_r - ring_w * 0.5,
+                Color::rgb(255, 255, 255),
+                ring_w,
+            );
+        } else {
+            let em_sz = (disc_r * 0.46).clamp(24.0, 72.0);
             r.draw_text(
                 "AM",
-                RectF::new(cx - pulse_r * 0.75 + 2.0, cy - em_sz * 0.60 + 2.5, pulse_r * 1.5, em_sz * 1.25),
+                RectF::new(
+                    cx - disc_r * 0.75 + 2.0,
+                    cy - em_sz * 0.60 + 2.5,
+                    disc_r * 1.5,
+                    em_sz * 1.25,
+                ),
                 em_sz,
                 800,
-                Color::rgba(120, 20, 68, 0.34),
+                Color::rgba(116, 18, 66, 0.36),
                 TextAlign::Center,
                 true,
                 false,
             );
             r.draw_text(
                 "AM",
-                RectF::new(cx - pulse_r * 0.75, cy - em_sz * 0.60, pulse_r * 1.5, em_sz * 1.25),
+                RectF::new(cx - disc_r * 0.75, cy - em_sz * 0.60, disc_r * 1.5, em_sz * 1.25),
                 em_sz,
                 800,
                 Color::rgb(255, 255, 255),
@@ -3719,15 +4627,9 @@ impl VisualizerState {
                 false,
             );
         }
-        if clipped {
-            r.pop_layer();
-        }
-
-        // Iconic crisp pure-white thick outer ring
-        r.stroke_circle(cx, cy, pulse_r, Color::rgb(255, 255, 255), ring_w);
 
         // Restrained bottom BPM readout pill
-        let bpm_pill = RectF::new(cx - 46.0, body.bottom() - 34.0, 92.0, 22.0);
+        let bpm_pill = RectF::new(stage.center_x() - 46.0, stage.bottom() - 34.0, 92.0, 22.0);
         let beat_flash = if snap.active_signal {
             (-snap.beat_phase.clamp(0.0, 1.0) * 6.0).exp()
         } else if !self.last_reduce_motion {
@@ -3753,6 +4655,1033 @@ impl VisualizerState {
         );
 
         r.pop_clip();
+        r.stroke_rounded_rect(stage, 16.0, Theme::SEPARATOR, 1.0);
+    }
+
+    // ========================================================================
+    // Style 1: Dedicated Soundfield Studio (全景声场 — 5 Soundfield-Only Instruments)
+    // ========================================================================
+    #[allow(clippy::too_many_arguments)]
+    fn draw_soundfield_lab_style(
+        &mut self,
+        r: &mut D2DRenderer,
+        body: RectF,
+        snap: &LiveVisualizerSnapshot,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) {
+        let gap = 12.0;
+        let left_w = ((body.w - gap) * 0.52).clamp(240.0, (body.w - gap - 240.0).max(240.0));
+        let right_x = body.x + left_w + gap;
+        let right_w = (body.right() - right_x).max(220.0);
+
+        let hero_rect = RectF::new(body.x, body.y, left_w, body.h);
+        let cell_w = ((right_w - gap) * 0.5).max(100.0);
+        let cell_h = ((body.h - gap) * 0.5).max(100.0);
+
+        let r_tl = RectF::new(right_x, body.y, cell_w, cell_h);
+        let r_tr = RectF::new(right_x + cell_w + gap, body.y, cell_w, cell_h);
+        let r_bl = RectF::new(right_x, body.y + cell_h + gap, cell_w, cell_h);
+        let r_br = RectF::new(right_x + cell_w + gap, body.y + cell_h + gap, cell_w, cell_h);
+
+        self.draw_sf_hero_semicircle(
+            r,
+            hero_rect,
+            snap,
+            hovered_pt,
+            mouse_down,
+            reduce_transparency,
+        );
+        self.draw_sf_lissajous_360(r, r_tl, snap);
+        self.draw_sf_frequency_rose(r, r_tr, snap);
+        self.draw_sf_pan_waterfall(r, r_bl, snap);
+        self.draw_sf_band_matrix(r, r_br, snap);
+    }
+
+    /// Soundfield Lab Instrument 1 (Left Hero ~52%): `主半圆声场` (640x384 pinpoint upper-semicircle vectorscope)
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sf_hero_semicircle(
+        &mut self,
+        r: &mut D2DRenderer,
+        panel: RectF,
+        snap: &LiveVisualizerSnapshot,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) {
+        self.hit_zones.push(VizHitZone {
+            rect: panel,
+            action: VizHitAction::ToggleSoundstageColorMode,
+        });
+
+        r.fill_rounded_rect(panel, 14.0, Color::rgb(8, 9, 14));
+        r.stroke_rounded_rect(panel, 14.0, Theme::SEPARATOR, 1.0);
+
+        r.draw_text(
+            "主半圆声场",
+            RectF::new(panel.x + 14.0, panel.y + 10.0, 120.0, 20.0),
+            12.8,
+            600,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        let readout = if snap.active_signal || snap.paused {
+            format!(
+                "声宽 {:.0}% · 相位 {:+.2}",
+                snap.stereo_width_pct, snap.phase_correlation
+            )
+        } else {
+            "声宽 -- · 相位 --".to_string()
+        };
+        r.draw_mono_text(
+            &readout,
+            RectF::new(panel.right() - 184.0, panel.y + 10.0, 170.0, 20.0),
+            11.0,
+            500,
+            if snap.active_signal {
+                Theme::SIGNAL_CYAN
+            } else {
+                Theme::TEXT_MUTED
+            },
+            TextAlign::Right,
+            true,
+        );
+
+        // Top-left clickable monochrome / 5-band color toggle pill
+        let toggle_pill = RectF::new(panel.x + 14.0, panel.y + 34.0, 74.0, 22.0);
+        let thov = toggle_pill.contains(hovered_pt.0, hovered_pt.1);
+        r.draw_liquid_glass_button(
+            toggle_pill,
+            11.0,
+            if self.soundstage_multicolor {
+                GlassBtnVariant::Tinted(Theme::SIGNAL_CYAN)
+            } else {
+                GlassBtnVariant::Subtle
+            },
+            thov,
+            mouse_down,
+            hovered_pt,
+            reduce_transparency,
+        );
+        r.draw_text(
+            if self.soundstage_multicolor {
+                "五频段"
+            } else {
+                "单色"
+            },
+            toggle_pill,
+            10.6,
+            500,
+            if self.soundstage_multicolor || thov {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_SECONDARY
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_zones.push(VizHitZone {
+            rect: toggle_pill,
+            action: VizHitAction::ToggleSoundstageColorMode,
+        });
+
+        // 5-band legend dots beside toggle pill when multicolor is active
+        if self.soundstage_multicolor {
+            let mut lx = toggle_pill.right() + 10.0;
+            let ly = toggle_pill.y + 5.0;
+            for b in 0..5 {
+                let lbl = SOUNDSTAGE_BAND_LABELS[b];
+                let lw = if lbl.chars().count() > 1 { 24.0 } else { 15.0 };
+                if lx + lw + 12.0 > panel.right() - 12.0 {
+                    break;
+                }
+                r.fill_circle(lx + 4.0, ly + 6.0, 3.0, SOUNDSTAGE_BAND_COLORS[b]);
+                r.draw_text(
+                    lbl,
+                    RectF::new(lx + 9.0, ly, lw, 12.0),
+                    9.4,
+                    500,
+                    Theme::TEXT_MUTED,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                lx += lw + 12.0;
+            }
+        }
+
+        let stage_rect = RectF::new(
+            panel.x + 14.0,
+            panel.y + 62.0,
+            (panel.w - 28.0).max(80.0),
+            (panel.h - 94.0).max(80.0),
+        );
+        let cx = stage_rect.center_x();
+        let rad = (stage_rect.w * 0.455).min(stage_rect.h - 24.0).max(40.0);
+        let cy = (stage_rect.bottom() - 10.0).max(stage_rect.y + rad + 16.0);
+
+        let arc_key = (cx.to_bits(), cy.to_bits(), rad.to_bits());
+        if self.soundstage_arcs_cache.0 != arc_key.0
+            || self.soundstage_arcs_cache.1 != arc_key.1
+            || self.soundstage_arcs_cache.2 != arc_key.2
+            || self.soundstage_arcs_cache.3[0].is_empty()
+        {
+            const FRACS: [f32; 3] = [1.0, 0.66, 0.33];
+            for (idx, &frac) in FRACS.iter().enumerate() {
+                let rr = rad * frac;
+                let dst = &mut self.soundstage_arcs_cache.3[idx];
+                dst.clear();
+                dst.reserve(49);
+                for k in 0..=48 {
+                    let ang = (k as f32 / 48.0) * PI;
+                    dst.push((cx + rr * ang.cos(), cy - rr * ang.sin()));
+                }
+            }
+            self.soundstage_arcs_cache.0 = arc_key.0;
+            self.soundstage_arcs_cache.1 = arc_key.1;
+            self.soundstage_arcs_cache.2 = arc_key.2;
+        }
+        for (idx, a, db_lbl, frac) in [
+            (0usize, 0.16f32, "0 dB", 1.0f32),
+            (1, 0.10, "-6 dB", 0.66),
+            (2, 0.07, "-12 dB", 0.33),
+        ] {
+            r.draw_polyline(
+                &self.soundstage_arcs_cache.3[idx],
+                Color::rgba(255, 255, 255, a),
+                1.0,
+                false,
+            );
+            let rr = rad * frac;
+            r.draw_mono_text(
+                db_lbl,
+                RectF::new(cx + 4.0, cy - rr + 2.0, 42.0, 12.0),
+                8.8,
+                500,
+                Color::rgba(255, 255, 255, 0.30),
+                TextAlign::Left,
+                true,
+            );
+        }
+
+        r.draw_line(
+            cx - rad,
+            cy,
+            cx + rad,
+            cy,
+            Color::rgba(255, 255, 255, 0.14),
+            1.0,
+        );
+        r.draw_line(
+            cx,
+            cy,
+            cx,
+            cy - rad,
+            Color::rgba(255, 255, 255, 0.14),
+            1.0,
+        );
+        let diag = rad * FRAC_1_SQRT_2;
+        r.draw_line(
+            cx,
+            cy,
+            cx - diag,
+            cy - diag,
+            Color::rgba(50, 173, 230, 0.26),
+            1.0,
+        );
+        r.draw_line(
+            cx,
+            cy,
+            cx + diag,
+            cy - diag,
+            Color::rgba(250, 45, 72, 0.26),
+            1.0,
+        );
+        r.draw_mono_text(
+            "M",
+            RectF::new(cx - 10.0, cy - rad - 15.0, 20.0, 13.0),
+            10.2,
+            600,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "L",
+            RectF::new(cx - diag - 17.0, cy - diag - 12.0, 16.0, 13.0),
+            10.2,
+            600,
+            Theme::SIGNAL_CYAN,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "R",
+            RectF::new(cx + diag + 2.0, cy - diag - 12.0, 16.0, 13.0),
+            10.2,
+            600,
+            Theme::ACCENT_RED,
+            TextAlign::Center,
+            true,
+        );
+
+        if self.soundstage_surface.max_energy > 0.0005 {
+            let semi_rect = RectF::new(cx - rad, cy - rad, rad * 2.0, rad + 2.0);
+            r.draw_bgra_surface(
+                SLOT_SOUNDSTAGE,
+                self.soundstage_surface.w as u32,
+                self.soundstage_surface.h as u32,
+                &self.soundstage_surface.bgra_out,
+                semi_rect,
+                0.0,
+                true,
+                1.0,
+            );
+        } else if !self.last_reduce_motion && self.ambient_blend > 0.01 {
+            let breath = 0.5 + 0.5 * (self.ambient_phase * 0.95).sin();
+            let glow_r = (rad * (0.14 + 0.08 * breath)).max(12.0);
+            r.fill_radial_glow(
+                cx,
+                cy - 2.0,
+                glow_r,
+                glow_r * 0.72,
+                SOUNDSTAGE_MONO_BLUE.with_alpha((0.10 + 0.08 * breath) * self.ambient_blend),
+                SOUNDSTAGE_MONO_BLUE.with_alpha(0.0),
+            );
+            r.fill_circle(
+                cx,
+                cy - 2.0,
+                2.0 + 0.55 * breath * self.ambient_blend,
+                SOUNDSTAGE_MONO_BLUE.with_alpha(0.56 + 0.24 * breath * self.ambient_blend),
+            );
+        } else {
+            r.fill_circle(cx, cy - 2.0, 2.0, SOUNDSTAGE_MONO_BLUE.with_alpha(0.58));
+        }
+
+        // Bottom Symmetric L / R Level Balance Bar
+        let bar_y = panel.bottom() - 18.0;
+        let total_bar = RectF::new(panel.x + 28.0, bar_y, (panel.w - 56.0).max(40.0), 6.0);
+        let gap_mid = 6.0;
+        let half_bar_w = ((total_bar.w - gap_mid) * 0.5).max(12.0);
+        let left_track = RectF::new(total_bar.x, bar_y, half_bar_w, 6.0);
+        let right_track = RectF::new(total_bar.x + half_bar_w + gap_mid, bar_y, half_bar_w, 6.0);
+
+        r.fill_rounded_rect(left_track, 3.0, Color::rgba(255, 255, 255, 0.08));
+        r.fill_rounded_rect(right_track, 3.0, Color::rgba(255, 255, 255, 0.08));
+        r.fill_circle(total_bar.center_x(), bar_y + 3.0, 1.6, Theme::TEXT_MUTED);
+
+        if self.smooth_lvl_l > 0.01 {
+            let fw_l = (self.smooth_lvl_l * half_bar_w).clamp(3.0, half_bar_w);
+            r.fill_rounded_rect(
+                RectF::new(left_track.right() - fw_l, bar_y, fw_l, 6.0),
+                3.0,
+                Theme::SIGNAL_CYAN,
+            );
+        }
+        if self.smooth_lvl_r > 0.01 {
+            let fw_r = (self.smooth_lvl_r * half_bar_w).clamp(3.0, half_bar_w);
+            r.fill_rounded_rect(
+                RectF::new(right_track.x, bar_y, fw_r, 6.0),
+                3.0,
+                Theme::ACCENT_RED,
+            );
+        }
+        r.draw_mono_text(
+            "L",
+            RectF::new(panel.x + 8.0, bar_y - 4.0, 18.0, 14.0),
+            9.6,
+            600,
+            Theme::SIGNAL_CYAN,
+            TextAlign::Left,
+            true,
+        );
+        r.draw_mono_text(
+            "R",
+            RectF::new(panel.right() - 26.0, bar_y - 4.0, 18.0, 14.0),
+            9.6,
+            600,
+            Theme::ACCENT_RED,
+            TextAlign::Right,
+            true,
+        );
+    }
+
+    /// Soundfield Lab Instrument 2 (Right Top-Left): `360° 李萨如` (Full-Circle Unfolded X-Y Scope)
+    fn draw_sf_lissajous_360(
+        &mut self,
+        r: &mut D2DRenderer,
+        panel: RectF,
+        snap: &LiveVisualizerSnapshot,
+    ) {
+        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
+        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+
+        r.draw_text(
+            "360° 李萨如",
+            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 72.0, 18.0),
+            11.4,
+            600,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_mono_text(
+            if snap.active_signal { "M / S" } else { "IDLE" },
+            RectF::new(panel.right() - 56.0, panel.y + 7.0, 44.0, 18.0),
+            9.6,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Right,
+            true,
+        );
+
+        let inner = RectF::new(
+            panel.x + 10.0,
+            panel.y + 28.0,
+            (panel.w - 20.0).max(40.0),
+            (panel.h - 38.0).max(40.0),
+        );
+        let cx = inner.center_x();
+        let cy = inner.center_y();
+        let rad = (inner.w.min(inner.h) * 0.5 - 12.0).max(24.0);
+
+        // Full 360-degree circular graticule (+M, -M, -S, +S, L, R)
+        r.stroke_circle(cx, cy, rad, Color::rgba(255, 255, 255, 0.14), 1.0);
+        r.stroke_circle(cx, cy, rad * 0.66, Color::rgba(255, 255, 255, 0.08), 1.0);
+        r.stroke_circle(cx, cy, rad * 0.33, Color::rgba(255, 255, 255, 0.05), 1.0);
+
+        r.draw_line(cx - rad, cy, cx + rad, cy, Color::rgba(255, 255, 255, 0.11), 1.0);
+        r.draw_line(cx, cy - rad, cx, cy + rad, Color::rgba(255, 255, 255, 0.11), 1.0);
+        let diag = rad * FRAC_1_SQRT_2;
+        r.draw_line(
+            cx - diag,
+            cy - diag,
+            cx + diag,
+            cy + diag,
+            Color::rgba(50, 173, 230, 0.18),
+            1.0,
+        );
+        r.draw_line(
+            cx + diag,
+            cy - diag,
+            cx - diag,
+            cy + diag,
+            Color::rgba(250, 45, 72, 0.18),
+            1.0,
+        );
+
+        r.draw_mono_text(
+            "+M",
+            RectF::new(cx - 12.0, cy - rad - 12.0, 24.0, 11.0),
+            8.8,
+            600,
+            Theme::TEXT_MUTED,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "-M",
+            RectF::new(cx - 12.0, cy + rad + 1.0, 24.0, 11.0),
+            8.8,
+            600,
+            Color::rgba(240, 96, 108, 0.65),
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "-S",
+            RectF::new(cx - rad - 18.0, cy - 5.5, 16.0, 11.0),
+            8.6,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Right,
+            true,
+        );
+        r.draw_mono_text(
+            "+S",
+            RectF::new(cx + rad + 2.0, cy - 5.5, 16.0, 11.0),
+            8.6,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Left,
+            true,
+        );
+        r.draw_mono_text(
+            "L",
+            RectF::new(cx - diag - 13.0, cy - diag - 10.0, 12.0, 11.0),
+            8.8,
+            600,
+            Theme::SIGNAL_CYAN,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "R",
+            RectF::new(cx + diag + 1.0, cy - diag - 10.0, 12.0, 11.0),
+            8.8,
+            600,
+            Theme::ACCENT_RED,
+            TextAlign::Center,
+            true,
+        );
+
+        if self.soundfield_lab.lissajous.max_energy > 0.0005 {
+            let sq = RectF::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
+            r.draw_bgra_surface(
+                SLOT_SF_LISSAJOUS,
+                self.soundfield_lab.lissajous.w as u32,
+                self.soundfield_lab.lissajous.h as u32,
+                &self.soundfield_lab.lissajous.bgra_out,
+                sq,
+                0.0,
+                true,
+                1.0,
+            );
+        } else {
+            let breath = if !self.last_reduce_motion && self.ambient_blend > 0.01 {
+                0.5 + 0.5 * (self.ambient_phase * 0.95).sin()
+            } else {
+                0.0
+            };
+            r.fill_circle(
+                cx,
+                cy,
+                1.8 + 0.45 * breath * self.ambient_blend,
+                SOUNDSTAGE_MONO_BLUE.with_alpha(0.50 + 0.25 * breath * self.ambient_blend),
+            );
+        }
+    }
+
+    /// Soundfield Lab Instrument 3 (Right Top-Right): `频段玫瑰图` (32-Band Polar Stereo Frequency Rose)
+    fn draw_sf_frequency_rose(
+        &mut self,
+        r: &mut D2DRenderer,
+        panel: RectF,
+        snap: &LiveVisualizerSnapshot,
+    ) {
+        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
+        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+
+        r.draw_text(
+            "频段玫瑰图",
+            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 80.0, 18.0),
+            11.4,
+            600,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let cent_str = if snap.active_signal {
+            let p = self.soundfield_lab.rose_centroid_pan;
+            if p.abs() < 0.04 {
+                "C".to_string()
+            } else if p < 0.0 {
+                format!("L{:.0}", (-p * 100.0).round())
+            } else {
+                format!("R{:.0}", (p * 100.0).round())
+            }
+        } else {
+            "--".to_string()
+        };
+        r.draw_mono_text(
+            &cent_str,
+            RectF::new(panel.right() - 56.0, panel.y + 7.0, 44.0, 18.0),
+            9.8,
+            600,
+            if snap.active_signal {
+                Theme::SIGNAL_CYAN
+            } else {
+                Theme::TEXT_MUTED
+            },
+            TextAlign::Right,
+            true,
+        );
+
+        let inner = RectF::new(
+            panel.x + 10.0,
+            panel.y + 28.0,
+            (panel.w - 20.0).max(40.0),
+            (panel.h - 38.0).max(40.0),
+        );
+        let cx = inner.center_x();
+        let rad = (inner.w * 0.45).min(inner.h - 20.0).max(26.0);
+        let cy = (inner.bottom() - 6.0).max(inner.y + rad + 14.0);
+
+        // Polar compass reference arcs (upper semicircle 0..PI) + radial azimuth spokes
+        for (frac, a) in [(1.0f32, 0.14f32), (0.66, 0.09), (0.33, 0.06)] {
+            let rr = rad * frac;
+            self.scratch_pts_a.clear();
+            for s in 0..=36 {
+                let ang = (s as f32 / 36.0) * PI;
+                self.scratch_pts_a.push((cx + rr * ang.cos(), cy - rr * ang.sin()));
+            }
+            r.draw_polyline(&self.scratch_pts_a, Color::rgba(255, 255, 255, a), 1.0, false);
+        }
+        r.draw_line(cx - rad, cy, cx + rad, cy, Color::rgba(255, 255, 255, 0.12), 1.0);
+        for &deg in &[-60.0f32, -30.0, 0.0, 30.0, 60.0] {
+            let ang = -PI * 0.5 + deg.to_radians();
+            let (sa, ca) = ang.sin_cos();
+            r.draw_line(
+                cx,
+                cy,
+                cx + rad * ca,
+                cy + rad * sa,
+                Color::rgba(255, 255, 255, if deg == 0.0 { 0.12 } else { 0.06 }),
+                1.0,
+            );
+        }
+
+        r.draw_mono_text(
+            "M",
+            RectF::new(cx - 10.0, cy - rad - 13.0, 20.0, 11.0),
+            9.0,
+            600,
+            Theme::TEXT_MUTED,
+            TextAlign::Center,
+            true,
+        );
+        let l_ang = -PI * 0.5 - 78.0_f32.to_radians();
+        let r_ang = -PI * 0.5 + 78.0_f32.to_radians();
+        r.draw_mono_text(
+            "L",
+            RectF::new(cx + (rad + 8.0) * l_ang.cos() - 7.0, cy + (rad + 8.0) * l_ang.sin() - 6.0, 14.0, 11.0),
+            9.0,
+            600,
+            Theme::SIGNAL_CYAN,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "R",
+            RectF::new(cx + (rad + 8.0) * r_ang.cos() - 7.0, cy + (rad + 8.0) * r_ang.sin() - 6.0, 14.0, 11.0),
+            9.0,
+            600,
+            Theme::ACCENT_RED,
+            TextAlign::Center,
+            true,
+        );
+
+        // 32 log-spaced frequency petals plotted by stereo pan (-78°..+78° around top M)
+        let max_azim = 78.0_f32.to_radians();
+        for k in 0..32usize {
+            let band = match k {
+                0..=5 => 0,
+                6..=11 => 1,
+                12..=18 => 2,
+                19..=25 => 3,
+                _ => 4,
+            };
+            let amb = self.eval_ambient_ripple((k as f32) / 31.0) * 1.4;
+            let mag = self.soundfield_lab.rose_mag[k].max(amb).clamp(0.0, 1.0);
+            if mag < 0.015 {
+                continue;
+            }
+            let pan = if self.soundfield_lab.rose_mag[k] > 0.015 {
+                self.soundfield_lab.rose_pan[k]
+            } else {
+                // Gentle symmetrical fan spread during silent ambient breathing
+                (((k as f32) / 31.0) * 2.0 - 1.0) * 0.55
+            };
+            let theta = -PI * 0.5 + pan.clamp(-1.0, 1.0) * max_azim;
+            let len = rad * (0.14 + 0.84 * mag);
+            let half_w = (4.8 - (band as f32) * 0.55).to_radians();
+            let col = SOUNDSTAGE_BAND_COLORS[band];
+
+            let (st, ct) = theta.sin_cos();
+            let (sl, cl) = (theta - half_w).sin_cos();
+            let (sr, cr) = (theta + half_w).sin_cos();
+            let mid_r = len * 0.68;
+            let petal = [
+                (cx, cy),
+                (cx + mid_r * cl, cy + mid_r * sl),
+                (cx + len * ct, cy + len * st),
+                (cx + mid_r * cr, cy + mid_r * sr),
+            ];
+            r.fill_polygon(&petal, col.with_alpha((0.18 + 0.34 * mag).clamp(0.12, 0.55)));
+            r.draw_line(
+                cx,
+                cy,
+                cx + len * ct,
+                cy + len * st,
+                col.with_alpha((0.36 + 0.52 * mag).clamp(0.25, 0.88)),
+                1.2,
+            );
+            r.fill_circle(
+                cx + len * ct,
+                cy + len * st,
+                1.5 + 1.2 * mag,
+                col.lerp(Color::rgb(255, 255, 255), 0.32).with_alpha(0.86),
+            );
+        }
+
+        // Subtle energy-weighted stereo centroid needle
+        let cent_ang = -PI * 0.5 + self.soundfield_lab.rose_centroid_pan.clamp(-1.0, 1.0) * max_azim;
+        let (csa, cca) = cent_ang.sin_cos();
+        r.draw_line(
+            cx,
+            cy,
+            cx + rad * 0.96 * cca,
+            cy + rad * 0.96 * csa,
+            Color::rgba(255, 255, 255, if snap.active_signal { 0.78 } else { 0.28 }),
+            1.6,
+        );
+        r.fill_circle(cx, cy, 3.0, Color::rgba(255, 255, 255, 0.82));
+    }
+
+    /// Soundfield Lab Instrument 4 (Right Bottom-Left): `声像瀑布` (160x112 Scrolling Azimuth Pan Waterfall)
+    fn draw_sf_pan_waterfall(
+        &mut self,
+        r: &mut D2DRenderer,
+        panel: RectF,
+        snap: &LiveVisualizerSnapshot,
+    ) {
+        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
+        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+
+        r.draw_text(
+            "声像瀑布",
+            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 86.0, 18.0),
+            11.4,
+            600,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_mono_text(
+            if snap.active_signal { "LIVE ▼" } else { "L · C · R" },
+            RectF::new(panel.right() - 68.0, panel.y + 7.0, 56.0, 18.0),
+            9.4,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Right,
+            true,
+        );
+
+        let plot = RectF::new(
+            panel.x + 12.0,
+            panel.y + 28.0,
+            (panel.w - 24.0).max(40.0),
+            (panel.h - 50.0).max(36.0),
+        );
+        r.fill_rounded_rect(plot, 8.0, Color::rgb(5, 6, 10));
+
+        if self.soundfield_lab.pan_wf.has_content {
+            r.draw_bgra_surface(
+                SLOT_SF_PAN_WATERFALL,
+                self.soundfield_lab.pan_wf.w as u32,
+                self.soundfield_lab.pan_wf.h as u32,
+                &self.soundfield_lab.pan_wf.bgra_out,
+                plot,
+                8.0,
+                true,
+                1.0,
+            );
+        }
+
+        // Subtle vertical L / C / R guide lines & horizontal time ticks
+        let lx = plot.x + plot.w * 0.20;
+        let cx = plot.center_x();
+        let rx = plot.x + plot.w * 0.80;
+        r.draw_line(lx, plot.y, lx, plot.bottom(), Color::rgba(50, 173, 230, 0.22), 1.0);
+        r.draw_line(cx, plot.y, cx, plot.bottom(), Color::rgba(255, 255, 255, 0.16), 1.0);
+        r.draw_line(rx, plot.y, rx, plot.bottom(), Color::rgba(250, 45, 72, 0.22), 1.0);
+        for k in 1..=3 {
+            let gy = plot.y + plot.h * (k as f32 * 0.25);
+            r.draw_line(plot.x, gy, plot.right(), gy, Color::rgba(255, 255, 255, 0.05), 1.0);
+        }
+        r.stroke_rounded_rect(plot, 8.0, Color::rgba(255, 255, 255, 0.08), 1.0);
+
+        let lbl_y = plot.bottom() + 4.0;
+        r.draw_mono_text(
+            "L",
+            RectF::new(lx - 10.0, lbl_y, 20.0, 12.0),
+            9.2,
+            600,
+            Theme::SIGNAL_CYAN,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "C",
+            RectF::new(cx - 10.0, lbl_y, 20.0, 12.0),
+            9.2,
+            600,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "R",
+            RectF::new(rx - 10.0, lbl_y, 20.0, 12.0),
+            9.2,
+            600,
+            Theme::ACCENT_RED,
+            TextAlign::Center,
+            true,
+        );
+    }
+
+    /// Soundfield Lab Instrument 5 (Right Bottom-Right): `分频相位与声宽` (5-Band Phase Correlation & Width Matrix)
+    fn draw_sf_band_matrix(
+        &mut self,
+        r: &mut D2DRenderer,
+        panel: RectF,
+        snap: &LiveVisualizerSnapshot,
+    ) {
+        const BAND_NAMES: [&str; 5] = ["低频", "中低", "中频", "中高", "高频"];
+
+        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
+        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+
+        r.draw_text(
+            "分频相位与声宽",
+            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 24.0, 18.0),
+            11.4,
+            600,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        let inner = RectF::new(
+            panel.x + 12.0,
+            panel.y + 30.0,
+            (panel.w - 24.0).max(80.0),
+            (panel.h - 40.0).max(80.0),
+        );
+
+        // Column header hints: Phase Correlation (-1..+1) | Width (%)
+        let lbl_w = 44.0;
+        let num_corr_w = 38.0;
+        let num_wid_w = 34.0;
+        let col_gap = 8.0;
+        let bars_avail = (inner.w - lbl_w - num_corr_w - num_wid_w - col_gap * 3.0).max(40.0);
+        let corr_bar_w = (bars_avail * 0.56).max(22.0);
+        let wid_bar_w = (bars_avail - corr_bar_w).max(18.0);
+
+        let corr_x = inner.x + lbl_w + col_gap;
+        let corr_num_x = corr_x + corr_bar_w + 4.0;
+        let wid_x = corr_num_x + num_corr_w + col_gap;
+        let wid_num_x = wid_x + wid_bar_w + 4.0;
+
+        r.draw_mono_text(
+            "-1   0   +1",
+            RectF::new(corr_x, inner.y, corr_bar_w, 12.0),
+            8.4,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Center,
+            true,
+        );
+        r.draw_mono_text(
+            "声宽",
+            RectF::new(wid_x, inner.y, wid_bar_w + num_wid_w, 12.0),
+            8.4,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Left,
+            true,
+        );
+
+        let rows_top = inner.y + 15.0;
+        let rows_h = (inner.bottom() - rows_top).max(60.0);
+        let row_pitch = rows_h / 5.0;
+
+        for b in 0..5usize {
+            let ry = rows_top + (b as f32) * row_pitch;
+            let mid_y = ry + row_pitch * 0.5;
+            let band_col = SOUNDSTAGE_BAND_COLORS[b];
+            let corr = self.soundfield_lab.band_corr[b].clamp(-1.0, 1.0);
+            let width = self.soundfield_lab.band_width[b].clamp(0.0, 100.0);
+            let active_band =
+                (snap.active_signal || snap.paused) && self.soundfield_lab.band_energy[b] > 0.01;
+
+            // Band color dot + label
+            r.fill_circle(inner.x + 4.0, mid_y, 3.2, band_col);
+            r.draw_text(
+                BAND_NAMES[b],
+                RectF::new(inner.x + 11.0, mid_y - 7.0, lbl_w - 11.0, 14.0),
+                10.2,
+                500,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+
+            // Bipolar phase correlation bar (-1..0..+1)
+            let c_track = RectF::new(corr_x, mid_y - 3.5, corr_bar_w, 7.0);
+            r.fill_rounded_rect(c_track, 3.5, Color::rgba(255, 255, 255, 0.07));
+            let c_mid = c_track.center_x();
+            r.fill_rect(
+                RectF::new(c_mid - 0.5, c_track.y - 1.5, 1.0, c_track.h + 3.0),
+                Color::rgba(255, 255, 255, 0.28),
+            );
+            if active_band && corr.abs() > 0.01 {
+                let half = c_track.w * 0.5;
+                if corr >= 0.0 {
+                    let fw = (corr * half).clamp(2.0, half);
+                    let col = Theme::SIGNAL_CYAN.lerp(Theme::SIGNAL_GREEN, corr);
+                    r.fill_rounded_rect(RectF::new(c_mid, c_track.y, fw, c_track.h), 3.0, col);
+                } else {
+                    let fw = (-corr * half).clamp(2.0, half);
+                    let col = Color::rgb(236, 86, 98);
+                    r.fill_rounded_rect(
+                        RectF::new(c_mid - fw, c_track.y, fw, c_track.h),
+                        3.0,
+                        col,
+                    );
+                }
+            }
+            let corr_txt = if active_band {
+                format!("{corr:+.2}")
+            } else {
+                "--".to_string()
+            };
+            r.draw_mono_text(
+                &corr_txt,
+                RectF::new(corr_num_x, mid_y - 6.5, num_corr_w, 13.0),
+                9.2,
+                500,
+                if active_band && corr < -0.05 {
+                    Color::rgb(244, 108, 118)
+                } else if active_band {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_MUTED
+                },
+                TextAlign::Right,
+                true,
+            );
+
+            // Stereo width bar (0..100%)
+            let w_track = RectF::new(wid_x, mid_y - 3.5, wid_bar_w, 7.0);
+            r.fill_rounded_rect(w_track, 3.5, Color::rgba(255, 255, 255, 0.07));
+            if active_band && width > 1.0 {
+                let fw = ((width / 100.0) * w_track.w).clamp(2.0, w_track.w);
+                r.fill_rounded_rect(
+                    RectF::new(w_track.x, w_track.y, fw, w_track.h),
+                    3.0,
+                    band_col.with_alpha(0.86),
+                );
+            }
+            let wid_txt = if active_band {
+                format!("{width:.0}%")
+            } else {
+                "--".to_string()
+            };
+            r.draw_mono_text(
+                &wid_txt,
+                RectF::new(wid_num_x, mid_y - 6.5, num_wid_w, 13.0),
+                9.2,
+                500,
+                if active_band {
+                    Theme::TEXT_SECONDARY
+                } else {
+                    Theme::TEXT_MUTED
+                },
+                TextAlign::Right,
+                true,
+            );
+        }
+    }
+
+    // ========================================================================
+    // Style 3: Native D3D11 HLSL AudioLink GPU Bus (声链脉冲 — 128x16 RGBA32F Bus + 3 Demos)
+    // ========================================================================
+    #[allow(clippy::too_many_arguments)]
+    fn draw_audiolink_style(
+        &mut self,
+        r: &mut D2DRenderer,
+        body: RectF,
+        artwork_key: Option<&str>,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) {
+        self.hit_zones.push(VizHitZone {
+            rect: body,
+            action: VizHitAction::CycleAudioLinkDemo,
+        });
+
+        let accent = artwork_key
+            .filter(|k| !k.is_empty())
+            .and_then(|k| r.get_artwork_palette(k))
+            .map(|p| p[0])
+            .unwrap_or(Color::rgb(255, 62, 118));
+        self.audiolink_last_accent = accent;
+
+        r.fill_rounded_rect(body, 16.0, Color::rgb(6, 8, 14));
+        let stage = body.inset(1.5, 1.5);
+        let drew_gpu = r.draw_audiolink_demo(
+            stage,
+            14.0,
+            self.audiolink_demo,
+            &self.audiolink_bus,
+            if self.last_reduce_motion {
+                0.0
+            } else {
+                self.audiolink_time
+            },
+        );
+        if !drew_gpu {
+            r.fill_linear_gradient_rect(
+                stage,
+                14.0,
+                stage.x,
+                stage.y,
+                stage.right(),
+                stage.bottom(),
+                Color::rgb(12, 14, 24),
+                accent.lerp(Color::rgb(6, 8, 14), 0.78),
+            );
+        }
+        r.stroke_rounded_rect(body, 16.0, Color::rgba(255, 255, 255, 0.12), 1.0);
+
+        r.draw_mono_text(
+            "AudioLink · 128×16 GPU Bus",
+            RectF::new(body.x + 16.0, body.y + 13.0, 240.0, 18.0),
+            10.8,
+            600,
+            Color::rgba(195, 220, 255, 0.68),
+            TextAlign::Left,
+            true,
+        );
+
+        let pill = RectF::new(body.right() - 122.0, body.y + 10.0, 108.0, 28.0);
+        let hov = pill.contains(hovered_pt.0, hovered_pt.1);
+        r.draw_liquid_glass_button(
+            pill,
+            14.0,
+            GlassBtnVariant::Subtle,
+            hov,
+            mouse_down,
+            hovered_pt,
+            reduce_transparency,
+        );
+        r.draw_text(
+            self.audiolink_demo.label(),
+            pill,
+            11.6,
+            500,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_zones.push(VizHitZone {
+            rect: pill,
+            action: VizHitAction::CycleAudioLinkDemo,
+        });
     }
 
     // ========================================================================
@@ -4151,12 +6080,14 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 3: Authentic Windows XP WMP 9/10 "Bars and Waves" (XP 波形)
+    // Style 5: Authentic Windows XP WMP 9/10 "Bars and Waves" (XP 波形)
     // ========================================================================
+    #[allow(clippy::too_many_arguments)]
     fn draw_wmp_bars_style(
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
+        snap: &LiveVisualizerSnapshot,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
@@ -4168,6 +6099,26 @@ impl VisualizerState {
 
         r.fill_rounded_rect(body, 14.0, Color::rgb(0, 0, 0));
         let stage = body.inset(1.5, 1.5);
+        let tw = (stage.w.round() as u32).clamp(320, 1280);
+        let th = (stage.h.round() as u32).clamp(180, 720);
+        let (cur_w, cur_h, _) = self.wmp_bars.surface_bgra();
+        if cur_w != tw || cur_h != th {
+            self.wmp_bars.ensure_size(tw, th);
+            let has_lr = snap.spectrum_l_64.iter().any(|&v| v.is_finite() && v > 1e-5)
+                || snap.spectrum_r_64.iter().any(|&v| v.is_finite() && v > 1e-5);
+            let spec_l = if has_lr {
+                &snap.spectrum_l_64
+            } else {
+                &snap.spectrum_64
+            };
+            let spec_r = if has_lr {
+                &snap.spectrum_r_64
+            } else {
+                &snap.spectrum_64
+            };
+            self.wmp_bars
+                .step(1.0 / 30.0, snap.active_signal, spec_l, spec_r, &snap.wave_l);
+        }
         let (w, h, buf) = self.wmp_bars.surface_bgra();
         r.draw_bgra_surface(SLOT_WMP_BARS, w, h, buf, stage, 13.0, false, 1.0);
         r.stroke_rounded_rect(body, 14.0, Color::rgb(36, 52, 86), 1.2);
@@ -5660,19 +7611,33 @@ mod tests {
             serde_json::from_str::<VizStyle>("\"SilkAurora\"").expect("legacy SilkAurora"),
             VizStyle::CloudyBackdrop
         );
+        assert_eq!(
+            serde_json::from_str::<VizStyle>("\"SoundfieldLab\"").expect("SoundfieldLab"),
+            VizStyle::SoundfieldLab
+        );
+        assert_eq!(
+            serde_json::from_str::<VizStyle>("\"AudioLink\"").expect("AudioLink"),
+            VizStyle::AudioLink
+        );
         // Any unknown future or corrupt style name falls back gracefully without failing settings load
         assert_eq!(
             serde_json::from_str::<VizStyle>("\"NonExistentFutureStyle\"").expect("unknown fallback"),
             VizStyle::AudioInspector
         );
 
-        // All 9 canonical variants round-trip cleanly and have distinct labels
-        assert_eq!(VizStyle::ALL.len(), 9);
+        // All 11 canonical variants round-trip cleanly and have distinct labels
+        assert_eq!(VizStyle::ALL.len(), 11);
+        let mut seen_labels = std::collections::HashSet::new();
         for &st in &VizStyle::ALL {
             let json = serde_json::to_string(&st).expect("serialize VizStyle");
             let parsed: VizStyle = serde_json::from_str(&json).expect("deserialize VizStyle");
             assert_eq!(parsed, st);
             assert!(!st.label().is_empty());
+            assert!(
+                seen_labels.insert(st.label()),
+                "duplicate VizStyle label: {}",
+                st.label()
+            );
         }
     }
 
@@ -5680,7 +7645,18 @@ mod tests {
     fn soundstage_phosphor_fades_continuously_while_playing_and_stopping() {
         let mut viz = VisualizerState::default();
         viz.style = VizStyle::AudioInspector;
+        assert_eq!(viz.soundstage_surface.w, 640);
+        assert_eq!(viz.soundstage_surface.h, 384);
         let dt = 1.0 / 60.0;
+
+        // Verify sub-pixel 2x2 bilinear pinpoint splatting (a single sample lights at most 4 pixels, zero 3x3 halo)
+        let mut single_pt = SoundstagePhosphorSurface::new();
+        single_pt.splat_points(&[[0.75, 0.25, 2.0]], 1.28, true);
+        assert!(
+            (1..=4).contains(&single_pt.lit_pixels),
+            "single pinpoint splat must illuminate 1..=4 bilinear pixels, got {}",
+            single_pt.lit_pixels
+        );
 
         // Frame 1: audio_seq = 1, strongly panned LEFT ([0.85, 0.0, 0.0]) -> sx < 0
         let mut snap_left = LiveVisualizerSnapshot {
@@ -5698,12 +7674,13 @@ mod tests {
         assert!(right_e1 < 1e-4, "right region must be dark on pure left signal: {right_e1}");
 
         // Frame 2: SAME audio_seq = 1 (high-refresh UI frame without new audio batch)
-        // Must NOT re-inject duplicates; left region must decay smoothly!
+        // Must NOT re-inject duplicates; left region must decay smoothly with (-7.8 * dt).exp()!
         viz.step_active(&snap_left, dt, false);
         let left_e2 = viz.soundstage_surface.region_max_energy(-1.0, -0.15);
+        let expected_ratio = (-7.8 * dt).exp();
         assert!(
-            left_e2 < left_e1 && left_e2 > left_e1 * 0.85,
-            "duplicate audio_seq frame must smoothly decay without re-injection: e1={left_e1}, e2={left_e2}"
+            left_e2 < left_e1 && (left_e2 / left_e1 - expected_ratio).abs() < 0.015,
+            "duplicate audio_seq frame must smoothly decay at exp(-7.8*dt): e1={left_e1}, e2={left_e2}"
         );
 
         // Frame 3: NEW audio_seq = 2, strongly panned RIGHT ([0.0, 0.85, 3.0]) -> sx > 0
@@ -5728,10 +7705,10 @@ mod tests {
             "new right pan must ignite right phosphor region: {right_e3}"
         );
 
-        // Silence frames: max_energy decays monotonically to exact 0.0
+        // Silence frames: max_energy decays monotonically to exact 0.0 (faster ~89ms half-life)
         let silent = LiveVisualizerSnapshot::default();
         let mut prev_max = viz.soundstage_max_energy();
-        for _ in 0..220 {
+        for _ in 0..160 {
             viz.step_active(&silent, dt, false);
             let cur = viz.soundstage_max_energy();
             assert!(
@@ -5748,7 +7725,97 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_styles_render_offscreen_zero_d2d_errors() {
+    fn soundfield_lab_instruments_compute_band_metrics_360_lissajous_and_pan_waterfall() {
+        let mut viz = VisualizerState::default();
+        viz.style = VizStyle::SoundfieldLab;
+        let dt = 1.0 / 60.0;
+
+        // Build deterministic multi-band stereo test points:
+        // Band 0: pure mono in-phase (+1.0 correlation, ~0% width)
+        // Band 1: negative mid (-L, -R) -> must illuminate lower half of unfolded 360-degree Lissajous!
+        // Band 2: pure right channel (+1.0 balance)
+        // Band 4: pure antiphase (+L, -R) -> (-1.0 correlation, 100% width)
+        let mut pts = Vec::new();
+        for _ in 0..24 {
+            pts.push([0.62, 0.62, 0.0]);
+            pts.push([-0.58, -0.52, 1.0]);
+            pts.push([0.0, 0.65, 2.0]);
+            pts.push([0.55, 0.25, 3.0]);
+            pts.push([0.62, -0.62, 4.0]);
+        }
+
+        let mut snap = LiveVisualizerSnapshot {
+            active_signal: true,
+            audio_seq: 1,
+            agc_gain: 1.4,
+            soundstage_band_pts: pts,
+            ..LiveVisualizerSnapshot::default()
+        };
+        for i in 0..64 {
+            snap.spectrum_l_64[i] = 0.35;
+            snap.spectrum_r_64[i] = 0.65;
+        }
+
+        for f in 1..=25 {
+            snap.audio_seq = f;
+            viz.step_active(&snap, dt, false);
+        }
+
+        let (corr, width, bal) = viz.soundfield_band_metrics();
+        assert!(
+            corr[0] > 0.85 && width[0] < 10.0,
+            "Band 0 in-phase mono expected corr>0.85 width<10%, got corr={} width={}",
+            corr[0],
+            width[0]
+        );
+        assert!(
+            corr[4] < -0.85 && width[4] > 85.0,
+            "Band 4 antiphase expected corr<-0.85 width>85%, got corr={} width={}",
+            corr[4],
+            width[4]
+        );
+        assert!(
+            bal[2] > 0.80,
+            "Band 2 pure right expected balance>0.80, got {}",
+            bal[2]
+        );
+
+        let (liss_e, liss_lit) = viz.soundfield_lissajous_stats();
+        let lower_e = viz.soundfield_lab.lissajous.lower_half_max_energy();
+        assert!(
+            liss_e > 0.25 && liss_lit > 4 && lower_e > 0.20,
+            "360-degree Lissajous must illuminate lower quadrants on negative-mid audio: e={liss_e}, lit={liss_lit}, lower={lower_e}"
+        );
+
+        let wf_lit = viz.soundfield_pan_waterfall_non_zero();
+        assert!(
+            wf_lit > 20,
+            "Pan waterfall must record azimuth history pixels: wf_lit={wf_lit}"
+        );
+
+        // Continuous fade to exact 0.0 on silence for 360-degree Lissajous
+        let silent = LiveVisualizerSnapshot::default();
+        let mut prev = liss_e;
+        for _ in 0..160 {
+            viz.step_active(&silent, dt, false);
+            let (cur, _) = viz.soundfield_lissajous_stats();
+            assert!(cur <= prev + 1e-6);
+            prev = cur;
+        }
+        assert_eq!(viz.soundfield_lissajous_stats().0, 0.0);
+
+        // Verify AudioLink demo cycling action
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::PulseTunnel);
+        assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::ChronoTerrain);
+        assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::ColorChordMatrix);
+        assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::PulseTunnel);
+    }
+
+    #[test]
+    fn all_eleven_styles_render_offscreen_zero_d2d_errors() {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -5767,11 +7834,11 @@ mod tests {
             DefWindowProcW(h, m, w, l)
         }
 
-        let (width, height) = (1024u32, 640u32);
+        let (width, height) = (1280u32, 720u32);
         let hwnd = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let cls = w!("AMLightAllNineVizOffscreenTestHost");
+            let cls = w!("AMLightAllElevenVizOffscreenTestHost");
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(offscreen_wnd_proc),
@@ -5783,7 +7850,7 @@ mod tests {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
                 cls,
-                PCWSTR(w!("AM Light All Nine Viz Offscreen Test").as_ptr()),
+                PCWSTR(w!("AM Light All Eleven Viz Offscreen Test").as_ptr()),
                 WS_POPUP,
                 0,
                 0,
@@ -5863,7 +7930,7 @@ mod tests {
             .map(|i| [snap.wave_l[i], snap.wave_r[i], (i % 5) as f32])
             .collect();
 
-        // Render every single style + sub-presets (including responsive narrow 740px layout!)
+        // Render every single one of the 11 styles (wide >= 1040px single-row layout)
         for &st in &VizStyle::ALL {
             viz.style = st;
             snap.audio_seq += 1;
@@ -5885,15 +7952,17 @@ mod tests {
                 true,
                 "VSync",
                 false,
-                (512.0, 320.0),
+                (640.0, 360.0),
                 false,
                 false,
             );
             renderer.end_draw_and_present(false);
-            assert!(
-                !viz.hit_zones.is_empty(),
-                "style {st:?} must emit hit zones for switcher & controls"
-            );
+            let style_pills = viz
+                .hit_zones
+                .iter()
+                .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
+                .count();
+            assert_eq!(style_pills, 11, "wide switcher must expose all 11 style pills for {st:?}");
             assert_eq!(
                 renderer.total_d2d_end_draw_errors(),
                 0,
@@ -5901,7 +7970,24 @@ mod tests {
             );
         }
 
-        // Also cycle sub-presets (Reactor RBMK rods, WMP Bars presets, WMP Alchemy presets, Cloudy Pool & Latent)
+        // Cycle all sub-presets: SoundfieldLab multicolor, AudioLink 3 demos, Reactor RBMK, WMP Bars, WMP Alchemy, Cloudy Backdrop
+        viz.style = VizStyle::SoundfieldLab;
+        viz.apply_local_action(&VizHitAction::ToggleSoundstageColorMode);
+        snap.audio_seq += 1;
+        viz.step_active(&snap, 1.0 / 60.0, false);
+        renderer.begin_draw(Color::rgb(12, 12, 16));
+        viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+        renderer.end_draw_and_present(false);
+
+        viz.style = VizStyle::AudioLink;
+        for _ in 0..AudioLinkDemo::ALL.len() {
+            viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo);
+            viz.step_active(&snap, 1.0 / 60.0, false);
+            renderer.begin_draw(Color::rgb(12, 12, 16));
+            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (640.0, 360.0), false, false);
+            renderer.end_draw_and_present(false);
+        }
+
         viz.style = VizStyle::ChernobylRods;
         viz.apply_local_action(&VizHitAction::ToggleReactorSubStyle);
         viz.step_active(&snap, 1.0 / 60.0, false);
@@ -5936,8 +8022,8 @@ mod tests {
             renderer.end_draw_and_present(false);
         }
 
-        // Verify narrow (< 860px) 2-row responsive switcher layout renders cleanly with 9 style hit zones
-        let narrow_area = RectF::new(0.0, 0.0, 740.0, 540.0);
+        // Verify narrow (< 1040px) balanced 6+5 2-row responsive switcher layout exposes all 11 style pills
+        let narrow_area = RectF::new(0.0, 0.0, 860.0, 560.0);
         renderer.begin_draw(Color::rgb(12, 12, 16));
         viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
         renderer.end_draw_and_present(false);
@@ -5946,12 +8032,12 @@ mod tests {
             .iter()
             .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
             .count();
-        assert_eq!(style_pills, 9, "narrow 2-row switcher must expose all 9 style pills");
+        assert_eq!(style_pills, 11, "narrow 2-row switcher must expose all 11 style pills");
 
         assert_eq!(
             renderer.total_d2d_end_draw_errors(),
             0,
-            "all 9 styles and sub-presets must produce 0 D2D EndDraw errors"
+            "all 11 styles and sub-presets must produce 0 D2D EndDraw errors"
         );
 
         drop(renderer);

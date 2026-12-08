@@ -19025,6 +19025,7 @@ impl AppUi {
             VizHitAction::CycleWmpBarsPreset
             | VizHitAction::CycleWmpAlchemyPreset
             | VizHitAction::CycleCloudyBackdropPreset
+            | VizHitAction::CycleAudioLinkDemo
             | VizHitAction::ToggleReactorSubStyle
             | VizHitAction::ToggleSoundstageColorMode => {}
         }
