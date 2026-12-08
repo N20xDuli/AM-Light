@@ -77,12 +77,10 @@ pub enum VizStyle {
     WmpAlchemy,
     CloudyAnalysis,
     CloudyBackdrop,
-    FoliaPendolo,
-    FoliaLumiere,
 }
 
 impl VizStyle {
-    pub const ALL: [VizStyle; 11] = [
+    pub const ALL: [VizStyle; 9] = [
         VizStyle::AudioInspector,
         VizStyle::SoundfieldLab,
         VizStyle::OsuCircle,
@@ -92,9 +90,14 @@ impl VizStyle {
         VizStyle::WmpAlchemy,
         VizStyle::CloudyAnalysis,
         VizStyle::CloudyBackdrop,
-        VizStyle::FoliaPendolo,
-        VizStyle::FoliaLumiere,
     ];
+
+    pub const fn is_instrument(self) -> bool {
+        matches!(
+            self,
+            VizStyle::AudioInspector | VizStyle::SoundfieldLab | VizStyle::CloudyAnalysis
+        )
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -107,8 +110,6 @@ impl VizStyle {
             VizStyle::WmpAlchemy => "XP 炼金",
             VizStyle::CloudyAnalysis => "云析仪表",
             VizStyle::CloudyBackdrop => "丝绸波纹",
-            VizStyle::FoliaPendolo => "时计星轨",
-            VizStyle::FoliaLumiere => "绘光舞台",
         }
     }
 }
@@ -123,14 +124,12 @@ impl<'de> serde::Deserialize<'de> for VizStyle {
             "AudioInspector" => VizStyle::AudioInspector,
             "SoundfieldLab" => VizStyle::SoundfieldLab,
             "OsuCircle" => VizStyle::OsuCircle,
-            "AudioLink" => VizStyle::AudioLink,
+            "AudioLink" | "FoliaPendolo" | "FoliaLumiere" => VizStyle::AudioLink,
             "ChernobylRods" => VizStyle::ChernobylRods,
             "WmpBarsWaves" | "WinXpRetro" => VizStyle::WmpBarsWaves,
             "WmpAlchemy" => VizStyle::WmpAlchemy,
             "CloudyAnalysis" => VizStyle::CloudyAnalysis,
             "CloudyBackdrop" | "SilkAurora" => VizStyle::CloudyBackdrop,
-            "FoliaPendolo" => VizStyle::FoliaPendolo,
-            "FoliaLumiere" => VizStyle::FoliaLumiere,
             _ => VizStyle::AudioInspector,
         })
     }
@@ -148,6 +147,7 @@ pub enum VizHitAction {
     CycleWmpAlchemyPreset,
     CycleCloudyBackdropPreset,
     CycleAudioLinkDemo,
+    SelectAudioLinkDemo(AudioLinkDemo),
     ToggleReactorSubStyle,
     ToggleSoundstageColorMode,
 }
@@ -158,12 +158,328 @@ pub struct VizHitZone {
     pub action: VizHitAction,
 }
 
-struct OsuParticle {
-    angle: f32,
-    dist_norm: f32,
-    speed: f32,
+#[derive(Clone, Copy)]
+struct StageSpark {
+    active: bool,
+    nx: f32,
+    ny: f32,
+    vx: f32,
+    vy: f32,
+    age: f32,
+    life: f32,
     size: f32,
-    alpha: f32,
+    color_idx: u8,
+}
+
+impl StageSpark {
+    const INACTIVE: Self = Self {
+        active: false,
+        nx: 0.0,
+        ny: 0.0,
+        vx: 0.0,
+        vy: 0.0,
+        age: 0.0,
+        life: 1.0,
+        size: 1.5,
+        color_idx: 4,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct ClockworkGear {
+    tier: u8,
+    band: usize,
+    delay_tap: usize,
+    orbit_angle: f32,
+    orbit_dist: f32,
+    radius_frac: f32,
+    teeth: usize,
+    spokes: usize,
+    mesh_dir: f32,
+    angle: f32,
+    omega: f32,
+    base_idle_omega: f32,
+    min_omega: f32,
+    max_omega: f32,
+    torque_gain: f32,
+    drag: f32,
+    emerge_thresh: f32,
+    visibility: f32,
+    hold_timer: f32,
+    engage_offset: f32,
+}
+
+fn default_clockwork_gears() -> [ClockworkGear; 12] {
+    [
+        // Tier 0: Central Bass escapement wheel (always engaged)
+        ClockworkGear {
+            tier: 0,
+            band: 0,
+            delay_tap: 0,
+            orbit_angle: 0.0,
+            orbit_dist: 0.0,
+            radius_frac: 0.86,
+            teeth: 36,
+            spokes: 6,
+            mesh_dir: 1.0,
+            angle: 0.0,
+            omega: 0.16,
+            base_idle_omega: 0.16,
+            min_omega: 0.08,
+            max_omega: 2.8,
+            torque_gain: 5.4,
+            drag: 2.4,
+            emerge_thresh: 0.0,
+            visibility: 0.90,
+            hold_timer: 0.0,
+            engage_offset: 1.0,
+        },
+        // Tier 1: 3 LowMid planetary drive gears
+        ClockworkGear {
+            tier: 1,
+            band: 1,
+            delay_tap: 2,
+            orbit_angle: -1.12,
+            orbit_dist: 0.62,
+            radius_frac: 0.30,
+            teeth: 20,
+            spokes: 5,
+            mesh_dir: -1.0,
+            angle: 0.2,
+            omega: 0.24,
+            base_idle_omega: 0.24,
+            min_omega: 0.12,
+            max_omega: 4.4,
+            torque_gain: 7.2,
+            drag: 2.2,
+            emerge_thresh: 0.14,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 1,
+            band: 1,
+            delay_tap: 5,
+            orbit_angle: 0.98,
+            orbit_dist: 0.64,
+            radius_frac: 0.33,
+            teeth: 22,
+            spokes: 5,
+            mesh_dir: -1.0,
+            angle: 1.4,
+            omega: 0.24,
+            base_idle_omega: 0.24,
+            min_omega: 0.12,
+            max_omega: 4.2,
+            torque_gain: 7.0,
+            drag: 2.2,
+            emerge_thresh: 0.14,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 1,
+            band: 1,
+            delay_tap: 8,
+            orbit_angle: 3.12,
+            orbit_dist: 0.60,
+            radius_frac: 0.28,
+            teeth: 18,
+            spokes: 5,
+            mesh_dir: -1.0,
+            angle: 2.6,
+            omega: 0.24,
+            base_idle_omega: 0.24,
+            min_omega: 0.12,
+            max_omega: 4.6,
+            torque_gain: 7.4,
+            drag: 2.2,
+            emerge_thresh: 0.15,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        // Tier 2: 4 HighMid interlocking satellite pinions
+        ClockworkGear {
+            tier: 2,
+            band: 2,
+            delay_tap: 4,
+            orbit_angle: -0.22,
+            orbit_dist: 0.84,
+            radius_frac: 0.22,
+            teeth: 16,
+            spokes: 4,
+            mesh_dir: 1.0,
+            angle: 0.5,
+            omega: 0.34,
+            base_idle_omega: 0.34,
+            min_omega: 0.16,
+            max_omega: 6.4,
+            torque_gain: 9.8,
+            drag: 2.5,
+            emerge_thresh: 0.18,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 2,
+            band: 2,
+            delay_tap: 9,
+            orbit_angle: 1.65,
+            orbit_dist: 0.86,
+            radius_frac: 0.20,
+            teeth: 14,
+            spokes: 4,
+            mesh_dir: 1.0,
+            angle: 1.8,
+            omega: 0.34,
+            base_idle_omega: 0.34,
+            min_omega: 0.16,
+            max_omega: 6.6,
+            torque_gain: 10.2,
+            drag: 2.5,
+            emerge_thresh: 0.19,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 2,
+            band: 2,
+            delay_tap: 14,
+            orbit_angle: 2.42,
+            orbit_dist: 0.83,
+            radius_frac: 0.23,
+            teeth: 16,
+            spokes: 4,
+            mesh_dir: 1.0,
+            angle: 3.1,
+            omega: 0.34,
+            base_idle_omega: 0.34,
+            min_omega: 0.16,
+            max_omega: 6.2,
+            torque_gain: 9.6,
+            drag: 2.5,
+            emerge_thresh: 0.20,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 2,
+            band: 2,
+            delay_tap: 19,
+            orbit_angle: 4.18,
+            orbit_dist: 0.85,
+            radius_frac: 0.21,
+            teeth: 15,
+            spokes: 4,
+            mesh_dir: 1.0,
+            angle: 4.4,
+            omega: 0.34,
+            base_idle_omega: 0.34,
+            min_omega: 0.16,
+            max_omega: 6.4,
+            torque_gain: 10.0,
+            drag: 2.5,
+            emerge_thresh: 0.20,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        // Tier 3: 4 Treble outer micro-escapements
+        ClockworkGear {
+            tier: 3,
+            band: 3,
+            delay_tap: 6,
+            orbit_angle: -2.28,
+            orbit_dist: 1.06,
+            radius_frac: 0.14,
+            teeth: 12,
+            spokes: 3,
+            mesh_dir: -1.0,
+            angle: 0.7,
+            omega: 0.48,
+            base_idle_omega: 0.48,
+            min_omega: 0.22,
+            max_omega: 9.2,
+            torque_gain: 13.5,
+            drag: 2.8,
+            emerge_thresh: 0.22,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 3,
+            band: 3,
+            delay_tap: 12,
+            orbit_angle: -0.68,
+            orbit_dist: 1.08,
+            radius_frac: 0.15,
+            teeth: 12,
+            spokes: 3,
+            mesh_dir: -1.0,
+            angle: 2.1,
+            omega: 0.48,
+            base_idle_omega: 0.48,
+            min_omega: 0.22,
+            max_omega: 9.0,
+            torque_gain: 13.2,
+            drag: 2.8,
+            emerge_thresh: 0.24,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 3,
+            band: 3,
+            delay_tap: 18,
+            orbit_angle: 0.48,
+            orbit_dist: 1.05,
+            radius_frac: 0.13,
+            teeth: 10,
+            spokes: 3,
+            mesh_dir: -1.0,
+            angle: 3.6,
+            omega: 0.48,
+            base_idle_omega: 0.48,
+            min_omega: 0.22,
+            max_omega: 9.6,
+            torque_gain: 14.0,
+            drag: 2.8,
+            emerge_thresh: 0.25,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+        ClockworkGear {
+            tier: 3,
+            band: 3,
+            delay_tap: 24,
+            orbit_angle: 2.85,
+            orbit_dist: 1.07,
+            radius_frac: 0.14,
+            teeth: 11,
+            spokes: 3,
+            mesh_dir: -1.0,
+            angle: 5.0,
+            omega: 0.48,
+            base_idle_omega: 0.48,
+            min_omega: 0.22,
+            max_omega: 9.4,
+            torque_gain: 13.8,
+            drag: 2.8,
+            emerge_thresh: 0.25,
+            visibility: 0.12,
+            hold_timer: 0.0,
+            engage_offset: 0.0,
+        },
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +526,62 @@ struct LumiereCube {
     vrz: f32,
     bob_phase: f32,
     zone: usize,
+}
+
+#[inline]
+fn normalize_hue_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    let max_c = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-5);
+    [rgb[0] / max_c, rgb[1] / max_c, rgb[2] / max_c]
+}
+
+/// Non-additive peak-hold phosphor pixel splat: overlapping dots NEVER sum above `1.0`.
+/// Returns `(became_newly_lit, resulting_cell_luminance)`.
+#[inline]
+fn splat_non_additive_cell(cell: &mut [f32; 3], hue_rgb: [f32; 3], dot_lum: f32) -> (bool, f32) {
+    let old_lum = cell[0].max(cell[1]).max(cell[2]);
+    let was_lit = old_lum > 0.005;
+    if dot_lum > old_lum {
+        cell[0] = hue_rgb[0] * dot_lum;
+        cell[1] = hue_rgb[1] * dot_lum;
+        cell[2] = hue_rgb[2] * dot_lum;
+    } else if dot_lum >= old_lum * 0.85 && old_lum > 1e-5 {
+        let inv_old = 1.0 / old_lum;
+        let blend = 0.35;
+        let nr = cell[0] * inv_old * (1.0 - blend) + hue_rgb[0] * blend;
+        let ng = cell[1] * inv_old * (1.0 - blend) + hue_rgb[1] * blend;
+        let nb = cell[2] * inv_old * (1.0 - blend) + hue_rgb[2] * blend;
+        let nmax = nr.max(ng).max(nb).max(1e-5);
+        let keep = old_lum / nmax;
+        cell[0] = nr * keep;
+        cell[1] = ng * keep;
+        cell[2] = nb * keep;
+    }
+    let new_lum = cell[0].max(cell[1]).max(cell[2]);
+    (!was_lit && new_lum > 0.005, new_lum)
+}
+
+fn pack_non_additive_bgra(accum_rgb: &[[f32; 3]], bgra_out: &mut [u8]) {
+    for (px, out) in accum_rgb.iter().zip(bgra_out.chunks_exact_mut(4)) {
+        let lum = px[0].max(px[1]).max(px[2]);
+        if lum <= 1e-4 {
+            out[0] = 0;
+            out[1] = 0;
+            out[2] = 0;
+            out[3] = 0;
+            continue;
+        }
+        let clamped_lum = lum.clamp(0.0, 1.0);
+        let a = clamped_lum.powf(0.72).clamp(0.0, 0.96);
+        let inv = 1.0 / lum;
+        let core_lift = (clamped_lum * 0.14).clamp(0.0, 0.14);
+        let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
+        let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
+        let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
+        out[0] = (nb * a * 255.0 + 0.5).min(255.0) as u8;
+        out[1] = (ng * a * 255.0 + 0.5).min(255.0) as u8;
+        out[2] = (nr * a * 255.0 + 0.5).min(255.0) as u8;
+        out[3] = (a * 255.0 + 0.5).min(255.0) as u8;
+    }
 }
 
 /// True fixed-coordinate CRT phosphor surface for the Audio Inspector Vectorscope (`声场图`).
@@ -287,7 +659,6 @@ impl SoundstagePhosphorSurface {
 
     fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
         const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
-        const ENERGY: f32 = 0.56;
 
         let w = self.w;
         let h = self.h;
@@ -295,6 +666,7 @@ impl SoundstagePhosphorSurface {
         let max_y = (h - 2) as f32;
         let span_x = (w - 3) as f32;
         let span_y = (h - 4) as f32;
+        let mut band_seen = [0usize; 5];
 
         for &[l, r, bf] in band_pts {
             if !l.is_finite() || !r.is_finite() {
@@ -309,6 +681,12 @@ impl SoundstagePhosphorSurface {
             } else {
                 0
             };
+            // Subsample uniformly per band (skip every 5th point -> ~20% fewer dots without starving band 4)
+            let seen = band_seen[band];
+            band_seen[band] = seen + 1;
+            if seen % 5 == 4 {
+                continue;
+            }
             self.band_inject_counts[band] = self.band_inject_counts[band].saturating_add(1);
 
             let rgb = if multicolor {
@@ -317,6 +695,7 @@ impl SoundstagePhosphorSurface {
             } else {
                 MONO_RGB
             };
+            let hue_rgb = normalize_hue_rgb(rgb);
 
             let u = (sx + 1.0) * 0.5;
             let v = 1.0 - sy.clamp(0.0, 1.0);
@@ -327,27 +706,28 @@ impl SoundstagePhosphorSurface {
             let tx = (fx - (x0 as f32)).clamp(0.0, 1.0);
             let ty = (fy - (y0 as f32)).clamp(0.0, 1.0);
 
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let peak_w = w00.max(w10).max(w01).max(w11).max(0.25);
+            let sub_gain = (0.85 / peak_w).max(1.45);
             let taps = [
-                (x0, y0, ENERGY * (1.0 - tx) * (1.0 - ty)),
-                (x0 + 1, y0, ENERGY * tx * (1.0 - ty)),
-                (x0, y0 + 1, ENERGY * (1.0 - tx) * ty),
-                (x0 + 1, y0 + 1, ENERGY * tx * ty),
+                (x0, y0, (w00 * sub_gain).clamp(0.0, 1.0)),
+                (x0 + 1, y0, (w10 * sub_gain).clamp(0.0, 1.0)),
+                (x0, y0 + 1, (w01 * sub_gain).clamp(0.0, 1.0)),
+                (x0 + 1, y0 + 1, (w11 * sub_gain).clamp(0.0, 1.0)),
             ];
-            for (px_x, px_y, weight) in taps {
-                if weight <= 1e-5 {
+            for (px_x, px_y, dot_lum) in taps {
+                if dot_lum <= 1e-4 {
                     continue;
                 }
                 let idx = px_y * w + px_x;
-                let cell = &mut self.accum_rgb[idx];
-                let was_lit = cell[0].max(cell[1]).max(cell[2]) > 0.005;
-                cell[0] = (cell[0] + rgb[0] * weight).min(6.0);
-                cell[1] = (cell[1] + rgb[1] * weight).min(6.0);
-                cell[2] = (cell[2] + rgb[2] * weight).min(6.0);
-                let e = cell[0].max(cell[1]).max(cell[2]);
+                let (newly_lit, e) = splat_non_additive_cell(&mut self.accum_rgb[idx], hue_rgb, dot_lum);
                 if e > self.max_energy {
                     self.max_energy = e;
                 }
-                if !was_lit && e > 0.005 {
+                if newly_lit {
                     self.lit_pixels += 1;
                 }
             }
@@ -355,26 +735,7 @@ impl SoundstagePhosphorSurface {
     }
 
     fn pack_bgra(&mut self) {
-        for (px, out) in self.accum_rgb.iter().zip(self.bgra_out.chunks_exact_mut(4)) {
-            let lum = px[0].max(px[1]).max(px[2]);
-            if lum <= 1e-4 {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = 0;
-                continue;
-            }
-            let a = (1.0 - (-lum * 1.40).exp()).clamp(0.0, 0.96);
-            let inv = 1.0 / lum;
-            let core_lift = (1.0 - (-lum * 0.26).exp()).clamp(0.0, 0.26);
-            let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-            let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-            let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-            out[0] = (nb * a * 255.0 + 0.5).min(255.0) as u8;
-            out[1] = (ng * a * 255.0 + 0.5).min(255.0) as u8;
-            out[2] = (nr * a * 255.0 + 0.5).min(255.0) as u8;
-            out[3] = (a * 255.0 + 0.5).min(255.0) as u8;
-        }
+        pack_non_additive_bgra(&self.accum_rgb, &mut self.bgra_out);
     }
 
     /// Samples maximum phosphor luminance inside normalized semicircle region `sx in [x0, x1]`.
@@ -483,7 +844,6 @@ impl LissajousPhosphorSurface {
 
     fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
         const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
-        const ENERGY: f32 = 0.56;
 
         let w = self.w;
         let h = self.h;
@@ -491,6 +851,7 @@ impl LissajousPhosphorSurface {
         let max_y = (h - 2) as f32;
         let span_x = (w - 3) as f32;
         let span_y = (h - 3) as f32;
+        let mut band_seen = [0usize; 5];
 
         for &[l, r, bf] in band_pts {
             if !l.is_finite() || !r.is_finite() {
@@ -505,12 +866,18 @@ impl LissajousPhosphorSurface {
             } else {
                 0
             };
+            let seen = band_seen[band];
+            band_seen[band] = seen + 1;
+            if seen % 5 == 4 {
+                continue;
+            }
             let rgb = if multicolor {
                 let c = SOUNDSTAGE_BAND_COLORS[band];
                 [c.r, c.g, c.b]
             } else {
                 MONO_RGB
             };
+            let hue_rgb = normalize_hue_rgb(rgb);
 
             let u = (sx + 1.0) * 0.5;
             let v = (1.0 - sy) * 0.5;
@@ -521,27 +888,28 @@ impl LissajousPhosphorSurface {
             let tx = (fx - (x0 as f32)).clamp(0.0, 1.0);
             let ty = (fy - (y0 as f32)).clamp(0.0, 1.0);
 
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let peak_w = w00.max(w10).max(w01).max(w11).max(0.25);
+            let sub_gain = (0.85 / peak_w).max(1.45);
             let taps = [
-                (x0, y0, ENERGY * (1.0 - tx) * (1.0 - ty)),
-                (x0 + 1, y0, ENERGY * tx * (1.0 - ty)),
-                (x0, y0 + 1, ENERGY * (1.0 - tx) * ty),
-                (x0 + 1, y0 + 1, ENERGY * tx * ty),
+                (x0, y0, (w00 * sub_gain).clamp(0.0, 1.0)),
+                (x0 + 1, y0, (w10 * sub_gain).clamp(0.0, 1.0)),
+                (x0, y0 + 1, (w01 * sub_gain).clamp(0.0, 1.0)),
+                (x0 + 1, y0 + 1, (w11 * sub_gain).clamp(0.0, 1.0)),
             ];
-            for (px_x, px_y, weight) in taps {
-                if weight <= 1e-5 {
+            for (px_x, px_y, dot_lum) in taps {
+                if dot_lum <= 1e-4 {
                     continue;
                 }
                 let idx = px_y * w + px_x;
-                let cell = &mut self.accum_rgb[idx];
-                let was_lit = cell[0].max(cell[1]).max(cell[2]) > 0.005;
-                cell[0] = (cell[0] + rgb[0] * weight).min(6.0);
-                cell[1] = (cell[1] + rgb[1] * weight).min(6.0);
-                cell[2] = (cell[2] + rgb[2] * weight).min(6.0);
-                let e = cell[0].max(cell[1]).max(cell[2]);
+                let (newly_lit, e) = splat_non_additive_cell(&mut self.accum_rgb[idx], hue_rgb, dot_lum);
                 if e > self.max_energy {
                     self.max_energy = e;
                 }
-                if !was_lit && e > 0.005 {
+                if newly_lit {
                     self.lit_pixels += 1;
                 }
             }
@@ -549,26 +917,7 @@ impl LissajousPhosphorSurface {
     }
 
     fn pack_bgra(&mut self) {
-        for (px, out) in self.accum_rgb.iter().zip(self.bgra_out.chunks_exact_mut(4)) {
-            let lum = px[0].max(px[1]).max(px[2]);
-            if lum <= 1e-4 {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = 0;
-                continue;
-            }
-            let a = (1.0 - (-lum * 1.40).exp()).clamp(0.0, 0.96);
-            let inv = 1.0 / lum;
-            let core_lift = (1.0 - (-lum * 0.26).exp()).clamp(0.0, 0.26);
-            let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-            let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-            let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-            out[0] = (nb * a * 255.0 + 0.5).min(255.0) as u8;
-            out[1] = (ng * a * 255.0 + 0.5).min(255.0) as u8;
-            out[2] = (nr * a * 255.0 + 0.5).min(255.0) as u8;
-            out[3] = (a * 255.0 + 0.5).min(255.0) as u8;
-        }
+        pack_non_additive_bgra(&self.accum_rgb, &mut self.bgra_out);
     }
 
     #[cfg(test)]
@@ -1088,19 +1437,15 @@ pub struct VisualizerState {
     last_wave_r: Vec<f32>,
     soundstage_arcs_cache: (u32, u32, u32, [Vec<(f32, f32)>; 3]),
 
-    // Style 2: Authentic osu!lazer (GPU shader + OsuLogo.cs / LogoVisualisation.cs physics)
+    // Style 2: Authentic osu!lazer (GPU shader + strict BPM-clock bounce + Chorus/Kiai states)
     osu_bars: [f32; 200],
     osu_index_offset: usize,
     osu_update_acc: f32,
     osu_rot: f32,
     emblem_scale: f32,
-    emblem_vel: f32,
     osu_tri_scroll_bg: f32,
     osu_tri_scroll_disc: f32,
     osu_tri_vel: f32,
-    osu_beat_tuck: f32,
-    osu_beat_tuck_age: f32,
-    osu_beat_tuck_amp: f32,
     osu_amp_scale: f32,
     osu_hover_scale: f32,
     osu_hover_vel: f32,
@@ -1112,15 +1457,18 @@ pub struct VisualizerState {
     osu_flash_alpha: f32,
     osu_vis_alpha: f32,
     osu_beat_count: u64,
-    particles: Vec<OsuParticle>,
+    osu_prev_beat_phase: f32,
+    osu_prev_audible: bool,
+    osu_kiai_blend: f32,
+    osu_bpm_beat_pulse: f32,
 
-    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 3 Selectable Demos
+    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 9 Selectable Demos (7 GPU + StageLights + ClockworkOrbit)
     audiolink_bus: AudioLinkBus,
     audiolink_demo: AudioLinkDemo,
     audiolink_time: f32,
     audiolink_last_accent: Color,
 
-    // Style 2: Reactor Core (3D Matrix Core + RBMK-1000 Control Rods)
+    // Style 4: Reactor Core (3D Matrix Core + RBMK-1000 Control Rods)
     rods: Vec<ReactorRod>,
     matrix_pillars: Vec<MatrixPillar>,
     reactor_agc: f32,
@@ -1136,15 +1484,15 @@ pub struct VisualizerState {
     elena_ring_cache: (u32, u32, u32, u32, Vec<(f32, f32)>),
     pub last_matrix_drawn_count: usize,
 
-    // Styles 3 & 4: Authentic Windows XP WMP 9/10 Engines
+    // Styles 5 & 6: Authentic Windows XP WMP 9/10 Engines
     wmp_bars: WmpBarsWavesEngine,
     wmp_alchemy: WmpAlchemyEngine,
 
-    // Style 5: Cloudy Analysis Deck
+    // Style 7: Cloudy Analysis Deck
     cloudy_analysis: CloudyAnalysisState,
     cloudy_last_accent: Color,
 
-    // Style 6: Cloudy Living Backdrop (GPU HLSL Silk / Pool / Latent)
+    // Style 8: Cloudy Living Backdrop (GPU HLSL Silk / Pool / Latent)
     cloudy_preset: CloudyBackdropPreset,
     cloudy_mesh_time: f32,
     pool_drops: [[f32; 4]; 8],
@@ -1155,18 +1503,23 @@ pub struct VisualizerState {
     last_hover_norm: (f32, f32),
     drop_cooldown: f32,
 
-    // Style 7: Folia Pendolo Astronomical Clockwork
-    pendolo_main_angle: f32,
-    pendolo_beat_angle: f32,
-    pendolo_beat_vel: f32,
+    // AudioLink Demo 8 & 9: Horological ClockworkOrbit & Concert StageLights
+    clockwork_gears: [ClockworkGear; 12],
+    pendolo_swing_phase: f32,
     pendolo_wave_r: f32,
     pendolo_wave_alpha: f32,
     pendolo_stars: Vec<(f32, f32, f32, f32)>,
-
-    // Style 8: Folia Lumiere Stage + 3D Diorama Dot Polyhedra
     lumiere_motes: Vec<LumiereMote>,
     lumiere_cubes: Vec<LumiereCube>,
-    lumiere_ripples: Vec<(f32, f32, f32, f32)>,
+    stage_sparks: Vec<StageSpark>,
+    stage_spark_cursor: usize,
+    stage_spark_cd: f32,
+    stage_spark_rng: u32,
+    stage_spark_total_emitted: u64,
+
+    // Immersive full-window viewport & floating HUD opacity (for all non-instrument styles)
+    immersive_full_rect: Option<RectF>,
+    immersive_hud_opacity: f32,
 
     /// Reusable polyline scratch buffers to eliminate per-frame heap allocations
     scratch_pts_a: Vec<(f32, f32)>,
@@ -1176,18 +1529,6 @@ pub struct VisualizerState {
 
 impl Default for VisualizerState {
     fn default() -> Self {
-        let mut particles = Vec::with_capacity(64);
-        for i in 0..64 {
-            let seed = (i as f32) * 1.618_034;
-            particles.push(OsuParticle {
-                angle: (seed * TAU) % TAU,
-                dist_norm: ((i as f32) / 64.0).fract(),
-                speed: 0.14 + ((i * 7 % 13) as f32) * 0.018,
-                size: 1.3 + ((i * 3 % 5) as f32) * 0.50,
-                alpha: 0.28 + ((i * 5 % 7) as f32) * 0.08,
-            });
-        }
-
         // Build RBMK-1000 circular 15x15 biological shield core map (~177 channels)
         let mut rods = Vec::with_capacity(185);
         for gy in -7i32..=7 {
@@ -1241,7 +1582,7 @@ impl Default for VisualizerState {
         }
         matrix_pillars.sort_by_key(|p| p.gx + p.gy);
 
-        // Folia Pendolo 64 twinkling astronomical stars
+        // ClockworkOrbit 64 twinkling astronomical stars
         let mut pendolo_stars = Vec::with_capacity(64);
         for i in 0..64 {
             let f = i as f32;
@@ -1252,33 +1593,29 @@ impl Default for VisualizerState {
             pendolo_stars.push((nx, ny, sz, ph));
         }
 
-        // Folia Lumiere 48 drifting luminous dust motes
-        let mut lumiere_motes = Vec::with_capacity(48);
-        for i in 0..48 {
+        // StageLights 36 drifting stage haze motes
+        let mut lumiere_motes = Vec::with_capacity(36);
+        for i in 0..36 {
             let f = i as f32;
             lumiere_motes.push(LumiereMote {
                 nx: (f * 0.618_034).fract(),
                 ny: (f * 0.381_966 + 0.11).fract(),
-                vx: (((i * 7 % 11) as f32) - 5.0) * 0.0045,
-                vy: -0.014 - ((i * 3 % 7) as f32) * 0.0035,
-                size: 1.1 + ((i * 5 % 5) as f32) * 0.45,
+                vx: (((i * 7 % 11) as f32) - 5.0) * 0.0042,
+                vy: -0.012 - ((i * 3 % 7) as f32) * 0.0032,
+                size: 1.0 + ((i * 5 % 5) as f32) * 0.40,
                 phase: f * 1.91,
             });
         }
 
-        // Folia Lumiere 10 floating 3D dot-wireframe polyhedra in parallax depth
-        let mut lumiere_cubes = Vec::with_capacity(10);
-        const CUBE_LAYOUT: [(f32, f32, f32, f32); 10] = [
-            (0.11, 0.34, 0.94, 34.0),
-            (0.24, 0.25, 0.62, 24.0),
-            (0.17, 0.58, 0.52, 20.0),
-            (0.36, 0.68, 0.70, 26.0),
-            (0.46, 0.22, 0.74, 27.0),
-            (0.55, 0.62, 0.55, 22.0),
-            (0.64, 0.38, 0.50, 20.0),
-            (0.79, 0.28, 0.66, 25.0),
-            (0.87, 0.44, 0.88, 33.0),
-            (0.92, 0.66, 1.00, 38.0),
+        // StageLights 6 restrained floating Folia cubes hovering mid-stage catching light washes
+        let mut lumiere_cubes = Vec::with_capacity(6);
+        const CUBE_LAYOUT: [(f32, f32, f32, f32); 6] = [
+            (0.16, 0.38, 0.78, 26.0),
+            (0.31, 0.52, 0.62, 22.0),
+            (0.45, 0.34, 0.58, 21.0),
+            (0.58, 0.54, 0.60, 22.0),
+            (0.73, 0.36, 0.68, 24.0),
+            (0.85, 0.49, 0.80, 27.0),
         ];
         for (idx, &(nx, ny, depth, size)) in CUBE_LAYOUT.iter().enumerate() {
             let fi = idx as f32;
@@ -1290,11 +1627,11 @@ impl Default for VisualizerState {
                 rx: fi * 0.71,
                 ry: fi * 1.13,
                 rz: fi * 0.47,
-                vrx: 0.26 + ((idx * 3 % 5) as f32) * 0.07,
-                vry: 0.34 + ((idx * 7 % 5) as f32) * 0.08,
-                vrz: 0.14 + ((idx * 2 % 4) as f32) * 0.05,
+                vrx: 0.24 + ((idx * 3 % 5) as f32) * 0.06,
+                vry: 0.32 + ((idx * 7 % 5) as f32) * 0.07,
+                vrz: 0.14 + ((idx * 2 % 4) as f32) * 0.04,
                 bob_phase: fi * 1.45,
-                zone: idx % 5,
+                zone: idx % 4,
             });
         }
 
@@ -1333,13 +1670,9 @@ impl Default for VisualizerState {
             osu_update_acc: 0.0,
             osu_rot: 0.0,
             emblem_scale: 1.0,
-            emblem_vel: 0.0,
             osu_tri_scroll_bg: 0.0,
             osu_tri_scroll_disc: 0.0,
             osu_tri_vel: 0.50,
-            osu_beat_tuck: 0.0,
-            osu_beat_tuck_age: 10.0,
-            osu_beat_tuck_amp: 0.0,
             osu_amp_scale: 1.0,
             osu_hover_scale: 1.0,
             osu_hover_vel: 0.0,
@@ -1351,7 +1684,10 @@ impl Default for VisualizerState {
             osu_flash_alpha: 0.0,
             osu_vis_alpha: 0.50,
             osu_beat_count: 0,
-            particles,
+            osu_prev_beat_phase: 0.0,
+            osu_prev_audible: false,
+            osu_kiai_blend: 0.0,
+            osu_bpm_beat_pulse: 0.0,
             audiolink_bus: AudioLinkBus::new(),
             audiolink_demo: AudioLinkDemo::PulseTunnel,
             audiolink_time: 0.0,
@@ -1390,15 +1726,20 @@ impl Default for VisualizerState {
             silk_pull: [0.0; 2],
             last_hover_norm: (0.0, 0.0),
             drop_cooldown: 0.0,
-            pendolo_main_angle: 0.0,
-            pendolo_beat_angle: 0.0,
-            pendolo_beat_vel: 0.0,
+            clockwork_gears: default_clockwork_gears(),
+            pendolo_swing_phase: 0.0,
             pendolo_wave_r: 2.0,
             pendolo_wave_alpha: 0.0,
             pendolo_stars,
             lumiere_motes,
             lumiere_cubes,
-            lumiere_ripples: Vec::with_capacity(8),
+            stage_sparks: vec![StageSpark::INACTIVE; 160],
+            stage_spark_cursor: 0,
+            stage_spark_cd: 0.0,
+            stage_spark_rng: 0x5EED_CAFE,
+            stage_spark_total_emitted: 0,
+            immersive_full_rect: None,
+            immersive_hud_opacity: 1.0,
             scratch_pts_a: Vec::with_capacity(256),
             scratch_pts_b: Vec::with_capacity(256),
             hit_zones: Vec::with_capacity(24),
@@ -1574,6 +1915,10 @@ impl VisualizerState {
                 self.audiolink_demo = self.audiolink_demo.next();
                 true
             }
+            VizHitAction::SelectAudioLinkDemo(demo) => {
+                self.audiolink_demo = demo;
+                true
+            }
             VizHitAction::ToggleReactorSubStyle => {
                 self.reactor_sub_style = (self.reactor_sub_style + 1) % 2;
                 true
@@ -1607,6 +1952,55 @@ impl VisualizerState {
 
     pub fn audiolink_demo(&self) -> AudioLinkDemo {
         self.audiolink_demo
+    }
+
+    pub fn set_audiolink_demo(&mut self, demo: AudioLinkDemo) {
+        self.audiolink_demo = demo;
+    }
+
+    pub fn set_immersive_viewport(&mut self, full_window: RectF, hud_opacity: f32) {
+        self.immersive_full_rect = Some(full_window);
+        self.immersive_hud_opacity = if hud_opacity.is_finite() {
+            hud_opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    #[inline]
+    pub fn soundstage_centroid_pan(&self) -> f32 {
+        self.soundfield_lab.rose_centroid_pan
+    }
+
+    #[inline]
+    pub fn osu_disc_radius_norm(&self) -> f32 {
+        (0.315 * self.emblem_scale * self.osu_amp_scale * self.osu_hover_scale).clamp(0.20, 0.42)
+    }
+
+    #[inline]
+    pub fn osu_kiai_blend(&self) -> f32 {
+        self.osu_kiai_blend
+    }
+
+    #[inline]
+    pub fn audiolink_stage_spark_stats(&self) -> (usize, u64) {
+        let active = self.stage_sparks.iter().filter(|s| s.active).count();
+        (active, self.stage_spark_total_emitted)
+    }
+
+    #[inline]
+    pub fn audiolink_clockwork_stats(&self) -> (f32, f32) {
+        let mean_omega = self.clockwork_gears.iter().map(|g| g.omega).sum::<f32>()
+            / (self.clockwork_gears.len() as f32);
+        let outer_count = self.clockwork_gears.iter().filter(|g| g.tier > 0).count().max(1) as f32;
+        let mean_outer_vis = self
+            .clockwork_gears
+            .iter()
+            .filter(|g| g.tier > 0)
+            .map(|g| g.visibility)
+            .sum::<f32>()
+            / outer_count;
+        (mean_omega, mean_outer_vis)
     }
 
     /// Exposes `(band_corr, band_width_pct, band_balance)` for Soundfield Lab verification.
@@ -1747,11 +2141,10 @@ impl VisualizerState {
         )
     }
 
-    /// Exposes `(osu_rot_rad, emblem_scale, first_particle_dist_norm)` for continuity checks.
+    /// Exposes `(osu_rot_rad, emblem_scale, tri_scroll_bg_fract)` for continuity checks.
     #[inline]
     pub fn osu_motion_snapshot(&self) -> (f32, f32, f32) {
-        let p0 = self.particles.first().map(|p| p.dist_norm).unwrap_or(0.0);
-        (self.osu_rot, self.emblem_scale, p0)
+        (self.osu_rot, self.emblem_scale, self.osu_tri_scroll_bg.fract())
     }
 
     /// Evaluates a subtle, organic, low-amplitude harmonic breathing floor at `u` in `0.0..=1.0`.
@@ -1808,10 +2201,10 @@ impl VisualizerState {
                 self.osu_ripple_age < 0.52
                     || self.osu_impact_age < 0.46
                     || self.osu_flash_alpha > 0.01
-                    || self.osu_beat_tuck.abs() > 0.002
+                    || self.osu_kiai_blend > 0.01
+                    || self.osu_bpm_beat_pulse > 0.01
                     || (self.osu_vis_alpha - 0.50).abs() > 0.012
                     || (self.emblem_scale - ambient_rest).abs() > 0.006
-                    || self.inertia_groove > 0.003
                     || self.inertia_bass > 0.006
                     || self.inertia_beat_pulse > 0.006
                     || self.osu_bars.iter().any(|&v| v > 0.008)
@@ -1821,6 +2214,8 @@ impl VisualizerState {
                     || self.inertia_mid > 0.006
                     || self.inertia_high > 0.006
                     || self.inertia_beat_pulse > 0.006
+                    || self.pendolo_wave_alpha > 0.01
+                    || self.stage_sparks.iter().any(|s| s.active)
             }
             VizStyle::WmpBarsWaves | VizStyle::WmpAlchemy => {
                 self.inertia_bass > 0.006
@@ -1838,18 +2233,6 @@ impl VisualizerState {
                     || self.inertia_mid > 0.006
                     || self.inertia_high > 0.006
                     || self.inertia_beat_pulse > 0.006
-            }
-            VizStyle::FoliaPendolo => {
-                self.pendolo_beat_vel.abs() > 0.04
-                    || self.pendolo_wave_alpha > 0.01
-                    || self.inertia_bass > 0.006
-                    || self.inertia_mid > 0.006
-            }
-            VizStyle::FoliaLumiere => {
-                !self.lumiere_ripples.is_empty()
-                    || self.inertia_bass > 0.006
-                    || self.inertia_mid > 0.006
-                    || self.inertia_high > 0.006
             }
         }
     }
@@ -1990,8 +2373,6 @@ impl VisualizerState {
         let run_wmp_alchemy = step_all_styles || self.style == VizStyle::WmpAlchemy;
         let run_cloudy_analysis = step_all_styles || self.style == VizStyle::CloudyAnalysis;
         let run_cloudy_backdrop = step_all_styles || self.style == VizStyle::CloudyBackdrop;
-        let run_folia_pendolo = step_all_styles || self.style == VizStyle::FoliaPendolo;
-        let run_folia_lumiere = step_all_styles || self.style == VizStyle::FoliaLumiere;
 
         if run_inspector {
             for i in 0..32 {
@@ -2013,8 +2394,7 @@ impl VisualizerState {
                 smooth_follow(&mut self.inertia_radial_120[i], target);
             }
         }
-        if run_reactor || run_wmp_bars || run_wmp_alchemy || run_cloudy_backdrop || run_folia_lumiere
-        {
+        if run_reactor || run_wmp_bars || run_wmp_alchemy || run_cloudy_backdrop {
             for i in 0..64 {
                 let target = if is_audible {
                     clean_unit(snap.spectrum_64[i])
@@ -2296,79 +2676,79 @@ impl VisualizerState {
             if decayed || injected {
                 self.soundstage_surface.pack_bgra();
             }
+
+            // 32-Band Polar Stereo Frequency Rose + stereo centroid needle (shared by AudioInspector & SoundfieldLab!)
+            let has_lr = snap.spectrum_l_64.iter().any(|&v| v.is_finite() && v > 1e-5)
+                || snap.spectrum_r_64.iter().any(|&v| v.is_finite() && v > 1e-5);
+            let spec_l = if has_lr {
+                &snap.spectrum_l_64
+            } else {
+                &snap.spectrum_64
+            };
+            let spec_r = if has_lr {
+                &snap.spectrum_r_64
+            } else {
+                &snap.spectrum_64
+            };
+            let rose_atk = (1.0 - (-20.0 * dt).exp()).clamp(0.05, 1.0);
+            let rose_rel = (1.0 - (-5.8 * dt).exp()).clamp(0.02, 1.0);
+            let pan_k = (1.0 - (-12.0 * dt).exp()).clamp(0.04, 1.0);
+            let mut cent_num = 0.0f32;
+            let mut cent_den = 0.0f32;
+            for k in 0..32 {
+                let b0 = k * 2;
+                let b1 = b0 + 1;
+                let (mag_t, pan_t) = if is_audible {
+                    let le = 0.5 * (clean_unit(spec_l[b0]) + clean_unit(spec_l[b1]));
+                    let re = 0.5 * (clean_unit(spec_r[b0]) + clean_unit(spec_r[b1]));
+                    let m = (0.5 * (le + re)).clamp(0.0, 1.0);
+                    let p = if le + re > 1e-4 {
+                        ((re - le) / (le + re + 1e-4)).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (m, p)
+                } else {
+                    (0.0, 0.0)
+                };
+                let mk = if mag_t > self.soundfield_lab.rose_mag[k] {
+                    rose_atk
+                } else {
+                    rose_rel
+                };
+                self.soundfield_lab.rose_mag[k] += (mag_t - self.soundfield_lab.rose_mag[k]) * mk;
+                if !is_audible && self.soundfield_lab.rose_mag[k] < 1e-4 {
+                    self.soundfield_lab.rose_mag[k] = 0.0;
+                }
+                self.soundfield_lab.rose_pan[k] +=
+                    (pan_t - self.soundfield_lab.rose_pan[k]) * pan_k;
+                if !is_audible && self.soundfield_lab.rose_pan[k].abs() < 1e-4 {
+                    self.soundfield_lab.rose_pan[k] = 0.0;
+                }
+                let w = self.soundfield_lab.rose_mag[k];
+                cent_num += self.soundfield_lab.rose_pan[k] * w;
+                cent_den += w;
+            }
+            let cent_t = if cent_den > 1e-4 {
+                (cent_num / cent_den).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            self.soundfield_lab.rose_centroid_pan +=
+                (cent_t - self.soundfield_lab.rose_centroid_pan) * pan_k;
+            if !is_audible && self.soundfield_lab.rose_centroid_pan.abs() < 1e-4 {
+                self.soundfield_lab.rose_centroid_pan = 0.0;
+            }
+
             if run_soundfield {
                 if liss_decayed || liss_injected {
                     self.soundfield_lab.lissajous.pack_bgra();
                 }
-
-                // 32-Band Polar Stereo Frequency Rose smoothing
-                let has_lr = snap.spectrum_l_64.iter().any(|&v| v.is_finite() && v > 1e-5)
-                    || snap.spectrum_r_64.iter().any(|&v| v.is_finite() && v > 1e-5);
-                let spec_l = if has_lr {
-                    &snap.spectrum_l_64
-                } else {
-                    &snap.spectrum_64
-                };
-                let spec_r = if has_lr {
-                    &snap.spectrum_r_64
-                } else {
-                    &snap.spectrum_64
-                };
-                let rose_atk = (1.0 - (-20.0 * dt).exp()).clamp(0.05, 1.0);
-                let rose_rel = (1.0 - (-5.8 * dt).exp()).clamp(0.02, 1.0);
-                let pan_k = (1.0 - (-12.0 * dt).exp()).clamp(0.04, 1.0);
-                let mut cent_num = 0.0f32;
-                let mut cent_den = 0.0f32;
-                for k in 0..32 {
-                    let b0 = k * 2;
-                    let b1 = b0 + 1;
-                    let (mag_t, pan_t) = if is_audible {
-                        let le = 0.5 * (clean_unit(spec_l[b0]) + clean_unit(spec_l[b1]));
-                        let re = 0.5 * (clean_unit(spec_r[b0]) + clean_unit(spec_r[b1]));
-                        let m = (0.5 * (le + re)).clamp(0.0, 1.0);
-                        let p = if le + re > 1e-4 {
-                            ((re - le) / (le + re + 1e-4)).clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        (m, p)
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let mk = if mag_t > self.soundfield_lab.rose_mag[k] {
-                        rose_atk
-                    } else {
-                        rose_rel
-                    };
-                    self.soundfield_lab.rose_mag[k] += (mag_t - self.soundfield_lab.rose_mag[k]) * mk;
-                    if !is_audible && self.soundfield_lab.rose_mag[k] < 1e-4 {
-                        self.soundfield_lab.rose_mag[k] = 0.0;
-                    }
-                    self.soundfield_lab.rose_pan[k] +=
-                        (pan_t - self.soundfield_lab.rose_pan[k]) * pan_k;
-                    if !is_audible && self.soundfield_lab.rose_pan[k].abs() < 1e-4 {
-                        self.soundfield_lab.rose_pan[k] = 0.0;
-                    }
-                    let w = self.soundfield_lab.rose_mag[k];
-                    cent_num += self.soundfield_lab.rose_pan[k] * w;
-                    cent_den += w;
-                }
-                let cent_t = if cent_den > 1e-4 {
-                    (cent_num / cent_den).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                self.soundfield_lab.rose_centroid_pan +=
-                    (cent_t - self.soundfield_lab.rose_centroid_pan) * pan_k;
-                if !is_audible && self.soundfield_lab.rose_centroid_pan.abs() < 1e-4 {
-                    self.soundfield_lab.rose_centroid_pan = 0.0;
-                }
-
                 self.soundfield_lab.smooth_band_metrics(dt, is_audible);
             }
         }
 
-        // ---- Style 2: Authentic osu!lazer (OsuLogo.cs + LogoVisualisation.cs 200x5 physics) ----
+        // ---- Style 2: Authentic osu!lazer (Strict BPM-Clock Bounce + Chorus/Kiai + 200x5 Sunburst) ----
         if run_osu {
             let decay = dt * 2.4;
             for b in &mut self.osu_bars {
@@ -2396,132 +2776,129 @@ impl VisualizerState {
                 }
             }
 
+            let phase = if snap.beat_phase.is_finite() {
+                snap.beat_phase.rem_euclid(1.0)
+            } else {
+                0.0
+            };
+
             if reduce_motion {
-                self.emblem_scale = 1.0 + self.inertia_bass * 0.03;
-                self.emblem_vel = 0.0;
+                self.emblem_scale = 1.0;
                 self.inertia_groove = 0.0;
-                self.osu_beat_tuck = 0.0;
-                self.osu_beat_tuck_age = 10.0;
-                self.osu_beat_tuck_amp = 0.0;
                 self.osu_amp_scale = 1.0;
                 self.osu_tri_vel = 0.50;
                 self.osu_ripple_age = 10.0;
                 self.osu_impact_age = 10.0;
                 self.osu_flash_alpha = 0.0;
                 self.osu_vis_alpha = 0.50;
+                self.osu_kiai_blend = 0.0;
+                self.osu_bpm_beat_pulse = 0.0;
                 self.osu_hover_scale = 1.0;
                 self.osu_hover_vel = 0.0;
                 self.osu_drag_offset = [0.0, 0.0];
                 self.osu_drag_vel = [0.0, 0.0];
                 self.osu_dragging = false;
             } else {
-                self.osu_rot = (self.osu_rot
-                    + dt * (0.11 + self.inertia_bass * 0.22 + self.inertia_bpm_norm * 0.06))
-                    % TAU;
-                let kiai_blend =
-                    (self.inertia_bass * 0.58 + self.inertia_mid * 0.42 + self.inertia_beat_pulse * 0.24 - 0.30)
-                        .clamp(0.0, 1.0);
-
-                if snap.beat_triggered && is_audible {
-                    self.osu_beat_count = self.osu_beat_count.wrapping_add(1);
-                    self.emblem_vel += 2.65 + self.inertia_bass * 1.45;
-                    let amp_adj = (0.45 + self.inertia_bass * 0.55).clamp(0.45, 1.0);
-                    self.osu_beat_tuck_age = 0.0;
-                    self.osu_beat_tuck_amp = (0.024 + 0.021 * amp_adj).clamp(0.020, 0.045);
-                    self.osu_ripple_age = 0.0;
-                    if self.osu_beat_count % 4 == 0 || self.inertia_bass > 0.58 {
-                        self.osu_impact_age = 0.0;
-                    }
-                    self.osu_flash_alpha =
-                        (self.osu_flash_alpha + 0.16 + 0.15 * amp_adj * (0.4 + 0.6 * kiai_blend))
-                            .min(0.35);
-                    self.osu_vis_alpha = self
-                        .osu_vis_alpha
-                        .max(0.50 + 0.40 * amp_adj * (0.45 + 0.55 * kiai_blend))
-                        .min(0.90);
-                    self.osu_tri_vel =
-                        (self.osu_tri_vel + amp_adj * (0.85 + 1.05 * kiai_blend)).min(2.40);
-                }
-
-                // OsuLogo.cs logoBeatContainer tuck (-0.045 attack, OutQuint rebound to 0.0)
-                self.osu_beat_tuck_age = (self.osu_beat_tuck_age + dt).min(10.0);
-                let tuck_target = if self.osu_beat_tuck_age < 0.06 {
-                    let t = (self.osu_beat_tuck_age / 0.06).clamp(0.0, 1.0);
-                    -self.osu_beat_tuck_amp * (1.0 - (1.0 - t) * (1.0 - t))
-                } else if self.osu_beat_tuck_age < 0.54 {
-                    let u = ((self.osu_beat_tuck_age - 0.06) / 0.48).clamp(0.0, 1.0);
-                    -self.osu_beat_tuck_amp * (1.0 - u).powi(5)
+                // Smooth Chorus / Kiai intensity tracking (tau ~ 0.22s)
+                let kiai_target = if is_audible && snap.chorus_intensity.is_finite() {
+                    snap.chorus_intensity.clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let tuck_k = (1.0 - (-42.0 * dt).exp()).clamp(0.08, 1.0);
-                self.osu_beat_tuck += (tuck_target - self.osu_beat_tuck) * tuck_k;
-                if self.osu_beat_tuck_age >= 0.54 && self.osu_beat_tuck.abs() < 1e-4 {
-                    self.osu_beat_tuck = 0.0;
+                let kiai_k = (1.0 - (-dt / 0.22).exp()).clamp(0.02, 1.0);
+                self.osu_kiai_blend += (kiai_target - self.osu_kiai_blend) * kiai_k;
+                if !is_audible && self.osu_kiai_blend < 1e-4 {
+                    self.osu_kiai_blend = 0.0;
+                }
+                let in_chorus = snap.chorus_active || self.osu_kiai_blend > 0.45;
+
+                // Rotation driven strictly by BPM & Chorus (zero raw audio bass coupling)
+                self.osu_rot = (self.osu_rot
+                    + dt * (0.11 + self.inertia_bpm_norm * 0.14 + self.osu_kiai_blend * 0.16))
+                    % TAU;
+
+                // Strict BPM beat-wrap trigger (never raw audio onset `snap.beat_triggered`)
+                if is_audible {
+                    let beat_wrapped =
+                        self.osu_prev_audible && self.osu_prev_beat_phase > 0.75 && phase < 0.25;
+                    if beat_wrapped {
+                        self.osu_beat_count = self.osu_beat_count.wrapping_add(1);
+                        self.osu_ripple_age = 0.0;
+                        let impact_div = if in_chorus { 2 } else { 4 };
+                        if self.osu_beat_count % impact_div == 0 {
+                            self.osu_impact_age = 0.0;
+                        }
+                        let flash_hit = if in_chorus { 0.30 } else { 0.18 };
+                        self.osu_flash_alpha = self.osu_flash_alpha.max(flash_hit);
+                        let vel_kick = if in_chorus { 0.72 } else { 0.30 };
+                        self.osu_tri_vel = (self.osu_tri_vel + vel_kick).min(2.35);
+                    }
+
+                    // Strict deterministic BPM-phase disc scale (ZERO bass / amplitude coupling!)
+                    let p = phase.clamp(0.0, 1.0);
+                    let bpm_scale = 1.0
+                        + if p < 0.07 {
+                            -0.036 * (p / 0.07)
+                        } else {
+                            let u = ((p - 0.07) / 0.93).clamp(0.0, 1.0);
+                            let amp = if snap.chorus_active { 0.056 } else { 0.038 };
+                            amp * (1.0 - u).powi(4) - 0.036 * (1.0 - (u * 5.5).min(1.0))
+                        };
+                    let scale_k = (1.0 - (-dt / 0.016).exp()).clamp(0.08, 1.0);
+                    self.emblem_scale =
+                        (self.emblem_scale + (bpm_scale - self.emblem_scale) * scale_k)
+                            .clamp(0.92, 1.14);
+                    self.osu_bpm_beat_pulse = (1.0 - p).powf(3.2);
+                } else {
+                    let ambient_breath =
+                        0.014 * (self.ambient_phase * 0.92).sin() * self.ambient_blend;
+                    let target_scale = 1.0 + ambient_breath;
+                    let scale_k = (1.0 - (-dt / 0.045).exp()).clamp(0.05, 1.0);
+                    self.emblem_scale =
+                        (self.emblem_scale + (target_scale - self.emblem_scale) * scale_k)
+                            .clamp(0.92, 1.14);
+                    self.osu_bpm_beat_pulse *= (-6.0 * dt).exp();
+                    if self.osu_bpm_beat_pulse < 1e-4 {
+                        self.osu_bpm_beat_pulse = 0.0;
+                    }
                 }
 
-                // OsuLogo.cs logoAmplitudeContainer (1.0 - 0.04 * bass)
-                let amp_target = 1.0 - 0.04 * self.inertia_bass;
-                self.osu_amp_scale +=
-                    (amp_target - self.osu_amp_scale) * (1.0 - (-12.0 * dt).exp());
+                // Strictly decoupled from raw audio bass/amplitude
+                self.osu_amp_scale = 1.0;
 
-                // OsuLogo.cs:343-380 TrianglesV2 velocity surges on beat/kiai, damps toward 0.50
-                let vel_target = 0.50 + 0.42 * kiai_blend;
+                // TrianglesV2 velocity accelerates during Chorus (0.55 Verse -> up to 2.35 Chorus)
+                let vel_target = if is_audible {
+                    0.55 + 1.80 * self.osu_kiai_blend
+                } else {
+                    0.50
+                };
                 self.osu_tri_vel +=
-                    (vel_target - self.osu_tri_vel) * (1.0 - (-3.2 * dt).exp());
+                    (vel_target - self.osu_tri_vel) * (1.0 - (-3.4 * dt).exp());
                 self.osu_tri_scroll_bg =
                     (self.osu_tri_scroll_bg + self.osu_tri_vel * dt * 0.42) % 4096.0;
                 self.osu_tri_scroll_disc =
                     (self.osu_tri_scroll_disc + self.osu_tri_vel * dt * 0.58) % 4096.0;
 
-                // Expanding ghost ripple, crisp white impact shock ring, additive flash, vis alpha
+                // Expanding ghost ripple, crisp white impact ring, additive flash, sunburst alpha
                 self.osu_ripple_age = (self.osu_ripple_age + dt).min(10.0);
                 self.osu_impact_age = (self.osu_impact_age + dt).min(10.0);
                 self.osu_flash_alpha *= (-7.5 * dt).exp();
                 if self.osu_flash_alpha < 1e-4 {
                     self.osu_flash_alpha = 0.0;
                 }
-                let vis_target = 0.50 + 0.14 * kiai_blend;
+                let vis_target = if is_audible {
+                    0.54 + 0.36 * self.osu_kiai_blend
+                } else {
+                    0.50
+                };
                 self.osu_vis_alpha +=
-                    (vis_target - self.osu_vis_alpha) * (1.0 - (-5.2 * dt).exp());
-                if kiai_blend < 1e-4 && (self.osu_vis_alpha - 0.50).abs() < 1e-4 {
+                    (vis_target - self.osu_vis_alpha) * (1.0 - (-4.8 * dt).exp());
+                if !is_audible && (self.osu_vis_alpha - 0.50).abs() < 1e-4 {
                     self.osu_vis_alpha = 0.50;
                 }
-
-                let groove_target = if is_audible && snap.beat_phase.is_finite() {
-                    (-snap.beat_phase.clamp(0.0, 1.0) * 5.4).exp() * 0.055
-                } else {
-                    0.0
-                };
-                if groove_target > self.inertia_groove {
-                    self.inertia_groove += (groove_target - self.inertia_groove) * atk_k;
-                } else {
-                    self.inertia_groove *= (-1.45 * dt).exp();
-                    if self.inertia_groove < 1e-5 {
-                        self.inertia_groove = 0.0;
-                    }
-                }
-                let ambient_breath =
-                    0.014 * (self.ambient_phase * 0.92).sin() * self.ambient_blend;
-                let target_scale =
-                    1.0 + self.inertia_groove + self.inertia_bass * 0.035 + ambient_breath;
-                let force = -205.0 * (self.emblem_scale - target_scale) - 19.0 * self.emblem_vel;
-                self.emblem_vel += force * dt;
-                self.emblem_scale = (self.emblem_scale + self.emblem_vel * dt).clamp(0.94, 1.28);
-
-                let ambient_drift =
-                    0.15 * (0.5 + 0.5 * (self.ambient_phase * 0.72).sin()) * self.ambient_blend;
-                let energy_boost = 0.85
-                    + self.inertia_bass * 2.6
-                    + self.inertia_beat_pulse * 1.9
-                    + ambient_drift;
-                for p in &mut self.particles {
-                    p.dist_norm += p.speed * energy_boost * dt;
-                    if p.dist_norm >= 1.0 {
-                        p.dist_norm -= 1.0;
-                    }
-                }
             }
+            self.osu_prev_beat_phase = phase;
+            self.osu_prev_audible = is_audible;
         }
 
         // ---- Style 3: Native D3D11 HLSL AudioLink 128x16 GPU Bus ----
@@ -2607,6 +2984,170 @@ impl VisualizerState {
                     120.0,
                     self.audiolink_last_accent,
                 );
+            }
+
+            // AudioLink Demo 8: Concert StageLights (derivative-flux spark fountain jets + Folia cubes)
+            if step_all_styles || self.audiolink_demo == AudioLinkDemo::StageLights {
+                let bass_edge = self.audiolink_bus.band_edge(0);
+                let treble_edge = self.audiolink_bus.band_edge(3);
+                let bass_flux = self.audiolink_bus.band_delay(0, 0);
+                let mid_flux = self
+                    .audiolink_bus
+                    .band_delay(1, 0)
+                    .max(self.audiolink_bus.band_delay(2, 0));
+                let high_flux = self.audiolink_bus.band_delay(3, 0);
+
+                self.stage_spark_cd = (self.stage_spark_cd - dt).max(0.0);
+                if reduce_motion {
+                    for sp in &mut self.stage_sparks {
+                        sp.active = false;
+                    }
+                } else {
+                    // Projectile integration (gravity + air drag) for existing sparks
+                    let drag = (-1.6 * dt).exp();
+                    for sp in &mut self.stage_sparks {
+                        if !sp.active {
+                            continue;
+                        }
+                        sp.age += dt;
+                        if sp.age >= sp.life || sp.ny > 1.06 {
+                            sp.active = false;
+                            continue;
+                        }
+                        sp.vy += 1.38 * dt;
+                        sp.vx *= drag;
+                        sp.vy *= drag;
+                        sp.nx += sp.vx * dt;
+                        sp.ny += sp.vy * dt;
+                    }
+
+                    // Erupt spark fountain bursts on sharp Bass/Treble derivative spikes
+                    if is_audible && (bass_edge > 0.38 || treble_edge > 0.38) && self.stage_spark_cd <= 0.0
+                    {
+                        const NOZZLE_X: [f32; 4] = [0.18, 0.38, 0.62, 0.82];
+                        let edge_peak = bass_edge.max(treble_edge).clamp(0.38, 1.0);
+                        let burst_count = (10 + (edge_peak * 10.0) as usize).min(20);
+                        let pool_len = self.stage_sparks.len().max(1);
+                        let mut next_u01 = || -> f32 {
+                            let mut x = self.stage_spark_rng;
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            self.stage_spark_rng = if x == 0 { 0x9E37_79B9 } else { x };
+                            (self.stage_spark_rng as f32) / (u32::MAX as f32)
+                        };
+                        for k in 0..burst_count {
+                            let nozzle_idx = if treble_edge > bass_edge && (k % 3 != 0) {
+                                if k % 2 == 0 { 0 } else { 3 }
+                            } else {
+                                k % 4
+                            };
+                            let r1 = next_u01();
+                            let r2 = next_u01();
+                            let r3 = next_u01();
+                            let slot = self.stage_spark_cursor % pool_len;
+                            self.stage_spark_cursor = (slot + 1) % pool_len;
+                            let color_idx = if r3 < 0.58 {
+                                4 // hot gold-white pyro core
+                            } else if bass_edge >= treble_edge {
+                                (k % 2) as u8
+                            } else {
+                                (2 + (k % 2)) as u8
+                            };
+                            self.stage_sparks[slot] = StageSpark {
+                                active: true,
+                                nx: NOZZLE_X[nozzle_idx] + (r1 - 0.5) * 0.018,
+                                ny: 0.785,
+                                vx: (r1 - 0.5) * 0.28,
+                                vy: -(0.52 + r2 * 0.44) * (0.76 + 0.44 * edge_peak),
+                                age: 0.0,
+                                life: 0.52 + r3 * 0.62,
+                                size: 1.2 + r2 * 1.4,
+                                color_idx,
+                            };
+                            self.stage_spark_total_emitted =
+                                self.stage_spark_total_emitted.saturating_add(1);
+                        }
+                        self.stage_spark_cd = 0.075;
+                    }
+
+                    let speed_mul = 0.40 + mid_flux * 1.45 + bass_flux * 0.90;
+                    for cube in &mut self.lumiere_cubes {
+                        cube.rx = (cube.rx + cube.vrx * speed_mul * dt) % TAU;
+                        cube.ry = (cube.ry + cube.vry * speed_mul * dt) % TAU;
+                        cube.rz = (cube.rz + cube.vrz * speed_mul * dt) % TAU;
+                    }
+                    let drift = 0.55 + high_flux * 1.65;
+                    for mote in &mut self.lumiere_motes {
+                        mote.nx = (mote.nx
+                            + (mote.vx + (self.time_sec * 0.7 + mote.phase).sin() * 0.005) * dt)
+                            .rem_euclid(1.0);
+                        mote.ny += mote.vy * drift * dt;
+                        if mote.ny < -0.04 {
+                            mote.ny = 1.04;
+                        }
+                    }
+                }
+            }
+
+            // AudioLink Demo 9: Horological ClockworkOrbit (derivative-flux torque, inertia & tiered emergence)
+            if step_all_styles || self.audiolink_demo == AudioLinkDemo::ClockworkOrbit {
+                if !reduce_motion {
+                    let bpm_hz = (if snap.estimated_bpm.is_finite() {
+                        snap.estimated_bpm.clamp(60.0, 220.0)
+                    } else {
+                        120.0
+                    }) / 60.0;
+                    self.pendolo_swing_phase =
+                        (self.pendolo_swing_phase + dt * bpm_hz * PI) % TAU;
+
+                    let bass_edge = self.audiolink_bus.band_edge(0);
+                    if is_audible && bass_edge > 0.42 && self.pendolo_wave_alpha < 0.25 {
+                        self.pendolo_wave_r = 0.04;
+                        self.pendolo_wave_alpha = (0.55 + 0.35 * bass_edge).min(0.90);
+                    }
+                    if self.pendolo_wave_alpha > 0.0 {
+                        self.pendolo_wave_r += dt * 0.96;
+                        self.pendolo_wave_alpha = (self.pendolo_wave_alpha - dt * 0.68).max(0.0);
+                    }
+                } else {
+                    self.pendolo_wave_alpha = 0.0;
+                }
+
+                for gear in &mut self.clockwork_gears {
+                    let flux = self.audiolink_bus.band_delay(gear.band, gear.delay_tap);
+                    let edge = self.audiolink_bus.band_edge(gear.band);
+                    let drive = if is_audible { flux + edge * 1.4 } else { 0.0 };
+                    let alpha =
+                        gear.torque_gain * drive - gear.drag * (gear.omega - gear.base_idle_omega);
+                    gear.omega = (gear.omega + alpha * dt).clamp(gear.min_omega, gear.max_omega);
+                    if !reduce_motion {
+                        gear.angle = (gear.angle + gear.omega * gear.mesh_dir * dt).rem_euclid(TAU);
+                    }
+
+                    if gear.tier == 0 {
+                        gear.visibility = (0.88 + 0.12 * flux).clamp(0.85, 1.0);
+                        gear.engage_offset = 1.0;
+                    } else {
+                        if is_audible
+                            && (flux > gear.emerge_thresh || edge > gear.emerge_thresh * 0.9)
+                        {
+                            gear.hold_timer = 1.85 + ((3 - gear.tier) as f32) * 0.35;
+                        } else {
+                            gear.hold_timer = (gear.hold_timer - dt).max(0.0);
+                        }
+                        let target_vis = if gear.hold_timer > 0.0 { 1.0 } else { 0.12 };
+                        let target_eng = if gear.hold_timer > 0.0 { 1.0 } else { 0.0 };
+                        let tau = if target_vis > gear.visibility {
+                            0.16
+                        } else {
+                            0.55
+                        };
+                        let kv = (1.0 - (-dt / tau).exp()).clamp(0.02, 1.0);
+                        gear.visibility += (target_vis - gear.visibility) * kv;
+                        gear.engage_offset += (target_eng - gear.engage_offset) * kv;
+                    }
+                }
             }
         }
 
@@ -3085,68 +3626,6 @@ impl VisualizerState {
                 self.silk_pull[1] *= ptr_decay;
             }
         }
-
-        // ---- Style 7: Folia Pendolo Precision Clockwork ----
-        if run_folia_pendolo {
-            if !reduce_motion {
-                let drive_w = 0.14 + self.inertia_mid * 0.26 + self.inertia_bass * 0.12;
-                self.pendolo_main_angle = (self.pendolo_main_angle + dt * drive_w) % TAU;
-
-                if is_audible && snap.beat_triggered {
-                    self.pendolo_beat_vel += 4.2 + self.inertia_bass * 3.4;
-                    self.pendolo_wave_r = 0.02;
-                    self.pendolo_wave_alpha = 0.80;
-                }
-                self.pendolo_beat_vel *= (-7.2 * dt).exp();
-                if self.pendolo_beat_vel.abs() < 1e-3 {
-                    self.pendolo_beat_vel = 0.0;
-                }
-                self.pendolo_beat_angle =
-                    (self.pendolo_beat_angle + self.pendolo_beat_vel * dt) % TAU;
-
-                if self.pendolo_wave_alpha > 0.0 {
-                    self.pendolo_wave_r += dt * 0.92;
-                    self.pendolo_wave_alpha = (self.pendolo_wave_alpha - dt * 0.65).max(0.0);
-                }
-            } else {
-                self.pendolo_beat_vel = 0.0;
-                self.pendolo_wave_alpha = 0.0;
-            }
-        }
-
-        // ---- Style 8: Folia Lumiere Stage + Diorama Dot Polyhedra ----
-        if run_folia_lumiere {
-            if !reduce_motion {
-                let speed_mul = 0.72 + self.inertia_mid * 1.15 + self.inertia_bass * 0.65;
-                for cube in &mut self.lumiere_cubes {
-                    cube.rx = (cube.rx + cube.vrx * speed_mul * dt) % TAU;
-                    cube.ry = (cube.ry + cube.vry * speed_mul * dt) % TAU;
-                    cube.rz = (cube.rz + cube.vrz * speed_mul * dt) % TAU;
-                }
-                for mote in &mut self.lumiere_motes {
-                    let drift = 0.65 + self.inertia_high * 1.25;
-                    mote.nx = (mote.nx + (mote.vx + (self.time_sec * 0.7 + mote.phase).sin() * 0.005) * dt)
-                        .rem_euclid(1.0);
-                    mote.ny += mote.vy * drift * dt;
-                    if mote.ny < -0.04 {
-                        mote.ny = 1.04;
-                    }
-                }
-                if is_audible && snap.beat_triggered && self.lumiere_ripples.len() < 6 {
-                    let s = self.time_sec * 1.91 + self.lumiere_ripples.len() as f32 * 0.618;
-                    let nx = 0.18 + (s.fract()) * 0.64;
-                    let ny = 0.75 + ((s * 1.618).fract()) * 0.16;
-                    self.lumiere_ripples.push((nx, ny, 0.015, 0.78));
-                }
-                for rip in &mut self.lumiere_ripples {
-                    rip.2 += dt * (0.28 + self.inertia_bass * 0.22);
-                    rip.3 -= dt * 0.56;
-                }
-                self.lumiere_ripples.retain(|r| r.3 > 0.015);
-            } else {
-                self.lumiere_ripples.clear();
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3174,6 +3653,132 @@ impl VisualizerState {
         crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
 
         let pad = 22.0;
+        let immersive = !self.style.is_instrument();
+
+        if immersive {
+            let full_canvas = self.immersive_full_rect.unwrap_or(area);
+            let hud_alpha = self.immersive_hud_opacity.clamp(0.0, 1.0);
+
+            // 1. Draw the active non-instrument visualizer FIRST edge-to-edge across the ENTIRE window
+            match self.style {
+                VizStyle::OsuCircle => {
+                    self.draw_osu_circle_style(
+                        r,
+                        full_canvas,
+                        snap,
+                        artwork_key,
+                        hovered_pt,
+                        mouse_down,
+                    );
+                }
+                VizStyle::AudioLink => {
+                    self.draw_audiolink_style(r, full_canvas, snap, track, artwork_key);
+                }
+                VizStyle::ChernobylRods => {
+                    if self.reactor_sub_style == 0 {
+                        self.draw_reactor_matrix_core_style(r, full_canvas, snap);
+                    } else {
+                        self.draw_chernobyl_rods_style(r, full_canvas, snap);
+                    }
+                }
+                VizStyle::WmpBarsWaves => {
+                    self.draw_wmp_bars_style(r, full_canvas, snap);
+                }
+                VizStyle::WmpAlchemy => {
+                    self.draw_wmp_alchemy_style(r, full_canvas);
+                }
+                VizStyle::CloudyBackdrop => {
+                    self.draw_cloudy_backdrop_style(r, full_canvas, artwork_key, hovered_pt);
+                }
+                _ => {}
+            }
+
+            // 2. Float translucent Liquid Glass switcher bar + style HUD cleanly ON TOP of the canvas
+            if hud_alpha > 0.02 {
+                let pushed_hud = if hud_alpha < 0.99 {
+                    r.push_opacity_layer(full_canvas, hud_alpha)
+                } else {
+                    false
+                };
+                let top_y = area.y + 52.0;
+                let extra_shift = self.draw_style_switcher_bar(
+                    r,
+                    area,
+                    top_y,
+                    pad,
+                    0.0,
+                    0.0,
+                    hovered_pt,
+                    mouse_down,
+                    reduce_transparency,
+                );
+                let hud_sub_y = top_y + 42.0 + extra_shift;
+                let bottom_safe_y = area.bottom() - 96.0;
+
+                match self.style {
+                    VizStyle::OsuCircle => {
+                        self.draw_osu_hud(r, area, snap, bottom_safe_y);
+                    }
+                    VizStyle::AudioLink => {
+                        self.draw_audiolink_hud(
+                            r,
+                            area,
+                            snap,
+                            track,
+                            hud_sub_y,
+                            bottom_safe_y,
+                            hovered_pt,
+                            mouse_down,
+                            reduce_transparency,
+                        );
+                    }
+                    VizStyle::ChernobylRods => {
+                        self.draw_reactor_hud(r, area, snap, track, artwork_key, hud_sub_y, bottom_safe_y);
+                    }
+                    VizStyle::WmpBarsWaves => {
+                        self.draw_wmp_bars_hud(
+                            r,
+                            area,
+                            hud_sub_y,
+                            hovered_pt,
+                            mouse_down,
+                            reduce_transparency,
+                        );
+                    }
+                    VizStyle::WmpAlchemy => {
+                        self.draw_wmp_alchemy_hud(
+                            r,
+                            area,
+                            hud_sub_y,
+                            hovered_pt,
+                            mouse_down,
+                            reduce_transparency,
+                        );
+                    }
+                    VizStyle::CloudyBackdrop => {
+                        self.draw_cloudy_backdrop_hud(
+                            r,
+                            area,
+                            track,
+                            artwork_key,
+                            hud_sub_y,
+                            bottom_safe_y,
+                            hovered_pt,
+                            mouse_down,
+                            reduce_transparency,
+                        );
+                    }
+                    _ => {}
+                }
+
+                if pushed_hud {
+                    r.pop_layer();
+                }
+            }
+            return;
+        }
+
+        // Instrument dashboard layout (AudioInspector, SoundfieldLab, CloudyAnalysis)
         let top_y = area.y + 56.0;
 
         // Left title "可视化"
@@ -3207,94 +3812,17 @@ impl VisualizerState {
             true,
         );
 
-        // Responsive 11-style Liquid Glass Switcher Bar (1 row >= 1040px, balanced 2 rows 6+5 < 1040px)
-        let extra_body_shift = if area.w >= 1040.0 {
-            let max_avail = (area.w - pad * 2.0 - 96.0 - fps_w - 16.0).max(660.0);
-            let seg_w = (area.w - 220.0).clamp(740.0, 968.0).min(max_avail);
-            let seg_x = (area.center_x() - seg_w * 0.5).clamp(
-                area.x + pad + 96.0,
-                (area.right() - pad - fps_w - 8.0 - seg_w).max(area.x + pad + 96.0),
-            );
-            let seg_rect = RectF::new(seg_x, top_y, seg_w, 34.0);
-            r.draw_liquid_glass_button(
-                seg_rect,
-                17.0,
-                GlassBtnVariant::Subtle,
-                false,
-                false,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let pill_w = (seg_w - 8.0) / (VizStyle::ALL.len() as f32);
-            let font_sz = if pill_w < 76.0 { 10.6 } else { 11.4 };
-            for (idx, &st) in VizStyle::ALL.iter().enumerate() {
-                let ir = RectF::new(
-                    seg_rect.x + 4.0 + (idx as f32) * pill_w,
-                    seg_rect.y + 3.0,
-                    pill_w,
-                    28.0,
-                );
-                self.draw_style_pill(r, ir, st, font_sz, hovered_pt, mouse_down, reduce_transparency);
-            }
-            0.0
-        } else {
-            let row_h = 30.0;
-            let row_gap = 4.0;
-            let avail_w = (area.w - pad * 2.0 - 96.0 - fps_w - 12.0).max(340.0);
-            let row1_w = avail_w.min(588.0);
-            let row1_x = (area.center_x() - row1_w * 0.5).clamp(
-                area.x + pad + 96.0,
-                (area.right() - pad - fps_w - 6.0 - row1_w).max(area.x + pad + 96.0),
-            );
-            let row1_rect = RectF::new(row1_x, top_y, row1_w, row_h);
-            r.draw_liquid_glass_button(
-                row1_rect,
-                15.0,
-                GlassBtnVariant::Subtle,
-                false,
-                false,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let pw1 = (row1_w - 8.0) / 6.0;
-            let fs1 = if pw1 < 76.0 { 10.6 } else { 11.4 };
-            for idx in 0..6 {
-                let st = VizStyle::ALL[idx];
-                let ir = RectF::new(
-                    row1_rect.x + 4.0 + (idx as f32) * pw1,
-                    row1_rect.y + 3.0,
-                    pw1,
-                    row_h - 6.0,
-                );
-                self.draw_style_pill(r, ir, st, fs1, hovered_pt, mouse_down, reduce_transparency);
-            }
-
-            let row2_w = (row1_w * (5.0 / 6.0)).clamp(290.0, row1_w);
-            let row2_x = area.center_x() - row2_w * 0.5;
-            let row2_rect = RectF::new(row2_x, top_y + row_h + row_gap, row2_w, row_h);
-            r.draw_liquid_glass_button(
-                row2_rect,
-                15.0,
-                GlassBtnVariant::Subtle,
-                false,
-                false,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let pw2 = (row2_w - 8.0) / 5.0;
-            let fs2 = if pw2 < 76.0 { 10.6 } else { 11.4 };
-            for idx in 0..5 {
-                let st = VizStyle::ALL[6 + idx];
-                let ir = RectF::new(
-                    row2_rect.x + 4.0 + (idx as f32) * pw2,
-                    row2_rect.y + 3.0,
-                    pw2,
-                    row_h - 6.0,
-                );
-                self.draw_style_pill(r, ir, st, fs2, hovered_pt, mouse_down, reduce_transparency);
-            }
-            34.0
-        };
+        let extra_body_shift = self.draw_style_switcher_bar(
+            r,
+            area,
+            top_y,
+            pad,
+            96.0,
+            fps_w,
+            hovered_pt,
+            mouse_down,
+            reduce_transparency,
+        );
 
         let body_y = top_y + 44.0 + extra_body_shift;
         let body = RectF::new(
@@ -3331,60 +3859,115 @@ impl VisualizerState {
                     reduce_transparency,
                 );
             }
-            VizStyle::OsuCircle => {
-                self.draw_osu_circle_style(r, body, snap, artwork_key, hovered_pt, mouse_down);
-            }
-            VizStyle::AudioLink => {
-                self.draw_audiolink_style(
-                    r,
-                    body,
-                    artwork_key,
-                    hovered_pt,
-                    mouse_down,
-                    reduce_transparency,
-                );
-            }
-            VizStyle::ChernobylRods => {
-                if self.reactor_sub_style == 0 {
-                    self.draw_reactor_matrix_core_style(r, body, snap, track, artwork_key);
-                } else {
-                    self.draw_chernobyl_rods_style(r, body, snap);
-                }
-            }
-            VizStyle::WmpBarsWaves => {
-                self.draw_wmp_bars_style(
-                    r,
-                    body,
-                    snap,
-                    hovered_pt,
-                    mouse_down,
-                    reduce_transparency,
-                );
-            }
-            VizStyle::WmpAlchemy => {
-                self.draw_wmp_alchemy_style(r, body, hovered_pt, mouse_down, reduce_transparency);
-            }
             VizStyle::CloudyAnalysis => {
                 self.draw_cloudy_analysis_style(r, body, snap, track, artwork_key);
             }
-            VizStyle::CloudyBackdrop => {
-                self.draw_cloudy_backdrop_style(
-                    r,
-                    body,
-                    snap,
-                    track,
-                    artwork_key,
-                    hovered_pt,
-                    mouse_down,
-                    reduce_transparency,
+            _ => {}
+        }
+    }
+
+    /// Responsive 9-style Liquid Glass Switcher Bar (1 row `>= 860px`, balanced 5+4 on 2 rows `< 860px`).
+    /// Returns extra vertical shift (`0.0` for 1 row, `34.0` for 2 rows).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_style_switcher_bar(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        top_y: f32,
+        pad: f32,
+        left_reserve: f32,
+        right_reserve: f32,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) -> f32 {
+        let single_row_thresh = if left_reserve > 1.0 { 960.0 } else { 860.0 };
+        if area.w >= single_row_thresh {
+            let max_avail =
+                (area.w - pad * 2.0 - left_reserve - right_reserve - 16.0).max(580.0);
+            let seg_w = (area.w - 180.0).clamp(620.0, 810.0).min(max_avail);
+            let min_x = area.x + pad + left_reserve;
+            let max_x = (area.right() - pad - right_reserve - 8.0 - seg_w).max(min_x);
+            let seg_x = (area.center_x() - seg_w * 0.5).clamp(min_x, max_x);
+            let seg_rect = RectF::new(seg_x, top_y, seg_w, 34.0);
+            r.draw_liquid_glass_button(
+                seg_rect,
+                17.0,
+                GlassBtnVariant::Subtle,
+                false,
+                false,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let pill_w = (seg_w - 8.0) / (VizStyle::ALL.len() as f32);
+            let font_sz = if pill_w < 72.0 { 10.6 } else { 11.4 };
+            for (idx, &st) in VizStyle::ALL.iter().enumerate() {
+                let ir = RectF::new(
+                    seg_rect.x + 4.0 + (idx as f32) * pill_w,
+                    seg_rect.y + 3.0,
+                    pill_w,
+                    28.0,
                 );
+                self.draw_style_pill(r, ir, st, font_sz, hovered_pt, mouse_down, reduce_transparency);
             }
-            VizStyle::FoliaPendolo => {
-                self.draw_folia_pendolo_style(r, body, snap, track, artwork_key);
+            0.0
+        } else {
+            let row_h = 30.0;
+            let row_gap = 4.0;
+            let avail_w =
+                (area.w - pad * 2.0 - left_reserve - right_reserve - 12.0).max(320.0);
+            let row1_w = avail_w.min(488.0);
+            let min_x = area.x + pad + left_reserve;
+            let max_x = (area.right() - pad - right_reserve - 6.0 - row1_w).max(min_x);
+            let row1_x = (area.center_x() - row1_w * 0.5).clamp(min_x, max_x);
+            let row1_rect = RectF::new(row1_x, top_y, row1_w, row_h);
+            r.draw_liquid_glass_button(
+                row1_rect,
+                15.0,
+                GlassBtnVariant::Subtle,
+                false,
+                false,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let pw1 = (row1_w - 8.0) / 5.0;
+            let fs1 = if pw1 < 74.0 { 10.6 } else { 11.4 };
+            for idx in 0..5 {
+                let st = VizStyle::ALL[idx];
+                let ir = RectF::new(
+                    row1_rect.x + 4.0 + (idx as f32) * pw1,
+                    row1_rect.y + 3.0,
+                    pw1,
+                    row_h - 6.0,
+                );
+                self.draw_style_pill(r, ir, st, fs1, hovered_pt, mouse_down, reduce_transparency);
             }
-            VizStyle::FoliaLumiere => {
-                self.draw_folia_lumiere_style(r, body, snap, artwork_key);
+
+            let row2_w = (row1_w * (4.0 / 5.0)).clamp(256.0, row1_w);
+            let row2_x = area.center_x() - row2_w * 0.5;
+            let row2_rect = RectF::new(row2_x, top_y + row_h + row_gap, row2_w, row_h);
+            r.draw_liquid_glass_button(
+                row2_rect,
+                15.0,
+                GlassBtnVariant::Subtle,
+                false,
+                false,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let pw2 = (row2_w - 8.0) / 4.0;
+            let fs2 = if pw2 < 74.0 { 10.6 } else { 11.4 };
+            for idx in 0..4 {
+                let st = VizStyle::ALL[5 + idx];
+                let ir = RectF::new(
+                    row2_rect.x + 4.0 + (idx as f32) * pw2,
+                    row2_rect.y + 3.0,
+                    pw2,
+                    row_h - 6.0,
+                );
+                self.draw_style_pill(r, ir, st, fs2, hovered_pt, mouse_down, reduce_transparency);
             }
+            34.0
         }
     }
 
@@ -4197,6 +4780,42 @@ impl VisualizerState {
             r.fill_circle(cx, cy - 2.0, 1.8, SOUNDSTAGE_MONO_BLUE.with_alpha(0.58));
         }
 
+        // Crisp white radial stereo-centroid needle (matching Frequency Rose)
+        let cent_ang =
+            -PI * 0.5 + self.soundfield_lab.rose_centroid_pan.clamp(-1.0, 1.0) * 78.0_f32.to_radians();
+        let (csa, cca) = cent_ang.sin_cos();
+        let tip_x = cx + rad * 0.94 * cca;
+        let tip_y = cy + rad * 0.94 * csa;
+        if snap.active_signal || snap.paused {
+            r.draw_line(
+                cx,
+                cy,
+                tip_x,
+                tip_y,
+                Color::rgba(255, 255, 255, 0.24),
+                4.2,
+            );
+            r.draw_line(
+                cx,
+                cy,
+                tip_x,
+                tip_y,
+                Color::rgba(255, 255, 255, 0.88),
+                1.6,
+            );
+            r.fill_circle(tip_x, tip_y, 2.6, Color::rgba(255, 255, 255, 0.94));
+            r.fill_circle(cx, cy, 2.5, Color::rgba(255, 255, 255, 0.82));
+        } else {
+            r.draw_line(
+                cx,
+                cy,
+                cx,
+                cy - rad * 0.94,
+                Color::rgba(255, 255, 255, 0.28),
+                1.4,
+            );
+        }
+
         // Bottom Symmetric Left (`L`) & Right (`R`) AGC-Normalized Channel Level Bars
         let bar_y = panel.bottom() - 16.0;
         let total_bar = RectF::new(panel.x + 26.0, bar_y, (panel.w - 52.0).max(40.0), 6.0);
@@ -4402,13 +5021,13 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 2: Authentic osu!lazer (律动圆环 — D3D11 HLSL TrianglesV2 + 200x5 Sunburst + OsuLogo physics)
+    // Style 2: Authentic osu!lazer (律动圆环 — Larger Disc + Strict BPM Bounce + Chorus/Kiai, Zero Particles)
     // ========================================================================
     fn draw_osu_circle_style(
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
-        snap: &LiveVisualizerSnapshot,
+        _snap: &LiveVisualizerSnapshot,
         artwork_key: Option<&str>,
         hovered_pt: (f32, f32),
         mouse_down: bool,
@@ -4416,8 +5035,8 @@ impl VisualizerState {
         let stage = body;
         let min_dim = stage.w.min(stage.h).max(1.0);
         let base_cx = stage.center_x();
-        let base_cy = stage.center_y() - stage.h * 0.012;
-        let base_disc_r = min_dim * 0.235;
+        let base_cy = stage.center_y() - stage.h * 0.008;
+        let base_disc_r = min_dim * 0.315;
 
         // Smooth interactive elastic hover (1.0 -> 1.06, mouse_down -> 0.95) & +-24 DIP rubber-band drag
         let dt = self.last_dt_sec.clamp(0.001, 0.05);
@@ -4433,7 +5052,7 @@ impl VisualizerState {
             let dx_c = hovered_pt.0 - cur_cx;
             let dy_c = hovered_pt.1 - cur_cy;
             let in_disc = stage.contains(hovered_pt.0, hovered_pt.1)
-                && (dx_c * dx_c + dy_c * dy_c).sqrt() <= base_disc_r * 1.16;
+                && (dx_c * dx_c + dy_c * dy_c).sqrt() <= base_disc_r * 1.12;
 
             if !mouse_down {
                 self.osu_dragging = false;
@@ -4490,17 +5109,7 @@ impl VisualizerState {
             ((base_cx + self.osu_drag_offset[0] - stage.x) / stage.w.max(1.0)).clamp(0.25, 0.75),
             ((base_cy + self.osu_drag_offset[1] - stage.y) / stage.h.max(1.0)).clamp(0.25, 0.75),
         ];
-        let ambient_mul = if self.last_reduce_motion {
-            1.0
-        } else {
-            1.0 + 0.008 * (self.ambient_phase * 0.92).sin() * self.ambient_blend
-        };
-        let disc_radius_norm = (0.235
-            * (1.0 + self.osu_beat_tuck)
-            * self.osu_amp_scale
-            * self.osu_hover_scale
-            * ambient_mul)
-            .clamp(0.14, 0.34);
+        let disc_radius_norm = self.osu_disc_radius_norm();
 
         let (ripple_scale, ripple_alpha) = if self.osu_ripple_age < 0.52 {
             let u = (self.osu_ripple_age / 0.52).clamp(0.0, 1.0);
@@ -4529,9 +5138,6 @@ impl VisualizerState {
             .and_then(|k| r.get_artwork_palette(k))
             .map(|p| [p[0].r, p[0].g, p[0].b])
             .unwrap_or([1.0, 0.4, 0.67]);
-        let kiai_blend =
-            (self.inertia_bass * 0.58 + self.inertia_mid * 0.42 + self.inertia_beat_pulse * 0.24 - 0.30)
-                .clamp(0.0, 1.0);
 
         let params = OsuLazerParams {
             time_sec: if self.last_reduce_motion {
@@ -4545,9 +5151,9 @@ impl VisualizerState {
             center_uv,
             disc_radius_norm,
             vis_alpha: self.osu_vis_alpha,
-            kiai_blend,
+            kiai_blend: self.osu_kiai_blend,
             bass: self.inertia_bass,
-            beat_pulse: self.inertia_beat_pulse,
+            beat_pulse: self.osu_bpm_beat_pulse,
             ripple_scale,
             ripple_alpha,
             impact_scale,
@@ -4563,18 +5169,10 @@ impl VisualizerState {
         let disc_r = (disc_radius_norm * min_dim).max(16.0);
         let ring_w = (disc_r * 0.072).max(4.0);
 
-        let drew_gpu = r.draw_osu_lazer_stage(stage, 16.0, &params);
+        let drew_gpu = r.draw_osu_lazer_stage(stage, 0.0, &params);
         r.push_clip(stage);
         if !drew_gpu {
-            r.fill_rounded_rect(stage, 16.0, Color::rgb(10, 11, 18));
-            let max_p_dist = min_dim * 0.54;
-            for p in &self.particles {
-                let d = disc_r * 0.96 + p.dist_norm * max_p_dist;
-                let px = cx + d * p.angle.cos();
-                let py = cy + d * p.angle.sin();
-                let fade = (1.0 - p.dist_norm).max(0.0).powf(0.75) * p.alpha;
-                r.fill_circle(px, py, p.size, Color::rgba(255, 240, 248, fade));
-            }
+            r.fill_rect(stage, Color::rgb(10, 11, 18));
             r.fill_circle(cx, cy, disc_r, Color::rgb(235, 88, 158));
             r.stroke_circle(cx, cy, disc_r - ring_w * 0.5, Color::rgb(255, 255, 255), ring_w);
         }
@@ -4606,7 +5204,7 @@ impl VisualizerState {
                 ring_w,
             );
         } else {
-            let em_sz = (disc_r * 0.46).clamp(24.0, 72.0);
+            let em_sz = (disc_r * 0.44).clamp(26.0, 92.0);
             r.draw_text(
                 "AM",
                 RectF::new(
@@ -4634,34 +5232,75 @@ impl VisualizerState {
             );
         }
 
-        // Restrained bottom BPM readout pill
-        let bpm_pill = RectF::new(stage.center_x() - 46.0, stage.bottom() - 34.0, 92.0, 22.0);
+        r.pop_clip();
+    }
+
+    fn draw_osu_hud(
+        &self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        snap: &LiveVisualizerSnapshot,
+        bottom_safe_y: f32,
+    ) {
+        let show_kiai = snap.chorus_active || self.osu_kiai_blend > 0.45;
+        let pill_w = if show_kiai { 188.0 } else { 92.0 };
+        let pill_y = (bottom_safe_y - 28.0).max(area.y + 104.0);
+        let bpm_pill = RectF::new(area.center_x() - pill_w * 0.5, pill_y, pill_w, 24.0);
         let beat_flash = if snap.active_signal {
-            (-snap.beat_phase.clamp(0.0, 1.0) * 6.0).exp()
+            self.osu_bpm_beat_pulse
         } else if !self.last_reduce_motion {
             (0.15 + 0.25 * (0.5 + 0.5 * (self.ambient_phase * 0.92).sin())) * self.ambient_blend
         } else {
             0.0
         };
-        r.fill_rounded_rect(bpm_pill, 11.0, Color::rgba(14, 15, 24, 0.76));
-        r.stroke_rounded_rect(
-            bpm_pill,
-            11.0,
-            Color::rgba(255, 255, 255, 0.14 + 0.36 * beat_flash),
-            1.0,
-        );
-        r.draw_mono_text(
-            &format!("{:.0} BPM", snap.estimated_bpm.round()),
-            bpm_pill,
-            10.8,
-            600,
-            Theme::TEXT_PRIMARY,
-            TextAlign::Center,
-            true,
-        );
+        let pill_bg = if show_kiai {
+            Color::rgba(36, 12, 26, 0.80)
+        } else {
+            Color::rgba(14, 15, 24, 0.74)
+        };
+        let border_col = if show_kiai {
+            Color::rgba(255, 118, 178, 0.34 + 0.42 * beat_flash)
+        } else {
+            Color::rgba(255, 255, 255, 0.14 + 0.36 * beat_flash)
+        };
+        r.fill_rounded_rect(bpm_pill, 12.0, pill_bg);
+        r.stroke_rounded_rect(bpm_pill, 12.0, border_col, 1.0);
 
-        r.pop_clip();
-        r.stroke_rounded_rect(stage, 16.0, Theme::SEPARATOR, 1.0);
+        if show_kiai {
+            let bpm_rect = RectF::new(bpm_pill.x + 8.0, bpm_pill.y, 76.0, bpm_pill.h);
+            r.draw_mono_text(
+                &format!("{:.0} BPM", snap.estimated_bpm.round()),
+                bpm_rect,
+                10.8,
+                600,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Center,
+                true,
+            );
+            let kiai_badge = RectF::new(bpm_pill.x + 88.0, bpm_pill.y + 3.0, 92.0, 18.0);
+            r.fill_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 92, 162, 0.26));
+            r.stroke_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 140, 194, 0.46), 0.9);
+            r.draw_text(
+                "KIAI · 副歌",
+                kiai_badge,
+                10.0,
+                700,
+                Color::rgb(255, 198, 224),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        } else {
+            r.draw_mono_text(
+                &format!("{:.0} BPM", snap.estimated_bpm.round()),
+                bpm_pill,
+                10.8,
+                600,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Center,
+                true,
+            );
+        }
     }
 
     // ========================================================================
@@ -5612,20 +6251,19 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 3: Native D3D11 HLSL AudioLink GPU Bus (声链脉冲 — 128x16 RGBA32F Bus + 3 Demos)
+    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 9 Selectable Demos
+    // (7 HLSL Shaders + Concert StageLights + Horological ClockworkOrbit)
     // ========================================================================
-    #[allow(clippy::too_many_arguments)]
     fn draw_audiolink_style(
         &mut self,
         r: &mut D2DRenderer,
-        body: RectF,
+        stage: RectF,
+        snap: &LiveVisualizerSnapshot,
+        track: &VizTrackMeta,
         artwork_key: Option<&str>,
-        hovered_pt: (f32, f32),
-        mouse_down: bool,
-        reduce_transparency: bool,
     ) {
         self.hit_zones.push(VizHitZone {
-            rect: body,
+            rect: stage,
             action: VizHitAction::CycleAudioLinkDemo,
         });
 
@@ -5636,80 +6274,977 @@ impl VisualizerState {
             .unwrap_or(Color::rgb(255, 62, 118));
         self.audiolink_last_accent = accent;
 
-        r.fill_rounded_rect(body, 16.0, Color::rgb(6, 8, 14));
-        let stage = body.inset(1.5, 1.5);
-        let drew_gpu = r.draw_audiolink_demo(
-            stage,
-            14.0,
-            self.audiolink_demo,
-            &self.audiolink_bus,
-            if self.last_reduce_motion {
-                0.0
-            } else {
-                self.audiolink_time
-            },
-        );
-        if !drew_gpu {
-            r.fill_linear_gradient_rect(
+        if self.audiolink_demo.is_gpu_shader() {
+            r.fill_rect(stage, Color::rgb(6, 8, 14));
+            let drew_gpu = r.draw_audiolink_demo(
                 stage,
+                0.0,
+                self.audiolink_demo,
+                &self.audiolink_bus,
+                if self.last_reduce_motion {
+                    0.0
+                } else {
+                    self.audiolink_time
+                },
+            );
+            if !drew_gpu {
+                r.fill_linear_gradient_rect(
+                    stage,
+                    0.0,
+                    stage.x,
+                    stage.y,
+                    stage.right(),
+                    stage.bottom(),
+                    Color::rgb(12, 14, 24),
+                    accent.lerp(Color::rgb(6, 8, 14), 0.78),
+                );
+            }
+        } else {
+            match self.audiolink_demo {
+                AudioLinkDemo::StageLights => {
+                    self.draw_audiolink_stage_lights(r, stage, artwork_key);
+                }
+                AudioLinkDemo::ClockworkOrbit => {
+                    self.draw_audiolink_clockwork_orbit(r, stage, snap, track, artwork_key);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_audiolink_hud(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        snap: &LiveVisualizerSnapshot,
+        track: &VizTrackMeta,
+        hud_sub_y: f32,
+        bottom_safe_y: f32,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) {
+        let accent = self.audiolink_last_accent;
+        let pad = 22.0;
+
+        // Compact floating 9-mode AudioLink Liquid Glass selector strip (1 row >= 760px, 5+4 below 760px)
+        let draw_demo_pill = |this: &mut Self,
+                              r: &mut D2DRenderer,
+                              ir: RectF,
+                              demo: AudioLinkDemo,
+                              fs: f32| {
+            let is_sel = this.audiolink_demo == demo;
+            let is_hov = ir.contains(hovered_pt.0, hovered_pt.1);
+            let rad = ir.h * 0.5;
+            if is_sel {
+                r.draw_liquid_glass_button(
+                    ir,
+                    rad,
+                    GlassBtnVariant::Tinted(accent),
+                    is_hov,
+                    mouse_down,
+                    hovered_pt,
+                    reduce_transparency,
+                );
+            } else if is_hov {
+                r.draw_liquid_glass_button(
+                    ir,
+                    rad,
+                    GlassBtnVariant::Regular,
+                    true,
+                    mouse_down,
+                    hovered_pt,
+                    reduce_transparency,
+                );
+            }
+            r.draw_text(
+                demo.label(),
+                ir,
+                fs,
+                if is_sel { 600 } else { 400 },
+                if is_sel || is_hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            this.hit_zones.push(VizHitZone {
+                rect: ir,
+                action: VizHitAction::SelectAudioLinkDemo(demo),
+            });
+        };
+
+        if area.w >= 760.0 {
+            let bar_w = (area.w - pad * 2.0).clamp(620.0, 816.0);
+            let bar_x = area.center_x() - bar_w * 0.5;
+            let bar_rect = RectF::new(bar_x, hud_sub_y, bar_w, 28.0);
+            r.draw_liquid_glass_button(
+                bar_rect,
                 14.0,
-                stage.x,
-                stage.y,
-                stage.right(),
-                stage.bottom(),
-                Color::rgb(12, 14, 24),
-                accent.lerp(Color::rgb(6, 8, 14), 0.78),
+                GlassBtnVariant::Subtle,
+                false,
+                false,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let pw = (bar_w - 8.0) / (AudioLinkDemo::ALL.len() as f32);
+            let fs = if pw < 76.0 { 10.2 } else { 10.8 };
+            for (idx, &demo) in AudioLinkDemo::ALL.iter().enumerate() {
+                let ir = RectF::new(bar_rect.x + 4.0 + (idx as f32) * pw, bar_rect.y + 2.5, pw, 23.0);
+                draw_demo_pill(self, r, ir, demo, fs);
+            }
+        } else {
+            let row_h = 26.0;
+            let row_gap = 4.0;
+            let row1_w = (area.w - pad * 2.0).clamp(320.0, 468.0);
+            let row1 = RectF::new(area.center_x() - row1_w * 0.5, hud_sub_y, row1_w, row_h);
+            r.draw_liquid_glass_button(
+                row1,
+                13.0,
+                GlassBtnVariant::Subtle,
+                false,
+                false,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let pw1 = (row1_w - 8.0) / 5.0;
+            for idx in 0..5 {
+                let ir = RectF::new(row1.x + 4.0 + (idx as f32) * pw1, row1.y + 2.5, pw1, row_h - 5.0);
+                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[idx], 10.4);
+            }
+
+            let row2_w = (row1_w * (4.0 / 5.0)).clamp(256.0, row1_w);
+            let row2 = RectF::new(
+                area.center_x() - row2_w * 0.5,
+                hud_sub_y + row_h + row_gap,
+                row2_w,
+                row_h,
+            );
+            r.draw_liquid_glass_button(
+                row2,
+                13.0,
+                GlassBtnVariant::Subtle,
+                false,
+                false,
+                hovered_pt,
+                reduce_transparency,
+            );
+            let pw2 = (row2_w - 8.0) / 4.0;
+            for idx in 0..4 {
+                let ir = RectF::new(row2.x + 4.0 + (idx as f32) * pw2, row2.y + 2.5, pw2, row_h - 5.0);
+                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[5 + idx], 10.4);
+            }
+        }
+
+        if self.audiolink_demo == AudioLinkDemo::ClockworkOrbit {
+            let silver = Color::rgb(206, 222, 244);
+            let title_str = if track.title.is_empty() {
+                "CLOCKWORK ORBIT · AUDIOLINK"
+            } else {
+                &track.title
+            };
+            r.draw_mono_text(
+                &format!("{:.0} BPM", snap.estimated_bpm.round()),
+                RectF::new(area.right() - 122.0, bottom_safe_y - 38.0, 100.0, 16.0),
+                11.2,
+                600,
+                silver.with_alpha(0.78),
+                TextAlign::Right,
+                true,
+            );
+            r.draw_text(
+                title_str,
+                RectF::new(area.right() - 262.0, bottom_safe_y - 20.0, 240.0, 16.0),
+                10.8,
+                400,
+                silver.with_alpha(0.48),
+                TextAlign::Right,
+                true,
+                false,
             );
         }
-        r.stroke_rounded_rect(body, 16.0, Color::rgba(255, 255, 255, 0.12), 1.0);
+    }
 
-        r.draw_mono_text(
-            "AudioLink · 128×16 GPU Bus",
-            RectF::new(body.x + 16.0, body.y + 13.0, 240.0, 18.0),
-            10.8,
-            600,
-            Color::rgba(195, 220, 255, 0.68),
-            TextAlign::Left,
-            true,
+    /// AudioLink Demo 8 (`绘光舞台`): Full-venue concert lighting rig driven by `AudioLinkBus`
+    /// derivative flux — overhead & side trusses, 24 segmented LED linear light bars, 8 moving-head
+    /// volumetric searchlights, 4 architectural stage wash floods, 6 restrained Folia cubes, and
+    /// 4 stage-floor pyro spark fountain jets.
+    fn draw_audiolink_stage_lights(
+        &mut self,
+        r: &mut D2DRenderer,
+        stage: RectF,
+        artwork_key: Option<&str>,
+    ) {
+        r.fill_linear_gradient_rect(
+            stage,
+            0.0,
+            stage.x,
+            stage.y,
+            stage.x,
+            stage.bottom(),
+            Color::rgb(5, 7, 13),
+            Color::rgb(10, 13, 24),
+        );
+        r.push_clip(stage);
+
+        let theme_raw = self.audiolink_bus.theme_colors();
+        let mut theme_cols = [
+            Color { r: theme_raw[0][0], g: theme_raw[0][1], b: theme_raw[0][2], a: 1.0 },
+            Color { r: theme_raw[1][0], g: theme_raw[1][1], b: theme_raw[1][2], a: 1.0 },
+            Color { r: theme_raw[2][0], g: theme_raw[2][1], b: theme_raw[2][2], a: 1.0 },
+            Color { r: theme_raw[3][0], g: theme_raw[3][1], b: theme_raw[3][2], a: 1.0 },
+        ];
+        if let Some(pal) = artwork_key
+            .filter(|k| !k.is_empty())
+            .and_then(|k| r.get_artwork_palette(k))
+        {
+            for i in 0..4 {
+                theme_cols[i] = theme_cols[i].lerp(pal[i % pal.len()], 0.25);
+            }
+        }
+
+        let chrono = self.audiolink_bus.chrono_phases();
+        let floor_y = stage.y + stage.h * 0.78;
+        let truss_y = stage.y + stage.h * 0.11;
+        let truss_h = (stage.h * 0.022).clamp(10.0, 18.0);
+        let side_w = (stage.w * 0.018).clamp(12.0, 22.0);
+        let side_pad = (stage.w * 0.022).clamp(14.0, 30.0);
+
+        // 1. Architectural Stage Wash / Fill Lights (补光灯) bathing the rear cyclorama & floor
+        for w_idx in 0..4usize {
+            let wf = w_idx as f32;
+            let band = if w_idx % 2 == 0 { 1 } else { 2 };
+            let tail = self.audiolink_bus.band_delay(band, 6 + w_idx * 5);
+            let wx = stage.x + stage.w * (0.14 + wf * 0.24);
+            let wy = stage.y + stage.h * (0.44 + (w_idx % 2) as f32 * 0.12);
+            let col = theme_cols[w_idx];
+            r.fill_radial_glow(
+                wx,
+                wy,
+                stage.w * 0.30,
+                stage.h * 0.36,
+                col.with_alpha(0.055 + 0.13 * tail),
+                Color::rgba(0, 0, 0, 0.0),
+            );
+        }
+
+        // Dark glossy reflective stage floor plane (bottom ~22%)
+        r.fill_linear_gradient_rect(
+            RectF::new(stage.x, floor_y, stage.w, stage.bottom() - floor_y),
+            0.0,
+            stage.x,
+            floor_y,
+            stage.x,
+            stage.bottom(),
+            Color::rgb(17, 21, 34),
+            Color::rgb(5, 6, 11),
+        );
+        r.draw_line(
+            stage.x,
+            floor_y,
+            stage.right(),
+            floor_y,
+            Color::rgba(200, 220, 255, 0.18),
+            1.2,
+        );
+        // Subtle perspective deck lines across glossy stage floor
+        for g in 1..=3 {
+            let u = (g as f32) / 4.0;
+            let gy = floor_y + (stage.bottom() - floor_y) * (u * u);
+            r.draw_line(
+                stage.x,
+                gy,
+                stage.right(),
+                gy,
+                Color::rgba(190, 212, 255, 0.05),
+                1.0,
+            );
+        }
+
+        // 2. Overhead Aluminum Lighting Truss & Left/Right Vertical Truss Towers
+        let truss_col = Color::rgba(155, 170, 198, 0.22);
+        let truss_bar = Color::rgba(30, 36, 52, 0.72);
+        let top_x0 = stage.x + side_pad;
+        let top_x1 = stage.right() - side_pad;
+        r.fill_rect(RectF::new(top_x0, truss_y, top_x1 - top_x0, truss_h), truss_bar);
+        r.draw_line(top_x0, truss_y, top_x1, truss_y, truss_col, 1.4);
+        r.draw_line(top_x0, truss_y + truss_h, top_x1, truss_y + truss_h, truss_col, 1.4);
+        let bays = 20usize;
+        let bay_w = (top_x1 - top_x0) / (bays as f32);
+        for b in 0..bays {
+            let bx0 = top_x0 + (b as f32) * bay_w;
+            let bx1 = bx0 + bay_w;
+            r.draw_line(bx0, truss_y, bx0, truss_y + truss_h, truss_col, 0.9);
+            if b % 2 == 0 {
+                r.draw_line(bx0, truss_y, bx1, truss_y + truss_h, truss_col, 0.85);
+            } else {
+                r.draw_line(bx0, truss_y + truss_h, bx1, truss_y, truss_col, 0.85);
+            }
+        }
+        // Left & right side truss towers
+        for &sx in &[side_pad, stage.w - side_pad - side_w] {
+            let tx = stage.x + sx;
+            let ty0 = truss_y + truss_h;
+            let ty1 = floor_y;
+            r.fill_rect(RectF::new(tx, ty0, side_w, ty1 - ty0), truss_bar);
+            r.draw_line(tx, ty0, tx, ty1, truss_col, 1.2);
+            r.draw_line(tx + side_w, ty0, tx + side_w, ty1, truss_col, 1.2);
+            let vbays = 10usize;
+            let vh = (ty1 - ty0) / (vbays as f32);
+            for vb in 0..vbays {
+                let y0 = ty0 + (vb as f32) * vh;
+                let y1 = y0 + vh;
+                if vb % 2 == 0 {
+                    r.draw_line(tx, y0, tx + side_w, y1, truss_col, 0.8);
+                } else {
+                    r.draw_line(tx + side_w, y0, tx, y1, truss_col, 0.8);
+                }
+            }
+        }
+
+        // 3. Segmented LED Linear Light Bars (线条灯): 16 overhead + 4 left + 4 right = 24 LED tubes
+        let led_count_top = 16usize;
+        let led_span = (top_x1 - top_x0 - 24.0).max(80.0);
+        let led_step = led_span / (led_count_top as f32);
+        let led_y = truss_y + truss_h + 6.0;
+        for k in 0..led_count_top {
+            let dist_from_center = ((k as f32) - (led_count_top as f32 - 1.0) * 0.5).abs();
+            let delay_tap = (dist_from_center * 5.0).round() as usize;
+            let band = k % 4;
+            let flux = self.audiolink_bus.band_delay(band, delay_tap);
+            let edge = self.audiolink_bus.band_edge(band);
+            let energy = (flux * 0.85 + edge * 0.45).clamp(0.0, 1.0);
+            let col = theme_cols[band];
+            let lx0 = top_x0 + 12.0 + (k as f32) * led_step + 4.0;
+            let lx1 = lx0 + (led_step - 8.0).max(8.0);
+            // Dark housing bar + luminous colored bloom + crisp white-hot core
+            r.draw_line(lx0, led_y, lx1, led_y, Color::rgba(255, 255, 255, 0.08), 3.0);
+            if energy > 0.02 {
+                r.draw_line(lx0, led_y, lx1, led_y, col.with_alpha(0.18 + 0.36 * energy), 8.0);
+                r.draw_line(lx0, led_y, lx1, led_y, col.with_alpha(0.35 + 0.60 * energy), 3.0);
+                r.draw_line(
+                    lx0 + 1.0,
+                    led_y,
+                    lx1 - 1.0,
+                    led_y,
+                    Color::rgba(255, 255, 255, (0.28 + 0.68 * energy).min(0.96)),
+                    1.2,
+                );
+            }
+        }
+        // Vertical side truss LED tubes (4 per side, cascading from floor upward on derivative delay!)
+        let side_led_span = (floor_y - (truss_y + truss_h) - 24.0).max(40.0);
+        let side_led_step = side_led_span / 4.0;
+        for side_idx in 0..2usize {
+            let lx = if side_idx == 0 {
+                stage.x + side_pad + side_w + 5.0
+            } else {
+                stage.right() - side_pad - side_w - 5.0
+            };
+            for k in 0..4usize {
+                let band = (k + side_idx * 2) % 4;
+                let flux = self.audiolink_bus.band_delay(band, (3 - k) * 7);
+                let energy = flux.clamp(0.0, 1.0);
+                let col = theme_cols[band];
+                let ly0 = truss_y + truss_h + 12.0 + (k as f32) * side_led_step + 5.0;
+                let ly1 = ly0 + (side_led_step - 10.0).max(12.0);
+                r.draw_line(lx, ly0, lx, ly1, Color::rgba(255, 255, 255, 0.07), 2.8);
+                if energy > 0.02 {
+                    r.draw_line(lx, ly0, lx, ly1, col.with_alpha(0.16 + 0.34 * energy), 7.5);
+                    r.draw_line(lx, ly0, lx, ly1, col.with_alpha(0.35 + 0.60 * energy), 2.8);
+                    r.draw_line(
+                        lx,
+                        ly0 + 1.0,
+                        lx,
+                        ly1 - 1.0,
+                        Color::rgba(255, 255, 255, (0.25 + 0.70 * energy).min(0.95)),
+                        1.1,
+                    );
+                }
+            }
+        }
+
+        // 4. Eight Volumetric Moving-Head Searchlights (探照灯: 6 overhead + 2 floor uplights)
+        let mut beam_floor_x = [0.0f32; 6];
+        for k in 0..6usize {
+            let kf = k as f32;
+            let band = match k {
+                2 | 3 => 0,     // Inner pair: Bass
+                1 | 4 => 1,     // Mid pair: LowMid
+                _ => 2 + (k / 5), // Outer criss-cross: HighMid / Treble
+            };
+            let delay_tap = (k % 3) * 4;
+            let flux = self.audiolink_bus.band_delay(band, delay_tap);
+            let edge = self.audiolink_bus.band_edge(band);
+            let energy = (flux * 0.78 + edge * 0.55).clamp(0.0, 1.0);
+            let col = theme_cols[band];
+
+            let anchor_x = top_x0 + (top_x1 - top_x0) * (0.10 + kf * 0.16);
+            let anchor_y = truss_y + truss_h + 4.0;
+            let pan_phase = if self.last_reduce_motion {
+                0.0
+            } else {
+                chrono[band] * (0.48 + (k % 3) as f32 * 0.14) + kf * 1.18
+            };
+            let sweep_amp = stage.w * (0.12 + 0.05 * ((k % 2) as f32));
+            let target_x = (anchor_x + pan_phase.sin() * sweep_amp)
+                .clamp(stage.x + 28.0, stage.right() - 28.0);
+            beam_floor_x[k] = target_x;
+
+            let spread_outer = (stage.w * (0.044 + 0.048 * energy)).clamp(26.0, 128.0);
+            let spread_inner = spread_outer * 0.36;
+            let hit_y = floor_y + stage.h * 0.055;
+
+            let outer_cone = [
+                (anchor_x - 6.0, anchor_y),
+                (anchor_x + 6.0, anchor_y),
+                (target_x + spread_outer, hit_y),
+                (target_x - spread_outer, hit_y),
+            ];
+            r.fill_polygon(&outer_cone, col.with_alpha(0.032 + 0.105 * energy));
+
+            let inner_shaft = [
+                (anchor_x - 2.6, anchor_y),
+                (anchor_x + 2.6, anchor_y),
+                (target_x + spread_inner, hit_y - 6.0),
+                (target_x - spread_inner, hit_y - 6.0),
+            ];
+            r.fill_polygon(
+                &inner_shaft,
+                col.lerp(Color::rgb(255, 255, 255), 0.34)
+                    .with_alpha(0.055 + 0.18 * energy),
+            );
+
+            // Moving-head fixture lens flare + crisp lamp core
+            r.fill_radial_glow(
+                anchor_x,
+                anchor_y,
+                16.0 + 22.0 * energy,
+                12.0 + 14.0 * energy,
+                col.lerp(Color::rgb(255, 255, 255), 0.62)
+                    .with_alpha(0.28 + 0.56 * energy),
+                Color::rgba(0, 0, 0, 0.0),
+            );
+            r.fill_circle(
+                anchor_x,
+                anchor_y,
+                2.8 + 1.6 * energy,
+                Color::rgba(255, 255, 255, 0.52 + 0.44 * energy),
+            );
+
+            // Floor spotlight ellipse & glossy reflection streak
+            r.fill_radial_glow(
+                target_x,
+                floor_y + 8.0,
+                spread_outer * 0.92,
+                14.0 + 14.0 * energy,
+                col.with_alpha(0.10 + 0.24 * energy),
+                Color::rgba(0, 0, 0, 0.0),
+            );
+            r.fill_radial_glow(
+                target_x,
+                floor_y + (stage.bottom() - floor_y) * 0.45,
+                spread_inner * 0.95,
+                (stage.bottom() - floor_y) * 0.42,
+                col.with_alpha(0.04 + 0.10 * energy),
+                Color::rgba(0, 0, 0, 0.0),
+            );
+        }
+
+        // 2 diagonal floor uplight searchlights aiming upward from stage edges
+        for u_idx in 0..2usize {
+            let band = if u_idx == 0 { 2 } else { 3 };
+            let energy = (self.audiolink_bus.band_delay(band, 2) * 0.8
+                + self.audiolink_bus.band_edge(band) * 0.5)
+                .clamp(0.0, 1.0);
+            let col = theme_cols[band];
+            let fx = stage.x + stage.w * if u_idx == 0 { 0.12 } else { 0.88 };
+            let dir = if u_idx == 0 { 1.0f32 } else { -1.0f32 };
+            let sway = if self.last_reduce_motion {
+                0.0
+            } else {
+                (chrono[band] * 0.55 + u_idx as f32 * 2.1).sin() * stage.w * 0.14
+            };
+            let top_tx = (fx + dir * stage.w * 0.26 + sway).clamp(stage.x + 20.0, stage.right() - 20.0);
+            let spread = (stage.w * (0.04 + 0.04 * energy)).clamp(24.0, 96.0);
+            let cone = [
+                (fx - 5.0, floor_y),
+                (fx + 5.0, floor_y),
+                (top_tx + spread, truss_y),
+                (top_tx - spread, truss_y),
+            ];
+            r.fill_polygon(&cone, col.with_alpha(0.028 + 0.095 * energy));
+            r.fill_radial_glow(
+                fx,
+                floor_y,
+                16.0 + 18.0 * energy,
+                10.0 + 8.0 * energy,
+                col.lerp(Color::rgb(255, 255, 255), 0.55)
+                    .with_alpha(0.24 + 0.52 * energy),
+                Color::rgba(0, 0, 0, 0.0),
+            );
+        }
+
+        // 5. Six restrained floating Folia cubes catching the searchlight color washes
+        const CUBE_VERTS: [[f32; 3]; 8] = [
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ];
+        const CUBE_EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for cube in &self.lumiere_cubes {
+            let energy = self.audiolink_bus.band_delay(cube.zone % 4, 4);
+            let bob = if self.last_reduce_motion {
+                0.0
+            } else {
+                (self.ambient_phase * 0.75 + cube.bob_phase).sin() * 7.0 * cube.depth
+            };
+            let ccx = stage.x + cube.nx * stage.w;
+            let ccy = stage.y + cube.ny * stage.h + bob;
+            let scale = cube.size * (0.88 + 0.22 * energy) * (stage.h / 580.0).clamp(0.68, 1.4);
+            let (sx, cx_r) = cube.rx.sin_cos();
+            let (sy, cy_r) = cube.ry.sin_cos();
+            let (sz, cz_r) = cube.rz.sin_cos();
+            let mut proj_v = [(0.0f32, 0.0f32, 0.0f32); 8];
+            let mut front_idx = 0usize;
+            for (vi, &p) in CUBE_VERTS.iter().enumerate() {
+                let y1 = p[1] * cx_r - p[2] * sx;
+                let z1 = p[1] * sx + p[2] * cx_r;
+                let x2 = p[0] * cy_r + z1 * sy;
+                let z2 = -p[0] * sy + z1 * cy_r;
+                let x3 = x2 * cz_r - y1 * sz;
+                let y3 = x2 * sz + y1 * cz_r;
+                let persp = 3.2 / (3.8 - z2 * 0.55);
+                proj_v[vi] = (ccx + x3 * scale * persp, ccy + y3 * scale * persp, z2);
+                if proj_v[vi].2 > proj_v[front_idx].2 {
+                    front_idx = vi;
+                }
+            }
+            let cube_col = theme_cols[cube.zone % 4].lerp(Color::rgb(236, 244, 255), 0.62);
+            r.fill_radial_glow(
+                proj_v[front_idx].0,
+                proj_v[front_idx].1,
+                scale * 0.85,
+                scale * 0.85,
+                cube_col.with_alpha((0.18 + 0.26 * energy) * cube.depth),
+                Color::rgba(0, 0, 0, 0.0),
+            );
+            let edge_col = cube_col.with_alpha((0.14 + 0.22 * energy) * cube.depth);
+            for &(a, b) in &CUBE_EDGES {
+                r.draw_line(proj_v[a].0, proj_v[a].1, proj_v[b].0, proj_v[b].1, edge_col, 0.95);
+            }
+            for &(vx, vy, vz) in &proj_v {
+                let da = ((vz + 1.5) / 3.0).clamp(0.25, 1.0);
+                r.fill_circle(
+                    vx,
+                    vy,
+                    1.3,
+                    Color::rgba(245, 250, 255, (da * (0.42 + 0.45 * energy) * cube.depth).min(0.92)),
+                );
+            }
+        }
+
+        // 6. Four Floor Pyro Nozzles & Stage Spark Fountain Jets (粒子效果喷射)
+        const NOZZLE_X: [f32; 4] = [0.18, 0.38, 0.62, 0.82];
+        let spark_flare = self
+            .audiolink_bus
+            .band_edge(0)
+            .max(self.audiolink_bus.band_edge(3));
+        for &nx in &NOZZLE_X {
+            let px = stage.x + nx * stage.w;
+            r.fill_rounded_rect(
+                RectF::new(px - 10.0, floor_y - 3.0, 20.0, 6.0),
+                2.5,
+                Color::rgba(56, 64, 86, 0.92),
+            );
+            if spark_flare > 0.22 {
+                r.fill_radial_glow(
+                    px,
+                    floor_y - 4.0,
+                    24.0 + 26.0 * spark_flare,
+                    14.0 + 16.0 * spark_flare,
+                    Color::rgba(255, 224, 152, 0.24 + 0.40 * spark_flare),
+                    Color::rgba(0, 0, 0, 0.0),
+                );
+            }
+        }
+
+        for sp in &self.stage_sparks {
+            if !sp.active {
+                continue;
+            }
+            let t = (sp.age / sp.life.max(0.05)).clamp(0.0, 1.0);
+            let fade = (1.0 - t).powf(1.45);
+            let px = stage.x + sp.nx * stage.w;
+            let py = stage.y + sp.ny * stage.h;
+            let streak_scale = 0.028;
+            let tail_x = px - sp.vx * stage.w * streak_scale;
+            let tail_y = py - sp.vy * stage.h * streak_scale;
+            let base_col = if sp.color_idx < 4 {
+                theme_cols[sp.color_idx as usize]
+            } else {
+                Color::rgb(255, 206, 118)
+            };
+            let spark_col = Color::rgb(255, 250, 232).lerp(base_col, (t * 1.25).min(1.0));
+            r.draw_line(
+                tail_x,
+                tail_y,
+                px,
+                py,
+                spark_col.with_alpha((0.88 * fade).clamp(0.0, 0.94)),
+                (sp.size * (1.15 - 0.45 * t)).max(0.9),
+            );
+            r.fill_circle(
+                px,
+                py,
+                (sp.size * 0.72).max(0.85),
+                Color::rgba(255, 252, 240, (0.95 * fade).clamp(0.0, 0.96)),
+            );
+            // Subtle glossy stage floor reflection when sparks arc above floor
+            if py < floor_y {
+                let refl_y = floor_y + (floor_y - py) * 0.34;
+                if refl_y < stage.bottom() {
+                    r.fill_circle(
+                        px,
+                        refl_y,
+                        (sp.size * 0.65).max(0.8),
+                        spark_col.with_alpha((0.20 * fade).clamp(0.0, 0.25)),
+                    );
+                }
+            }
+        }
+
+        // 7. Subtle drifting haze motes catching the searchlights
+        for mote in &self.lumiere_motes {
+            let mx = stage.x + mote.nx * stage.w;
+            let my = stage.y + mote.ny * stage.h;
+            let mut beam_boost = 0.0f32;
+            for (k, &fx) in beam_floor_x.iter().enumerate() {
+                let d = ((mx - fx).abs() / (stage.w * 0.11)).clamp(0.0, 1.0);
+                beam_boost = beam_boost.max((1.0 - d) * (0.35 + 0.65 * self.audiolink_bus.band_delay(k % 4, 2)));
+            }
+            let alpha = (0.10 + beam_boost * 0.52).clamp(0.08, 0.70);
+            r.fill_circle(mx, my, mote.size, Color::rgba(236, 244, 255, alpha));
+        }
+
+        r.pop_clip();
+    }
+
+    /// AudioLink Demo 9 (`时计星轨`): Horological 12-gear orbital timepiece driven by `AudioLinkBus`
+    /// derivative flux with realistic mechanical emergence, radial slide-in engagement, angular
+    /// acceleration, and weighted flywheel rotational inertia.
+    fn draw_audiolink_clockwork_orbit(
+        &mut self,
+        r: &mut D2DRenderer,
+        stage: RectF,
+        _snap: &LiveVisualizerSnapshot,
+        _track: &VizTrackMeta,
+        artwork_key: Option<&str>,
+    ) {
+        r.fill_linear_gradient_rect(
+            stage,
+            0.0,
+            stage.x,
+            stage.y,
+            stage.right(),
+            stage.bottom(),
+            Color::rgb(8, 11, 20),
+            Color::rgb(17, 24, 42),
+        );
+        r.push_clip(stage);
+
+        let theme_raw = self.audiolink_bus.theme_colors();
+        let theme_cols = [
+            Color { r: theme_raw[0][0], g: theme_raw[0][1], b: theme_raw[0][2], a: 1.0 },
+            Color { r: theme_raw[1][0], g: theme_raw[1][1], b: theme_raw[1][2], a: 1.0 },
+            Color { r: theme_raw[2][0], g: theme_raw[2][1], b: theme_raw[2][2], a: 1.0 },
+            Color { r: theme_raw[3][0], g: theme_raw[3][1], b: theme_raw[3][2], a: 1.0 },
+        ];
+        let accent = artwork_key
+            .filter(|k| !k.is_empty())
+            .and_then(|k| r.get_artwork_palette(k))
+            .map(|p| p[0])
+            .unwrap_or(theme_cols[0]);
+        let silver = Color::rgb(206, 222, 244);
+        let brass = Color::rgb(230, 198, 138);
+
+        let cx = stage.center_x();
+        let cy = stage.center_y();
+        let dial_r = (stage.w.min(stage.h) * 0.36).clamp(96.0, 268.0);
+        let bass_flux = self.audiolink_bus.band_delay(0, 0);
+
+        // Celestial AudioLink bloom behind horology dial
+        r.fill_radial_glow(
+            cx,
+            cy,
+            dial_r * 1.95,
+            dial_r * 1.95,
+            accent.with_alpha(0.11 + bass_flux * 0.18),
+            Color::rgba(8, 11, 20, 0.0),
         );
 
-        let pill = RectF::new(body.right() - 122.0, body.y + 10.0, 108.0, 28.0);
-        let hov = pill.contains(hovered_pt.0, hovered_pt.1);
-        r.draw_liquid_glass_button(
-            pill,
-            14.0,
-            GlassBtnVariant::Subtle,
-            hov,
-            mouse_down,
-            hovered_pt,
-            reduce_transparency,
+        // 64 subtle twinkling astronomical stars
+        for &(nx, ny, sz, ph) in &self.pendolo_stars {
+            let sx = stage.x + nx * stage.w;
+            let sy = stage.y + ny * stage.h;
+            let tw = if self.last_reduce_motion {
+                0.55
+            } else {
+                0.28 + 0.72 * (0.5 + 0.5 * (self.ambient_phase * 1.35 + ph).sin())
+            };
+            r.fill_circle(sx, sy, sz, Color::rgba(232, 240, 255, tw * 0.62));
+        }
+
+        // Expanding radial bass-edge pulse wave
+        let wave_px = self.pendolo_wave_r * dial_r * 1.45;
+        if self.pendolo_wave_alpha > 0.01 {
+            r.stroke_circle(
+                cx,
+                cy,
+                wave_px,
+                silver.lerp(accent, 0.50).with_alpha(self.pendolo_wave_alpha * 0.45),
+                1.6,
+            );
+        }
+
+        // Precision oscillating escapement pendulum arm behind the dial
+        let pend_ang = if self.last_reduce_motion {
+            0.0
+        } else {
+            self.pendolo_swing_phase.sin() * (0.20 + 0.14 * bass_flux)
+        };
+        let pend_len = dial_r * 1.24;
+        let bob_x = cx + pend_len * pend_ang.sin();
+        let bob_y = cy + pend_len * pend_ang.cos();
+        r.draw_line(cx, cy, bob_x, bob_y, silver.with_alpha(0.24), 1.4);
+        r.fill_circle(bob_x, bob_y, (dial_r * 0.048).clamp(5.0, 12.0), brass.with_alpha(0.55));
+        r.stroke_circle(
+            bob_x,
+            bob_y,
+            (dial_r * 0.048).clamp(5.0, 12.0),
+            Color::rgba(255, 245, 224, 0.65),
+            1.1,
         );
-        r.draw_text(
-            self.audiolink_demo.label(),
-            pill,
-            11.6,
-            500,
-            Theme::TEXT_PRIMARY,
-            TextAlign::Center,
-            true,
-            false,
+
+        // Outer 60-tick chronometer orbital dial ring
+        let outer_r = dial_r * 1.12;
+        r.stroke_circle(cx, cy, outer_r, silver.with_alpha(0.22), 1.0);
+        r.stroke_circle(cx, cy, outer_r + 12.0, silver.with_alpha(0.10), 1.0);
+        let wave_hit = if self.pendolo_wave_alpha > 0.02 {
+            (1.0 - ((wave_px - outer_r).abs() / (dial_r * 0.18)).clamp(0.0, 1.0))
+                * self.pendolo_wave_alpha
+        } else {
+            0.0
+        };
+        for i in 0..60 {
+            let ang = -PI * 0.5 + (i as f32 / 60.0) * TAU;
+            let (sa, ca) = ang.sin_cos();
+            let is_cardinal = i % 15 == 0;
+            let is_major = i % 5 == 0;
+            let tick_len = if is_cardinal {
+                12.0
+            } else if is_major {
+                8.0
+            } else {
+                4.2
+            };
+            let base_a = if is_cardinal {
+                0.62
+            } else if is_major {
+                0.40
+            } else {
+                0.20
+            };
+            let col = silver
+                .lerp(Color::rgb(255, 255, 255), wave_hit * 0.7)
+                .with_alpha((base_a + wave_hit * 0.40).clamp(0.0, 1.0));
+            r.draw_line(
+                cx + (outer_r - tick_len) * ca,
+                cy + (outer_r - tick_len) * sa,
+                cx + outer_r * ca,
+                cy + outer_r * sa,
+                col,
+                if is_cardinal { 1.6 } else { 1.0 },
+            );
+        }
+
+        // Radial mechanical engagement guide rails for outer planetary/satellite/treble gears
+        for gear in &self.clockwork_gears {
+            if gear.tier == 0 {
+                continue;
+            }
+            let (sa, ca) = gear.orbit_angle.sin_cos();
+            let r_in = dial_r * (gear.orbit_dist - 0.08).max(0.28);
+            let r_out = dial_r * (gear.orbit_dist + 0.18);
+            let rail_a = 0.06 + 0.16 * gear.visibility;
+            r.draw_line(
+                cx + r_in * ca,
+                cy + r_in * sa,
+                cx + r_out * ca,
+                cy + r_out * sa,
+                silver.with_alpha(rail_a),
+                0.9,
+            );
+        }
+
+        // Draw all 12 tiered AudioLink-driven ClockworkGears (center -> outer planetary/micro tiers)
+        let gears_copy = self.clockwork_gears;
+        for gear in &gears_copy {
+            let speed_norm = ((gear.omega - gear.base_idle_omega)
+                / (gear.max_omega - gear.base_idle_omega).max(0.1))
+            .clamp(0.0, 1.0);
+            let radial_dist = if gear.tier == 0 {
+                0.0
+            } else {
+                dial_r * (gear.orbit_dist + (1.0 - gear.engage_offset) * 0.14)
+            };
+            let gx = cx + radial_dist * gear.orbit_angle.cos();
+            let gy = cy + radial_dist * gear.orbit_angle.sin();
+            let pr = dial_r * gear.radius_frac;
+
+            let tier_tint = match gear.tier {
+                0 => silver.lerp(brass, 0.28 + 0.35 * speed_norm),
+                1 => brass.lerp(theme_cols[1], 0.30 * gear.engage_offset),
+                2 => silver.lerp(theme_cols[2], 0.36 * gear.engage_offset),
+                _ => silver.lerp(theme_cols[3], 0.48 * gear.engage_offset),
+            };
+            let vis = gear.visibility.clamp(0.08, 1.0);
+            let alpha = if gear.tier == 0 {
+                0.42 + 0.36 * speed_norm
+            } else {
+                0.10 + 0.68 * vis * (0.65 + 0.35 * speed_norm)
+            };
+            let stroke_w = match gear.tier {
+                0 => 1.5,
+                1 => 1.25,
+                2 => 1.1,
+                _ => 0.95,
+            };
+            draw_clockwork_gear(
+                r,
+                &mut self.scratch_pts_a,
+                gx,
+                gy,
+                pr,
+                gear.teeth,
+                gear.angle,
+                gear.spokes,
+                tier_tint.with_alpha(alpha.clamp(0.08, 0.92)),
+                stroke_w,
+            );
+
+            // Luminous axle ruby/accent jewel blooming as the gear engages & accelerates
+            if gear.tier > 0 && vis > 0.25 {
+                let jewel_col = theme_cols[gear.band].lerp(Color::rgb(255, 255, 255), 0.35);
+                r.fill_radial_glow(
+                    gx,
+                    gy,
+                    pr * (0.28 + 0.24 * speed_norm),
+                    pr * (0.28 + 0.24 * speed_norm),
+                    jewel_col.with_alpha(0.18 * vis * (0.4 + 0.6 * speed_norm)),
+                    Color::rgba(0, 0, 0, 0.0),
+                );
+            }
+        }
+
+        // Delicate concentric AudioLink 4-band derivative flux telemetry arcs
+        let main_ang = self.clockwork_gears[0].angle;
+        for b in 0..4usize {
+            let ar = dial_r * (0.48 + (b as f32) * 0.055);
+            let flux = self.audiolink_bus.band_delay(b, b * 3);
+            let col = theme_cols[b].with_alpha(0.32 + 0.56 * flux);
+            let sweep = (0.28 + flux * 1.65) * PI;
+            let start = main_ang * (1.25 - (b as f32) * 0.38) + (b as f32) * 1.55;
+            self.scratch_pts_a.clear();
+            for s in 0..=36 {
+                let a = start + (s as f32 / 36.0) * sweep;
+                self.scratch_pts_a.push((cx + ar * a.cos(), cy + ar * a.sin()));
+            }
+            r.draw_polyline(&self.scratch_pts_a, col, (2.1 - (b as f32) * 0.28).max(1.1), false);
+        }
+
+        // Center inner sun pinion + circular cover art / brushed astrolabe core
+        let core_r = dial_r * 0.31;
+        draw_clockwork_gear(
+            r,
+            &mut self.scratch_pts_a,
+            cx,
+            cy,
+            core_r * 1.14,
+            16,
+            -main_ang * 1.75,
+            0,
+            silver.with_alpha(0.56),
+            1.3,
         );
-        self.hit_zones.push(VizHitZone {
-            rect: pill,
-            action: VizHitAction::CycleAudioLinkDemo,
-        });
+        let core_rect = RectF::new(cx - core_r, cy - core_r, core_r * 2.0, core_r * 2.0);
+        let drew_art = artwork_key
+            .filter(|k| !k.is_empty())
+            .map(|k| r.draw_rounded_artwork(k, true, core_rect, core_r, 0.94))
+            .unwrap_or(false);
+        if !drew_art {
+            r.fill_radial_glow(
+                cx,
+                cy,
+                core_r,
+                core_r,
+                Color::rgb(28, 38, 62),
+                Color::rgb(12, 16, 28),
+            );
+            r.stroke_circle(cx, cy, core_r * 0.65, silver.with_alpha(0.28), 1.0);
+            r.draw_line(
+                cx - core_r * 0.72,
+                cy,
+                cx + core_r * 0.72,
+                cy,
+                silver.with_alpha(0.20),
+                1.0,
+            );
+            r.draw_line(
+                cx,
+                cy - core_r * 0.72,
+                cx,
+                cy + core_r * 0.72,
+                silver.with_alpha(0.20),
+                1.0,
+            );
+            r.fill_circle(cx, cy, 4.0, brass.with_alpha(0.86));
+        }
+        r.stroke_circle(cx, cy, core_r, silver.with_alpha(0.68), 1.5);
+
+        r.pop_clip();
     }
 
     // ========================================================================
-    // Style 2A (Default): 3D Luminescent Cuboid Matrix Core (点击切换控制棒)
+    // Style 4A (Default): 3D Luminescent Cuboid Matrix Core (点击切换控制棒)
     // ========================================================================
     fn draw_reactor_matrix_core_style(
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
         _snap: &LiveVisualizerSnapshot,
-        track: &VizTrackMeta,
-        artwork_key: Option<&str>,
     ) {
         self.hit_zones.push(VizHitZone {
             rect: body,
@@ -5718,7 +7253,7 @@ impl VisualizerState {
 
         r.fill_linear_gradient_rect(
             body,
-            16.0,
+            0.0,
             body.x,
             body.y,
             body.x,
@@ -5726,7 +7261,6 @@ impl VisualizerState {
             Color::rgb(35, 39, 61),
             Color::rgb(13, 11, 23),
         );
-        r.stroke_rounded_rect(body, 16.0, Theme::SEPARATOR, 1.0);
         r.push_clip(body);
 
         let cx = body.center_x() - body.w * 0.02;
@@ -5846,116 +7380,24 @@ impl VisualizerState {
             Color::rgba(218, 78, 240, 0.0),
         );
 
-        let card_w = 296.0f32.min(body.w - 32.0);
-        let card_h = 82.0f32;
-        if card_w >= 200.0 {
-            let card = RectF::new(body.right() - card_w - 20.0, body.y + 18.0, card_w, card_h);
-            r.fill_rounded_rect(card, 14.0, Color::rgba(28, 31, 46, 0.82));
-            r.stroke_rounded_rect(card, 14.0, Color::rgba(255, 255, 255, 0.09), 1.0);
-
-            let art_r = RectF::new(card.x + 12.0, card.y + 11.0, 60.0, 60.0);
-            let drew = artwork_key
-                .filter(|k| !k.is_empty())
-                .map(|k| r.draw_rounded_artwork(k, false, art_r, 10.0, 1.0))
-                .unwrap_or(false);
-            if !drew {
-                r.fill_rounded_rect(art_r, 10.0, Color::rgba(255, 255, 255, 0.08));
-                r.draw_icon(SfIcon::MusicNote, art_r.inset(16.0, 16.0), Theme::TEXT_MUTED);
-            }
-
-            let tx = art_r.right() + 14.0;
-            let tw = (card.right() - tx - 14.0).max(60.0);
-            let title = if track.title.is_empty() {
-                "AM Light"
-            } else {
-                &track.title
-            };
-            let artist = if track.artist.is_empty() {
-                "正在监听系统音频流"
-            } else {
-                &track.artist
-            };
-            r.draw_text(
-                title,
-                RectF::new(tx, card.y + 14.0, tw, 20.0),
-                14.2,
-                700,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                artist,
-                RectF::new(tx, card.y + 34.0, tw, 16.0),
-                11.8,
-                400,
-                Color::rgba(200, 204, 220, 0.62),
-                TextAlign::Left,
-                true,
-                false,
-            );
-
-            let dur = track.duration_sec.max(0.0);
-            let pos = track.position_sec.clamp(0.0, dur.max(0.0));
-            let ts_str = format!("{} / {}", fmt_viz_mmss(pos), fmt_viz_mmss(dur));
-            r.draw_mono_text(
-                &ts_str,
-                RectF::new(card.right() - 78.0, card.bottom() - 23.0, 66.0, 14.0),
-                10.0,
-                500,
-                Color::rgba(200, 204, 220, 0.68),
-                TextAlign::Right,
-                true,
-            );
-
-            let bar_w = (tw - 74.0).max(36.0);
-            let bar = RectF::new(tx, card.bottom() - 17.5, bar_w, 3.2);
-            r.fill_rounded_rect(bar, 1.6, Color::rgba(255, 255, 255, 0.10));
-            let frac = if dur > 0.5 {
-                (pos / dur).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            if frac > 0.005 {
-                r.fill_rounded_rect(
-                    RectF::new(bar.x, bar.y, (bar.w * frac).max(3.2), bar.h),
-                    1.6,
-                    Color::rgb(156, 198, 232),
-                );
-            }
-        }
-
-        r.draw_text(
-            "立体发光堆芯 · 点击画面切换控制棒视图",
-            RectF::new(body.x + 16.0, body.bottom() - 26.0, 260.0, 18.0),
-            11.0,
-            500,
-            Color::rgba(210, 198, 240, 0.44),
-            TextAlign::Left,
-            true,
-            false,
-        );
-
         r.pop_clip();
     }
 
     // ========================================================================
-    // Style 2B: Chernobyl RBMK-1000 Biological Shield Control Rods
+    // Style 4B: Chernobyl RBMK-1000 Biological Shield Control Rods
     // ========================================================================
     fn draw_chernobyl_rods_style(
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
-        snap: &LiveVisualizerSnapshot,
+        _snap: &LiveVisualizerSnapshot,
     ) {
         self.hit_zones.push(VizHitZone {
             rect: body,
             action: VizHitAction::ToggleReactorSubStyle,
         });
 
-        r.fill_rounded_rect(body, 16.0, Color::rgb(7, 10, 16));
-        r.stroke_rounded_rect(body, 16.0, Theme::SEPARATOR, 1.0);
+        r.fill_rect(body, Color::rgb(7, 10, 16));
         r.push_clip(body);
 
         let cx = body.center_x();
@@ -6067,54 +7509,161 @@ impl VisualizerState {
             );
         }
 
-        let mwt = if snap.active_signal && total_lift > 0.05 {
-            3200.0 * (0.18 + cherenkov_intensity * 1.45)
-        } else {
-            0.0
-        };
-        r.draw_mono_text(
-            &format!("RBMK-1000 · UPPER BIOLOGICAL SHIELD   {mwt:5.0} MWt"),
-            RectF::new(body.x + 16.0, body.y + 12.0, 380.0, 20.0),
-            11.0,
-            600,
-            Color::rgba(120, 210, 255, 0.78),
-            TextAlign::Left,
-            true,
-        );
-        r.draw_text(
-            "控制棒视图 · 点击画面切换立体发光堆芯",
-            RectF::new(body.x + 16.0, body.bottom() - 26.0, 260.0, 18.0),
-            11.0,
-            500,
-            Color::rgba(120, 210, 255, 0.46),
-            TextAlign::Left,
-            true,
-            false,
-        );
-
         r.pop_clip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_reactor_hud(
+        &self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        snap: &LiveVisualizerSnapshot,
+        track: &VizTrackMeta,
+        artwork_key: Option<&str>,
+        hud_sub_y: f32,
+        bottom_safe_y: f32,
+    ) {
+        let pad = 22.0;
+        if self.reactor_sub_style == 0 {
+            let card_w = 296.0f32.min(area.w - pad * 2.0);
+            let card_h = 82.0f32;
+            if card_w >= 200.0 {
+                let card = RectF::new(area.right() - card_w - pad, hud_sub_y + 4.0, card_w, card_h);
+                r.fill_rounded_rect(card, 14.0, Color::rgba(28, 31, 46, 0.78));
+                r.stroke_rounded_rect(card, 14.0, Color::rgba(255, 255, 255, 0.11), 1.0);
+
+                let art_r = RectF::new(card.x + 12.0, card.y + 11.0, 60.0, 60.0);
+                let drew = artwork_key
+                    .filter(|k| !k.is_empty())
+                    .map(|k| r.draw_rounded_artwork(k, false, art_r, 10.0, 1.0))
+                    .unwrap_or(false);
+                if !drew {
+                    r.fill_rounded_rect(art_r, 10.0, Color::rgba(255, 255, 255, 0.08));
+                    r.draw_icon(SfIcon::MusicNote, art_r.inset(16.0, 16.0), Theme::TEXT_MUTED);
+                }
+
+                let tx = art_r.right() + 14.0;
+                let tw = (card.right() - tx - 14.0).max(60.0);
+                let title = if track.title.is_empty() {
+                    "AM Light"
+                } else {
+                    &track.title
+                };
+                let artist = if track.artist.is_empty() {
+                    "正在监听系统音频流"
+                } else {
+                    &track.artist
+                };
+                r.draw_text(
+                    title,
+                    RectF::new(tx, card.y + 14.0, tw, 20.0),
+                    14.2,
+                    700,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    artist,
+                    RectF::new(tx, card.y + 34.0, tw, 16.0),
+                    11.8,
+                    400,
+                    Color::rgba(200, 204, 220, 0.62),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+
+                let dur = track.duration_sec.max(0.0);
+                let pos = track.position_sec.clamp(0.0, dur.max(0.0));
+                let ts_str = format!("{} / {}", fmt_viz_mmss(pos), fmt_viz_mmss(dur));
+                r.draw_mono_text(
+                    &ts_str,
+                    RectF::new(card.right() - 78.0, card.bottom() - 23.0, 66.0, 14.0),
+                    10.0,
+                    500,
+                    Color::rgba(200, 204, 220, 0.68),
+                    TextAlign::Right,
+                    true,
+                );
+
+                let bar_w = (tw - 74.0).max(36.0);
+                let bar = RectF::new(tx, card.bottom() - 17.5, bar_w, 3.2);
+                r.fill_rounded_rect(bar, 1.6, Color::rgba(255, 255, 255, 0.10));
+                let frac = if dur > 0.5 {
+                    (pos / dur).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                if frac > 0.005 {
+                    r.fill_rounded_rect(
+                        RectF::new(bar.x, bar.y, (bar.w * frac).max(3.2), bar.h),
+                        1.6,
+                        Color::rgb(156, 198, 232),
+                    );
+                }
+            }
+            r.draw_text(
+                "立体发光堆芯 · 点击画面切换控制棒视图",
+                RectF::new(area.x + pad, bottom_safe_y - 22.0, 260.0, 18.0),
+                11.0,
+                500,
+                Color::rgba(210, 198, 240, 0.50),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else {
+            let total_lift: f32 =
+                self.rods.iter().map(|rd| rd.z).sum::<f32>() / (self.rods.len().max(1) as f32);
+            let cherenkov_intensity = if total_lift > 0.05 || self.inertia_bass > 0.01 {
+                (total_lift / 22.0 + self.inertia_bass * 0.35).clamp(0.05, 1.0)
+            } else {
+                0.05
+            };
+            let mwt = if snap.active_signal && total_lift > 0.05 {
+                3200.0 * (0.18 + cherenkov_intensity * 1.45)
+            } else {
+                0.0
+            };
+            r.draw_mono_text(
+                &format!("RBMK-1000 · UPPER BIOLOGICAL SHIELD   {mwt:5.0} MWt"),
+                RectF::new(area.x + pad, hud_sub_y + 2.0, 380.0, 20.0),
+                11.0,
+                600,
+                Color::rgba(120, 210, 255, 0.80),
+                TextAlign::Left,
+                true,
+            );
+            r.draw_text(
+                "控制棒视图 · 点击画面切换立体发光堆芯",
+                RectF::new(area.x + pad, bottom_safe_y - 22.0, 260.0, 18.0),
+                11.0,
+                500,
+                Color::rgba(120, 210, 255, 0.50),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
     }
 
     // ========================================================================
     // Style 5: Authentic Windows XP WMP 9/10 "Bars and Waves" (XP 波形)
     // ========================================================================
-    #[allow(clippy::too_many_arguments)]
     fn draw_wmp_bars_style(
         &mut self,
         r: &mut D2DRenderer,
-        body: RectF,
+        stage: RectF,
         snap: &LiveVisualizerSnapshot,
-        hovered_pt: (f32, f32),
-        mouse_down: bool,
-        reduce_transparency: bool,
     ) {
         self.hit_zones.push(VizHitZone {
-            rect: body,
+            rect: stage,
             action: VizHitAction::CycleWmpBarsPreset,
         });
 
-        r.fill_rounded_rect(body, 14.0, Color::rgb(0, 0, 0));
-        let stage = body.inset(1.5, 1.5);
+        r.fill_rect(stage, Color::rgb(0, 0, 0));
         let tw = (stage.w.round() as u32).clamp(320, 1280);
         let th = (stage.h.round() as u32).clamp(180, 720);
         let (cur_w, cur_h, _) = self.wmp_bars.surface_bgra();
@@ -6136,20 +7685,31 @@ impl VisualizerState {
                 .step(1.0 / 30.0, snap.active_signal, spec_l, spec_r, &snap.wave_l);
         }
         let (w, h, buf) = self.wmp_bars.surface_bgra();
-        r.draw_bgra_surface(SLOT_WMP_BARS, w, h, buf, stage, 13.0, false, 1.0);
-        r.stroke_rounded_rect(body, 14.0, Color::rgb(36, 52, 86), 1.2);
+        r.draw_bgra_surface(SLOT_WMP_BARS, w, h, buf, stage, 0.0, false, 1.0);
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wmp_bars_hud(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        hud_sub_y: f32,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) {
+        let pad = 22.0;
         r.draw_mono_text(
             "Windows Media Player · Bars and Waves",
-            RectF::new(body.x + 16.0, body.y + 13.0, 280.0, 18.0),
+            RectF::new(area.x + pad, hud_sub_y + 4.0, 280.0, 18.0),
             10.8,
             600,
-            Color::rgba(165, 205, 255, 0.65),
+            Color::rgba(165, 205, 255, 0.72),
             TextAlign::Left,
             true,
         );
 
-        let pill = RectF::new(body.right() - 164.0, body.y + 10.0, 150.0, 26.0);
+        let pill = RectF::new(area.right() - pad - 150.0, hud_sub_y, 150.0, 26.0);
         let hov = pill.contains(hovered_pt.0, hovered_pt.1);
         r.draw_liquid_glass_button(
             pill,
@@ -6181,38 +7741,41 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 4: Authentic Windows XP WMP 9/10 "Alchemy" (XP 炼金)
+    // Style 6: Authentic Windows XP WMP 9/10 "Alchemy" (XP 炼金)
     // ========================================================================
-    fn draw_wmp_alchemy_style(
+    fn draw_wmp_alchemy_style(&mut self, r: &mut D2DRenderer, stage: RectF) {
+        self.hit_zones.push(VizHitZone {
+            rect: stage,
+            action: VizHitAction::CycleWmpAlchemyPreset,
+        });
+
+        r.fill_rect(stage, Color::rgb(0, 0, 0));
+        let (w, h, buf) = self.wmp_alchemy.surface_bgra();
+        r.draw_bgra_surface(SLOT_WMP_ALCHEMY, w, h, buf, stage, 0.0, true, 1.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wmp_alchemy_hud(
         &mut self,
         r: &mut D2DRenderer,
-        body: RectF,
+        area: RectF,
+        hud_sub_y: f32,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
     ) {
-        self.hit_zones.push(VizHitZone {
-            rect: body,
-            action: VizHitAction::CycleWmpAlchemyPreset,
-        });
-
-        r.fill_rounded_rect(body, 14.0, Color::rgb(0, 0, 0));
-        let stage = body.inset(1.5, 1.5);
-        let (w, h, buf) = self.wmp_alchemy.surface_bgra();
-        r.draw_bgra_surface(SLOT_WMP_ALCHEMY, w, h, buf, stage, 13.0, true, 1.0);
-        r.stroke_rounded_rect(body, 14.0, Color::rgb(46, 38, 86), 1.2);
-
+        let pad = 22.0;
         r.draw_mono_text(
             "Windows Media Player · Alchemy",
-            RectF::new(body.x + 16.0, body.y + 13.0, 240.0, 18.0),
+            RectF::new(area.x + pad, hud_sub_y + 4.0, 240.0, 18.0),
             10.8,
             600,
-            Color::rgba(205, 195, 255, 0.65),
+            Color::rgba(205, 195, 255, 0.72),
             TextAlign::Left,
             true,
         );
 
-        let pill = RectF::new(body.right() - 132.0, body.y + 10.0, 118.0, 26.0);
+        let pill = RectF::new(area.right() - pad - 118.0, hud_sub_y, 118.0, 26.0);
         let hov = pill.contains(hovered_pt.0, hovered_pt.1);
         r.draw_liquid_glass_button(
             pill,
@@ -6801,19 +8364,14 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 6: Cloudy Living Backdrop (丝绸波纹 — D3D11 HLSL Silk / Pool / Latent)
+    // Style 8: Cloudy Living Backdrop (丝绸波纹 — Full-Bleed D3D11 HLSL Silk / Pool / Latent)
     // ========================================================================
-    #[allow(clippy::too_many_arguments)]
     fn draw_cloudy_backdrop_style(
         &mut self,
         r: &mut D2DRenderer,
         body: RectF,
-        _snap: &LiveVisualizerSnapshot,
-        track: &VizTrackMeta,
         artwork_key: Option<&str>,
         hovered_pt: (f32, f32),
-        mouse_down: bool,
-        reduce_transparency: bool,
     ) {
         self.hit_zones.push(VizHitZone {
             rect: body,
@@ -6867,12 +8425,11 @@ impl VisualizerState {
             leaves: self.pool_leaves,
         };
 
-        let drew_gpu = r.draw_cloudy_backdrop(body, 16.0, &params);
+        let drew_gpu = r.draw_cloudy_backdrop(body, 0.0, &params);
         if !drew_gpu {
-            // Graceful Direct2D gradient fallback when HLSL runtime compiler is unavailable
             r.fill_linear_gradient_rect(
                 body,
-                16.0,
+                0.0,
                 body.x,
                 body.y,
                 body.right(),
@@ -6889,10 +8446,23 @@ impl VisualizerState {
                 Color::rgba(0, 0, 0, 0.0),
             );
         }
-        r.stroke_rounded_rect(body, 16.0, Color::rgba(255, 255, 255, 0.12), 1.0);
+    }
 
-        // Top-right restrained Liquid Glass preset pill ("丝绸流光" / "夏日波纹" / "隐现像素")
-        let pill = RectF::new(body.right() - 122.0, body.y + 12.0, 108.0, 28.0);
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cloudy_backdrop_hud(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        track: &VizTrackMeta,
+        artwork_key: Option<&str>,
+        hud_sub_y: f32,
+        bottom_safe_y: f32,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_transparency: bool,
+    ) {
+        let pad = 22.0;
+        let pill = RectF::new(area.right() - pad - 108.0, hud_sub_y, 108.0, 28.0);
         let phov = pill.contains(hovered_pt.0, hovered_pt.1);
         r.draw_liquid_glass_button(
             pill,
@@ -6918,10 +8488,9 @@ impl VisualizerState {
             action: VizHitAction::CycleCloudyBackdropPreset,
         });
 
-        // Bottom-left subtle glass mini-card (cover + title + artist + 24-bar hairline spectrum)
-        let card_w = 276.0f32.min(body.w - 32.0);
+        let card_w = 276.0f32.min(area.w - pad * 2.0);
         if card_w >= 180.0 {
-            let card = RectF::new(body.x + 18.0, body.bottom() - 88.0, card_w, 70.0);
+            let card = RectF::new(area.x + pad, bottom_safe_y - 76.0, card_w, 70.0);
             r.fill_rounded_rect(card, 14.0, Color::rgba(14, 16, 24, 0.56));
             r.stroke_rounded_rect(card, 14.0, Color::rgba(255, 255, 255, 0.14), 1.0);
 
@@ -6968,7 +8537,6 @@ impl VisualizerState {
                 false,
             );
 
-            // 24-bar hairline spectrum inside mini-card
             let spec_r = RectF::new(tx, card.bottom() - 19.0, tw, 12.0);
             let slot = spec_r.w / 24.0;
             let bw = (slot * 0.55).max(1.5);
@@ -6986,544 +8554,6 @@ impl VisualizerState {
                 );
             }
         }
-    }
-
-    // ========================================================================
-    // Style 7: Folia Pendolo Precision Clockwork (时计星轨 — Inspired by folia-major)
-    // ========================================================================
-    fn draw_folia_pendolo_style(
-        &mut self,
-        r: &mut D2DRenderer,
-        body: RectF,
-        snap: &LiveVisualizerSnapshot,
-        track: &VizTrackMeta,
-        artwork_key: Option<&str>,
-    ) {
-        r.fill_linear_gradient_rect(
-            body,
-            16.0,
-            body.x,
-            body.y,
-            body.right(),
-            body.bottom(),
-            Color::rgb(9, 12, 20),
-            Color::rgb(19, 26, 44),
-        );
-        r.stroke_rounded_rect(body, 16.0, Theme::SEPARATOR, 1.0);
-        r.push_clip(body);
-
-        let accent = artwork_key
-            .filter(|k| !k.is_empty())
-            .and_then(|k| r.get_artwork_palette(k))
-            .map(|p| p[0])
-            .unwrap_or(Color::rgb(132, 184, 255));
-        let silver = Color::rgb(206, 222, 244);
-
-        let cx = body.center_x();
-        let cy = body.center_y();
-        let dial_r = (body.w.min(body.h) * 0.39).clamp(90.0, 238.0);
-
-        // Nocturnal celestial bloom behind the horology dial
-        r.fill_radial_glow(
-            cx,
-            cy,
-            dial_r * 1.9,
-            dial_r * 1.9,
-            accent.with_alpha(0.14 + self.inertia_bass * 0.12),
-            Color::rgba(9, 12, 20, 0.0),
-        );
-
-        // 64 subtle twinkling astronomical stars
-        for &(nx, ny, sz, ph) in &self.pendolo_stars {
-            let sx = body.x + nx * body.w;
-            let sy = body.y + ny * body.h;
-            let tw = if self.last_reduce_motion {
-                0.55
-            } else {
-                0.30 + 0.70 * (0.5 + 0.5 * (self.ambient_phase * 1.4 + ph).sin())
-            };
-            r.fill_circle(sx, sy, sz, Color::rgba(232, 240, 255, tw * 0.65));
-        }
-
-        // Expanding radial beat pulse wave
-        let wave_px = self.pendolo_wave_r * dial_r * 1.35;
-        if self.pendolo_wave_alpha > 0.01 {
-            r.stroke_circle(
-                cx,
-                cy,
-                wave_px,
-                silver.lerp(accent, 0.45).with_alpha(self.pendolo_wave_alpha * 0.45),
-                1.6,
-            );
-        }
-
-        // Outer 60-tick chronometer dial ring
-        let outer_r = dial_r * 1.08;
-        r.stroke_circle(cx, cy, outer_r, silver.with_alpha(0.22), 1.0);
-        r.stroke_circle(cx, cy, outer_r + 12.0, silver.with_alpha(0.10), 1.0);
-        let wave_hit = if self.pendolo_wave_alpha > 0.02 {
-            (1.0 - ((wave_px - outer_r).abs() / (dial_r * 0.18)).clamp(0.0, 1.0))
-                * self.pendolo_wave_alpha
-        } else {
-            0.0
-        };
-        for i in 0..60 {
-            let ang = -PI * 0.5 + (i as f32 / 60.0) * TAU;
-            let (sa, ca) = ang.sin_cos();
-            let is_cardinal = i % 15 == 0;
-            let is_major = i % 5 == 0;
-            let tick_len = if is_cardinal {
-                12.0
-            } else if is_major {
-                8.0
-            } else {
-                4.2
-            };
-            let base_a = if is_cardinal {
-                0.62
-            } else if is_major {
-                0.40
-            } else {
-                0.20
-            };
-            let col = silver
-                .lerp(Color::rgb(255, 255, 255), wave_hit * 0.7)
-                .with_alpha((base_a + wave_hit * 0.40).clamp(0.0, 1.0));
-            r.draw_line(
-                cx + (outer_r - tick_len) * ca,
-                cy + (outer_r - tick_len) * sa,
-                cx + outer_r * ca,
-                cy + outer_r * sa,
-                col,
-                if is_cardinal { 1.6 } else { 1.0 },
-            );
-        }
-
-        // Main 36-tooth astronomical gear
-        let main_r = dial_r * 0.88;
-        let main_ang = self.pendolo_main_angle;
-        draw_clockwork_gear(
-            r,
-            &mut self.scratch_pts_a,
-            cx,
-            cy,
-            main_r,
-            36,
-            main_ang,
-            6,
-            silver.with_alpha(0.46),
-            1.4,
-        );
-
-        // 5 mathematically meshed planetary / escapement gears around the main wheel
-        const PLANETS: [(f32, usize, f32, f32); 5] = [
-            (-1.05, 18, 0.30, 1.0),
-            (-0.18, 14, 0.24, -1.0),
-            (0.92, 22, 0.35, 1.0),
-            (2.22, 16, 0.26, -1.0),
-            (3.48, 12, 0.21, 1.0),
-        ];
-        for (idx, &(orbit_ang, teeth, r_frac, beat_dir)) in PLANETS.iter().enumerate() {
-            let pr = dial_r * r_frac;
-            let dist = main_r * 0.72;
-            let gx = cx + dist * orbit_ang.cos();
-            let gy = cy + dist * orbit_ang.sin();
-            let ratio = 36.0 / (teeth as f32);
-            let g_ang = -main_ang * ratio + self.pendolo_beat_angle * beat_dir * (0.45 + 0.1 * idx as f32);
-            let g_col = if idx % 2 == 0 {
-                silver.with_alpha(0.38)
-            } else {
-                silver.lerp(accent, 0.32).with_alpha(0.42)
-            };
-            draw_clockwork_gear(
-                r,
-                &mut self.scratch_pts_a,
-                gx,
-                gy,
-                pr,
-                teeth,
-                g_ang,
-                if teeth >= 18 { 5 } else { 4 },
-                g_col,
-                1.2,
-            );
-        }
-
-        // Delicate concentric frequency telemetry arcs (Bass / Mid / High)
-        let arc_specs = [
-            (dial_r * 0.56, self.inertia_bass, accent.with_alpha(0.76), 2.2),
-            (
-                dial_r * 0.62,
-                self.inertia_mid,
-                silver.lerp(accent, 0.35).with_alpha(0.62),
-                1.6,
-            ),
-            (dial_r * 0.68, self.inertia_high, silver.with_alpha(0.48), 1.2),
-        ];
-        for (idx, &(ar, energy, col, width)) in arc_specs.iter().enumerate() {
-            let sweep = (0.35 + energy * 1.65) * PI;
-            let start = main_ang * (1.2 - idx as f32 * 0.45) + (idx as f32) * 1.9;
-            self.scratch_pts_a.clear();
-            let steps = 40usize;
-            for s in 0..=steps {
-                let a = start + (s as f32 / steps as f32) * sweep;
-                self.scratch_pts_a.push((cx + ar * a.cos(), cy + ar * a.sin()));
-            }
-            r.draw_polyline(&self.scratch_pts_a, col, width, false);
-        }
-
-        // Center inner sun gear + circular cover art / brushed astrolabe core
-        let core_r = dial_r * 0.33;
-        draw_clockwork_gear(
-            r,
-            &mut self.scratch_pts_a,
-            cx,
-            cy,
-            core_r * 1.12,
-            16,
-            -main_ang * 1.5 + self.pendolo_beat_angle * 0.5,
-            0,
-            silver.with_alpha(0.55),
-            1.3,
-        );
-        let core_rect = RectF::new(cx - core_r, cy - core_r, core_r * 2.0, core_r * 2.0);
-        let drew_art = artwork_key
-            .filter(|k| !k.is_empty())
-            .map(|k| r.draw_rounded_artwork(k, true, core_rect, core_r, 0.92))
-            .unwrap_or(false);
-        if !drew_art {
-            r.fill_radial_glow(
-                cx,
-                cy,
-                core_r,
-                core_r,
-                Color::rgb(28, 38, 62),
-                Color::rgb(12, 16, 28),
-            );
-            r.stroke_circle(cx, cy, core_r * 0.65, silver.with_alpha(0.28), 1.0);
-            r.draw_line(
-                cx - core_r * 0.72,
-                cy,
-                cx + core_r * 0.72,
-                cy,
-                silver.with_alpha(0.20),
-                1.0,
-            );
-            r.draw_line(
-                cx,
-                cy - core_r * 0.72,
-                cx,
-                cy + core_r * 0.72,
-                silver.with_alpha(0.20),
-                1.0,
-            );
-            r.fill_circle(cx, cy, 4.0, silver.with_alpha(0.80));
-        }
-        r.stroke_circle(cx, cy, core_r, silver.with_alpha(0.68), 1.5);
-
-        // Restrained astronomical caption in bottom-right
-        let title_str = if track.title.is_empty() {
-            "PENDOLO · CHRONOMETER"
-        } else {
-            &track.title
-        };
-        r.draw_mono_text(
-            &format!("{:.0} BPM", snap.estimated_bpm.round()),
-            RectF::new(body.right() - 120.0, body.bottom() - 42.0, 102.0, 16.0),
-            11.2,
-            600,
-            silver.with_alpha(0.75),
-            TextAlign::Right,
-            true,
-        );
-        r.draw_text(
-            title_str,
-            RectF::new(body.right() - 260.0, body.bottom() - 24.0, 242.0, 16.0),
-            10.8,
-            400,
-            silver.with_alpha(0.45),
-            TextAlign::Right,
-            true,
-            false,
-        );
-
-        r.pop_clip();
-    }
-
-    // ========================================================================
-    // Style 8: Folia Lumiere Stage + 3D Diorama Dot Polyhedra (绘光舞台)
-    // ========================================================================
-    fn draw_folia_lumiere_style(
-        &mut self,
-        r: &mut D2DRenderer,
-        body: RectF,
-        _snap: &LiveVisualizerSnapshot,
-        artwork_key: Option<&str>,
-    ) {
-        r.fill_rounded_rect(body, 16.0, Color::rgb(7, 9, 16));
-        r.stroke_rounded_rect(body, 16.0, Theme::SEPARATOR, 1.0);
-        r.push_clip(body);
-
-        let horizon_y = body.y + body.h * 0.73;
-        // Subtle mirror reflection gradient across the lower stage plane
-        r.fill_linear_gradient_rect(
-            RectF::new(body.x, horizon_y, body.w, body.bottom() - horizon_y),
-            0.0,
-            body.x,
-            horizon_y,
-            body.x,
-            body.bottom(),
-            Color::rgb(16, 22, 38),
-            Color::rgb(6, 8, 14),
-        );
-        r.draw_line(
-            body.x,
-            horizon_y,
-            body.right(),
-            horizon_y,
-            Color::rgba(190, 215, 255, 0.14),
-            1.0,
-        );
-
-        // Harmonized 5-beam stage palette derived from cover art or curated theatrical hues
-        let beam_colors: [Color; 5] = if let Some(pal) = artwork_key
-            .filter(|k| !k.is_empty())
-            .and_then(|k| r.get_artwork_palette(k))
-        {
-            [
-                pal[0].lerp(Color::rgb(255, 255, 255), 0.18),
-                pal[1].lerp(Color::rgb(255, 255, 255), 0.15),
-                pal[2].lerp(Color::rgb(210, 235, 255), 0.25),
-                pal[3].lerp(Color::rgb(255, 255, 255), 0.20),
-                pal[0].lerp(pal[2], 0.55),
-            ]
-        } else {
-            [
-                Color::rgb(98, 206, 255),  // Sub: Ice Cyan
-                Color::rgb(172, 132, 255), // Low-Mid: Violet
-                Color::rgb(255, 118, 178), // Mid: Rose Magenta
-                Color::rgb(255, 198, 112), // Upper-Mid: Warm Amber
-                Color::rgb(122, 235, 212), // Treble: Mint Aqua
-            ]
-        };
-
-        // 5 audio frequency zone energies from inertia_spec_64
-        const ZONE_RANGES: [(usize, usize); 5] = [(0, 6), (6, 16), (16, 30), (30, 46), (46, 64)];
-        let mut zone_e = [0.0f32; 5];
-        for (zi, &(lo, hi)) in ZONE_RANGES.iter().enumerate() {
-            let sum: f32 = self.inertia_spec_64[lo..hi].iter().sum();
-            let avg = sum / ((hi - lo) as f32);
-            zone_e[zi] = avg
-                .max(self.eval_ambient_ripple((zi as f32) / 4.0) * 1.4)
-                .clamp(0.0, 1.0);
-        }
-
-        // 1. Five sweeping volumetric stage light cones anchored at top truss
-        let mut beam_floor_x = [0.0f32; 5];
-        for k in 0..5usize {
-            let kf = k as f32;
-            let anchor_x = body.x + body.w * (0.12 + kf * 0.19);
-            let anchor_y = body.y - 4.0;
-            let energy = zone_e[k];
-            let sway = if self.last_reduce_motion {
-                0.0
-            } else {
-                (self.ambient_phase * (0.58 + kf * 0.11) + kf * 1.35).sin() * body.w * 0.13
-            };
-            let target_x = (anchor_x + sway).clamp(body.x + 24.0, body.right() - 24.0);
-            beam_floor_x[k] = target_x;
-            let spread_outer = (body.w * (0.068 + 0.055 * energy)).clamp(36.0, 145.0);
-            let spread_inner = spread_outer * 0.44;
-            let col = beam_colors[k];
-
-            let outer_quad = [
-                (anchor_x - 8.0, anchor_y),
-                (anchor_x + 8.0, anchor_y),
-                (target_x + spread_outer, horizon_y + body.h * 0.10),
-                (target_x - spread_outer, horizon_y + body.h * 0.10),
-            ];
-            r.fill_polygon(&outer_quad, col.with_alpha(0.05 + 0.09 * energy));
-
-            let inner_quad = [
-                (anchor_x - 3.5, anchor_y),
-                (anchor_x + 3.5, anchor_y),
-                (target_x + spread_inner, horizon_y + body.h * 0.06),
-                (target_x - spread_inner, horizon_y + body.h * 0.06),
-            ];
-            r.fill_polygon(&inner_quad, col.with_alpha(0.07 + 0.13 * energy));
-
-            // Glowing top truss lamp & mirror-plane light pool
-            r.fill_radial_glow(
-                anchor_x,
-                body.y + 4.0,
-                22.0 + 18.0 * energy,
-                14.0 + 10.0 * energy,
-                col.lerp(Color::rgb(255, 255, 255), 0.55)
-                    .with_alpha(0.32 + 0.40 * energy),
-                Color::rgba(0, 0, 0, 0.0),
-            );
-            r.fill_radial_glow(
-                target_x,
-                horizon_y + 8.0,
-                spread_outer * 0.95,
-                18.0 + 12.0 * energy,
-                col.with_alpha(0.14 + 0.18 * energy),
-                Color::rgba(0, 0, 0, 0.0),
-            );
-        }
-
-        // 2. Water-mirror concentric elliptical beat ripples on lower stage plane
-        for &(nx, ny, rad_norm, alpha) in &self.lumiere_ripples {
-            let rx = rad_norm * body.w * 0.45;
-            let ry = rx * 0.24;
-            let rcx = body.x + nx * body.w;
-            let rcy = body.y + ny * body.h;
-            for ring in 0..2 {
-                let scale = 1.0 - (ring as f32) * 0.34;
-                let rr_x = rx * scale;
-                let rr_y = ry * scale;
-                if rr_x < 4.0 {
-                    continue;
-                }
-                self.scratch_pts_a.clear();
-                for s in 0..32 {
-                    let a = (s as f32 / 32.0) * TAU;
-                    self.scratch_pts_a.push((rcx + rr_x * a.cos(), rcy + rr_y * a.sin()));
-                }
-                r.draw_polyline(
-                    &self.scratch_pts_a,
-                    Color::rgba(220, 236, 255, (alpha * (0.42 - ring as f32 * 0.14)).max(0.0)),
-                    1.2,
-                    true,
-                );
-            }
-        }
-
-        // 3. Ten rotating 3D-projected dot-grid / wireframe polyhedra (folia_diorama aesthetic)
-        const CUBE_VERTS: [[f32; 3]; 8] = [
-            [-1.0, -1.0, -1.0],
-            [1.0, -1.0, -1.0],
-            [1.0, 1.0, -1.0],
-            [-1.0, 1.0, -1.0],
-            [-1.0, -1.0, 1.0],
-            [1.0, -1.0, 1.0],
-            [1.0, 1.0, 1.0],
-            [-1.0, 1.0, 1.0],
-        ];
-        const CUBE_EDGES: [(usize, usize); 12] = [
-            (0, 1),
-            (1, 2),
-            (2, 3),
-            (3, 0),
-            (4, 5),
-            (5, 6),
-            (6, 7),
-            (7, 4),
-            (0, 4),
-            (1, 5),
-            (2, 6),
-            (3, 7),
-        ];
-        // Visible-face 4x4 dot lattice templates (2 orthogonal faces for crisp diorama stipple density)
-        const DOT_FACES: [([f32; 3], [f32; 3], [f32; 3]); 3] = [
-            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        ];
-
-        for cube in &self.lumiere_cubes {
-            let energy = zone_e[cube.zone];
-            let bob = if self.last_reduce_motion {
-                0.0
-            } else {
-                (self.ambient_phase * 0.8 + cube.bob_phase).sin() * 8.0 * cube.depth
-            };
-            let ccx = body.x + cube.nx * body.w;
-            let ccy = body.y + cube.ny * body.h + bob;
-            let scale = cube.size * (0.88 + 0.24 * energy) * (body.h / 540.0).clamp(0.65, 1.45);
-
-            let (sx, cx_r) = cube.rx.sin_cos();
-            let (sy, cy_r) = cube.ry.sin_cos();
-            let (sz, cz_r) = cube.rz.sin_cos();
-
-            let project = |p: [f32; 3]| -> (f32, f32, f32) {
-                // Rotate X -> Y -> Z
-                let y1 = p[1] * cx_r - p[2] * sx;
-                let z1 = p[1] * sx + p[2] * cx_r;
-                let x2 = p[0] * cy_r + z1 * sy;
-                let z2 = -p[0] * sy + z1 * cy_r;
-                let x3 = x2 * cz_r - y1 * sz;
-                let y3 = x2 * sz + y1 * cz_r;
-                let persp = 3.2 / (3.8 - z2 * 0.55);
-                (ccx + x3 * scale * persp, ccy + y3 * scale * persp, z2)
-            };
-
-            let mut proj_v = [(0.0f32, 0.0f32, 0.0f32); 8];
-            let mut front_idx = 0usize;
-            for (vi, &v) in CUBE_VERTS.iter().enumerate() {
-                proj_v[vi] = project(v);
-                if proj_v[vi].2 > proj_v[front_idx].2 {
-                    front_idx = vi;
-                }
-            }
-
-            // Luminous diorama aura hugging the frontmost corner (signature folia_diorama bloom!)
-            let (fx, fy, _) = proj_v[front_idx];
-            let cube_tint = beam_colors[cube.zone].lerp(Color::rgb(235, 244, 255), 0.72);
-            r.fill_radial_glow(
-                fx,
-                fy,
-                scale * 0.95,
-                scale * 0.95,
-                cube_tint.with_alpha((0.28 + 0.28 * energy) * cube.depth),
-                Color::rgba(0, 0, 0, 0.0),
-            );
-
-            // Delicate wireframe edges
-            let edge_col = cube_tint.with_alpha((0.14 + 0.14 * energy) * cube.depth);
-            for &(a, b) in &CUBE_EDGES {
-                r.draw_line(proj_v[a].0, proj_v[a].1, proj_v[b].0, proj_v[b].1, edge_col, 0.9);
-            }
-
-            // Crisp 4x4 stippled dot grids across 3 principal cube faces
-            let dot_r = (0.85 + 0.55 * cube.depth).clamp(0.8, 1.5);
-            for &(nrm, u_ax, v_ax) in &DOT_FACES {
-                for iu in 0..4 {
-                    let fu = -0.82 + (iu as f32) * (1.64 / 3.0);
-                    for iv in 0..4 {
-                        let fv = -0.82 + (iv as f32) * (1.64 / 3.0);
-                        let pt = [
-                            nrm[0] + u_ax[0] * fu + v_ax[0] * fv,
-                            nrm[1] + u_ax[1] * fu + v_ax[1] * fv,
-                            nrm[2] + u_ax[2] * fu + v_ax[2] * fv,
-                        ];
-                        let (px, py, pz) = project(pt);
-                        let depth_a = ((pz + 1.5) / 3.0).clamp(0.22, 1.0);
-                        r.fill_circle(
-                            px,
-                            py,
-                            dot_r,
-                            Color::rgba(235, 244, 255, (depth_a * (0.45 + 0.40 * energy) * cube.depth).min(0.92)),
-                        );
-                    }
-                }
-            }
-        }
-
-        // 4. 48 glowing dust motes catching the volumetric light cones
-        for mote in &self.lumiere_motes {
-            let mx = body.x + mote.nx * body.w;
-            let my = body.y + mote.ny * body.h;
-            let mut beam_boost = 0.0f32;
-            for (k, &fx) in beam_floor_x.iter().enumerate() {
-                let d = ((mx - fx).abs() / (body.w * 0.12)).clamp(0.0, 1.0);
-                beam_boost = beam_boost.max((1.0 - d) * (0.4 + 0.6 * zone_e[k]));
-            }
-            let alpha = (0.14 + beam_boost * 0.65).clamp(0.10, 0.82);
-            r.fill_circle(mx, my, mote.size, Color::rgba(236, 244, 255, alpha));
-        }
-
-        r.pop_clip();
     }
 }
 
@@ -7635,15 +8665,25 @@ mod tests {
             serde_json::from_str::<VizStyle>("\"AudioLink\"").expect("AudioLink"),
             VizStyle::AudioLink
         );
+        assert_eq!(
+            serde_json::from_str::<VizStyle>("\"FoliaPendolo\"").expect("legacy FoliaPendolo"),
+            VizStyle::AudioLink
+        );
+        assert_eq!(
+            serde_json::from_str::<VizStyle>("\"FoliaLumiere\"").expect("legacy FoliaLumiere"),
+            VizStyle::AudioLink
+        );
         // Any unknown future or corrupt style name falls back gracefully without failing settings load
         assert_eq!(
             serde_json::from_str::<VizStyle>("\"NonExistentFutureStyle\"").expect("unknown fallback"),
             VizStyle::AudioInspector
         );
 
-        // All 11 canonical variants round-trip cleanly and have distinct labels
-        assert_eq!(VizStyle::ALL.len(), 11);
+        // All 9 canonical variants round-trip cleanly and have distinct labels
+        assert_eq!(VizStyle::ALL.len(), 9);
         let mut seen_labels = std::collections::HashSet::new();
+        let mut instrument_count = 0usize;
+        let mut immersive_count = 0usize;
         for &st in &VizStyle::ALL {
             let json = serde_json::to_string(&st).expect("serialize VizStyle");
             let parsed: VizStyle = serde_json::from_str(&json).expect("deserialize VizStyle");
@@ -7654,7 +8694,282 @@ mod tests {
                 "duplicate VizStyle label: {}",
                 st.label()
             );
+            if st.is_instrument() {
+                instrument_count += 1;
+            } else {
+                immersive_count += 1;
+            }
         }
+        assert_eq!(instrument_count, 3);
+        assert_eq!(immersive_count, 6);
+        assert!(VizStyle::AudioInspector.is_instrument());
+        assert!(VizStyle::SoundfieldLab.is_instrument());
+        assert!(VizStyle::CloudyAnalysis.is_instrument());
+        assert!(!VizStyle::OsuCircle.is_instrument());
+        assert!(!VizStyle::AudioLink.is_instrument());
+        assert!(!VizStyle::ChernobylRods.is_instrument());
+        assert!(!VizStyle::WmpBarsWaves.is_instrument());
+        assert!(!VizStyle::WmpAlchemy.is_instrument());
+        assert!(!VizStyle::CloudyBackdrop.is_instrument());
+    }
+
+    #[test]
+    fn soundstage_non_additive_bright_pinpoint_and_20pct_reduction() {
+        // 1. SoundstagePhosphorSurface: 1 dot vs 50 identical overlapping dots yield identical luminance <= 1.01
+        let mut one_semi = SoundstagePhosphorSurface::new();
+        one_semi.splat_points(&[[0.72, 0.24, 1.0]], 1.4, true);
+        let e1 = one_semi.max_energy;
+
+        let mut fifty_semi = SoundstagePhosphorSurface::new();
+        fifty_semi.splat_points(&vec![[0.72, 0.24, 1.0]; 50], 1.4, true);
+        let e50 = fifty_semi.max_energy;
+
+        assert!(
+            e1 >= 0.70 && e1 <= 1.01,
+            "single isolated pinpoint dot must render bright and bounded: e1={e1}"
+        );
+        assert!(
+            e50 <= 1.01 && (e50 - e1).abs() < 1e-4,
+            "50 overlapping identical dots must NOT stack brightness above 1 dot: e1={e1}, e50={e50}"
+        );
+        assert_eq!(
+            fifty_semi.band_inject_counts[1], 40,
+            "20% fewer points must be injected (50 -> 40), got {}",
+            fifty_semi.band_inject_counts[1]
+        );
+
+        // Balanced 20% thinning across all 5 bands (zero band starvation)
+        let mut five_band = SoundstagePhosphorSurface::new();
+        let interleaved: Vec<[f32; 3]> = (0..100)
+            .map(|i| [0.55, 0.35, (i % 5) as f32])
+            .collect();
+        five_band.splat_points(&interleaved, 1.4, true);
+        assert_eq!(
+            five_band.band_inject_counts,
+            [16, 16, 16, 16, 16],
+            "each of the 5 bands must receive uniform 20% reduction (20 -> 16)"
+        );
+
+        // 2. LissajousPhosphorSurface: identical non-additive peak-hold guarantee
+        let mut one_liss = LissajousPhosphorSurface::new();
+        one_liss.splat_points(&[[-0.68, -0.32, 3.0]], 1.4, true);
+        let le1 = one_liss.max_energy;
+
+        let mut fifty_liss = LissajousPhosphorSurface::new();
+        fifty_liss.splat_points(&vec![[-0.68, -0.32, 3.0]; 50], 1.4, true);
+        let le50 = fifty_liss.max_energy;
+
+        assert!(
+            le1 >= 0.70 && le1 <= 1.01,
+            "single Lissajous pinpoint dot must render bright and bounded: le1={le1}"
+        );
+        assert!(
+            le50 <= 1.01 && (le50 - le1).abs() < 1e-4,
+            "50 overlapping Lissajous dots must NOT stack brightness: le1={le1}, le50={le50}"
+        );
+
+        // 3. AudioInspector updates the Frequency Rose stereo centroid pan needle
+        let mut viz = VisualizerState::default();
+        viz.style = VizStyle::AudioInspector;
+        let mut right_panned = LiveVisualizerSnapshot {
+            active_signal: true,
+            audio_seq: 1,
+            ..LiveVisualizerSnapshot::default()
+        };
+        right_panned.spectrum_l_64.fill(0.15);
+        right_panned.spectrum_r_64.fill(0.85);
+        for f in 1..=25 {
+            right_panned.audio_seq = f;
+            viz.step_active(&right_panned, 1.0 / 60.0, false);
+        }
+        assert!(
+            viz.soundstage_centroid_pan() > 0.45,
+            "AudioInspector must drive white centroid needle right on right-panned spectrum: {}",
+            viz.soundstage_centroid_pan()
+        );
+    }
+
+    #[test]
+    fn osu_circle_bounce_locked_strictly_to_bpm_not_bass() {
+        let mut viz_low_bass = VisualizerState::default();
+        let mut viz_high_bass = VisualizerState::default();
+        viz_low_bass.style = VizStyle::OsuCircle;
+        viz_high_bass.style = VizStyle::OsuCircle;
+
+        let dt = 1.0 / 60.0;
+        let bpm = 128.0f32;
+        let phase_step = (bpm / 60.0) * dt;
+        let mut phase = 0.0f32;
+        let mut min_r = f32::INFINITY;
+        let mut max_r = 0.0f32;
+
+        // Verse: compare bass_energy=0.05 (beat_triggered=false) vs bass_energy=0.95 (beat_triggered=true)
+        for frame in 0..90 {
+            let mut snap_lo = LiveVisualizerSnapshot {
+                active_signal: true,
+                audio_seq: (frame + 1) as u64,
+                bass_energy: 0.05,
+                mid_energy: 0.10,
+                high_energy: 0.08,
+                beat_pulse: 0.05,
+                beat_phase: phase,
+                beat_triggered: false,
+                estimated_bpm: bpm,
+                chorus_active: false,
+                chorus_intensity: 0.0,
+                ..LiveVisualizerSnapshot::default()
+            };
+            snap_lo.radial_120.fill(0.2);
+
+            let mut snap_hi = LiveVisualizerSnapshot {
+                active_signal: true,
+                audio_seq: (frame + 1) as u64,
+                bass_energy: 0.95,
+                mid_energy: 0.85,
+                high_energy: 0.80,
+                beat_pulse: 0.98,
+                beat_phase: phase,
+                beat_triggered: true,
+                estimated_bpm: bpm,
+                chorus_active: false,
+                chorus_intensity: 0.0,
+                ..LiveVisualizerSnapshot::default()
+            };
+            snap_hi.radial_120.fill(0.95);
+
+            viz_low_bass.step_active(&snap_lo, dt, false);
+            viz_high_bass.step_active(&snap_hi, dt, false);
+
+            let r_lo = viz_low_bass.osu_disc_radius_norm();
+            let r_hi = viz_high_bass.osu_disc_radius_norm();
+            assert!(
+                (r_lo - r_hi).abs() < 1e-6,
+                "frame {frame}: disc radius must be strictly locked to BPM, NOT bass: lo={r_lo}, hi={r_hi}"
+            );
+            min_r = min_r.min(r_lo);
+            max_r = max_r.max(r_lo);
+            phase = (phase + phase_step).rem_euclid(1.0);
+        }
+
+        assert!(
+            min_r > 0.28 && max_r > 0.318 && (max_r - min_r) > 0.012,
+            "enlarged 0.315 disc must visibly bounce across BPM cycle: min={min_r}, max={max_r}"
+        );
+        let verse_kiai = viz_low_bass.osu_kiai_blend();
+        let verse_vis = viz_low_bass.osu_vis_alpha;
+        let verse_vel = viz_low_bass.osu_tri_vel;
+
+        // Chorus / Kiai transition must boost kiai_blend, sunburst alpha, and TrianglesV2 velocity
+        for frame in 0..60 {
+            let snap_kiai = LiveVisualizerSnapshot {
+                active_signal: true,
+                audio_seq: (100 + frame) as u64,
+                bass_energy: 0.40,
+                beat_phase: phase,
+                estimated_bpm: bpm,
+                chorus_active: true,
+                chorus_intensity: 0.90,
+                ..LiveVisualizerSnapshot::default()
+            };
+            viz_low_bass.step_active(&snap_kiai, dt, false);
+            phase = (phase + phase_step).rem_euclid(1.0);
+        }
+        assert!(
+            viz_low_bass.osu_kiai_blend() > 0.78 && viz_low_bass.osu_kiai_blend() > verse_kiai + 0.70,
+            "Chorus must lift kiai_blend smoothly: verse={verse_kiai}, chorus={}",
+            viz_low_bass.osu_kiai_blend()
+        );
+        assert!(
+            viz_low_bass.osu_vis_alpha > verse_vis + 0.20,
+            "Chorus must boost sunburst vis_alpha: verse={verse_vis}, chorus={}",
+            viz_low_bass.osu_vis_alpha
+        );
+        assert!(
+            viz_low_bass.osu_tri_vel > verse_vel + 0.80,
+            "Chorus must accelerate rising TrianglesV2 velocity: verse={verse_vel}, chorus={}",
+            viz_low_bass.osu_tri_vel
+        );
+    }
+
+    #[test]
+    fn audiolink_stage_lights_and_clockwork_gears_respond_to_flux() {
+        let dt = 1.0 / 60.0;
+
+        // 1. StageLights emits pyro spark fountain bursts on sharp Bass/Treble derivative spikes
+        let mut viz_stage = VisualizerState::default();
+        viz_stage.style = VizStyle::AudioLink;
+        viz_stage.set_audiolink_demo(AudioLinkDemo::StageLights);
+
+        let mut calm = LiveVisualizerSnapshot {
+            active_signal: true,
+            estimated_bpm: 120.0,
+            ..LiveVisualizerSnapshot::default()
+        };
+        calm.spectrum_64.fill(0.05);
+        calm.spectrum_l_64.fill(0.05);
+        calm.spectrum_r_64.fill(0.05);
+        for f in 0..40 {
+            calm.audio_seq = f + 1;
+            viz_stage.step_active(&calm, dt, false);
+        }
+        let (_, emitted_before) = viz_stage.audiolink_stage_spark_stats();
+
+        // Sharp transient bass + treble derivative spike
+        let mut spike = calm.clone();
+        for i in 0..17 {
+            spike.spectrum_64[i] = 0.96;
+            spike.spectrum_l_64[i] = 0.96;
+            spike.spectrum_r_64[i] = 0.96;
+        }
+        for i in 48..64 {
+            spike.spectrum_64[i] = 0.94;
+            spike.spectrum_l_64[i] = 0.94;
+            spike.spectrum_r_64[i] = 0.94;
+        }
+        for f in 0..8 {
+            spike.audio_seq = 50 + f;
+            viz_stage.step_active(&spike, dt, false);
+        }
+        let (active_after, emitted_after) = viz_stage.audiolink_stage_spark_stats();
+        assert!(
+            active_after >= 10 && emitted_after > emitted_before,
+            "StageLights must erupt spark jets on derivative spikes: active={active_after}, emitted_before={emitted_before}, emitted_after={emitted_after}"
+        );
+
+        // 2. ClockworkOrbit accelerates gears and emerges outer planetary/micro gears on derivative flux
+        let mut viz_clock = VisualizerState::default();
+        viz_clock.style = VizStyle::AudioLink;
+        viz_clock.set_audiolink_demo(AudioLinkDemo::ClockworkOrbit);
+
+        // Settle on steady calm DC audio past the outer-gear hold window (~4.3s) so outer gears disengage
+        for f in 0..260 {
+            calm.audio_seq = f + 1;
+            viz_clock.step_active(&calm, dt, false);
+        }
+        let (omega_calm, vis_calm) = viz_clock.audiolink_clockwork_stats();
+        assert!(
+            vis_calm < 0.30,
+            "steady DC audio must let outer gears gracefully retract after hold_timer expires: vis_calm={vis_calm}"
+        );
+
+        // Alternating multi-band transient pulses drive derivative flux across all 4 bands
+        let mut full_burst = calm.clone();
+        full_burst.spectrum_64.fill(0.95);
+        full_burst.spectrum_l_64.fill(0.95);
+        full_burst.spectrum_r_64.fill(0.95);
+        for f in 0..45 {
+            let cur = if (f % 6) < 3 { &full_burst } else { &calm };
+            viz_clock.step_active(cur, dt, false);
+        }
+        let (omega_burst, vis_burst) = viz_clock.audiolink_clockwork_stats();
+        assert!(
+            omega_burst > omega_calm + 0.50,
+            "ClockworkOrbit gears must visibly accelerate on derivative flux: calm={omega_calm}, burst={omega_burst}"
+        );
+        assert!(
+            vis_burst > vis_calm + 0.35,
+            "ClockworkOrbit outer gears must emerge into mesh on derivative flux: calm={vis_calm}, burst={vis_burst}"
+        );
     }
 
     #[test]
@@ -7820,18 +9135,22 @@ mod tests {
         }
         assert_eq!(viz.soundfield_lissajous_stats().0, 0.0);
 
-        // Verify AudioLink demo cycling action
+        // Verify AudioLink 9-demo cycling & direct selection actions
         assert_eq!(viz.audiolink_demo(), AudioLinkDemo::PulseTunnel);
-        assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
-        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::ChronoTerrain);
-        assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
-        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::ColorChordMatrix);
+        for &expected in &AudioLinkDemo::ALL[1..] {
+            assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
+            assert_eq!(viz.audiolink_demo(), expected);
+        }
         assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
         assert_eq!(viz.audiolink_demo(), AudioLinkDemo::PulseTunnel);
+        assert!(viz.apply_local_action(&VizHitAction::SelectAudioLinkDemo(
+            AudioLinkDemo::ClockworkOrbit
+        )));
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::ClockworkOrbit);
     }
 
     #[test]
-    fn all_eleven_styles_render_offscreen_zero_d2d_errors() {
+    fn all_nine_styles_and_nine_audiolink_demos_render_offscreen_zero_d2d_errors() {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -7854,7 +9173,7 @@ mod tests {
         let hwnd = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let cls = w!("AMLightAllElevenVizOffscreenTestHost");
+            let cls = w!("AMLightAllNineVizOffscreenTestHost");
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(offscreen_wnd_proc),
@@ -7866,7 +9185,7 @@ mod tests {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
                 cls,
-                PCWSTR(w!("AM Light All Eleven Viz Offscreen Test").as_ptr()),
+                PCWSTR(w!("AM Light All Nine Viz Offscreen Test").as_ptr()),
                 WS_POPUP,
                 0,
                 0,
@@ -7914,6 +9233,8 @@ mod tests {
             beat_phase: 0.12,
             beat_triggered: true,
             estimated_bpm: 126.0,
+            chorus_active: true,
+            chorus_intensity: 0.85,
             cutoff_hz: 22_050.0,
             analyzed_frames: 32,
             confidence_pct: 96,
@@ -7946,7 +9267,8 @@ mod tests {
             .map(|i| [snap.wave_l[i], snap.wave_r[i], (i % 5) as f32])
             .collect();
 
-        // Render every single one of the 11 styles (wide >= 1040px single-row layout)
+        // Render all 9 styles with wide single-row switcher & immersive full-window mode (HUD visible)
+        viz.set_immersive_viewport(area, 1.0);
         for &st in &VizStyle::ALL {
             viz.style = st;
             snap.audio_seq += 1;
@@ -7978,7 +9300,7 @@ mod tests {
                 .iter()
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
                 .count();
-            assert_eq!(style_pills, 11, "wide switcher must expose all 11 style pills for {st:?}");
+            assert_eq!(style_pills, 9, "wide switcher must expose all 9 style pills for {st:?}");
             assert_eq!(
                 renderer.total_d2d_end_draw_errors(),
                 0,
@@ -7986,7 +9308,82 @@ mod tests {
             );
         }
 
-        // Cycle all sub-presets: SoundfieldLab multicolor, AudioLink 3 demos, Reactor RBMK, WMP Bars, WMP Alchemy, Cloudy Backdrop
+        // Verify pure borderless immersive rendering with HUD faded out (hud_opacity = 0.0)
+        viz.set_immersive_viewport(area, 0.0);
+        for &st in &VizStyle::ALL {
+            if st.is_instrument() {
+                continue;
+            }
+            viz.style = st;
+            renderer.begin_draw(Color::rgb(12, 12, 16));
+            viz.draw(
+                &mut renderer,
+                area,
+                &snap,
+                &track,
+                None,
+                None,
+                &prefs,
+                &devices,
+                None,
+                60.0,
+                true,
+                "VSync",
+                false,
+                (640.0, 360.0),
+                false,
+                false,
+            );
+            renderer.end_draw_and_present(false);
+            let style_pills = viz
+                .hit_zones
+                .iter()
+                .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
+                .count();
+            assert_eq!(
+                style_pills, 0,
+                "immersive style {st:?} with hud_opacity=0.0 must hide HUD pills"
+            );
+        }
+        viz.set_immersive_viewport(area, 1.0);
+
+        // Render all 9 AudioLink demos (7 GPU HLSL shaders + StageLights + ClockworkOrbit) and verify 9 demo pills
+        viz.style = VizStyle::AudioLink;
+        for &demo in &AudioLinkDemo::ALL {
+            viz.set_audiolink_demo(demo);
+            viz.step_active(&snap, 1.0 / 60.0, false);
+            renderer.begin_draw(Color::rgb(12, 12, 16));
+            viz.draw(
+                &mut renderer,
+                area,
+                &snap,
+                &track,
+                None,
+                None,
+                &prefs,
+                &devices,
+                None,
+                60.0,
+                true,
+                "VSync",
+                false,
+                (640.0, 360.0),
+                false,
+                false,
+            );
+            renderer.end_draw_and_present(false);
+            let demo_pills = viz
+                .hit_zones
+                .iter()
+                .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
+                .count();
+            assert_eq!(
+                demo_pills, 9,
+                "AudioLink demo {demo:?} must expose all 9 demo selector pills"
+            );
+        }
+
+        // Cycle remaining sub-presets: SoundfieldLab multicolor, Reactor RBMK, WMP Bars, WMP Alchemy, Cloudy Backdrop
         viz.style = VizStyle::SoundfieldLab;
         viz.apply_local_action(&VizHitAction::ToggleSoundstageColorMode);
         snap.audio_seq += 1;
@@ -7994,15 +9391,6 @@ mod tests {
         renderer.begin_draw(Color::rgb(12, 12, 16));
         viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
         renderer.end_draw_and_present(false);
-
-        viz.style = VizStyle::AudioLink;
-        for _ in 0..AudioLinkDemo::ALL.len() {
-            viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo);
-            viz.step_active(&snap, 1.0 / 60.0, false);
-            renderer.begin_draw(Color::rgb(12, 12, 16));
-            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (640.0, 360.0), false, false);
-            renderer.end_draw_and_present(false);
-        }
 
         viz.style = VizStyle::ChernobylRods;
         viz.apply_local_action(&VizHitAction::ToggleReactorSubStyle);
@@ -8038,8 +9426,10 @@ mod tests {
             renderer.end_draw_and_present(false);
         }
 
-        // Verify narrow (< 1040px) balanced 6+5 2-row responsive switcher layout exposes all 11 style pills
-        let narrow_area = RectF::new(0.0, 0.0, 860.0, 560.0);
+        // Verify narrow (< 860px) balanced 5+4 2-row responsive switcher layout exposes all 9 style pills
+        let narrow_area = RectF::new(0.0, 0.0, 720.0, 560.0);
+        viz.set_immersive_viewport(narrow_area, 0.65);
+        viz.style = VizStyle::AudioLink;
         renderer.begin_draw(Color::rgb(12, 12, 16));
         viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
         renderer.end_draw_and_present(false);
@@ -8048,12 +9438,18 @@ mod tests {
             .iter()
             .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
             .count();
-        assert_eq!(style_pills, 11, "narrow 2-row switcher must expose all 11 style pills");
+        let demo_pills = viz
+            .hit_zones
+            .iter()
+            .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
+            .count();
+        assert_eq!(style_pills, 9, "narrow 2-row switcher must expose all 9 style pills");
+        assert_eq!(demo_pills, 9, "narrow 2-row AudioLink strip must expose all 9 demo pills");
 
         assert_eq!(
             renderer.total_d2d_end_draw_errors(),
             0,
-            "all 11 styles and sub-presets must produce 0 D2D EndDraw errors"
+            "all 9 styles, 9 AudioLink demos, and immersive HUD layers must produce 0 D2D EndDraw errors"
         );
 
         drop(renderer);

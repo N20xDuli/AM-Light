@@ -2619,6 +2619,7 @@ pub struct AppUi {
     pub show_more_popover: bool,
 
     pub viz_state: VisualizerState,
+    pub immersive_viz_hud_alpha: f32,
     pub latest_viz_snap: LiveVisualizerSnapshot,
     pub lyrics_view: LyricsViewState,
     pub current_lyrics_key: String,
@@ -4026,6 +4027,7 @@ impl AppUi {
             show_queue_popover: false,
             show_more_popover: false,
             viz_state,
+            immersive_viz_hud_alpha: 1.0,
             latest_viz_snap: LiveVisualizerSnapshot::default(),
             lyrics_view,
             current_lyrics_key: String::new(),
@@ -7814,6 +7816,18 @@ impl AppUi {
         }
         if !self.show_lyrics_overlay && self.has_active_mini_player_marquee() {
             return true;
+        }
+        if self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && !self.viz_state.style.is_instrument()
+        {
+            if (self.immersive_viz_hud_alpha > 0.004 && self.immersive_viz_hud_alpha < 0.996)
+                || (self.immersive_viz_hud_alpha > 0.01
+                    && !self.settings.reduce_motion
+                    && self.last_mouse_move_at.elapsed().as_secs_f32() < 3.2)
+            {
+                return true;
+            }
         }
         if self.route == PageRoute::Visualizer
             && !self.show_lyrics_overlay
@@ -18154,6 +18168,13 @@ impl AppUi {
         }
         let was_in_tb = prev.0 >= 0.0 && prev.1 >= 0.0 && prev.1 < TOP_BAR_GUARD_H;
         let now_in_tb = x >= 0.0 && y >= 0.0 && y < TOP_BAR_GUARD_H;
+        if self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && !self.viz_state.style.is_instrument()
+            && self.immersive_viz_hud_alpha < 0.99
+        {
+            return true;
+        }
         let tb_changed = was_in_tb != now_in_tb;
         let over_now = x >= 0.0 && y >= 0.0 && self.is_interactive_at(x, y);
         let changed_over = over_now != self.last_hovered_interactive;
@@ -18990,6 +19011,8 @@ impl AppUi {
         match act {
             VizHitAction::SelectStyle(st) => {
                 self.settings.viz_default_style = st;
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
                 self.save_settings();
             }
             VizHitAction::InspectorReset => {
@@ -19026,6 +19049,7 @@ impl AppUi {
             | VizHitAction::CycleWmpAlchemyPreset
             | VizHitAction::CycleCloudyBackdropPreset
             | VizHitAction::CycleAudioLinkDemo
+            | VizHitAction::SelectAudioLinkDemo(_)
             | VizHitAction::ToggleReactorSubStyle
             | VizHitAction::ToggleSoundstageColorMode => {}
         }
@@ -29001,14 +29025,58 @@ impl AppUi {
         // Resolve album backdrop palette early so full-window backdrop spans `0..win_w` seamlessly!
         self.update_album_bg_expand_palette(r);
 
+        let immersive_viz_active = on_visualizer_page
+            && !self.show_lyrics_overlay
+            && !self.viz_state.style.is_instrument();
+        if immersive_viz_active {
+            let idle_sec = self
+                .last_mouse_move_at
+                .elapsed()
+                .as_secs_f32()
+                .min(self.last_user_interaction_at.elapsed().as_secs_f32());
+            let near_edges = self.mouse_pos.0 >= 0.0
+                && self.mouse_pos.1 >= 0.0
+                && (self.mouse_pos.1 < 146.0
+                    || self.mouse_pos.1 > (win_h - 110.0).max(0.0)
+                    || (!is_narrow
+                        && sb_open_t > 0.003
+                        && self.mouse_pos.0 < Theme::SIDEBAR_WIDTH + 16.0));
+            let want_hud = self.settings.reduce_motion
+                || self.mouse_down
+                || self.context_menu.is_some()
+                || self.show_queue_popover
+                || self.show_more_popover
+                || self.show_output_device_popover
+                || idle_sec < 2.8
+                || (near_edges && idle_sec < 6.0);
+            let target_a = if want_hud { 1.0 } else { 0.0 };
+            if self.settings.reduce_motion {
+                self.immersive_viz_hud_alpha = target_a;
+            } else {
+                let rate = if target_a > self.immersive_viz_hud_alpha {
+                    14.0
+                } else {
+                    3.2
+                };
+                let k = (1.0 - (-rate * dt).exp()).clamp(0.02, 1.0);
+                self.immersive_viz_hud_alpha += (target_a - self.immersive_viz_hud_alpha) * k;
+                if (target_a - self.immersive_viz_hud_alpha).abs() < 0.004 {
+                    self.immersive_viz_hud_alpha = target_a;
+                }
+            }
+        } else {
+            self.immersive_viz_hud_alpha = 1.0;
+        }
+
         // Pre-compute docked sidebar geometry & whether its base backdrop can sit at Z=0
         // beneath the full-window expanding/retracting album-color sheet (no vertical wall at `x = sb_w`!).
         let docked_sb_visible = !is_narrow && sb_open_t > 0.003;
         let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
         let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
         let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
-        let docked_sb_backdrop_at_z0 =
-            docked_sb_visible && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
+        let docked_sb_backdrop_at_z0 = docked_sb_visible
+            && !immersive_viz_active
+            && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
 
         if docked_sb_backdrop_at_z0 {
             self.draw_docked_sidebar_backdrop_surface(r, docked_sb_rect);
@@ -29132,14 +29200,31 @@ impl AppUi {
 
         // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
         if docked_sb_visible {
-            let pushed_sb = if docked_sb_alpha < 0.995 && r.width_px < 1920 {
-                r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), docked_sb_alpha)
+            if immersive_viz_active {
+                let hud_a = self.immersive_viz_hud_alpha.clamp(0.0, 1.0);
+                let sb_a = (docked_sb_alpha * hud_a).clamp(0.0, 1.0);
+                if hud_a > 0.02 && sb_a > 0.02 {
+                    r.fill_rect(docked_sb_rect, Color::rgba(8, 9, 14, 0.42 * sb_a));
+                    let pushed_sb = if sb_a < 0.995 {
+                        r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), sb_a)
+                    } else {
+                        false
+                    };
+                    self.draw_ipad_sidebar(r, docked_sb_rect, false, true);
+                    if pushed_sb {
+                        r.pop_layer();
+                    }
+                }
             } else {
-                false
-            };
-            self.draw_ipad_sidebar(r, docked_sb_rect, !pushed_sb, docked_sb_backdrop_at_z0);
-            if pushed_sb {
-                r.pop_layer();
+                let pushed_sb = if docked_sb_alpha < 0.995 && r.width_px < 1920 {
+                    r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), docked_sb_alpha)
+                } else {
+                    false
+                };
+                self.draw_ipad_sidebar(r, docked_sb_rect, !pushed_sb, docked_sb_backdrop_at_z0);
+                if pushed_sb {
+                    r.pop_layer();
+                }
             }
         }
 
@@ -32883,8 +32968,15 @@ impl AppUi {
         } else {
             (0.20 + 0.80 * ease).clamp(0.0, 1.0)
         };
+        let trans_layer_bounds = if self.route == PageRoute::Visualizer
+            && !self.viz_state.style.is_instrument()
+        {
+            win_rect
+        } else {
+            area
+        };
         let pushed_trans = if trans_alpha < 0.996 && !self.settings.reduce_motion && r.width_px < 1920 {
-            r.push_opacity_layer(area, trans_alpha)
+            r.push_opacity_layer(trans_layer_bounds, trans_alpha)
         } else {
             false
         };
@@ -32902,6 +32994,10 @@ impl AppUi {
             let mdown = self.mouse_down;
             let red_tr = self.glass_off();
             let viz_track = crate::viz_support::VizTrackMeta::from(&self.smtc);
+            if !self.viz_state.style.is_instrument() {
+                self.viz_state
+                    .set_immersive_viewport(win_rect, self.immersive_viz_hud_alpha);
+            }
             self.viz_state.draw(
                 r,
                 viz_area,
