@@ -2112,6 +2112,8 @@ pub struct D2DRenderer {
     pub waterfall_scroll_acc: f32,
     pub waterfall_display_max_hz: f32,
     viz_surfaces: Vec<Option<(u32, u32, ID2D1Bitmap1)>>,
+    viz_shaders_gpu: Option<crate::viz_shaders_gpu::VizShadersGpu>,
+    viz_shaders_gpu_failed: bool,
 
     font_cache: HashMap<FontKey, IDWriteTextFormat>,
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,
@@ -2382,6 +2384,7 @@ impl Drop for D2DRenderer {
         self.unbind_glass_effect_inputs();
         self.motion_textures.clear();
         self.viz_surfaces.clear();
+        self.viz_shaders_gpu = None;
         self.mf_dxgi_device_manager = None;
         unsafe {
             for slot in &mut self.glass_effect_pool {
@@ -3621,6 +3624,8 @@ impl D2DRenderer {
                 waterfall_scroll_acc: 0.0,
                 waterfall_display_max_hz: 24_000.0,
                 viz_surfaces: Vec::new(),
+                viz_shaders_gpu: None,
+                viz_shaders_gpu_failed: false,
                 font_cache: HashMap::new(),
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
@@ -15537,6 +15542,58 @@ impl D2DRenderer {
         opacity: f32,
     ) {
         self.draw_d2d_bitmap_interp(bmp, dest, radius, true, opacity);
+    }
+
+    pub fn draw_cloudy_backdrop(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        params: &crate::viz_shaders_gpu::VizBackdropParams,
+    ) -> bool {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        if self.viz_shaders_gpu.is_none() && !self.viz_shaders_gpu_failed {
+            match crate::viz_shaders_gpu::VizShadersGpu::new(&self.d3d_device, &self.dc) {
+                Ok(gpu) => self.viz_shaders_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn("viz_gpu", &format!("VizShadersGpu init failed: {err}"));
+                    self.viz_shaders_gpu_failed = true;
+                    return false;
+                }
+            }
+        }
+        let dpi = if self.dpi_scale.is_finite() {
+            self.dpi_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let mut phys_w = (dest.w * dpi).round().max(64.0);
+        let mut phys_h = (dest.h * dpi).round().max(64.0);
+        let max_w = match params.preset {
+            crate::viz_shaders_gpu::CloudyBackdropPreset::Silk
+            | crate::viz_shaders_gpu::CloudyBackdropPreset::Pool => 960.0_f32,
+            crate::viz_shaders_gpu::CloudyBackdropPreset::Latent => 1920.0_f32,
+        };
+        if phys_w > max_w {
+            let scale = max_w / phys_w;
+            phys_w = max_w;
+            phys_h = (phys_h * scale).max(64.0);
+        }
+        let w_px = (phys_w.round() as u32).clamp(64, 1920);
+        let h_px = (phys_h.round() as u32).clamp(64, 1080);
+
+        let bmp_opt = {
+            let Some(ref mut gpu) = self.viz_shaders_gpu else {
+                return false;
+            };
+            gpu.render(&self.dc, w_px, h_px, params).cloned()
+        };
+        let Some(bmp) = bmp_opt else {
+            return false;
+        };
+        self.draw_d2d_bitmap(&bmp, dest, radius, 1.0);
+        true
     }
 
     fn draw_d2d_bitmap_interp(

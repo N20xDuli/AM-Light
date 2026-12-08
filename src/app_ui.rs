@@ -18986,9 +18986,9 @@ impl AppUi {
     }
 
     fn handle_viz_action(&mut self, act: VizHitAction) {
+        self.viz_state.apply_local_action(&act);
         match act {
             VizHitAction::SelectStyle(st) => {
-                self.viz_state.style = st;
                 self.settings.viz_default_style = st;
                 self.save_settings();
             }
@@ -19022,15 +19022,11 @@ impl AppUi {
                     self.execute_action(UiAction::SelectOutputDevice(next_id));
                 }
             }
-            VizHitAction::CycleXpSubPreset => {
-                self.viz_state.xp_sub_preset = (self.viz_state.xp_sub_preset + 1) % 3;
-            }
-            VizHitAction::ToggleReactorSubStyle => {
-                self.viz_state.reactor_sub_style = (self.viz_state.reactor_sub_style + 1) % 2;
-            }
-            VizHitAction::ToggleSoundstageColorMode => {
-                self.viz_state.soundstage_multicolor = !self.viz_state.soundstage_multicolor;
-            }
+            VizHitAction::CycleWmpBarsPreset
+            | VizHitAction::CycleWmpAlchemyPreset
+            | VizHitAction::CycleCloudyBackdropPreset
+            | VizHitAction::ToggleReactorSubStyle
+            | VizHitAction::ToggleSoundstageColorMode => {}
         }
     }
 
