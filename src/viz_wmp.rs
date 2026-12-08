@@ -2,9 +2,10 @@
 //!
 //! Renders top-down premultiplied BGRA buffers (`[B, G, R, 255]`) ready for
 //! `D2DRenderer::draw_bgra_surface`, using only `std`:
-//! - [`WmpBarsWavesEngine`]: WMP 9/10 "Bars and Waves" (Ocean Mist, Fire Storm,
-//!   Bars WMP10, Bars WMP9, Scope WMP10).
-//! - [`WmpAlchemyEngine`]: WMP 9/10 "Alchemy" feedback warp + blur + beam synth
+//! - [`WmpBarsWavesEngine`]: High-resolution crisp WMP 9/10 "Bars and Waves"
+//!   (Ocean Mist, Fire Storm, Bars WMP10, Bars WMP9, Scope WMP10).
+//! - [`WmpAlchemyEngine`]: Crisp 720x450 WMP 9/10 "Alchemy" feedback warp +
+//!   sharpen-preserving silk trails + 1px anti-aliased harmonic beams
 //!   (Random, SwirlSilk, Kaleidoscope, CombRibbon).
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -16,28 +17,102 @@ const WMP_TICK_DT: f32 = 1.0 / 30.0;
 /// Maximum dt accepted per `step()` call to avoid burst stalls after sleep.
 const MAX_STEP_DT: f32 = 0.25;
 
-/// Default WMP Bars and Waves internal pixel surface size.
-const DEFAULT_BARS_W: u32 = 480;
-const DEFAULT_BARS_H: u32 = 300;
-const MIN_BARS_W: u32 = 160;
-const MAX_BARS_W: u32 = 640;
-const MIN_BARS_H: u32 = 120;
-const MAX_BARS_H: u32 = 400;
+/// Default WMP Bars and Waves internal pixel surface size (crisp 16:9 HD).
+const DEFAULT_BARS_W: u32 = 960;
+const DEFAULT_BARS_H: u32 = 540;
+const MIN_BARS_W: u32 = 320;
+const MAX_BARS_W: u32 = 1280;
+const MIN_BARS_H: u32 = 180;
+const MAX_BARS_H: u32 = 720;
 
-/// Fixed WMP Alchemy internal pixel surface size (110,592 pixels).
-const ALCHEMY_W: u32 = 384;
-const ALCHEMY_H: u32 = 288;
+/// Fixed WMP Alchemy internal pixel surface size (324,000 crisp pixels).
+const ALCHEMY_W: u32 = 720;
+const ALCHEMY_H: u32 = 450;
 const ALCHEMY_PIXELS: usize = (ALCHEMY_W as usize) * (ALCHEMY_H as usize);
 
 const BG_BLACK: u32 = 0x0000_0000;
-const RB_MASK: u32 = 0x00FF_00FF;
-const G_MASK: u32 = 0x0000_FF00;
+
+/// Curated analogous WMP XP Alchemy harmonies (`primary`, `secondary`, `highlight`).
+/// Keeps every beam and trail cohesive and refined without clashing neon hues.
+#[derive(Clone, Copy, Debug)]
+struct AlchemyHarmony {
+    primary: u32,
+    secondary: u32,
+    highlight: u32,
+}
+
+impl AlchemyHarmony {
+    #[inline]
+    fn sample_primary_side(&self, rng: &mut WmpRng) -> u32 {
+        let t = rng.range_f32(0.0, 0.42);
+        lerp_rgb(self.primary, self.secondary, t)
+    }
+
+    #[inline]
+    fn sample_secondary_side(&self, rng: &mut WmpRng) -> u32 {
+        if rng.chance(1, 3) {
+            let t = rng.range_f32(0.15, 0.70);
+            lerp_rgb(self.secondary, self.highlight, t)
+        } else {
+            let t = rng.range_f32(0.58, 1.0);
+            lerp_rgb(self.primary, self.secondary, t)
+        }
+    }
+
+    #[inline]
+    fn sample_any(&self, rng: &mut WmpRng) -> u32 {
+        match rng.range_i32(0, 4) {
+            0 | 1 => self.sample_primary_side(rng),
+            2 | 3 => self.sample_secondary_side(rng),
+            _ => lerp_rgb(self.secondary, self.highlight, rng.range_f32(0.35, 0.85)),
+        }
+    }
+}
+
+const ALCHEMY_HARMONIES: [AlchemyHarmony; 6] = [
+    // 1. Midnight Sapphire & Ice Cyan
+    AlchemyHarmony {
+        primary: 0x001B_5CFF,
+        secondary: 0x0000_C8FF,
+        highlight: 0x00C6_F0FF,
+    },
+    // 2. Twilight Violet & Silver Rose
+    AlchemyHarmony {
+        primary: 0x007B_3FE4,
+        secondary: 0x00D1_54B8,
+        highlight: 0x00F2_D6FF,
+    },
+    // 3. Deep Emerald & Aqua Mist
+    AlchemyHarmony {
+        primary: 0x000E_A874,
+        secondary: 0x0026_D8E8,
+        highlight: 0x00CC_FFF6,
+    },
+    // 4. Cobalt Indigo & Warm Gold
+    AlchemyHarmony {
+        primary: 0x003A_5BFF,
+        secondary: 0x00F0_9C2B,
+        highlight: 0x00FF_E8B3,
+    },
+    // 5. Arctic Blue & Soft Periwinkle
+    AlchemyHarmony {
+        primary: 0x002B_86FF,
+        secondary: 0x007E_9BFF,
+        highlight: 0x00E4_EEFF,
+    },
+    // 6. Deep Crimson & Amber Silk
+    AlchemyHarmony {
+        primary: 0x00C4_2858,
+        secondary: 0x00F0_783C,
+        highlight: 0x00FF_D8C2,
+    },
+];
 
 // -----------------------------------------------------------------------------
 // Shared deterministic PRNG and pixel helpers
 // -----------------------------------------------------------------------------
 
-/// Lightweight deterministic SplitMix64/xorshift PRNG with zero external deps.
+/// Lightweight deterministic xorshift64* PRNG with zero external deps.
 #[derive(Clone, Copy, Debug)]
 struct WmpRng {
     state: u64,
@@ -46,7 +121,11 @@ struct WmpRng {
 impl WmpRng {
     const fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
         }
     }
 
@@ -86,35 +165,6 @@ impl WmpRng {
     fn chance(&mut self, num: u32, den: u32) -> bool {
         den > 0 && (self.next_u32() % den) < num
     }
-
-    /// Generates a bright, saturated RGB color (0x00RRGGBB) avoiding dark mud.
-    fn vivid_rgb(&mut self) -> u32 {
-        let h = self.next_f32() * 6.0;
-        let s = self.range_f32(0.80, 1.0);
-        let v = self.range_f32(0.88, 1.0);
-        hsv_to_rgb(h, s, v)
-    }
-}
-
-#[inline]
-fn hsv_to_rgb(h6: f32, s: f32, v: f32) -> u32 {
-    let sector = (h6.floor() as i32).rem_euclid(6);
-    let f = h6 - h6.floor();
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - f * s);
-    let t = v * (1.0 - (1.0 - f) * s);
-    let (r, g, b) = match sector {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    };
-    let rb = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let gb = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let bb = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    (rb << 16) | (gb << 8) | bb
 }
 
 #[inline]
@@ -177,6 +227,26 @@ fn lerp_rgb(c0: u32, c1: u32, t: f32) -> u32 {
     (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
 }
 
+/// Fast Q8 integer channel interpolation (`t_q8` in `0..=256`).
+#[inline]
+fn lerp_rgb_q8(c0: u32, c1: u32, t_q8: u32) -> u32 {
+    let t = t_q8.min(256);
+    let inv = 256 - t;
+    let r = (((c0 >> 16) & 0xFF) * inv + ((c1 >> 16) & 0xFF) * t + 128) >> 8;
+    let g = (((c0 >> 8) & 0xFF) * inv + ((c1 >> 8) & 0xFF) * t + 128) >> 8;
+    let b = ((c0 & 0xFF) * inv + (c1 & 0xFF) * t + 128) >> 8;
+    (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+}
+
+#[inline]
+fn scale_rgb(color: u32, scale: f32) -> u32 {
+    let s = scale.clamp(0.0, 1.0);
+    let r = (((color >> 16) & 0xFF) as f32 * s + 0.5) as u32;
+    let g = (((color >> 8) & 0xFF) as f32 * s + 0.5) as u32;
+    let b = ((color & 0xFF) as f32 * s + 0.5) as u32;
+    (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+}
+
 #[inline]
 fn max_blend_rgb(dst: u32, src: u32) -> u32 {
     let r = ((dst >> 16) & 0xFF).max((src >> 16) & 0xFF);
@@ -185,11 +255,12 @@ fn max_blend_rgb(dst: u32, src: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+/// Multiplicative phosphor decay by `factor_q8 / 256` (strictly reaches 0).
 #[inline]
-fn fade_rgb_sub(color: u32, sub: u32) -> u32 {
-    let r = ((color >> 16) & 0xFF).saturating_sub(sub);
-    let g = ((color >> 8) & 0xFF).saturating_sub(sub);
-    let b = (color & 0xFF).saturating_sub(sub);
+fn fade_rgb_mul_q8(color: u32, factor_q8: u32) -> u32 {
+    let r = (((color >> 16) & 0xFF) * factor_q8) >> 8;
+    let g = (((color >> 8) & 0xFF) * factor_q8) >> 8;
+    let b = ((color & 0xFF) * factor_q8) >> 8;
     (r << 16) | (g << 8) | b
 }
 
@@ -213,9 +284,10 @@ fn clear_bgra_black(bgra_out: &mut [u8]) {
     }
 }
 
-/// Samples a slice of `f32` audio values at normalized position `u` in `[0.0, 1.0]`.
+/// Samples a slice of `f32` audio values at normalized position `u` in `[0.0, 1.0]`
+/// using smooth Catmull-Rom cubic interpolation to keep 960px waveforms kink-free.
 #[inline]
-fn sample_wave_interp(wave: &[f32], u: f32) -> f32 {
+fn sample_wave_smooth(wave: &[f32], u: f32) -> f32 {
     let len = wave.len();
     if len == 0 {
         return 0.0;
@@ -224,12 +296,25 @@ fn sample_wave_interp(wave: &[f32], u: f32) -> f32 {
         return sanitize_wave(wave[0]);
     }
     let pos = u.clamp(0.0, 1.0) * (len - 1) as f32;
-    let i0 = (pos as usize).min(len - 1);
-    let i1 = (i0 + 1).min(len - 1);
-    let frac = pos - i0 as f32;
-    let a = sanitize_wave(wave[i0]);
-    let b = sanitize_wave(wave[i1]);
-    a + (b - a) * frac
+    let i1 = (pos as usize).min(len - 1);
+    let i0 = i1.saturating_sub(1);
+    let i2 = (i1 + 1).min(len - 1);
+    let i3 = (i1 + 2).min(len - 1);
+    let t = pos - i1 as f32;
+
+    let y0 = sanitize_wave(wave[i0]);
+    let y1 = sanitize_wave(wave[i1]);
+    let y2 = sanitize_wave(wave[i2]);
+    let y3 = sanitize_wave(wave[i3]);
+
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let v = 0.5
+        * ((2.0 * y1)
+            + (-y0 + y2) * t
+            + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+            + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
+    v.clamp(-1.0, 1.0)
 }
 
 /// Samples a 64-band spectrum at normalized position `u` in `[0.0, 1.0]` with
@@ -258,24 +343,235 @@ fn sample_spec64_smooth(spec: &[f32; 64], u: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
+/// Clips a floating-point segment against `[lo_x, hi_x] x [lo_y, hi_y]` via
+/// Cohen-Sutherland so Xiaolin Wu line rasterization stays in-bounds.
+fn clip_segment_f32(
+    mut x0: f32,
+    mut y0: f32,
+    mut x1: f32,
+    mut y1: f32,
+    lo_x: f32,
+    lo_y: f32,
+    hi_x: f32,
+    hi_y: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let outcode = |x: f32, y: f32| -> u8 {
+        let mut c = 0u8;
+        if x < lo_x {
+            c |= 1;
+        } else if x > hi_x {
+            c |= 2;
+        }
+        if y < lo_y {
+            c |= 4;
+        } else if y > hi_y {
+            c |= 8;
+        }
+        c
+    };
+
+    let mut c0 = outcode(x0, y0);
+    let mut c1 = outcode(x1, y1);
+    for _ in 0..8 {
+        if (c0 | c1) == 0 {
+            return Some((x0, y0, x1, y1));
+        }
+        if (c0 & c1) != 0 {
+            return None;
+        }
+        let c_out = if c0 != 0 { c0 } else { c1 };
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let (nx, ny) = if (c_out & 8) != 0 {
+            if dy.abs() < 1e-6 {
+                return None;
+            }
+            (x0 + dx * ((hi_y - y0) / dy), hi_y)
+        } else if (c_out & 4) != 0 {
+            if dy.abs() < 1e-6 {
+                return None;
+            }
+            (x0 + dx * ((lo_y - y0) / dy), lo_y)
+        } else if (c_out & 2) != 0 {
+            if dx.abs() < 1e-6 {
+                return None;
+            }
+            (hi_x, y0 + dy * ((hi_x - x0) / dx))
+        } else {
+            if dx.abs() < 1e-6 {
+                return None;
+            }
+            (lo_x, y0 + dy * ((lo_x - x0) / dx))
+        };
+        if c_out == c0 {
+            x0 = nx;
+            y0 = ny;
+            c0 = outcode(x0, y0);
+        } else {
+            x1 = nx;
+            y1 = ny;
+            c1 = outcode(x1, y1);
+        }
+    }
+    None
+}
+
+/// Razor-thin 1px Xiaolin Wu anti-aliased line rasterizer with alpha blending
+/// (`lerp_rgb`) for cohesive multi-hue Alchemy filaments.
+fn draw_aa_line_blend(
+    surf: &mut [u32],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    col: u32,
+    alpha: f32,
+) {
+    let Some((mut x0, mut y0, mut x1, mut y1)) =
+        clip_segment_f32(x0, y0, x1, y1, 1.0, 1.0, (w - 2) as f32, (h - 2) as f32)
+    else {
+        return;
+    };
+
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return;
+    }
+
+    let plot = |buf: &mut [u32], px: i32, py: i32, cov: f32| {
+        if px >= 1 && py >= 1 && (px as usize) < w - 1 && (py as usize) < h - 1 {
+            let a = (cov.clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+            let q = (a * 256.0 + 0.5) as u32;
+            if q > 0 {
+                let idx = (py as usize) * w + (px as usize);
+                buf[idx] = lerp_rgb_q8(buf[idx], col, q);
+            }
+        }
+    };
+
+    let steep = (y1 - y0).abs() > (x1 - x0).abs();
+    if steep {
+        std::mem::swap(&mut x0, &mut y0);
+        std::mem::swap(&mut x1, &mut y1);
+    }
+    if x0 > x1 {
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut y0, &mut y1);
+    }
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let grad = if dx.abs() < 1e-5 { 0.0 } else { dy / dx };
+
+    let x_start = x0.round() as i32;
+    let x_end = x1.round() as i32;
+    let mut intery = y0 + grad * (x_start as f32 - x0);
+
+    for x in x_start..=x_end {
+        let iy = intery.floor() as i32;
+        let f = (intery - iy as f32).clamp(0.0, 1.0);
+        // sRGB-lifted coverage avoids dimmed beading on shallow/diagonal 1px lines.
+        let c0 = (1.0 - f).powf(0.68);
+        let c1 = f.powf(0.68);
+        if steep {
+            plot(surf, iy, x, c0);
+            plot(surf, iy + 1, x, c1);
+        } else {
+            plot(surf, x, iy, c0);
+            plot(surf, x, iy + 1, c1);
+        }
+        intery += grad;
+    }
+}
+
+/// Razor-thin 1px Xiaolin Wu anti-aliased CRT beam with subtle 1px outer glow
+/// using `max_blend_rgb` so phosphor persistence and outer glow never dim the core.
+fn draw_aa_scope_segment(
+    surf: &mut [u32],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    core_col: u32,
+    glow_col: u32,
+) {
+    let Some((mut x0, mut y0, mut x1, mut y1)) =
+        clip_segment_f32(x0, y0, x1, y1, 0.0, 1.0, (w - 1) as f32, (h - 2) as f32)
+    else {
+        return;
+    };
+
+    let plot_max = |buf: &mut [u32], px: i32, py: i32, c: u32| {
+        if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+            let idx = (py as usize) * w + (px as usize);
+            buf[idx] = max_blend_rgb(buf[idx], c);
+        }
+    };
+
+    let steep = (y1 - y0).abs() > (x1 - x0).abs();
+    if steep {
+        std::mem::swap(&mut x0, &mut y0);
+        std::mem::swap(&mut x1, &mut y1);
+    }
+    if x0 > x1 {
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut y0, &mut y1);
+    }
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let grad = if dx.abs() < 1e-5 { 0.0 } else { dy / dx };
+
+    let x_start = x0.round() as i32;
+    let x_end = x1.round() as i32;
+    let mut intery = y0 + grad * (x_start as f32 - x0);
+
+    for x in x_start..=x_end {
+        let iy = intery.floor() as i32;
+        let f = (intery - iy as f32).clamp(0.0, 1.0);
+        let c0 = scale_rgb(core_col, (1.0 - f).powf(0.58));
+        let c1 = scale_rgb(core_col, f.powf(0.58));
+        let g0 = scale_rgb(glow_col, (1.0 - f * 0.5).clamp(0.35, 1.0));
+        let g1 = scale_rgb(glow_col, (0.5 + f * 0.5).clamp(0.35, 1.0));
+        if steep {
+            plot_max(surf, iy - 1, x, g0);
+            plot_max(surf, iy + 2, x, g1);
+            plot_max(surf, iy, x, c0);
+            plot_max(surf, iy + 1, x, c1);
+        } else {
+            plot_max(surf, x, iy - 1, g0);
+            plot_max(surf, x, iy + 2, g1);
+            plot_max(surf, x, iy, c0);
+            plot_max(surf, x, iy + 1, c1);
+        }
+        intery += grad;
+    }
+}
+
 // =============================================================================
 // 1. Authentic WMP 9/10 "Bars and Waves"
 // =============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WmpBarsPreset {
-    /// WMP XP Ocean Mist: #0000FF bars + #FFFFFF peaks, 1px dense columns,
-    /// fadeMode=4 fadeRate=20 16-frame stationary mist trail.
+    /// WMP XP Ocean Mist: 1px dense hairline columns with deep navy -> cobalt ->
+    /// cyan mist vertical gradient, delicate #E8F7FF 1px peaks, and 16-frame mist trail.
     OceanMist,
-    /// WMP XP Fire Storm: #FFA500 bars + #FF0000 peaks, 1px dense columns,
-    /// fadeMode=1 fadeRate=15 upward-shifting 16-frame flame trail.
+    /// WMP XP Fire Storm: 1px dense hairline columns with crimson-ember -> scarlet ->
+    /// amber -> pale-gold tips and upward-drifting 16-frame flame trail.
     FireStorm,
-    /// WMP 10 Bars: #A4EB0C chartreuse bars (width 5, gap 1) + #366AB3 peak caps
-    /// with peakHangTime=4 and gravity drop.
+    /// WMP 10 Bars: sleek slender emerald-to-chartreuse bars (#4E8F06 -> #A4EB0C)
+    /// + crisp 2px #6BA2E8 peak caps with 4-frame hang and gravity drop.
     BarsWmp10,
-    /// WMP 9 Bars: #89E116 vivid green bars + #6071BF blue-violet peak caps.
+    /// WMP 9 Bars: sleek slender emerald-to-vivid-green bars (#3E7E08 -> #89E116)
+    /// + crisp 2px #7C92DF peak caps with 4-frame hang and gravity drop.
     BarsWmp9,
-    /// WMP 10 Scope: #A4EB0C glowing crisp oscilloscope polyline on black.
+    /// WMP 10 Scope: razor-thin 1px Xiaolin Wu anti-aliased #A4EB0C waveform
+    /// with 1px #265808 outer glow and fast CRT phosphor fade on black.
     ScopeWmp10,
 }
 
@@ -311,33 +607,36 @@ impl WmpBarsPreset {
     const fn spec(self) -> BarsPresetSpec {
         match self {
             Self::OceanMist => BarsPresetSpec {
-                mode: BarsDisplayMode::DenseTrail,
-                level_color: 0x0000_00FF,
-                peak_color: 0x00FF_FFFF,
-                fade_rate: 20,
-                trail_shift: 0,
-                level_fallback_speed: 4.0,
-                peak_hang_time: 2,
+                mode: BarsDisplayMode::DenseTrail(DensePaletteKind::OceanMist),
+                level_base_color: 0x0004_1448,
+                level_color: 0x0038_B6FF,
+                peak_color: 0x00E8_F7FF,
+                fade_rate: 22,
+                trail_shift_base: 0,
+                level_fallback_speed: 4.2,
+                peak_hang_time: 3,
                 peak_fallback_speed: 1.0,
-                peak_fallback_accel: 0.2,
+                peak_fallback_accel: 0.22,
             },
             Self::FireStorm => BarsPresetSpec {
-                mode: BarsDisplayMode::DenseTrail,
-                level_color: 0x00FF_A500,
-                peak_color: 0x00FF_0000,
-                fade_rate: 15,
-                trail_shift: 1,
-                level_fallback_speed: 4.0,
-                peak_hang_time: 2,
+                mode: BarsDisplayMode::DenseTrail(DensePaletteKind::FireStorm),
+                level_base_color: 0x003D_0800,
+                level_color: 0x00FF_A81A,
+                peak_color: 0x00FF_E48C,
+                fade_rate: 18,
+                trail_shift_base: 2,
+                level_fallback_speed: 4.2,
+                peak_hang_time: 3,
                 peak_fallback_speed: 1.0,
-                peak_fallback_accel: 0.2,
+                peak_fallback_accel: 0.22,
             },
             Self::BarsWmp10 => BarsPresetSpec {
                 mode: BarsDisplayMode::DiscreteBars,
+                level_base_color: 0x004E_8F06,
                 level_color: 0x00A4_EB0C,
-                peak_color: 0x0036_6AB3,
+                peak_color: 0x006B_A2E8,
                 fade_rate: 0,
-                trail_shift: 0,
+                trail_shift_base: 0,
                 level_fallback_speed: 4.0,
                 peak_hang_time: 4,
                 peak_fallback_speed: 1.0,
@@ -345,10 +644,11 @@ impl WmpBarsPreset {
             },
             Self::BarsWmp9 => BarsPresetSpec {
                 mode: BarsDisplayMode::DiscreteBars,
+                level_base_color: 0x003E_7E08,
                 level_color: 0x0089_E116,
-                peak_color: 0x0060_71BF,
+                peak_color: 0x007C_92DF,
                 fade_rate: 0,
-                trail_shift: 0,
+                trail_shift_base: 0,
                 level_fallback_speed: 4.0,
                 peak_hang_time: 4,
                 peak_fallback_speed: 1.0,
@@ -356,10 +656,11 @@ impl WmpBarsPreset {
             },
             Self::ScopeWmp10 => BarsPresetSpec {
                 mode: BarsDisplayMode::Scope,
+                level_base_color: 0x0026_5808,
                 level_color: 0x00A4_EB0C,
-                peak_color: 0x0036_6AB3,
-                fade_rate: 72,
-                trail_shift: 0,
+                peak_color: 0x000C_180A,
+                fade_rate: 159, // Q8 multiplier ~ 0.62 per 30 Hz step
+                trail_shift_base: 0,
                 level_fallback_speed: 4.0,
                 peak_hang_time: 4,
                 peak_fallback_speed: 1.0,
@@ -370,8 +671,14 @@ impl WmpBarsPreset {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DensePaletteKind {
+    OceanMist,
+    FireStorm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarsDisplayMode {
-    DenseTrail,
+    DenseTrail(DensePaletteKind),
     DiscreteBars,
     Scope,
 }
@@ -379,15 +686,46 @@ enum BarsDisplayMode {
 #[derive(Clone, Copy, Debug)]
 struct BarsPresetSpec {
     mode: BarsDisplayMode,
+    level_base_color: u32,
     level_color: u32,
     peak_color: u32,
     fade_rate: u32,
-    /// Height shift applied to older trail entries per 30 Hz tick (`+1` rises upward).
-    trail_shift: i32,
+    /// Upward height shift (at 540p) applied to older trail entries per 30 Hz tick.
+    trail_shift_base: i32,
+    /// Base falloff speed normalized to 300px height (auto-scaled with viewport height).
     level_fallback_speed: f32,
     peak_hang_time: i32,
     peak_fallback_speed: f32,
     peak_fallback_accel: f32,
+}
+
+/// Evaluates the live 1px vertical gradient for dense-trail presets (`t` in `[0.0, 1.0]`
+/// from bottom of column to crest).
+#[inline]
+fn eval_dense_live_gradient(kind: DensePaletteKind, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    match kind {
+        DensePaletteKind::OceanMist => {
+            // Deep velvet navy (#041448) -> electric cobalt (#0C4BF0) -> translucent cyan mist (#38B6FF)
+            if t < 0.56 {
+                lerp_rgb(0x0004_1448, 0x000C_4BF0, t / 0.56)
+            } else {
+                lerp_rgb(0x000C_4BF0, 0x0038_B6FF, (t - 0.56) / 0.44)
+            }
+        }
+        DensePaletteKind::FireStorm => {
+            // Deep crimson-ember (#3D0800) -> fiery scarlet-orange (#E84C0C) -> bright amber (#FFA81A) -> pale-gold tip (#FFE48C)
+            if t < 0.42 {
+                lerp_rgb(0x003D_0800, 0x00C8_2A04, t / 0.42)
+            } else if t < 0.78 {
+                lerp_rgb(0x00C8_2A04, 0x00E8_4C0C, (t - 0.42) / 0.36)
+            } else if t < 0.96 {
+                lerp_rgb(0x00E8_4C0C, 0x00FF_A81A, (t - 0.78) / 0.18)
+            } else {
+                lerp_rgb(0x00FF_A81A, 0x00FF_E48C, (t - 0.96) / 0.04)
+            }
+        }
+    }
 }
 
 pub struct WmpBarsWavesEngine {
@@ -397,17 +735,19 @@ pub struct WmpBarsWavesEngine {
     pixels_rgb: Vec<u32>,
     bgra_out: Vec<u8>,
 
-    // Per-column WMP Bars state machine (up to MAX_BARS_W = 640 columns)
-    level_val: [i32; MAX_BARS_W as usize],
-    level_speed: [f32; MAX_BARS_W as usize],
-    peak_val: [i32; MAX_BARS_W as usize],
-    peak_speed: [f32; MAX_BARS_W as usize],
-    peak_hang: [i32; MAX_BARS_W as usize],
+    // Per-column WMP Bars state machine (sized to `width`, zero step() allocations)
+    level_val: Vec<i32>,
+    level_speed: Vec<f32>,
+    peak_val: Vec<i32>,
+    peak_speed: Vec<f32>,
+    peak_hang: Vec<i32>,
 
-    // 16-frame ring history: (columns * 2) rows x 16 slots, -1 = empty
+    // 16-frame ring history: (width * 2) rows x 16 slots, -1 = empty
     history: Vec<i32>,
     trail_head: usize,
     trail_rows: usize,
+    // Precomputed 16-step fade palettes & 256-entry vertical live gradient LUT
+    live_grad_lut: [u32; 256],
     level_trail: [u32; 16],
     peak_trail: [u32; 16],
 
@@ -419,7 +759,8 @@ impl WmpBarsWavesEngine {
     pub fn new(preset: WmpBarsPreset) -> Self {
         let width = DEFAULT_BARS_W;
         let height = DEFAULT_BARS_H;
-        let px_count = (width as usize) * (height as usize);
+        let wu = width as usize;
+        let px_count = wu * (height as usize);
         let mut bgra_out = vec![0u8; px_count * 4];
         clear_bgra_black(&mut bgra_out);
 
@@ -429,14 +770,15 @@ impl WmpBarsWavesEngine {
             height,
             pixels_rgb: vec![BG_BLACK; px_count],
             bgra_out,
-            level_val: [0; MAX_BARS_W as usize],
-            level_speed: [0.0; MAX_BARS_W as usize],
-            peak_val: [0; MAX_BARS_W as usize],
-            peak_speed: [0.0; MAX_BARS_W as usize],
-            peak_hang: [0; MAX_BARS_W as usize],
-            history: vec![-1; (width as usize) * 2 * 16],
+            level_val: vec![0; wu],
+            level_speed: vec![0.0; wu],
+            peak_val: vec![0; wu],
+            peak_speed: vec![0.0; wu],
+            peak_hang: vec![0; wu],
+            history: vec![-1; wu * 2 * 16],
             trail_head: 0,
             trail_rows: 0,
+            live_grad_lut: [BG_BLACK; 256],
             level_trail: [BG_BLACK; 16],
             peak_trail: [BG_BLACK; 16],
             accum_dt: WMP_TICK_DT * 0.55,
@@ -472,10 +814,16 @@ impl WmpBarsWavesEngine {
         }
         self.width = w;
         self.height = h;
-        let px_count = (w as usize) * (h as usize);
+        let wu = w as usize;
+        let px_count = wu * (h as usize);
         self.pixels_rgb.resize(px_count, BG_BLACK);
         self.bgra_out.resize(px_count * 4, 0);
-        self.history.resize((w as usize) * 2 * 16, -1);
+        self.level_val.resize(wu, 0);
+        self.level_speed.resize(wu, 0.0);
+        self.peak_val.resize(wu, 0);
+        self.peak_speed.resize(wu, 0.0);
+        self.peak_hang.resize(wu, 0);
+        self.history.resize(wu * 2 * 16, -1);
         self.reset();
     }
 
@@ -524,14 +872,60 @@ impl WmpBarsWavesEngine {
 
     fn rebuild_trail_palette(&mut self) {
         let spec = self.preset.spec();
-        let mut lc = spec.level_color;
-        let mut pc = spec.peak_color;
-        for k in 0..16 {
-            self.level_trail[k] = lc;
-            self.peak_trail[k] = pc;
-            if spec.fade_rate > 0 {
-                lc = step_toward_rgb(lc, BG_BLACK, spec.fade_rate);
-                pc = step_toward_rgb(pc, BG_BLACK, spec.fade_rate);
+        match spec.mode {
+            BarsDisplayMode::DenseTrail(kind) => {
+                for i in 0..256 {
+                    let t = i as f32 / 255.0;
+                    self.live_grad_lut[i] = eval_dense_live_gradient(kind, t);
+                }
+                match kind {
+                    DensePaletteKind::OceanMist => {
+                        // Crest mist (#38B6FF) and 1px ice-white peak (#E8F7FF) stepping cleanly
+                        // down by fade_rate = 22 per tick into velvet cobalt -> midnight -> black.
+                        let mut lc = 0x0038_B6FF;
+                        let mut pc = spec.peak_color;
+                        for k in 0..16 {
+                            self.level_trail[k] = lc;
+                            self.peak_trail[k] = pc;
+                            lc = step_toward_rgb(lc, BG_BLACK, spec.fade_rate);
+                            pc = step_toward_rgb(pc, BG_BLACK, spec.fade_rate);
+                        }
+                    }
+                    DensePaletteKind::FireStorm => {
+                        // Rising flame wisps cool smoothly: amber -> scarlet -> deep crimson -> black.
+                        for k in 0..16 {
+                            let step = k as u32;
+                            let cool = (k as f32 / 9.0).clamp(0.0, 1.0);
+                            let base_trail = lerp_rgb(0x00FF_A81A, 0x00C8_2A04, cool);
+                            self.level_trail[k] =
+                                step_toward_rgb(base_trail, BG_BLACK, step * spec.fade_rate);
+
+                            let peak_cool = (k as f32 / 8.0).clamp(0.0, 1.0);
+                            let base_peak = if k == 0 {
+                                0x00FF_E48C
+                            } else if k <= 3 {
+                                lerp_rgb(0x00FF_E48C, 0x00FF_9616, k as f32 / 3.0)
+                            } else {
+                                lerp_rgb(0x00FF_8412, 0x00B8_1C00, peak_cool)
+                            };
+                            self.peak_trail[k] =
+                                step_toward_rgb(base_peak, BG_BLACK, step * spec.fade_rate);
+                        }
+                    }
+                }
+            }
+            BarsDisplayMode::DiscreteBars => {
+                for i in 0..256 {
+                    let t = i as f32 / 255.0;
+                    self.live_grad_lut[i] = lerp_rgb(spec.level_base_color, spec.level_color, t);
+                }
+                self.level_trail.fill(spec.level_color);
+                self.peak_trail.fill(spec.peak_color);
+            }
+            BarsDisplayMode::Scope => {
+                self.live_grad_lut.fill(spec.level_color);
+                self.level_trail.fill(spec.level_color);
+                self.peak_trail.fill(spec.peak_color);
             }
         }
     }
@@ -545,7 +939,7 @@ impl WmpBarsWavesEngine {
     ) {
         let spec = self.preset.spec();
         match spec.mode {
-            BarsDisplayMode::DenseTrail => {
+            BarsDisplayMode::DenseTrail(_) => {
                 self.step_dense_trail(spec, active, spec_l_64, spec_r_64);
             }
             BarsDisplayMode::DiscreteBars => {
@@ -558,25 +952,32 @@ impl WmpBarsWavesEngine {
     }
 
     #[inline]
+    fn height_scale_ratio(&self) -> f32 {
+        (self.height as f32 / 300.0).max(0.5)
+    }
+
+    #[inline]
     fn level_fall(&mut self, new_value: i32, i: usize, spec: BarsPresetSpec) -> i32 {
         let cur = self.level_val[i];
+        let speed_base = (spec.level_fallback_speed * self.height_scale_ratio()).max(1.0);
         if new_value > cur {
             self.level_val[i] = new_value;
-            self.level_speed[i] = spec.level_fallback_speed;
+            self.level_speed[i] = speed_base;
             return new_value;
         }
-        let s = self.level_speed[i];
-        self.level_val[i] = (cur - (s as i32)).max(0);
+        let s = self.level_speed[i].max(speed_base);
+        self.level_val[i] = (cur - (s.round() as i32).max(1)).max(0);
         cur.max(0)
     }
 
     #[inline]
     fn peak_update(&mut self, level: i32, i: usize, spec: BarsPresetSpec) -> i32 {
         let cur = self.peak_val[i];
+        let h_ratio = self.height_scale_ratio();
         if cur < level {
             self.peak_val[i] = level;
             if level >= 1 {
-                self.peak_speed[i] = spec.peak_fallback_speed;
+                self.peak_speed[i] = (spec.peak_fallback_speed * h_ratio).max(1.0);
                 self.peak_hang[i] = 0;
             } else {
                 self.peak_speed[i] = 0.0;
@@ -585,8 +986,8 @@ impl WmpBarsWavesEngine {
         }
         if self.peak_hang[i] > spec.peak_hang_time {
             let s = self.peak_speed[i];
-            self.peak_val[i] = (cur - (s as i32)).max(0);
-            self.peak_speed[i] = (s + spec.peak_fallback_accel).min(64.0);
+            self.peak_val[i] = (cur - (s.round() as i32).max(1)).max(0);
+            self.peak_speed[i] = (s + spec.peak_fallback_accel * h_ratio).min(96.0);
             return cur.max(0);
         }
         self.peak_hang[i] += 1;
@@ -603,12 +1004,21 @@ impl WmpBarsWavesEngine {
         let w = self.width as usize;
         let h = self.height as i32;
 
+        // Scale upward flame drift proportionally: 2px at 540p, 1px at smaller heights.
+        let trail_shift = if spec.trail_shift_base > 0 {
+            ((spec.trail_shift_base as f32 * h as f32) / 540.0)
+                .round()
+                .clamp(1.0, 2.0) as i32
+        } else {
+            0
+        };
+
         // Advance 16-frame ring buffer backward (exact WMP FadeStep cadence).
-        if spec.trail_shift != 0 {
+        if trail_shift != 0 {
             let active_entries = (self.trail_rows * 16).min(self.history.len());
             for v in &mut self.history[..active_entries] {
                 if *v > 0 && *v < h {
-                    let shifted = *v + spec.trail_shift;
+                    let shifted = *v + trail_shift;
                     *v = if shifted > 0 && shifted < h {
                         shifted
                     } else {
@@ -621,21 +1031,24 @@ impl WmpBarsWavesEngine {
         self.pixels_rgb.fill(BG_BLACK);
         self.trail_rows = w * 2;
 
-        let jitter_amp = ((6.0 * h as f32) / 300.0).round().max(1.0) as i32;
+        // Subtle ±2..3 px micro-shimmer keeps curves silky smooth rather than noisy static.
+        let jitter_amp = ((2.0 * h as f32) / 540.0).round().clamp(1.0, 3.0) as i32;
         let denom = w.saturating_sub(1).max(1) as f32;
-        let h_scale = (h - 2).max(1) as f32 * 0.92;
+        // Cap live bar height at ~76% so generous clean black headroom remains above.
+        let h_cap = ((h - 2).max(1) as f32 * 0.76).max(1.0);
+        let h_cap_i = (h_cap.round() as i32).min(h - 2);
 
         for x in 0..w {
             let (raw_l, raw_r) = if active {
                 let u = x as f32 / denom;
                 let sl = sample_spec64_smooth(spec_l_64, u);
                 let sr = sample_spec64_smooth(spec_r_64, u);
-                let mut h0 = (sl * h_scale) as i32;
-                let mut h1 = (sr * h_scale) as i32;
-                if h0 > 0 {
+                let mut h0 = (sl * h_cap).round() as i32;
+                let mut h1 = (sr * h_cap).round() as i32;
+                if h0 > 4 {
                     h0 = (h0 + self.rng.range_i32(-jitter_amp, jitter_amp)).max(0);
                 }
-                if h1 > 0 {
+                if h1 > 4 {
                     h1 = (h1 + self.rng.range_i32(-jitter_amp, jitter_amp)).max(0);
                 }
                 (h0, h1)
@@ -644,31 +1057,27 @@ impl WmpBarsWavesEngine {
             };
 
             // WMP louder-channel-wins rule
-            let target_h = raw_l.max(raw_r).min(h - 2);
+            let target_h = raw_l.max(raw_r).min(h_cap_i);
             let lv = self.level_fall(target_h, x, spec);
             let pk = self.peak_update(lv, x, spec);
 
-            let drawn_top = self.draw_level_column_trail(2 * x, x, lv);
+            let drawn_top = self.draw_level_column_trail(2 * x, x, lv, h_cap);
             self.draw_peak_column_trail(2 * x + 1, x, pk, drawn_top);
         }
     }
 
-    fn draw_level_column_trail(&mut self, row: usize, x: usize, level: i32) -> i32 {
+    fn draw_level_column_trail(&mut self, row: usize, x: usize, level: i32, h_cap: f32) -> i32 {
         let w = self.width as usize;
         let h = self.height as i32;
         let base = row * 16;
-        let top = if level > 0 {
-            level.min(h - 2)
-        } else {
-            -1
-        };
+        let top = if level > 0 { level.min(h - 2) } else { -1 };
         self.history[base + self.trail_head] = top;
 
         let mut drawn_to = 0i32;
         let mut pos = self.trail_head;
         for k in 0..16 {
-            let color = self.level_trail[k];
-            if color == BG_BLACK {
+            let trail_col = self.level_trail[k];
+            if trail_col == BG_BLACK {
                 break;
             }
             let v = self.history[base + pos];
@@ -676,8 +1085,32 @@ impl WmpBarsWavesEngine {
                 let y1 = (h - v).clamp(0, h - 1) as usize;
                 let y2 = (h - drawn_to.max(1)).clamp(0, h - 1) as usize;
                 if y1 <= y2 {
-                    for y in y1..=y2 {
-                        self.pixels_rgb[y * w + x] = color;
+                    if k == 0 {
+                        // Crisp vertical aquatic/flame gradient along the live 1px column.
+                        let inv_v = 1.0 / (v.max(1) as f32);
+                        let inv_cap = 1.0 / h_cap.max(1.0);
+                        let is_fire = matches!(
+                            self.preset,
+                            WmpBarsPreset::FireStorm
+                        );
+                        for y in y1..=y2 {
+                            if is_fire && y == y1 && v >= 8 {
+                                // Crisp 1px pale-gold tip (#FFE48C) crowning each flame column.
+                                self.pixels_rgb[y * w + x] = 0x00FF_E48C;
+                                continue;
+                            }
+                            let h_px = (h - y as i32) as f32;
+                            let t_local = (h_px * inv_v).clamp(0.0, 1.0);
+                            let t_global = (h_px * inv_cap).clamp(0.0, 1.0);
+                            let t = (t_local * 0.78 + t_global * 0.22).clamp(0.0, 1.0);
+                            let lut_i = (t * 255.0 + 0.5) as usize;
+                            self.pixels_rgb[y * w + x] = self.live_grad_lut[lut_i.min(255)];
+                        }
+                    } else {
+                        // Older receding/rising 16-frame mist or flame trail slices.
+                        for y in y1..=y2 {
+                            self.pixels_rgb[y * w + x] = trail_col;
+                        }
                     }
                 }
                 drawn_to = v + 1;
@@ -723,14 +1156,32 @@ impl WmpBarsWavesEngine {
         self.pixels_rgb.fill(BG_BLACK);
         let w = self.width as i32;
         let h = self.height as i32;
-        let bar_w = 5i32;
-        let spacing = 1i32;
+
+        // Clean 56-64 slender bars: at 960px -> 64 bars of 11px width with 3px black gaps.
+        let margin = (w / 40).clamp(4, 24);
+        let usable = (w - 2 * margin).max(64);
+        let spacing = if w >= 640 {
+            3i32
+        } else if w >= 420 {
+            2i32
+        } else {
+            1i32
+        };
+        let target_bars = 64i32;
+        let raw_pitch = (usable + spacing) / target_bars;
+        let (n_bars, bar_w) = if raw_pitch >= spacing + 3 {
+            let bw = (raw_pitch - spacing).clamp(3, 14);
+            (target_bars as usize, bw)
+        } else {
+            let bw = 3i32;
+            let pitch = bw + spacing;
+            let fit = ((usable + spacing) / pitch).clamp(16, 64) as usize;
+            (fit, bw)
+        };
         let pitch = bar_w + spacing;
-        let max_fit = ((w + spacing) / pitch).clamp(1, 64) as usize;
-        let n_bars = max_fit.min(64);
         let total_w = (n_bars as i32) * pitch - spacing;
         let xoff = ((w - total_w) / 2).max(0);
-        let h_scale = (h - 6).max(1) as f32 * 0.94;
+        let h_scale = (h - 14).max(1) as f32 * 0.80;
         let denom = n_bars.saturating_sub(1).max(1) as f32;
 
         for i in 0..n_bars {
@@ -738,28 +1189,27 @@ impl WmpBarsWavesEngine {
                 let u = i as f32 / denom;
                 let sl = sample_spec64_smooth(spec_l_64, u);
                 let sr = sample_spec64_smooth(spec_r_64, u);
-                let val = sl.max(sr);
-                (val * h_scale).round() as i32
+                (sl.max(sr) * h_scale).round() as i32
             } else {
                 0
             };
 
-            let lv = self.level_fall(target_h.min(h - 4), i, spec);
+            let lv = self.level_fall(target_h.min(h - 8), i, spec);
             let pk = self.peak_update(lv, i, spec);
 
             let x1 = xoff + (i as i32) * pitch;
             let x2 = (x1 + bar_w - 1).min(w - 1);
 
-            let bar_top = lv.clamp(0, h - 3);
+            let bar_top = lv.clamp(0, h - 6);
             if bar_top > 0 {
                 let y1 = (h - bar_top).clamp(0, h - 1);
-                self.fill_rect(x1, y1, x2, h - 1, spec.level_color);
+                self.fill_rect_vertical_lut(x1, y1, x2, h - 1);
             }
 
             if pk > 0 {
-                // Crisp 2px peak cap strictly above the bar top.
-                let cap_h = pk.max(bar_top).clamp(1, h - 2);
-                let y_bot = (h - cap_h - 1).clamp(1, h - 1);
+                // Crisp 2px peak cap strictly above the bar top (with 1px clean black separation).
+                let cap_h = pk.max(bar_top).clamp(1, h - 5);
+                let y_bot = (h - cap_h - 2).clamp(1, h - 1);
                 let y_top = (y_bot - 1).max(0);
                 self.fill_rect(x1, y_top, x2, y_bot, spec.peak_color);
             }
@@ -767,10 +1217,11 @@ impl WmpBarsWavesEngine {
     }
 
     fn step_scope(&mut self, spec: BarsPresetSpec, active: bool, wave_l: &[f32]) {
-        // Subtle CRT phosphor fade toward black on every 30 Hz step.
+        // Fast vintage CRT phosphor fade (* 0.62 per 30 Hz step -> clean zero convergence).
+        let fade_q8 = spec.fade_rate;
         for px in &mut self.pixels_rgb {
             if *px != BG_BLACK {
-                *px = step_toward_rgb(*px, BG_BLACK, spec.fade_rate);
+                *px = fade_rgb_mul_q8(*px, fade_q8);
             }
         }
 
@@ -780,78 +1231,40 @@ impl WmpBarsWavesEngine {
 
         let w = self.width as usize;
         let h = self.height as usize;
-        let yc_i = (h / 2) as i32;
+        let yc_row = h / 2;
 
-        // Subtle faint horizontal center baseline during active playback.
-        let baseline_col = 0x0012_2604;
-        let row_off = (yc_i as usize) * w;
+        // Ultra-faint center hairline (#0C180A) during active playback.
+        let baseline_col = spec.peak_color;
+        let row_off = yc_row * w;
         for x in 0..w {
-            self.pixels_rgb[row_off + x] = max_blend_rgb(self.pixels_rgb[row_off + x], baseline_col);
+            self.pixels_rgb[row_off + x] =
+                max_blend_rgb(self.pixels_rgb[row_off + x], baseline_col);
         }
 
         let yc = (h as f32) * 0.5;
-        let amp = (h as f32) * 0.42;
-        let glow_col = 0x003B_5C05;
+        let amp = (h as f32) * 0.38;
+        let glow_col = spec.level_base_color;
         let core_col = spec.level_color;
         let denom = w.saturating_sub(1).max(1) as f32;
 
-        let mut y_prev = (yc - sample_wave_interp(wave_l, 0.0) * amp)
-            .round()
-            .clamp(1.0, (h - 2) as f32) as i32;
+        let mut y_prev = (yc - sample_wave_smooth(wave_l, 0.0) * amp).clamp(2.0, (h - 3) as f32);
 
         for x in 1..w {
             let u = x as f32 / denom;
-            let s = sample_wave_interp(wave_l, u);
-            let y = (yc - s * amp).round().clamp(1.0, (h - 2) as f32) as i32;
-            self.draw_scope_segment((x - 1) as i32, y_prev, x as i32, y, core_col, glow_col);
+            let s = sample_wave_smooth(wave_l, u);
+            let y = (yc - s * amp).clamp(2.0, (h - 3) as f32);
+            draw_aa_scope_segment(
+                &mut self.pixels_rgb,
+                w,
+                h,
+                (x - 1) as f32,
+                y_prev,
+                x as f32,
+                y,
+                core_col,
+                glow_col,
+            );
             y_prev = y;
-        }
-    }
-
-    fn draw_scope_segment(
-        &mut self,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-        core_col: u32,
-        glow_col: u32,
-    ) {
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let dx = (x1 - x0).abs();
-        let dy = (y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx - dy;
-        let mut x = x0;
-        let mut y = y0;
-
-        loop {
-            if x >= 0 && x < w && y >= 0 && y < h {
-                let idx = (y as usize) * (w as usize) + (x as usize);
-                self.pixels_rgb[idx] = core_col;
-                if y > 0 {
-                    let up = idx - (w as usize);
-                    self.pixels_rgb[up] = max_blend_rgb(self.pixels_rgb[up], glow_col);
-                }
-                if y + 1 < h {
-                    let dn = idx + (w as usize);
-                    self.pixels_rgb[dn] = max_blend_rgb(self.pixels_rgb[dn], glow_col);
-                }
-            }
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = err * 2;
-            if e2 > -dy {
-                err -= dy;
-                x += sx;
-            }
-            if e2 < dx {
-                err += dx;
-                y += sy;
-            }
         }
     }
 
@@ -875,6 +1288,30 @@ impl WmpBarsWavesEngine {
             self.pixels_rgb[row + (x1 as usize)..=row + (x2 as usize)].fill(color);
         }
     }
+
+    /// Fills a vertical bar with subtle emerald-to-chartreuse brightness using `live_grad_lut`.
+    #[inline]
+    fn fill_rect_vertical_lut(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let x1 = x1.clamp(0, w - 1) as usize;
+        let x2 = x2.clamp(0, w - 1) as usize;
+        let y1 = y1.clamp(0, h - 1);
+        let y2 = y2.clamp(0, h - 1);
+        if x1 > x2 || y1 > y2 {
+            return;
+        }
+        let wu = w as usize;
+        let span = (y2 - y1).max(1) as f32;
+        for y in y1..=y2 {
+            // `t = 0.0` at bottom (`y2`), `t = 1.0` at top (`y1`).
+            let t = ((y2 - y) as f32 / span).clamp(0.0, 1.0);
+            let lut_i = (t * 255.0 + 0.5) as usize;
+            let color = self.live_grad_lut[lut_i.min(255)];
+            let row = (y as usize) * wu;
+            self.pixels_rgb[row + x1..=row + x2].fill(color);
+        }
+    }
 }
 
 // =============================================================================
@@ -883,13 +1320,13 @@ impl WmpBarsWavesEngine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WmpAlchemyPreset {
-    /// Auto-cycles warp kernels + beams smoothly every ~10-14 seconds like WMP Alchemy "Random".
+    /// Auto-cycles warp kernels + beams + harmonies smoothly every ~10-14 seconds.
     Random,
-    /// StretchShift spiral tunnel + WonderWave & AtomBalls silky trails.
+    /// StretchShift spiral tunnel + 1px WonderWave & delicate spark-orb silk trails.
     SwirlSilk,
-    /// ShiftOScope 4-way mirror/polar reflection + SuperStar & WonderWave.
+    /// ShiftOScope 4-way mirror/polar reflection + 1px crystalline SuperStar & WonderWave.
     Kaleidoscope,
-    /// CombShear alternating shear ribbons + WonderWave & AtomBalls.
+    /// CombShear alternating shear ribbons + 1px WonderWave & delicate spark-orb trails.
     CombRibbon,
 }
 
@@ -927,9 +1364,18 @@ impl WmpAlchemyPreset {
             Self::CombRibbon => 0x414C_4348_434F_4D42,
         }
     }
+
+    const fn initial_harmony_idx(self) -> usize {
+        match self {
+            Self::Random => 0,
+            Self::SwirlSilk => 0,
+            Self::Kaleidoscope => 1,
+            Self::CombRibbon => 3,
+        }
+    }
 }
 
-// ---- WMP ColorFader (quarter-sine ease between vivid saturated colors) ----
+// ---- Harmonious WMP ColorFader (quarter-sine ease strictly within active harmony) ----
 
 #[derive(Clone, Copy, Debug)]
 struct ColorFader {
@@ -944,12 +1390,12 @@ struct ColorFader {
 }
 
 impl ColorFader {
-    fn new(rng: &mut WmpRng) -> Self {
-        let from = rng.vivid_rgb();
-        let to = rng.vivid_rgb();
-        let period = rng.range_i32(30, 90) as u32;
+    fn new(harmony: &AlchemyHarmony, rng: &mut WmpRng) -> Self {
+        let from = harmony.sample_any(rng);
+        let to = harmony.sample_any(rng);
+        let period = rng.range_i32(45, 110) as u32;
         Self {
-            max_period: 95,
+            max_period: 110,
             tick: 0,
             period,
             segments: 1,
@@ -976,11 +1422,18 @@ impl ColorFader {
         self.cur = from;
     }
 
+    /// Gracefully transitions from the current color into a new harmony target
+    /// when stages rotate so palettes never pop abruptly.
+    fn transition_to(&mut self, target: u32, rng: &mut WmpRng) {
+        let period = rng.range_i32(45, 75) as u32;
+        self.reset(self.cur, target, period, 1, rng);
+    }
+
     fn set_total_steps(&mut self, total_steps: u32) {
         self.period = (total_steps / self.segments.max(1)).max(1);
     }
 
-    fn step(&mut self, rng: &mut WmpRng) {
+    fn step_in_harmony(&mut self, harmony: &AlchemyHarmony, rng: &mut WmpRng) {
         self.tick += 1;
         if self.tick <= self.period {
             let phase = (self.tick as f32 / self.period as f32) * FRAC_PI_2;
@@ -989,14 +1442,14 @@ impl ColorFader {
             let total = self.segments.saturating_mul(self.period).max(1);
             self.reset(self.to, self.from, total, self.segments, rng);
         } else {
-            let next_period = (rng.next_u32() % self.max_period.max(1)) + 20;
-            let next_col = rng.vivid_rgb();
+            let next_period = (rng.next_u32() % self.max_period.max(1)) + 35;
+            let next_col = harmony.sample_any(rng);
             self.reset(self.cur, next_col, next_period, 1, rng);
         }
     }
 }
 
-// ---- WMP Shift Warp Kernels (exact destination -> source coordinate maps) ----
+// ---- WMP Shift Warp Kernels (tuned for silky continuous flow at 720x450) ----
 
 #[derive(Clone, Copy, Debug)]
 struct StretchParams {
@@ -1011,19 +1464,19 @@ struct StretchParams {
 
 impl StretchParams {
     fn randomize(w: i32, h: i32, rng: &mut WmpRng) -> Self {
-        let sin_shake = rng.chance(1, 2);
-        let sin_loops = rng.range_i32(2, 9);
+        let sin_shake = rng.chance(1, 3);
+        let sin_loops = rng.range_i32(2, 6);
         let rotation = if sin_shake {
-            let mag = rng.range_f32(0.06, 0.20) as f64;
+            let mag = rng.range_f32(0.022, 0.052) as f64;
             if rng.chance(1, 2) { mag } else { -mag }
         } else {
-            let mag = rng.range_f32(0.03, 0.095) as f64;
+            let mag = rng.range_f32(0.014, 0.036) as f64;
             if rng.chance(1, 2) { mag } else { -mag }
         };
-        let move_pct = rng.range_f32(0.06, 0.22) as f64;
-        let flow_point = rng.chance(1, 2);
-        let pct_x = rng.range_f32(0.25, 0.75) as f64;
-        let pct_y = rng.range_f32(0.25, 0.75) as f64;
+        let move_pct = rng.range_f32(0.035, 0.095) as f64;
+        let flow_point = rng.chance(1, 3);
+        let pct_x = rng.range_f32(0.34, 0.66) as f64;
+        let pct_y = rng.range_f32(0.34, 0.66) as f64;
         let pole_x = (w as f64 * pct_x) as i32;
         let pole_y = (h as f64 * pct_y) as i32;
         let cx = if flow_point { pole_x } else { w / 2 };
@@ -1059,7 +1512,7 @@ impl StretchParams {
         };
         let a_src = a0 + w_rot * self.rotation;
         let (s, c) = a_src.sin_cos();
-        ((c * r_src) as i32 + self.cx, (s * r_src) as i32 + self.cy)
+        ((c * r_src).round() as i32 + self.cx, (s * r_src).round() as i32 + self.cy)
     }
 }
 
@@ -1073,7 +1526,7 @@ struct CombParams {
 impl CombParams {
     fn randomize(rng: &mut WmpRng) -> Self {
         Self {
-            width: rng.range_i32(8, 24),
+            width: rng.range_i32(14, 34),
             speed: rng.range_i32(1, 3),
             vertical: rng.chance(1, 3),
         }
@@ -1123,8 +1576,8 @@ impl LinearParams {
             y_shift = rng.range_i32(-3, 3);
         }
         let falloff = rng.chance(2, 3);
-        let fall_pct_x = rng.range_f32(0.015, 0.085) as f64;
-        let fall_pct_y = rng.range_f32(0.015, 0.085) as f64;
+        let fall_pct_x = rng.range_f32(0.008, 0.026) as f64;
+        let fall_pct_y = rng.range_f32(0.008, 0.026) as f64;
         Self {
             x_shift,
             y_shift,
@@ -1133,7 +1586,7 @@ impl LinearParams {
             sy: 1.0 + fall_pct_y,
             fall_dir: rng.range_i32(0, 7) as u8,
             sin_shake: rng.range_i32(0, 2) as u8,
-            sin_loops: rng.range_i32(2, 12),
+            sin_loops: rng.range_i32(2, 8),
         }
     }
 
@@ -1178,10 +1631,10 @@ impl LinearParams {
         }
         if self.sin_shake == 1 {
             let phase = (y as f64 / h as f64) * self.sin_loops as f64 * std::f64::consts::PI;
-            x += (phase.sin() * (3 * self.y_shift) as f64).round() as i32;
+            x += (phase.sin() * (2 * self.y_shift) as f64).round() as i32;
         } else if self.sin_shake == 2 {
             let phase = (x as f64 / w as f64) * self.sin_loops as f64 * std::f64::consts::PI;
-            y += (phase.sin() * (3 * self.x_shift) as f64).round() as i32;
+            y += (phase.sin() * (2 * self.x_shift) as f64).round() as i32;
         }
         (x, y)
     }
@@ -1211,7 +1664,7 @@ impl ScopeParams {
             1 => ScopeSubwarp::Linear(LinearParams::randomize(rng)),
             2 => ScopeSubwarp::Comb(CombParams::randomize(rng)),
             _ => {
-                let mag = rng.range_f32(0.04, 0.16) as f64;
+                let mag = rng.range_f32(0.015, 0.042) as f64;
                 ScopeSubwarp::Spin(if rng.chance(1, 2) { mag } else { -mag })
             }
         };
@@ -1367,10 +1820,47 @@ fn build_warp_table(table: &mut [u32], primary: WarpKernel, secondary: Option<Wa
     }
 }
 
-/// WMP `ShiftMoveBits`: table gather into `dst`, then 5-tap blur
-/// `m = avg(U, D, L, R); out = (3*m + center) / 4` back into `src` with gentle
-/// tail decay so trails stay luminous without saturating white.
-fn shift_move_bits(surf_a: &mut [u32], surf_b: &mut [u32], table: &[u32], decay: u32) {
+/// Precomputes a gentle elliptical edge vignette decay map (`0..=14` extra per-tick
+/// channel subtraction near edges/corners) so trails dissolve into velvet black at
+/// the frame borders while keeping the central stage luminous and unattenuated.
+fn build_vignette_decay() -> Vec<u8> {
+    let w = ALCHEMY_W as usize;
+    let h = ALCHEMY_H as usize;
+    let mut map = vec![0u8; ALCHEMY_PIXELS];
+    let inv_rx = 1.0 / (ALCHEMY_W as f32 * 0.5);
+    let inv_ry = 1.0 / (ALCHEMY_H as f32 * 0.5);
+    let cx = ALCHEMY_W as f32 * 0.5;
+    let cy = ALCHEMY_H as f32 * 0.5;
+
+    for y in 0..h {
+        let ny = (y as f32 - cy) * inv_ry;
+        let ny2 = ny * ny;
+        let row = y * w;
+        for x in 0..w {
+            let nx = (x as f32 - cx) * inv_rx;
+            let r = (nx * nx + ny2).sqrt();
+            let extra = if r <= 0.72 {
+                0u8
+            } else {
+                let t = ((r - 0.72) / 0.45).clamp(0.0, 1.0);
+                (t * t * 12.0).round() as u8
+            };
+            map[row + x] = extra;
+        }
+    }
+    map
+}
+
+/// Crisp Alchemy feedback step: O(N) warp table gather into `surf_b`, then
+/// sharpen-preserving 4-neighbor blend `(avg4 + 2 * center) / 3` with clean
+/// `sub_sat` tail fade and gentle radial edge vignette back into `surf_a`.
+fn shift_move_bits(
+    surf_a: &mut [u32],
+    surf_b: &mut [u32],
+    table: &[u32],
+    vignette_decay: &[u8],
+    base_decay: u32,
+) {
     let w = ALCHEMY_W as usize;
     let h = ALCHEMY_H as usize;
 
@@ -1379,7 +1869,7 @@ fn shift_move_bits(surf_a: &mut [u32], surf_b: &mut [u32], table: &[u32], decay:
         *dst_px = surf_a[src_idx as usize];
     }
 
-    // 2. WMP exact packed RB/G 4-neighbor blur + gentle fade-to-black tail decay
+    // 2. Crisp sharpen-preserving blend `(avg4 + 2 * center) / 3` + clean tail decay
     for y in 1..(h - 1) {
         let row = y * w;
         surf_a[row] = BG_BLACK;
@@ -1392,208 +1882,52 @@ fn shift_move_bits(surf_a: &mut [u32], surf_b: &mut [u32], table: &[u32], decay:
             let r = surf_b[i + 1];
             let c = surf_b[i];
 
-            let m_rb = (((u & RB_MASK) + (d & RB_MASK) + (l & RB_MASK) + (r & RB_MASK)) >> 2) & RB_MASK;
-            let m_g = (((u & G_MASK) + (d & G_MASK) + (l & G_MASK) + (r & G_MASK)) >> 2) & G_MASK;
-            let out_rb = ((m_rb * 3 + (c & RB_MASK)) >> 2) & RB_MASK;
-            let out_g = ((m_g * 3 + (c & G_MASK)) >> 2) & G_MASK;
-            let blurred = out_rb | out_g;
+            // Fast-path clean velvet-black negative space (~60%+ of pixels).
+            if (u | d | l | r | c) == BG_BLACK {
+                surf_a[i] = BG_BLACK;
+                continue;
+            }
 
-            surf_a[i] = if decay > 0 && blurred != BG_BLACK {
-                fade_rgb_sub(blurred, decay)
-            } else {
-                blurred
-            };
+            let avg_r = (((u >> 16) & 0xFF)
+                + ((d >> 16) & 0xFF)
+                + ((l >> 16) & 0xFF)
+                + ((r >> 16) & 0xFF))
+                >> 2;
+            let avg_g = (((u >> 8) & 0xFF)
+                + ((d >> 8) & 0xFF)
+                + ((l >> 8) & 0xFF)
+                + ((r >> 8) & 0xFF))
+                >> 2;
+            let avg_b = ((u & 0xFF) + (d & 0xFF) + (l & 0xFF) + (r & 0xFF)) >> 2;
+
+            let cr = (c >> 16) & 0xFF;
+            let cg = (c >> 8) & 0xFF;
+            let cb = c & 0xFF;
+
+            let sub = base_decay + vignette_decay[i] as u32;
+            let out_r = ((avg_r + (cr << 1)) / 3).saturating_sub(sub);
+            let out_g = ((avg_g + (cg << 1)) / 3).saturating_sub(sub);
+            let out_b = ((avg_b + (cb << 1)) / 3).saturating_sub(sub);
+            surf_a[i] = (out_r << 16) | (out_g << 8) | out_b;
         }
     }
 
-    // Border rows stay pitch black (matches WMP Shift border fill).
+    // Border rows stay pitch black.
     surf_a[..w].fill(BG_BLACK);
     surf_a[(h - 1) * w..].fill(BG_BLACK);
 }
 
-// ---- Shared WMP Alchemy Pen (Jagged polyline + glowing brush + 5-tap blur) ----
+// ---- Shared WMP Alchemy 1px Anti-Aliased Filament Pen ----
 
 #[derive(Clone, Copy, Debug)]
 struct PenConfig {
-    brush_mode: u8,
-    blend_amt: f32,
+    alpha: f32,
     max_steps: usize,
     amplitude: f32,
     envelope: u8,
     loops: u32,
     fold: bool,
     mirrored: bool,
-}
-
-#[inline]
-fn blur5_in_place(surf: &mut [u32], p: usize, w: usize) {
-    let a = surf[p - w];
-    let b = surf[p + w];
-    let c = surf[p - 1];
-    let d = surf[p + 1];
-    let e = surf[p];
-    let r = (((a >> 16) & 0xFF)
-        + ((b >> 16) & 0xFF)
-        + ((c >> 16) & 0xFF)
-        + ((d >> 16) & 0xFF)
-        + ((e >> 16) & 0xFF))
-        / 5;
-    let g = (((a >> 8) & 0xFF)
-        + ((b >> 8) & 0xFF)
-        + ((c >> 8) & 0xFF)
-        + ((d >> 8) & 0xFF)
-        + ((e >> 8) & 0xFF))
-        / 5;
-    let bl = ((a & 0xFF) + (b & 0xFF) + (c & 0xFF) + (d & 0xFF) + (e & 0xFF)) / 5;
-    surf[p] = (r << 16) | (g << 8) | bl;
-}
-
-#[inline]
-fn deposit_brush(surf: &mut [u32], x: i32, y: i32, col: u32, brush_mode: u8, blend_amt: f32) {
-    let w = ALCHEMY_W as i32;
-    let h = ALCHEMY_H as i32;
-    if x < 2 || y < 2 || x >= w - 2 || y >= h - 2 {
-        return;
-    }
-    let wu = w as usize;
-    let p = (y as usize) * wu + (x as usize);
-    match brush_mode {
-        1 => {
-            // Hard core + 70% glowing plus halo (2-3px silky beam)
-            surf[p] = col;
-            surf[p + 1] = lerp_rgb(col, surf[p + 1], 0.30);
-            surf[p - 1] = lerp_rgb(col, surf[p - 1], 0.30);
-            surf[p + wu] = lerp_rgb(col, surf[p + wu], 0.30);
-            surf[p - wu] = lerp_rgb(col, surf[p - wu], 0.30);
-        }
-        _ => {
-            // Core + tunable halo + 3x3 soft blur (WMP brush mode 2/3)
-            surf[p] = col;
-            surf[p + 1] = lerp_rgb(col, surf[p + 1], blend_amt);
-            surf[p - 1] = lerp_rgb(col, surf[p - 1], blend_amt);
-            surf[p + wu] = lerp_rgb(col, surf[p + wu], blend_amt);
-            surf[p - wu] = lerp_rgb(col, surf[p - wu], blend_amt);
-            for dy in -1isize..=1 {
-                let row_p = (p as isize + dy * wu as isize) as usize;
-                blur5_in_place(surf, row_p - 1, wu);
-                blur5_in_place(surf, row_p, wu);
-                blur5_in_place(surf, row_p + 1, wu);
-            }
-        }
-    }
-}
-
-fn draw_dda_segment(
-    surf: &mut [u32],
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    col: u32,
-    brush_mode: u8,
-    blend_amt: f32,
-) {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let adx = dx.abs();
-    let ady = dy.abs();
-    if adx == 0 && ady == 0 {
-        deposit_brush(surf, x0, y0, col, brush_mode, blend_amt);
-        return;
-    }
-    let sx = dx.signum();
-    let sy = dy.signum();
-    let mut x = x0;
-    let mut y = y0;
-    let mut err = 0;
-
-    if ady < adx {
-        for _ in 0..adx {
-            deposit_brush(surf, x, y, col, brush_mode, blend_amt);
-            err += ady;
-            if err > adx {
-                y += sy;
-                err -= adx;
-            }
-            x += sx;
-        }
-    } else {
-        for _ in 0..ady {
-            deposit_brush(surf, x, y, col, brush_mode, blend_amt);
-            err += adx;
-            if err > ady {
-                x += sx;
-                err -= ady;
-            }
-            y += sy;
-        }
-    }
-}
-
-fn clip_and_draw_segment(
-    surf: &mut [u32],
-    mut x0: i32,
-    mut y0: i32,
-    mut x1: i32,
-    mut y1: i32,
-    col: u32,
-    brush_mode: u8,
-    blend_amt: f32,
-) {
-    let lo = 2i32;
-    let hx = ALCHEMY_W as i32 - 3;
-    let hy = ALCHEMY_H as i32 - 3;
-
-    // Cohen-Sutherland style clipping into [lo, hx] x [lo, hy]
-    let outcode = |x: i32, y: i32| -> u8 {
-        let mut c = 0u8;
-        if x < lo {
-            c |= 1;
-        } else if x > hx {
-            c |= 2;
-        }
-        if y < lo {
-            c |= 4;
-        } else if y > hy {
-            c |= 8;
-        }
-        c
-    };
-
-    let mut c0 = outcode(x0, y0);
-    let mut c1 = outcode(x1, y1);
-    for _ in 0..8 {
-        if (c0 | c1) == 0 {
-            draw_dda_segment(surf, x0, y0, x1, y1, col, brush_mode, blend_amt);
-            return;
-        }
-        if (c0 & c1) != 0 {
-            return;
-        }
-        let c_out = if c0 != 0 { c0 } else { c1 };
-        let (nx, ny) = if (c_out & 8) != 0 {
-            let t = (hy - y0) as f32 / (y1 - y0) as f32;
-            (x0 + ((x1 - x0) as f32 * t).round() as i32, hy)
-        } else if (c_out & 4) != 0 {
-            let t = (lo - y0) as f32 / (y1 - y0) as f32;
-            (x0 + ((x1 - x0) as f32 * t).round() as i32, lo)
-        } else if (c_out & 2) != 0 {
-            let t = (hx - x0) as f32 / (x1 - x0) as f32;
-            (hx, y0 + ((y1 - y0) as f32 * t).round() as i32)
-        } else {
-            let t = (lo - x0) as f32 / (x1 - x0) as f32;
-            (lo, y0 + ((y1 - y0) as f32 * t).round() as i32)
-        };
-        if c_out == c0 {
-            x0 = nx;
-            y0 = ny;
-            c0 = outcode(x0, y0);
-        } else {
-            x1 = nx;
-            y1 = ny;
-            c1 = outcode(x1, y1);
-        }
-    }
 }
 
 #[inline]
@@ -1616,13 +1950,15 @@ fn wiggle_offset(
     };
     let u = j as f32 / steps.max(1) as f32;
     let sample = match (wave_l.is_empty(), wave_r.is_empty()) {
-        (false, false) => 0.5 * (sample_wave_interp(wave_l, u) + sample_wave_interp(wave_r, u)),
-        (false, true) => sample_wave_interp(wave_l, u),
-        (true, false) => sample_wave_interp(wave_r, u),
+        (false, false) => 0.5 * (sample_wave_smooth(wave_l, u) + sample_wave_smooth(wave_r, u)),
+        (false, true) => sample_wave_smooth(wave_l, u),
+        (true, false) => sample_wave_smooth(wave_r, u),
         (true, true) => 0.0,
     };
     let env = match cfg.envelope {
-        0 => ((cfg.loops as f32) * (i as f32 / steps.max(1) as f32) * PI).sin().abs(),
+        0 => ((cfg.loops as f32) * (i as f32 / steps.max(1) as f32) * PI)
+            .sin()
+            .abs(),
         1 => {
             let hf = (steps / 2).max(1);
             let dist = if i < hf { i } else { (2 * hf).saturating_sub(i) };
@@ -1633,20 +1969,21 @@ fn wiggle_offset(
     sample * cfg.amplitude * env
 }
 
-fn draw_jagged_line(
+fn draw_jagged_filament(
     surf: &mut [u32],
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
     cfg: PenConfig,
     ramp: &mut ColorFader,
+    harmony: &AlchemyHarmony,
     wave_l: &[f32],
     wave_r: &[f32],
     rng: &mut WmpRng,
 ) {
-    let dx = (x1 - x0) as f32;
-    let dy = (y1 - y0) as f32;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
     let major = dx.abs().max(dy.abs()) as usize;
     let n_seg = cfg.max_steps.min(major + 1).max(2);
 
@@ -1654,64 +1991,69 @@ fn draw_jagged_line(
     let (s, c) = theta.sin_cos();
 
     let o0 = wiggle_offset(0, n_seg, cfg, wave_l, wave_r);
-    let mut ax = (x0 as f32 + o0 * c).round() as i32;
-    let mut ay = (y0 as f32 + o0 * s).round() as i32;
-    let mut bx = (x0 as f32 - o0 * c).round() as i32;
-    let mut by = (y0 as f32 - o0 * s).round() as i32;
+    let mut ax = x0 + o0 * c;
+    let mut ay = y0 + o0 * s;
+    let mut bx = x0 - o0 * c;
+    let mut by = y0 - o0 * s;
+
+    let wu = ALCHEMY_W as usize;
+    let hu = ALCHEMY_H as usize;
 
     ramp.set_total_steps(n_seg as u32);
     let mut col = ramp.cur;
-    ramp.step(rng);
+    ramp.step_in_harmony(harmony, rng);
 
     for i in 1..=n_seg {
         let o = wiggle_offset(i.min(n_seg - 1), n_seg, cfg, wave_l, wave_r);
         let t = i as f32 / n_seg as f32;
-        let cx = x0 as f32 + dx * t;
-        let cy = y0 as f32 + dy * t;
-        let qx = (cx + o * c).round() as i32;
-        let qy = (cy + o * s).round() as i32;
-        clip_and_draw_segment(surf, ax, ay, qx, qy, col, cfg.brush_mode, cfg.blend_amt);
+        let cx = x0 + dx * t;
+        let cy = y0 + dy * t;
+        let qx = cx + o * c;
+        let qy = cy + o * s;
+        draw_aa_line_blend(surf, wu, hu, ax, ay, qx, qy, col, cfg.alpha);
         ax = qx;
         ay = qy;
 
         if cfg.mirrored {
-            let rx = (cx - o * c).round() as i32;
-            let ry = (cy - o * s).round() as i32;
-            clip_and_draw_segment(surf, bx, by, rx, ry, col, cfg.brush_mode, cfg.blend_amt);
+            let rx = cx - o * c;
+            let ry = cy - o * s;
+            draw_aa_line_blend(surf, wu, hu, bx, by, rx, ry, col, cfg.alpha * 0.88);
             bx = rx;
             by = ry;
         }
 
         col = ramp.cur;
-        ramp.step(rng);
+        ramp.step_in_harmony(harmony, rng);
     }
 }
 
-fn draw_diameter(
+fn draw_diameter_filament(
     surf: &mut [u32],
-    cx: i32,
-    cy: i32,
+    cx: f32,
+    cy: f32,
     angle: f32,
     len: f32,
     cfg: PenConfig,
     ramp: &mut ColorFader,
+    harmony: &AlchemyHarmony,
     wave_l: &[f32],
     wave_r: &[f32],
     rng: &mut WmpRng,
 ) {
     let half = len * 0.5;
     let (sa, ca) = angle.sin_cos();
-    let x0 = cx + (ca * half).round() as i32;
-    let y0 = cy + (sa * half).round() as i32;
-    let x1 = cx - (ca * half).round() as i32;
-    let y1 = cy - (sa * half).round() as i32;
-    draw_jagged_line(surf, x0, y0, x1, y1, cfg, ramp, wave_l, wave_r, rng);
+    let x0 = cx + ca * half;
+    let y0 = cy + sa * half;
+    let x1 = cx - ca * half;
+    let y1 = cy - sa * half;
+    draw_jagged_filament(
+        surf, x0, y0, x1, y1, cfg, ramp, harmony, wave_l, wave_r, rng,
+    );
 }
 
-// ---- Beam Effect 1: WonderWave ----
+// ---- Beam Effect 1: WonderWave (crisp 1px silk wave filaments) ----
 
 struct WonderWaveState {
-    brush_mode: u8,
     points: usize,
     scale_mode: u8,
     sin_loops: u32,
@@ -1730,14 +2072,13 @@ struct WonderWaveState {
 }
 
 impl WonderWaveState {
-    fn new(rng: &mut WmpRng) -> Self {
+    fn new(harmony: &AlchemyHarmony, rng: &mut WmpRng) -> Self {
         let mut s = Self {
-            brush_mode: 1,
             points: 180,
             scale_mode: 0,
             sin_loops: 2,
-            scale_pct: 0.28,
-            spin: 0.04,
+            scale_pct: 0.18,
+            spin: 0.028,
             spin_mode: 1,
             bass_flex: false,
             mirrored: true,
@@ -1745,51 +2086,54 @@ impl WonderWaveState {
             cross_mode: 0,
             rotation: 0.0,
             cross_rotation: FRAC_PI_2,
-            color_a: ColorFader::new(rng),
-            color_b: ColorFader::new(rng),
-            ramp: ColorFader::new(rng),
+            color_a: ColorFader::new(harmony, rng),
+            color_b: ColorFader::new(harmony, rng),
+            ramp: ColorFader::new(harmony, rng),
         };
-        s.randomize(rng);
+        s.randomize(harmony, rng);
         s
     }
 
-    fn randomize(&mut self, rng: &mut WmpRng) {
-        self.brush_mode = if rng.chance(2, 3) { 1 } else { 2 };
-        self.points = rng.range_i32(110, 240) as usize;
+    fn randomize(&mut self, harmony: &AlchemyHarmony, rng: &mut WmpRng) {
+        self.points = rng.range_i32(140, 240) as usize;
         self.scale_mode = if rng.chance(3, 4) { 0 } else { 1 };
-        self.sin_loops = rng.range_i32(1, 4) as u32;
-        self.scale_pct = rng.range_f32(0.18, 0.38);
-        let spin_mag = rng.range_f32(0.02, 0.09);
+        self.sin_loops = rng.range_i32(1, 3) as u32;
+        self.scale_pct = rng.range_f32(0.13, 0.23);
+        let spin_mag = rng.range_f32(0.014, 0.046);
         self.spin = if rng.chance(1, 2) { spin_mag } else { -spin_mag };
         self.spin_mode = rng.range_i32(0, 2) as u8;
         self.bass_flex = rng.chance(1, 3);
-        self.mirrored = rng.chance(2, 3);
+        self.mirrored = rng.chance(1, 2);
         self.cross_line = rng.chance(1, 2);
         self.cross_mode = rng.range_i32(0, 2) as u8;
         self.cross_rotation = rng.range_f32(-FRAC_PI_2, FRAC_PI_2);
+        self.color_a
+            .transition_to(harmony.sample_primary_side(rng), rng);
+        self.color_b
+            .transition_to(harmony.sample_secondary_side(rng), rng);
     }
 
     fn render(
         &mut self,
         surf: &mut [u32],
+        harmony: &AlchemyHarmony,
         wave_l: &[f32],
         wave_r: &[f32],
         bass: f32,
         rng: &mut WmpRng,
     ) {
-        self.color_a.step(rng);
-        self.color_b.step(rng);
+        self.color_a.step_in_harmony(harmony, rng);
+        self.color_b.step_in_harmony(harmony, rng);
         self.ramp.reset(
-            self.color_b.cur,
             self.color_a.cur,
+            self.color_b.cur,
             self.points as u32,
             self.sin_loops * 2,
             rng,
         );
 
         let cfg = PenConfig {
-            brush_mode: self.brush_mode,
-            blend_amt: 0.20,
+            alpha: 0.78,
             max_steps: self.points,
             amplitude: self.scale_pct * ALCHEMY_H as f32,
             envelope: self.scale_mode,
@@ -1798,16 +2142,17 @@ impl WonderWaveState {
             mirrored: self.mirrored,
         };
 
-        let cx = (ALCHEMY_W / 2) as i32;
-        let cy = (ALCHEMY_H / 2) as i32;
-        let diag = ((ALCHEMY_W * ALCHEMY_W + ALCHEMY_H * ALCHEMY_H) as f32).sqrt();
+        let cx = ALCHEMY_W as f32 * 0.5;
+        let cy = ALCHEMY_H as f32 * 0.5;
+        // Keep filaments gracefully framed inside the velvet-black vignette stage.
+        let base_span = (ALCHEMY_W as f32).min(ALCHEMY_H as f32) * 1.18;
         let len = if self.bass_flex {
-            diag * (0.60 + 0.40 * bass.clamp(0.0, 1.0))
+            base_span * (0.68 + 0.30 * bass.clamp(0.0, 1.0))
         } else {
-            diag
+            base_span * 0.90
         };
 
-        draw_diameter(
+        draw_diameter_filament(
             surf,
             cx,
             cy,
@@ -1815,6 +2160,7 @@ impl WonderWaveState {
             len,
             cfg,
             &mut self.ramp,
+            harmony,
             wave_l,
             wave_r,
             rng,
@@ -1829,28 +2175,34 @@ impl WonderWaveState {
                 1 => self.cross_rotation + self.rotation,
                 _ => self.rotation,
             };
+            let cross_cfg = PenConfig {
+                alpha: 0.66,
+                mirrored: false,
+                ..cfg
+            };
             self.ramp.reset(
-                self.color_a.cur,
                 self.color_b.cur,
+                lerp_rgb(self.color_b.cur, harmony.highlight, 0.35),
                 self.points as u32,
                 self.sin_loops * 2,
                 rng,
             );
-            draw_diameter(
+            draw_diameter_filament(
                 surf,
                 cx,
                 cy,
                 a2,
-                len,
-                cfg,
+                len * 0.88,
+                cross_cfg,
                 &mut self.ramp,
+                harmony,
                 wave_l,
                 wave_r,
                 rng,
             );
         }
 
-        let b = (0.35 + bass).min(1.5);
+        let b = (0.35 + bass).min(1.4);
         match self.spin_mode {
             0 => self.rotation += b * b * self.spin,
             1 => self.rotation += b * self.spin,
@@ -1864,7 +2216,7 @@ impl WonderWaveState {
     }
 }
 
-// ---- Beam Effect 2: SuperStar ----
+// ---- Beam Effect 2: SuperStar (crystalline 1px anti-aliased star geometry) ----
 
 struct SuperStarState {
     scale: f32,
@@ -1877,120 +2229,144 @@ struct SuperStarState {
 }
 
 impl SuperStarState {
-    fn new(rng: &mut WmpRng) -> Self {
+    fn new(harmony: &AlchemyHarmony, rng: &mut WmpRng) -> Self {
         let mut s = Self {
-            scale: 0.72,
-            max_spin: 0.08,
+            scale: 0.60,
+            max_spin: 0.04,
             divisions: 7,
             angle: 0.0,
-            color_a: ColorFader::new(rng),
-            color_b: ColorFader::new(rng),
-            ramp: ColorFader::new(rng),
+            color_a: ColorFader::new(harmony, rng),
+            color_b: ColorFader::new(harmony, rng),
+            ramp: ColorFader::new(harmony, rng),
         };
-        s.randomize(rng);
+        s.randomize(harmony, rng);
         s
     }
 
-    fn randomize(&mut self, rng: &mut WmpRng) {
-        self.scale = rng.range_f32(0.55, 0.95);
-        self.divisions = rng.range_i32(6, 12) as usize;
-        let mag = rng.range_f32(0.03, 0.14);
+    fn randomize(&mut self, harmony: &AlchemyHarmony, rng: &mut WmpRng) {
+        self.scale = rng.range_f32(0.46, 0.68);
+        self.divisions = rng.range_i32(5, 8) as usize;
+        let mag = rng.range_f32(0.018, 0.055);
         self.max_spin = if rng.chance(1, 2) { mag } else { -mag };
+        self.color_a
+            .transition_to(harmony.sample_primary_side(rng), rng);
+        self.color_b
+            .transition_to(harmony.sample_secondary_side(rng), rng);
     }
 
     fn render(
         &mut self,
         surf: &mut [u32],
+        harmony: &AlchemyHarmony,
         spec_64: &[f32; 64],
         wave_l: &[f32],
         wave_r: &[f32],
         bass: f32,
         rng: &mut WmpRng,
     ) {
-        self.color_a.step(rng);
-        self.color_b.step(rng);
+        self.color_a.step_in_harmony(harmony, rng);
+        self.color_b.step_in_harmony(harmony, rng);
 
         let mid = spec_64[16..40]
             .iter()
             .map(|&v| sanitize_unit(v))
             .sum::<f32>()
             / 24.0;
-        self.angle += (0.20 + mid * 1.4) * self.max_spin;
+        self.angle += (0.20 + mid * 1.1) * self.max_spin;
         if self.angle > TAU {
             self.angle -= TAU;
         } else if self.angle < -TAU {
             self.angle += TAU;
         }
 
-        let n = self.divisions.clamp(6, 12);
-        let mut step_k = (n / 2) + 1;
-        if n == 10 || n == 12 {
-            step_k = 5;
-        }
+        let n = self.divisions.clamp(5, 8);
+        let step_k = match n {
+            5 | 6 => 2,
+            7 => 3,
+            _ => 3,
+        };
         let step_angle = (TAU / n as f32) * step_k as f32;
-        let cx = (ALCHEMY_W / 2) as i32;
-        let cy = (ALCHEMY_H / 2) as i32;
-        let base_r = ((ALCHEMY_H as f32 * 0.5) * self.scale) * (0.45 + 0.55 * bass.clamp(0.0, 1.0));
+        let cx = ALCHEMY_W as f32 * 0.5;
+        let cy = ALCHEMY_H as f32 * 0.5;
+        let max_r = ALCHEMY_H as f32 * 0.44;
+        let base_r = (ALCHEMY_H as f32 * 0.5 * self.scale) * (0.50 + 0.48 * bass.clamp(0.0, 1.0));
 
-        let cfg = PenConfig {
-            brush_mode: 2,
-            blend_amt: 0.45,
-            max_steps: 48,
-            amplitude: 34.0,
+        let ray_cfg = PenConfig {
+            alpha: 0.65,
+            max_steps: 44,
+            amplitude: 16.0,
+            envelope: 0,
+            loops: 1,
+            fold: true,
+            mirrored: false,
+        };
+
+        // 1. Delicate radial starburst filaments modulated by spec_64
+        let ray_step = TAU / n as f32;
+        for i in 0..n {
+            let band = sanitize_unit(spec_64[(i * 64 / n).min(63)]);
+            let r = (base_r * (0.62 + 0.52 * band)).min(max_r);
+            let th = self.angle + i as f32 * ray_step;
+            let (st, ct) = th.sin_cos();
+            let tx = cx + ct * r;
+            let ty = cy + st * r;
+            self.ramp
+                .reset(self.color_a.cur, harmony.highlight, 44, 1, rng);
+            draw_jagged_filament(
+                surf, cx, cy, tx, ty, ray_cfg, &mut self.ramp, harmony, wave_l, wave_r, rng,
+            );
+        }
+
+        // 2. Crisp star-polygon chords connecting outer starburst vertices
+        let chord_cfg = PenConfig {
+            alpha: 0.78,
+            max_steps: 56,
+            amplitude: 20.0,
             envelope: 0,
             loops: 2,
             fold: true,
             mirrored: false,
         };
-
-        // 1. Radial starburst rays modulated by spec_64
-        let ray_step = TAU / n as f32;
-        for i in 0..n {
-            let band = sanitize_unit(spec_64[(i * 64 / n).min(63)]);
-            let r = (base_r * (0.65 + 0.65 * band)).min(ALCHEMY_W as f32 * 0.48);
-            let th = self.angle + i as f32 * ray_step;
-            let (st, ct) = th.sin_cos();
-            let tx = cx + (ct * r) as i32;
-            let ty = cy + (st * r) as i32;
-            self.ramp
-                .reset(self.color_a.cur, self.color_b.cur, 48, 2, rng);
-            draw_jagged_line(surf, cx, cy, tx, ty, cfg, &mut self.ramp, wave_l, wave_r, rng);
-        }
-
-        // 2. Authentic WMP SuperStar polygon chords connecting starburst tips
         let mut th = self.angle;
         let first_band = sanitize_unit(spec_64[0]);
-        let r0 = (base_r * (0.75 + 0.45 * first_band)).min(ALCHEMY_W as f32 * 0.46);
-        let mut px = cx + (th.cos() * r0) as i32;
-        let mut py = cy + (th.sin() * r0) as i32;
+        let r0 = (base_r * (0.72 + 0.38 * first_band)).min(max_r);
+        let mut px = cx + th.cos() * r0;
+        let mut py = cy + th.sin() * r0;
         for i in 1..=n {
             th += step_angle;
             let band = sanitize_unit(spec_64[(i * 64 / n) % 64]);
-            let r = (base_r * (0.75 + 0.45 * band)).min(ALCHEMY_W as f32 * 0.46);
-            let qx = cx + (th.cos() * r) as i32;
-            let qy = cy + (th.sin() * r) as i32;
+            let r = (base_r * (0.72 + 0.38 * band)).min(max_r);
+            let qx = cx + th.cos() * r;
+            let qy = cy + th.sin() * r;
             self.ramp
-                .reset(self.color_a.cur, self.color_b.cur, 48, 3, rng);
-            draw_jagged_line(surf, px, py, qx, qy, cfg, &mut self.ramp, wave_l, wave_r, rng);
+                .reset(self.color_a.cur, self.color_b.cur, 56, 2, rng);
+            draw_jagged_filament(
+                surf, px, py, qx, qy, chord_cfg, &mut self.ramp, harmony, wave_l, wave_r, rng,
+            );
             px = qx;
             py = qy;
         }
     }
 }
 
-// ---- Beam Effect 3: AtomBalls ----
+// ---- Beam Effect 3: AtomBalls (delicate 3-5px luminous spark orbs + silk arc) ----
 
 struct AtomBallsState {
     x: f32,
     y: f32,
+    prev_x: f32,
+    prev_y: f32,
+    has_prev: bool,
     vx: f32,
     vy: f32,
+    orbit_angle: f32,
+    prev_ox: f32,
+    prev_oy: f32,
     friction: f32,
     base_radius: f32,
     radius: f32,
     spring_v: f32,
     damping: f32,
-    invert_colors: bool,
     flash_frames: u32,
     color_a: ColorFader,
     color_b: ColorFader,
@@ -1998,90 +2374,94 @@ struct AtomBallsState {
 }
 
 impl AtomBallsState {
-    fn new(rng: &mut WmpRng) -> Self {
+    fn new(harmony: &AlchemyHarmony, rng: &mut WmpRng) -> Self {
+        let init_x = ALCHEMY_W as f32 * 0.34;
+        let init_y = ALCHEMY_H as f32 * 0.36;
         let mut s = Self {
-            x: ALCHEMY_W as f32 * 0.30,
-            y: ALCHEMY_H as f32 * 0.35,
-            vx: 2.0,
-            vy: -1.5,
-            friction: 0.84,
-            base_radius: 18.0,
-            radius: 18.0,
+            x: init_x,
+            y: init_y,
+            prev_x: init_x,
+            prev_y: init_y,
+            has_prev: false,
+            vx: 2.8,
+            vy: -2.2,
+            orbit_angle: 0.0,
+            prev_ox: ALCHEMY_W as f32 * 0.65,
+            prev_oy: ALCHEMY_H as f32 * 0.50,
+            friction: 0.88,
+            base_radius: 4.0,
+            radius: 4.0,
             spring_v: 0.0,
-            damping: 0.68,
-            invert_colors: false,
+            damping: 0.65,
             flash_frames: 0,
-            color_a: ColorFader::new(rng),
-            color_b: ColorFader::new(rng),
-            ramp: ColorFader::new(rng),
+            color_a: ColorFader::new(harmony, rng),
+            color_b: ColorFader::new(harmony, rng),
+            ramp: ColorFader::new(harmony, rng),
         };
-        s.randomize(rng);
+        s.randomize(harmony, rng);
         s
     }
 
-    fn randomize(&mut self, rng: &mut WmpRng) {
-        self.x = rng.range_f32(ALCHEMY_W as f32 * 0.15, ALCHEMY_W as f32 * 0.85);
-        self.y = rng.range_f32(ALCHEMY_H as f32 * 0.15, ALCHEMY_H as f32 * 0.85);
-        self.vx = rng.range_f32(-3.5, 3.5);
-        self.vy = rng.range_f32(-3.5, 3.5);
-        self.base_radius = rng.range_f32(13.0, 26.0);
+    fn randomize(&mut self, harmony: &AlchemyHarmony, rng: &mut WmpRng) {
+        self.x = rng.range_f32(ALCHEMY_W as f32 * 0.24, ALCHEMY_W as f32 * 0.76);
+        self.y = rng.range_f32(ALCHEMY_H as f32 * 0.24, ALCHEMY_H as f32 * 0.76);
+        self.prev_x = self.x;
+        self.prev_y = self.y;
+        self.has_prev = false;
+        self.vx = rng.range_f32(-4.5, 4.5);
+        self.vy = rng.range_f32(-4.5, 4.5);
+        self.base_radius = rng.range_f32(3.4, 4.8);
         self.radius = self.base_radius;
         self.spring_v = 0.0;
-        self.damping = rng.range_f32(0.55, 0.85);
-        let p_a = rng.range_i32(15, 55) as u32;
-        let from_a = rng.vivid_rgb();
-        let to_a = rng.vivid_rgb();
-        self.color_a.reset(from_a, to_a, p_a, 1, rng);
-        let p_b = rng.range_i32(15, 55) as u32;
-        let from_b = rng.vivid_rgb();
-        let to_b = rng.vivid_rgb();
-        self.color_b.reset(from_b, to_b, p_b, 1, rng);
+        self.damping = rng.range_f32(0.58, 0.78);
+        self.color_a
+            .transition_to(harmony.sample_primary_side(rng), rng);
+        self.color_b
+            .transition_to(harmony.sample_secondary_side(rng), rng);
     }
 
-    fn draw_ball(&self, surf: &mut [u32], cx: i32, cy: i32, r: i32, alpha: f32) {
-        if r < 2 {
-            return;
-        }
+    /// Draws a delicate 3-5px luminous spark orb with smooth radial falloff and
+    /// pinpoint highlight core so warped trails become gossamer silk threads.
+    fn draw_spark_orb(
+        surf: &mut [u32],
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        alpha: f32,
+        halo_col: u32,
+        core_col: u32,
+    ) {
+        let r = radius.clamp(2.5, 5.5);
+        let r_outer = r + 1.5;
         let w = ALCHEMY_W as i32;
         let h = ALCHEMY_H as i32;
         let wu = ALCHEMY_W as usize;
-        let body_col = if self.invert_colors {
-            0x00FF_FFFF ^ self.color_a.cur
-        } else {
-            self.color_a.cur
-        };
-        let halo_col = self.color_b.cur;
-        let r_f = r as f32;
-        let r2 = r * r;
-        let margin = r + 4;
 
-        let x_min = (cx - margin).max(1);
-        let x_max = (cx + margin).min(w - 2);
-        let y_min = (cy - margin).max(1);
-        let y_max = (cy + margin).min(h - 2);
+        let x_min = (cx - r_outer).floor().max(1.0) as i32;
+        let x_max = (cx + r_outer).ceil().min((w - 2) as f32) as i32;
+        let y_min = (cy - r_outer).floor().max(1.0) as i32;
+        let y_max = (cy + r_outer).ceil().min((h - 2) as f32) as i32;
+        let inv_r = 1.0 / r_outer;
 
         for y in y_min..=y_max {
-            let dy = y - cy;
+            let dy = y as f32 - cy;
             let dy2 = dy * dy;
             let row = (y as usize) * wu;
             for x in x_min..=x_max {
-                let dx = x - cx;
-                let q = dx * dx + dy2;
-                let d = (r2 - q) as f32 / r_f;
-                if d <= -3.14 {
+                let dx = x as f32 - cx;
+                let dist = (dx * dx + dy2).sqrt();
+                if dist >= r_outer {
                     continue;
                 }
-                let idx = row + (x as usize);
-                let mut v = surf[idx];
-                if d >= 1.0 {
-                    let t = (d / r_f).clamp(0.0, 1.0);
-                    let f = (t * t * FRAC_PI_2).cos();
-                    v = lerp_rgb(body_col, v, (f * alpha).clamp(0.0, 1.0));
-                    surf[idx] = v;
-                }
-                if d > -3.14 && d < 3.14 {
-                    let g = (d.abs().cos() + 1.0) * 0.5;
-                    surf[idx] = lerp_rgb(v, halo_col, g);
+                let u = (1.0 - dist * inv_r).clamp(0.0, 1.0);
+                // Smooth quadratic halo + bright pinpoint core within 1.4px.
+                let falloff = u * u * alpha;
+                let core_mix = (1.0 - (dist / 1.8).min(1.0)).powf(1.6);
+                let px_col = lerp_rgb(halo_col, core_col, core_mix);
+                let q = (falloff.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+                if q > 0 {
+                    let idx = row + (x as usize);
+                    surf[idx] = lerp_rgb_q8(surf[idx], px_col, q);
                 }
             }
         }
@@ -2090,6 +2470,7 @@ impl AtomBallsState {
     fn render(
         &mut self,
         surf: &mut [u32],
+        harmony: &AlchemyHarmony,
         wave_l: &[f32],
         wave_r: &[f32],
         bass: f32,
@@ -2098,87 +2479,166 @@ impl AtomBallsState {
     ) {
         let w = ALCHEMY_W as f32;
         let h = ALCHEMY_H as f32;
+        let margin_x = w * 0.14;
+        let margin_y = h * 0.14;
 
-        // BouncePoint step + wall reflections
+        // Smooth orbital bounce kept well inside the central velvet vignette.
         self.x += self.vx;
         self.y += self.vy;
         let mut bounced = false;
-        if self.x < 12.0 || self.x > w - 12.0 {
-            self.x = self.x.clamp(12.0, w - 12.0);
-            self.vx = -self.vx;
+        if self.x < margin_x || self.x > w - margin_x {
+            self.x = self.x.clamp(margin_x, w - margin_x);
+            self.vx = -self.vx * 0.85;
             bounced = true;
         } else {
             self.vx *= self.friction;
         }
-        if self.y < 12.0 || self.y > h - 12.0 {
-            self.y = self.y.clamp(12.0, h - 12.0);
-            self.vy = -self.vy;
+        if self.y < margin_y || self.y > h - margin_y {
+            self.y = self.y.clamp(margin_y, h - margin_y);
+            self.vy = -self.vy * 0.85;
             bounced = true;
         } else {
             self.vy *= self.friction;
         }
 
-        let amp = (0.35 + bass * 0.95).clamp(0.25, 1.5);
+        let amp = (0.35 + bass * 0.85).clamp(0.25, 1.35);
         if !bounced {
-            let kick = 0.8 + bass * 3.8;
+            let kick = 0.65 + bass * 2.2;
             let sx = if rng.chance(1, 2) { 1.0 } else { -1.0 };
             let sy = if rng.chance(1, 2) { 1.0 } else { -1.0 };
-            // Gentle orbital tendency around center keeps the pair flowing smoothly
             let dx_c = self.x - w * 0.5;
             let dy_c = self.y - h * 0.5;
-            self.vx += sx * kick - dy_c * 0.012;
-            self.vy += sy * kick + dx_c * 0.012;
+            // Gentle centripetal pull + tangential swirl keeps smooth figure-eight orbits.
+            self.vx += sx * kick - dy_c * 0.015 - dx_c * 0.005;
+            self.vy += sy * kick + dx_c * 0.015 - dy_c * 0.005;
+            self.vx = self.vx.clamp(-8.5, 8.5);
+            self.vy = self.vy.clamp(-8.5, 8.5);
         }
 
-        // Spring-physics radius driven by bass
         self.spring_v += self.base_radius - self.radius;
-        self.spring_v = (0.8 * amp + self.spring_v) * self.damping;
-        self.radius = (self.radius + self.spring_v).clamp(8.0, 34.0);
+        self.spring_v = (0.35 * amp + self.spring_v) * self.damping;
+        self.radius = (self.radius + self.spring_v).clamp(3.0, 5.2);
 
-        let bx = self.x.round() as i32;
-        let by = self.y.round() as i32;
-        let mx = (ALCHEMY_W as i32) - bx;
-        let my = (ALCHEMY_H as i32) - by;
-
-        let mut r = (self.radius * (0.60 + 0.55 * bass.clamp(0.0, 1.0))).clamp(8.0, 32.0) as i32;
-        let mut alpha = (0.45 + 0.40 * bass.clamp(0.0, 1.0)).clamp(0.35, 0.90);
-        let r1: i32;
+        let r = (self.radius * (0.85 + 0.25 * bass.clamp(0.0, 1.0))).clamp(3.0, 5.4);
+        let alpha = (0.72 + 0.18 * bass.clamp(0.0, 1.0)).clamp(0.65, 0.90);
         if beat_triggered {
-            self.flash_frames = 5;
-            self.invert_colors = !self.invert_colors;
-            alpha = 0.40;
-            r = (r * 2).min(42);
-            r1 = r;
-        } else if self.flash_frames > 0 {
-            let scale = (self.flash_frames as f32) * 0.4;
-            r1 = ((r as f32) * scale).round().clamp(6.0, 42.0) as i32;
-        } else {
-            r1 = r;
+            self.flash_frames = 3;
         }
 
+        let bx = self.x;
+        let by = self.y;
+        let mx = w - bx;
+        let my = h - by;
+
+        // Subtle beat-triggered 1px AA spark filament bridging the twin spark orbs.
         if self.flash_frames > 0 {
-            // Jagged electric bolt between the dual point-reflected orbs
-            let segs = rng.range_i32(1, 6) as u32;
             self.ramp
-                .reset(self.color_a.cur, self.color_b.cur, 120, segs, rng);
+                .reset(self.color_b.cur, harmony.highlight, 96, 2, rng);
             let cfg = PenConfig {
-                brush_mode: 1,
-                blend_amt: 0.30,
-                max_steps: 120,
-                amplitude: 34.0,
+                alpha: 0.76,
+                max_steps: 96,
+                amplitude: 22.0,
                 envelope: 0,
                 loops: 2,
                 fold: true,
                 mirrored: false,
             };
-            draw_jagged_line(surf, bx, by, mx, my, cfg, &mut self.ramp, wave_l, wave_r, rng);
+            draw_jagged_filament(
+                surf, bx, by, mx, my, cfg, &mut self.ramp, harmony, wave_l, wave_r, rng,
+            );
             self.flash_frames -= 1;
         }
 
-        self.draw_ball(surf, bx, by, r1, alpha);
-        self.draw_ball(surf, mx, my, r, alpha);
-        self.color_a.step(rng);
-        self.color_b.step(rng);
+        // Connect previous -> current orb positions with 1px AA silk threads so fast
+        // orbiting spark orbs weave continuous ribbons instead of spaced dots.
+        let wu = ALCHEMY_W as usize;
+        let hu = ALCHEMY_H as usize;
+        if self.has_prev {
+            draw_aa_line_blend(
+                surf,
+                wu,
+                hu,
+                self.prev_x,
+                self.prev_y,
+                bx,
+                by,
+                self.color_a.cur,
+                0.70,
+            );
+            draw_aa_line_blend(
+                surf,
+                wu,
+                hu,
+                w - self.prev_x,
+                h - self.prev_y,
+                mx,
+                my,
+                self.color_b.cur,
+                0.70,
+            );
+        }
+
+        // Primary twin spark orbs (point-reflected across center)
+        Self::draw_spark_orb(surf, bx, by, r, alpha, self.color_a.cur, harmony.highlight);
+        Self::draw_spark_orb(surf, mx, my, r, alpha, self.color_b.cur, harmony.highlight);
+
+        // Secondary delicate companion spark pair orbiting softly out of phase
+        self.orbit_angle = (self.orbit_angle + 0.032 + 0.025 * bass.clamp(0.0, 1.0)) % TAU;
+        let (so, co) = self.orbit_angle.sin_cos();
+        let ox = w * 0.5 + co * (w * 0.21) * (0.76 + 0.24 * (self.orbit_angle * 2.0).sin());
+        let oy = h * 0.5 + so * (h * 0.26) * (0.76 + 0.24 * (self.orbit_angle * 1.5).cos());
+        if self.has_prev {
+            draw_aa_line_blend(
+                surf,
+                wu,
+                hu,
+                self.prev_ox,
+                self.prev_oy,
+                ox,
+                oy,
+                self.color_b.cur,
+                0.66,
+            );
+            draw_aa_line_blend(
+                surf,
+                wu,
+                hu,
+                w - self.prev_ox,
+                h - self.prev_oy,
+                w - ox,
+                h - oy,
+                self.color_a.cur,
+                0.66,
+            );
+        }
+        let r_sub = (r * 0.78).clamp(2.8, 4.2);
+        Self::draw_spark_orb(
+            surf,
+            ox,
+            oy,
+            r_sub,
+            alpha * 0.85,
+            self.color_b.cur,
+            harmony.highlight,
+        );
+        Self::draw_spark_orb(
+            surf,
+            w - ox,
+            h - oy,
+            r_sub,
+            alpha * 0.85,
+            self.color_a.cur,
+            harmony.highlight,
+        );
+
+        self.prev_x = bx;
+        self.prev_y = by;
+        self.prev_ox = ox;
+        self.prev_oy = oy;
+        self.has_prev = true;
+
+        self.color_a.step_in_harmony(harmony, rng);
+        self.color_b.step_in_harmony(harmony, rng);
     }
 }
 
@@ -2197,8 +2657,8 @@ impl BassBounceState {
         Self {
             zoom: 1.0,
             frame_count: 0,
-            bounce_frame: 40,
-            hover: 0.025,
+            bounce_frame: 44,
+            hover: 0.012,
         }
     }
 
@@ -2210,8 +2670,8 @@ impl BassBounceState {
     fn tick(&mut self, active: bool, bass: f32, beat_triggered: bool) {
         if active && beat_triggered {
             self.frame_count = 0;
-            // Subtle beat zoom punch inward (10%-14% zoom crop)
-            self.zoom = (0.90 - 0.04 * bass.clamp(0.0, 1.0)).clamp(0.84, 0.94);
+            // Subtle beat zoom punch inward (5%-9% zoom crop, never jarring)
+            self.zoom = (0.94 - 0.035 * bass.clamp(0.0, 1.0)).clamp(0.90, 0.96);
         }
         let target = if active {
             let phase = (self.frame_count % self.bounce_frame) as f32 / self.bounce_frame as f32;
@@ -2220,7 +2680,7 @@ impl BassBounceState {
             1.0
         };
         // Exact WMP 1/16 one-pole IIR relaxation back to 1.0
-        self.zoom = ((target + 15.0 * self.zoom) * 0.0625).clamp(0.82, 1.0);
+        self.zoom = ((target + 15.0 * self.zoom) * 0.0625).clamp(0.89, 1.0);
         if !active && (1.0 - self.zoom) < 0.002 {
             self.zoom = 1.0;
         }
@@ -2241,7 +2701,9 @@ pub struct WmpAlchemyEngine {
     surf_b: Vec<u32>,
     bgra_out: Vec<u8>,
     warp_table: Vec<u32>,
+    vignette_decay: Vec<u8>,
 
+    harmony_idx: usize,
     beams: BeamPair,
     cycle_frames_left: u32,
     random_kernel_idx: usize,
@@ -2258,9 +2720,11 @@ pub struct WmpAlchemyEngine {
 impl WmpAlchemyEngine {
     pub fn new(preset: WmpAlchemyPreset) -> Self {
         let mut rng = WmpRng::new(preset.seed());
-        let wonder_wave = WonderWaveState::new(&mut rng);
-        let super_star = SuperStarState::new(&mut rng);
-        let atom_balls = AtomBallsState::new(&mut rng);
+        let harmony_idx = preset.initial_harmony_idx();
+        let harmony = ALCHEMY_HARMONIES[harmony_idx];
+        let wonder_wave = WonderWaveState::new(&harmony, &mut rng);
+        let super_star = SuperStarState::new(&harmony, &mut rng);
+        let atom_balls = AtomBallsState::new(&harmony, &mut rng);
         let mut bgra_out = vec![0u8; ALCHEMY_PIXELS * 4];
         clear_bgra_black(&mut bgra_out);
 
@@ -2270,6 +2734,8 @@ impl WmpAlchemyEngine {
             surf_b: vec![BG_BLACK; ALCHEMY_PIXELS],
             bgra_out,
             warp_table: vec![0u32; ALCHEMY_PIXELS],
+            vignette_decay: build_vignette_decay(),
+            harmony_idx,
             beams: BeamPair::WaveAndBalls,
             cycle_frames_left: 0,
             random_kernel_idx: 0,
@@ -2280,7 +2746,7 @@ impl WmpAlchemyEngine {
             accum_dt: WMP_TICK_DT * 0.55,
             rng,
         };
-        engine.configure_stage();
+        engine.configure_stage(false);
         engine
     }
 
@@ -2308,12 +2774,14 @@ impl WmpAlchemyEngine {
         clear_bgra_black(&mut self.bgra_out);
         self.rng = WmpRng::new(self.preset.seed());
         self.random_kernel_idx = 0;
-        self.wonder_wave = WonderWaveState::new(&mut self.rng);
-        self.super_star = SuperStarState::new(&mut self.rng);
-        self.atom_balls = AtomBallsState::new(&mut self.rng);
+        self.harmony_idx = self.preset.initial_harmony_idx();
+        let harmony = ALCHEMY_HARMONIES[self.harmony_idx];
+        self.wonder_wave = WonderWaveState::new(&harmony, &mut self.rng);
+        self.super_star = SuperStarState::new(&harmony, &mut self.rng);
+        self.atom_balls = AtomBallsState::new(&harmony, &mut self.rng);
         self.bass_bounce.reset();
         self.accum_dt = WMP_TICK_DT * 0.55;
-        self.configure_stage();
+        self.configure_stage(false);
     }
 
     pub fn step(
@@ -2353,10 +2821,15 @@ impl WmpAlchemyEngine {
         (ALCHEMY_W, ALCHEMY_H, &self.bgra_out)
     }
 
-    fn configure_stage(&mut self) {
+    fn configure_stage(&mut self, advance_harmony: bool) {
         let w = ALCHEMY_W as i32;
         let h = ALCHEMY_H as i32;
+        // Cycle warp kernels + harmonies smoothly every ~10-14 seconds (300..420 ticks).
         self.cycle_frames_left = self.rng.range_i32(300, 420) as u32;
+        if advance_harmony {
+            self.harmony_idx = (self.harmony_idx + 1) % ALCHEMY_HARMONIES.len();
+        }
+        let harmony = ALCHEMY_HARMONIES[self.harmony_idx];
 
         let (primary, secondary, beams) = match self.preset {
             WmpAlchemyPreset::Random => {
@@ -2407,9 +2880,9 @@ impl WmpAlchemyEngine {
         };
 
         self.beams = beams;
-        self.wonder_wave.randomize(&mut self.rng);
-        self.super_star.randomize(&mut self.rng);
-        self.atom_balls.randomize(&mut self.rng);
+        self.wonder_wave.randomize(&harmony, &mut self.rng);
+        self.super_star.randomize(&harmony, &mut self.rng);
+        self.atom_balls.randomize(&harmony, &mut self.rng);
         build_warp_table(&mut self.warp_table, primary, secondary);
     }
 
@@ -2424,24 +2897,38 @@ impl WmpAlchemyEngine {
     ) {
         if active {
             if self.cycle_frames_left == 0 {
-                self.configure_stage();
+                self.configure_stage(true);
             } else {
                 self.cycle_frames_left -= 1;
             }
         }
 
-        // 1. Warp + 5-tap blur feedback pass. Stronger decay on silence so trails settle cleanly.
-        let decay = if active { 1 } else { 4 };
-        shift_move_bits(&mut self.surf_a, &mut self.surf_b, &self.warp_table, decay);
+        // 1. Warp + crisp sharpen-preserving blend + clean sub_sat decay + edge vignette.
+        let base_decay = if active { 5 } else { 11 };
+        shift_move_bits(
+            &mut self.surf_a,
+            &mut self.surf_b,
+            &self.warp_table,
+            &self.vignette_decay,
+            base_decay,
+        );
 
-        // 2. Category-4 audio beam synthesis when active
+        // 2. Crisp 1px anti-aliased harmonic beam synthesis when active
         if active {
+            let harmony = ALCHEMY_HARMONIES[self.harmony_idx];
             match self.beams {
                 BeamPair::WaveAndBalls => {
-                    self.wonder_wave
-                        .render(&mut self.surf_a, wave_l, wave_r, bass, &mut self.rng);
+                    self.wonder_wave.render(
+                        &mut self.surf_a,
+                        &harmony,
+                        wave_l,
+                        wave_r,
+                        bass,
+                        &mut self.rng,
+                    );
                     self.atom_balls.render(
                         &mut self.surf_a,
+                        &harmony,
                         wave_l,
                         wave_r,
                         bass,
@@ -2452,18 +2939,26 @@ impl WmpAlchemyEngine {
                 BeamPair::StarAndWave => {
                     self.super_star.render(
                         &mut self.surf_a,
+                        &harmony,
                         spec_64,
                         wave_l,
                         wave_r,
                         bass,
                         &mut self.rng,
                     );
-                    self.wonder_wave
-                        .render(&mut self.surf_a, wave_l, wave_r, bass, &mut self.rng);
+                    self.wonder_wave.render(
+                        &mut self.surf_a,
+                        &harmony,
+                        wave_l,
+                        wave_r,
+                        bass,
+                        &mut self.rng,
+                    );
                 }
                 BeamPair::StarAndBalls => {
                     self.super_star.render(
                         &mut self.surf_a,
+                        &harmony,
                         spec_64,
                         wave_l,
                         wave_r,
@@ -2472,6 +2967,7 @@ impl WmpAlchemyEngine {
                     );
                     self.atom_balls.render(
                         &mut self.surf_a,
+                        &harmony,
                         wave_l,
                         wave_r,
                         bass,
@@ -2506,7 +3002,7 @@ impl WmpAlchemyEngine {
             let sy = (top + y as f32 * scale_y).clamp(0.0, (h - 1) as f32);
             let y0 = sy as usize;
             let y1 = (y0 + 1).min(h - 1);
-            let fy = sy - y0 as f32;
+            let fy_q8 = ((sy - y0 as f32) * 256.0 + 0.5) as u32;
             let row0 = y0 * w;
             let row1 = y1 * w;
             let dst_row = y * w * 4;
@@ -2515,18 +3011,26 @@ impl WmpAlchemyEngine {
                 let sx = (left + x as f32 * scale_x).clamp(0.0, (w - 1) as f32);
                 let x0 = sx as usize;
                 let x1 = (x0 + 1).min(w - 1);
-                let fx = sx - x0 as f32;
 
                 let p00 = self.surf_a[row0 + x0];
                 let p10 = self.surf_a[row0 + x1];
                 let p01 = self.surf_a[row1 + x0];
                 let p11 = self.surf_a[row1 + x1];
 
-                let top_rgb = lerp_rgb(p00, p10, fx);
-                let bot_rgb = lerp_rgb(p01, p11, fx);
-                let px = lerp_rgb(top_rgb, bot_rgb, fy);
-
                 let o = dst_row + x * 4;
+                if (p00 | p10 | p01 | p11) == BG_BLACK {
+                    self.bgra_out[o] = 0;
+                    self.bgra_out[o + 1] = 0;
+                    self.bgra_out[o + 2] = 0;
+                    self.bgra_out[o + 3] = 255;
+                    continue;
+                }
+
+                let fx_q8 = ((sx - x0 as f32) * 256.0 + 0.5) as u32;
+                let top_rgb = lerp_rgb_q8(p00, p10, fx_q8);
+                let bot_rgb = lerp_rgb_q8(p01, p11, fx_q8);
+                let px = lerp_rgb_q8(top_rgb, bot_rgb, fy_q8);
+
                 self.bgra_out[o] = (px & 0xFF) as u8;
                 self.bgra_out[o + 1] = ((px >> 8) & 0xFF) as u8;
                 self.bgra_out[o + 2] = ((px >> 16) & 0xFF) as u8;
@@ -2558,8 +3062,10 @@ mod tests {
         let mut wr = Vec::with_capacity(192);
         for i in 0..192 {
             let u = i as f32 / 192.0;
-            let a = (u * TAU * 3.0 + phase).sin() * 0.72 + (u * TAU * 7.0 - phase * 1.5).cos() * 0.25;
-            let b = (u * TAU * 2.5 - phase * 0.9).cos() * 0.68 + (u * TAU * 5.0 + phase).sin() * 0.28;
+            let a =
+                (u * TAU * 3.0 + phase).sin() * 0.72 + (u * TAU * 7.0 - phase * 1.5).cos() * 0.25;
+            let b =
+                (u * TAU * 2.5 - phase * 0.9).cos() * 0.68 + (u * TAU * 5.0 + phase).sin() * 0.28;
             wl.push(a.clamp(-1.0, 1.0));
             wr.push(b.clamp(-1.0, 1.0));
         }
@@ -2599,9 +3105,10 @@ mod tests {
             }
 
             let (w, h, bgra) = engine.surface_bgra();
+            assert_eq!((w, h), (DEFAULT_BARS_W, DEFAULT_BARS_H));
             let (non_black_live, luma_live) = count_non_black_and_verify_opaque(w, h, bgra);
             assert!(
-                non_black_live > 200,
+                non_black_live > 500,
                 "preset {preset:?} rendered too few live pixels: {non_black_live}"
             );
 
@@ -2625,87 +3132,101 @@ mod tests {
         let (wl, _) = synthetic_waveform(0.9);
         let low_spec = [0.05f32; 64];
 
-        // 1. OceanMist: rich blue (#0000FF, B > R) + white peaks (#FFFFFF)
+        // 1. OceanMist: aquatic navy -> cobalt -> cyan gradient + ice-white 1px peaks + black headroom
         let mut ocean = WmpBarsWavesEngine::new(WmpBarsPreset::OceanMist);
-        for f in 0..10 {
+        for f in 0..12 {
             let (a, b) = synthetic_spectrum(f as f32 * 0.25);
             ocean.step(1.0 / 30.0, true, &a, &b, &wl);
         }
-        // Drop level slightly so white peak trail becomes prominent above blue bars
         ocean.step(1.0 / 30.0, true, &low_spec, &low_spec, &wl);
-        let (_, _, ocean_bgra) = ocean.surface_bgra();
-        let mut blue_px = 0usize;
+        let (ow, oh, ocean_bgra) = ocean.surface_bgra();
+        let mut aquatic_px = 0usize;
+        let mut cyan_crest_px = 0usize;
         let mut white_peak_px = 0usize;
         for px in ocean_bgra.chunks_exact(4) {
             let (b, g, r) = (px[0], px[1], px[2]);
-            if b > 40 && b > r && g == 0 {
-                blue_px += 1;
+            if b > 60 && b > r.saturating_add(40) {
+                aquatic_px += 1;
+                if g > 110 && b > 180 {
+                    cyan_crest_px += 1;
+                }
             }
-            if r >= 180 && g >= 180 && b >= 180 {
+            if r >= 180 && g >= 195 && b >= 210 {
                 white_peak_px += 1;
             }
         }
-        assert!(blue_px > 5000, "OceanMist expected rich blue bars, got {blue_px}");
-        assert!(
-            white_peak_px > 50,
-            "OceanMist expected white peak pixels, got {white_peak_px}"
-        );
+        // Top 15% of viewport must remain clean dark headroom
+        let top_band_end = ((oh as usize) * 15 / 100) * (ow as usize) * 4;
+        let top_non_black = ocean_bgra[..top_band_end]
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(aquatic_px > 20_000, "OceanMist expected rich aquatic gradient bars, got {aquatic_px}");
+        assert!(cyan_crest_px > 2_000, "OceanMist expected cyan mist crest pixels, got {cyan_crest_px}");
+        assert!(white_peak_px > 200, "OceanMist expected ice-white peak ticks, got {white_peak_px}");
+        assert_eq!(top_non_black, 0, "OceanMist expected clean black headroom in top 15%");
 
-        // 2. FireStorm: warm orange/red (#FFA500 / #FF0000, R > B, B == 0) flame trails
+        // 2. FireStorm: crimson-ember -> scarlet-orange -> amber -> pale-gold tips + rising wisps
         let mut fire = WmpBarsWavesEngine::new(WmpBarsPreset::FireStorm);
-        for f in 0..12 {
+        for f in 0..14 {
             let (a, b) = synthetic_spectrum(f as f32 * 0.3);
             fire.step(1.0 / 30.0, true, &a, &b, &wl);
         }
         let (_, _, fire_bgra) = fire.surface_bgra();
-        let mut warm_orange_px = 0usize;
-        let mut crimson_flame_px = 0usize;
+        let mut ember_crimson_px = 0usize;
+        let mut fiery_orange_px = 0usize;
+        let mut gold_tip_px = 0usize;
         for px in fire_bgra.chunks_exact(4) {
             let (b, g, r) = (px[0], px[1], px[2]);
-            if r > 60 && b == 0 && r > b {
-                if g > 40 {
-                    warm_orange_px += 1;
-                } else {
-                    crimson_flame_px += 1;
+            if r > 50 && r > b.saturating_add(30) {
+                if g < 60 && b < 20 {
+                    ember_crimson_px += 1;
+                } else if g >= 60 && g < 200 {
+                    fiery_orange_px += 1;
+                } else if r >= 230 && g >= 195 && b >= 80 {
+                    gold_tip_px += 1;
                 }
             }
         }
         assert!(
-            warm_orange_px > 4000,
-            "FireStorm expected warm orange bar pixels, got {warm_orange_px}"
+            ember_crimson_px > 10_000,
+            "FireStorm expected deep crimson-ember base & wisps, got {ember_crimson_px}"
         );
         assert!(
-            crimson_flame_px > 200,
-            "FireStorm expected rising red flame/peak trail pixels, got {crimson_flame_px}"
+            fiery_orange_px > 15_000,
+            "FireStorm expected fiery scarlet-orange/amber body, got {fiery_orange_px}"
+        );
+        assert!(
+            gold_tip_px > 400,
+            "FireStorm expected pale-gold flame tips, got {gold_tip_px}"
         );
 
-        // 3. BarsWmp10: chartreuse bars (#A4EB0C, G > R > B) + blue peak caps (#366AB3)
+        // 3. BarsWmp10: emerald-to-chartreuse vertical gradient + crisp #6BA2E8 2px caps
         let mut bars10 = WmpBarsWavesEngine::new(WmpBarsPreset::BarsWmp10);
         for _ in 0..8 {
             bars10.step(1.0 / 30.0, true, &sl, &sr, &wl);
         }
         let (_, _, bars10_bgra) = bars10.surface_bgra();
+        let mut emerald_px = 0usize;
         let mut chartreuse_px = 0usize;
         let mut cap_blue_px = 0usize;
         for px in bars10_bgra.chunks_exact(4) {
             let (b, g, r) = (px[0], px[1], px[2]);
-            if g > 200 && g > b && r > 120 {
+            if g > 130 && g > b.saturating_add(100) && r < 115 {
+                emerald_px += 1;
+            }
+            if g > 200 && r > 130 && b < 30 {
                 chartreuse_px += 1;
             }
-            if b > 140 && b > r && g > 80 {
+            if r == 0x6B && g == 0xA2 && b == 0xE8 {
                 cap_blue_px += 1;
             }
         }
-        assert!(
-            chartreuse_px > 3000,
-            "BarsWmp10 expected chartreuse bars, got {chartreuse_px}"
-        );
-        assert!(
-            cap_blue_px > 100,
-            "BarsWmp10 expected WMP10 blue peak caps, got {cap_blue_px}"
-        );
+        assert!(emerald_px > 5_000, "BarsWmp10 expected emerald base shading, got {emerald_px}");
+        assert!(chartreuse_px > 5_000, "BarsWmp10 expected chartreuse upper bars, got {chartreuse_px}");
+        assert!(cap_blue_px > 500, "BarsWmp10 expected #6BA2E8 peak caps, got {cap_blue_px}");
 
-        // 4. BarsWmp9: vivid green (#89E116) + blue-violet caps (#6071BF)
+        // 4. BarsWmp9: emerald-to-vivid-green gradient + crisp #7C92DF 2px caps
         let mut bars9 = WmpBarsWavesEngine::new(WmpBarsPreset::BarsWmp9);
         for _ in 0..8 {
             bars9.step(1.0 / 30.0, true, &sl, &sr, &wl);
@@ -2713,27 +3234,40 @@ mod tests {
         let (_, _, bars9_bgra) = bars9.surface_bgra();
         let bars9_green = bars9_bgra
             .chunks_exact(4)
-            .filter(|px| px[2] == 0x89 && px[1] == 0xE1 && px[0] == 0x16)
+            .filter(|px| px[1] > 120 && px[1] > px[2] && px[0] < 40)
             .count();
         let bars9_cap = bars9_bgra
             .chunks_exact(4)
-            .filter(|px| px[2] == 0x60 && px[1] == 0x71 && px[0] == 0xBF)
+            .filter(|px| px[2] == 0x7C && px[1] == 0x92 && px[0] == 0xDF)
             .count();
-        assert!(bars9_green > 3000, "BarsWmp9 expected vivid green bars, got {bars9_green}");
-        assert!(bars9_cap > 100, "BarsWmp9 expected blue-violet caps, got {bars9_cap}");
+        assert!(bars9_green > 20_000, "BarsWmp9 expected emerald-green bars, got {bars9_green}");
+        assert!(bars9_cap > 500, "BarsWmp9 expected #7C92DF peak caps, got {bars9_cap}");
 
-        // 5. ScopeWmp10: chartreuse neon oscilloscope core (#A4EB0C)
+        // 5. ScopeWmp10: razor-thin 1px anti-aliased #A4EB0C core + subtle dark-emerald glow
         let mut scope = WmpBarsWavesEngine::new(WmpBarsPreset::ScopeWmp10);
         for f in 0..4 {
             let (w_sig, _) = synthetic_waveform(f as f32 * 0.4);
             scope.step(1.0 / 30.0, true, &sl, &sr, &w_sig);
         }
-        let (_, _, scope_bgra) = scope.surface_bgra();
+        let (sw, sh, scope_bgra) = scope.surface_bgra();
         let scope_core = scope_bgra
             .chunks_exact(4)
-            .filter(|px| px[2] == 0xA4 && px[1] == 0xEB && px[0] == 0x0C)
+            .filter(|px| px[1] >= 170 && px[2] >= 100 && px[0] <= 24)
             .count();
-        assert!(scope_core > 300, "ScopeWmp10 expected chartreuse core pixels, got {scope_core}");
+        let scope_glow = scope_bgra
+            .chunks_exact(4)
+            .filter(|px| px[1] >= 28 && px[1] <= 110 && px[2] <= 65 && px[0] <= 20)
+            .count();
+        let scope_non_black = scope_bgra
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(scope_core > 700, "ScopeWmp10 expected crisp chartreuse AA core, got {scope_core}");
+        assert!(scope_glow > 700, "ScopeWmp10 expected subtle dark-emerald outer glow, got {scope_glow}");
+        assert!(
+            (scope_non_black as f32) < (sw as f32 * sh as f32 * 0.12),
+            "ScopeWmp10 trace should stay razor-thin (<12% non-black), got {scope_non_black}"
+        );
     }
 
     #[test]
@@ -2765,7 +3299,7 @@ mod tests {
             for y in 0..h {
                 for x in 0..w {
                     let o = ((y * w + x) * 4) as usize;
-                    if bgra[o + 2] == 0x36 && bgra[o + 1] == 0x6A && bgra[o] == 0xB3 {
+                    if bgra[o + 2] == 0x6B && bgra[o + 1] == 0xA2 && bgra[o] == 0xE8 {
                         return Some(y);
                     }
                 }
@@ -2776,7 +3310,7 @@ mod tests {
             for y in 0..h {
                 for x in 0..w {
                     let o = ((y * w + x) * 4) as usize;
-                    if bgra[o + 2] == 0xA4 && bgra[o + 1] == 0xEB && bgra[o] == 0x0C {
+                    if bgra[o + 1] > 180 && bgra[o + 2] > 110 && bgra[o] < 30 {
                         return Some(y);
                     }
                 }
@@ -2814,7 +3348,7 @@ mod tests {
         }
         assert_eq!(a30.surface_bgra().2, a60.surface_bgra().2);
 
-        // Beat trigger visibly alters rendered output (BassBounce zoom crop + AtomBalls bolt)
+        // Beat trigger visibly alters rendered output (BassBounce zoom crop + spark arc)
         // while keeping valid opaque BGRA pixels.
         let mut no_beat = WmpAlchemyEngine::new(WmpAlchemyPreset::Kaleidoscope);
         let mut with_beat = WmpAlchemyEngine::new(WmpAlchemyPreset::Kaleidoscope);
@@ -2825,8 +3359,9 @@ mod tests {
             with_beat.step(1.0 / 30.0, true, &s, &l, &r, 0.85, f == 4);
         }
         let (bw, bh, beat_bgra) = with_beat.surface_bgra();
+        assert_eq!((bw, bh), (ALCHEMY_W, ALCHEMY_H));
         let (non_black_beat, _) = count_non_black_and_verify_opaque(bw, bh, beat_bgra);
-        assert!(non_black_beat > 1000);
+        assert!(non_black_beat > 1_000);
         assert_ne!(
             no_beat.surface_bgra().2,
             beat_bgra,
@@ -2844,7 +3379,8 @@ mod tests {
             let mut engine = WmpAlchemyEngine::new(preset);
             assert_eq!(engine.preset(), preset);
 
-            for frame in 0..20 {
+            // Run 45 frames (1.5s) to reach steady-state feedback equilibrium.
+            for frame in 0..45 {
                 let phase = frame as f32 * 0.35;
                 let (spec, _) = synthetic_spectrum(phase);
                 let (wl, wr) = synthetic_waveform(phase);
@@ -2853,18 +3389,78 @@ mod tests {
             }
 
             let (w, h, bgra) = engine.surface_bgra();
+            assert_eq!((w, h), (ALCHEMY_W, ALCHEMY_H));
             let total_px = (w as usize) * (h as usize);
             let (non_black_live, luma_live) = count_non_black_and_verify_opaque(w, h, bgra);
             let coverage = non_black_live as f32 / total_px as f32;
             assert!(
-                coverage > 0.05,
-                "Alchemy preset {preset:?} coverage {:.2}% <= 5%",
+                coverage > 0.04,
+                "Alchemy preset {preset:?} coverage {:.2}% <= 4%",
                 coverage * 100.0
+            );
+
+            // Healthy dark negative space: never blow out >85% of the frame into bright neon,
+            // and keep majority of pixels dark velvet (sum < 48 across RGB).
+            let dark_negative_px = bgra
+                .chunks_exact(4)
+                .filter(|px| (px[0] as u32 + px[1] as u32 + px[2] as u32) < 48)
+                .count();
+            let dark_ratio = dark_negative_px as f32 / total_px as f32;
+            let bright_neon_px = bgra
+                .chunks_exact(4)
+                .filter(|px| (px[0] as u32 + px[1] as u32 + px[2] as u32) >= 120)
+                .count();
+            let bright_ratio = bright_neon_px as f32 / total_px as f32;
+            assert!(
+                dark_ratio >= 0.45 && bright_ratio <= 0.45,
+                "Alchemy preset {preset:?} lost dark negative space: dark={:.1}%, bright={:.1}%",
+                dark_ratio * 100.0,
+                bright_ratio * 100.0
+            );
+
+            // Crisp fine structure check: measure sharp local horizontal luminance gradients
+            // among illuminated pixels so trails are sharp silk threads, not uniform blurry soup.
+            let wu = w as usize;
+            let hu = h as usize;
+            let mut sharp_edge_px = 0usize;
+            for y in 1..(hu - 1) {
+                let row = y * wu;
+                for x in 1..(wu - 1) {
+                    let o = (row + x) * 4;
+                    let c = bgra[o] as i32 + bgra[o + 1] as i32 + bgra[o + 2] as i32;
+                    if c < 48 {
+                        continue;
+                    }
+                    let ol = (row + x - 1) * 4;
+                    let or = (row + x + 1) * 4;
+                    let ou = ((y - 1) * wu + x) * 4;
+                    let od = ((y + 1) * wu + x) * 4;
+                    let l = bgra[ol] as i32 + bgra[ol + 1] as i32 + bgra[ol + 2] as i32;
+                    let r = bgra[or] as i32 + bgra[or + 1] as i32 + bgra[or + 2] as i32;
+                    let u = bgra[ou] as i32 + bgra[ou + 1] as i32 + bgra[ou + 2] as i32;
+                    let d = bgra[od] as i32 + bgra[od + 1] as i32 + bgra[od + 2] as i32;
+                    let grad = (c - l).abs().max((c - r).abs()).max((c - u).abs()).max((c - d).abs());
+                    if grad >= 36 {
+                        sharp_edge_px += 1;
+                    }
+                }
+            }
+            assert!(
+                sharp_edge_px > 1_500,
+                "Alchemy preset {preset:?} lacked crisp fine filament edges (sharp_edge_px={sharp_edge_px})"
             );
 
             // Smooth decay on silence
             for _ in 0..80 {
-                engine.step(1.0 / 30.0, false, &zero_spec, &zero_wave, &zero_wave, 0.0, false);
+                engine.step(
+                    1.0 / 30.0,
+                    false,
+                    &zero_spec,
+                    &zero_wave,
+                    &zero_wave,
+                    0.0,
+                    false,
+                );
             }
             let (w2, h2, bgra_silent) = engine.surface_bgra();
             let (_, luma_silent) = count_non_black_and_verify_opaque(w2, h2, bgra_silent);

@@ -3351,6 +3351,7 @@ static LATEST_VIZ: Lazy<RwLock<AudioVizFrame>> =
 
 static VIZ_SUB_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static INSPECTOR_STYLE_ACTIVE: AtomicBool = AtomicBool::new(true);
+static SOUNDFIELD_STYLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static INSPECTOR_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Gates heavy `AudioInspector`-only DSP (`split_stereo_5band_soundstage` + 4096/8192-pt forensic FFT)
@@ -3362,6 +3363,17 @@ pub fn set_active_viz_style_inspector(active: bool) {
 #[inline]
 pub fn is_active_viz_style_inspector() -> bool {
     INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Gates stereo + 5-band soundstage point extraction for the Soundfield Lab style without
+/// enabling `ForensicAccumulator` STFT or WASAPI session polling.
+pub fn set_active_viz_style_soundfield(active: bool) {
+    SOUNDFIELD_STYLE_ACTIVE.store(active, Ordering::Release);
+}
+
+#[inline]
+pub fn is_active_viz_style_soundfield() -> bool {
+    SOUNDFIELD_STYLE_ACTIVE.load(Ordering::Acquire)
 }
 
 /// 3-tier WASAPI loopback subscription level:
@@ -3764,6 +3776,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
     let paused = INSPECTOR_PAUSED.load(Ordering::Acquire);
     let inspector_active = INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire);
+    let soundfield_active = SOUNDFIELD_STYLE_ACTIVE.load(Ordering::Acquire);
 
     let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
 
@@ -3817,7 +3830,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
             (vec![0.0f32; 192], vec![0.0f32; 192])
         };
 
-        let (st_lr, band_pts) = if inspector_active {
+        let (st_lr, band_pts) = if inspector_active || soundfield_active {
             if active_signal {
                 let lr = ring.canonical.extract_soundstage_lr_256();
                 if sm.last_soundstage_seq != audio_seq || sm.cached_soundstage_pts.is_empty() {
@@ -6658,5 +6671,72 @@ mod tests {
         SPATIAL_READY_CACHE.store(true, Ordering::Release);
         assert!(is_default_endpoint_spatial_ready());
         SPATIAL_READY_CACHE.store(prev, Ordering::Release);
+    }
+
+    #[test]
+    fn soundfield_style_populates_soundstage_without_inspector_forensics() {
+        struct FlagGuard {
+            prev_inspector: bool,
+            prev_soundfield: bool,
+        }
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                set_active_viz_style_inspector(self.prev_inspector);
+                set_active_viz_style_soundfield(self.prev_soundfield);
+                set_synthetic_mode_active(false);
+            }
+        }
+
+        let _lock = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = FlagGuard {
+            prev_inspector: is_active_viz_style_inspector(),
+            prev_soundfield: is_active_viz_style_soundfield(),
+        };
+
+        set_synthetic_mode_active(true);
+
+        let sr = 48_000u32;
+        let block_len = 1200usize;
+        let mut phase = 0usize;
+        for b in 0..16 {
+            let mut batch = vec![[0.0f32; 2]; block_len];
+            for s in batch.iter_mut() {
+                let t = (phase as f64) / (sr as f64);
+                let tau = std::f64::consts::TAU;
+                let l = (tau * 180.0 * t).sin() as f32 * 0.12
+                    + (tau * 1200.0 * t).sin() as f32 * 0.08;
+                let r = (tau * 180.0 * t + 0.5).sin() as f32 * 0.09
+                    + (tau * 3400.0 * t).sin() as f32 * 0.11;
+                *s = [l, r];
+                phase += 1;
+            }
+            push_synthetic_audio_batch("Synthetic 48k DAC", sr, 24, &batch, b == 0);
+        }
+
+        set_active_viz_style_inspector(false);
+        set_active_viz_style_soundfield(false);
+        assert!(!is_active_viz_style_soundfield());
+        let snap_off = sample_live_visualizer(1.0 / 60.0);
+        assert!(snap_off.active_signal);
+        assert!(snap_off.soundstage_lr.is_empty());
+        assert!(snap_off.soundstage_band_pts.is_empty());
+        assert_eq!(snap_off.analyzed_frames, 0);
+
+        set_active_viz_style_soundfield(true);
+        assert!(is_active_viz_style_soundfield());
+        let snap_sf = sample_live_visualizer(1.0 / 60.0);
+        assert!(snap_sf.active_signal);
+        assert_eq!(snap_sf.soundstage_lr.len(), 256);
+        assert!(
+            snap_sf
+                .soundstage_lr
+                .iter()
+                .any(|&[l, r]| l.abs() > 1e-4 || r.abs() > 1e-4),
+            "soundstage_lr must contain live stereo points when soundfield style is active"
+        );
+        assert!(!snap_sf.soundstage_band_pts.is_empty());
+        assert_eq!(snap_sf.analyzed_frames, 0);
+        assert!(snap_sf.inst_spectrum_db.is_empty());
+        assert!(snap_sf.active_apps.is_empty());
     }
 }

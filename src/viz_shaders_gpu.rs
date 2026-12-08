@@ -1,7 +1,8 @@
 #![cfg(target_os = "windows")]
 
-//! Native Direct3D 11 HLSL living backdrop shader engine ported from
-//! `nya-owo/cloudy` (Silk, Summer Pool) and `chthollyphile/folia-major` (Latent).
+//! Native Direct3D 11 HLSL living backdrop and osu!lazer visualizer shader engine ported from
+//! `nya-owo/cloudy` (Silk, Summer Pool), `chthollyphile/folia-major` (Latent), and
+//! `ppy/osu` (`OsuLogo`, `LogoVisualisation`, `TrianglesV2`).
 //!
 //! All Direct3D 11 commands execute inside an isolated `ID3DDeviceContextState`
 //! (`SwapDeviceContextState`) so Direct2D 1.1's cached pipeline state is never clobbered.
@@ -110,6 +111,55 @@ impl Default for VizBackdropParams {
                 [0.0; 4],
                 [0.0; 4],
             ],
+        }
+    }
+}
+
+/// Per-frame parameters passed into [`VizShadersGpu::render_osu_lazer`].
+#[derive(Clone, Copy, Debug)]
+pub struct OsuLazerParams {
+    pub time_sec: f32,
+    pub tri_scroll_bg: f32,    // continuous rising scroll offset for full-stage TrianglesV2 (accelerates on beat/kiai!)
+    pub tri_scroll_disc: f32,  // continuous rising scroll offset for in-disc TrianglesV2
+    pub rot_rad: f32,          // subtle visualizer ring rotation
+    pub center_uv: [f32; 2],   // normalized center of logo (0.5, 0.5 + rubber-band drag offset)
+    pub disc_radius_norm: f32, // cookie radius relative to min(w, h), scaled by logoBeatContainer * logoAmplitudeContainer * logoHoverContainer
+    pub vis_alpha: f32,        // visualizer alpha (0.50 base, surges up to 0.90 on kiai/beat like OsuLogo.cs:340!)
+    pub kiai_blend: f32,       // 0.0..1.0 energy intensity
+    pub bass: f32,
+    pub beat_pulse: f32,
+    pub ripple_scale: f32,     // expanding ghost ring scale (1.0 -> 1.12)
+    pub ripple_alpha: f32,     // expanding ghost ring alpha (0.28 -> 0.0)
+    pub impact_scale: f32,     // crisp white impactContainer ring scale (0.94 -> 1.24)
+    pub impact_alpha: f32,     // crisp white impactContainer ring alpha (0.9 -> 0.0)
+    pub flash_alpha: f32,      // additive white beat flash inside disc (0.0..0.35)
+    pub has_artwork: bool,     // when true, shader draws subtle translucent overlay inside disc so D2D circular album art shines cleanly through; when false, shader draws osu!lazer's iconic `#ff66ab -> #cc5289` vertical gradient + hollow TrianglesV2 inside the disc!
+    pub accent_rgb: [f32; 3],  // cover accent (or osu pink `#ff66ab` default)
+    /// 200 radial visualizer amplitudes (`LogoVisualisation.cs`: `bars_per_visualiser = 200`, `visualiser_rounds = 5`)
+    pub bars_200: [f32; 200],
+}
+
+impl Default for OsuLazerParams {
+    fn default() -> Self {
+        Self {
+            time_sec: 0.0,
+            tri_scroll_bg: 0.0,
+            tri_scroll_disc: 0.0,
+            rot_rad: 0.0,
+            center_uv: [0.5, 0.5],
+            disc_radius_norm: 0.245,
+            vis_alpha: 0.50,
+            kiai_blend: 0.0,
+            bass: 0.0,
+            beat_pulse: 0.0,
+            ripple_scale: 1.0,
+            ripple_alpha: 0.0,
+            impact_scale: 0.94,
+            impact_alpha: 0.0,
+            flash_alpha: 0.0,
+            has_artwork: false,
+            accent_rgb: [1.0, 0.4, 171.0 / 255.0],
+            bars_200: [0.0; 200],
         }
     }
 }
@@ -776,6 +826,483 @@ float4 main(PSIn i) : SV_Target {
 }
 "#;
 
+/// Authentic osu!lazer single-pass pixel shader (`OsuLogo` + `LogoVisualisation` 200x5 additive
+/// sunburst + full-stage and in-disc rising hollow `TrianglesV2` + `ripple` + `impactContainer` +
+/// `flashLayer`).
+const HLSL_PS_OSU_LAZER: &str = r#"
+cbuffer OsuLazerCB : register(b0) {
+    float4 uViewport;     // xy = size px, z = min(w, h) px, w = aspect
+    float4 uTiming;       // x = time_sec, y = tri_scroll_bg, z = tri_scroll_disc, w = rot_rad
+    float4 uDiscGeom;     // xy = center_uv, z = disc_radius_norm, w = has_artwork (1.0 / 0.0)
+    float4 uAudio;        // x = vis_alpha, y = kiai_blend, z = bass, w = beat_pulse
+    float4 uRings;        // x = ripple_scale, y = ripple_alpha, z = impact_scale, w = impact_alpha
+    float4 uAccentFlash;  // xyz = accent_rgb, w = flash_alpha
+    float4 uBars[50];     // 200 radial visualizer amplitudes packed 4 per float4
+};
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+static const float OSU_TAU = 6.28318530718;
+static const float OSU_DTHETA = 6.28318530718 / 200.0;
+
+float hash12(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float3 hash32(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return frac((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+// Exact signed distance to an upward-pointing equilateral triangle with half-base `r`
+// (side = 2*r, height = sqrt(3)*r), in math coordinates where +y points UP.
+float sdEquilateralTriangle(float2 p, float r) {
+    const float k = 1.73205081;
+    p.x = abs(p.x) - r;
+    p.y = p.y + r / k;
+    if (p.x + k * p.y > 0.0) {
+        p = float2(p.x - k * p.y, -k * p.x - p.y) * 0.5;
+    }
+    p.x -= clamp(p.x, -2.0 * r, 0.0);
+    return -length(p) * sign(p.y);
+}
+
+float sampleBar(int idx) {
+    int m = idx;
+    if (m >= 200) {
+        m -= 200;
+    } else if (m < 0) {
+        m += 200;
+    }
+    uint u = (uint)m;
+    float4 v = uBars[u >> 2];
+    uint c = u & 3u;
+    return (c == 0u) ? v.x : ((c == 1u) ? v.y : ((c == 2u) ? v.z : v.w));
+}
+
+// Evaluates a parallax layer of rising equilateral TrianglesV2 across a 3x3 cell neighborhood
+// so triangles never clip at cell boundaries.
+// Returns float4(fillAccum, borderAccum, brightBorderAccum, shadeAccum).
+float4 evalTriangleLayer(
+    float2 worldPx,
+    float cellPx,
+    float minRFrac,
+    float maxRFrac,
+    float borderFrac,
+    float minBorderPx,
+    float density,
+    float2 seed
+) {
+    float2 grid = worldPx / cellPx;
+    float2 baseCell = floor(grid);
+    float fillSum = 0.0;
+    float borderDarkSum = 0.0;
+    float borderLightSum = 0.0;
+    float fillLightSum = 0.0;
+
+    [unroll]
+    for (int oy = -1; oy <= 1; oy++) {
+        [unroll]
+        for (int ox = -1; ox <= 1; ox++) {
+            float2 cell = baseCell + float2((float)ox, (float)oy);
+            float3 rnd = hash32(cell + seed);
+            if (rnd.x > density) {
+                continue;
+            }
+            float rSize = hash12(cell + seed + float2(19.7, 43.1));
+            float rPol = hash12(cell + seed + float2(71.3, 11.9));
+            float2 triCenter = (cell + 0.18 + 0.64 * rnd.yz) * cellPx;
+            float halfBase = lerp(minRFrac, maxRFrac, rSize) * cellPx;
+            float2 local = worldPx - triCenter;
+
+            // Convert screen +y-down to math +y-up for upward-pointing TrianglesV2.
+            float d = sdEquilateralTriangle(float2(local.x, -local.y), halfBase);
+            float outer = 1.0 - smoothstep(-0.7, 0.7, d);
+            if (outer <= 0.001) {
+                continue;
+            }
+
+            float borderW = max(halfBase * borderFrac, minBorderPx);
+            float inner = 1.0 - smoothstep(-borderW - 0.7, -borderW + 0.7, d);
+            float border = saturate(outer - inner);
+
+            // Subtle per-triangle top-to-bottom luminosity modulation.
+            float triTop = saturate(0.55 - local.y / max(halfBase * 2.2, 1.0));
+            float weight = 0.68 + 0.32 * triTop;
+
+            if (rPol > 0.48) {
+                fillLightSum += outer * weight;
+                borderLightSum += border * weight;
+            } else {
+                fillSum += outer * weight;
+                borderDarkSum += border * weight;
+            }
+        }
+    }
+
+    return float4(fillSum, fillLightSum, borderDarkSum, borderLightSum);
+}
+
+// Evaluates crisp outward-drifting radial starlight/sparkle dust motes around the sunburst.
+float evalStarlightMotes(float2 dPx, float rPx, float discR, float timeSec, float scrollBg) {
+    float rNorm = rPx / max(discR, 1.0);
+    if (rNorm < 0.98 || rNorm > 3.1) {
+        return 0.0;
+    }
+
+    float theta = atan2(dPx.y, dPx.x);
+    float radialFade = smoothstep(1.02, 1.18, rNorm) * (1.0 - smoothstep(2.15, 3.05, rNorm));
+    float accum = 0.0;
+
+    [unroll]
+    for (int layer = 0; layer < 2; layer++) {
+        float fl = (float)layer;
+        float sectors = (layer == 0) ? 38.0 : 54.0;
+        float ringSpan = discR * ((layer == 0) ? 0.56 : 0.42);
+        float drift = (timeSec * (0.20 + 0.11 * fl) + scrollBg * (0.14 + 0.06 * fl)) * discR;
+
+        float angNorm = frac((theta + fl * 0.41) / OSU_TAU);
+        float angId = floor(angNorm * sectors);
+        float radCoord = (rPx - drift) / ringSpan;
+        float radId = floor(radCoord);
+
+        float2 cell = float2(angId, radId) + float2(fl * 97.1, fl * 53.7);
+        float3 rnd = hash32(cell);
+        if (rnd.x > (0.56 - 0.08 * fl)) {
+            continue;
+        }
+
+        float moteAng = ((angId + 0.24 + 0.52 * rnd.y) / sectors) * OSU_TAU - fl * 0.41;
+        float moteR = (radId + 0.24 + 0.52 * rnd.z) * ringSpan + drift;
+        float2 motePx = float2(cos(moteAng), sin(moteAng)) * moteR;
+        float2 rel = dPx - motePx;
+        float dist = length(rel);
+
+        float r2 = hash12(cell + float2(13.7, 29.3));
+        float tw = 0.55 + 0.45 * sin(timeSec * (1.8 + 2.4 * r2) + rnd.x * 40.0);
+        float moteRad = lerp(1.15, 2.35, r2) * (0.85 + 0.25 * tw);
+        float core = 1.0 - smoothstep(moteRad * 0.35, moteRad, dist);
+        float halo = exp(-(dist * dist) / max(moteRad * moteRad * 3.8, 2.0)) * 0.42;
+
+        // Tiny 4-point star glint on the brightest motes.
+        float glint = 0.0;
+        if (r2 > 0.62) {
+            float gLen = moteRad * 3.2;
+            float gx = exp(-abs(rel.x) / max(gLen, 1.0) * 2.2) * exp(-abs(rel.y) * 1.4);
+            float gy = exp(-abs(rel.y) / max(gLen, 1.0) * 2.2) * exp(-abs(rel.x) * 1.4);
+            glint = (gx + gy) * 0.45 * tw;
+        }
+
+        accum += (core * 0.92 + halo + glint) * (0.45 + 0.55 * tw) * (0.70 - 0.18 * fl);
+    }
+
+    return accum * radialFade;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float minDim = max(uViewport.z, 1.0);
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+
+    float timeSec = uTiming.x;
+    float scrollBg = uTiming.y;
+    float scrollDisc = uTiming.z;
+    float rotRad = uTiming.w;
+
+    float2 centerPx = uDiscGeom.xy * size;
+    float discR = max(uDiscGeom.z * minDim, 16.0);
+    float hasArtwork = uDiscGeom.w;
+
+    float visAlpha = saturate(uAudio.x);
+    float kiai = saturate(uAudio.y);
+    float bass = saturate(uAudio.z);
+    float beat = saturate(uAudio.w);
+
+    float rippleScale = max(uRings.x, 0.5);
+    float rippleAlpha = saturate(uRings.y);
+    float impactScale = max(uRings.z, 0.5);
+    float impactAlpha = saturate(uRings.w);
+
+    float3 accent = saturate(uAccentFlash.rgb);
+    float flashAlpha = saturate(uAccentFlash.w);
+
+    float2 dPx = pos - centerPx;
+    float rPx = length(dPx);
+    float rNorm = rPx / discR;
+
+    // ------------------------------------------------------------------------
+    // 1. Deep osu!lazer Menu Backdrop + Radiant MenuGlow Aurora
+    // ------------------------------------------------------------------------
+    float3 centerBg = float3(0.0471, 0.0510, 0.0863) + accent * 0.028;
+    float3 cornerBg = float3(0.0275, 0.0314, 0.0588);
+    float vig = length((pos - centerPx) / max(size * 0.62, float2(1.0, 1.0)));
+    float3 col = lerp(centerBg, cornerBg, smoothstep(0.0, 1.18, vig));
+
+    // Soft radiant MenuGlow aura behind logo pulsing with bass and kiai_blend.
+    float3 coolAura = lerp(float3(0.38, 0.46, 0.96), accent.brg * 0.65 + 0.16, 0.30);
+    float wideCool = exp(-rNorm * rNorm * 0.20) * (0.070 + 0.050 * kiai + 0.030 * bass);
+    float primaryAurora = exp(-rNorm * rNorm * 0.54) * (0.140 + 0.110 * bass + 0.115 * kiai + 0.060 * beat);
+    float coreBloom = exp(-max(rNorm - 0.96, 0.0) * 3.8) * (0.095 + 0.075 * beat + 0.065 * kiai);
+    col += coolAura * wideCool;
+    col += accent * primaryAurora;
+    col += lerp(accent, float3(1.0, 0.88, 0.94), 0.38) * coreBloom;
+
+    // Subtle kiai MenuSideFlashes glow along horizontal viewport edges.
+    float sideEdge = pow(abs(uv.x * 2.0 - 1.0), 4.0);
+    col += accent * sideEdge * (0.040 * kiai + 0.065 * kiai * beat);
+
+    // ------------------------------------------------------------------------
+    // 2. Full-Stage Rising TrianglesV2 Parallax Layer (Hollow + Soft Filled)
+    // ------------------------------------------------------------------------
+    float stageV = uv.y;
+    float3 stageTriTop = lerp(accent, float3(1.0, 0.68, 0.84), 0.30);
+    float3 stageTriBot = lerp(accent * 0.48, float3(0.30, 0.25, 0.62), 0.48);
+    float3 stageTriCol = lerp(stageTriTop, stageTriBot, stageV);
+    float3 stageHollowCol = lerp(lerp(accent, float3(1.0, 0.82, 0.92), 0.38), stageTriBot * 1.10, stageV);
+    float stageDepth = 0.62 + 0.58 * exp(-rNorm * 0.55) + 0.20 * kiai + 0.10 * beat;
+
+    // Stage Layer 0 (Far / Large geometric depth + crisp hollow borders).
+    float2 stageP0 = float2(pos.x, pos.y + scrollBg * minDim * 0.24);
+    float4 st0 = evalTriangleLayer(
+        stageP0,
+        minDim * 0.275,
+        0.24,
+        0.56,
+        0.048,
+        1.65,
+        0.58,
+        float2(11.3, 27.9)
+    );
+    float st0Fill = saturate(st0.x + st0.y);
+    float st0Border = saturate(st0.z + st0.w);
+    col += stageTriCol * (st0Fill * 0.042 * stageDepth);
+    col += stageHollowCol * (st0Border * 0.095 * stageDepth);
+
+    // Stage Layer 1 (Near / Medium-small razor-sharp hollow TriangleBorder).
+    float2 stageP1 = float2(pos.x, pos.y + scrollBg * minDim * 0.44);
+    float4 st1 = evalTriangleLayer(
+        stageP1,
+        minDim * 0.155,
+        0.22,
+        0.50,
+        0.062,
+        1.45,
+        0.56,
+        float2(63.1, 41.7)
+    );
+    float st1Fill = saturate(st1.x + st1.y);
+    float st1Border = saturate(st1.z + st1.w);
+    col += stageTriCol * (st1Fill * 0.024 * stageDepth);
+    col += lerp(stageHollowCol, float3(1.0, 0.88, 0.95), 0.22) * (st1Border * 0.135 * stageDepth);
+
+    // ------------------------------------------------------------------------
+    // 3. Expanding Additive `ripple` Ghost Ring (OsuLogo.cs:140, 326)
+    // ------------------------------------------------------------------------
+    if (rippleAlpha > 0.001) {
+        float rippleR = discR * rippleScale;
+        float rd = abs(rPx - rippleR);
+        float ripCore = exp(-pow(rd / max(discR * 0.022, 2.5), 2.0)) * 0.65;
+        float ripHalo = exp(-pow(rd / max(discR * 0.065, 6.5), 2.0)) * 0.24;
+        float3 ripCol = lerp(accent, float3(1.0, 1.0, 1.0), 0.68);
+        col += ripCol * (ripCore + ripHalo) * rippleAlpha;
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. True GPU Additive LogoVisualisation (200 bars x 5 overlapping rounds)
+    // ------------------------------------------------------------------------
+    if (rPx >= discR * 0.95) {
+        float theta = atan2(dPx.y, dPx.x) - rotRad;
+        float ang01 = frac(theta / OSU_TAU);
+        int centerSlot = (int)floor(ang01 * 200.0 + 0.5);
+        if (centerSlot >= 200) {
+            centerSlot -= 200;
+        }
+
+        // Constant pixel-width rectangular bars matching LogoVisualisation.cs:220, leaving
+        // razor-crisp hairline dark gaps between adjacent rays as they radiate outward.
+        float halfW = max(discR * OSU_DTHETA * 0.39, 0.80);
+        float barMaxLenPx = discR * (0.82 + 0.20 * kiai);
+        float visCore = 0.0;
+        float visGlow = 0.0;
+
+        [unroll]
+        for (int sOff = -1; sOff <= 1; sOff++) {
+            int slot = centerSlot + sOff;
+            if (slot < 0) {
+                slot += 200;
+            } else if (slot >= 200) {
+                slot -= 200;
+            }
+
+            float rayAng = (float)slot * OSU_DTHETA + rotRad;
+            float2 rayDir = float2(cos(rayAng), sin(rayAng));
+            float2 rayTan = float2(-rayDir.y, rayDir.x);
+
+            float along = dot(dPx, rayDir) - discR * 0.985;
+            float perp = abs(dot(dPx, rayTan));
+            float widthMask = 1.0 - smoothstep(halfW - 0.55, halfW + 0.55, perp);
+            float glowWidth = exp(-(perp * perp) / max(halfW * halfW * 4.5, 2.0));
+
+            if (along > -1.0 && (widthMask > 0.001 || glowWidth > 0.01)) {
+                float innerEdge = smoothstep(-0.8, 0.8, along);
+
+                [unroll]
+                for (int roundIdx = 0; roundIdx < 5; roundIdx++) {
+                    // Round j places bar i at (i + j * 40) % 200, so slot samples (slot - j * 40) % 200.
+                    int binIdx = slot + (5 - roundIdx) * 40;
+                    if (binIdx >= 200) {
+                        binIdx -= 200;
+                    }
+                    float amp = sampleBar(binIdx);
+                    if (amp > 0.002) {
+                        float barLen = amp * barMaxLenPx;
+                        float tipMask = 1.0 - smoothstep(barLen - 1.0, barLen + 0.8, along);
+                        float barMask = widthMask * innerEdge * tipMask;
+                        visCore += barMask * (0.24 * visAlpha);
+
+                        float glowTip = 1.0 - smoothstep(barLen * 0.72, barLen * 1.10 + 5.0, along);
+                        visGlow += glowWidth * innerEdge * glowTip * (0.048 * visAlpha) * (0.35 + 0.65 * amp);
+                    }
+                }
+            }
+        }
+
+        // Delicate prismatic pink-white feather halo + pure snow-white additive bar summation.
+        float3 rayHaloTint = lerp(lerp(accent, float3(1.0, 0.60, 0.82), 0.45), float3(1.0, 1.0, 1.0), 0.42);
+        col += rayHaloTint * visGlow;
+        col += float3(1.0, 1.0, 1.0) * visCore;
+
+        // Crisp outward-drifting starlight/sparkle dust motes around the sunburst.
+        float motes = evalStarlightMotes(dPx, rPx, discR, timeSec, scrollBg);
+        col += float3(1.0, 0.94, 0.98) * motes * (0.62 + 0.30 * kiai + 0.16 * beat);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Center Circular Cookie (OsuLogo.cs:172-213) + Thick Pure-White Rim
+    // ------------------------------------------------------------------------
+    // Tight refined white outer drop-bloom so the thick white ring pops cleanly from the rays.
+    float outerRimDist = max(rPx - discR, 0.0);
+    float outerDropBloom = exp(-outerRimDist / max(discR * 0.060, 6.0)) * (0.19 + 0.09 * beat + 0.06 * kiai);
+    col += lerp(accent, float3(1.0, 1.0, 1.0), 0.82) * outerDropBloom;
+
+    float ringThick = max(discR * 0.072, 4.0);
+    float innerR = discR - ringThick;
+    float cookieMask = 1.0 - smoothstep(discR - 0.75, discR + 0.75, rPx);
+    float innerMask = 1.0 - smoothstep(innerR - 0.75, innerR + 0.75, rPx);
+    float ringMask = saturate(cookieMask - innerMask);
+
+    if (innerMask > 0.001) {
+        float discV = saturate((dPx.y / max(innerR, 1.0)) * 0.5 + 0.5);
+
+        // Multi-scale rising TrianglesV2 inside the circular cookie.
+        float2 dTriP0 = float2(dPx.x, dPx.y + scrollDisc * discR * 0.52);
+        float4 dt0 = evalTriangleLayer(
+            dTriP0,
+            discR * 0.64,
+            0.26,
+            0.54,
+            0.082,
+            2.2,
+            0.68,
+            float2(31.7, 17.3)
+        );
+
+        float2 dTriP1 = float2(dPx.x, dPx.y + scrollDisc * discR * 0.86);
+        float4 dt1 = evalTriangleLayer(
+            dTriP1,
+            discR * 0.43,
+            0.24,
+            0.50,
+            0.092,
+            1.9,
+            0.66,
+            float2(83.9, 59.1)
+        );
+
+        float2 dTriP2 = float2(dPx.x, dPx.y + scrollDisc * discR * 1.28);
+        float4 dt2 = evalTriangleLayer(
+            dTriP2,
+            discR * 0.27,
+            0.22,
+            0.46,
+            0.100,
+            1.5,
+            0.56,
+            float2(127.4, 91.2)
+        );
+
+        float3 discCol;
+        if (hasArtwork < 0.5) {
+            // Iconic osu!lazer pink vertical gradient: #ff66ab (top) -> #cc5289 (bottom).
+            float3 pinkTop = float3(1.0, 0.4000, 0.6706);
+            float3 pinkBot = float3(0.8000, 0.3216, 0.5373);
+            discCol = lerp(pinkTop, pinkBot, discV);
+
+            // Soft vibrant magenta geometric triangles behind hollow borders (authentic osu! depth).
+            float3 triDeep = lerp(float3(0.92, 0.29, 0.58), float3(0.7137, 0.2039, 0.4353), discV);
+            float3 triBright = lerp(float3(1.0, 0.56, 0.78), float3(0.95, 0.40, 0.67), discV);
+            discCol = lerp(discCol, triDeep, saturate(dt0.x * 0.28 + dt1.x * 0.10));
+            discCol = lerp(discCol, triBright, saturate(dt0.y * 0.22 + dt1.y * 0.08));
+
+            // Razor-crisp hollow TrianglesV2 (`#ff78b8 -> #b6346f` vertical gradient across 3 scales).
+            float3 hollowDeep = lerp(float3(0.90, 0.28, 0.57), float3(0.7137, 0.2039, 0.4353), discV);
+            float3 hollowLight = lerp(float3(1.0, 0.68, 0.85), float3(1.0, 0.4706, 0.7216), discV);
+            float3 hollowSpark = lerp(float3(1.0, 0.80, 0.91), float3(1.0, 0.54, 0.76), discV);
+
+            discCol = lerp(discCol, hollowDeep, saturate(dt0.z * 0.52 + dt1.z * 0.56));
+            discCol = lerp(discCol, hollowLight, saturate(dt0.w * 0.54 + dt1.w * 0.58));
+            discCol = lerp(discCol, hollowSpark, saturate((dt2.z + dt2.w) * 0.42));
+
+            // Subtle upper-left specular rim sheen + gentle inner edge grounding under white rim.
+            float2 nDisc = dPx / max(innerR, 1.0);
+            float topLit = saturate(dot(-nDisc, normalize(float2(0.45, 0.89))));
+            float edgeCurve = smoothstep(0.62, 0.98, length(nDisc));
+            discCol += float3(1.0, 0.93, 0.97) * (pow(topLit, 2.2) * 0.055 + topLit * edgeCurve * 0.085);
+            float innerShadow = smoothstep(innerR - discR * 0.045, innerR, rPx);
+            discCol *= (1.0 - innerShadow * 0.06);
+        } else {
+            // Prepared dark accent-tinted disc interior with subtle hollow triangle shimmer for
+            // seamless circular album artwork compositing in D2D.
+            float3 artTop = float3(0.065, 0.072, 0.115) + accent * 0.10;
+            float3 artBot = float3(0.035, 0.040, 0.070) + accent * 0.05;
+            discCol = lerp(artTop, artBot, discV);
+            float hollowArt = saturate(dt1.z + dt1.w + (dt2.z + dt2.w) * 0.75);
+            discCol += lerp(accent, float3(1.0, 1.0, 1.0), 0.55) * (hollowArt * 0.14);
+        }
+
+        // Pure-white additive beat flash inside disc (OsuLogo.cs:205).
+        discCol += float3(1.0, 1.0, 1.0) * flashAlpha;
+        col = lerp(col, discCol, innerMask);
+    }
+
+    // Thick razor-crisp pure-white osu! outer ring (`thickness = disc_r * 0.072`).
+    col = lerp(col, float3(1.0, 1.0, 1.0), ringMask);
+
+    // ------------------------------------------------------------------------
+    // 6. Crisp Pure-White `impactContainer` Shock Ring (OsuLogo.cs:221, 429)
+    // ------------------------------------------------------------------------
+    if (impactAlpha > 0.001) {
+        float impactR = discR * impactScale;
+        float impactHalfW = clamp(discR * 0.022, 2.0, 3.2);
+        float impactD = abs(rPx - impactR) - impactHalfW;
+        float impactCore = 1.0 - smoothstep(-0.7, 0.7, impactD);
+        float impactHalo = exp(-max(impactD, 0.0) * 0.22) * 0.26;
+        col += float3(1.0, 1.0, 1.0) * (impactCore * 0.95 + impactHalo) * impactAlpha;
+    }
+
+    // Subtle anti-banding dither (skipped on pure-white rim).
+    col += (hash12(pos * 1.31 + float2(0.7, 3.3)) - 0.5) * (1.0 / 255.0) * (1.0 - ringMask);
+    return float4(saturate(col), 1.0);
+}
+"#;
+
 // ============================================================================
 // Constant Buffer (strictly 16-byte aligned, 30 x float4 = 480 bytes)
 // ============================================================================
@@ -796,6 +1323,19 @@ struct VizBackdropCB {
     latent_front: [f32; 4],
     drops: [[f32; 4]; 8],
     leaves: [[f32; 4]; 6],
+}
+
+/// Strictly 16-byte aligned constant buffer for `HLSL_PS_OSU_LAZER` (56 x float4 = 896 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OsuLazerCB {
+    viewport: [f32; 4],
+    timing: [f32; 4],
+    disc_geom: [f32; 4],
+    audio: [f32; 4],
+    rings: [f32; 4],
+    accent_flash: [f32; 4],
+    bars: [[f32; 4]; 50],
 }
 
 // ============================================================================
@@ -1028,6 +1568,15 @@ fn resolve_target_size(width_px: u32, height_px: u32, preset: CloudyBackdropPres
     (tw, th)
 }
 
+fn resolve_osu_lazer_target_size(width_px: u32, height_px: u32) -> (u32, u32) {
+    let w = width_px.max(1) as f32;
+    let h = height_px.max(1) as f32;
+    let scale = (1440.0_f32 / w).min(900.0_f32 / h).min(1.0);
+    let tw = ((w * scale).round() as u32).clamp(64, 1440);
+    let th = ((h * scale).round() as u32).clamp(64, 900);
+    (tw, th)
+}
+
 // ============================================================================
 // VizShadersGpu Engine
 // ============================================================================
@@ -1044,7 +1593,9 @@ pub struct VizShadersGpu {
     ps_silk: ID3D11PixelShader,
     ps_pool: ID3D11PixelShader,
     ps_latent: ID3D11PixelShader,
+    ps_osu_lazer: ID3D11PixelShader,
     cb_viz: ID3D11Buffer,
+    cb_osu_lazer: ID3D11Buffer,
     blend_replace: ID3D11BlendState,
     raster_scissor: ID3D11RasterizerState,
 
@@ -1069,6 +1620,8 @@ impl VizShadersGpu {
             compile_hlsl(compile_fn, &pool_src, b"cloudy_pool.hlsl\0", b"ps_4_0\0")?;
         let ps_latent_bc =
             compile_hlsl(compile_fn, &latent_src, b"folia_latent.hlsl\0", b"ps_4_0\0")?;
+        let ps_osu_lazer_bc =
+            compile_hlsl(compile_fn, HLSL_PS_OSU_LAZER, b"osu_lazer.hlsl\0", b"ps_4_0\0")?;
 
         unsafe {
             let device1: ID3D11Device1 = device
@@ -1113,6 +1666,7 @@ impl VizShadersGpu {
             let ps_silk = create_ps(&ps_silk_bc, "ps_silk")?;
             let ps_pool = create_ps(&ps_pool_bc, "ps_pool")?;
             let ps_latent = create_ps(&ps_latent_bc, "ps_latent")?;
+            let ps_osu_lazer = create_ps(&ps_osu_lazer_bc, "ps_osu_lazer")?;
 
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: ((std::mem::size_of::<VizBackdropCB>() as u32) + 15) & !15,
@@ -1127,6 +1681,20 @@ impl VizShadersGpu {
                 .CreateBuffer(&cb_desc, None, Some(&mut cb_opt))
                 .map_err(|e| format!("CreateBuffer cb_viz: {e}"))?;
             let cb_viz = cb_opt.ok_or_else(|| "cb_viz null".to_string())?;
+
+            let cb_osu_desc = D3D11_BUFFER_DESC {
+                ByteWidth: ((std::mem::size_of::<OsuLazerCB>() as u32) + 15) & !15,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut cb_osu_opt: Option<ID3D11Buffer> = None;
+            device
+                .CreateBuffer(&cb_osu_desc, None, Some(&mut cb_osu_opt))
+                .map_err(|e| format!("CreateBuffer cb_osu_lazer: {e}"))?;
+            let cb_osu_lazer = cb_osu_opt.ok_or_else(|| "cb_osu_lazer null".to_string())?;
 
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -1177,7 +1745,9 @@ impl VizShadersGpu {
                 ps_silk,
                 ps_pool,
                 ps_latent,
+                ps_osu_lazer,
                 cb_viz,
+                cb_osu_lazer,
                 blend_replace,
                 raster_scissor,
                 surface: None,
@@ -1206,6 +1776,31 @@ impl VizShadersGpu {
             1,
         );
         self.ctx.Unmap(&self.cb_viz, 0);
+        true
+    }
+
+    unsafe fn write_osu_lazer_cb(&self, data: &OsuLazerCB) -> bool {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if self
+            .ctx
+            .Map(
+                &self.cb_osu_lazer,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )
+            .is_err()
+            || mapped.pData.is_null()
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(
+            data as *const OsuLazerCB,
+            mapped.pData as *mut OsuLazerCB,
+            1,
+        );
+        self.ctx.Unmap(&self.cb_osu_lazer, 0);
         true
     }
 
@@ -1313,6 +1908,116 @@ impl VizShadersGpu {
                 TopLeftY: 0.0,
                 Width: tw as f32,
                 Height: th as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = RECT {
+                left: 0,
+                top: 0,
+                right: tw as i32,
+                bottom: th as i32,
+            };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.RSSetScissorRects(Some(&[sc]));
+            self.ctx.Draw(3, 0);
+        }
+
+        self.surface.as_ref().map(|s| &s.d2d_bmp)
+    }
+
+    /// Renders one crisp single-pass osu!lazer frame (deep menu backdrop + full-stage rising hollow
+    /// `TrianglesV2` + true additive 200x5 `LogoVisualisation` + `ripple` + `impactContainer` +
+    /// center circular cookie & thick pure-white rim) capped at `1440 x 900`.
+    pub fn render_osu_lazer(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        params: &OsuLazerParams,
+    ) -> Option<&ID2D1Bitmap1> {
+        if width_px == 0 || height_px == 0 {
+            return None;
+        }
+
+        let (tw, th) = resolve_osu_lazer_target_size(width_px, height_px);
+        let need_alloc = match &self.surface {
+            Some(s) => s.width != tw || s.height != th,
+            None => true,
+        };
+        if need_alloc {
+            let created = RenderSurface::create(&self.device, dc, tw, th).ok()?;
+            self.surface = Some(created);
+        }
+        let rtv = self.surface.as_ref()?.rtv.clone();
+
+        let mut packed_bars = [[0.0f32; 4]; 50];
+        for (i, slot) in packed_bars.iter_mut().enumerate() {
+            let base = i * 4;
+            slot[0] = clean_f32(params.bars_200[base], 0.0).clamp(0.0, 1.5);
+            slot[1] = clean_f32(params.bars_200[base + 1], 0.0).clamp(0.0, 1.5);
+            slot[2] = clean_f32(params.bars_200[base + 2], 0.0).clamp(0.0, 1.5);
+            slot[3] = clean_f32(params.bars_200[base + 3], 0.0).clamp(0.0, 1.5);
+        }
+
+        let tw_f = tw as f32;
+        let th_f = th as f32;
+        let cb = OsuLazerCB {
+            viewport: [tw_f, th_f, tw_f.min(th_f), tw_f / th_f],
+            timing: [
+                clean_f32(params.time_sec, 0.0),
+                clean_f32(params.tri_scroll_bg, 0.0),
+                clean_f32(params.tri_scroll_disc, 0.0),
+                clean_f32(params.rot_rad, 0.0),
+            ],
+            disc_geom: [
+                clean_f32(params.center_uv[0], 0.5).clamp(0.05, 0.95),
+                clean_f32(params.center_uv[1], 0.5).clamp(0.05, 0.95),
+                clean_f32(params.disc_radius_norm, 0.245).clamp(0.05, 0.48),
+                if params.has_artwork { 1.0 } else { 0.0 },
+            ],
+            audio: [
+                clean_f32(params.vis_alpha, 0.5).clamp(0.0, 1.5),
+                clean_f32(params.kiai_blend, 0.0).clamp(0.0, 1.0),
+                clean_f32(params.bass, 0.0).clamp(0.0, 1.0),
+                clean_f32(params.beat_pulse, 0.0).clamp(0.0, 1.0),
+            ],
+            rings: [
+                clean_f32(params.ripple_scale, 1.0).clamp(0.5, 2.5),
+                clean_f32(params.ripple_alpha, 0.0).clamp(0.0, 1.0),
+                clean_f32(params.impact_scale, 0.94).clamp(0.5, 2.5),
+                clean_f32(params.impact_alpha, 0.0).clamp(0.0, 1.0),
+            ],
+            accent_flash: [
+                clean_f32(params.accent_rgb[0], 1.0).clamp(0.0, 1.0),
+                clean_f32(params.accent_rgb[1], 0.4).clamp(0.0, 1.0),
+                clean_f32(params.accent_rgb[2], 171.0 / 255.0).clamp(0.0, 1.0),
+                clean_f32(params.flash_alpha, 0.0).clamp(0.0, 1.0),
+            ],
+            bars: packed_bars,
+        };
+
+        unsafe {
+            let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
+            if !self.write_osu_lazer_cb(&cb) {
+                return None;
+            }
+            self.ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.IASetInputLayout(None);
+            self.ctx.VSSetShader(&self.vs_quad, None);
+            self.ctx.PSSetShader(&self.ps_osu_lazer, None);
+            self.ctx.RSSetState(&self.raster_scissor);
+            self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
+            let cbs = [Some(self.cb_osu_lazer.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let rtvs = [Some(rtv)];
+            self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: tw_f,
+                Height: th_f,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
@@ -1449,6 +2154,7 @@ mod tests {
             ("ps_silk", &silk_src, b"cloudy_silk.hlsl\0", b"ps_4_0\0"),
             ("ps_pool", &pool_src, b"cloudy_pool.hlsl\0", b"ps_4_0\0"),
             ("ps_latent", &latent_src, b"folia_latent.hlsl\0", b"ps_4_0\0"),
+            ("ps_osu_lazer", HLSL_PS_OSU_LAZER, b"osu_lazer.hlsl\0", b"ps_4_0\0"),
         ];
         for &(label, src, name, target) in cases {
             let (bc, warnings) = compile_hlsl_with_warnings(compile_fn, src, name, target)
@@ -1648,6 +2354,234 @@ mod tests {
         renderer.draw_d2d_bitmap(&bmp, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
         renderer.end_draw_and_present(false);
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+        drop(gpu);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn renders_osu_lazer_shader_and_saves_preview() {
+        assert_eq!(std::mem::size_of::<OsuLazerCB>() % 16, 0);
+        assert_eq!(resolve_osu_lazer_target_size(2560, 1440), (1440, 810));
+        assert_eq!(resolve_osu_lazer_target_size(1920, 1200), (1440, 900));
+        assert_eq!(resolve_osu_lazer_target_size(1280, 800), (1280, 800));
+        assert_eq!(resolve_osu_lazer_target_size(16, 16), (64, 64));
+
+        let width: u32 = 1280;
+        let height: u32 = 800;
+        let hwnd = create_hidden_test_window(width as i32, height as i32);
+        let mut renderer =
+            D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new offscreen host");
+        let d3d = renderer.d3d_device().expect("D3D11 device must be available");
+        let mut gpu = VizShadersGpu::new(&d3d, renderer.d2d_dc())
+            .expect("VizShadersGpu::new must compile all HLSL shaders including osu_lazer");
+
+        // Build an authentic osu!lazer FFT amplitude profile (strong bass crest, lively mid
+        // peaks, sharp harmonic needles, and quiet valleys so the 5 overlapping rounds form
+        // osu!'s signature multi-tier snow-white sunburst with crisp radial separation).
+        let mut bars = [0.0f32; 200];
+        for (i, slot) in bars.iter_mut().enumerate() {
+            let t = i as f32 / 200.0;
+            let bass_crest = (-((t - 0.06) / 0.09).powi(2)).exp() * 0.86
+                * (0.65 + 0.35 * (t * 90.0).cos().abs());
+            let low_mid = (-((t - 0.24) / 0.08).powi(2)).exp() * 0.52
+                * (0.40 + 0.60 * (t * 140.0 + 0.4).sin().powi(2));
+            let mid_peak = (-((t - 0.48) / 0.11).powi(2)).exp() * 0.34
+                * (0.25 + 0.75 * (t * 190.0 + 1.1).cos().powi(4));
+            let high_glint = (-((t - 0.74) / 0.12).powi(2)).exp() * 0.20
+                * (0.20 + 0.80 * (t * 240.0).sin().powi(4));
+            let needle = if i % 17 == 3 {
+                0.42
+            } else if i % 11 == 5 {
+                0.24
+            } else {
+                0.0
+            };
+            *slot = (bass_crest + low_mid + mid_peak + high_glint + needle).clamp(0.0, 0.96);
+        }
+
+        let params = OsuLazerParams {
+            time_sec: 4.25,
+            tri_scroll_bg: 1.40,
+            tri_scroll_disc: 1.95,
+            rot_rad: 0.12,
+            center_uv: [0.5, 0.5],
+            disc_radius_norm: 0.245,
+            vis_alpha: 0.82,
+            kiai_blend: 0.72,
+            bass: 0.68,
+            beat_pulse: 0.55,
+            ripple_scale: 1.09,
+            ripple_alpha: 0.18,
+            impact_scale: 1.24,
+            impact_alpha: 0.52,
+            flash_alpha: 0.06,
+            has_artwork: false,
+            accent_rgb: [1.0, 0.4, 171.0 / 255.0],
+            bars_200: bars,
+        };
+
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp = gpu
+            .render_osu_lazer(renderer.d2d_dc(), width, height, &params)
+            .expect("VizShadersGpu::render_osu_lazer must return a valid D2D bitmap")
+            .clone();
+        renderer.draw_d2d_bitmap(&bmp, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+        renderer.end_draw_and_present(false);
+        assert_eq!(
+            renderer.total_d2d_end_draw_errors(),
+            0,
+            "D2D EndDraw must have zero errors after rendering osu_lazer"
+        );
+
+        if let Ok(preview_path) = std::env::var("AM_LIGHT_OSU_PREVIEW_PATH") {
+            let p = std::path::Path::new(&preview_path);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            renderer
+                .save_backbuffer_to_png(p)
+                .expect("save_backbuffer_to_png for osu_lazer preview must succeed");
+        } else if let Ok(dir) = std::env::var("AM_LIGHT_TEST_VIZ_DIR") {
+            let _ = renderer.save_backbuffer_to_png(
+                &std::path::Path::new(&dir).join("preview_osu_lazer.png"),
+            );
+        }
+
+        let (rw, rh, bgra) = renderer
+            .readback_backbuffer_bgra()
+            .expect("readback_backbuffer_bgra must succeed");
+        assert_eq!((rw, rh), (width, height));
+
+        let cx = width as f32 * 0.5;
+        let cy = height as f32 * 0.5;
+        let disc_r = (width.min(height) as f32) * params.disc_radius_norm;
+        let ring_mid_r = disc_r * (1.0 - 0.036);
+
+        let mut disc_pink_px = 0usize;
+        let mut disc_min_luma = 255u8;
+        let mut disc_max_luma = 0u8;
+        let mut rim_white_px = 0usize;
+        let mut rim_total_px = 0usize;
+        let mut ray_bright_px = 0usize;
+        let mut ray_dark_px = 0usize;
+        let mut stage_luma_sum = 0.0f64;
+        let mut stage_px = 0usize;
+        let mut stage_min_luma = 255u8;
+        let mut stage_max_luma = 0u8;
+
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let b = bgra[idx] as u32;
+                let g = bgra[idx + 1] as u32;
+                let r = bgra[idx + 2] as u32;
+                let luma = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let dist = dx.hypot(dy);
+
+                if dist < disc_r * 0.78 {
+                    if r > g + 70 && b > g + 25 {
+                        disc_pink_px += 1;
+                    }
+                    disc_min_luma = disc_min_luma.min(luma);
+                    disc_max_luma = disc_max_luma.max(luma);
+                } else if (dist - ring_mid_r).abs() < disc_r * 0.018 {
+                    rim_total_px += 1;
+                    if r >= 245 && g >= 245 && b >= 245 {
+                        rim_white_px += 1;
+                    }
+                } else if dist > disc_r * 1.10 && dist < disc_r * 1.65 {
+                    if r >= 200 && g >= 185 && b >= 195 {
+                        ray_bright_px += 1;
+                    } else if luma < 90 {
+                        ray_dark_px += 1;
+                    }
+                } else if dist > disc_r * 2.15 {
+                    stage_luma_sum += luma as f64;
+                    stage_px += 1;
+                    stage_min_luma = stage_min_luma.min(luma);
+                    stage_max_luma = stage_max_luma.max(luma);
+                }
+            }
+        }
+
+        assert!(
+            disc_pink_px > 50_000,
+            "pink osu! cookie interior must render vibrant pink pixels, got {disc_pink_px}"
+        );
+        assert!(
+            disc_max_luma.saturating_sub(disc_min_luma) >= 18,
+            "in-disc gradient + hollow TrianglesV2 must create real interior luminance variation (min={disc_min_luma}, max={disc_max_luma})"
+        );
+        assert!(
+            rim_total_px > 100 && rim_white_px > rim_total_px * 9 / 10,
+            "thick pure-white osu! outer ring must stay crisp white ({rim_white_px}/{rim_total_px})"
+        );
+        assert!(
+            ray_bright_px > 1500 && ray_dark_px > 5000,
+            "additive 200x5 sunburst rays must show radiant white rays separated by dark stage gaps (bright={ray_bright_px}, dark={ray_dark_px})"
+        );
+        let stage_mean_luma = stage_luma_sum / (stage_px.max(1) as f64);
+        assert!(
+            stage_mean_luma > 6.0 && stage_mean_luma < 58.0,
+            "outer osu!lazer stage must remain deep dark obsidian-indigo, got mean_luma={stage_mean_luma:.1}"
+        );
+        assert!(
+            stage_max_luma.saturating_sub(stage_min_luma) >= 12,
+            "full-stage TrianglesV2 + MenuGlow must produce visible stage variation (min={stage_min_luma}, max={stage_max_luma})"
+        );
+
+        // Behavioral check 1: `has_artwork = true` prepares dark interior instead of pink cookie.
+        let mut art_params = params;
+        art_params.has_artwork = true;
+        art_params.flash_alpha = 0.0;
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp_art = gpu
+            .render_osu_lazer(renderer.d2d_dc(), width, height, &art_params)
+            .expect("render_osu_lazer with has_artwork=true must succeed")
+            .clone();
+        renderer.draw_d2d_bitmap(&bmp_art, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+        renderer.end_draw_and_present(false);
+        let (_, _, art_bgra) = renderer.readback_backbuffer_bgra().unwrap();
+        let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
+        assert!(
+            art_bgra[center_idx + 2] < 120 && bgra[center_idx + 2] > 180,
+            "has_artwork=true must drop bright osu pink interior (center red: pink={}, artwork={})",
+            bgra[center_idx + 2],
+            art_bgra[center_idx + 2]
+        );
+
+        // Behavioral check 2: scrolling tri_scroll_bg & tri_scroll_disc visibly animates triangles.
+        let mut scrolled_params = params;
+        scrolled_params.tri_scroll_bg += 0.65;
+        scrolled_params.tri_scroll_disc += 0.75;
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp_scroll = gpu
+            .render_osu_lazer(renderer.d2d_dc(), width, height, &scrolled_params)
+            .expect("render_osu_lazer scrolled must succeed")
+            .clone();
+        renderer.draw_d2d_bitmap(&bmp_scroll, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+        renderer.end_draw_and_present(false);
+        let (_, _, scroll_bgra) = renderer.readback_backbuffer_bgra().unwrap();
+        let tri_diff = bgra
+            .chunks_exact(4)
+            .zip(scroll_bgra.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 14
+            })
+            .count();
+        assert!(
+            tri_diff > 4000,
+            "advancing tri_scroll_bg and tri_scroll_disc must visibly animate triangles, got {tri_diff} changed pixels"
+        );
 
         drop(gpu);
         drop(renderer);

@@ -61,6 +61,8 @@ pub mod d2d_renderer;
 pub mod liquid_glass_gpu;
 #[cfg(target_os = "windows")]
 pub mod viz_shaders_gpu;
+#[cfg(target_os = "windows")]
+pub mod viz_audiolink_gpu;
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod lyrics_view;
 #[cfg(all(feature = "full-app", target_os = "windows"))]

@@ -2114,6 +2114,8 @@ pub struct D2DRenderer {
     viz_surfaces: Vec<Option<(u32, u32, ID2D1Bitmap1)>>,
     viz_shaders_gpu: Option<crate::viz_shaders_gpu::VizShadersGpu>,
     viz_shaders_gpu_failed: bool,
+    audiolink_gpu: Option<crate::viz_audiolink_gpu::AudioLinkGpu>,
+    audiolink_gpu_failed: bool,
 
     font_cache: HashMap<FontKey, IDWriteTextFormat>,
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,
@@ -2385,6 +2387,7 @@ impl Drop for D2DRenderer {
         self.motion_textures.clear();
         self.viz_surfaces.clear();
         self.viz_shaders_gpu = None;
+        self.audiolink_gpu = None;
         self.mf_dxgi_device_manager = None;
         unsafe {
             for slot in &mut self.glass_effect_pool {
@@ -3626,6 +3629,8 @@ impl D2DRenderer {
                 viz_surfaces: Vec::new(),
                 viz_shaders_gpu: None,
                 viz_shaders_gpu_failed: false,
+                audiolink_gpu: None,
+                audiolink_gpu_failed: false,
                 font_cache: HashMap::new(),
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
@@ -15588,6 +15593,93 @@ impl D2DRenderer {
                 return false;
             };
             gpu.render(&self.dc, w_px, h_px, params).cloned()
+        };
+        let Some(bmp) = bmp_opt else {
+            return false;
+        };
+        self.draw_d2d_bitmap(&bmp, dest, radius, 1.0);
+        true
+    }
+
+    fn capped_gpu_target_px(&self, dest: RectF, max_w: f32, max_h: f32) -> (u32, u32) {
+        let dpi = if self.dpi_scale.is_finite() {
+            self.dpi_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let phys_w = (dest.w * dpi).round();
+        let phys_h = (dest.h * dpi).round();
+        if !phys_w.is_finite() || !phys_h.is_finite() {
+            return (max_w.round() as u32, max_h.round() as u32);
+        }
+        let raw_w = phys_w.max(64.0);
+        let raw_h = phys_h.max(64.0);
+        let scale = (max_w / raw_w).min(max_h / raw_h).min(1.0);
+        let w_px = (raw_w * scale).round().clamp(64.0, max_w) as u32;
+        let h_px = (raw_h * scale).round().clamp(64.0, max_h) as u32;
+        (w_px, h_px)
+    }
+
+    pub fn draw_osu_lazer_stage(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        params: &crate::viz_shaders_gpu::OsuLazerParams,
+    ) -> bool {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        if self.viz_shaders_gpu.is_none() && !self.viz_shaders_gpu_failed {
+            match crate::viz_shaders_gpu::VizShadersGpu::new(&self.d3d_device, &self.dc) {
+                Ok(gpu) => self.viz_shaders_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn("viz_gpu", &format!("VizShadersGpu init failed: {err}"));
+                    self.viz_shaders_gpu_failed = true;
+                    return false;
+                }
+            }
+        }
+        let (w_px, h_px) = self.capped_gpu_target_px(dest, 1440.0, 900.0);
+        let bmp_opt = {
+            let Some(ref mut gpu) = self.viz_shaders_gpu else {
+                return false;
+            };
+            gpu.render_osu_lazer(&self.dc, w_px, h_px, params).cloned()
+        };
+        let Some(bmp) = bmp_opt else {
+            return false;
+        };
+        self.draw_d2d_bitmap(&bmp, dest, radius, 1.0);
+        true
+    }
+
+    pub fn draw_audiolink_demo(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        demo: crate::viz_audiolink_gpu::AudioLinkDemo,
+        bus: &crate::viz_audiolink_gpu::AudioLinkBus,
+        time_sec: f32,
+    ) -> bool {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        if self.audiolink_gpu.is_none() && !self.audiolink_gpu_failed {
+            match crate::viz_audiolink_gpu::AudioLinkGpu::new(&self.d3d_device, &self.dc) {
+                Ok(gpu) => self.audiolink_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn("viz_gpu", &format!("AudioLinkGpu init failed: {err}"));
+                    self.audiolink_gpu_failed = true;
+                    return false;
+                }
+            }
+        }
+        let (w_px, h_px) = self.capped_gpu_target_px(dest, 1280.0, 720.0);
+        let bmp_opt = {
+            let Some(ref mut gpu) = self.audiolink_gpu else {
+                return false;
+            };
+            gpu.render(&self.dc, w_px, h_px, demo, bus, time_sec).cloned()
         };
         let Some(bmp) = bmp_opt else {
             return false;
