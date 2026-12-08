@@ -6646,10 +6646,38 @@ pub fn feed_synthetic_stereo_for_capture(
 }
 
 #[cfg(test)]
+static SYNTH_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+#[cfg(test)]
+pub(crate) fn lock_viz_globals() -> std::sync::MutexGuard<'static, ()> {
+    SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    static SYNTH_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    struct SynthStyleGuard {
+        prev_inspector: bool,
+        prev_soundfield: bool,
+    }
+
+    impl SynthStyleGuard {
+        fn new() -> Self {
+            Self {
+                prev_inspector: is_active_viz_style_inspector(),
+                prev_soundfield: is_active_viz_style_soundfield(),
+            }
+        }
+    }
+
+    impl Drop for SynthStyleGuard {
+        fn drop(&mut self) {
+            set_active_viz_style_inspector(self.prev_inspector);
+            set_active_viz_style_soundfield(self.prev_soundfield);
+            set_synthetic_mode_active(false);
+        }
+    }
 
     fn rms_of(samples: &[f32]) -> f32 {
         if samples.is_empty() {
@@ -6973,9 +7001,11 @@ mod tests {
 
     #[test]
     fn synthetic_batch_audio_seq_and_inspector_reset_while_silent() {
-        let _guard = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
         set_synthetic_mode_active(true);
         set_active_viz_style_inspector(true);
+        set_active_viz_style_soundfield(false);
 
         let sr = 96_000u32;
         let block_len = 2400usize; // 25 ms @ 96 kHz
@@ -7020,8 +7050,6 @@ mod tests {
         let snap_reset = sample_live_visualizer(1.0 / 60.0);
         assert_eq!(snap_reset.tier_code, "waiting");
         assert_eq!(snap_reset.analyzed_frames, 0);
-
-        set_synthetic_mode_active(false);
     }
 
     #[test]
@@ -7074,23 +7102,8 @@ mod tests {
 
     #[test]
     fn soundfield_style_populates_soundstage_without_inspector_forensics() {
-        struct FlagGuard {
-            prev_inspector: bool,
-            prev_soundfield: bool,
-        }
-        impl Drop for FlagGuard {
-            fn drop(&mut self) {
-                set_active_viz_style_inspector(self.prev_inspector);
-                set_active_viz_style_soundfield(self.prev_soundfield);
-                set_synthetic_mode_active(false);
-            }
-        }
-
-        let _lock = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = FlagGuard {
-            prev_inspector: is_active_viz_style_inspector(),
-            prev_soundfield: is_active_viz_style_soundfield(),
-        };
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
 
         set_synthetic_mode_active(true);
 
@@ -7141,15 +7154,8 @@ mod tests {
 
     #[test]
     fn chorus_detector_distinguishes_verse_and_chorus_invariantly_across_volume() {
-        struct SyntheticModeGuard;
-        impl Drop for SyntheticModeGuard {
-            fn drop(&mut self) {
-                set_synthetic_mode_active(false);
-            }
-        }
-
-        let _lock = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = SyntheticModeGuard;
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
         set_synthetic_mode_active(true);
 
         let sr = 48_000u32;
@@ -7349,15 +7355,8 @@ mod tests {
 
     #[test]
     fn bpm_beat_phase_advances_monotonically_without_jumps() {
-        struct SyntheticModeGuard;
-        impl Drop for SyntheticModeGuard {
-            fn drop(&mut self) {
-                set_synthetic_mode_active(false);
-            }
-        }
-
-        let _lock = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = SyntheticModeGuard;
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
         set_synthetic_mode_active(true);
 
         let sr = 48_000u32;

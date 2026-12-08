@@ -8646,6 +8646,15 @@ fn fmt_viz_mmss(sec: f64) -> String {
 mod tests {
     use super::*;
 
+    struct VizStyleFlagsGuard;
+
+    impl Drop for VizStyleFlagsGuard {
+        fn drop(&mut self) {
+            crate::audio_viz::set_active_viz_style_inspector(true);
+            crate::audio_viz::set_active_viz_style_soundfield(false);
+        }
+    }
+
     #[test]
     fn viz_style_serde_backward_compatibility() {
         // Legacy serialized names migrate cleanly to their modern replacements
@@ -8715,6 +8724,8 @@ mod tests {
 
     #[test]
     fn soundstage_non_additive_bright_pinpoint_and_20pct_reduction() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         // 1. SoundstagePhosphorSurface: 1 dot vs 50 identical overlapping dots yield identical luminance <= 1.01
         let mut one_semi = SoundstagePhosphorSurface::new();
         one_semi.splat_points(&[[0.72, 0.24, 1.0]], 1.4, true);
@@ -8791,6 +8802,8 @@ mod tests {
 
     #[test]
     fn osu_circle_bounce_locked_strictly_to_bpm_not_bass() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let mut viz_low_bass = VisualizerState::default();
         let mut viz_high_bass = VisualizerState::default();
         viz_low_bass.style = VizStyle::OsuCircle;
@@ -8893,6 +8906,8 @@ mod tests {
 
     #[test]
     fn audiolink_stage_lights_and_clockwork_gears_respond_to_flux() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let dt = 1.0 / 60.0;
 
         // 1. StageLights emits pyro spark fountain bursts on sharp Bass/Treble derivative spikes
@@ -8974,6 +8989,8 @@ mod tests {
 
     #[test]
     fn soundstage_phosphor_fades_continuously_while_playing_and_stopping() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let mut viz = VisualizerState::default();
         viz.style = VizStyle::AudioInspector;
         assert_eq!(viz.soundstage_surface.w, 640);
@@ -9057,6 +9074,8 @@ mod tests {
 
     #[test]
     fn soundfield_lab_instruments_compute_band_metrics_360_lissajous_and_pan_waterfall() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let mut viz = VisualizerState::default();
         viz.style = VizStyle::SoundfieldLab;
         let dt = 1.0 / 60.0;
@@ -9151,6 +9170,8 @@ mod tests {
 
     #[test]
     fn all_nine_styles_and_nine_audiolink_demos_render_offscreen_zero_d2d_errors() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -9460,6 +9481,8 @@ mod tests {
 
     #[test]
     fn silent_ambient_motion_evolves_smoothly_across_180_frames_without_discontinuity() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let mut viz = VisualizerState::default();
         let silent = LiveVisualizerSnapshot::default();
         let dt = 1.0 / 60.0;
@@ -9572,6 +9595,8 @@ mod tests {
 
     #[test]
     fn audio_to_silence_transition_has_smooth_exponential_inertia_no_instant_drop() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let mut viz = VisualizerState::default();
         let mut loud = LiveVisualizerSnapshot {
             active_signal: true,
@@ -9663,6 +9688,8 @@ mod tests {
 
     #[test]
     fn reduce_motion_and_non_finite_inputs_stay_clean() {
+        let _viz_lock = crate::audio_viz::lock_viz_globals();
+        let _viz_flags = VizStyleFlagsGuard;
         let mut viz = VisualizerState::default();
         let silent = LiveVisualizerSnapshot::default();
         for _ in 0..60 {
