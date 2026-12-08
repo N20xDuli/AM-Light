@@ -1,10 +1,9 @@
 #![cfg(target_os = "windows")]
 
-use crate::am_agent::AudioPrefs;
 use crate::audio_viz::{AudioOutputDevice, LiveVisualizerSnapshot, StreamAudioSpecs};
 use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant, SfIcon, TextAlign};
-use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
+use crate::viz_support::{AudioPrefs, VizTrackMeta};
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
@@ -1373,7 +1372,7 @@ impl VisualizerState {
         r: &mut D2DRenderer,
         area: RectF,
         snap: &LiveVisualizerSnapshot,
-        smtc: &SmtcState,
+        track: &VizTrackMeta,
         expected_specs: Option<&StreamAudioSpecs>,
         expected_badge: Option<&str>,
         prefs: &AudioPrefs,
@@ -1501,7 +1500,7 @@ impl VisualizerState {
                     r,
                     body,
                     snap,
-                    smtc,
+                    track,
                     expected_specs,
                     expected_badge,
                     prefs,
@@ -1517,7 +1516,7 @@ impl VisualizerState {
             }
             VizStyle::ChernobylRods => {
                 if self.reactor_sub_style == 0 {
-                    self.draw_reactor_matrix_core_style(r, body, snap, smtc, artwork_key);
+                    self.draw_reactor_matrix_core_style(r, body, snap, track, artwork_key);
                 } else {
                     self.draw_chernobyl_rods_style(r, body, snap);
                 }
@@ -1540,7 +1539,7 @@ impl VisualizerState {
         r: &mut D2DRenderer,
         body: RectF,
         snap: &LiveVisualizerSnapshot,
-        smtc: &SmtcState,
+        track: &VizTrackMeta,
         expected_specs: Option<&StreamAudioSpecs>,
         expected_badge: Option<&str>,
         prefs: &AudioPrefs,
@@ -1559,8 +1558,8 @@ impl VisualizerState {
         r.fill_rounded_rect(exp_card, 12.0, Theme::BG_ELEVATED);
         r.stroke_rounded_rect(exp_card, 12.0, Theme::SEPARATOR, 1.0);
 
-        let pb_status = if smtc.active {
-            smtc.status.as_str()
+        let pb_status = if track.active {
+            track.status.as_str()
         } else {
             ""
         };
@@ -2664,7 +2663,7 @@ impl VisualizerState {
         r: &mut D2DRenderer,
         body: RectF,
         _snap: &LiveVisualizerSnapshot,
-        smtc: &SmtcState,
+        track: &VizTrackMeta,
         artwork_key: Option<&str>,
     ) {
         // Click anywhere in reactor canvas to switch to classic Chernobyl rods style!
@@ -2833,15 +2832,15 @@ impl VisualizerState {
 
             let tx = art_r.right() + 14.0;
             let tw = (card.right() - tx - 14.0).max(60.0);
-            let title = if smtc.title.is_empty() {
+            let title = if track.title.is_empty() {
                 "AM Light"
             } else {
-                &smtc.title
+                &track.title
             };
-            let artist = if smtc.artist.is_empty() {
+            let artist = if track.artist.is_empty() {
                 "正在监听系统音频流"
             } else {
-                &smtc.artist
+                &track.artist
             };
             r.draw_text(
                 title,
@@ -2864,8 +2863,8 @@ impl VisualizerState {
                 false,
             );
 
-            let dur = smtc.duration_sec.max(0.0);
-            let pos = smtc.position_sec.clamp(0.0, dur.max(0.0));
+            let dur = track.duration_sec.max(0.0);
+            let pos = track.position_sec.clamp(0.0, dur.max(0.0));
             let ts_str = format!("{} / {}", fmt_viz_mmss(pos), fmt_viz_mmss(dur));
             r.draw_mono_text(
                 &ts_str,

@@ -3497,7 +3497,7 @@ mod win {
     pub fn probe_default_endpoint_spatial_ready_com() -> bool {
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
-            let _ = crate::am_agent::init_process_com_security();
+            let _ = crate::viz_support::init_process_com_security();
             let mut enumerator: *mut c_void = null_mut();
             if CoCreateInstance(
                 &CLSID_MMDEVICE_ENUMERATOR,
@@ -3591,7 +3591,7 @@ mod win {
     pub fn get_system_default_audio_device() -> Option<AudioOutputDevice> {
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
-            let _ = crate::am_agent::init_process_com_security();
+            let _ = crate::viz_support::init_process_com_security();
             let mut enumerator: *mut c_void = null_mut();
             if CoCreateInstance(
                 &CLSID_MMDEVICE_ENUMERATOR,
@@ -3649,7 +3649,7 @@ mod win {
     pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
-            let _ = crate::am_agent::init_process_com_security();
+            let _ = crate::viz_support::init_process_com_security();
             let mut enumerator: *mut c_void = null_mut();
             let hr = CoCreateInstance(
                 &CLSID_MMDEVICE_ENUMERATOR,
@@ -3734,7 +3734,7 @@ mod win {
         }
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
-            let _ = crate::am_agent::init_process_com_security();
+            let _ = crate::viz_support::init_process_com_security();
             let mut policy: *mut c_void = null_mut();
             let mut hr = CoCreateInstance(
                 &CLSID_POLICY_CONFIG_CLIENT,
@@ -4082,7 +4082,7 @@ mod win {
         sample_rate: u32,
         bit_depth: u16,
         channels: u16,
-        fmt: crate::binaural_dsp::ParsedWasapiWaveFormat,
+        fmt: crate::viz_support::ParsedWasapiWaveFormat,
         audio_client: *mut c_void,
         capture_client: *mut c_void,
     }
@@ -4181,8 +4181,8 @@ mod win {
                 std::mem::size_of::<WAVEFORMATEX>()
             };
             let raw_fmt = std::slice::from_raw_parts(fmt_ptr as *const u8, raw_len);
-            let parsed_fmt = crate::binaural_dsp::parse_wasapi_waveformat_bytes(raw_fmt).unwrap_or(
-                crate::binaural_dsp::ParsedWasapiWaveFormat {
+            let parsed_fmt = crate::viz_support::parse_wasapi_waveformat_bytes(raw_fmt).unwrap_or(
+                crate::viz_support::ParsedWasapiWaveFormat {
                     sample_rate: wf.n_samples_per_sec.max(8_000),
                     channels: wf.n_channels.max(1),
                     bits_per_sample: wf.w_bits_per_sample.max(16),
@@ -4287,7 +4287,7 @@ mod win {
                 let _exit_guard = LoopbackWorkerExitGuard;
                 unsafe {
                 let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
-                let _ = crate::am_agent::init_process_com_security();
+                let _ = crate::viz_support::init_process_com_security();
                 // Populate lock-free spatial readiness cache off-lock at worker startup.
                 let mut last_spatial_epoch = OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire);
                 let _ = refresh_default_endpoint_spatial_ready_cache();
@@ -4518,7 +4518,7 @@ mod win {
                                             stride,
                                         );
                                         let [l, r] =
-                                            crate::binaural_dsp::decode_wasapi_frame_to_stereo(
+                                            crate::viz_support::decode_wasapi_frame_to_stereo(
                                                 frame_slice,
                                                 &c.fmt,
                                             );

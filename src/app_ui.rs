@@ -32904,11 +32904,12 @@ impl AppUi {
             let mpos = self.mouse_pos;
             let mdown = self.mouse_down;
             let red_tr = self.glass_off();
+            let viz_track = crate::viz_support::VizTrackMeta::from(&self.smtc);
             self.viz_state.draw(
                 r,
                 viz_area,
                 &self.latest_viz_snap,
-                &self.smtc,
+                &viz_track,
                 self.smtc.stream_specs.as_ref(),
                 self.smtc.audio_quality.as_deref(),
                 &self.audio_prefs,

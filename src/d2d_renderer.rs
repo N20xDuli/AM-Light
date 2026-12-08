@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+#[cfg(feature = "full-app")]
 use crate::custom_bg::{CustomBgConfig, CustomBgEngine, CustomBgMediaKind, CustomBgMode};
 use crate::liquid_glass_gpu::{
     DitherAmbientParams, DitherSurfaceSlot, GlassBackdropSlot, GlassRenderError,
@@ -260,7 +261,7 @@ pub fn eval_marquee_next_wake_sec(
 
 #[inline]
 fn is_cjk_lyrics_glyph(c: char) -> bool {
-    crate::lyrics::is_cjk_char(c)
+    crate::viz_support::is_cjk_char(c)
         || matches!(
             c as u32,
             0x3000..=0x303F // CJK Symbols & Punctuation (`、`, `。`, `「`, `」`, `《`, `》`)
@@ -924,6 +925,7 @@ pub fn import_custom_font_file(src_path: &Path) -> Result<(PathBuf, String), Str
 /// Safe on both UI and worker threads: pauses the UI hang watchdog via
 /// [`crate::watchdog::enter_modal_pause`] while the modal dialog is open and balances STA COM
 /// initialization cleanly.
+#[cfg(feature = "full-app")]
 pub fn pick_custom_font_file(owner_hwnd: usize) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -1814,6 +1816,7 @@ pub struct RenderFrameStats {
     pub d2d_end_draw_errors: u64,
 }
 
+#[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 struct MotionDxgiSlot {
     dxgi_tex_ptr: usize,
     width: u32,
@@ -1823,6 +1826,7 @@ struct MotionDxgiSlot {
     _dxgi_tex_keepalive: ID3D11Texture2D,
 }
 
+#[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 struct MotionTextureEntry {
     /// 2-slot ping-pong cache matching double-buffered DXVA `out_tex` (zero COM re-wrap on alternating frames!).
     dxgi_slots: [Option<MotionDxgiSlot>; 2],
@@ -2070,6 +2074,7 @@ pub struct D2DRenderer {
     glass_gpu_bot_h: u32,
     glass_tuning: LiquidGlassTuning,
     glass_shadow_scale: f32,
+    #[cfg(feature = "full-app")]
     custom_bg_engine: CustomBgEngine,
     glass_anim_states: std::cell::RefCell<HashMap<u64, GlassAnimState>>,
     last_glass_surface_rects: std::cell::RefCell<Vec<RectF>>,
@@ -2106,6 +2111,7 @@ pub struct D2DRenderer {
     pub waterfall_head_col: u32,
     pub waterfall_scroll_acc: f32,
     pub waterfall_display_max_hz: f32,
+    viz_surfaces: Vec<Option<(u32, u32, ID2D1Bitmap1)>>,
 
     font_cache: HashMap<FontKey, IDWriteTextFormat>,
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,
@@ -2375,6 +2381,7 @@ impl Drop for D2DRenderer {
     fn drop(&mut self) {
         self.unbind_glass_effect_inputs();
         self.motion_textures.clear();
+        self.viz_surfaces.clear();
         self.mf_dxgi_device_manager = None;
         unsafe {
             for slot in &mut self.glass_effect_pool {
@@ -2387,6 +2394,7 @@ impl Drop for D2DRenderer {
         self.radial_glow_cache.borrow_mut().clear();
         self.glass_shadow_cache.borrow_mut().clear();
         self.icon_geom_cache.borrow_mut().clear();
+        #[cfg(feature = "full-app")]
         self.custom_bg_engine.release_all();
         self.glass_image_brush = None;
         self.glass_caustic_brush = None;
@@ -2925,7 +2933,7 @@ impl D2DRenderer {
                 });
             });
 
-            let _ = crate::am_agent::init_process_com_security();
+            let _ = crate::viz_support::init_process_com_security();
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("WICImagingFactory 失败: {e}"))?;
@@ -3581,6 +3589,7 @@ impl D2DRenderer {
                 glass_gpu_bot_h: 0,
                 glass_tuning: LiquidGlassTuning::default(),
                 glass_shadow_scale: 1.0,
+                #[cfg(feature = "full-app")]
                 custom_bg_engine: CustomBgEngine::default(),
                 glass_anim_states: std::cell::RefCell::new(HashMap::new()),
                 last_glass_surface_rects: std::cell::RefCell::new(Vec::with_capacity(24)),
@@ -3611,6 +3620,7 @@ impl D2DRenderer {
                 waterfall_head_col: 0,
                 waterfall_scroll_acc: 0.0,
                 waterfall_display_max_hz: 24_000.0,
+                viz_surfaces: Vec::new(),
                 font_cache: HashMap::new(),
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
@@ -3652,6 +3662,10 @@ impl D2DRenderer {
 
     pub fn d3d_device(&self) -> Option<ID3D11Device> {
         Some(self.d3d_device.clone())
+    }
+
+    pub fn d2d_dc(&self) -> &ID2D1DeviceContext {
+        &self.dc
     }
 
     pub fn has_d3d_video_support(&self) -> bool {
@@ -3830,7 +3844,7 @@ impl D2DRenderer {
         let Some(k) = artwork_key else {
             return true;
         };
-        let stem = crate::am_api::artwork_canonical_stem(k);
+        let stem = crate::viz_support::artwork_canonical_stem(k);
         if !self.hero_cache.contains_key(&stem) && !self.thumb_cache.contains_key(&stem) {
             return true;
         }
@@ -9369,6 +9383,7 @@ impl D2DRenderer {
     /// Renders the user's configured custom background (SolidColor with zero-banding GPU dither,
     /// static/animated WIC bitmap, static/animated Vector SVG with SMIL & CSS `@keyframes`, or
     /// looping video) into `area`. Returns `true` when a custom background was rendered.
+    #[cfg(feature = "full-app")]
     pub fn draw_custom_background(
         &mut self,
         area: RectF,
@@ -9380,6 +9395,7 @@ impl D2DRenderer {
     }
 
     /// Deterministic timestamp variant of `draw_custom_background` for animated SVG / GIF QA tests.
+    #[cfg(feature = "full-app")]
     pub fn draw_custom_background_at_time(
         &mut self,
         area: RectF,
@@ -9470,6 +9486,7 @@ impl D2DRenderer {
 
     /// Returns `true` when the active custom background requires live animation frames
     /// (animated SVG, GIF, animated WebP, or looping video) and `!reduce_motion`.
+    #[cfg(feature = "full-app")]
     pub fn has_active_custom_bg_animation(
         &self,
         cfg: &CustomBgConfig,
@@ -9479,12 +9496,14 @@ impl D2DRenderer {
     }
 
     /// Returns the detected media kind of the currently loaded custom background asset.
+    #[cfg(feature = "full-app")]
     #[inline]
     pub fn loaded_custom_bg_media_kind(&self) -> CustomBgMediaKind {
         self.custom_bg_engine.media_kind()
     }
 
     /// Releases custom background GPU bitmaps, blur scratch surfaces, and background video workers.
+    #[cfg(feature = "full-app")]
     pub fn release_custom_bg_resources(&mut self) {
         self.custom_bg_engine.release_all();
     }
@@ -10353,7 +10372,7 @@ impl D2DRenderer {
         if utf16.is_empty() {
             return;
         }
-        let has_any_cjk = text.chars().any(crate::lyrics::is_cjk_char);
+        let has_any_cjk = text.chars().any(crate::viz_support::is_cjk_char);
         let cjk_size = (eff_size * LYRICS_CJK_SIZE_SCALE).clamp(eff_size, 128.0);
         unsafe {
             let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, rect.w, rect.h) else {
@@ -10362,7 +10381,7 @@ impl D2DRenderer {
             if has_any_cjk && !has_custom_cjk {
                 let has_latin_alnum = text
                     .chars()
-                    .any(|c| c.is_alphanumeric() && !crate::lyrics::is_cjk_char(c));
+                    .any(|c| c.is_alphanumeric() && !crate::viz_support::is_cjk_char(c));
                 if !has_latin_alnum {
                     let full_range = DWRITE_TEXT_RANGE {
                         startPosition: 0,
@@ -10466,7 +10485,7 @@ impl D2DRenderer {
             true,
         )?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        let has_any_cjk = text.chars().any(crate::lyrics::is_cjk_char);
+        let has_any_cjk = text.chars().any(crate::viz_support::is_cjk_char);
         let cjk_size = (eff_size * LYRICS_CJK_SIZE_SCALE).clamp(eff_size, 128.0);
         let spacing_runs = compute_latin_spacing_runs(text, eff_size, latin_spacing);
         unsafe {
@@ -10477,7 +10496,7 @@ impl D2DRenderer {
             if has_any_cjk && !utf16.is_empty() && !has_custom_cjk {
                 let has_latin_alnum = text
                     .chars()
-                    .any(|c| c.is_alphanumeric() && !crate::lyrics::is_cjk_char(c));
+                    .any(|c| c.is_alphanumeric() && !crate::viz_support::is_cjk_char(c));
                 if !has_latin_alnum {
                     let full_range = DWRITE_TEXT_RANGE {
                         startPosition: 0,
@@ -12908,7 +12927,7 @@ impl D2DRenderer {
             return false;
         }
         let art_bmp = artwork_key.and_then(|k| {
-            let stem = crate::am_api::artwork_canonical_stem(k);
+            let stem = crate::viz_support::artwork_canonical_stem(k);
             let art = self
                 .hero_cache
                 .get(&stem)
@@ -12920,7 +12939,7 @@ impl D2DRenderer {
             return false;
         };
         let stem = artwork_key
-            .map(crate::am_api::artwork_canonical_stem)
+            .map(crate::viz_support::artwork_canonical_stem)
             .unwrap_or_default();
 
         let use_fp16 = self.use_fp16_aurora();
@@ -13581,7 +13600,7 @@ impl D2DRenderer {
     }
 
     pub fn has_artwork(&self, key: &str, hero_res: bool) -> bool {
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         if hero_res {
             self.hero_cache.contains_key(&stem)
         } else {
@@ -13604,7 +13623,7 @@ impl D2DRenderer {
     /// Returns the cached decoded `max(width, height)` pixel dimension for `key` (by canonical stem),
     /// or `None` if not present in the requested cache tier.
     pub fn cached_artwork_max_dim(&self, key: &str, hero_res: bool) -> Option<u32> {
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         let entry = if hero_res {
             self.hero_cache.get(&stem)
         } else {
@@ -13621,7 +13640,7 @@ impl D2DRenderer {
     }
 
     pub fn get_artwork_palette(&self, key: &str) -> Option<[Color; 4]> {
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         self.hero_cache
             .get(&stem)
             .or_else(|| self.thumb_cache.get(&stem))
@@ -13634,7 +13653,7 @@ impl D2DRenderer {
         decoded_cpu: DecodedArtworkCpu,
         hero_res: bool,
     ) -> bool {
-        let stem = crate::am_api::artwork_canonical_stem(&key);
+        let stem = crate::viz_support::artwork_canonical_stem(&key);
         let incoming_dim = decoded_cpu.width.max(decoded_cpu.height);
 
         // No-downgrade guard: never replace a sharper already-cached bitmap (e.g. 384px card or
@@ -13929,7 +13948,7 @@ impl D2DRenderer {
         if key.is_empty() {
             return None;
         }
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         let art = if hero_res {
             self.hero_cache
                 .get(&stem)
@@ -14097,6 +14116,7 @@ impl D2DRenderer {
         }
     }
 
+    #[cfg(feature = "full-app")]
     fn evict_motion_textures_if_full(&mut self, incoming_key: &str) {
         if self.motion_textures.contains_key(incoming_key) {
             return;
@@ -14117,6 +14137,7 @@ impl D2DRenderer {
 
     /// Opacity-aware alias for [`D2DRenderer::draw_motion_artwork`] for smooth static-to-motion
     /// crossfades.
+    #[cfg(feature = "full-app")]
     pub fn draw_motion_artwork_alpha(
         &mut self,
         frame: &crate::motion_art::MotionFrameSnapshot,
@@ -14138,6 +14159,7 @@ impl D2DRenderer {
     /// Zero-copy DXGI (`CreateBitmapFromDxgiSurface`, 2-slot ping-pong cache matching double-buffered
     /// DXVA `out_tex`) or target-resolution CPU-fallback (`CopyFromMemory`) renderer for
     /// `MotionFrameSnapshot` with a bounded 28-entry LRU cache, `LINEAR` aspect-fill scaling, and zero `PushLayer`.
+    #[cfg(feature = "full-app")]
     pub fn draw_motion_artwork(
         &mut self,
         frame: &crate::motion_art::MotionFrameSnapshot,
@@ -15432,6 +15454,131 @@ impl D2DRenderer {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra_surface(
+        &mut self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        bgra_premul: &[u8],
+        dest: RectF,
+        radius: f32,
+        linear: bool,
+        opacity: f32,
+    ) {
+        let a = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if width == 0 || height == 0 || dest.w <= 0.0 || dest.h <= 0.0 || a <= 0.001 {
+            return;
+        }
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = (row_bytes as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if bgra_premul.len() < total_bytes {
+            return;
+        }
+        if self.viz_surfaces.len() <= slot {
+            self.viz_surfaces.resize_with(slot + 1, || None);
+        }
+        let need_create = !matches!(
+            self.viz_surfaces[slot],
+            Some((w, h, _)) if w == width && h == height
+        );
+        if need_create {
+            unsafe {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                self.viz_surfaces[slot] = self
+                    .dc
+                    .CreateBitmap(
+                        D2D_SIZE_U { width, height },
+                        Some(bgra_premul.as_ptr() as *const c_void),
+                        row_bytes,
+                        &props,
+                    )
+                    .ok()
+                    .map(|bmp| (width, height, bmp));
+            }
+        } else if let Some((_, _, ref bmp)) = self.viz_surfaces[slot] {
+            unsafe {
+                let _ = bmp.CopyFromMemory(
+                    None,
+                    bgra_premul.as_ptr() as *const c_void,
+                    row_bytes,
+                );
+            }
+        }
+        let Some((_, _, ref bmp)) = self.viz_surfaces[slot] else {
+            return;
+        };
+        self.draw_d2d_bitmap_interp(bmp, dest, radius, linear, a);
+    }
+
+    pub fn draw_d2d_bitmap(
+        &mut self,
+        bmp: &ID2D1Bitmap1,
+        dest: RectF,
+        radius: f32,
+        opacity: f32,
+    ) {
+        self.draw_d2d_bitmap_interp(bmp, dest, radius, true, opacity);
+    }
+
+    fn draw_d2d_bitmap_interp(
+        &self,
+        bmp: &ID2D1Bitmap1,
+        dest: RectF,
+        radius: f32,
+        linear: bool,
+        opacity: f32,
+    ) {
+        let a = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if dest.w <= 0.0 || dest.h <= 0.0 || a <= 0.001 {
+            return;
+        }
+        let clipped = if radius.is_finite() && radius > 0.5 {
+            self.push_rounded_clip(dest, radius)
+        } else {
+            false
+        };
+        let interp = if linear {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        } else {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        };
+        unsafe {
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&to_d2d_rect(dest)),
+                a,
+                interp,
+                None,
+                None,
+            );
+        }
+        if clipped {
+            self.pop_layer();
+        }
+    }
 }
 
 /// Spek high-contrast thermal LUT (-108 dBFS -> 0 dBFS)
@@ -15663,7 +15810,7 @@ mod tests {
         assert!(renderer.has_artwork_with_min_dim(url_600, true, 1400));
         assert!(renderer.has_artwork_with_min_dim(url_1400, true, 1400));
         assert_eq!(renderer.cached_artwork_max_dim(url_600, true), Some(1400));
-        let stem = crate::am_api::artwork_canonical_stem(url_600);
+        let stem = crate::viz_support::artwork_canonical_stem(url_600);
         assert!(
             renderer.hero_cache.get(&stem).and_then(|c| c.fade_in_start).is_none(),
             "in-place resolution upgrade must NOT trigger a fade-in black flash"
@@ -16651,8 +16798,8 @@ mod tests {
         // 2. Primary uploads as brand-new (inside 180ms fade_in_start window) with different stem ->
         //    underlay crossfade draws fallback underneath + fading primary on top (NO dark BG_ELEVATED dip!)
         assert!(renderer.insert_artwork_bytes(prim_url.to_string(), &bmp_prim, true));
-        let fb_stem = crate::am_api::artwork_canonical_stem(fb_url);
-        let prim_stem = crate::am_api::artwork_canonical_stem(prim_url);
+        let fb_stem = crate::viz_support::artwork_canonical_stem(fb_url);
+        let prim_stem = crate::viz_support::artwork_canonical_stem(prim_url);
         assert_ne!(fb_stem, prim_stem);
         let fb_lru_before = renderer.thumb_cache.get(&fb_stem).unwrap().last_used.get();
         let prim_lru_before = renderer.hero_cache.get(&prim_stem).unwrap().last_used.get();
@@ -16927,53 +17074,58 @@ mod tests {
         );
 
         // (D) Animated SVG custom background renders live pixel differences between t=0.0s and t=0.5s
-        let tmp_dir = std::env::temp_dir();
-        let svg_path = tmp_dir.join(format!("amlight_qa_anim_{}.svg", std::process::id()));
-        let anim_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360">
-            <rect width="480" height="360" fill="#101424"/>
-            <circle cx="80" cy="180" r="70" fill="#ff2d55">
-                <animate attributeName="cx" values="80;400;80" dur="2s" repeatCount="indefinite"/>
-            </circle>
-        </svg>"##;
-        std::fs::write(&svg_path, anim_svg).expect("write temp anim svg");
-        let svg_cfg = CustomBgConfig {
-            mode: CustomBgMode::CustomMedia,
-            color_rgb: [18, 22, 32],
-            media_path: svg_path.to_string_lossy().into_owned(),
-            dim: 0.10,
-            blur_dip: 0.0,
-        };
+        #[cfg(feature = "full-app")]
+        {
+            let tmp_dir = std::env::temp_dir();
+            let svg_path = tmp_dir.join(format!("amlight_qa_anim_{}.svg", std::process::id()));
+            let anim_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360">
+                <rect width="480" height="360" fill="#101424"/>
+                <circle cx="80" cy="180" r="70" fill="#ff2d55">
+                    <animate attributeName="cx" values="80;400;80" dur="2s" repeatCount="indefinite"/>
+                </circle>
+            </svg>"##;
+            std::fs::write(&svg_path, anim_svg).expect("write temp anim svg");
+            let svg_cfg = CustomBgConfig {
+                mode: CustomBgMode::CustomMedia,
+                color_rgb: [18, 22, 32],
+                media_path: svg_path.to_string_lossy().into_owned(),
+                dim: 0.10,
+                blur_dip: 0.0,
+            };
 
-        renderer.begin_draw(Color::rgb(0, 0, 0));
-        assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.0, false));
-        unsafe {
-            assert!(renderer.dc.EndDraw(None, None).is_ok());
-        }
-        let (_, _, f0) = renderer.readback_backbuffer_bgra().expect("readback svg t=0");
-        assert_eq!(renderer.loaded_custom_bg_media_kind(), CustomBgMediaKind::AnimatedSvg);
-        assert!(renderer.has_active_custom_bg_animation(&svg_cfg, false));
-        assert!(!renderer.has_active_custom_bg_animation(&svg_cfg, true));
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.0, false));
+            unsafe {
+                assert!(renderer.dc.EndDraw(None, None).is_ok());
+            }
+            let (_, _, f0) = renderer.readback_backbuffer_bgra().expect("readback svg t=0");
+            assert_eq!(renderer.loaded_custom_bg_media_kind(), CustomBgMediaKind::AnimatedSvg);
+            assert!(renderer.has_active_custom_bg_animation(&svg_cfg, false));
+            assert!(!renderer.has_active_custom_bg_animation(&svg_cfg, true));
 
-        renderer.begin_draw(Color::rgb(0, 0, 0));
-        assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.5, false));
-        unsafe {
-            assert!(renderer.dc.EndDraw(None, None).is_ok());
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.5, false));
+            unsafe {
+                assert!(renderer.dc.EndDraw(None, None).is_ok());
+            }
+            let (_, _, f1) = renderer.readback_backbuffer_bgra().expect("readback svg t=0.5");
+            let diff_px = f0
+                .chunks_exact(4)
+                .zip(f1.chunks_exact(4))
+                .filter(|(a, b)| {
+                    (a[0] as i32 - b[0] as i32).abs()
+                        + (a[1] as i32 - b[1] as i32).abs()
+                        + (a[2] as i32 - b[2] as i32).abs()
+                        > 30
+                })
+                .count();
+            assert!(
+                diff_px > 4000,
+                "animated SVG must render distinct live frames at t=0.0s vs t=0.5s, got {diff_px} changed pixels"
+            );
+            renderer.release_custom_bg_resources();
+            let _ = std::fs::remove_file(&svg_path);
         }
-        let (_, _, f1) = renderer.readback_backbuffer_bgra().expect("readback svg t=0.5");
-        let diff_px = f0
-            .chunks_exact(4)
-            .zip(f1.chunks_exact(4))
-            .filter(|(a, b)| {
-                (a[0] as i32 - b[0] as i32).abs()
-                    + (a[1] as i32 - b[1] as i32).abs()
-                    + (a[2] as i32 - b[2] as i32).abs()
-                    > 30
-            })
-            .count();
-        assert!(
-            diff_px > 4000,
-            "animated SVG must render distinct live frames at t=0.0s vs t=0.5s, got {diff_px} changed pixels"
-        );
 
         // (E) Airy Lyrics soft cover shadow renders cleanly with zero halo above cover top
         renderer.begin_draw(Color::rgb(120, 120, 130));
@@ -16995,9 +17147,6 @@ mod tests {
             below_bot < bg_luma && (bg_luma - below_bot) < bg_luma * 0.24,
             "Lyrics cover shadow below cover must stay airy (<24% darkening, bg={bg_luma:.1}, below={below_bot:.1})"
         );
-
-        renderer.release_custom_bg_resources();
-        let _ = std::fs::remove_file(&svg_path);
 
         // (F) Verify push_rounded_opacity_layer & push_rounded_clip mask curved corners cleanly
         renderer.begin_draw(Color::rgb(10, 10, 14));

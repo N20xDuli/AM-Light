@@ -308,65 +308,7 @@ pub struct AgentStatus {
     pub volume: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioPrefs {
-    pub lossless_enabled: bool,
-    pub streaming_audio_quality: i64,
-    pub download_audio_quality: i64,
-    pub dolby_atmos_setting: i64,
-    pub download_multichannel_audio: bool,
-    pub sound_check_enabled: bool,
-    pub crossfade_songs_enabled: bool,
-    pub crossfade_songs_seconds: i64,
-    pub library_location_url: Option<String>,
-}
-
-impl Default for AudioPrefs {
-    fn default() -> Self {
-        Self {
-            lossless_enabled: true,
-            streaming_audio_quality: 20,
-            download_audio_quality: 20,
-            dolby_atmos_setting: 10,
-            download_multichannel_audio: false,
-            sound_check_enabled: false,
-            crossfade_songs_enabled: false,
-            crossfade_songs_seconds: 6,
-            library_location_url: None,
-        }
-    }
-}
-
-impl AudioPrefs {
-    pub fn sanitized(&self) -> Self {
-        let norm_tier = |v: i64| -> i64 {
-            if v >= 20 {
-                20
-            } else if v >= 15 {
-                15
-            } else {
-                10
-            }
-        };
-        let norm_atmos = match self.dolby_atmos_setting {
-            20 => 20,
-            30 => 30,
-            _ => 10,
-        };
-        Self {
-            lossless_enabled: self.lossless_enabled,
-            streaming_audio_quality: norm_tier(self.streaming_audio_quality),
-            download_audio_quality: norm_tier(self.download_audio_quality),
-            dolby_atmos_setting: norm_atmos,
-            download_multichannel_audio: self.download_multichannel_audio,
-            sound_check_enabled: self.sound_check_enabled,
-            crossfade_songs_enabled: self.crossfade_songs_enabled,
-            crossfade_songs_seconds: self.crossfade_songs_seconds.clamp(1, 12),
-            library_location_url: self.library_location_url.clone(),
-        }
-    }
-}
+pub use crate::viz_support::AudioPrefs;
 
 #[derive(Clone, Debug, Default)]
 pub struct CachedTrackMeta {
@@ -3228,7 +3170,6 @@ mod win {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::AtomicI32;
-    use std::sync::Once;
 
     const AMP_PROXY_DLL_BYTES: &[u8] = include_bytes!("../c_proxy/amp_proxy.dll");
 
@@ -3380,17 +3321,6 @@ mod win {
     extern "system" {
         fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> HRESULT;
         fn CoUninitialize();
-        fn CoInitializeSecurity(
-            p_sec_desc: *mut c_void,
-            c_auth_svc: i32,
-            as_auth_svc: *mut c_void,
-            p_reserved1: *mut c_void,
-            dw_authn_level: u32,
-            dw_imp_level: u32,
-            p_auth_list: *mut c_void,
-            dw_capabilities: u32,
-            p_reserved3: *mut c_void,
-        ) -> HRESULT;
         fn CoCreateInstance(
             rclsid: *const GUID,
             p_unk_outer: *mut c_void,
@@ -4792,51 +4722,7 @@ mod win {
         }
     }
 
-    static COM_SEC_ONCE: Once = Once::new();
-    static COM_SEC_HR: AtomicI32 = AtomicI32::new(i32::MIN);
-
-    pub fn init_process_com_security() -> i32 {
-        unsafe {
-            COM_SEC_ONCE.call_once(|| {
-                // NULL security descriptor + RPC_C_AUTHN_LEVEL_NONE disables DCOM ACL rejection
-                // for reverse callbacks from MSIX AppContainer `AMPLibraryAgent.exe`.
-                let mut hr = CoInitializeSecurity(
-                    null_mut(),
-                    -1,
-                    null_mut(),
-                    null_mut(),
-                    1, // RPC_C_AUTHN_LEVEL_NONE
-                    2, // RPC_C_IMP_LEVEL_IDENTIFY
-                    null_mut(),
-                    0, // EOAC_NONE
-                    null_mut(),
-                );
-                if hr == 0x8004_01F0u32 as i32 {
-                    let _com_guard = ComGuard::init_mta();
-                    hr = CoInitializeSecurity(
-                        null_mut(),
-                        -1,
-                        null_mut(),
-                        null_mut(),
-                        1, // RPC_C_AUTHN_LEVEL_NONE
-                        2, // RPC_C_IMP_LEVEL_IDENTIFY
-                        null_mut(),
-                        0,
-                        null_mut(),
-                    );
-                }
-                if hr == 0x8001_0119u32 as i32 {
-                    hr = 0;
-                }
-                COM_SEC_HR.store(hr, Ordering::Release);
-            });
-            COM_SEC_HR.load(Ordering::Acquire)
-        }
-    }
-
-    pub fn com_security_init_hr() -> i32 {
-        COM_SEC_HR.load(Ordering::Acquire)
-    }
+    pub use crate::viz_support::{com_security_init_hr, init_process_com_security};
 
     pub fn playback_event_count() -> u64 {
         PB_EVENT_COUNT.load(Ordering::Relaxed)
@@ -10577,12 +10463,7 @@ mod win {
     pub fn disconnect_agent() -> Result<(), String> {
         Ok(())
     }
-    pub fn init_process_com_security() -> i32 {
-        0
-    }
-    pub fn com_security_init_hr() -> i32 {
-        0
-    }
+    pub use crate::viz_support::{com_security_init_hr, init_process_com_security};
     pub fn playback_event_count() -> u64 {
         0
     }
