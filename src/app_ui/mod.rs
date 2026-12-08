@@ -177,6 +177,7 @@ mod playback_and_sync;
 mod render_loop;
 mod runtime_ctx;
 mod settings_model;
+pub mod settings_nav;
 mod settings_widgets;
 mod sidebar;
 mod types;
