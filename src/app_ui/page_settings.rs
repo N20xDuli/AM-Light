@@ -1179,7 +1179,9 @@ impl AppUi {
                 }
                 y += sec_h;
             }
-            PlaybackBackend::AppleMusicNative => {}
+            PlaybackBackend::AppleMusicNative => {
+                y = self.draw_am_native_guide_card(r, cx, y, cw, view_h);
+            }
         }
 
         // Apple Music Account & Storefront Card (Native + Web)
@@ -2804,7 +2806,7 @@ impl AppUi {
                 py += 48.0;
                 Self::draw_ipad_divider(r, cx, cw, py);
 
-                // 视觉渲染档位 (无损画质 / 均衡优化 / 极致省电) + live 1-line description
+                // 视觉渲染档位 (高 / 中 / 低) + live 1-line description
                 let tier = self.settings.visual_render_tier;
                 r.draw_text(
                     "视觉渲染档位",
@@ -3341,7 +3343,7 @@ impl AppUi {
         // Section 6: 歌词显示与动效
         // --------------------------------------------------------------------
         {
-            let card_h = 82.0 + lyr_extra + 48.0 * 11.0 + 52.0 * 4.0 + 56.0 + 78.0 + 48.0 + 54.0;
+            let card_h = 82.0 + lyr_extra + 48.0 * 13.0 + 52.0 * 4.0 + 56.0 + 78.0 + 48.0 + 54.0;
             let foot_h = 44.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -3467,8 +3469,74 @@ impl AppUi {
                         self.settings.lyrics_auto_emphasis,
                         UiAction::ToggleLyricsAutoEmphasis,
                     ),
+                ] {
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    self.draw_ipad_toggle_row(r, RectF::new(cx, ry, cw, 48.0), k, title, "", on, act);
+                    ry += 48.0;
+                }
+
+                // Independent Emphasis Effect Chips: Tagged vs. Auto-Detected (`[发光] [放大] [飘动]`)
+                let tagged_fx = self.settings.lyrics_tagged_emphasis_fx;
+                let auto_fx = self.settings.lyrics_auto_emphasis_fx;
+                let auto_emph_on = self.settings.lyrics_auto_emphasis;
+                let emph_pill_w = 68.0f32;
+                let emph_pill_gap = 8.0f32;
+                let emph_pills_total_w = emph_pill_w * 3.0 + emph_pill_gap * 2.0;
+                for (row_title, fx_cfg, auto_detected, dimmed) in [
+                    ("歌词标注强调效果", tagged_fx, false, false),
+                    ("自动检测强调效果", auto_fx, true, !auto_emph_on),
+                ] {
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    let lbl_col = if dimmed {
+                        Color::rgba(255, 255, 255, 0.48)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.86)
+                    };
+                    let active_accent = if dimmed {
+                        Color::rgb(46, 84, 134)
+                    } else {
+                        ios_blue
+                    };
+                    r.draw_text(
+                        row_title,
+                        RectF::new(
+                            cx + 28.0,
+                            ry,
+                            (cw - 46.0 - emph_pills_total_w - 12.0).max(140.0),
+                            48.0,
+                        ),
+                        13.4,
+                        400,
+                        lbl_col,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let mut px = cx + cw - 18.0 - emph_pills_total_w;
+                    for (eff_idx, lbl, is_on) in [
+                        (0u8, "发光", fx_cfg.glow),
+                        (1u8, "放大", fx_cfg.scale),
+                        (2u8, "飘动", fx_cfg.float_lift),
+                    ] {
+                        self.draw_ipad_pill_btn(
+                            r,
+                            RectF::new(px, ry + 11.0, emph_pill_w, 26.0),
+                            lbl,
+                            is_on.then_some(active_accent),
+                            false,
+                            Some(UiAction::ToggleLyricsEmphasisFx {
+                                auto_detected,
+                                effect: eff_idx,
+                            }),
+                        );
+                        px += emph_pill_w + emph_pill_gap;
+                    }
+                    ry += 48.0;
+                }
+
+                for (k, title, on, act) in [
                     (
-                        410,
+                        410u64,
                         "英文长词单字符飘动",
                         self.settings.lyrics_latin_long_word_float,
                         UiAction::ToggleLyricsLatinLongWordFloat,
@@ -4404,14 +4472,334 @@ impl AppUi {
 
         y
     }
+
+    /// Collapsible Apple-HIG 4-step walkthrough card for the Apple Music Native backend.
+    fn draw_am_native_guide_card(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        const HEADER_H: f32 = 48.0;
+        const STEP_H: f32 = 72.0;
+
+        let step1_done = self.amp_compat.as_ref().is_some_and(|rep| rep.installed)
+            || self.official_account.signed_in
+            || self.agent_status.connected;
+        let step2_done = self.official_account.signed_in;
+        let step3_done = !self.settings.user_token.trim().is_empty();
+        let step4_healthy = self.drm_diag.checked
+            && self.drm_diag.healthy
+            && self.drm_diag.hklm_redirections.is_empty();
+        let done_count =
+            usize::from(step1_done) + usize::from(step2_done) + usize::from(step3_done);
+
+        let card_h = if self.am_native_guide_expanded {
+            HEADER_H + STEP_H * 4.0
+        } else {
+            HEADER_H
+        };
+        let sec_h = card_h + 16.0;
+
+        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            let card = RectF::new(cx, y, cw, card_h);
+            Self::draw_ipad_card_box(r, card, !self.am_native_guide_expanded);
+
+            // Header row (click anywhere on header to expand / collapse)
+            let hdr_rect = RectF::new(cx, y, cw, HEADER_H);
+            let hdr_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                && hdr_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            if hdr_hov {
+                r.fill_rounded_rect(
+                    RectF::new(
+                        hdr_rect.x + 6.0,
+                        hdr_rect.y + 3.0,
+                        hdr_rect.w - 12.0,
+                        hdr_rect.h - 6.0,
+                    ),
+                    10.0,
+                    Color::rgba(255, 255, 255, 0.045),
+                );
+            }
+            let dot_col = if done_count == 3 {
+                Theme::SIGNAL_GREEN
+            } else {
+                Theme::SIGNAL_AMBER
+            };
+            r.fill_circle(cx + 22.0, y + HEADER_H * 0.5, 4.0, dot_col);
+            let title_w = 216.0f32.min(cw * 0.42);
+            r.draw_text(
+                "原装后端配置引导",
+                RectF::new(cx + 34.0, y, title_w, HEADER_H),
+                14.5,
+                500,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let summary_txt = match done_count {
+                3 => "配置已完成 · 查看教程",
+                2 => "已完成 2/3 步 · 点击展开配置教程",
+                1 => "已完成 1/3 步 · 点击展开配置教程",
+                _ => "已完成 0/3 步 · 点击展开配置教程",
+            };
+            let val_x = cx + 34.0 + title_w + 8.0;
+            let val_w = (cx + cw - 36.0 - val_x).max(80.0);
+            r.draw_text(
+                summary_txt,
+                RectF::new(val_x, y, val_w, HEADER_H),
+                12.6,
+                400,
+                if done_count == 3 {
+                    Theme::SIGNAL_GREEN
+                } else {
+                    Color::rgba(255, 255, 255, 0.56)
+                },
+                TextAlign::Right,
+                true,
+                false,
+            );
+            r.draw_icon(
+                if self.am_native_guide_expanded {
+                    SfIcon::ChevronDown
+                } else {
+                    SfIcon::ChevronRight
+                },
+                RectF::new(cx + cw - 28.0, y + HEADER_H * 0.5 - 6.5, 13.0, 13.0),
+                if hdr_hov {
+                    Color::rgba(255, 255, 255, 0.65)
+                } else {
+                    Color::rgba(255, 255, 255, 0.34)
+                },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: hdr_rect,
+                action: UiAction::ToggleAmNativeGuideExpanded,
+            });
+
+            if self.am_native_guide_expanded {
+                let mut sy = y + HEADER_H;
+
+                // Step 1: Install & sign in to official Apple Music desktop client
+                Self::draw_ipad_divider(r, cx, cw, sy);
+                r.fill_circle(
+                    cx + 22.0,
+                    sy + 18.0,
+                    3.8,
+                    if step1_done {
+                        Theme::SIGNAL_GREEN
+                    } else {
+                        Theme::SIGNAL_AMBER
+                    },
+                );
+                let store_btn_w = 84.0f32;
+                let store_btn_x = cx + cw - 18.0 - store_btn_w;
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(store_btn_x, sy + 7.0, store_btn_w, 25.0),
+                    "打开商店",
+                    None,
+                    false,
+                    Some(UiAction::OpenAppleMusicStore),
+                );
+                r.draw_text(
+                    "1. 安装并登录原装客户端",
+                    RectF::new(
+                        cx + 34.0,
+                        sy + 7.0,
+                        (store_btn_x - (cx + 34.0) - 10.0).max(120.0),
+                        22.0,
+                    ),
+                    13.4,
+                    600,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    "从 Microsoft Store 安装 Apple Music（推荐 >= 1.1792），登录已订阅账号并任选曲目播放 1 秒激活本机权限。",
+                    RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
+                    11.5,
+                    400,
+                    Color::rgba(255, 255, 255, 0.62),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                sy += STEP_H;
+
+                // Step 2: Sync official client account & storefront
+                Self::draw_ipad_divider(r, cx, cw, sy);
+                r.fill_circle(
+                    cx + 22.0,
+                    sy + 18.0,
+                    3.8,
+                    if step2_done {
+                        Theme::SIGNAL_GREEN
+                    } else {
+                        Theme::SIGNAL_AMBER
+                    },
+                );
+                let sync_btn_w = 94.0f32;
+                let sync_btn_x = cx + cw - 18.0 - sync_btn_w;
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(sync_btn_x, sy + 7.0, sync_btn_w, 25.0),
+                    "同步原装端",
+                    None,
+                    false,
+                    Some(UiAction::SyncOfficialClientAccount),
+                );
+                r.draw_text(
+                    "2. 同步原装端账号与地区",
+                    RectF::new(
+                        cx + 34.0,
+                        sy + 7.0,
+                        (sync_btn_x - (cx + 34.0) - 10.0).max(120.0),
+                        22.0,
+                    ),
+                    13.4,
+                    600,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    "点击右侧「同步原装端」自动读取订阅状态与内容地区。",
+                    RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
+                    11.5,
+                    400,
+                    Color::rgba(255, 255, 255, 0.62),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                sy += STEP_H;
+
+                // Step 3: Configure personal library Media-User-Token
+                Self::draw_ipad_divider(r, cx, cw, sy);
+                r.fill_circle(
+                    cx + 22.0,
+                    sy + 18.0,
+                    3.8,
+                    if step3_done {
+                        Theme::SIGNAL_GREEN
+                    } else {
+                        Theme::SIGNAL_AMBER
+                    },
+                );
+                let paste_btn_w = 78.0f32;
+                let web_btn_w = 86.0f32;
+                let paste_btn_x = cx + cw - 18.0 - paste_btn_w;
+                let web_btn_x = paste_btn_x - 6.0 - web_btn_w;
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(web_btn_x, sy + 7.0, web_btn_w, 25.0),
+                    "打开网页端",
+                    None,
+                    false,
+                    Some(UiAction::OpenWebAppleMusic),
+                );
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(paste_btn_x, sy + 7.0, paste_btn_w, 25.0),
+                    "粘贴保存",
+                    Some(Theme::ACCENT_RED),
+                    false,
+                    Some(UiAction::PasteUserToken),
+                );
+                r.draw_text(
+                    "3. 配置个人资料库 Token",
+                    RectF::new(
+                        cx + 34.0,
+                        sy + 7.0,
+                        (web_btn_x - (cx + 34.0) - 10.0).max(120.0),
+                        22.0,
+                    ),
+                    13.4,
+                    600,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    "点击「打开网页端」登录 music.apple.com，按 F12 → Application → Cookies 复制 media-user-token 并点「粘贴保存」。",
+                    RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
+                    11.5,
+                    400,
+                    Color::rgba(255, 255, 255, 0.62),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                sy += STEP_H;
+
+                // Step 4: Playback / DRM health check & repair
+                Self::draw_ipad_divider(r, cx, cw, sy);
+                r.fill_circle(
+                    cx + 22.0,
+                    sy + 18.0,
+                    3.8,
+                    if step4_healthy {
+                        Theme::SIGNAL_GREEN
+                    } else {
+                        Theme::SIGNAL_AMBER
+                    },
+                );
+                let chk_btn_w = 84.0f32;
+                let chk_btn_x = cx + cw - 18.0 - chk_btn_w;
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(chk_btn_x, sy + 7.0, chk_btn_w, 25.0),
+                    "重新检测",
+                    None,
+                    false,
+                    Some(UiAction::CheckDrmHealth),
+                );
+                r.draw_text(
+                    "4. 播放异常 / 点歌秒切修复",
+                    RectF::new(
+                        cx + 34.0,
+                        sy + 7.0,
+                        (chk_btn_x - (cx + 34.0) - 10.0).max(120.0),
+                        22.0,
+                    ),
+                    13.4,
+                    600,
+                    Theme::TEXT_PRIMARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    "若出现无声或秒切，点击「重新检测」或下方「一键修复」处理 Anisette / DRM 权限。",
+                    RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
+                    11.5,
+                    400,
+                    Color::rgba(255, 255, 255, 0.62),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            }
+        }
+
+        y + sec_h
+    }
 }
 
 /// One-line description of what the active 3-tier visual render profile does (zh-CN source;
 /// translated at draw time via `i18n::translate_ui_text`).
 pub(in crate::app_ui) const fn visual_render_tier_description(tier: VisualRenderTier) -> &'static str {
     match tier {
-        VisualRenderTier::Lossless => "仅启用像素等效优化，保留完整液态玻璃与高精度极光",
-        VisualRenderTier::Balanced => "推荐：视觉近乎无损，显著降低 GPU 占用",
-        VisualRenderTier::Eco => "5-tap 玻璃、128px 极光与 0.5x 发光，适合核显与笔记本",
+        VisualRenderTier::Lossless => "高：完整液态玻璃折射与高精度极光渲染，保留原始画质",
+        VisualRenderTier::Balanced => "中：视觉接近无损，适度降低液态玻璃与极光 GPU 占用",
+        VisualRenderTier::Eco => "低（默认）：轻量玻璃采样、低分辨率极光与节能发光，更省电流畅",
     }
 }

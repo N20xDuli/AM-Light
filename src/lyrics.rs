@@ -97,6 +97,57 @@ impl NonEmphasisLyricsEffect {
     }
 }
 
+/// Independent visual effect controls for emphasized lyrics units (explicitly tagged TTML emphasis
+/// vs. auto-detected sustained emphasis).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsEmphasisEffectConfig {
+    pub glow: bool,
+    pub scale: bool,
+    pub float_lift: bool,
+}
+
+impl Default for LyricsEmphasisEffectConfig {
+    fn default() -> Self {
+        Self::all_on()
+    }
+}
+
+impl LyricsEmphasisEffectConfig {
+    #[inline]
+    pub const fn all_on() -> Self {
+        Self {
+            glow: true,
+            scale: true,
+            float_lift: true,
+        }
+    }
+
+    #[inline]
+    pub const fn glow_only() -> Self {
+        Self {
+            glow: true,
+            scale: false,
+            float_lift: false,
+        }
+    }
+
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            glow: false,
+            scale: false,
+            float_lift: false,
+        }
+    }
+
+    /// Compact 3-bit flag encoding (`bit0=glow, bit1=scale, bit2=float_lift`) for glow cache keys.
+    #[inline]
+    pub const fn to_bits(self) -> u8 {
+        (self.glow as u8) | ((self.scale as u8) << 1) | ((self.float_lift as u8) << 2)
+    }
+}
+
 /// Per-character (`字`) or per-word timing & UTF-16 glyph slice subdivided from `LyricSyllable`
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LyricCharUnit {

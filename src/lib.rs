@@ -49,6 +49,8 @@ pub mod web_am_player;
 /// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
 #[cfg(target_os = "windows")]
 pub use crate::d2d_renderer::VisualRenderTier;
+/// Independent visual effect controls for tagged vs. auto-detected emphasized lyrics.
+pub use crate::lyrics::LyricsEmphasisEffectConfig;
 
 /// Windows 11 EcoQoS / background timer-resolution power throttling mode for the UI process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

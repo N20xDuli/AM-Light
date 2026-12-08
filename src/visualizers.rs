@@ -134,6 +134,19 @@ pub const SOUNDSTAGE_BAND_COLORS: [Color; 5] = [
 pub const SOUNDSTAGE_BAND_LABELS: [&str; 5] = ["低", "中低", "中", "中高", "高"];
 
 #[inline]
+fn soundstage_band_label_localized(band: usize, lang: crate::i18n::ResolvedLang) -> &'static str {
+    let idx = band.min(4);
+    match lang {
+        crate::i18n::ResolvedLang::ZhCn | crate::i18n::ResolvedLang::ZhTw => {
+            SOUNDSTAGE_BAND_LABELS[idx]
+        }
+        crate::i18n::ResolvedLang::En => ["Sub", "Low", "Mid", "High", "Air"][idx],
+        crate::i18n::ResolvedLang::Ja => ["低域", "中低", "中域", "中高", "高域"][idx],
+        crate::i18n::ResolvedLang::Ko => ["저음", "중저", "중음", "중고", "고음"][idx],
+    }
+}
+
+#[inline]
 pub fn soundstage_band_color(band: u8) -> Color {
     SOUNDSTAGE_BAND_COLORS[(band as usize).min(4)]
 }
@@ -2218,10 +2231,11 @@ impl VisualizerState {
         let mut lx = panel.x + 12.0;
         let ly = panel.y + 26.0;
         if self.soundstage_multicolor {
+            let lang = crate::i18n::active_resolved_language();
             for b in 0..5 {
                 let col = SOUNDSTAGE_BAND_COLORS[b];
                 r.fill_circle(lx + 4.0, ly + 6.0, 3.0, col);
-                let lbl = SOUNDSTAGE_BAND_LABELS[b];
+                let lbl = soundstage_band_label_localized(b, lang);
                 let lw = if lbl.chars().count() > 1 { 24.0 } else { 15.0 };
                 r.draw_text(
                     lbl,

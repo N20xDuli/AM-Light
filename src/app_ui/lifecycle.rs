@@ -40,6 +40,8 @@ impl AppUi {
         lyrics_view.latin_long_word_float = settings.lyrics_latin_long_word_float;
         lyrics_view.latin_letter_spacing = settings.lyrics_latin_letter_spacing;
         lyrics_view.lift_distance = settings.lyrics_lift_distance;
+        lyrics_view.tagged_emphasis_fx = settings.lyrics_tagged_emphasis_fx;
+        lyrics_view.auto_emphasis_fx = settings.lyrics_auto_emphasis_fx;
         lyrics_view.animator.lift_distance_scale = settings.lyrics_lift_distance.scale();
         lyrics_view.animator.latin_by_word = settings.lyrics_latin_by_word;
         lyrics_view.auto_hide_trad_zh_translation = settings.lyrics_auto_hide_trad_zh_translation;
@@ -587,6 +589,7 @@ impl AppUi {
             album_bg_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0),
             in_window_max_transform: false,
             backdrop_fp: BackdropFingerprint::default(),
+            am_native_guide_expanded: false,
             perf_policy_expanded: false,
             perf_policy_engine: PerfPolicyEngine::new(),
             perf_directives: EffectivePerfDirectives::default(),
@@ -2473,7 +2476,12 @@ impl AppUi {
                 self.settings.reduce_transparency.hash(&mut ch);
                 self.settings.window_corner_radius.to_bits().hash(&mut ch);
                 std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
+                self.am_native_guide_expanded.hash(&mut ch);
                 self.perf_policy_expanded.hash(&mut ch);
+                self.settings.visual_render_tier.as_u8().hash(&mut ch);
+                self.settings.lyrics_auto_emphasis.hash(&mut ch);
+                self.settings.lyrics_tagged_emphasis_fx.to_bits().hash(&mut ch);
+                self.settings.lyrics_auto_emphasis_fx.to_bits().hash(&mut ch);
                 std::mem::discriminant(&self.settings.perf_policy.mode).hash(&mut ch);
                 self.settings.follow_system_default_output.hash(&mut ch);
                 self.settings.preferred_output_device_id.hash(&mut ch);

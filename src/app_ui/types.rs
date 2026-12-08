@@ -1018,6 +1018,7 @@ pub enum UiAction {
     // Sleep timer (`0`=off, `15`/`30`/`45`/`60`=minutes, `999`=end of track)
     SetSleepTimer(u32),
     SetStorefront(String),
+    ToggleAmNativeGuideExpanded,
     SyncOfficialClientAccount,
     CheckDrmHealth,
     RunDrmRepair,
@@ -1085,6 +1086,12 @@ pub enum UiAction {
     ToggleLyricsLatinByWord,
     SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect),
     ToggleLyricsAutoEmphasis,
+    /// Toggles an individual visual effect (`0 = glow`, `1 = scale`, `2 = float_lift`)
+    /// for tagged (`auto_detected == false`) or auto-detected (`auto_detected == true`) emphasis.
+    ToggleLyricsEmphasisFx {
+        auto_detected: bool,
+        effect: u8,
+    },
     ToggleLyricsLatinLongWordFloat,
     SetLyricsLatinLetterSpacing(LyricsLatinLetterSpacing),
     SetLyricsLiftDistance(LyricsLiftDistance),

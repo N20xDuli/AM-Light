@@ -11,6 +11,7 @@ use crate::lyrics::{
     eval_frontier_scale_delta, is_cjk_char, LyricCharUnit, LyricsAnimator, LyricsLiftDistance,
     LyricsSourcePref, NonEmphasisLyricsEffect, ParsedLyrics, Spring1D,
 };
+pub use crate::lyrics::LyricsEmphasisEffectConfig;
 use crate::motion_art::MotionFrameSnapshot;
 use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
@@ -204,9 +205,77 @@ pub struct LyricUnitVisualPlan {
     pub peak_scale: f32,
     /// True when staggered per-character English/Latin vertical float applies to this unit.
     pub latin_char_float_enabled: bool,
+    /// True when emphasis-tier vertical float (`2.2..=2.8 DIP`) is active for this unit.
+    /// When `false`, English/Latin units fall back to non-emphasized weak long-word float (`1.1..=1.6 DIP`).
+    pub emph_float_enabled: bool,
     /// Pure incremental upward float peak in DIPs (`0.0` if disabled, `1.1..=1.6` if weak non-emph,
     /// `2.2..=2.8` if emphasized).
     pub latin_float_peak_dip: f32,
+}
+
+/// Pure visual-effect evaluator for any `LyricCharUnit` with independent controls for explicitly
+/// tagged emphasis (`tagged_fx`) vs. auto-detected sustained emphasis (`auto_fx`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_lyric_unit_visual_plan_with_fx(
+    unit: &LyricCharUnit,
+    auto_emphasis: bool,
+    tagged_fx: LyricsEmphasisEffectConfig,
+    auto_fx: LyricsEmphasisEffectConfig,
+    non_emph_fx: NonEmphasisLyricsEffect,
+    latin_long_word_float: bool,
+    reduce_motion: bool,
+) -> LyricUnitVisualPlan {
+    let emph_fx = if unit.is_explicit_emphasis {
+        Some(tagged_fx)
+    } else if auto_emphasis && unit.is_sustained {
+        Some(auto_fx)
+    } else {
+        None
+    };
+    let is_emphasized = emph_fx.is_some();
+    let glow_enabled = !reduce_motion
+        && match emph_fx {
+            Some(fx) => fx.glow || non_emph_fx.glow(),
+            None => non_emph_fx.glow(),
+        };
+    let peak_scale = if reduce_motion {
+        1.0
+    } else if emph_fx.is_some_and(|fx| fx.scale) {
+        1.0 + LyricsAnimator::EMPHASIZING_SCALE_DELTA
+    } else if non_emph_fx.scale() {
+        1.055
+    } else {
+        1.0
+    };
+    let emph_float_enabled = !reduce_motion && emph_fx.is_some_and(|fx| fx.float_lift);
+    let latin_char_float_enabled = should_use_latin_unit_char_float(
+        unit,
+        emph_float_enabled,
+        reduce_motion,
+        latin_long_word_float,
+    );
+    let latin_float_peak_dip = if latin_char_float_enabled {
+        eval_latin_char_float_offset_ex(
+            0.5,
+            0.5,
+            0.0,
+            unit.effective_word_dur_sec(),
+            false,
+            emph_float_enabled,
+        )
+        .abs()
+    } else {
+        0.0
+    };
+    LyricUnitVisualPlan {
+        is_emphasized,
+        glow_enabled,
+        peak_scale,
+        latin_char_float_enabled,
+        emph_float_enabled,
+        latin_float_peak_dip,
+    }
 }
 
 /// Pure Plan A visual-effect evaluator for any `LyricCharUnit` (both `word_cjk_units` and `char_units`).
@@ -218,39 +287,15 @@ pub fn eval_lyric_unit_visual_plan(
     latin_long_word_float: bool,
     reduce_motion: bool,
 ) -> LyricUnitVisualPlan {
-    let is_emphasized = unit.is_emphasized(auto_emphasis);
-    let glow_enabled = !reduce_motion && (is_emphasized || non_emph_fx.glow());
-    let peak_scale = if reduce_motion {
-        1.0
-    } else if is_emphasized {
-        1.0 + LyricsAnimator::EMPHASIZING_SCALE_DELTA
-    } else if non_emph_fx.scale() {
-        1.055
-    } else {
-        1.0
-    };
-    let latin_char_float_enabled =
-        should_use_latin_unit_char_float(unit, is_emphasized, reduce_motion, latin_long_word_float);
-    let latin_float_peak_dip = if latin_char_float_enabled {
-        eval_latin_char_float_offset_ex(
-            0.5,
-            0.5,
-            0.0,
-            unit.effective_word_dur_sec(),
-            false,
-            is_emphasized,
-        )
-        .abs()
-    } else {
-        0.0
-    };
-    LyricUnitVisualPlan {
-        is_emphasized,
-        glow_enabled,
-        peak_scale,
-        latin_char_float_enabled,
-        latin_float_peak_dip,
-    }
+    eval_lyric_unit_visual_plan_with_fx(
+        unit,
+        auto_emphasis,
+        LyricsEmphasisEffectConfig::all_on(),
+        LyricsEmphasisEffectConfig::all_on(),
+        non_emph_fx,
+        latin_long_word_float,
+        reduce_motion,
+    )
 }
 
 /// Computes positive safety margin (seconds) added to lyrics-line click seeks so `acoustic_lat`
@@ -1367,7 +1412,7 @@ struct LyricsGlowSlotCache {
     content_hash: u64,
     max_w_q: u16,
     active_w_q: u16,
-    flags: u8,
+    flags: u16,
     last_t_sweep: f64,
     last_peak: f32,
     last_baked_at: Option<std::time::Instant>,
@@ -1425,6 +1470,10 @@ pub struct LyricsViewState {
     pub latin_letter_spacing: LyricsLatinLetterSpacing,
     /// Three-tier vertical lift / float distance (`Small` = 0.40x, `Medium` = 0.70x, `Large` = 1.00x [default max]).
     pub lift_distance: LyricsLiftDistance,
+    /// Independent visual effect controls for explicitly tagged emphasis units (default: all on).
+    pub tagged_emphasis_fx: LyricsEmphasisEffectConfig,
+    /// Independent visual effect controls for auto-detected emphasis units (default: glow only).
+    pub auto_emphasis_fx: LyricsEmphasisEffectConfig,
     pub source_pref: LyricsSourcePref,
     pub sync_offset_sec: f64,
     pub synced_playhead_sec: f64,
@@ -1537,6 +1586,8 @@ impl Default for LyricsViewState {
             latin_long_word_float: true,
             latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
             lift_distance: LyricsLiftDistance::Large,
+            tagged_emphasis_fx: LyricsEmphasisEffectConfig::all_on(),
+            auto_emphasis_fx: LyricsEmphasisEffectConfig::glow_only(),
             source_pref: LyricsSourcePref::Auto,
             sync_offset_sec: 0.0,
             synced_playhead_sec: 0.0,
@@ -1915,9 +1966,11 @@ impl LyricsViewState {
         non_emph_fx: NonEmphasisLyricsEffect,
         reduce_motion: bool,
     ) -> LyricUnitVisualPlan {
-        let mut plan = eval_lyric_unit_visual_plan(
+        let mut plan = eval_lyric_unit_visual_plan_with_fx(
             unit,
             auto_emphasis,
+            self.tagged_emphasis_fx,
+            self.auto_emphasis_fx,
             non_emph_fx,
             self.latin_long_word_float,
             reduce_motion,
@@ -2717,6 +2770,8 @@ impl LyricsViewState {
         latin_by_word: bool,
         non_emph_fx: NonEmphasisLyricsEffect,
         auto_emphasis: bool,
+        tagged_emphasis_fx: LyricsEmphasisEffectConfig,
+        auto_emphasis_fx: LyricsEmphasisEffectConfig,
         frontier_wave: bool,
         end_hold_glow: bool,
         sheet_alpha: f32,
@@ -2724,6 +2779,8 @@ impl LyricsViewState {
     ) {
         let sa = sheet_alpha.clamp(0.0, 1.0);
         self.animator.latin_by_word = latin_by_word;
+        self.tagged_emphasis_fx = tagged_emphasis_fx;
+        self.auto_emphasis_fx = auto_emphasis_fx;
         self.hit_zones.clear();
         self.progress_bar_rect = RectF::default();
         self.volume_bar_rect = RectF::default();
@@ -3493,6 +3550,8 @@ impl LyricsViewState {
                         reduce_motion,
                         non_emph_fx,
                         auto_emphasis,
+                        tagged_emphasis_fx,
+                        auto_emphasis_fx,
                         frontier_wave,
                         end_hold_glow,
                         right_col_alpha,
@@ -3923,6 +3982,8 @@ impl LyricsViewState {
         reduce_motion: bool,
         non_emph_fx: NonEmphasisLyricsEffect,
         auto_emphasis: bool,
+        tagged_fx: LyricsEmphasisEffectConfig,
+        auto_fx: LyricsEmphasisEffectConfig,
         frontier_wave: bool,
         end_hold_glow: bool,
         col_alpha: f32,
@@ -4096,9 +4157,11 @@ impl LyricsViewState {
                 };
                 let any_glow_candidate = if line.has_word_sync {
                     units.iter().any(|cu| {
-                        let plan = eval_lyric_unit_visual_plan(
+                        let plan = eval_lyric_unit_visual_plan_with_fx(
                             cu,
                             auto_emphasis,
+                            tagged_fx,
+                            auto_fx,
                             non_emph_fx,
                             latin_float_on,
                             reduce_motion,
@@ -4113,15 +4176,17 @@ impl LyricsViewState {
                     let vis_mul = active_w * col_alpha * edge_fade;
                     let active_w_q = (vis_mul * 255.0).round().clamp(0.0, 255.0) as u16;
                     let visual_tier = r.visual_render_tier();
-                    let fx_flags: u8 = ((non_emph_fx.glow() as u8) << 0)
-                        | ((non_emph_fx.scale() as u8) << 1)
-                        | ((auto_emphasis as u8) << 2)
-                        | ((cjk_wave_on as u8) << 3)
-                        | ((end_hold_glow as u8) << 4)
-                        | ((by_word as u8) << 5)
-                        | ((latin_float_on as u8) << 6)
-                        | (((visual_tier == crate::d2d_renderer::VisualRenderTier::Eco) as u8)
-                            << 7);
+                    let fx_flags: u16 = ((non_emph_fx.glow() as u16) << 0)
+                        | ((non_emph_fx.scale() as u16) << 1)
+                        | ((auto_emphasis as u16) << 2)
+                        | ((cjk_wave_on as u16) << 3)
+                        | ((end_hold_glow as u16) << 4)
+                        | ((by_word as u16) << 5)
+                        | ((latin_float_on as u16) << 6)
+                        | (((visual_tier == crate::d2d_renderer::VisualRenderTier::Eco) as u16)
+                            << 7)
+                        | (((tagged_fx.to_bits() as u16) & 0x7) << 8)
+                        | (((auto_fx.to_bits() as u16) & 0x7) << 11);
                     let gc = self.glow_slot_cache[slot];
                     // Tiered glow bake TTL: 18 ms keeps 60 Hz (16.67 ms) frames reusing held
                     // lines; Eco re-bakes glow at ~30 fps.
@@ -4170,6 +4235,8 @@ impl LyricsViewState {
                                 vis_mul,
                                 non_emph_fx,
                                 auto_emphasis,
+                                tagged_fx,
+                                auto_fx,
                                 cjk_wave_on,
                                 latin_float_on,
                                 self.lift_distance.scale(),
@@ -4451,6 +4518,8 @@ impl LyricsViewState {
                         true,
                         non_emph_fx,
                         auto_emphasis,
+                        tagged_fx,
+                        auto_fx,
                         cjk_wave_on,
                         latin_float_on,
                         self.lift_distance.scale(),
@@ -4505,6 +4574,8 @@ impl LyricsViewState {
                             false,
                             non_emph_fx,
                             auto_emphasis,
+                            tagged_fx,
+                            auto_fx,
                             cjk_wave_on,
                             latin_float_on,
                             self.lift_distance.scale(),
@@ -4590,6 +4661,8 @@ impl LyricsViewState {
         active_w: f32,
         non_emph_fx: NonEmphasisLyricsEffect,
         auto_emphasis: bool,
+        tagged_fx: LyricsEmphasisEffectConfig,
+        auto_fx: LyricsEmphasisEffectConfig,
         frontier_wave: bool,
         latin_float_on: bool,
         lift_scale: f32,
@@ -4617,14 +4690,22 @@ impl LyricsViewState {
             if cu.utf16_len == 0 {
                 continue;
             }
-            let plan = eval_lyric_unit_visual_plan(
+            let plan = eval_lyric_unit_visual_plan_with_fx(
                 cu,
                 auto_emphasis,
+                tagged_fx,
+                auto_fx,
                 non_emph_fx,
                 latin_float_on,
                 false,
             );
-            let is_emph = plan.is_emphasized;
+            let is_emph_glow = if cu.is_explicit_emphasis {
+                tagged_fx.glow
+            } else if auto_emphasis && cu.is_sustained {
+                auto_fx.glow
+            } else {
+                false
+            };
             if !plan.glow_enabled {
                 continue;
             }
@@ -4666,7 +4747,7 @@ impl LyricsViewState {
                 hold_after_end_sec,
                 decay_sec,
                 is_holding,
-                is_emph,
+                is_emph_glow,
                 dur_factor,
                 end_hold_glow,
             );
@@ -4681,7 +4762,7 @@ impl LyricsViewState {
             }
             total_glow_units += 1;
             peak_emphasis = peak_emphasis.max(
-                raw_peak_a * if is_emph {
+                raw_peak_a * if is_emph_glow {
                     0.35 + 0.65 * dur_factor
                 } else {
                     0.45
@@ -4768,7 +4849,7 @@ impl LyricsViewState {
                         lift_y,
                         word_dur,
                         is_rtl,
-                        is_emph,
+                        plan.emph_float_enabled,
                         lift_scale,
                     );
                     let g_scale = if scale_enabled {
@@ -4858,7 +4939,7 @@ impl LyricsViewState {
                     lift_y,
                     word_dur,
                     is_rtl,
-                    is_emph,
+                    plan.emph_float_enabled,
                     lift_scale,
                 )
             } else {
@@ -4978,6 +5059,8 @@ impl LyricsViewState {
         allow_emphasis: bool,
         non_emph_fx: NonEmphasisLyricsEffect,
         auto_emphasis: bool,
+        tagged_fx: LyricsEmphasisEffectConfig,
+        auto_fx: LyricsEmphasisEffectConfig,
         frontier_wave: bool,
         latin_float_on: bool,
         lift_scale: f32,
@@ -5023,14 +5106,15 @@ impl LyricsViewState {
                 .unwrap_or(0.0);
 
             let prog = cu.sweep_progress(t_headstart);
-            let plan = eval_lyric_unit_visual_plan(
+            let plan = eval_lyric_unit_visual_plan_with_fx(
                 cu,
                 auto_emphasis,
+                tagged_fx,
+                auto_fx,
                 non_emph_fx,
                 latin_float_on,
                 reduce_motion,
             );
-            let is_emph = plan.is_emphasized;
             let max_scale_delta = if allow_emphasis {
                 (plan.peak_scale - 1.0).max(0.0)
             } else {
@@ -5057,7 +5141,7 @@ impl LyricsViewState {
                     lift_y,
                     word_dur,
                     is_rtl,
-                    is_emph,
+                    plan.emph_float_enabled,
                     lift_scale,
                 )
             } else {
@@ -5197,7 +5281,7 @@ impl LyricsViewState {
                         lift_y,
                         word_dur,
                         is_rtl,
-                        is_emph,
+                        plan.emph_float_enabled,
                         lift_scale,
                     );
                     let g_scale = if scale_enabled {
@@ -7154,5 +7238,169 @@ mod glow_tier_ttl_tests {
         assert!((eps_b - 0.018).abs() < 1e-12);
         assert!((eps_e - 0.025).abs() < 1e-12);
         assert!(eps_l < eps_b && eps_b < eps_e);
+    }
+
+    #[test]
+    fn eval_lyric_unit_visual_plan_with_fx_splits_tagged_auto_and_normal_units() {
+        let mk_unit = |text: &str, dur: f64, sustained: bool, explicit: bool| LyricCharUnit {
+            ch_str: text.to_string(),
+            start_sec: 1.0,
+            end_sec: 1.0 + dur,
+            word_dur_sec: dur,
+            utf16_start: 0,
+            utf16_len: text.encode_utf16().count() as u32,
+            is_sustained: sustained,
+            is_explicit_emphasis: explicit,
+            word_char_count: text.chars().count() as u16,
+            word_alnum_count: text.chars().filter(|c| c.is_alphanumeric()).count() as u16,
+            ..Default::default()
+        };
+
+        let tagged_word = mk_unit("forever", 0.90, true, true);
+        let auto_short_word = mk_unit("shine", 0.65, true, false);
+        let auto_long_word = mk_unit("echoing", 1.10, true, false);
+        let normal_word = mk_unit("night", 0.50, false, false);
+
+        let tagged_default = LyricsEmphasisEffectConfig::all_on();
+        let auto_default = LyricsEmphasisEffectConfig::glow_only();
+        assert_eq!(LyricsEmphasisEffectConfig::default(), tagged_default);
+        assert_eq!(tagged_default.to_bits(), 0b111);
+        assert_eq!(auto_default.to_bits(), 0b001);
+        assert_eq!(LyricsEmphasisEffectConfig::none().to_bits(), 0b000);
+
+        // 1. Default configs with `auto_emphasis = true`:
+        //    - Tagged emphasis gets full glow + 1.14x scale + emphasis float (2.2..=2.8 DIP).
+        let p_tagged = eval_lyric_unit_visual_plan_with_fx(
+            &tagged_word,
+            true,
+            tagged_default,
+            auto_default,
+            NonEmphasisLyricsEffect::None,
+            true,
+            false,
+        );
+        assert!(p_tagged.is_emphasized);
+        assert!(p_tagged.glow_enabled);
+        assert!((p_tagged.peak_scale - (1.0 + LyricsAnimator::EMPHASIZING_SCALE_DELTA)).abs() < 1e-4);
+        assert!(p_tagged.emph_float_enabled);
+        assert!(p_tagged.latin_char_float_enabled);
+        assert!(p_tagged.latin_float_peak_dip >= LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP - 0.01);
+
+        //    - Auto-detected emphasis with default `glow_only()` gets ONLY glow: NO scale, NO emphasis float!
+        let p_auto_short = eval_lyric_unit_visual_plan_with_fx(
+            &auto_short_word,
+            true,
+            tagged_default,
+            auto_default,
+            NonEmphasisLyricsEffect::None,
+            true,
+            false,
+        );
+        assert!(p_auto_short.is_emphasized);
+        assert!(p_auto_short.glow_enabled);
+        assert!((p_auto_short.peak_scale - 1.0).abs() < 1e-5);
+        assert!(!p_auto_short.emph_float_enabled);
+        assert!(!p_auto_short.latin_char_float_enabled);
+        assert_eq!(p_auto_short.latin_float_peak_dip, 0.0);
+
+        //    - Auto-detected long word (>= 0.80s) with `glow_only()` gets glow + normal weak float (1.1..=1.6 DIP), NOT emphasis float!
+        let p_auto_long = eval_lyric_unit_visual_plan_with_fx(
+            &auto_long_word,
+            true,
+            tagged_default,
+            auto_default,
+            NonEmphasisLyricsEffect::None,
+            true,
+            false,
+        );
+        assert!(p_auto_long.is_emphasized);
+        assert!(p_auto_long.glow_enabled);
+        assert!((p_auto_long.peak_scale - 1.0).abs() < 1e-5);
+        assert!(!p_auto_long.emph_float_enabled);
+        assert!(p_auto_long.latin_char_float_enabled);
+        assert!(
+            p_auto_long.latin_float_peak_dip >= LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP - 0.01
+                && p_auto_long.latin_float_peak_dip <= LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP + 0.01
+        );
+
+        // 2. Enabling scale + float on auto_fx independently does not alter tagged or normal units:
+        let custom_tagged = LyricsEmphasisEffectConfig {
+            glow: false,
+            scale: true,
+            float_lift: false,
+        };
+        let custom_auto = LyricsEmphasisEffectConfig::all_on();
+        let p_t2 = eval_lyric_unit_visual_plan_with_fx(
+            &tagged_word,
+            true,
+            custom_tagged,
+            custom_auto,
+            NonEmphasisLyricsEffect::None,
+            true,
+            false,
+        );
+        assert!(p_t2.is_emphasized);
+        assert!(!p_t2.glow_enabled);
+        assert!((p_t2.peak_scale - (1.0 + LyricsAnimator::EMPHASIZING_SCALE_DELTA)).abs() < 1e-4);
+        assert!(!p_t2.emph_float_enabled);
+
+        let p_a2 = eval_lyric_unit_visual_plan_with_fx(
+            &auto_short_word,
+            true,
+            custom_tagged,
+            custom_auto,
+            NonEmphasisLyricsEffect::None,
+            true,
+            false,
+        );
+        assert!(p_a2.is_emphasized);
+        assert!(p_a2.glow_enabled);
+        assert!((p_a2.peak_scale - (1.0 + LyricsAnimator::EMPHASIZING_SCALE_DELTA)).abs() < 1e-4);
+        assert!(p_a2.emph_float_enabled);
+        assert!(p_a2.latin_char_float_enabled);
+        assert!(p_a2.latin_float_peak_dip >= LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP - 0.01);
+
+        // 3. When `auto_emphasis = false`, sustained-only units fall into the non-emphasized bucket:
+        let p_auto_off = eval_lyric_unit_visual_plan_with_fx(
+            &auto_short_word,
+            false,
+            tagged_default,
+            custom_auto,
+            NonEmphasisLyricsEffect::None,
+            true,
+            false,
+        );
+        assert!(!p_auto_off.is_emphasized);
+        assert!(!p_auto_off.glow_enabled);
+        assert!((p_auto_off.peak_scale - 1.0).abs() < 1e-5);
+        assert!(!p_auto_off.emph_float_enabled);
+
+        // 4. Non-emphasized unit respects `non_emph_fx`, and `reduce_motion` disables all motion/glow:
+        let p_norm = eval_lyric_unit_visual_plan_with_fx(
+            &normal_word,
+            true,
+            tagged_default,
+            auto_default,
+            NonEmphasisLyricsEffect::ScaleOnly,
+            true,
+            false,
+        );
+        assert!(!p_norm.is_emphasized);
+        assert!(!p_norm.glow_enabled);
+        assert!((p_norm.peak_scale - 1.055).abs() < 1e-4);
+
+        let p_rm = eval_lyric_unit_visual_plan_with_fx(
+            &tagged_word,
+            true,
+            tagged_default,
+            auto_default,
+            NonEmphasisLyricsEffect::Both,
+            true,
+            true,
+        );
+        assert!(!p_rm.glow_enabled);
+        assert!((p_rm.peak_scale - 1.0).abs() < 1e-5);
+        assert!(!p_rm.emph_float_enabled);
+        assert!(!p_rm.latin_char_float_enabled);
     }
 }

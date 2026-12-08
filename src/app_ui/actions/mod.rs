@@ -2270,9 +2270,39 @@ impl AppUi {
             }
             UiAction::ToggleLyricsAutoEmphasis => {
                 self.settings.lyrics_auto_emphasis = !self.settings.lyrics_auto_emphasis;
+                self.settled_home_baseline_valid = false;
+                self.backdrop_fp.valid = false;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
+            }
+            UiAction::ToggleLyricsEmphasisFx {
+                auto_detected,
+                effect,
+            } => {
+                let fx = if auto_detected {
+                    &mut self.settings.lyrics_auto_emphasis_fx
+                } else {
+                    &mut self.settings.lyrics_tagged_emphasis_fx
+                };
+                match effect {
+                    0 => fx.glow = !fx.glow,
+                    1 => fx.scale = !fx.scale,
+                    2 => fx.float_lift = !fx.float_lift,
+                    _ => {}
+                }
+                self.lyrics_view.tagged_emphasis_fx = self.settings.lyrics_tagged_emphasis_fx;
+                self.lyrics_view.auto_emphasis_fx = self.settings.lyrics_auto_emphasis_fx;
+                self.settled_home_baseline_valid = false;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleAmNativeGuideExpanded => {
+                self.am_native_guide_expanded = !self.am_native_guide_expanded;
+                self.settled_home_baseline_valid = false;
+                self.backdrop_fp.valid = false;
             }
             UiAction::ToggleLyricsLatinLongWordFloat => {
                 self.settings.lyrics_latin_long_word_float =
@@ -3613,7 +3643,7 @@ mod visual_render_tier_action_tests {
     #[test]
     fn set_visual_render_tier_action_updates_settings_and_marks_ui_dirty() {
         let mut ui = AppUi::new(0);
-        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Balanced);
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Eco);
 
         // Switching to Lossless updates setting and clears settled/backdrop caches.
         ui.settled_home_baseline_valid = true;
@@ -3630,13 +3660,71 @@ mod visual_render_tier_action_tests {
         assert!(ui.settled_home_baseline_valid);
         assert!(ui.backdrop_fp.valid);
 
-        // Switching to Eco and back to Balanced updates setting cleanly.
-        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Eco));
-        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Eco);
+        // Switching to Balanced and back to Eco updates setting cleanly.
+        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Balanced));
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Balanced);
         assert!(!ui.settled_home_baseline_valid);
         assert!(!ui.backdrop_fp.valid);
 
-        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Balanced));
-        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Balanced);
+        ui.execute_action(UiAction::SetVisualRenderTier(VisualRenderTier::Eco));
+        assert_eq!(ui.settings.visual_render_tier, VisualRenderTier::Eco);
+    }
+
+    #[test]
+    fn toggle_lyrics_emphasis_fx_and_am_native_guide_actions_update_state() {
+        let mut ui = AppUi::new(0);
+        assert_eq!(
+            ui.settings.lyrics_tagged_emphasis_fx,
+            LyricsEmphasisEffectConfig::all_on()
+        );
+        assert_eq!(
+            ui.settings.lyrics_auto_emphasis_fx,
+            LyricsEmphasisEffectConfig::glow_only()
+        );
+        assert!(!ui.am_native_guide_expanded);
+
+        // Toggle tagged scale off, auto scale on, auto float_lift on, auto glow off
+        ui.execute_action(UiAction::ToggleLyricsEmphasisFx {
+            auto_detected: false,
+            effect: 1,
+        });
+        assert!(ui.settings.lyrics_tagged_emphasis_fx.glow);
+        assert!(!ui.settings.lyrics_tagged_emphasis_fx.scale);
+        assert!(ui.settings.lyrics_tagged_emphasis_fx.float_lift);
+        assert_eq!(
+            ui.lyrics_view.tagged_emphasis_fx,
+            ui.settings.lyrics_tagged_emphasis_fx
+        );
+
+        ui.execute_action(UiAction::ToggleLyricsEmphasisFx {
+            auto_detected: true,
+            effect: 1,
+        });
+        ui.execute_action(UiAction::ToggleLyricsEmphasisFx {
+            auto_detected: true,
+            effect: 2,
+        });
+        ui.execute_action(UiAction::ToggleLyricsEmphasisFx {
+            auto_detected: true,
+            effect: 0,
+        });
+        assert!(!ui.settings.lyrics_auto_emphasis_fx.glow);
+        assert!(ui.settings.lyrics_auto_emphasis_fx.scale);
+        assert!(ui.settings.lyrics_auto_emphasis_fx.float_lift);
+        assert_eq!(
+            ui.lyrics_view.auto_emphasis_fx,
+            ui.settings.lyrics_auto_emphasis_fx
+        );
+
+        // Toggle AM Native setup guide expanded/collapsed
+        ui.settled_home_baseline_valid = true;
+        ui.backdrop_fp.valid = true;
+        ui.execute_action(UiAction::ToggleAmNativeGuideExpanded);
+        assert!(ui.am_native_guide_expanded);
+        assert!(!ui.settled_home_baseline_valid);
+        assert!(!ui.backdrop_fp.valid);
+
+        ui.execute_action(UiAction::ToggleAmNativeGuideExpanded);
+        assert!(!ui.am_native_guide_expanded);
     }
 }

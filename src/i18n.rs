@@ -954,11 +954,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("自动清零", ["自動清零", "Auto Reset", "自動リセット", "자동 초기화"]),
         ("保持", ["保持", "Hold", "保持", "유지"]),
         ("单色", ["單色", "Mono", "単色", "단색"]),
-        ("低", ["低", "Sub", "低域", "저음"]),
+        ("低", ["低", "Low", "低", "낮음"]),
         ("中低", ["中低", "Low", "中低", "중저"]),
-        ("中", ["中", "Mid", "中域", "중음"]),
+        ("中", ["中", "Medium", "中", "중간"]),
         ("中高", ["中高", "High", "中高", "중고"]),
-        ("高", ["高", "Air", "高域", "고음"]),
+        ("高", ["高", "High", "高", "높음"]),
         ("慢速", ["慢速", "Slow", "低速", "느림"]),
         ("加快", ["加快", "Fast", "高速", "빠름"]),
         ("控制棒视图 · 点击画面切换立体发光堆芯", [
@@ -2240,6 +2240,120 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("无损画质", ["無損畫質", "Lossless", "ロスレス画質", "무손실 화질"]),
         ("均衡优化", ["均衡最佳化", "Balanced", "バランス", "균형 최적화"]),
         ("极致省电", ["極致省電", "Power Saver", "最大省電力", "최대 절전"]),
+        ("高：完整液态玻璃折射与高精度极光渲染，保留原始画质", [
+            "高：完整液態玻璃折射與高精度極光渲染，保留原始畫質",
+            "High: Full Liquid Glass refraction and high-precision aurora with original fidelity",
+            "高：液体ガラス屈折と高精度オーロラを完全に維持",
+            "높음: 전체 리퀴드 글래스 굴절 및 고정밀 오로라 원본 화질 유지"
+        ]),
+        ("中：视觉接近无损，适度降低液态玻璃与极光 GPU 占用", [
+            "中：視覺接近無損，適度降低液態玻璃與極光 GPU 佔用",
+            "Medium: Near-lossless visuals with reduced Liquid Glass and aurora GPU load",
+            "中：見た目をほぼ維持しつつ、液体ガラスとオーロラの GPU 負荷を軽減",
+            "중간: 거의 무손실 화질로 리퀴드 글래스 및 오로라 GPU 부하 절감"
+        ]),
+        ("低（默认）：轻量玻璃采样、低分辨率极光与节能发光，更省电流畅", [
+            "低（預設）：輕量玻璃取樣、低解析度極光與節能發光，更省電流暢",
+            "Low (Default): Lightweight glass sampling, lower-res aurora, and power-saving glow",
+            "低（既定）：軽量ガラスサンプリング・低解像度オーロラ・省電力グロー",
+            "낮음(기본): 경량 글래스 샘플링, 저해상도 오로라 및 절전 발광으로 더 부드럽게"
+        ]),
+        // --- Split Lyrics Emphasis Effects (Tagged vs. Auto-Detected) ---
+        ("歌词标注强调效果", [
+            "歌詞標註強調效果",
+            "Tagged Emphasis Effects",
+            "タグ指定の強調演出",
+            "가사 태그 강조 효과"
+        ]),
+        ("自动检测强调效果", [
+            "自動偵測強調效果",
+            "Auto-Detected Emphasis Effects",
+            "自動検出の強調演出",
+            "자동 감지 강조 효과"
+        ]),
+        ("发光", ["發光", "Glow", "発光", "발광"]),
+        ("放大", ["放大", "Scale", "拡大", "확대"]),
+        ("飘动", ["飄動", "Float", "浮遊", "부유"]),
+        // --- Apple Music Native Backend Setup Guide ---
+        ("原装后端配置引导", [
+            "原裝後端設定引導",
+            "Native Backend Setup Guide",
+            "ネイティブ構成ガイド",
+            "네이티브 백엔드 설정 가이드"
+        ]),
+        ("配置已完成 · 查看教程", [
+            "設定已完成 · 檢視教學",
+            "Setup Complete · View Guide",
+            "設定完了・ガイドを見る",
+            "설정 완료 · 가이드 보기"
+        ]),
+        ("已完成 0/3 步 · 点击展开配置教程", [
+            "已完成 0/3 步 · 點擊展開設定教學",
+            "0/3 steps done · Click to view guide",
+            "0/3 完了・クリックで手順を表示",
+            "0/3단계 완료 · 클릭하여 가이드 펼치기"
+        ]),
+        ("已完成 1/3 步 · 点击展开配置教程", [
+            "已完成 1/3 步 · 點擊展開設定教學",
+            "1/3 steps done · Click to view guide",
+            "1/3 完了・クリックで手順を表示",
+            "1/3단계 완료 · 클릭하여 가이드 펼치기"
+        ]),
+        ("已完成 2/3 步 · 点击展开配置教程", [
+            "已完成 2/3 步 · 點擊展開設定教學",
+            "2/3 steps done · Click to view guide",
+            "2/3 完了・クリックで手順を表示",
+            "2/3단계 완료 · 클릭하여 가이드 펼치기"
+        ]),
+        ("打开商店", ["開啟商店", "Open Store", "ストアを開く", "스토어 열기"]),
+        ("1. 安装并登录原装客户端", [
+            "1. 安裝並登入原裝用戶端",
+            "1. Install & Sign In to Official App",
+            "1. 公式アプリをインストールしてサインイン",
+            "1. 공식 앱 설치 및 로그인"
+        ]),
+        ("从 Microsoft Store 安装 Apple Music（推荐 >= 1.1792），登录已订阅账号并任选曲目播放 1 秒激活本机权限。", [
+            "從 Microsoft Store 安裝 Apple Music（推薦 >= 1.1792），登入已訂閱帳號並任選曲目播放 1 秒啟用本機權限。",
+            "Install Apple Music (>= 1.1792 recommended) from Microsoft Store, sign in with your subscribed account, and play any song for 1 second to activate local entitlement.",
+            "Microsoft Store から Apple Music（1.1792 以上推奨）をインストールし、契約済みアカウントでサインイン後、任意の曲を1秒再生してローカル権限を有効化します。",
+            "Microsoft Store에서 Apple Music(1.1792 이상 권장)을 설치하고 구독 계정으로 로그인한 뒤, 아무 곡이나 1초간 재생해 로컬 권한을 활성화하세요."
+        ]),
+        ("2. 同步原装端账号与地区", [
+            "2. 同步原裝端帳號與地區",
+            "2. Sync Official Account & Region",
+            "2. 公式クライアントのアカウントと地域を同期",
+            "2. 공식 앱 계정 및 지역 동기화"
+        ]),
+        ("点击右侧「同步原装端」自动读取订阅状态与内容地区。", [
+            "點擊右側「同步原裝端」自動讀取訂閱狀態與內容地區。",
+            "Click \"Sync Client\" on the right to detect your subscription status and storefront region automatically.",
+            "右側の「公式端同期」をクリックすると、サブスクリプション状態と地域を自動取得します。",
+            "오른쪽 '클라이언트 동기화'를 클릭해 구독 상태와 콘텐츠 지역을 자동으로 불러오세요."
+        ]),
+        ("3. 配置个人资料库 Token", [
+            "3. 設定個人資料庫 Token",
+            "3. Configure Personal Library Token",
+            "3. 個人ライブラリ用 Token を設定",
+            "3. 개인 보관함 Token 설정"
+        ]),
+        ("点击「打开网页端」登录 music.apple.com，按 F12 → Application → Cookies 复制 media-user-token 并点「粘贴保存」。", [
+            "點擊「開啟網頁端」登入 music.apple.com，按 F12 → Application → Cookies 複製 media-user-token 並點「貼上儲存」。",
+            "Click \"Open Web\" to sign in at music.apple.com, press F12 → Application → Cookies, copy media-user-token, then click \"Paste & Save\".",
+            "「Webを開く」から music.apple.com にサインインし、F12 → Application → Cookies で media-user-token をコピーして「貼付して保存」を押します。",
+            "'웹 열기'로 music.apple.com에 로그인한 뒤 F12 → Application → Cookies에서 media-user-token을 복사해 '붙여넣기 저장'을 누르세요."
+        ]),
+        ("4. 播放异常 / 点歌秒切修复", [
+            "4. 播放異常 / 點歌秒切修復",
+            "4. Fix Playback / Instant-Skip Issues",
+            "4. 無音・即スキップ異常の修復",
+            "4. 재생 오류 / 즉시 건너뛰기 복구"
+        ]),
+        ("若出现无声或秒切，点击「重新检测」或下方「一键修复」处理 Anisette / DRM 权限。", [
+            "若出現無聲或秒切，點擊「重新檢測」或下方「一鍵修復」處理 Anisette / DRM 權限。",
+            "If tracks stay silent or skip immediately, click \"Re-check\" or \"One-Click Fix\" below to repair Anisette / DRM permissions.",
+            "無音や即スキップが発生する場合は、「再診断」または下の「ワンクリック修復」で Anisette / DRM 権限を修復してください。",
+            "무음이거나 곡이 즉시 넘어가면 '다시 검사' 또는 아래 '원클릭 복구'로 Anisette / DRM 권한을 복구하세요."
+        ]),
         ("仅启用像素等效优化，保留完整液态玻璃与高精度极光", [
             "僅啟用像素等效最佳化，保留完整液態玻璃與高精度極光",
             "Pixel-identical optimizations only; full Liquid Glass and high-precision aurora",
@@ -5092,12 +5206,26 @@ mod tests {
     fn visual_render_tier_strings_translate_in_all_five_locales() {
         let keys = [
             "视觉渲染档位",
-            "无损画质",
-            "均衡优化",
-            "极致省电",
-            "仅启用像素等效优化，保留完整液态玻璃与高精度极光",
-            "推荐：视觉近乎无损，显著降低 GPU 占用",
-            "5-tap 玻璃、128px 极光与 0.5x 发光，适合核显与笔记本",
+            "高：完整液态玻璃折射与高精度极光渲染，保留原始画质",
+            "中：视觉接近无损，适度降低液态玻璃与极光 GPU 占用",
+            "低（默认）：轻量玻璃采样、低分辨率极光与节能发光，更省电流畅",
+            "歌词标注强调效果",
+            "自动检测强调效果",
+            "发光",
+            "原装后端配置引导",
+            "配置已完成 · 查看教程",
+            "已完成 0/3 步 · 点击展开配置教程",
+            "已完成 1/3 步 · 点击展开配置教程",
+            "已完成 2/3 步 · 点击展开配置教程",
+            "打开商店",
+            "1. 安装并登录原装客户端",
+            "从 Microsoft Store 安装 Apple Music（推荐 >= 1.1792），登录已订阅账号并任选曲目播放 1 秒激活本机权限。",
+            "2. 同步原装端账号与地区",
+            "点击右侧「同步原装端」自动读取订阅状态与内容地区。",
+            "3. 配置个人资料库 Token",
+            "点击「打开网页端」登录 music.apple.com，按 F12 → Application → Cookies 复制 media-user-token 并点「粘贴保存」。",
+            "4. 播放异常 / 点歌秒切修复",
+            "若出现无声或秒切，点击「重新检测」或下方「一键修复」处理 Anisette / DRM 权限。",
         ];
         for key in keys {
             assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
@@ -5112,6 +5240,37 @@ mod tests {
             }
             let en = translate_ui_text_for(key, ResolvedLang::En);
             assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        // Exact check for single-char tier labels (`高`/`中`/`低`) & shared-glyph chips (`放大`/`飘动`)
+        assert_eq!(translate_ui_text_for("高", ResolvedLang::ZhCn), "高");
+        assert_eq!(translate_ui_text_for("高", ResolvedLang::ZhTw), "高");
+        assert_eq!(translate_ui_text_for("高", ResolvedLang::En), "High");
+        assert_eq!(translate_ui_text_for("高", ResolvedLang::Ja), "高");
+        assert_eq!(translate_ui_text_for("高", ResolvedLang::Ko), "높음");
+
+        assert_eq!(translate_ui_text_for("中", ResolvedLang::ZhCn), "中");
+        assert_eq!(translate_ui_text_for("中", ResolvedLang::ZhTw), "中");
+        assert_eq!(translate_ui_text_for("中", ResolvedLang::En), "Medium");
+        assert_eq!(translate_ui_text_for("中", ResolvedLang::Ja), "中");
+        assert_eq!(translate_ui_text_for("中", ResolvedLang::Ko), "중간");
+
+        assert_eq!(translate_ui_text_for("低", ResolvedLang::ZhCn), "低");
+        assert_eq!(translate_ui_text_for("低", ResolvedLang::ZhTw), "低");
+        assert_eq!(translate_ui_text_for("低", ResolvedLang::En), "Low");
+        assert_eq!(translate_ui_text_for("低", ResolvedLang::Ja), "低");
+        assert_eq!(translate_ui_text_for("低", ResolvedLang::Ko), "낮음");
+
+        for (zh_cn, zh_tw, en, ja, ko) in [
+            ("发光", "發光", "Glow", "発光", "발광"),
+            ("放大", "放大", "Scale", "拡大", "확대"),
+            ("飘动", "飄動", "Float", "浮遊", "부유"),
+        ] {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
         }
     }
 

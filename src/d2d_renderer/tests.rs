@@ -617,6 +617,8 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
     };
 
     let mut renderer = D2DRenderer::new(hwnd, 480, 360, 1.5).expect("D2DRenderer::new");
+    assert_eq!(renderer.visual_render_tier(), VisualRenderTier::Eco);
+    renderer.set_visual_render_tier(VisualRenderTier::Lossless);
     let palette = [
         Color::rgb(122, 32, 62),
         Color::rgb(36, 58, 118),

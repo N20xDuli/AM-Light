@@ -87,6 +87,8 @@ use runtime_ctx::sync_backend_runtime_globals;
 
 /// 3-tier visual rendering optimization profile persisted in `AppSettings::visual_render_tier`.
 pub use crate::d2d_renderer::VisualRenderTier;
+/// Independent visual effect controls for tagged vs. auto-detected emphasized lyrics.
+pub use crate::lyrics::LyricsEmphasisEffectConfig;
 
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
     b.to_u8()
@@ -641,6 +643,8 @@ pub struct AppUi {
     pub album_bg_expand_spring: lyrics::Spring1D,
     in_window_max_transform: bool,
     backdrop_fp: BackdropFingerprint,
+    // Collapsible Apple Music Native Backend Setup Guide state
+    pub am_native_guide_expanded: bool,
     // Collapsible Adaptive Performance Policy UI & Runtime State
     pub perf_policy_expanded: bool,
     perf_policy_engine: PerfPolicyEngine,

@@ -1998,7 +1998,7 @@ impl LiquidGlassGpu {
                 ambient_surface: None,
                 solid_bg_surface: None,
                 cover_shadow_surface: None,
-                visual_tier: 1,
+                visual_tier: 2,
             })
         }
     }
@@ -3001,6 +3001,7 @@ mod tests {
         let env = make_env(960, 540);
         for tier in 0u8..=2 {
             let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("LiquidGlassGpu::new");
+            assert_eq!(gpu.visual_tier(), 2, "LiquidGlassGpu::new must default to Eco (2)");
             gpu.set_visual_tier(tier);
             assert_eq!(gpu.visual_tier(), tier);
 

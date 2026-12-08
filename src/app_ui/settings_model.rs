@@ -169,6 +169,14 @@ pub(in crate::app_ui) fn default_custom_bg_blur() -> f32 {
     0.0
 }
 
+pub(in crate::app_ui) fn default_tagged_emphasis_fx() -> LyricsEmphasisEffectConfig {
+    LyricsEmphasisEffectConfig::all_on()
+}
+
+pub(in crate::app_ui) fn default_auto_emphasis_fx() -> LyricsEmphasisEffectConfig {
+    LyricsEmphasisEffectConfig::glow_only()
+}
+
 pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
     ([28, 74, 142], "深海蓝宝"),
     ([76, 48, 136], "星云靛紫"),
@@ -362,6 +370,12 @@ pub struct AppSettings {
     pub lyrics_non_emphasis_effect: NonEmphasisLyricsEffect,
     #[serde(default)]
     pub lyrics_auto_emphasis: bool,
+    /// Independent visual effects for explicitly tagged lyrics emphasis (default: glow + scale + float).
+    #[serde(default = "default_tagged_emphasis_fx")]
+    pub lyrics_tagged_emphasis_fx: LyricsEmphasisEffectConfig,
+    /// Independent visual effects for auto-detected sustained emphasis (default: glow only).
+    #[serde(default = "default_auto_emphasis_fx")]
+    pub lyrics_auto_emphasis_fx: LyricsEmphasisEffectConfig,
     #[serde(default = "default_true")]
     pub lyrics_latin_long_word_float: bool,
     #[serde(default)]
@@ -392,7 +406,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
     /// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
-    /// Missing in legacy `settings_v2.json` files -> `VisualRenderTier::Balanced`.
+    /// Missing in legacy `settings_v2.json` files -> `VisualRenderTier::Eco`.
     #[serde(default)]
     pub visual_render_tier: d2d_renderer::VisualRenderTier,
     #[serde(default)]
@@ -505,6 +519,8 @@ impl Default for AppSettings {
             lyrics_latin_by_word: true,
             lyrics_non_emphasis_effect: NonEmphasisLyricsEffect::None,
             lyrics_auto_emphasis: false,
+            lyrics_tagged_emphasis_fx: default_tagged_emphasis_fx(),
+            lyrics_auto_emphasis_fx: default_auto_emphasis_fx(),
             lyrics_latin_long_word_float: true,
             lyrics_latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
             lyrics_lift_distance: LyricsLiftDistance::Large,
@@ -521,7 +537,7 @@ impl Default for AppSettings {
             reduce_transparency: false,
             lyrics_free_blur: false,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
-            visual_render_tier: d2d_renderer::VisualRenderTier::Balanced,
+            visual_render_tier: d2d_renderer::VisualRenderTier::Eco,
             lyrics_immersive_mode: false,
             lyrics_auto_hide_trad_zh_translation: true,
             lyrics_show_translation: true,
@@ -827,8 +843,8 @@ mod visual_render_tier_settings_tests {
     use super::*;
 
     #[test]
-    fn legacy_settings_v2_json_defaults_visual_render_tier_to_balanced() {
-        // Legacy settings payload without `visual_render_tier` key
+    fn legacy_settings_v2_json_defaults_visual_render_tier_to_eco() {
+        // Legacy settings payload without `visual_render_tier` or emphasis-fx keys
         let legacy_json = r#"{
             "storefront": "cn",
             "liquid_glass_enabled": true,
@@ -836,10 +852,31 @@ mod visual_render_tier_settings_tests {
         }"#;
         let parsed: AppSettings =
             serde_json::from_str(legacy_json).expect("legacy settings_v2.json must deserialize");
-        assert_eq!(parsed.visual_render_tier, crate::VisualRenderTier::Balanced);
+        assert_eq!(parsed.visual_render_tier, crate::VisualRenderTier::Eco);
         assert_eq!(
             AppSettings::default().visual_render_tier,
-            VisualRenderTier::Balanced
+            VisualRenderTier::Eco
+        );
+        assert_eq!(VisualRenderTier::default(), VisualRenderTier::Eco);
+        assert_eq!(VisualRenderTier::Lossless.label_zh(), "高");
+        assert_eq!(VisualRenderTier::Balanced.label_zh(), "中");
+        assert_eq!(VisualRenderTier::Eco.label_zh(), "低");
+        assert_eq!(
+            parsed.lyrics_tagged_emphasis_fx,
+            LyricsEmphasisEffectConfig::all_on()
+        );
+        assert_eq!(
+            parsed.lyrics_auto_emphasis_fx,
+            LyricsEmphasisEffectConfig::glow_only()
+        );
+        assert!(!parsed.lyrics_auto_emphasis);
+        assert_eq!(
+            AppSettings::default().lyrics_tagged_emphasis_fx,
+            LyricsEmphasisEffectConfig::all_on()
+        );
+        assert_eq!(
+            AppSettings::default().lyrics_auto_emphasis_fx,
+            LyricsEmphasisEffectConfig::glow_only()
         );
     }
 
@@ -859,16 +896,36 @@ mod visual_render_tier_settings_tests {
         for tier in crate::VisualRenderTier::all() {
             let mut s = AppSettings::default();
             s.visual_render_tier = tier;
+            s.lyrics_tagged_emphasis_fx = LyricsEmphasisEffectConfig {
+                glow: tier != VisualRenderTier::Eco,
+                scale: true,
+                float_lift: false,
+            };
+            s.lyrics_auto_emphasis_fx = LyricsEmphasisEffectConfig {
+                glow: true,
+                scale: tier == VisualRenderTier::Lossless,
+                float_lift: tier == VisualRenderTier::Balanced,
+            };
 
             let json = serde_json::to_string(&s).expect("serialize AppSettings");
             let from_str: AppSettings =
                 serde_json::from_str(&json).expect("deserialize AppSettings");
             assert_eq!(from_str.visual_render_tier, tier);
+            assert_eq!(
+                from_str.lyrics_tagged_emphasis_fx,
+                s.lyrics_tagged_emphasis_fx
+            );
+            assert_eq!(from_str.lyrics_auto_emphasis_fx, s.lyrics_auto_emphasis_fx);
 
             s.save_to_paths(&[file.clone()]);
             let from_disk = AppSettings::load_from_paths(&[file.clone()])
                 .expect("load_from_paths must succeed");
             assert_eq!(from_disk.visual_render_tier, tier);
+            assert_eq!(
+                from_disk.lyrics_tagged_emphasis_fx,
+                s.lyrics_tagged_emphasis_fx
+            );
+            assert_eq!(from_disk.lyrics_auto_emphasis_fx, s.lyrics_auto_emphasis_fx);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
