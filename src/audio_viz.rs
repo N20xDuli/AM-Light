@@ -122,12 +122,22 @@ pub struct LiveVisualizerSnapshot {
     pub channels: u16,
     pub nyquist_hz: f32,
 
+    /// Monotonic audio batch sequence counter (incremented per ingested PCM batch; prevents duplicate UI injection)
+    pub audio_seq: u64,
+    /// Current Visualization AGC makeup/attenuation linear gain
+    pub agc_gain: f32,
+
     /// 32-band musical spectrum (0.0..1.0) + peak hold
     pub spectrum_32: [f32; 32],
     pub peaks_32: [f32; 32],
     /// 64-band log spectrum (0.0..1.0) + slow-falling XP-style peak hold
     pub spectrum_64: [f32; 64],
     pub peaks_64: [f32; 64],
+    /// Dedicated Left/Right 64-band log spectra (0.0..1.0) + peak holds
+    pub spectrum_l_64: [f32; 64],
+    pub spectrum_r_64: [f32; 64],
+    pub peaks_l_64: [f32; 64],
+    pub peaks_r_64: [f32; 64],
     /// 120-band radial spectrum (0.0..1.0) for osu! circular visualizer
     pub radial_120: [f32; 120],
 
@@ -167,6 +177,8 @@ pub struct LiveVisualizerSnapshot {
     pub peak_db_l: f32,
     pub peak_db_r: f32,
     pub rms_db: f32,
+    pub lufs_momentary: f32,
+    pub stereo_balance: f32,
     pub dynamic_range_db: f32,
     pub phase_correlation: f32,
     pub stereo_width_pct: f32,
@@ -190,10 +202,16 @@ impl Default for LiveVisualizerSnapshot {
             bit_depth: 24,
             channels: 2,
             nyquist_hz: 24_000.0,
+            audio_seq: 0,
+            agc_gain: 1.0,
             spectrum_32: [0.0; 32],
             peaks_32: [0.0; 32],
             spectrum_64: [0.0; 64],
             peaks_64: [0.0; 64],
+            spectrum_l_64: [0.0; 64],
+            spectrum_r_64: [0.0; 64],
+            peaks_l_64: [0.0; 64],
+            peaks_r_64: [0.0; 64],
             radial_120: [0.0; 120],
             wave_l: vec![0.0; 192],
             wave_r: vec![0.0; 192],
@@ -221,6 +239,8 @@ impl Default for LiveVisualizerSnapshot {
             peak_db_l: -96.0,
             peak_db_r: -96.0,
             rms_db: -96.0,
+            lufs_momentary: -70.0,
+            stereo_balance: 0.0,
             dynamic_range_db: 0.0,
             phase_correlation: 1.0,
             stereo_width_pct: 0.0,
@@ -310,8 +330,20 @@ pub fn compute_fft_dbfs(samples: &[f32], window: &[f32], re: &mut [f32], im: &mu
     if n < 2 || !n.is_power_of_two() || samples.len() < n || re.len() < n || im.len() < n {
         return vec![-110.0; (n / 2).max(1)];
     }
+    let mut mean = 0.0f32;
+    for &s in &samples[..n] {
+        if s.is_finite() {
+            mean += s;
+        }
+    }
+    mean /= n as f32;
     for i in 0..n {
-        re[i] = samples[i] * window[i];
+        let s = if samples[i].is_finite() {
+            samples[i] - mean
+        } else {
+            0.0
+        };
+        re[i] = s * window[i];
         im[i] = 0.0;
     }
     fft_radix2_in_place(&mut re[..n], &mut im[..n]);
@@ -341,19 +373,21 @@ pub fn estimate_cutoff_from_bins(bins_db: &[f32], nyquist_hz: f32) -> (f32, f32,
     let span = r1 - r0;
     let sub_cnt = 8usize.min(span).max(1);
     let mut env_sum = 0.0f32;
+    let mut ref_peak = -110.0f32;
     for s in 0..sub_cnt {
         let s0 = r0 + (s * span) / sub_cnt;
         let s1 = (r0 + ((s + 1) * span) / sub_cnt).clamp(s0 + 1, r1);
         let sub_max = bins_db[s0..s1].iter().copied().fold(-110.0f32, f32::max);
         env_sum += sub_max;
+        ref_peak = ref_peak.max(sub_max);
     }
     let ref_avg = env_sum / (sub_cnt as f32);
 
-    if ref_avg < -88.0 {
+    if ref_avg < -94.0 {
         return (0.0, 0.0, false);
     }
 
-    let active_thresh = (ref_avg - 38.0).clamp(-84.0, -50.0);
+    let active_thresh = (ref_avg - 38.0).clamp(-98.0, -50.0);
     let min_bin = ((4000.0 / hz_per_bin) as usize).min(n - 3);
     let mut cutoff_bin = min_bin;
     for b in (min_bin..(n - 1)).rev() {
@@ -417,9 +451,11 @@ pub fn estimate_cutoff_from_bins(bins_db: &[f32], nyquist_hz: f32) -> (f32, f32,
     //    both passband and stopband were scaled down together by a volume slider).
     // 3. Cutoff in codec lowpass range (`>= 13.2 kHz` for 96–320 kbps codecs, or `10.8..13.2 kHz` only when
     //    a hard `>= 18 dB` lowpass shelf is present).
-    let standard_corner_ok = below_peak >= -64.0 && below_lvl >= -69.5;
-    let attenuated_corner_ok = below_peak >= (ref_avg - 18.0).max(-76.0)
-        && below_lvl >= (ref_avg - 24.0).max(-80.0)
+    let corner_ref = ref_avg.max(ref_peak);
+    let standard_corner_ok = below_peak >= (corner_ref - 34.0).clamp(-90.0, -64.0)
+        && below_lvl >= (corner_ref - 38.0).clamp(-94.0, -69.5);
+    let attenuated_corner_ok = below_peak >= (ref_avg - 18.0).max(-88.0)
+        && below_lvl >= (ref_avg - 24.0).max(-92.0)
         && above_lvl <= -102.0
         && drop_db >= 28.5;
     let has_brickwall = drop_db >= 14.5
@@ -650,7 +686,7 @@ impl ForensicAccumulator {
 
         let inst_cutoff = estimate_cutoff_from_bins(&disp, nyquist).0;
 
-        if mid_max > -62.0 && presence_max > -76.0 {
+        if mid_max > -86.0 && presence_max > (mid_max - 36.0).max(-98.0) {
             self.analyzed_frames += 1;
             for b in 0..256 {
                 let decayed = (self.peak_env_db[b] - 0.012).max(-110.0);
@@ -663,7 +699,7 @@ impl ForensicAccumulator {
             let hf_b1 = ((16_000.0 / hz_per_disp) as usize).clamp(hf_b0 + 1, 256);
             let hf_max = disp[hf_b0..hf_b1].iter().copied().fold(-110.0f32, f32::max);
 
-            if hf_max > -66.0 && nyquist >= 20_000.0 {
+            if hf_max > (mid_max - 40.0).max(-96.0) && nyquist >= 20_000.0 {
                 let hole_ratio = measure_mdct_subband_holes(&raw_bins, nyquist);
                 self.mdct_frames += 1;
                 if self.mdct_frames == 1 {
@@ -1375,13 +1411,650 @@ pub fn compute_spectrum_32(samples: &[f32], sample_rate: f32) -> [f32; 32] {
     out
 }
 
-/// Shared high-speed ring buffer written at ~160Hz by WASAPI and sampled at 60Hz..VSync by Direct2D
+/// Fixed canonical visualization DSP sample rate (`48 kHz`).
+/// All visualization outputs (spectra, oscilloscope, soundstage, bass/mid/high energy, beat/BPM)
+/// derive from this single sample-rate-invariant, DC-free, AGC-normalized stream.
+pub const CANONICAL_VIZ_SR: u32 = 48_000;
+/// Power-of-two canonical stereo ring length (`8192` samples ≈ 170.7 ms @ 48 kHz).
+pub const CANONICAL_RING_LEN: usize = 8192;
+const CANONICAL_RING_MASK: usize = CANONICAL_RING_LEN - 1;
+const SCOPE_WINDOW_SAMPLES: usize = 960; // Fixed 20.0 ms timebase @ 48 kHz
+const SCOPE_SEARCH_SAMPLES: usize = 768; // 16.0 ms Schmitt trigger search window @ 48 kHz
+const SCOPE_TOTAL_SAMPLES: usize = SCOPE_WINDOW_SAMPLES + SCOPE_SEARCH_SAMPLES;
+const SOUNDSTAGE_XOVER_RING_LEN: usize = 256;
+const SOUNDSTAGE_XOVER_RING_MASK: usize = SOUNDSTAGE_XOVER_RING_LEN - 1;
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.88 {
+        x
+    } else {
+        x.signum() * (0.88 + 0.12 * ((a - 0.88) / 0.12).tanh())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StereoBiquad64 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: [f64; 2],
+    z2: [f64; 2],
+}
+
+impl StereoBiquad64 {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
+    fn from_coeffs(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
+    fn butterworth_lowpass(sample_rate: u32, fc_hz: f64) -> Self {
+        let sr = (sample_rate.max(8_000)) as f64;
+        let fc = fc_hz.clamp(20.0, sr * 0.45);
+        let w0 = std::f64::consts::TAU * (fc / sr);
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 * std::f64::consts::FRAC_1_SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 - cos_w0) * 0.5) / a0;
+        let b1 = (1.0 - cos_w0) / a0;
+        let b2 = b0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+        Self::from_coeffs(b0, b1, b2, a1, a2)
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+
+    #[inline]
+    fn process_stereo(&mut self, lr: [f32; 2]) -> [f32; 2] {
+        let mut out = [0.0f32; 2];
+        for ch in 0..2 {
+            let x = if lr[ch].is_finite() { lr[ch] as f64 } else { 0.0 };
+            let y = self.b0 * x + self.z1[ch];
+            let next_z1 = self.b1 * x - self.a1 * y + self.z2[ch];
+            let next_z2 = self.b2 * x - self.a2 * y;
+            if y.is_finite() && next_z1.is_finite() && next_z2.is_finite() {
+                self.z1[ch] = next_z1;
+                self.z2[ch] = next_z2;
+                out[ch] = y as f32;
+            } else {
+                self.z1[ch] = 0.0;
+                self.z2[ch] = 0.0;
+                out[ch] = 0.0;
+            }
+        }
+        out
+    }
+}
+
+/// Volume-independent Visualization AGC with hysteresis silence gate & dual-time-constant RMS tracking.
+#[derive(Clone, Debug)]
+struct VizAgc {
+    gate_e_ema: f32,
+    gate_open: bool,
+    hold_remaining: u32,
+    fast_rms_sq: f32,
+    slow_rms_sq: f32,
+    gain: f32,
+}
+
+impl VizAgc {
+    const TARGET_RMS: f32 = 0.22;
+    const GATE_OPEN_RMS: f32 = 1.2e-4;
+    const GATE_OPEN_PEAK: f32 = 2.8e-4;
+    const GATE_KEEP_RMS: f32 = 5.0e-5;
+    const GATE_HOLD_SAMPLES: u32 = 8_640; // 180 ms @ 48 kHz
+    const MIN_GAIN: f32 = 0.25;
+    const MAX_GAIN: f32 = 1200.0;
+
+    // Exact exponential smoothing alphas at CANONICAL_VIZ_SR (48 kHz): 1 - exp(-1 / (tau * 48000))
+    const ALPHA_GATE: f32 = 0.000_832_986; // tau = 0.025 s
+    const ALPHA_FAST_ATK: f32 = 0.000_416_580; // tau = 0.050 s
+    const ALPHA_FAST_REL: f32 = 0.000_074_402; // tau = 0.280 s
+    const ALPHA_SLOW_ATK: f32 = 0.000_083_330; // tau = 0.250 s
+    const ALPHA_SLOW_REL: f32 = 0.000_011_574; // tau = 1.800 s
+    const ALPHA_SLOW_STEP_DROP: f32 = 0.000_059_522; // tau = 0.350 s when volume drops >12 dB while live
+    const ALPHA_GAIN_DOWN: f32 = 0.000_694_203; // tau = 0.030 s
+    const ALPHA_GAIN_UP: f32 = 0.000_148_798; // tau = 0.140 s
+
+    fn new() -> Self {
+        Self {
+            gate_e_ema: 0.0,
+            gate_open: false,
+            hold_remaining: 0,
+            fast_rms_sq: 0.0,
+            slow_rms_sq: 0.0,
+            gain: 1.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.gate_e_ema = 0.0;
+        self.gate_open = false;
+        self.hold_remaining = 0;
+        self.fast_rms_sq = 0.0;
+        self.slow_rms_sq = 0.0;
+        self.gain = 1.0;
+    }
+
+    #[inline]
+    fn process_sample(&mut self, lr: [f32; 2]) -> [f32; 2] {
+        let l = if lr[0].is_finite() { lr[0] } else { 0.0 };
+        let r = if lr[1].is_finite() { lr[1] } else { 0.0 };
+        let e = 0.5 * (l * l + r * r);
+        self.gate_e_ema += (e - self.gate_e_ema) * Self::ALPHA_GATE;
+        let rms = self.gate_e_ema.max(0.0).sqrt();
+        let peak = l.abs().max(r.abs());
+
+        if !self.gate_open {
+            if rms > Self::GATE_OPEN_RMS || peak > Self::GATE_OPEN_PEAK {
+                self.gate_open = true;
+                self.hold_remaining = Self::GATE_HOLD_SAMPLES;
+            } else {
+                return [0.0, 0.0];
+            }
+        } else if rms > Self::GATE_KEEP_RMS || peak > Self::GATE_OPEN_PEAK {
+            self.hold_remaining = Self::GATE_HOLD_SAMPLES;
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+        } else {
+            self.gate_open = false;
+            return [0.0, 0.0];
+        }
+
+        let k_fast = if e > self.fast_rms_sq {
+            Self::ALPHA_FAST_ATK
+        } else {
+            Self::ALPHA_FAST_REL
+        };
+        self.fast_rms_sq += (e - self.fast_rms_sq) * k_fast;
+
+        let k_slow = if e > self.slow_rms_sq {
+            Self::ALPHA_SLOW_ATK
+        } else if self.slow_rms_sq > self.fast_rms_sq * 16.0 && rms > Self::GATE_OPEN_RMS {
+            Self::ALPHA_SLOW_STEP_DROP
+        } else {
+            Self::ALPHA_SLOW_REL
+        };
+        self.slow_rms_sq += (e - self.slow_rms_sq) * k_slow;
+
+        let fast_rms = self.fast_rms_sq.max(0.0).sqrt();
+        let slow_rms = self.slow_rms_sq.max(0.0).sqrt();
+        let ref_rms = (0.55 * slow_rms + 0.45 * fast_rms)
+            .max(rms * 0.5)
+            .max(Self::GATE_OPEN_RMS);
+        let desired_gain = (Self::TARGET_RMS / ref_rms).clamp(Self::MIN_GAIN, Self::MAX_GAIN);
+        let k_gain = if desired_gain < self.gain {
+            Self::ALPHA_GAIN_DOWN
+        } else {
+            Self::ALPHA_GAIN_UP
+        };
+        self.gain += (desired_gain - self.gain) * k_gain;
+
+        [soft_limit(l * self.gain), soft_limit(r * self.gain)]
+    }
+}
+
+/// Extracts a 192-point stereo oscilloscope trace over a fixed 20.0 ms (`960` samples @ 48 kHz)
+/// window aligned to the cleanest rising-edge zero-crossing with Schmitt hysteresis.
+pub fn extract_triggered_scope_192(window: &[[f32; 2]]) -> (Vec<f32>, Vec<f32>) {
+    let mut wl = vec![0.0f32; 192];
+    let mut wr = vec![0.0f32; 192];
+    if window.len() < SCOPE_WINDOW_SAMPLES {
+        return (wl, wr);
+    }
+
+    let search_len = (window.len() - SCOPE_WINDOW_SAMPLES).min(SCOPE_SEARCH_SAMPLES);
+    let mut start_idx = window.len() - SCOPE_WINDOW_SAMPLES;
+
+    if search_len >= 4 {
+        // 1-pole LPF @ fc ≈ 800 Hz (48 kHz) removes high-frequency hash for stable trigger lock
+        let alpha = 1.0 - (-2.0 * PI * 800.0 / (CANONICAL_VIZ_SR as f32)).exp();
+        let mut lp = 0.5 * (window[0][0] + window[0][1]);
+        let mut armed = lp < -0.04;
+        let center = (search_len as f32) * 0.5;
+        let mut best_score = 0.0f32;
+        let mut best_idx: Option<usize> = None;
+
+        for (i, &[l, r]) in window.iter().enumerate().take(search_len).skip(1) {
+            let prev = lp;
+            let mono = 0.5 * (l + r);
+            lp += alpha * (mono - lp);
+            if lp < -0.04 {
+                armed = true;
+            }
+            if armed && prev < 0.0 && lp >= 0.0 {
+                let slope = (lp - prev).max(0.0);
+                let dist = ((i as f32) - center).abs() / center.max(1.0);
+                let score = slope * (1.0 - 0.45 * dist);
+                if score > best_score {
+                    best_score = score;
+                    best_idx = Some(i);
+                }
+                armed = false;
+            }
+        }
+        if let Some(idx) = best_idx {
+            start_idx = idx;
+        }
+    }
+
+    let max_offset = SCOPE_WINDOW_SAMPLES - 1;
+    let step = (max_offset as f32) / 191.0;
+    for i in 0..192 {
+        let pos = (i as f32) * step;
+        let idx0 = (pos.floor() as usize).min(max_offset - 1);
+        let frac = pos - (idx0 as f32);
+        let s0 = window[start_idx + idx0];
+        let s1 = window[start_idx + idx0 + 1];
+        wl[i] = (s0[0] + (s1[0] - s0[0]) * frac).clamp(-1.0, 1.0);
+        wr[i] = (s0[1] + (s1[1] - s0[1]) * frac).clamp(-1.0, 1.0);
+    }
+    (wl, wr)
+}
+
+/// Single owner of canonical `48 kHz` visualization DSP:
+/// - Stage A: Sample-rate-invariant 10 Hz DC blocker
+/// - Stage B: Anti-aliased resampler (`20.5 kHz` 2nd-order Butterworth LPF when `input_sr > 48 kHz` + fractional linear interpolation)
+/// - Stage C: Hysteresis silence gate + dual-time-constant volume-independent AGC + soft-knee peak limiter
+/// - Stage D: Continuous `48 kHz` 5-band crossover state (`160 / 500 / 2000 / 6000 Hz`)
+/// - Stage E: Pre-AGC ITU-R BS.1770 K-weighted momentary loudness (LUFS) & stereo balance
+pub struct CanonicalVizStream {
+    input_sr: u32,
+    // Stage A: 10 Hz per-channel DC blocker
+    dc_r: f32,
+    dc_prev_x: [f32; 2],
+    dc_prev_y: [f32; 2],
+    // Stage B: Anti-aliased resampler -> 48 kHz
+    aa_filter: StereoBiquad64,
+    resamp_step: f64,
+    resamp_phase: f64,
+    resamp_prev: [f32; 2],
+    resamp_has_prev: bool,
+    // Stage C: Silence-gated volume-independent AGC
+    agc: VizAgc,
+    // Stage D: Continuous 48 kHz 5-band crossover + rolling stereo band buffer
+    xover_a: [f32; 4],
+    xover_lp: [[f32; 2]; 4],
+    xover_ring: Vec<[[f32; 2]; 5]>,
+    xover_write: usize,
+    // Stage E: Raw (pre-AGC) 48 kHz K-weighted LUFS + stereo balance
+    k_shelf: StereoBiquad64,
+    k_hp: StereoBiquad64,
+    lufs_power_ema: f64,
+    bal_l2_ema: f32,
+    bal_r2_ema: f32,
+    // Canonical 48 kHz AGC-normalized stereo ring buffer
+    ring: Vec<[f32; 2]>,
+    write_pos: usize,
+    audio_seq: u64,
+}
+
+impl Default for CanonicalVizStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanonicalVizStream {
+    const ALPHA_LUFS_400MS: f64 = 1.0 - 0.999_947_918_023_525_3; // 1 - exp(-1 / (0.4 * 48000))
+    const ALPHA_BAL_80MS: f32 = 0.000_260_383; // 1 - exp(-1 / (0.08 * 48000))
+    const BAND_TILT: [f32; 5] = [0.88, 1.04, 1.18, 1.42, 1.78];
+
+    pub fn new() -> Self {
+        let sr_f = CANONICAL_VIZ_SR as f32;
+        let alpha = |fc: f32| -> f32 { 1.0 - (-2.0 * PI * fc / sr_f).exp() };
+        // ITU-R BS.1770-4 exact 48 kHz K-weighting biquad stages
+        let k_shelf = StereoBiquad64::from_coeffs(
+            1.535_124_859_586_97,
+            -2.691_696_189_406_38,
+            1.198_392_810_852_85,
+            -1.690_659_293_182_41,
+            0.732_480_774_215_85,
+        );
+        let k_hp = StereoBiquad64::from_coeffs(
+            1.0,
+            -2.0,
+            1.0,
+            -1.990_047_454_833_98,
+            0.990_072_250_366_21,
+        );
+        let mut s = Self {
+            input_sr: CANONICAL_VIZ_SR,
+            dc_r: (-2.0 * PI * 10.0 / sr_f).exp(),
+            dc_prev_x: [0.0; 2],
+            dc_prev_y: [0.0; 2],
+            aa_filter: StereoBiquad64::identity(),
+            resamp_step: 1.0,
+            resamp_phase: 0.0,
+            resamp_prev: [0.0; 2],
+            resamp_has_prev: false,
+            agc: VizAgc::new(),
+            xover_a: [alpha(160.0), alpha(500.0), alpha(2000.0), alpha(6000.0)],
+            xover_lp: [[0.0; 2]; 4],
+            xover_ring: vec![[[0.0; 2]; 5]; SOUNDSTAGE_XOVER_RING_LEN],
+            xover_write: 0,
+            k_shelf,
+            k_hp,
+            lufs_power_ema: 0.0,
+            bal_l2_ema: 0.0,
+            bal_r2_ema: 0.0,
+            ring: vec![[0.0, 0.0]; CANONICAL_RING_LEN],
+            write_pos: 0,
+            audio_seq: 0,
+        };
+        s.configure_input_sr(CANONICAL_VIZ_SR);
+        s
+    }
+
+    fn configure_input_sr(&mut self, input_sr: u32) {
+        let sr = input_sr.max(8_000);
+        self.input_sr = sr;
+        self.dc_r = (-2.0 * PI * 10.0 / (sr as f32)).exp();
+        self.dc_prev_x = [0.0; 2];
+        self.dc_prev_y = [0.0; 2];
+        self.resamp_step = (sr as f64) / (CANONICAL_VIZ_SR as f64);
+        self.resamp_phase = 0.0;
+        self.resamp_prev = [0.0; 2];
+        self.resamp_has_prev = false;
+        self.aa_filter = if sr > CANONICAL_VIZ_SR {
+            StereoBiquad64::butterworth_lowpass(sr, 20_500.0)
+        } else {
+            StereoBiquad64::identity()
+        };
+    }
+
+    pub fn reset(&mut self) {
+        self.dc_prev_x = [0.0; 2];
+        self.dc_prev_y = [0.0; 2];
+        self.aa_filter.reset();
+        self.resamp_phase = 0.0;
+        self.resamp_prev = [0.0; 2];
+        self.resamp_has_prev = false;
+        self.agc.reset();
+        self.xover_lp = [[0.0; 2]; 4];
+        self.xover_ring.fill([[0.0; 2]; 5]);
+        self.xover_write = 0;
+        self.k_shelf.reset();
+        self.k_hp.reset();
+        self.lufs_power_ema = 0.0;
+        self.bal_l2_ema = 0.0;
+        self.bal_r2_ema = 0.0;
+        self.ring.fill([0.0, 0.0]);
+        self.write_pos = 0;
+    }
+
+    #[inline]
+    fn process_dc_blocker(&mut self, lr: [f32; 2]) -> [f32; 2] {
+        let mut out = [0.0f32; 2];
+        for ch in 0..2 {
+            let x = if lr[ch].is_finite() { lr[ch] } else { 0.0 };
+            let y = x - self.dc_prev_x[ch] + self.dc_r * self.dc_prev_y[ch];
+            if y.is_finite() {
+                self.dc_prev_x[ch] = x;
+                self.dc_prev_y[ch] = y;
+                out[ch] = y;
+            } else {
+                self.dc_prev_x[ch] = 0.0;
+                self.dc_prev_y[ch] = 0.0;
+                out[ch] = 0.0;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn push_canonical_raw_sample(
+        &mut self,
+        raw_lr: [f32; 2],
+        mut canonical_out: Option<&mut Vec<[f32; 2]>>,
+    ) {
+        let rl = if raw_lr[0].is_finite() { raw_lr[0] } else { 0.0 };
+        let rr = if raw_lr[1].is_finite() { raw_lr[1] } else { 0.0 };
+
+        // Stage E: Pre-AGC ITU-R BS.1770 K-weighted momentary loudness & stereo balance
+        let k_stage1 = self.k_shelf.process_stereo([rl, rr]);
+        let k_out = self.k_hp.process_stereo(k_stage1);
+        let p_k = (k_out[0] as f64) * (k_out[0] as f64) + (k_out[1] as f64) * (k_out[1] as f64);
+        self.lufs_power_ema += (p_k - self.lufs_power_ema) * Self::ALPHA_LUFS_400MS;
+        self.bal_l2_ema += (rl * rl - self.bal_l2_ema) * Self::ALPHA_BAL_80MS;
+        self.bal_r2_ema += (rr * rr - self.bal_r2_ema) * Self::ALPHA_BAL_80MS;
+
+        // Stage C: Hysteresis silence gate + dual-time-constant RMS AGC + soft-knee peak protection
+        let norm_lr = self.agc.process_sample([rl, rr]);
+        self.ring[self.write_pos] = norm_lr;
+        self.write_pos = (self.write_pos + 1) & CANONICAL_RING_MASK;
+
+        // Stage D: Continuous 48 kHz 5-band crossover state on AGC-normalized canonical stream
+        for c in 0..4 {
+            let a = self.xover_a[c];
+            self.xover_lp[c][0] += a * (norm_lr[0] - self.xover_lp[c][0]);
+            self.xover_lp[c][1] += a * (norm_lr[1] - self.xover_lp[c][1]);
+        }
+        let bands: [[f32; 2]; 5] = [
+            self.xover_lp[0],
+            [
+                self.xover_lp[1][0] - self.xover_lp[0][0],
+                self.xover_lp[1][1] - self.xover_lp[0][1],
+            ],
+            [
+                self.xover_lp[2][0] - self.xover_lp[1][0],
+                self.xover_lp[2][1] - self.xover_lp[1][1],
+            ],
+            [
+                self.xover_lp[3][0] - self.xover_lp[2][0],
+                self.xover_lp[3][1] - self.xover_lp[2][1],
+            ],
+            [
+                norm_lr[0] - self.xover_lp[3][0],
+                norm_lr[1] - self.xover_lp[3][1],
+            ],
+        ];
+        self.xover_ring[self.xover_write] = bands;
+        self.xover_write = (self.xover_write + 1) & SOUNDSTAGE_XOVER_RING_MASK;
+
+        if let Some(ref mut out) = canonical_out {
+            out.push(norm_lr);
+        }
+    }
+
+    /// Ingests a raw stereo PCM batch at arbitrary `input_sr`, runs Stages A..E into the
+    /// canonical `48 kHz` ring, and optionally appends the emitted canonical AGC-normalized
+    /// samples to `canonical_out` (for downstream `TempoTracker`).
+    pub fn push_batch(
+        &mut self,
+        input_sr: u32,
+        pcm_lr: &[[f32; 2]],
+        mut canonical_out: Option<&mut Vec<[f32; 2]>>,
+    ) -> usize {
+        if let Some(ref mut out) = canonical_out {
+            out.clear();
+        }
+        if pcm_lr.is_empty() {
+            return 0;
+        }
+        let sr = input_sr.max(8_000);
+        if sr != self.input_sr {
+            self.configure_input_sr(sr);
+        }
+
+        let mut produced = 0usize;
+        if sr == CANONICAL_VIZ_SR {
+            // Fast 1:1 zero-resampling passthrough
+            for &raw in pcm_lr {
+                let dc_free = self.process_dc_blocker(raw);
+                self.push_canonical_raw_sample(dc_free, canonical_out.as_deref_mut());
+                produced += 1;
+            }
+        } else {
+            let need_aa = sr > CANONICAL_VIZ_SR;
+            let step = self.resamp_step;
+            for &raw in pcm_lr {
+                let dc_free = self.process_dc_blocker(raw);
+                let filtered = if need_aa {
+                    self.aa_filter.process_stereo(dc_free)
+                } else {
+                    dc_free
+                };
+                if !self.resamp_has_prev {
+                    self.resamp_prev = filtered;
+                    self.resamp_has_prev = true;
+                    self.resamp_phase = 0.0;
+                    continue;
+                }
+                while self.resamp_phase < 1.0 {
+                    let t = self.resamp_phase as f32;
+                    let interp = [
+                        self.resamp_prev[0] + (filtered[0] - self.resamp_prev[0]) * t,
+                        self.resamp_prev[1] + (filtered[1] - self.resamp_prev[1]) * t,
+                    ];
+                    self.push_canonical_raw_sample(interp, canonical_out.as_deref_mut());
+                    produced += 1;
+                    self.resamp_phase += step;
+                }
+                self.resamp_phase -= 1.0;
+                self.resamp_prev = filtered;
+            }
+        }
+
+        self.audio_seq = self.audio_seq.wrapping_add(1).max(1);
+        produced
+    }
+
+    /// Feeds canonical `48 kHz` digital silence (used during WASAPI packet starvation so the
+    /// silence gate and crossover state decay smoothly without false waveform freezes).
+    pub fn push_silence_samples(&mut self, count_48k: usize) {
+        if count_48k == 0 {
+            return;
+        }
+        let was_active = self.agc.gate_open;
+        for _ in 0..count_48k {
+            self.push_canonical_raw_sample([0.0, 0.0], None);
+        }
+        if was_active || self.agc.gate_open {
+            self.audio_seq = self.audio_seq.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    pub fn active_signal(&self) -> bool {
+        self.agc.gate_open
+    }
+
+    #[inline]
+    pub fn audio_seq(&self) -> u64 {
+        self.audio_seq
+    }
+
+    #[inline]
+    pub fn agc_gain(&self) -> f32 {
+        self.agc.gain
+    }
+
+    #[inline]
+    pub fn lufs_momentary(&self) -> f32 {
+        if !self.agc.gate_open || !self.lufs_power_ema.is_finite() || self.lufs_power_ema <= 1e-10 {
+            return -70.0;
+        }
+        (-0.691 + 10.0 * self.lufs_power_ema.log10()).clamp(-70.0, 0.0) as f32
+    }
+
+    #[inline]
+    pub fn stereo_balance(&self) -> f32 {
+        if !self.agc.gate_open {
+            return 0.0;
+        }
+        let rms_l = self.bal_l2_ema.max(0.0).sqrt();
+        let rms_r = self.bal_r2_ema.max(0.0).sqrt();
+        ((rms_r - rms_l) / (rms_r + rms_l + 1e-6)).clamp(-1.0, 1.0)
+    }
+
+    /// Copies the latest `dst.len()` canonical 48 kHz AGC-normalized stereo samples in chronological order.
+    pub fn copy_latest_stereo(&self, dst: &mut [[f32; 2]]) {
+        let count = dst.len().min(CANONICAL_RING_LEN);
+        if count == 0 {
+            return;
+        }
+        let start = (self.write_pos + CANONICAL_RING_LEN - count) & CANONICAL_RING_MASK;
+        for (i, slot) in dst.iter_mut().take(count).enumerate() {
+            *slot = self.ring[(start + i) & CANONICAL_RING_MASK];
+        }
+    }
+
+    /// Extracts a Schmitt-triggered 192-point stereo oscilloscope trace (fixed 20.0 ms @ 48 kHz).
+    pub fn extract_triggered_scope_192(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut window = [[0.0f32; 2]; SCOPE_TOTAL_SAMPLES];
+        self.copy_latest_stereo(&mut window);
+        extract_triggered_scope_192(&window)
+    }
+
+    /// Extracts the latest 256 contiguous canonical 48 kHz stereo pairs for Soundstage / Lissajous.
+    pub fn extract_soundstage_lr_256(&self) -> Vec<[f32; 2]> {
+        let mut out = vec![[0.0f32; 2]; 256];
+        self.copy_latest_stereo(&mut out);
+        for lr in &mut out {
+            lr[0] = lr[0].clamp(-1.0, 1.0);
+            lr[1] = lr[1].clamp(-1.0, 1.0);
+        }
+        out
+    }
+
+    /// Extracts 5-band frequency-split stereo soundstage points `[l, r, band_idx]` from the
+    /// continuous `48 kHz` crossover ring (zero warmup transient, exact 48 kHz cutoffs).
+    pub fn extract_soundstage_5band_pts(&self) -> Vec<[f32; 3]> {
+        let mut out = Vec::with_capacity((SOUNDSTAGE_XOVER_RING_LEN / 4) * 5);
+        for step in (0..SOUNDSTAGE_XOVER_RING_LEN).step_by(4) {
+            let idx = (self.xover_write + step) & SOUNDSTAGE_XOVER_RING_MASK;
+            let bands = self.xover_ring[idx];
+            for (b, &[bl, br]) in bands.iter().enumerate() {
+                let g = Self::BAND_TILT[b];
+                let sl = (bl * g).clamp(-1.5, 1.5);
+                let sr = (br * g).clamp(-1.5, 1.5);
+                if sl.abs() + sr.abs() > 1.5e-4 {
+                    out.push([sl, sr, b as f32]);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Shared high-speed ring buffer written by WASAPI loopback or synthetic generator and sampled by UI
 const RING_LEN: usize = 16_384;
 const RING_MASK: usize = RING_LEN - 1;
 
 struct SharedRingState {
+    /// Raw device-rate stereo PCM ring (strictly for `ForensicAccumulator` cutoff/bit-grid analysis)
     stereo: Vec<[f32; 2]>,
     write_pos: usize,
+    /// Canonical `48 kHz` DC-free AGC-normalized visualization DSP pipeline
+    canonical: CanonicalVizStream,
     active_signal: bool,
     device_id: String,
     device_name: String,
@@ -1401,6 +2074,7 @@ impl Default for SharedRingState {
         Self {
             stereo: vec![[0.0, 0.0]; RING_LEN],
             write_pos: 0,
+            canonical: CanonicalVizStream::new(),
             active_signal: false,
             device_id: String::new(),
             device_name: "默认输出设备".to_string(),
@@ -2262,17 +2936,76 @@ static SHARED_TEMPO: Lazy<RwLock<SharedTempoSnapshot>> = Lazy::new(|| {
     })
 });
 
-/// Shared 2048-pt / 512-pt FFT spectrum analyzer owned by the WASAPI loopback thread (runs at
-/// fixed ~60 Hz in FullVisualizer / ~30 Hz in MiniBars5 so the UI thread runs ZERO 2048-pt FFTs at 144 Hz!).
+/// Precomputed 48 kHz canonical stereo + mono spectrum bands (0.0..1.0).
+#[derive(Clone, Copy, Debug)]
+pub struct CanonicalSpectrumBands {
+    pub raw_32: [f32; 32],
+    pub raw_64: [f32; 64],
+    pub raw_l_64: [f32; 64],
+    pub raw_r_64: [f32; 64],
+    pub raw_120: [f32; 120],
+}
+
+impl Default for CanonicalSpectrumBands {
+    fn default() -> Self {
+        Self {
+            raw_32: [0.0; 32],
+            raw_64: [0.0; 64],
+            raw_l_64: [0.0; 64],
+            raw_r_64: [0.0; 64],
+            raw_120: [0.0; 120],
+        }
+    }
+}
+
+#[inline]
+fn integrate_band_rms(power: &[f32], k_lo: f32, k_hi: f32) -> f32 {
+    let n = power.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let max_k = (n - 1) as f32;
+    let a = k_lo.clamp(1.0, (max_k - 0.1).max(1.0));
+    let b = k_hi.clamp(a + 0.1, max_k);
+    let span = (b - a).max(1e-4);
+    let start_seg = (a.floor() as usize).min(n - 2);
+    let end_seg = (b.floor() as usize).min(n - 2);
+    let mut area = 0.0f32;
+    for seg in start_seg..=end_seg {
+        let seg_lo = (seg as f32).max(a);
+        let seg_hi = ((seg + 1) as f32).min(b);
+        if seg_hi <= seg_lo {
+            continue;
+        }
+        let t0 = seg_lo - (seg as f32);
+        let t1 = seg_hi - (seg as f32);
+        let p0 = power[seg] + (power[seg + 1] - power[seg]) * t0;
+        let p1 = power[seg] + (power[seg + 1] - power[seg]) * t1;
+        area += 0.5 * (p0 + p1) * (seg_hi - seg_lo);
+    }
+    (area / span).max(0.0).sqrt()
+}
+
+#[inline]
+fn band_amp_to_unit(amp: f32, tilt: f32) -> f32 {
+    let db = 20.0 * (amp * tilt).max(1e-5).log10();
+    ((db + 52.0) / 46.0).clamp(0.0, 1.0)
+}
+
+/// Shared 4096-pt / 2048-pt canonical `48 kHz` stereo + mono FFT spectrum analyzer owned by the
+/// DSP thread (~60 Hz in FullVisualizer / ~30 Hz in MiniBars5) with fractional-bin Hz integration.
 pub struct SharedSpectrumAnalyzer {
+    hann_4096: Vec<f32>,
     hann_2048: Vec<f32>,
     hann_512: [f32; 512],
     fft_re: Vec<f32>,
     fft_im: Vec<f32>,
-    fft_mag: Vec<f32>,
-    bands_sr: u32,
-    bands_64: [(usize, usize); 64],
-    bands_120: [(usize, usize); 120],
+    power_l: Vec<f32>,
+    power_r: Vec<f32>,
+    power_mono: Vec<f32>,
+    band_hz_32: [(f32, f32); 32],
+    band_hz_64: [(f32, f32); 64],
+    band_hz_120: [(f32, f32); 120],
 }
 
 impl Default for SharedSpectrumAnalyzer {
@@ -2283,148 +3016,235 @@ impl Default for SharedSpectrumAnalyzer {
 
 impl SharedSpectrumAnalyzer {
     pub fn new() -> Self {
-        let n = 2048;
-        let mut win = vec![0.0f32; n];
-        for i in 0..n {
-            win[i] = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((n - 1) as f32)).cos());
-        }
+        let build_hann = |n: usize| -> Vec<f32> {
+            let denom = (n - 1) as f32;
+            (0..n)
+                .map(|i| 0.5 * (1.0 - (2.0 * PI * (i as f32) / denom).cos()))
+                .collect()
+        };
         let mut win512 = [0.0f32; 512];
         for (i, w) in win512.iter_mut().enumerate() {
             *w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / 511.0).cos());
         }
-        Self {
-            hann_2048: win,
-            hann_512: win512,
-            fft_re: vec![0.0; n],
-            fft_im: vec![0.0; n],
-            fft_mag: vec![0.0; n / 2],
-            bands_sr: 0,
-            bands_64: [(1, 2); 64],
-            bands_120: [(1, 2); 120],
-        }
-    }
 
-    fn ensure_band_tables(&mut self, sr: u32) {
-        if self.bands_sr == sr {
-            return;
+        let mut band_hz_32 = [(20.0f32, 40.0f32); 32];
+        for i in 0..32 {
+            let f_lo = if i == 0 {
+                SPECTRUM_FREQS[0] * 0.88
+            } else {
+                (SPECTRUM_FREQS[i - 1] * SPECTRUM_FREQS[i]).sqrt()
+            };
+            let f_hi = if i + 1 == 32 {
+                SPECTRUM_FREQS[31] * 1.12
+            } else {
+                (SPECTRUM_FREQS[i] * SPECTRUM_FREQS[i + 1]).sqrt()
+            };
+            band_hz_32[i] = (f_lo, f_hi);
         }
-        self.bands_sr = sr;
-        let bin_hz = (sr.max(8_000) as f32) / 2048.0;
+
+        let mut band_hz_64 = [(28.0f32, 32.0f32); 64];
         for i in 0..64 {
             let u0 = (i as f32) / 64.0;
             let u1 = ((i + 1) as f32) / 64.0;
-            let f0 = 28.0 * (20_000.0f32 / 28.0).powf(u0);
-            let f1 = 28.0 * (20_000.0f32 / 28.0).powf(u1);
-            let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, 1022);
-            let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, 1023);
-            self.bands_64[i] = (b0, b1);
+            let f0 = 28.0 * (18_500.0f32 / 28.0).powf(u0);
+            let f1 = 28.0 * (18_500.0f32 / 28.0).powf(u1);
+            band_hz_64[i] = (f0, f1);
         }
+
+        let mut band_hz_120 = [(32.0f32, 34.0f32); 120];
         for i in 0..120 {
             let u0 = (i as f32) / 120.0;
             let u1 = ((i + 1) as f32) / 120.0;
             let f0 = 32.0 * (18_500.0f32 / 32.0).powf(u0);
             let f1 = 32.0 * (18_500.0f32 / 32.0).powf(u1);
-            let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, 1022);
-            let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, 1023);
-            self.bands_120[i] = (b0, b1);
+            band_hz_120[i] = (f0, f1);
+        }
+
+        Self {
+            hann_4096: build_hann(4096),
+            hann_2048: build_hann(2048),
+            hann_512: win512,
+            fft_re: vec![0.0; 4096],
+            fft_im: vec![0.0; 4096],
+            power_l: vec![0.0; 2048],
+            power_r: vec![0.0; 2048],
+            power_mono: vec![0.0; 2048],
+            band_hz_32,
+            band_hz_64,
+            band_hz_120,
         }
     }
 
-    pub fn compute_raw_bands(
-        &mut self,
-        mono_2048: &[f32],
-        sr: u32,
-    ) -> ([f32; 32], [f32; 64], [f32; 120]) {
-        let mut raw_32 = [0.0f32; 32];
-        let mut raw_64 = [0.0f32; 64];
-        let mut raw_120 = [0.0f32; 120];
-        if mono_2048.len() < 2048 {
-            return (raw_32, raw_64, raw_120);
-        }
-        self.ensure_band_tables(sr);
-        for i in 0..2048 {
-            self.fft_re[i] = mono_2048[i] * self.hann_2048[i];
-            self.fft_im[i] = 0.0;
-        }
-        fft_radix2_in_place(&mut self.fft_re, &mut self.fft_im);
-
-        let sr_f = sr.max(8_000) as f32;
-        let nyq = sr_f * 0.5;
-        let bin_hz = sr_f / 2048.0;
-        let norm = 2.0 / 1024.0;
-        self.fft_mag[0] = 0.0;
-        for k in 1..1024 {
-            self.fft_mag[k] =
-                (self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k]).sqrt() * norm;
-        }
-
-        let peak_in_bins = |mag: &[f32], b0: usize, b1: usize, tilt: f32| -> f32 {
-            let mut pk = 0.0f32;
-            for &m in &mag[b0..b1] {
-                if m > pk {
-                    pk = m;
-                }
-            }
-            let db = 20.0 * ((pk * tilt).max(1e-5)).log10();
-            ((db + 58.0) / 52.0).clamp(0.0, 1.0)
+    fn run_channel_power_fft(&mut self, n: usize, dst_is_r: bool) {
+        fft_radix2_in_place(&mut self.fft_re[..n], &mut self.fft_im[..n]);
+        let half = n / 2;
+        let norm = 4.0 / (n as f32);
+        let norm_sq = norm * norm;
+        let dst = if dst_is_r {
+            &mut self.power_r[..half]
+        } else {
+            &mut self.power_l[..half]
         };
-
-        for i in 0..32 {
-            let fc = SPECTRUM_FREQS[i];
-            if fc < nyq * 0.98 {
-                let b0 = (((fc * 0.86) / bin_hz).floor() as usize).clamp(1, 1022);
-                let b1 = (((fc * 1.16) / bin_hz).ceil() as usize).clamp(b0 + 1, 1023);
-                raw_32[i] = peak_in_bins(&self.fft_mag, b0, b1, 1.0 + (i as f32) * 0.055);
-            }
+        dst[0] = 0.0;
+        for k in 1..half {
+            let re = self.fft_re[k];
+            let im = self.fft_im[k];
+            dst[k] = (re * re + im * im) * norm_sq;
         }
-        for i in 0..64 {
-            let (b0, b1) = self.bands_64[i];
-            if (b0 as f32) * bin_hz < nyq * 0.98 {
-                raw_64[i] = peak_in_bins(&self.fft_mag, b0, b1, 1.0 + (i as f32) * 0.032);
-            }
-        }
-        for i in 0..120 {
-            let (b0, b1) = self.bands_120[i];
-            raw_120[i] = peak_in_bins(&self.fft_mag, b0, b1, 1.0 + (i as f32) * 0.022);
-        }
-        (raw_32, raw_64, raw_120)
     }
 
-    pub fn compute_raw_32_fast(&mut self, mono_512: &[f32], sr: u32) -> [f32; 32] {
+    fn integrate_32(&self, power: &[f32], bin_hz: f32, nyq: f32) -> [f32; 32] {
         let mut out = [0.0f32; 32];
-        if mono_512.len() < 512 {
-            return out;
-        }
-        let mut re = [0.0f32; 512];
-        let mut im = [0.0f32; 512];
-        for i in 0..512 {
-            re[i] = mono_512[i] * self.hann_512[i];
-        }
-        fft_radix2_in_place(&mut re, &mut im);
-        let sr_f = sr.max(8_000) as f32;
-        let nyq = sr_f * 0.5;
-        let bin_hz = sr_f / 512.0;
-        let norm = 2.0 / 256.0;
-        let mut mag = [0.0f32; 256];
-        for k in 1..256 {
-            mag[k] = (re[k] * re[k] + im[k] * im[k]).sqrt() * norm;
-        }
-        for i in 0..32 {
-            let fc = SPECTRUM_FREQS[i];
-            if fc < nyq * 0.98 {
-                let b0 = (((fc * 0.86) / bin_hz).floor() as usize).clamp(1, 254);
-                let b1 = (((fc * 1.16) / bin_hz).ceil() as usize).clamp(b0 + 1, 255);
-                let mut pk = 0.0f32;
-                for &m in &mag[b0..b1] {
-                    if m > pk {
-                        pk = m;
-                    }
-                }
-                let db = 20.0 * ((pk * (1.0 + (i as f32) * 0.055)).max(1e-5)).log10();
-                out[i] = ((db + 58.0) / 52.0).clamp(0.0, 1.0);
+        for (i, &(f_lo, f_hi)) in self.band_hz_32.iter().enumerate() {
+            if f_lo < nyq * 0.98 {
+                let k_lo = (f_lo / bin_hz).max(1.0);
+                let k_hi = (f_hi.min(nyq * 0.99) / bin_hz).max(k_lo + 0.1);
+                let amp = integrate_band_rms(power, k_lo, k_hi);
+                out[i] = band_amp_to_unit(amp, 1.0 + (i as f32) * 0.055);
             }
         }
         out
+    }
+
+    fn integrate_64(&self, power: &[f32], bin_hz: f32, nyq: f32) -> [f32; 64] {
+        let mut out = [0.0f32; 64];
+        for (i, &(f_lo, f_hi)) in self.band_hz_64.iter().enumerate() {
+            if f_lo < nyq * 0.98 {
+                let k_lo = (f_lo / bin_hz).max(1.0);
+                let k_hi = (f_hi.min(nyq * 0.99) / bin_hz).max(k_lo + 0.1);
+                let amp = integrate_band_rms(power, k_lo, k_hi);
+                out[i] = band_amp_to_unit(amp, 1.0 + (i as f32) * 0.032);
+            }
+        }
+        out
+    }
+
+    fn integrate_120(&self, power: &[f32], bin_hz: f32, nyq: f32) -> [f32; 120] {
+        let mut out = [0.0f32; 120];
+        for (i, &(f_lo, f_hi)) in self.band_hz_120.iter().enumerate() {
+            if f_lo < nyq * 0.98 {
+                let k_lo = (f_lo / bin_hz).max(1.0);
+                let k_hi = (f_hi.min(nyq * 0.99) / bin_hz).max(k_lo + 0.1);
+                let amp = integrate_band_rms(power, k_lo, k_hi);
+                out[i] = band_amp_to_unit(amp, 1.0 + (i as f32) * 0.020);
+            }
+        }
+        out
+    }
+
+    /// Computes 4096-pt Hann L & R FFTs on the canonical `48 kHz` AGC-normalized stereo stream
+    /// (`bin_hz = 11.71875 Hz/bin`) using power-averaged mono `0.5 * (|L|^2 + |R|^2)` and
+    /// fractional-bin Hz-calibrated energy integration.
+    pub fn compute_canonical_stereo_4096(
+        &mut self,
+        stereo_4096: &[[f32; 2]],
+    ) -> CanonicalSpectrumBands {
+        if stereo_4096.len() < 4096 {
+            return CanonicalSpectrumBands::default();
+        }
+        // Left channel 4096-pt FFT
+        for i in 0..4096 {
+            self.fft_re[i] = stereo_4096[i][0] * self.hann_4096[i];
+            self.fft_im[i] = 0.0;
+        }
+        self.run_channel_power_fft(4096, false);
+
+        // Right channel 4096-pt FFT
+        for i in 0..4096 {
+            self.fft_re[i] = stereo_4096[i][1] * self.hann_4096[i];
+            self.fft_im[i] = 0.0;
+        }
+        self.run_channel_power_fft(4096, true);
+
+        // True power-averaged mono spectrum (immune to hard-panned stereo phase cancellation)
+        self.power_mono[0] = 0.0;
+        for k in 1..2048 {
+            self.power_mono[k] = 0.5 * (self.power_l[k] + self.power_r[k]);
+        }
+
+        let nyq = (CANONICAL_VIZ_SR as f32) * 0.5;
+        let bin_hz = (CANONICAL_VIZ_SR as f32) / 4096.0;
+        CanonicalSpectrumBands {
+            raw_32: self.integrate_32(&self.power_mono[..2048], bin_hz, nyq),
+            raw_64: self.integrate_64(&self.power_mono[..2048], bin_hz, nyq),
+            raw_l_64: self.integrate_64(&self.power_l[..2048], bin_hz, nyq),
+            raw_r_64: self.integrate_64(&self.power_r[..2048], bin_hz, nyq),
+            raw_120: self.integrate_120(&self.power_mono[..2048], bin_hz, nyq),
+        }
+    }
+
+    /// Lightweight 2048-pt canonical `48 kHz` stereo power-averaged 32-band analyzer for `MiniBars5` (~30 Hz).
+    pub fn compute_canonical_32_fast(&mut self, stereo_2048: &[[f32; 2]]) -> [f32; 32] {
+        if stereo_2048.len() < 2048 {
+            return [0.0; 32];
+        }
+        for i in 0..2048 {
+            self.fft_re[i] = stereo_2048[i][0] * self.hann_2048[i];
+            self.fft_im[i] = 0.0;
+        }
+        self.run_channel_power_fft(2048, false);
+        for i in 0..2048 {
+            self.fft_re[i] = stereo_2048[i][1] * self.hann_2048[i];
+            self.fft_im[i] = 0.0;
+        }
+        self.run_channel_power_fft(2048, true);
+        self.power_mono[0] = 0.0;
+        for k in 1..1024 {
+            self.power_mono[k] = 0.5 * (self.power_l[k] + self.power_r[k]);
+        }
+        let nyq = (CANONICAL_VIZ_SR as f32) * 0.5;
+        let bin_hz = (CANONICAL_VIZ_SR as f32) / 2048.0;
+        self.integrate_32(&self.power_mono[..1024], bin_hz, nyq)
+    }
+
+    /// Backward-compatible mono spectrum band computation (uses 4096-pt if `mono.len() >= 4096`, else 2048-pt).
+    pub fn compute_raw_bands(
+        &mut self,
+        mono: &[f32],
+        sr: u32,
+    ) -> ([f32; 32], [f32; 64], [f32; 120]) {
+        let (n, win): (usize, &[f32]) = if mono.len() >= 4096 {
+            (4096, &self.hann_4096)
+        } else if mono.len() >= 2048 {
+            (2048, &self.hann_2048)
+        } else {
+            return ([0.0; 32], [0.0; 64], [0.0; 120]);
+        };
+        for i in 0..n {
+            self.fft_re[i] = mono[i] * win[i];
+            self.fft_im[i] = 0.0;
+        }
+        self.run_channel_power_fft(n, false);
+        let half = n / 2;
+        let sr_f = sr.max(8_000) as f32;
+        let nyq = sr_f * 0.5;
+        let bin_hz = sr_f / (n as f32);
+        (
+            self.integrate_32(&self.power_l[..half], bin_hz, nyq),
+            self.integrate_64(&self.power_l[..half], bin_hz, nyq),
+            self.integrate_120(&self.power_l[..half], bin_hz, nyq),
+        )
+    }
+
+    /// Backward-compatible fast 32-band mono spectrum computation (2048-pt if available, else 512-pt).
+    pub fn compute_raw_32_fast(&mut self, mono: &[f32], sr: u32) -> [f32; 32] {
+        let (n, win): (usize, &[f32]) = if mono.len() >= 2048 {
+            (2048, &self.hann_2048)
+        } else if mono.len() >= 512 {
+            (512, &self.hann_512)
+        } else {
+            return [0.0; 32];
+        };
+        for i in 0..n {
+            self.fft_re[i] = mono[i] * win[i];
+            self.fft_im[i] = 0.0;
+        }
+        self.run_channel_power_fft(n, false);
+        let half = n / 2;
+        let sr_f = sr.max(8_000) as f32;
+        let nyq = sr_f * 0.5;
+        let bin_hz = sr_f / (n as f32);
+        self.integrate_32(&self.power_l[..half], bin_hz, nyq)
     }
 }
 
@@ -2433,6 +3253,8 @@ struct SharedSpectrumState {
     seq: u64,
     raw_32: [f32; 32],
     raw_64: [f32; 64],
+    raw_l_64: [f32; 64],
+    raw_r_64: [f32; 64],
     raw_120: [f32; 120],
 }
 
@@ -2442,6 +3264,8 @@ impl Default for SharedSpectrumState {
             seq: 0,
             raw_32: [0.0; 32],
             raw_64: [0.0; 64],
+            raw_l_64: [0.0; 64],
+            raw_r_64: [0.0; 64],
             raw_120: [0.0; 120],
         }
     }
@@ -2449,36 +3273,65 @@ impl Default for SharedSpectrumState {
 
 struct RenderTimeSmoother {
     fallback_analyzer: SharedSpectrumAnalyzer,
-    mono_2048: Vec<f32>,
+    stereo_4096: Vec<[f32; 2]>,
     spec_32: [f32; 32],
     peaks_32: [f32; 32],
     spec_64: [f32; 64],
     peaks_64: [f32; 64],
+    spec_l_64: [f32; 64],
+    peaks_l_64: [f32; 64],
+    spec_r_64: [f32; 64],
+    peaks_r_64: [f32; 64],
     radial_120: [f32; 120],
     beat_pulse: f32,
     last_seen_beat_seq: u64,
     estimated_bpm: f32,
     beat_phase: f32,
-    last_soundstage_wp: usize,
+    last_soundstage_seq: u64,
     cached_soundstage_pts: Vec<[f32; 3]>,
     frozen_snapshot: Option<LiveVisualizerSnapshot>,
+}
+
+impl RenderTimeSmoother {
+    fn reset_visuals(&mut self) {
+        self.spec_32 = [0.0; 32];
+        self.peaks_32 = [0.0; 32];
+        self.spec_64 = [0.0; 64];
+        self.peaks_64 = [0.0; 64];
+        self.spec_l_64 = [0.0; 64];
+        self.peaks_l_64 = [0.0; 64];
+        self.spec_r_64 = [0.0; 64];
+        self.peaks_r_64 = [0.0; 64];
+        self.radial_120 = [0.0; 120];
+        self.beat_pulse = 0.0;
+        self.last_seen_beat_seq = 0;
+        self.estimated_bpm = 120.0;
+        self.beat_phase = 0.0;
+        self.last_soundstage_seq = 0;
+        self.cached_soundstage_pts.clear();
+        self.frozen_snapshot = None;
+    }
 }
 
 impl Default for RenderTimeSmoother {
     fn default() -> Self {
         Self {
             fallback_analyzer: SharedSpectrumAnalyzer::new(),
-            mono_2048: vec![0.0; 2048],
+            stereo_4096: vec![[0.0, 0.0]; 4096],
             spec_32: [0.0; 32],
             peaks_32: [0.0; 32],
             spec_64: [0.0; 64],
             peaks_64: [0.0; 64],
+            spec_l_64: [0.0; 64],
+            peaks_l_64: [0.0; 64],
+            spec_r_64: [0.0; 64],
+            peaks_r_64: [0.0; 64],
             radial_120: [0.0; 120],
             beat_pulse: 0.0,
             last_seen_beat_seq: 0,
             estimated_bpm: 120.0,
             beat_phase: 0.0,
-            last_soundstage_wp: usize::MAX,
+            last_soundstage_seq: 0,
             cached_soundstage_pts: Vec::new(),
             frozen_snapshot: None,
         }
@@ -2538,6 +3391,30 @@ static TEMPO_RESET: AtomicBool = AtomicBool::new(false);
 static INSPECTOR_PAUSED: AtomicBool = AtomicBool::new(false);
 static AUTO_RESET_SILENCE: AtomicBool = AtomicBool::new(true);
 static FORCE_REBIND_CAPTURE: AtomicBool = AtomicBool::new(false);
+static SYNTHETIC_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables synthetic audio mode. When active, the WASAPI loopback worker pauses
+/// writing to shared visualization/forensic buffers so standalone studio generators or tests
+/// can drive `push_synthetic_audio_batch` without racing live hardware loopback.
+pub fn set_synthetic_mode_active(active: bool) {
+    let prev = SYNTHETIC_MODE_ACTIVE.swap(active, Ordering::AcqRel);
+    if prev != active {
+        if !active {
+            FORCE_REBIND_CAPTURE.store(true, Ordering::Release);
+        }
+        notify_worker_wake();
+    }
+}
+
+#[inline]
+pub fn is_synthetic_mode_active() -> bool {
+    SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire)
+}
+
+fn clear_forensic_summary() {
+    let mut fs = rw_write_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY");
+    *fs = SharedForensicSummary::default();
+}
 static CAPTURE_TARGET_OVERRIDE: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
 static PREFERRED_OUTPUT_DEVICE_ID: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
 static OUTPUT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -2700,6 +3577,7 @@ pub fn set_viz_target_override(device_id: Option<String>) {
 pub fn trigger_inspector_reset() {
     INSPECTOR_RESET.store(true, Ordering::Release);
     TEMPO_RESET.store(true, Ordering::Release);
+    clear_forensic_summary();
     notify_worker_wake();
 }
 
@@ -2821,18 +3699,13 @@ pub fn sample_rhythm_levels_fast(dt_sec: f32) -> (bool, f32, f32, f32, f32, [f32
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
     let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
 
-    let (active_signal, sr, shared_spec) = {
+    let (active_signal, shared_spec) = {
         let ring = rw_read_recover(&RING_STATE, "RING_STATE");
         let sp = *rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
         if ring.active_signal && sp.seq == 0 {
-            let wp = ring.write_pos;
-            let start = (wp + RING_LEN - 512) & RING_MASK;
-            for i in 0..512 {
-                let lr = ring.stereo[(start + i) & RING_MASK];
-                sm.mono_2048[i] = 0.5 * (lr[0] + lr[1]);
-            }
+            ring.canonical.copy_latest_stereo(&mut sm.stereo_4096[..2048]);
         }
-        (ring.active_signal, ring.sample_rate.max(8_000), sp)
+        (ring.active_signal, sp)
     };
 
     let attack = 1.0 - (-28.0 * dt).exp();
@@ -2844,10 +3717,10 @@ pub fn sample_rhythm_levels_fast(dt_sec: f32) -> (bool, f32, f32, f32, f32, [f32
         } else {
             let RenderTimeSmoother {
                 ref mut fallback_analyzer,
-                ref mono_2048,
+                ref stereo_4096,
                 ..
             } = *sm;
-            fallback_analyzer.compute_raw_32_fast(&mono_2048[..512], sr)
+            fallback_analyzer.compute_canonical_32_fast(&stereo_4096[..2048])
         };
         for i in 0..32 {
             let raw = raw32[i];
@@ -2883,9 +3756,9 @@ pub fn sample_live_visualizer_arc(dt_sec: f32) -> Arc<LiveVisualizerSnapshot> {
     Arc::new(sample_live_visualizer(dt_sec))
 }
 
-/// Samples the loopback-computed spectrum & ring buffer at render frame tick (60Hz .. VSync).
-/// The shared 2048-pt FFT runs at fixed ~60 Hz on the loopback worker thread (zero UI-thread FFT!),
-/// and `split_stereo_5band_soundstage` + forensic clones are strictly gated to `AudioInspector` mode.
+/// Samples the canonical 48 kHz AGC-normalized visualizer pipeline & ring buffer at render frame tick (60Hz .. VSync).
+/// The shared 4096-pt stereo+mono FFT runs at fixed ~60 Hz on the DSP thread (zero UI-thread FFT!),
+/// and Soundstage / forensic clones are strictly gated to `AudioInspector` mode.
 pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     ensure_loopback_worker();
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
@@ -2907,7 +3780,10 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
 
     let (
         active_signal,
-        wpos,
+        audio_seq,
+        agc_gain,
+        lufs_momentary,
+        stereo_balance,
         dev_id,
         dev_name,
         sr,
@@ -2922,53 +3798,46 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         wave_l,
         wave_r,
         stage_lr,
+        soundstage_band_pts,
     ) = {
         let ring = rw_read_recover(&RING_STATE, "RING_STATE");
-        let wpos = ring.write_pos;
-        if ring.active_signal && need_fallback_fft {
-            let start = (wpos + RING_LEN - 2048) & RING_MASK;
-            for i in 0..2048 {
-                let lr = ring.stereo[(start + i) & RING_MASK];
-                sm.mono_2048[i] = 0.5 * (lr[0] + lr[1]);
-            }
+        let active_signal = ring.active_signal;
+        let audio_seq = ring.canonical.audio_seq();
+        let agc_gain = ring.canonical.agc_gain();
+        let lufs_momentary = ring.canonical.lufs_momentary();
+        let stereo_balance = ring.canonical.stereo_balance();
+
+        if active_signal && need_fallback_fft {
+            ring.canonical.copy_latest_stereo(&mut sm.stereo_4096);
         }
 
-        let mut wl = vec![0.0f32; 192];
-        let mut wr = vec![0.0f32; 192];
-        let mut st_lr = if inspector_active {
-            vec![[0.0f32; 2]; 256]
+        let (wl, wr) = if active_signal {
+            ring.canonical.extract_triggered_scope_192()
         } else {
-            Vec::new()
+            (vec![0.0f32; 192], vec![0.0f32; 192])
         };
-        if ring.active_signal {
-            let w_start = (wpos + RING_LEN - 768) & RING_MASK;
-            for i in 0..192 {
-                let mut bl = 0.0f32;
-                let mut br = 0.0f32;
-                for k in 0..4 {
-                    let lr = ring.stereo[(w_start + i * 4 + k) & RING_MASK];
-                    if lr[0].abs() > bl.abs() {
-                        bl = lr[0];
-                    }
-                    if lr[1].abs() > br.abs() {
-                        br = lr[1];
-                    }
+
+        let (st_lr, band_pts) = if inspector_active {
+            if active_signal {
+                let lr = ring.canonical.extract_soundstage_lr_256();
+                if sm.last_soundstage_seq != audio_seq || sm.cached_soundstage_pts.is_empty() {
+                    sm.cached_soundstage_pts = ring.canonical.extract_soundstage_5band_pts();
+                    sm.last_soundstage_seq = audio_seq;
                 }
-                wl[i] = bl.clamp(-1.0, 1.0);
-                wr[i] = br.clamp(-1.0, 1.0);
+                (lr, sm.cached_soundstage_pts.clone())
+            } else {
+                (vec![[0.0f32; 2]; 256], Vec::new())
             }
-            if inspector_active {
-                let s_start = (wpos + RING_LEN - 512) & RING_MASK;
-                for i in 0..256 {
-                    let lr = ring.stereo[(s_start + i * 2) & RING_MASK];
-                    st_lr[i] = [lr[0].clamp(-1.0, 1.0), lr[1].clamp(-1.0, 1.0)];
-                }
-            }
-        }
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         (
-            ring.active_signal,
-            wpos,
+            active_signal,
+            audio_seq,
+            agc_gain,
+            lufs_momentary,
+            stereo_balance,
             ring.device_id.clone(),
             ring.device_name.clone(),
             ring.sample_rate.max(8_000),
@@ -2983,6 +3852,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
             wl,
             wr,
             st_lr,
+            band_pts,
         )
     };
 
@@ -2993,19 +3863,25 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     let mut beat_triggered = false;
 
     if active_signal {
-        let (raw_32, raw_64, raw_120) = if !need_fallback_fft {
-            (shared_spec.raw_32, shared_spec.raw_64, shared_spec.raw_120)
+        let bands = if !need_fallback_fft {
+            CanonicalSpectrumBands {
+                raw_32: shared_spec.raw_32,
+                raw_64: shared_spec.raw_64,
+                raw_l_64: shared_spec.raw_l_64,
+                raw_r_64: shared_spec.raw_r_64,
+                raw_120: shared_spec.raw_120,
+            }
         } else {
             let RenderTimeSmoother {
                 ref mut fallback_analyzer,
-                ref mono_2048,
+                ref stereo_4096,
                 ..
             } = *sm;
-            fallback_analyzer.compute_raw_bands(mono_2048, sr)
+            fallback_analyzer.compute_canonical_stereo_4096(stereo_4096)
         };
 
         for i in 0..32 {
-            let raw = raw_32[i];
+            let raw = bands.raw_32[i];
             let k = if raw > sm.spec_32[i] { attack } else { release };
             sm.spec_32[i] += (raw - sm.spec_32[i]) * k;
             if sm.spec_32[i] >= sm.peaks_32[i] {
@@ -3016,7 +3892,7 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         }
 
         for i in 0..64 {
-            let raw = raw_64[i];
+            let raw = bands.raw_64[i];
             let k = if raw > sm.spec_64[i] { attack } else { release };
             sm.spec_64[i] += (raw - sm.spec_64[i]) * k;
             if sm.spec_64[i] >= sm.peaks_64[i] {
@@ -3024,10 +3900,28 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
             } else {
                 sm.peaks_64[i] = (sm.peaks_64[i] - peak_fall * 0.82).max(0.0);
             }
+
+            let raw_l = bands.raw_l_64[i];
+            let kl = if raw_l > sm.spec_l_64[i] { attack } else { release };
+            sm.spec_l_64[i] += (raw_l - sm.spec_l_64[i]) * kl;
+            if sm.spec_l_64[i] >= sm.peaks_l_64[i] {
+                sm.peaks_l_64[i] = sm.spec_l_64[i];
+            } else {
+                sm.peaks_l_64[i] = (sm.peaks_l_64[i] - peak_fall * 0.82).max(0.0);
+            }
+
+            let raw_r = bands.raw_r_64[i];
+            let kr = if raw_r > sm.spec_r_64[i] { attack } else { release };
+            sm.spec_r_64[i] += (raw_r - sm.spec_r_64[i]) * kr;
+            if sm.spec_r_64[i] >= sm.peaks_r_64[i] {
+                sm.peaks_r_64[i] = sm.spec_r_64[i];
+            } else {
+                sm.peaks_r_64[i] = (sm.peaks_r_64[i] - peak_fall * 0.82).max(0.0);
+            }
         }
 
         for i in 0..120 {
-            let raw = raw_120[i];
+            let raw = bands.raw_120[i];
             let k = if raw > sm.radial_120[i] {
                 (attack * 1.15).min(1.0)
             } else {
@@ -3064,28 +3958,29 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         for v in &mut sm.peaks_64 {
             *v = (*v - peak_fall).max(0.0);
         }
+        for v in &mut sm.spec_l_64 {
+            *v *= decay;
+        }
+        for v in &mut sm.peaks_l_64 {
+            *v = (*v - peak_fall).max(0.0);
+        }
+        for v in &mut sm.spec_r_64 {
+            *v *= decay;
+        }
+        for v in &mut sm.peaks_r_64 {
+            *v = (*v - peak_fall).max(0.0);
+        }
         for v in &mut sm.radial_120 {
             *v *= decay;
         }
         sm.beat_pulse *= decay;
-        sm.last_soundstage_wp = usize::MAX;
+        sm.last_soundstage_seq = 0;
         sm.cached_soundstage_pts.clear();
     }
 
     let bass_energy = sm.spec_32[0..7].iter().sum::<f32>() / 7.0;
     let mid_energy = sm.spec_32[8..20].iter().sum::<f32>() / 12.0;
     let high_energy = sm.spec_32[20..32].iter().sum::<f32>() / 12.0;
-
-    // Gate 5-band stereo IIR decomposition strictly to AudioInspector AND deduplicate unchanged ring frames!
-    let soundstage_band_pts = if inspector_active && active_signal && !stage_lr.is_empty() {
-        if sm.last_soundstage_wp != wpos || sm.cached_soundstage_pts.is_empty() {
-            sm.cached_soundstage_pts = split_stereo_5band_soundstage(&stage_lr, sr);
-            sm.last_soundstage_wp = wpos;
-        }
-        sm.cached_soundstage_pts.clone()
-    } else {
-        Vec::new()
-    };
 
     let forensic = if inspector_active {
         rw_read_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY").clone()
@@ -3121,10 +4016,16 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         bit_depth: bd,
         channels: ch,
         nyquist_hz: (sr as f32) * 0.5,
+        audio_seq,
+        agc_gain,
         spectrum_32: sm.spec_32,
         peaks_32: sm.peaks_32,
         spectrum_64: sm.spec_64,
         peaks_64: sm.peaks_64,
+        spectrum_l_64: sm.spec_l_64,
+        spectrum_r_64: sm.spec_r_64,
+        peaks_l_64: sm.peaks_l_64,
+        peaks_r_64: sm.peaks_r_64,
         radial_120: sm.radial_120,
         wave_l,
         wave_r,
@@ -3152,6 +4053,8 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
         peak_db_l: pk_l,
         peak_db_r: pk_r,
         rms_db,
+        lufs_momentary,
+        stereo_balance,
         dynamic_range_db: dr_db,
         phase_correlation: corr,
         stereo_width_pct: width_pct,
@@ -4198,12 +5101,12 @@ mod win {
             let channels = parsed_fmt.channels.max(1);
             let valid_bits = parsed_fmt.valid_bits_per_sample;
 
-            // 25ms low-latency shared loopback buffer for >=60Hz..240Hz visual fluidity
+            // 50ms shared loopback buffer for glitch-free capture across high-SR USB DACs & load spikes
             let hr_init = init_fn(
                 audio_client,
                 0,
                 0x0002_0000,
-                250_000,
+                500_000,
                 0,
                 fmt_ptr,
                 null(),
@@ -4293,13 +5196,15 @@ mod win {
                 let _ = refresh_default_endpoint_spatial_ready_cache();
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
-                let mut tempo = TempoTracker::new(48_000);
+                let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
                 let mut spec_analyzer = SharedSpectrumAnalyzer::new();
-                let mut spec_buf_2048: Vec<f32> = vec![0.0; 2048];
+                let mut spec_buf_4096: Vec<[f32; 2]> = vec![[0.0, 0.0]; 4096];
+                let mut canonical_scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
                 let mut fft_win_buf: Vec<f32> = vec![0.0; accum.fft_len()];
                 let mut pcm_scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
 
                 let mut last_packet_at = Instant::now() - Duration::from_secs(10);
+                let mut last_raw_packet_at = Instant::now() - Duration::from_secs(10);
                 let mut was_silent_long = false;
                 let mut was_live_prev = false;
                 let mut last_dev_check = Instant::now();
@@ -4320,6 +5225,34 @@ mod win {
                         let _ = refresh_default_endpoint_spatial_ready_cache();
                     }
 
+                    // Pause WASAPI loopback cleanly while synthetic generator / studio mode owns the shared stream
+                    if SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                        if let Some(old) = cap.take() {
+                            old.close();
+                        }
+                        was_live_prev = false;
+                        let (_, cvar) = &*WAKE_COND;
+                        let mut g = lock_wake_cond();
+                        while SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire)
+                            && OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire) == last_spatial_epoch
+                        {
+                            let (next_g, _) = cvar
+                                .wait_timeout(g, Duration::from_millis(80))
+                                .unwrap_or_else(|e| {
+                                    if !WAKE_COND_POISON_LOGGED.swap(true, Ordering::AcqRel) {
+                                        crate::logger::error(
+                                            "audio_viz",
+                                            "WAKE_COND poisoned across synthetic wait_timeout in am-wasapi-viz; recovering",
+                                        );
+                                    }
+                                    e.into_inner()
+                                });
+                            g = next_g;
+                        }
+                        *g = false;
+                        continue;
+                    }
+
                     let mut awaiting_onset = AMP_AWAITING_ONSET.load(Ordering::Acquire);
                     let sub_mode = viz_sub_mode();
                     let viz_sub = sub_mode != VizSubMode::Off;
@@ -4330,21 +5263,26 @@ mod win {
                         if let Some(old) = cap.take() {
                             old.close();
                         }
-                        {
-                            let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
-                            rs.active_signal = false;
-                        }
-                        {
-                            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-                            sp.raw_32 = [0.0; 32];
-                            sp.raw_64 = [0.0; 64];
-                            sp.raw_120 = [0.0; 120];
+                        if !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                            {
+                                let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
+                                rs.active_signal = false;
+                            }
+                            {
+                                let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+                                sp.raw_32 = [0.0; 32];
+                                sp.raw_64 = [0.0; 64];
+                                sp.raw_l_64 = [0.0; 64];
+                                sp.raw_r_64 = [0.0; 64];
+                                sp.raw_120 = [0.0; 120];
+                            }
                         }
                         was_live_prev = false;
                         let (_, cvar) = &*WAKE_COND;
                         let mut g = lock_wake_cond();
                         while !is_viz_subscribed()
                             && !AMP_AWAITING_ONSET.load(Ordering::Acquire)
+                            && !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire)
                             && OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire) == last_spatial_epoch
                         {
                             let (next_g, _) = cvar
@@ -4431,8 +5369,30 @@ mod win {
                         cap = LoopbackCapture::open_target(ovr.as_deref());
                         if let Some(ref c) = cap {
                             accum = ForensicAccumulator::new(c.sample_rate);
-                            tempo.set_sample_rate(c.sample_rate);
+                            tempo.reset();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
+                            {
+                                let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
+                                rs.stereo.fill([0.0, 0.0]);
+                                rs.write_pos = 0;
+                                rs.canonical.reset();
+                                rs.active_signal = false;
+                                rs.device_id = c.dev_id.clone();
+                                rs.device_name = c.dev_name.clone();
+                                rs.sample_rate = c.sample_rate;
+                                rs.bit_depth = c.bit_depth;
+                                rs.channels = c.channels;
+                                rs.peak_db_l = -96.0;
+                                rs.peak_db_r = -96.0;
+                                rs.rms_db = -96.0;
+                                rs.dynamic_range_db = 0.0;
+                            }
+                            {
+                                let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+                                *sp = SharedSpectrumState::default();
+                            }
+                            clear_forensic_summary();
+                            was_live_prev = false;
                         } else {
                             std::thread::sleep(Duration::from_millis(450));
                             continue;
@@ -4442,6 +5402,7 @@ mod win {
                     if INSPECTOR_RESET.swap(false, Ordering::AcqRel) {
                         accum.reset();
                         tempo.reset();
+                        clear_forensic_summary();
                     }
                     if TEMPO_RESET.swap(false, Ordering::AcqRel) {
                         tempo.reset();
@@ -4529,7 +5490,7 @@ mod win {
                                     peak_r = peak_r.max(sr.abs());
                                     let mono = 0.5 * (sl + sr);
                                     let side = 0.5 * (sl - sr);
-                                    sum_sq += mono * mono;
+                                    sum_sq += 0.5 * (sl * sl + sr * sr);
                                     sum_l2 += sl * sl;
                                     sum_r2 += sr * sr;
                                     sum_lr += sl * sr;
@@ -4556,71 +5517,58 @@ mod win {
                         continue;
                     }
 
-                    let inspector_active =
-                        full_viz && INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire);
-                    let has_signal = total_frames > 0 && (peak_l > 1.2e-4 || peak_r > 1.2e-4);
-                    if has_signal {
-                        if was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
-                            accum.reset();
-                            tempo.reset();
-                        }
-                        was_silent_long = false;
-                        last_packet_at = Instant::now();
-                        // Run ForensicAccumulator ONLY in AudioInspector mode; TempoTracker in FullVisualizer
-                        if full_viz {
-                            if inspector_active {
-                                accum.observe_pcm_samples(&pcm_scratch);
-                            }
-                            tempo.observe_stereo_pcm(&pcm_scratch);
-                            {
-                                let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
-                                ts.bpm = tempo.locked_bpm;
-                                ts.beat_phase = tempo.beat_phase;
-                                ts.beat_seq = tempo.beat_seq;
-                            }
-                        }
-                    } else if last_packet_at.elapsed() >= Duration::from_millis(2200) {
-                        was_silent_long = true;
+                    if SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                        continue;
                     }
 
-                    let is_live = last_packet_at.elapsed() < Duration::from_millis(200);
+                    let inspector_active =
+                        full_viz && INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire);
+                    let mut is_live = false;
 
                     if let Some(ref c) = cap {
-                        // Commit new stereo samples into the shared high-speed ring buffer
+                        // Commit raw stereo samples (for forensic FFT) and run canonical 48 kHz AGC pipeline
                         let mut mono_tail_for_fft = false;
-                        let mut shared_fft_kind: u8 = 0; // 0=none, 1=mini512 (~30Hz), 2=full2048 (~60Hz)
+                        let mut shared_fft_kind: u8 = 0; // 0=none, 1=mini2048 (~30Hz), 2=full4096 (~60Hz)
+                        canonical_scratch.clear();
                         {
                             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
-                            rs.active_signal = is_live;
                             rs.device_id = c.dev_id.clone();
                             rs.device_name = c.dev_name.clone();
                             rs.sample_rate = c.sample_rate;
                             rs.bit_depth = c.bit_depth;
                             rs.channels = c.channels;
 
-                            for &lr in &pcm_scratch {
-                                let wp = rs.write_pos;
-                                rs.stereo[wp] = lr;
-                                rs.write_pos = (wp + 1) & RING_MASK;
+                            if !pcm_scratch.is_empty() {
+                                last_raw_packet_at = Instant::now();
+                                for &lr in &pcm_scratch {
+                                    let wp = rs.write_pos;
+                                    rs.stereo[wp] = lr;
+                                    rs.write_pos = (wp + 1) & RING_MASK;
+                                }
+                                rs.canonical.push_batch(
+                                    c.sample_rate,
+                                    &pcm_scratch,
+                                    Some(&mut canonical_scratch),
+                                );
+                            } else if rs.canonical.active_signal()
+                                && last_raw_packet_at.elapsed() >= Duration::from_millis(40)
+                            {
+                                let sil_len = if full_viz { 480 } else { 1584 };
+                                rs.canonical.push_silence_samples(sil_len);
                             }
+
+                            is_live = rs.canonical.active_signal();
+                            rs.active_signal = is_live;
 
                             if is_live {
                                 if full_viz && last_shared_fft.elapsed() >= Duration::from_millis(16)
                                 {
-                                    let start = (rs.write_pos + RING_LEN - 2048) & RING_MASK;
-                                    for i in 0..2048 {
-                                        let lr = rs.stereo[(start + i) & RING_MASK];
-                                        spec_buf_2048[i] = 0.5 * (lr[0] + lr[1]);
-                                    }
+                                    rs.canonical.copy_latest_stereo(&mut spec_buf_4096);
                                     shared_fft_kind = 2;
                                 } else if !full_viz
                                     && last_shared_fft.elapsed() >= Duration::from_millis(32)
                                 {
-                                    let start = (rs.write_pos + RING_LEN - 512) & RING_MASK;
-                                    for i in 0..512 {
-                                        let lr = rs.stereo[(start + i) & RING_MASK];
-                                        spec_buf_2048[i] = 0.5 * (lr[0] + lr[1]);
-                                    }
+                                    rs.canonical.copy_latest_stereo(&mut spec_buf_4096[..2048]);
                                     shared_fft_kind = 1;
                                 }
                             }
@@ -4673,20 +5621,51 @@ mod win {
                             }
                         }
 
-                        // Compute shared 2048-pt / 512-pt FFT on loopback DSP thread (~60 Hz / ~30 Hz)
+                        if is_live {
+                            if was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
+                                accum.reset();
+                                tempo.reset();
+                                clear_forensic_summary();
+                            }
+                            was_silent_long = false;
+                            last_packet_at = Instant::now();
+                            // Run ForensicAccumulator ONLY in AudioInspector mode; TempoTracker on canonical 48 kHz AGC stream
+                            if full_viz {
+                                if inspector_active && !pcm_scratch.is_empty() {
+                                    accum.observe_pcm_samples(&pcm_scratch);
+                                }
+                                if !canonical_scratch.is_empty() {
+                                    tempo.observe_stereo_pcm(&canonical_scratch);
+                                    let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+                                    ts.bpm = tempo.locked_bpm;
+                                    ts.beat_phase = tempo.beat_phase;
+                                    ts.beat_seq = tempo.beat_seq;
+                                }
+                            }
+                        } else if last_packet_at.elapsed() >= Duration::from_millis(2200) {
+                            if !was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
+                                accum.reset();
+                                tempo.reset();
+                                clear_forensic_summary();
+                            }
+                            was_silent_long = true;
+                        }
+
+                        // Compute shared 4096-pt stereo+mono / 2048-pt canonical FFT on loopback DSP thread (~60 Hz / ~30 Hz)
                         if shared_fft_kind == 2 {
                             last_shared_fft = Instant::now();
-                            let (r32, r64, r120) =
-                                spec_analyzer.compute_raw_bands(&spec_buf_2048, c.sample_rate);
+                            let bands = spec_analyzer.compute_canonical_stereo_4096(&spec_buf_4096);
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.seq = sp.seq.wrapping_add(1).max(1);
-                            sp.raw_32 = r32;
-                            sp.raw_64 = r64;
-                            sp.raw_120 = r120;
+                            sp.raw_32 = bands.raw_32;
+                            sp.raw_64 = bands.raw_64;
+                            sp.raw_l_64 = bands.raw_l_64;
+                            sp.raw_r_64 = bands.raw_r_64;
+                            sp.raw_120 = bands.raw_120;
                         } else if shared_fft_kind == 1 {
                             last_shared_fft = Instant::now();
                             let r32 = spec_analyzer
-                                .compute_raw_32_fast(&spec_buf_2048[..512], c.sample_rate);
+                                .compute_canonical_32_fast(&spec_buf_4096[..2048]);
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = r32;
@@ -4694,6 +5673,8 @@ mod win {
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.raw_32 = [0.0; 32];
                             sp.raw_64 = [0.0; 64];
+                            sp.raw_l_64 = [0.0; 64];
+                            sp.raw_r_64 = [0.0; 64];
                             sp.raw_120 = [0.0; 120];
                         }
 
@@ -4881,6 +5862,236 @@ pub use win::{
     refresh_default_endpoint_spatial_ready_cache, set_output_device, wake_registered_ui_window,
 };
 
+struct SyntheticDspState {
+    accum: ForensicAccumulator,
+    tempo: TempoTracker,
+    spec_analyzer: SharedSpectrumAnalyzer,
+    canonical_scratch: Vec<[f32; 2]>,
+    fft_stereo_4096: Vec<[f32; 2]>,
+    forensic_mono_buf: Vec<f32>,
+}
+
+impl Default for SyntheticDspState {
+    fn default() -> Self {
+        let accum = ForensicAccumulator::new(CANONICAL_VIZ_SR);
+        let flen = accum.fft_len();
+        Self {
+            accum,
+            tempo: TempoTracker::new(CANONICAL_VIZ_SR),
+            spec_analyzer: SharedSpectrumAnalyzer::new(),
+            canonical_scratch: Vec::with_capacity(2048),
+            fft_stereo_4096: vec![[0.0, 0.0]; 4096],
+            forensic_mono_buf: vec![0.0; flen],
+        }
+    }
+}
+
+static SYNTH_DSP: Lazy<Mutex<SyntheticDspState>> =
+    Lazy::new(|| Mutex::new(SyntheticDspState::default()));
+
+/// Feeds a synthetic stereo PCM batch through the full canonical visualization, spectrum, tempo,
+/// and forensic DSP pipeline (used by `AM-Light-Viz` standalone studio and deterministic tests).
+/// Call [`set_synthetic_mode_active(true)`] first when live WASAPI loopback is active.
+pub fn push_synthetic_audio_batch(
+    device_name: &str,
+    sample_rate: u32,
+    bit_depth: u16,
+    pcm_lr: &[[f32; 2]],
+    reset_state: bool,
+) {
+    let sr = sample_rate.max(8_000);
+    let mut synth = mutex_recover(&SYNTH_DSP, "SYNTH_DSP");
+
+    if reset_state || synth.accum.sample_rate != sr {
+        synth.accum = ForensicAccumulator::new(sr);
+        let new_flen = synth.accum.fft_len();
+        synth.forensic_mono_buf.resize(new_flen, 0.0);
+        synth.tempo.reset();
+        {
+            let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
+            rs.stereo.fill([0.0, 0.0]);
+            rs.write_pos = 0;
+            rs.canonical.reset();
+            rs.active_signal = false;
+            rs.peak_db_l = -96.0;
+            rs.peak_db_r = -96.0;
+            rs.rms_db = -96.0;
+            rs.dynamic_range_db = 0.0;
+            rs.phase_correlation = 1.0;
+            rs.stereo_width_pct = 0.0;
+        }
+        {
+            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+            *sp = SharedSpectrumState::default();
+        }
+        {
+            let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+            ts.bpm = 120.0;
+            ts.beat_phase = 0.0;
+            ts.beat_seq = 0;
+        }
+        clear_forensic_summary();
+        if reset_state {
+            let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
+            sm.reset_visuals();
+        }
+    }
+
+    let mut sum_sq = 0.0f32;
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+    let mut sum_l2 = 0.0f32;
+    let mut sum_r2 = 0.0f32;
+    let mut sum_lr = 0.0f32;
+    let mut sum_mid2 = 0.0f32;
+    let mut sum_side2 = 0.0f32;
+    for &[l, r] in pcm_lr {
+        let m = 0.5 * (l + r);
+        let s = 0.5 * (l - r);
+        sum_sq += 0.5 * (l * l + r * r);
+        peak_l = peak_l.max(l.abs());
+        peak_r = peak_r.max(r.abs());
+        sum_l2 += l * l;
+        sum_r2 += r * r;
+        sum_lr += l * r;
+        sum_mid2 += m * m;
+        sum_side2 += s * s;
+    }
+
+    let flen = synth.accum.fft_len();
+    synth.forensic_mono_buf.resize(flen, 0.0);
+    let is_live = {
+        let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
+        rs.device_id = "synthetic-dac".to_string();
+        rs.device_name = device_name.to_string();
+        rs.sample_rate = sr;
+        rs.bit_depth = bit_depth;
+        rs.channels = 2;
+
+        for &lr in pcm_lr {
+            let wp = rs.write_pos;
+            rs.stereo[wp] = lr;
+            rs.write_pos = (wp + 1) & RING_MASK;
+        }
+        rs.canonical
+            .push_batch(sr, pcm_lr, Some(&mut synth.canonical_scratch));
+
+        let live = rs.canonical.active_signal();
+        rs.active_signal = live;
+
+        if live && !pcm_lr.is_empty() {
+            let n = pcm_lr.len() as f32;
+            let rms = (sum_sq / n).sqrt();
+            let dl = (20.0 * peak_l.max(1.58e-5).log10()).clamp(-96.0, 0.0);
+            let dr = (20.0 * peak_r.max(1.58e-5).log10()).clamp(-96.0, 0.0);
+            let drms = (20.0 * rms.max(1.58e-5).log10()).clamp(-96.0, 0.0);
+            let crest = (dl.max(dr) - drms).max(0.0);
+            let denom = (sum_l2 * sum_r2).sqrt();
+            let corr = if denom > 1e-9 {
+                (sum_lr / denom).clamp(-1.0, 1.0)
+            } else {
+                1.0
+            };
+            let tot_ms = sum_mid2 + sum_side2;
+            let width = if tot_ms > 1e-9 {
+                ((sum_side2 / tot_ms).sqrt() * 140.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            rs.peak_db_l = dl;
+            rs.peak_db_r = dr;
+            rs.rms_db = drms;
+            rs.dynamic_range_db = crest;
+            rs.phase_correlation = corr;
+            rs.stereo_width_pct = width;
+
+            rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096);
+            let start = (rs.write_pos + RING_LEN - flen) & RING_MASK;
+            for i in 0..flen {
+                let lr = rs.stereo[(start + i) & RING_MASK];
+                synth.forensic_mono_buf[i] = 0.5 * (lr[0] + lr[1]);
+            }
+        } else if !live {
+            rs.peak_db_l = -96.0;
+            rs.peak_db_r = -96.0;
+            rs.rms_db = -96.0;
+            rs.dynamic_range_db = 0.0;
+        }
+        live
+    };
+
+    if is_live {
+        let SyntheticDspState {
+            ref mut accum,
+            ref mut tempo,
+            ref mut spec_analyzer,
+            ref canonical_scratch,
+            ref fft_stereo_4096,
+            ref forensic_mono_buf,
+        } = *synth;
+
+        let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
+        {
+            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+            sp.seq = sp.seq.wrapping_add(1).max(1);
+            sp.raw_32 = bands.raw_32;
+            sp.raw_64 = bands.raw_64;
+            sp.raw_l_64 = bands.raw_l_64;
+            sp.raw_r_64 = bands.raw_r_64;
+            sp.raw_120 = bands.raw_120;
+        }
+
+        if !canonical_scratch.is_empty() {
+            tempo.observe_stereo_pcm(canonical_scratch);
+            let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+            ts.bpm = tempo.locked_bpm;
+            ts.beat_phase = tempo.beat_phase;
+            ts.beat_seq = tempo.beat_seq;
+        }
+
+        accum.observe_pcm_samples(pcm_lr);
+        let (inst_spec, inst_cut) = accum.process_fft_window(forensic_mono_buf);
+        let (
+            tier_code,
+            verdict_title,
+            estimated_bitrate,
+            confidence_pct,
+            forensic_notes,
+            cutoff_hz,
+            brickwall_drop_db,
+            has_brickwall_cut,
+        ) = accum.evaluate_verdict();
+        {
+            let mut fs = rw_write_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY");
+            fs.inst_spectrum_db = inst_spec;
+            fs.peak_envelope_db = accum.peak_env_db.clone();
+            fs.inst_spectrum_low24_db = accum.smooth_inst_low24_db.clone();
+            fs.peak_envelope_low24_db = accum.peak_env_low24_db.clone();
+            fs.tier_code = tier_code;
+            fs.verdict_title = verdict_title;
+            fs.estimated_bitrate = estimated_bitrate;
+            fs.confidence_pct = confidence_pct;
+            fs.forensic_notes = forensic_notes;
+            fs.cutoff_hz = cutoff_hz;
+            fs.inst_cutoff_hz = inst_cut;
+            fs.brickwall_drop_db = brickwall_drop_db;
+            fs.has_brickwall_cut = has_brickwall_cut;
+            fs.mdct_hole_pct = (accum.mdct_hole_ema * 10.0).round() / 10.0;
+            fs.detected_bit_grid = accum.detected_bit_grid_label();
+            fs.clip_count = accum.clip_count;
+            fs.analyzed_frames = accum.analyzed_frames;
+        }
+    } else {
+        let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+        sp.seq = sp.seq.wrapping_add(1).max(1);
+        sp.raw_32 = [0.0; 32];
+        sp.raw_64 = [0.0; 64];
+        sp.raw_l_64 = [0.0; 64];
+        sp.raw_r_64 = [0.0; 64];
+        sp.raw_120 = [0.0; 120];
+    }
+}
+
 #[doc(hidden)]
 pub fn feed_synthetic_stereo_for_capture(
     device_name: &str,
@@ -4889,6 +6100,7 @@ pub fn feed_synthetic_stereo_for_capture(
     pcm_lr: &[[f32; 2]],
     accum: &mut ForensicAccumulator,
 ) {
+    let sr = sample_rate.max(8_000);
     let mut sum_sq = 0.0f32;
     let mut peak_l = 0.0f32;
     let mut peak_r = 0.0f32;
@@ -4911,11 +6123,11 @@ pub fn feed_synthetic_stereo_for_capture(
     }
 
     let mut mono_tail = Vec::new();
-    if let Ok(mut rs) = RING_STATE.write() {
-        rs.active_signal = true;
+    let mut synth = mutex_recover(&SYNTH_DSP, "SYNTH_DSP");
+    let is_live = if let Ok(mut rs) = RING_STATE.write() {
         rs.device_id = "demo-dac".to_string();
         rs.device_name = device_name.to_string();
-        rs.sample_rate = sample_rate;
+        rs.sample_rate = sr;
         rs.bit_depth = bit_depth;
         rs.channels = 2;
         for &lr in pcm_lr {
@@ -4923,6 +6135,14 @@ pub fn feed_synthetic_stereo_for_capture(
             rs.stereo[wp] = lr;
             rs.write_pos = (wp + 1) & RING_MASK;
         }
+        rs.canonical
+            .push_batch(sr, pcm_lr, Some(&mut synth.canonical_scratch));
+        let live = rs.canonical.active_signal();
+        rs.active_signal = live;
+        if live {
+            rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096);
+        }
+
         let n = pcm_lr.len().max(1) as f32;
         let rms = (sum_sq / n).sqrt();
         let dl = (20.0 * peak_l.max(1.58e-5).log10()).clamp(-96.0, 0.0);
@@ -4930,7 +6150,11 @@ pub fn feed_synthetic_stereo_for_capture(
         let drms = (20.0 * rms.max(1.58e-5).log10()).clamp(-96.0, 0.0);
         let crest = (dl.max(dr) - drms).max(0.0);
         let denom = (sum_l2 * sum_r2).sqrt();
-        let corr = if denom > 1e-9 { (sum_lr / denom).clamp(-1.0, 1.0) } else { 1.0 };
+        let corr = if denom > 1e-9 {
+            (sum_lr / denom).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
         let tot_ms = sum_mid2 + sum_side2;
         let width = if tot_ms > 1e-9 {
             ((sum_side2 / tot_ms).sqrt() * 140.0).clamp(0.0, 100.0)
@@ -4951,6 +6175,25 @@ pub fn feed_synthetic_stereo_for_capture(
             let lr = rs.stereo[(start + i) & RING_MASK];
             mono_tail[i] = 0.5 * (lr[0] + lr[1]);
         }
+        live
+    } else {
+        false
+    };
+
+    if is_live {
+        let SyntheticDspState {
+            ref mut spec_analyzer,
+            ref fft_stereo_4096,
+            ..
+        } = *synth;
+        let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
+        let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+        sp.seq = sp.seq.wrapping_add(1).max(1);
+        sp.raw_32 = bands.raw_32;
+        sp.raw_64 = bands.raw_64;
+        sp.raw_l_64 = bands.raw_l_64;
+        sp.raw_r_64 = bands.raw_r_64;
+        sp.raw_120 = bands.raw_120;
     }
 
     if !mono_tail.is_empty() {
@@ -4990,6 +6233,381 @@ pub fn feed_synthetic_stereo_for_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static SYNTH_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    fn rms_of(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f32 = samples.iter().map(|&v| v * v).sum();
+        (sum_sq / (samples.len() as f32)).sqrt()
+    }
+
+    fn count_zero_crossings(wave: &[f32]) -> usize {
+        wave.windows(2)
+            .filter(|w| (w[0] < 0.0 && w[1] >= 0.0) || (w[0] >= 0.0 && w[1] < 0.0))
+            .count()
+    }
+
+    fn feed_stream_in_chunks(stream: &mut CanonicalVizStream, sr: u32, pcm: &[[f32; 2]]) {
+        let chunk = ((sr / 100) as usize).max(64);
+        for slice in pcm.chunks(chunk) {
+            stream.push_batch(sr, slice, None);
+        }
+    }
+
+    #[test]
+    fn volume_invariance_spectrum_and_scope() {
+        let sr = 48_000u32;
+        let total = (sr as usize) * 3 / 2; // 1.5 s so AGC fully settles
+        let amps = [0.80f32, 0.08f32, 0.015f32];
+        let mut results: Vec<(CanonicalSpectrumBands, f32, f32)> = Vec::new();
+
+        for &amp in &amps {
+            let pcm: Vec<[f32; 2]> = (0..total)
+                .map(|i| {
+                    let t = (i as f64) / (sr as f64);
+                    let tau = std::f64::consts::TAU;
+                    let s = ((tau * 60.0 * t).sin()
+                        + (tau * 220.0 * t).sin()
+                        + (tau * 2000.0 * t).sin()) as f32
+                        * (amp / 3.0);
+                    [s, s]
+                })
+                .collect();
+
+            let mut stream = CanonicalVizStream::new();
+            feed_stream_in_chunks(&mut stream, sr, &pcm);
+            assert!(
+                stream.active_signal(),
+                "amp={amp} must open hysteresis silence gate"
+            );
+
+            let mut stereo_4096 = vec![[0.0f32; 2]; 4096];
+            stream.copy_latest_stereo(&mut stereo_4096);
+            let mut analyzer = SharedSpectrumAnalyzer::new();
+            let bands = analyzer.compute_canonical_stereo_4096(&stereo_4096);
+            let bass_energy = bands.raw_32[0..7].iter().sum::<f32>() / 7.0;
+            let (wave_l, _wave_r) = stream.extract_triggered_scope_192();
+            let wave_rms = rms_of(&wave_l);
+            results.push((bands, bass_energy, wave_rms));
+
+            // Verify pure digital silence transitions gate cleanly to inactive
+            let zeros = vec![[0.0f32; 2]; sr as usize]; // 1.0 s of digital silence
+            feed_stream_in_chunks(&mut stream, sr, &zeros);
+            assert!(
+                !stream.active_signal(),
+                "1.0 s of digital silence must close gate for amp={amp}"
+            );
+            assert_eq!(stream.lufs_momentary(), -70.0);
+        }
+
+        let (ref base_bands, base_bass, base_rms) = results[0];
+        assert!(base_bass > 0.15, "base bass_energy too weak: {base_bass}");
+        assert!(base_rms > 0.14, "base wave_l RMS too weak: {base_rms}");
+
+        for (idx, (bands, bass, wrms)) in results.iter().enumerate().skip(1) {
+            let max_diff_32 = base_bands
+                .raw_32
+                .iter()
+                .zip(bands.raw_32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_diff_64 = base_bands
+                .raw_64
+                .iter()
+                .zip(bands.raw_64.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff_32 < 0.09,
+                "amp={} spectrum_32 max diff {max_diff_32:.4} >= 0.09",
+                amps[idx]
+            );
+            assert!(
+                max_diff_64 < 0.09,
+                "amp={} spectrum_64 max diff {max_diff_64:.4} >= 0.09",
+                amps[idx]
+            );
+            assert!(
+                (base_bass - bass).abs() < 0.09,
+                "amp={} bass_energy diff {:.4} >= 0.09 (base={base_bass:.4}, cur={bass:.4})",
+                amps[idx],
+                (base_bass - bass).abs()
+            );
+            assert!(
+                (base_rms - wrms).abs() < 0.09,
+                "amp={} wave_l RMS diff {:.4} >= 0.09 (base={base_rms:.4}, cur={wrms:.4})",
+                amps[idx],
+                (base_rms - wrms).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn cross_soundcard_sample_rate_invariance_low_freq() {
+        let rates = [44_100u32, 48_000, 96_000, 192_000];
+        let mut snapshots: Vec<([f32; 32], f32, usize)> = Vec::new();
+
+        for &sr in &rates {
+            let total = (sr as usize) * 3 / 2; // 1.5 s
+            let pcm: Vec<[f32; 2]> = (0..total)
+                .map(|i| {
+                    let t = (i as f64) / (sr as f64);
+                    let tau = std::f64::consts::TAU;
+                    let s = ((tau * 55.0 * t).sin()
+                        + (tau * 440.0 * t).sin()
+                        + (tau * 3000.0 * t).sin()) as f32
+                        * 0.18;
+                    [s, s]
+                })
+                .collect();
+
+            let mut stream = CanonicalVizStream::new();
+            feed_stream_in_chunks(&mut stream, sr, &pcm);
+            assert!(stream.active_signal(), "sr={sr} must be active");
+
+            let mut stereo_4096 = vec![[0.0f32; 2]; 4096];
+            stream.copy_latest_stereo(&mut stereo_4096);
+            let mut analyzer = SharedSpectrumAnalyzer::new();
+            let bands = analyzer.compute_canonical_stereo_4096(&stereo_4096);
+            let bass_energy = bands.raw_32[0..7].iter().sum::<f32>() / 7.0;
+            let (wave_l, _) = stream.extract_triggered_scope_192();
+            let zc = count_zero_crossings(&wave_l);
+            snapshots.push((bands.raw_32, bass_energy, zc));
+        }
+
+        let (base_32, base_bass, base_zc) = snapshots[1]; // 48 kHz reference
+        assert!(base_32[2] > 0.40 || base_32[3] > 0.40, "55 Hz bass band must be visible");
+        assert!(base_zc >= 10, "triggered scope must show waveform cycles, got zc={base_zc}");
+
+        for (idx, &(spec_32, bass, zc)) in snapshots.iter().enumerate() {
+            for b in 1..5 {
+                let d = (base_32[b] - spec_32[b]).abs();
+                assert!(
+                    d < 0.08,
+                    "sr={} band[{b}] diff {d:.4} >= 0.08 (ref={:.4}, cur={:.4})",
+                    rates[idx],
+                    base_32[b],
+                    spec_32[b]
+                );
+            }
+            let bd = (base_bass - bass).abs();
+            assert!(
+                bd < 0.08,
+                "sr={} bass_energy diff {bd:.4} >= 0.08 (ref={base_bass:.4}, cur={bass:.4})",
+                rates[idx]
+            );
+            let zc_diff = base_zc.abs_diff(zc);
+            assert!(
+                zc_diff <= 6,
+                "sr={} triggered 20ms scope zero-crossings diverged: ref={base_zc}, cur={zc}",
+                rates[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn dc_offset_rejection_prevents_false_bass() {
+        let sr = 48_000u32;
+        let total = sr as usize; // 1.0 s
+        let pcm: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                let tone = (std::f64::consts::TAU * 1000.0 * t).sin() as f32 * 0.25;
+                [0.18 + tone, 0.18 + tone]
+            })
+            .collect();
+
+        let mut stream = CanonicalVizStream::new();
+        feed_stream_in_chunks(&mut stream, sr, &pcm);
+        assert!(stream.active_signal());
+
+        let mut stereo_4096 = vec![[0.0f32; 2]; 4096];
+        stream.copy_latest_stereo(&mut stereo_4096);
+        let mut analyzer = SharedSpectrumAnalyzer::new();
+        let bands = analyzer.compute_canonical_stereo_4096(&stereo_4096);
+
+        for b in 0..6 {
+            assert!(
+                bands.raw_32[b] < 0.08,
+                "DC offset leaked into sub-126Hz band[{b}] = {:.4}",
+                bands.raw_32[b]
+            );
+        }
+        assert!(
+            bands.raw_32[15] > 0.50,
+            "1000 Hz band[15] must remain strong, got {:.4}",
+            bands.raw_32[15]
+        );
+    }
+
+    #[test]
+    fn soundstage_5band_true_48k_crossover_and_stereo_lr() {
+        let sr = 48_000u32;
+        let total = sr as usize; // 1.0 s
+        let pcm: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                let tau = std::f64::consts::TAU;
+                let l = (tau * 80.0 * t).sin() as f32 * 0.45;
+                let r = (tau * 4000.0 * t).sin() as f32 * 0.18;
+                [l, r]
+            })
+            .collect();
+
+        let mut stream = CanonicalVizStream::new();
+        feed_stream_in_chunks(&mut stream, sr, &pcm);
+        assert!(stream.active_signal());
+
+        let mut stereo_4096 = vec![[0.0f32; 2]; 4096];
+        stream.copy_latest_stereo(&mut stereo_4096);
+        let mut analyzer = SharedSpectrumAnalyzer::new();
+        let bands = analyzer.compute_canonical_stereo_4096(&stereo_4096);
+
+        let l_bass = bands.raw_l_64[6..16].iter().copied().fold(0.0f32, f32::max);
+        let l_treble = bands.raw_l_64[42..58].iter().copied().fold(0.0f32, f32::max);
+        let r_bass = bands.raw_r_64[0..18].iter().copied().fold(0.0f32, f32::max);
+        let r_treble = bands.raw_r_64[44..56].iter().copied().fold(0.0f32, f32::max);
+
+        assert!(l_bass > 0.50, "left 80 Hz bass expected > 0.50, got {l_bass:.4}");
+        assert!(l_treble < 0.08, "left treble expected < 0.08, got {l_treble:.4}");
+        assert!(r_bass < 0.08, "right bass expected < 0.08, got {r_bass:.4}");
+        assert!(r_treble > 0.45, "right 4000 Hz treble expected > 0.45, got {r_treble:.4}");
+
+        // Left is louder than Right -> negative stereo_balance
+        let bal_left = stream.stereo_balance();
+        assert!(
+            bal_left < -0.25,
+            "left-weighted stereo expected balance < -0.25, got {bal_left:.4}"
+        );
+
+        // Continuous 48 kHz 5-band crossover separates 80 Hz -> band 0 (L) and 4000 Hz -> band 3/4 (R)
+        let pts = stream.extract_soundstage_5band_pts();
+        assert!(!pts.is_empty());
+        let mut band_l_energy = [0.0f32; 5];
+        let mut band_r_energy = [0.0f32; 5];
+        for &[pl, pr, bf] in &pts {
+            let b = (bf.round() as usize).min(4);
+            band_l_energy[b] += pl * pl;
+            band_r_energy[b] += pr * pr;
+        }
+        assert!(
+            band_l_energy[0] > band_l_energy[3] * 4.0 && band_l_energy[0] > band_l_energy[4] * 4.0,
+            "80 Hz left tone must dominate Band 0 bass: {band_l_energy:?}"
+        );
+        assert!(
+            band_r_energy[3] + band_r_energy[4] > band_r_energy[0] * 10.0,
+            "4000 Hz right tone must dominate upper bands 3/4: {band_r_energy:?}"
+        );
+
+        // Right-weighted stereo -> positive stereo_balance
+        let pcm_r: Vec<[f32; 2]> = (0..total)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                let tau = std::f64::consts::TAU;
+                [(tau * 80.0 * t).sin() as f32 * 0.12, (tau * 4000.0 * t).sin() as f32 * 0.45]
+            })
+            .collect();
+        let mut stream_r = CanonicalVizStream::new();
+        feed_stream_in_chunks(&mut stream_r, sr, &pcm_r);
+        let bal_right = stream_r.stereo_balance();
+        assert!(
+            bal_right > 0.25,
+            "right-weighted stereo expected balance > 0.25, got {bal_right:.4}"
+        );
+    }
+
+    #[test]
+    fn forensic_cutoff_works_at_low_volume() {
+        let sr = 48_000.0f32;
+        // 15 kHz band-limited signal attenuated by -28 dB (total peak ~0.04) + soundcard DC offset
+        let mut sig = vec![0.0f32; 4096];
+        for k in 1..=30 {
+            let f = (k as f32) * 500.0; // 500 Hz .. 15,000 Hz hard cutoff
+            let tone_amp = 0.04 / 15.0; // ~ -28 dB RMS/peak broadband
+            for (n, s) in sig.iter_mut().enumerate() {
+                *s += tone_amp * (2.0 * PI * f * (n as f32) / sr + (k as f32) * 0.61).sin();
+            }
+        }
+        // Inject +0.12 soundcard DC offset to verify ForensicAccumulator DC removal
+        for s in &mut sig {
+            *s += 0.12;
+        }
+
+        let mut accum = ForensicAccumulator::new(48_000);
+        for _ in 0..8 {
+            accum.process_fft_window(&sig);
+        }
+        assert!(
+            accum.analyzed_frames >= 4,
+            "low-volume (-28 dB) signal must be analyzed, got frames={}",
+            accum.analyzed_frames
+        );
+        let (tier, _, _, _, _, cutoff_hz, drop_db, has_bw) = accum.evaluate_verdict();
+        assert!(
+            (13_500.0..=17_000.0).contains(&cutoff_hz),
+            "expected cutoff_hz in 13.5..17.0 kHz at -28 dB, got {cutoff_hz} (tier={tier}, drop={drop_db}, bw={has_bw})"
+        );
+        assert!(
+            has_bw,
+            "expected brickwall detection on 15 kHz low-volume cutoff (cutoff={cutoff_hz}, drop={drop_db})"
+        );
+    }
+
+    #[test]
+    fn synthetic_batch_audio_seq_and_inspector_reset_while_silent() {
+        let _guard = SYNTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_synthetic_mode_active(true);
+        set_active_viz_style_inspector(true);
+
+        let sr = 96_000u32;
+        let block_len = 2400usize; // 25 ms @ 96 kHz
+        let mut phase = 0usize;
+        for b in 0..24 {
+            let mut batch = vec![[0.0f32; 2]; block_len];
+            for s in batch.iter_mut() {
+                let t = (phase as f64) / (sr as f64);
+                let tau = std::f64::consts::TAU;
+                let mut v = 0.0f32;
+                for k in 1..=15 {
+                    let f = (k as f64) * 1000.0;
+                    v += (tau * f * t + (k as f64) * 0.4).sin() as f32 * 0.015;
+                }
+                *s = [v, v];
+                phase += 1;
+            }
+            push_synthetic_audio_batch("Synthetic 96k DAC", sr, 24, &batch, b == 0);
+        }
+
+        let snap1 = sample_live_visualizer(1.0 / 60.0);
+        let snap2 = sample_live_visualizer(1.0 / 60.0);
+        assert!(snap1.active_signal);
+        assert!(snap1.audio_seq > 0);
+        assert_eq!(
+            snap1.audio_seq, snap2.audio_seq,
+            "audio_seq must remain constant across duplicate UI frames without new audio"
+        );
+        assert!(!snap1.soundstage_band_pts.is_empty());
+        assert!(snap1.analyzed_frames >= 4);
+        assert!(snap1.lufs_momentary > -70.0 && snap1.lufs_momentary <= 0.0);
+
+        // Feed digital silence until hysteresis gate closes
+        let sil = vec![[0.0f32; 2]; 96_000];
+        push_synthetic_audio_batch("Synthetic 96k DAC", sr, 24, &sil, false);
+        let snap_sil = sample_live_visualizer(1.0 / 60.0);
+        assert!(!snap_sil.active_signal);
+        assert_eq!(snap_sil.lufs_momentary, -70.0);
+
+        // Trigger inspector reset while silent -> FORENSIC_SUMMARY must clear immediately
+        trigger_inspector_reset();
+        let snap_reset = sample_live_visualizer(1.0 / 60.0);
+        assert_eq!(snap_reset.tier_code, "waiting");
+        assert_eq!(snap_reset.analyzed_frames, 0);
+
+        set_synthetic_mode_active(false);
+    }
 
     #[test]
     fn follow_system_default_device_state_and_epoch() {
