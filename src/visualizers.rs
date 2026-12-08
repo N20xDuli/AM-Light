@@ -74,22 +74,18 @@ pub enum VizStyle {
     AudioLink,
     ChernobylRods,
     WmpBarsWaves,
-    WmpAlchemy,
     CloudyAnalysis,
-    CloudyBackdrop,
 }
 
 impl VizStyle {
-    pub const ALL: [VizStyle; 9] = [
+    pub const ALL: [VizStyle; 7] = [
         VizStyle::AudioInspector,
         VizStyle::SoundfieldLab,
         VizStyle::OsuCircle,
         VizStyle::AudioLink,
         VizStyle::ChernobylRods,
         VizStyle::WmpBarsWaves,
-        VizStyle::WmpAlchemy,
         VizStyle::CloudyAnalysis,
-        VizStyle::CloudyBackdrop,
     ];
 
     pub const fn is_instrument(self) -> bool {
@@ -107,9 +103,7 @@ impl VizStyle {
             VizStyle::AudioLink => "声链脉冲",
             VizStyle::ChernobylRods => "反应堆芯",
             VizStyle::WmpBarsWaves => "XP 波形",
-            VizStyle::WmpAlchemy => "XP 炼金",
             VizStyle::CloudyAnalysis => "云析仪表",
-            VizStyle::CloudyBackdrop => "丝绸波纹",
         }
     }
 }
@@ -124,12 +118,15 @@ impl<'de> serde::Deserialize<'de> for VizStyle {
             "AudioInspector" => VizStyle::AudioInspector,
             "SoundfieldLab" => VizStyle::SoundfieldLab,
             "OsuCircle" => VizStyle::OsuCircle,
-            "AudioLink" | "FoliaPendolo" | "FoliaLumiere" => VizStyle::AudioLink,
+            "AudioLink"
+            | "FoliaPendolo"
+            | "FoliaLumiere"
+            | "WmpAlchemy"
+            | "CloudyBackdrop"
+            | "SilkAurora" => VizStyle::AudioLink,
             "ChernobylRods" => VizStyle::ChernobylRods,
             "WmpBarsWaves" | "WinXpRetro" => VizStyle::WmpBarsWaves,
-            "WmpAlchemy" => VizStyle::WmpAlchemy,
             "CloudyAnalysis" => VizStyle::CloudyAnalysis,
-            "CloudyBackdrop" | "SilkAurora" => VizStyle::CloudyBackdrop,
             _ => VizStyle::AudioInspector,
         })
     }
@@ -2216,8 +2213,10 @@ impl VisualizerState {
                     || self.inertia_beat_pulse > 0.006
                     || self.pendolo_wave_alpha > 0.01
                     || self.stage_sparks.iter().any(|s| s.active)
+                    || (self.audiolink_demo == AudioLinkDemo::WmpAlchemy
+                        && self.inertia_spec_64.iter().any(|&v| v > 0.008))
             }
-            VizStyle::WmpBarsWaves | VizStyle::WmpAlchemy => {
+            VizStyle::WmpBarsWaves => {
                 self.inertia_bass > 0.006
                     || self.inertia_mid > 0.006
                     || self.inertia_high > 0.006
@@ -2227,12 +2226,6 @@ impl VisualizerState {
                 self.cloudy_analysis.has_settling()
                     || self.inertia_bass > 0.006
                     || self.inertia_mid > 0.006
-            }
-            VizStyle::CloudyBackdrop => {
-                self.inertia_bass > 0.006
-                    || self.inertia_mid > 0.006
-                    || self.inertia_high > 0.006
-                    || self.inertia_beat_pulse > 0.006
             }
         }
     }
@@ -2370,9 +2363,13 @@ impl VisualizerState {
         let run_matrix = step_all_styles || (run_reactor && self.reactor_sub_style == 0);
         let run_rods = step_all_styles || (run_reactor && self.reactor_sub_style != 0);
         let run_wmp_bars = step_all_styles || self.style == VizStyle::WmpBarsWaves;
-        let run_wmp_alchemy = step_all_styles || self.style == VizStyle::WmpAlchemy;
+        let run_wmp_alchemy = step_all_styles
+            || (self.style == VizStyle::AudioLink
+                && self.audiolink_demo == AudioLinkDemo::WmpAlchemy);
         let run_cloudy_analysis = step_all_styles || self.style == VizStyle::CloudyAnalysis;
-        let run_cloudy_backdrop = step_all_styles || self.style == VizStyle::CloudyBackdrop;
+        let run_cloudy_backdrop = step_all_styles
+            || (self.style == VizStyle::AudioLink
+                && self.audiolink_demo == AudioLinkDemo::SilkBackdrop);
 
         if run_inspector {
             for i in 0..32 {
@@ -2755,19 +2752,23 @@ impl VisualizerState {
                 *b = (*b - decay * (*b + 0.03)).max(0.0);
             }
             self.osu_update_acc += dt;
+            let kiai_mult = 0.50 + 0.50 * self.osu_kiai_blend;
+            let log_span = (18_500.0_f32 / 32.0).ln();
             while self.osu_update_acc >= 0.05 {
                 self.osu_update_acc -= 0.05;
                 if is_audible {
-                    let boost = 0.72 + 0.36 * self.inertia_bass;
                     for i in 0..200 {
                         let src_i = (i + self.osu_index_offset) % 200;
-                        let pos = (src_i as f32 / 199.0) * 119.0;
+                        let f_hz = 35.0 + (src_i as f32 / 199.0) * 14_000.0;
+                        let u_log = ((f_hz / 32.0).ln() / log_span).clamp(0.0, 1.0);
+                        let pos = u_log * 119.0;
                         let idx0 = (pos.floor() as usize).min(119);
                         let idx1 = (idx0 + 1).min(119);
                         let frac = pos - (idx0 as f32);
-                        let raw = clean_unit(snap.radial_120[idx0]) * (1.0 - frac)
+                        let raw_db_unit = clean_unit(snap.radial_120[idx0]) * (1.0 - frac)
                             + clean_unit(snap.radial_120[idx1]) * frac;
-                        let target = (raw * boost).clamp(0.0, 1.0);
+                        let lin = (raw_db_unit * 1.04).clamp(0.0, 1.0).powf(2.60);
+                        let target = (lin * kiai_mult).clamp(0.0, 1.0);
                         if target > self.osu_bars[i] {
                             self.osu_bars[i] = target;
                         }
@@ -2887,7 +2888,7 @@ impl VisualizerState {
                     self.osu_flash_alpha = 0.0;
                 }
                 let vis_target = if is_audible {
-                    0.54 + 0.36 * self.osu_kiai_blend
+                    0.50 + 0.35 * self.osu_kiai_blend
                 } else {
                     0.50
                 };
@@ -3425,14 +3426,22 @@ impl VisualizerState {
         }
 
         if run_wmp_alchemy {
+            let al_bands = self.audiolink_bus.current_bands();
+            let flux_peak = al_bands[0].max(al_bands[1]).max(al_bands[3]);
+            let alchemy_bass =
+                (self.inertia_bass * 0.45 + al_bands[0] * 0.65 + flux_peak * 0.15).clamp(0.0, 1.0);
+            let alchemy_beat = is_audible
+                && (snap.beat_triggered
+                    || self.audiolink_bus.band_edge(0) > 0.42
+                    || self.audiolink_bus.band_edge(3) > 0.52);
             self.wmp_alchemy.step(
                 dt,
                 is_audible,
                 &snap.spectrum_64,
                 &snap.wave_l,
                 &snap.wave_r,
-                self.inertia_bass,
-                snap.beat_triggered && is_audible,
+                alchemy_bass,
+                alchemy_beat,
             );
         }
 
@@ -3570,11 +3579,16 @@ impl VisualizerState {
             }
         }
 
-        // ---- Style 6: Cloudy Living Backdrop (Silk / Pool / Latent GPU Shader) ----
+        // ---- AudioLink Demo 10: Cloudy Living Backdrop (Silk / Pool / Latent GPU Shader) ----
         if run_cloudy_backdrop {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
             if !reduce_motion {
-                let mesh_speed = 0.65 + self.inertia_bass * 1.15 + self.inertia_beat_pulse * 0.95;
+                let al_bands = self.audiolink_bus.current_bands();
+                let silk_bass = (self.inertia_bass * 0.42 + al_bands[0] * 0.68).clamp(0.0, 1.0);
+                let silk_beat = (self.inertia_beat_pulse * 0.40
+                    + al_bands[0].max(al_bands[1]).max(al_bands[3]) * 0.72)
+                    .clamp(0.0, 1.0);
+                let mesh_speed = 0.65 + silk_bass * 1.15 + silk_beat * 0.95;
                 self.cloudy_mesh_time = (self.cloudy_mesh_time + dt * mesh_speed) % 10_000.0;
 
                 // Drift Pool leaves smoothly across the water surface
@@ -3596,7 +3610,9 @@ impl VisualizerState {
 
                 // Spawn beat ripples in Summer Pool
                 let audio_drop = is_audible
-                    && (snap.beat_triggered || self.inertia_bass > 0.62)
+                    && (snap.beat_triggered
+                        || self.audiolink_bus.band_edge(0) > 0.42
+                        || silk_bass > 0.62)
                     && self.drop_cooldown <= 0.0;
                 let ambient_drop = !is_audible
                     && self.cloudy_preset == CloudyBackdropPreset::Pool
@@ -3607,7 +3623,7 @@ impl VisualizerState {
                     let dx = 0.14 + ((c * 0.618_034).fract()) * 0.72;
                     let dy = 0.14 + ((c * 0.381_966 + 0.29).fract()) * 0.72;
                     let strength = if is_audible {
-                        (0.68 + self.inertia_bass * 0.42).clamp(0.55, 1.0)
+                        (0.68 + silk_bass * 0.42).clamp(0.55, 1.0)
                     } else {
                         0.45
                     };
@@ -3672,7 +3688,7 @@ impl VisualizerState {
                     );
                 }
                 VizStyle::AudioLink => {
-                    self.draw_audiolink_style(r, full_canvas, snap, track, artwork_key);
+                    self.draw_audiolink_style(r, full_canvas, snap, track, artwork_key, hovered_pt);
                 }
                 VizStyle::ChernobylRods => {
                     if self.reactor_sub_style == 0 {
@@ -3683,12 +3699,6 @@ impl VisualizerState {
                 }
                 VizStyle::WmpBarsWaves => {
                     self.draw_wmp_bars_style(r, full_canvas, snap);
-                }
-                VizStyle::WmpAlchemy => {
-                    self.draw_wmp_alchemy_style(r, full_canvas);
-                }
-                VizStyle::CloudyBackdrop => {
-                    self.draw_cloudy_backdrop_style(r, full_canvas, artwork_key, hovered_pt);
                 }
                 _ => {}
             }
@@ -3740,29 +3750,6 @@ impl VisualizerState {
                             r,
                             area,
                             hud_sub_y,
-                            hovered_pt,
-                            mouse_down,
-                            reduce_transparency,
-                        );
-                    }
-                    VizStyle::WmpAlchemy => {
-                        self.draw_wmp_alchemy_hud(
-                            r,
-                            area,
-                            hud_sub_y,
-                            hovered_pt,
-                            mouse_down,
-                            reduce_transparency,
-                        );
-                    }
-                    VizStyle::CloudyBackdrop => {
-                        self.draw_cloudy_backdrop_hud(
-                            r,
-                            area,
-                            track,
-                            artwork_key,
-                            hud_sub_y,
-                            bottom_safe_y,
                             hovered_pt,
                             mouse_down,
                             reduce_transparency,
@@ -3866,7 +3853,7 @@ impl VisualizerState {
         }
     }
 
-    /// Responsive 9-style Liquid Glass Switcher Bar (1 row `>= 860px`, balanced 5+4 on 2 rows `< 860px`).
+    /// Responsive 7-style Liquid Glass Switcher Bar (1 row `>= 720px`, balanced 4+3 on 2 rows `< 720px`).
     /// Returns extra vertical shift (`0.0` for 1 row, `34.0` for 2 rows).
     #[allow(clippy::too_many_arguments)]
     fn draw_style_switcher_bar(
@@ -3881,11 +3868,11 @@ impl VisualizerState {
         mouse_down: bool,
         reduce_transparency: bool,
     ) -> f32 {
-        let single_row_thresh = if left_reserve > 1.0 { 960.0 } else { 860.0 };
+        let single_row_thresh = if left_reserve > 1.0 { 820.0 } else { 720.0 };
         if area.w >= single_row_thresh {
             let max_avail =
-                (area.w - pad * 2.0 - left_reserve - right_reserve - 16.0).max(580.0);
-            let seg_w = (area.w - 180.0).clamp(620.0, 810.0).min(max_avail);
+                (area.w - pad * 2.0 - left_reserve - right_reserve - 16.0).max(480.0);
+            let seg_w = (area.w - 180.0).clamp(500.0, 644.0).min(max_avail);
             let min_x = area.x + pad + left_reserve;
             let max_x = (area.right() - pad - right_reserve - 8.0 - seg_w).max(min_x);
             let seg_x = (area.center_x() - seg_w * 0.5).clamp(min_x, max_x);
@@ -3915,8 +3902,8 @@ impl VisualizerState {
             let row_h = 30.0;
             let row_gap = 4.0;
             let avail_w =
-                (area.w - pad * 2.0 - left_reserve - right_reserve - 12.0).max(320.0);
-            let row1_w = avail_w.min(488.0);
+                (area.w - pad * 2.0 - left_reserve - right_reserve - 12.0).max(280.0);
+            let row1_w = avail_w.min(404.0);
             let min_x = area.x + pad + left_reserve;
             let max_x = (area.right() - pad - right_reserve - 6.0 - row1_w).max(min_x);
             let row1_x = (area.center_x() - row1_w * 0.5).clamp(min_x, max_x);
@@ -3930,9 +3917,9 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw1 = (row1_w - 8.0) / 5.0;
+            let pw1 = (row1_w - 8.0) / 4.0;
             let fs1 = if pw1 < 74.0 { 10.6 } else { 11.4 };
-            for idx in 0..5 {
+            for idx in 0..4 {
                 let st = VizStyle::ALL[idx];
                 let ir = RectF::new(
                     row1_rect.x + 4.0 + (idx as f32) * pw1,
@@ -3943,7 +3930,7 @@ impl VisualizerState {
                 self.draw_style_pill(r, ir, st, fs1, hovered_pt, mouse_down, reduce_transparency);
             }
 
-            let row2_w = (row1_w * (4.0 / 5.0)).clamp(256.0, row1_w);
+            let row2_w = (row1_w * (3.0 / 4.0)).clamp(220.0, row1_w);
             let row2_x = area.center_x() - row2_w * 0.5;
             let row2_rect = RectF::new(row2_x, top_y + row_h + row_gap, row2_w, row_h);
             r.draw_liquid_glass_button(
@@ -3955,10 +3942,10 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw2 = (row2_w - 8.0) / 4.0;
+            let pw2 = (row2_w - 8.0) / 3.0;
             let fs2 = if pw2 < 74.0 { 10.6 } else { 11.4 };
-            for idx in 0..4 {
-                let st = VizStyle::ALL[5 + idx];
+            for idx in 0..3 {
+                let st = VizStyle::ALL[4 + idx];
                 let ir = RectF::new(
                     row2_rect.x + 4.0 + (idx as f32) * pw2,
                     row2_rect.y + 3.0,
@@ -4746,6 +4733,33 @@ impl VisualizerState {
             );
         }
 
+        // Subtle white radial stereo-centroid needle drawn BELOW the blue phosphor dots,
+        // spanning exact outer radius `rad` with zero endpoint dots
+        let cent_ang =
+            -PI * 0.5 + self.soundfield_lab.rose_centroid_pan.clamp(-1.0, 1.0) * 78.0_f32.to_radians();
+        let (csa, cca) = cent_ang.sin_cos();
+        let tip_x = cx + rad * cca;
+        let tip_y = cy + rad * csa;
+        if snap.active_signal || snap.paused {
+            r.draw_line(
+                cx,
+                cy,
+                tip_x,
+                tip_y,
+                Color::rgba(255, 255, 255, 0.34),
+                1.2,
+            );
+        } else {
+            r.draw_line(
+                cx,
+                cy,
+                cx,
+                cy - rad,
+                Color::rgba(255, 255, 255, 0.14),
+                1.0,
+            );
+        }
+
         // Composite the continuous-decay premultiplied BGRA phosphor surface cleanly over the semicircle!
         if self.soundstage_surface.max_energy > 0.0005 {
             let semi_rect = RectF::new(cx - rad, cy - rad, rad * 2.0, rad + 2.0);
@@ -4778,42 +4792,6 @@ impl VisualizerState {
             );
         } else {
             r.fill_circle(cx, cy - 2.0, 1.8, SOUNDSTAGE_MONO_BLUE.with_alpha(0.58));
-        }
-
-        // Crisp white radial stereo-centroid needle (matching Frequency Rose)
-        let cent_ang =
-            -PI * 0.5 + self.soundfield_lab.rose_centroid_pan.clamp(-1.0, 1.0) * 78.0_f32.to_radians();
-        let (csa, cca) = cent_ang.sin_cos();
-        let tip_x = cx + rad * 0.94 * cca;
-        let tip_y = cy + rad * 0.94 * csa;
-        if snap.active_signal || snap.paused {
-            r.draw_line(
-                cx,
-                cy,
-                tip_x,
-                tip_y,
-                Color::rgba(255, 255, 255, 0.24),
-                4.2,
-            );
-            r.draw_line(
-                cx,
-                cy,
-                tip_x,
-                tip_y,
-                Color::rgba(255, 255, 255, 0.88),
-                1.6,
-            );
-            r.fill_circle(tip_x, tip_y, 2.6, Color::rgba(255, 255, 255, 0.94));
-            r.fill_circle(cx, cy, 2.5, Color::rgba(255, 255, 255, 0.82));
-        } else {
-            r.draw_line(
-                cx,
-                cy,
-                cx,
-                cy - rad * 0.94,
-                Color::rgba(255, 255, 255, 0.28),
-                1.4,
-            );
         }
 
         // Bottom Symmetric Left (`L`) & Right (`R`) AGC-Normalized Channel Level Bars
@@ -5147,10 +5125,10 @@ impl VisualizerState {
             },
             tri_scroll_bg: self.osu_tri_scroll_bg,
             tri_scroll_disc: self.osu_tri_scroll_disc,
-            rot_rad: self.osu_rot * 0.35,
+            rot_rad: 0.0,
             center_uv,
             disc_radius_norm,
-            vis_alpha: self.osu_vis_alpha,
+            vis_alpha: (0.50 + 0.35 * self.osu_kiai_blend).clamp(0.50, 0.85),
             kiai_blend: self.osu_kiai_blend,
             bass: self.inertia_bass,
             beat_pulse: self.osu_bpm_beat_pulse,
@@ -6251,8 +6229,8 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 9 Selectable Demos
-    // (7 HLSL Shaders + Concert StageLights + Horological ClockworkOrbit)
+    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 11 Selectable Demos
+    // (7 HLSL Shaders + StageLights + ClockworkOrbit + SilkBackdrop + WmpAlchemy)
     // ========================================================================
     fn draw_audiolink_style(
         &mut self,
@@ -6261,6 +6239,7 @@ impl VisualizerState {
         snap: &LiveVisualizerSnapshot,
         track: &VizTrackMeta,
         artwork_key: Option<&str>,
+        hovered_pt: (f32, f32),
     ) {
         self.hit_zones.push(VizHitZone {
             rect: stage,
@@ -6307,6 +6286,12 @@ impl VisualizerState {
                 AudioLinkDemo::ClockworkOrbit => {
                     self.draw_audiolink_clockwork_orbit(r, stage, snap, track, artwork_key);
                 }
+                AudioLinkDemo::SilkBackdrop => {
+                    self.draw_cloudy_backdrop_style(r, stage, artwork_key, hovered_pt);
+                }
+                AudioLinkDemo::WmpAlchemy => {
+                    self.draw_wmp_alchemy_style(r, stage);
+                }
                 _ => {}
             }
         }
@@ -6328,7 +6313,7 @@ impl VisualizerState {
         let accent = self.audiolink_last_accent;
         let pad = 22.0;
 
-        // Compact floating 9-mode AudioLink Liquid Glass selector strip (1 row >= 760px, 5+4 below 760px)
+        // Floating 11-mode AudioLink Liquid Glass selector strip (1 row >= 1060px, balanced 6+5 below 1060px)
         let draw_demo_pill = |this: &mut Self,
                               r: &mut D2DRenderer,
                               ir: RectF,
@@ -6378,10 +6363,10 @@ impl VisualizerState {
             });
         };
 
-        if area.w >= 760.0 {
-            let bar_w = (area.w - pad * 2.0).clamp(620.0, 816.0);
-            let bar_x = area.center_x() - bar_w * 0.5;
-            let bar_rect = RectF::new(bar_x, hud_sub_y, bar_w, 28.0);
+        let mode_bar_bottom = if area.w >= 1060.0 {
+            let seg_w = (area.w - 64.0).clamp(840.0, 990.0).min(area.w - 32.0);
+            let bar_x = area.center_x() - seg_w * 0.5;
+            let bar_rect = RectF::new(bar_x, hud_sub_y, seg_w, 28.0);
             r.draw_liquid_glass_button(
                 bar_rect,
                 14.0,
@@ -6391,16 +6376,22 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw = (bar_w - 8.0) / (AudioLinkDemo::ALL.len() as f32);
-            let fs = if pw < 76.0 { 10.2 } else { 10.8 };
+            let pill_w = (seg_w - 8.0) / (AudioLinkDemo::ALL.len() as f32);
+            let font_sz = if pill_w < 78.0 { 10.4 } else { 11.0 };
             for (idx, &demo) in AudioLinkDemo::ALL.iter().enumerate() {
-                let ir = RectF::new(bar_rect.x + 4.0 + (idx as f32) * pw, bar_rect.y + 2.5, pw, 23.0);
-                draw_demo_pill(self, r, ir, demo, fs);
+                let ir = RectF::new(
+                    bar_rect.x + 4.0 + (idx as f32) * pill_w,
+                    bar_rect.y + 2.5,
+                    pill_w,
+                    23.0,
+                );
+                draw_demo_pill(self, r, ir, demo, font_sz);
             }
+            bar_rect.bottom()
         } else {
             let row_h = 26.0;
             let row_gap = 4.0;
-            let row1_w = (area.w - pad * 2.0).clamp(320.0, 468.0);
+            let row1_w = (area.w - pad * 2.0).clamp(380.0, 588.0).min(area.w - 24.0);
             let row1 = RectF::new(area.center_x() - row1_w * 0.5, hud_sub_y, row1_w, row_h);
             r.draw_liquid_glass_button(
                 row1,
@@ -6411,13 +6402,15 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw1 = (row1_w - 8.0) / 5.0;
-            for idx in 0..5 {
-                let ir = RectF::new(row1.x + 4.0 + (idx as f32) * pw1, row1.y + 2.5, pw1, row_h - 5.0);
-                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[idx], 10.4);
+            let pw1 = (row1_w - 8.0) / 6.0;
+            let fs1 = if pw1 < 78.0 { 10.2 } else { 10.8 };
+            for idx in 0..6 {
+                let ir =
+                    RectF::new(row1.x + 4.0 + (idx as f32) * pw1, row1.y + 2.5, pw1, row_h - 5.0);
+                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[idx], fs1);
             }
 
-            let row2_w = (row1_w * (4.0 / 5.0)).clamp(256.0, row1_w);
+            let row2_w = (row1_w * (5.0 / 6.0)).clamp(316.0, row1_w);
             let row2 = RectF::new(
                 area.center_x() - row2_w * 0.5,
                 hud_sub_y + row_h + row_gap,
@@ -6433,11 +6426,62 @@ impl VisualizerState {
                 hovered_pt,
                 reduce_transparency,
             );
-            let pw2 = (row2_w - 8.0) / 4.0;
-            for idx in 0..4 {
-                let ir = RectF::new(row2.x + 4.0 + (idx as f32) * pw2, row2.y + 2.5, pw2, row_h - 5.0);
-                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[5 + idx], 10.4);
+            let pw2 = (row2_w - 8.0) / 5.0;
+            let fs2 = if pw2 < 78.0 { 10.2 } else { 10.8 };
+            for idx in 0..5 {
+                let ir =
+                    RectF::new(row2.x + 4.0 + (idx as f32) * pw2, row2.y + 2.5, pw2, row_h - 5.0);
+                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[6 + idx], fs2);
             }
+            row2.bottom()
+        };
+
+        // Compact clickable top-right sub-preset pill below the AudioLink bar for SilkBackdrop / WmpAlchemy
+        let sub_preset_pill: Option<(&'static str, VizHitAction)> = match self.audiolink_demo {
+            AudioLinkDemo::SilkBackdrop => Some((
+                self.cloudy_preset.label(),
+                VizHitAction::CycleCloudyBackdropPreset,
+            )),
+            AudioLinkDemo::WmpAlchemy => Some((
+                self.wmp_alchemy.preset().label(),
+                VizHitAction::CycleWmpAlchemyPreset,
+            )),
+            _ => None,
+        };
+        if let Some((preset_label, action)) = sub_preset_pill {
+            let pill_w = 112.0;
+            let pill_h = 26.0;
+            let pill = RectF::new(
+                area.right() - pad - pill_w,
+                mode_bar_bottom + 8.0,
+                pill_w,
+                pill_h,
+            );
+            let hov = pill.contains(hovered_pt.0, hovered_pt.1);
+            r.draw_liquid_glass_button(
+                pill,
+                pill_h * 0.5,
+                GlassBtnVariant::Subtle,
+                hov,
+                mouse_down,
+                hovered_pt,
+                reduce_transparency,
+            );
+            r.draw_text(
+                preset_label,
+                pill,
+                11.4,
+                500,
+                if hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_zones.push(VizHitZone { rect: pill, action });
         }
 
         if self.audiolink_demo == AudioLinkDemo::ClockworkOrbit {
@@ -7741,69 +7785,12 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 6: Authentic Windows XP WMP 9/10 "Alchemy" (XP 炼金)
+    // AudioLink Demo 11: Authentic Windows XP WMP 9/10 "Alchemy" (XP 炼金)
     // ========================================================================
     fn draw_wmp_alchemy_style(&mut self, r: &mut D2DRenderer, stage: RectF) {
-        self.hit_zones.push(VizHitZone {
-            rect: stage,
-            action: VizHitAction::CycleWmpAlchemyPreset,
-        });
-
         r.fill_rect(stage, Color::rgb(0, 0, 0));
         let (w, h, buf) = self.wmp_alchemy.surface_bgra();
         r.draw_bgra_surface(SLOT_WMP_ALCHEMY, w, h, buf, stage, 0.0, true, 1.0);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_wmp_alchemy_hud(
-        &mut self,
-        r: &mut D2DRenderer,
-        area: RectF,
-        hud_sub_y: f32,
-        hovered_pt: (f32, f32),
-        mouse_down: bool,
-        reduce_transparency: bool,
-    ) {
-        let pad = 22.0;
-        r.draw_mono_text(
-            "Windows Media Player · Alchemy",
-            RectF::new(area.x + pad, hud_sub_y + 4.0, 240.0, 18.0),
-            10.8,
-            600,
-            Color::rgba(205, 195, 255, 0.72),
-            TextAlign::Left,
-            true,
-        );
-
-        let pill = RectF::new(area.right() - pad - 118.0, hud_sub_y, 118.0, 26.0);
-        let hov = pill.contains(hovered_pt.0, hovered_pt.1);
-        r.draw_liquid_glass_button(
-            pill,
-            13.0,
-            GlassBtnVariant::Subtle,
-            hov,
-            mouse_down,
-            hovered_pt,
-            reduce_transparency,
-        );
-        r.draw_text(
-            self.wmp_alchemy.preset().label(),
-            pill,
-            11.4,
-            500,
-            if hov {
-                Theme::TEXT_PRIMARY
-            } else {
-                Theme::TEXT_SECONDARY
-            },
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_zones.push(VizHitZone {
-            rect: pill,
-            action: VizHitAction::CycleWmpAlchemyPreset,
-        });
     }
 
     // ========================================================================
@@ -8364,7 +8351,7 @@ impl VisualizerState {
     }
 
     // ========================================================================
-    // Style 8: Cloudy Living Backdrop (丝绸波纹 — Full-Bleed D3D11 HLSL Silk / Pool / Latent)
+    // AudioLink Demo 10: Cloudy Living Backdrop (丝绸波纹 — Full-Bleed D3D11 HLSL Silk / Pool / Latent)
     // ========================================================================
     fn draw_cloudy_backdrop_style(
         &mut self,
@@ -8373,11 +8360,6 @@ impl VisualizerState {
         artwork_key: Option<&str>,
         hovered_pt: (f32, f32),
     ) {
-        self.hit_zones.push(VizHitZone {
-            rect: body,
-            action: VizHitAction::CycleCloudyBackdropPreset,
-        });
-
         // Feed pointer hover motion smoothly into Silk shader stir field
         if body.contains(hovered_pt.0, hovered_pt.1) && !self.last_reduce_motion && body.h > 1.0 {
             let nx = (hovered_pt.0 - body.center_x()) / body.h;
@@ -8401,6 +8383,15 @@ impl VisualizerState {
             .map(|p| p[0])
             .unwrap_or(Theme::ACCENT_RED);
 
+        let al_bands = self.audiolink_bus.current_bands();
+        let al_mid = (al_bands[1] * 0.55 + al_bands[2] * 0.45).clamp(0.0, 1.0);
+        let bass = (self.inertia_bass * 0.42 + al_bands[0] * 0.68).clamp(0.0, 1.0);
+        let mid = (self.inertia_mid * 0.42 + al_mid * 0.68).clamp(0.0, 1.0);
+        let high = (self.inertia_high * 0.42 + al_bands[3] * 0.68).clamp(0.0, 1.0);
+        let beat_pulse = (self.inertia_beat_pulse * 0.40
+            + al_bands[0].max(al_bands[1]).max(al_bands[3]) * 0.72)
+            .clamp(0.0, 1.0);
+
         let params = VizBackdropParams {
             preset: self.cloudy_preset,
             time_sec: if self.last_reduce_motion {
@@ -8413,10 +8404,10 @@ impl VisualizerState {
             } else {
                 self.cloudy_mesh_time
             },
-            bass: self.inertia_bass,
-            mid: self.inertia_mid,
-            high: self.inertia_high,
-            beat_pulse: self.inertia_beat_pulse,
+            bass,
+            mid,
+            high,
+            beat_pulse,
             dpi_scale: r.dpi_scale.max(1.0),
             pointer: self.silk_pointer,
             pointer_pull: self.silk_pull,
@@ -8442,117 +8433,9 @@ impl VisualizerState {
                 body.center_y(),
                 body.w * 0.45,
                 body.h * 0.45,
-                accent.with_alpha(0.24 + self.inertia_bass * 0.16),
+                accent.with_alpha(0.24 + bass * 0.16),
                 Color::rgba(0, 0, 0, 0.0),
             );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_cloudy_backdrop_hud(
-        &mut self,
-        r: &mut D2DRenderer,
-        area: RectF,
-        track: &VizTrackMeta,
-        artwork_key: Option<&str>,
-        hud_sub_y: f32,
-        bottom_safe_y: f32,
-        hovered_pt: (f32, f32),
-        mouse_down: bool,
-        reduce_transparency: bool,
-    ) {
-        let pad = 22.0;
-        let pill = RectF::new(area.right() - pad - 108.0, hud_sub_y, 108.0, 28.0);
-        let phov = pill.contains(hovered_pt.0, hovered_pt.1);
-        r.draw_liquid_glass_button(
-            pill,
-            14.0,
-            GlassBtnVariant::Subtle,
-            phov,
-            mouse_down,
-            hovered_pt,
-            reduce_transparency,
-        );
-        r.draw_text(
-            self.cloudy_preset.label(),
-            pill,
-            11.6,
-            500,
-            Theme::TEXT_PRIMARY,
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_zones.push(VizHitZone {
-            rect: pill,
-            action: VizHitAction::CycleCloudyBackdropPreset,
-        });
-
-        let card_w = 276.0f32.min(area.w - pad * 2.0);
-        if card_w >= 180.0 {
-            let card = RectF::new(area.x + pad, bottom_safe_y - 76.0, card_w, 70.0);
-            r.fill_rounded_rect(card, 14.0, Color::rgba(14, 16, 24, 0.56));
-            r.stroke_rounded_rect(card, 14.0, Color::rgba(255, 255, 255, 0.14), 1.0);
-
-            let art_r = RectF::new(card.x + 10.0, card.y + 10.0, 50.0, 50.0);
-            let drew_art = artwork_key
-                .filter(|k| !k.is_empty())
-                .map(|k| r.draw_rounded_artwork(k, false, art_r, 8.0, 1.0))
-                .unwrap_or(false);
-            if !drew_art {
-                r.fill_rounded_rect(art_r, 8.0, Color::rgba(255, 255, 255, 0.10));
-                r.draw_icon(SfIcon::MusicNote, art_r.inset(13.0, 13.0), Theme::TEXT_SECONDARY);
-            }
-
-            let tx = art_r.right() + 11.0;
-            let tw = (card.right() - tx - 12.0).max(60.0);
-            let title = if track.title.is_empty() {
-                "AM Light"
-            } else {
-                &track.title
-            };
-            let artist = if track.artist.is_empty() {
-                "正在监听系统音频流"
-            } else {
-                &track.artist
-            };
-            r.draw_text(
-                title,
-                RectF::new(tx, card.y + 9.0, tw, 18.0),
-                13.0,
-                600,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                artist,
-                RectF::new(tx, card.y + 27.0, tw, 14.0),
-                10.8,
-                400,
-                Color::rgba(235, 238, 248, 0.68),
-                TextAlign::Left,
-                true,
-                false,
-            );
-
-            let spec_r = RectF::new(tx, card.bottom() - 19.0, tw, 12.0);
-            let slot = spec_r.w / 24.0;
-            let bw = (slot * 0.55).max(1.5);
-            for i in 0..24 {
-                let bin = (i * 63 / 23).min(63);
-                let v = self.inertia_spec_64[bin]
-                    .max(self.eval_ambient_ripple((i as f32) / 23.0))
-                    .clamp(0.0, 1.0);
-                let bh = (v * spec_r.h).max(1.8);
-                let bx = spec_r.x + (i as f32) * slot + (slot - bw) * 0.5;
-                r.fill_rounded_rect(
-                    RectF::new(bx, spec_r.bottom() - bh, bw, bh),
-                    0.9,
-                    Color::rgba(255, 255, 255, 0.36 + 0.54 * v),
-                );
-            }
         }
     }
 }
@@ -8663,8 +8546,16 @@ mod tests {
             VizStyle::WmpBarsWaves
         );
         assert_eq!(
+            serde_json::from_str::<VizStyle>("\"WmpAlchemy\"").expect("legacy WmpAlchemy"),
+            VizStyle::AudioLink
+        );
+        assert_eq!(
+            serde_json::from_str::<VizStyle>("\"CloudyBackdrop\"").expect("legacy CloudyBackdrop"),
+            VizStyle::AudioLink
+        );
+        assert_eq!(
             serde_json::from_str::<VizStyle>("\"SilkAurora\"").expect("legacy SilkAurora"),
-            VizStyle::CloudyBackdrop
+            VizStyle::AudioLink
         );
         assert_eq!(
             serde_json::from_str::<VizStyle>("\"SoundfieldLab\"").expect("SoundfieldLab"),
@@ -8688,8 +8579,9 @@ mod tests {
             VizStyle::AudioInspector
         );
 
-        // All 9 canonical variants round-trip cleanly and have distinct labels
-        assert_eq!(VizStyle::ALL.len(), 9);
+        // All 7 canonical variants round-trip cleanly and have distinct labels
+        assert_eq!(VizStyle::ALL.len(), 7);
+        assert_eq!(AudioLinkDemo::ALL.len(), 11);
         let mut seen_labels = std::collections::HashSet::new();
         let mut instrument_count = 0usize;
         let mut immersive_count = 0usize;
@@ -8710,7 +8602,7 @@ mod tests {
             }
         }
         assert_eq!(instrument_count, 3);
-        assert_eq!(immersive_count, 6);
+        assert_eq!(immersive_count, 4);
         assert!(VizStyle::AudioInspector.is_instrument());
         assert!(VizStyle::SoundfieldLab.is_instrument());
         assert!(VizStyle::CloudyAnalysis.is_instrument());
@@ -8718,8 +8610,6 @@ mod tests {
         assert!(!VizStyle::AudioLink.is_instrument());
         assert!(!VizStyle::ChernobylRods.is_instrument());
         assert!(!VizStyle::WmpBarsWaves.is_instrument());
-        assert!(!VizStyle::WmpAlchemy.is_instrument());
-        assert!(!VizStyle::CloudyBackdrop.is_instrument());
     }
 
     #[test]
@@ -9154,7 +9044,8 @@ mod tests {
         }
         assert_eq!(viz.soundfield_lissajous_stats().0, 0.0);
 
-        // Verify AudioLink 9-demo cycling & direct selection actions
+        // Verify AudioLink 11-demo cycling & direct selection actions
+        assert_eq!(AudioLinkDemo::ALL.len(), 11);
         assert_eq!(viz.audiolink_demo(), AudioLinkDemo::PulseTunnel);
         for &expected in &AudioLinkDemo::ALL[1..] {
             assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
@@ -9163,13 +9054,17 @@ mod tests {
         assert!(viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo));
         assert_eq!(viz.audiolink_demo(), AudioLinkDemo::PulseTunnel);
         assert!(viz.apply_local_action(&VizHitAction::SelectAudioLinkDemo(
-            AudioLinkDemo::ClockworkOrbit
+            AudioLinkDemo::SilkBackdrop
         )));
-        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::ClockworkOrbit);
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::SilkBackdrop);
+        assert!(viz.apply_local_action(&VizHitAction::SelectAudioLinkDemo(
+            AudioLinkDemo::WmpAlchemy
+        )));
+        assert_eq!(viz.audiolink_demo(), AudioLinkDemo::WmpAlchemy);
     }
 
     #[test]
-    fn all_nine_styles_and_nine_audiolink_demos_render_offscreen_zero_d2d_errors() {
+    fn all_seven_styles_and_eleven_audiolink_demos_render_offscreen_zero_d2d_errors() {
         let _viz_lock = crate::audio_viz::lock_viz_globals();
         let _viz_flags = VizStyleFlagsGuard;
         use windows::core::{w, PCWSTR};
@@ -9288,7 +9183,7 @@ mod tests {
             .map(|i| [snap.wave_l[i], snap.wave_r[i], (i % 5) as f32])
             .collect();
 
-        // Render all 9 styles with wide single-row switcher & immersive full-window mode (HUD visible)
+        // Render all 7 styles with wide single-row switcher & immersive full-window mode (HUD visible)
         viz.set_immersive_viewport(area, 1.0);
         for &st in &VizStyle::ALL {
             viz.style = st;
@@ -9321,7 +9216,7 @@ mod tests {
                 .iter()
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
                 .count();
-            assert_eq!(style_pills, 9, "wide switcher must expose all 9 style pills for {st:?}");
+            assert_eq!(style_pills, 7, "wide switcher must expose all 7 style pills for {st:?}");
             assert_eq!(
                 renderer.total_d2d_end_draw_errors(),
                 0,
@@ -9368,7 +9263,7 @@ mod tests {
         }
         viz.set_immersive_viewport(area, 1.0);
 
-        // Render all 9 AudioLink demos (7 GPU HLSL shaders + StageLights + ClockworkOrbit) and verify 9 demo pills
+        // Render all 11 AudioLink demos (7 GPU HLSL + StageLights + ClockworkOrbit + SilkBackdrop + WmpAlchemy)
         viz.style = VizStyle::AudioLink;
         for &demo in &AudioLinkDemo::ALL {
             viz.set_audiolink_demo(demo);
@@ -9399,12 +9294,27 @@ mod tests {
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
                 .count();
             assert_eq!(
-                demo_pills, 9,
-                "AudioLink demo {demo:?} must expose all 9 demo selector pills"
+                demo_pills, 11,
+                "AudioLink demo {demo:?} must expose all 11 demo selector pills"
             );
+            if demo == AudioLinkDemo::SilkBackdrop {
+                assert!(
+                    viz.hit_zones
+                        .iter()
+                        .any(|hz| matches!(hz.action, VizHitAction::CycleCloudyBackdropPreset)),
+                    "SilkBackdrop must expose clickable sub-preset pill"
+                );
+            } else if demo == AudioLinkDemo::WmpAlchemy {
+                assert!(
+                    viz.hit_zones
+                        .iter()
+                        .any(|hz| matches!(hz.action, VizHitAction::CycleWmpAlchemyPreset)),
+                    "WmpAlchemy must expose clickable sub-preset pill"
+                );
+            }
         }
 
-        // Cycle remaining sub-presets: SoundfieldLab multicolor, Reactor RBMK, WMP Bars, WMP Alchemy, Cloudy Backdrop
+        // Cycle remaining sub-presets: SoundfieldLab multicolor, Reactor RBMK, WMP Bars, AudioLink WmpAlchemy & SilkBackdrop
         viz.style = VizStyle::SoundfieldLab;
         viz.apply_local_action(&VizHitAction::ToggleSoundstageColorMode);
         snap.audio_seq += 1;
@@ -9429,7 +9339,8 @@ mod tests {
             renderer.end_draw_and_present(false);
         }
 
-        viz.style = VizStyle::WmpAlchemy;
+        viz.style = VizStyle::AudioLink;
+        viz.set_audiolink_demo(AudioLinkDemo::WmpAlchemy);
         for _ in 0..WmpAlchemyPreset::ALL.len() {
             viz.apply_local_action(&VizHitAction::CycleWmpAlchemyPreset);
             viz.step_active(&snap, 1.0 / 30.0, false);
@@ -9438,7 +9349,7 @@ mod tests {
             renderer.end_draw_and_present(false);
         }
 
-        viz.style = VizStyle::CloudyBackdrop;
+        viz.set_audiolink_demo(AudioLinkDemo::SilkBackdrop);
         for _ in 0..CloudyBackdropPreset::ALL.len() {
             viz.apply_local_action(&VizHitAction::CycleCloudyBackdropPreset);
             viz.step_active(&snap, 1.0 / 60.0, false);
@@ -9447,30 +9358,32 @@ mod tests {
             renderer.end_draw_and_present(false);
         }
 
-        // Verify narrow (< 860px) balanced 5+4 2-row responsive switcher layout exposes all 9 style pills
-        let narrow_area = RectF::new(0.0, 0.0, 720.0, 560.0);
-        viz.set_immersive_viewport(narrow_area, 0.65);
-        viz.style = VizStyle::AudioLink;
-        renderer.begin_draw(Color::rgb(12, 12, 16));
-        viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
-        renderer.end_draw_and_present(false);
-        let style_pills = viz
-            .hit_zones
-            .iter()
-            .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
-            .count();
-        let demo_pills = viz
-            .hit_zones
-            .iter()
-            .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
-            .count();
-        assert_eq!(style_pills, 9, "narrow 2-row switcher must expose all 9 style pills");
-        assert_eq!(demo_pills, 9, "narrow 2-row AudioLink strip must expose all 9 demo pills");
+        // Verify narrow (< 1060px / < 720px) responsive 2-row layouts expose all 7 style pills & all 11 demo pills
+        for narrow_w in [860.0f32, 680.0f32] {
+            let narrow_area = RectF::new(0.0, 0.0, narrow_w, 560.0);
+            viz.set_immersive_viewport(narrow_area, 0.65);
+            viz.style = VizStyle::AudioLink;
+            renderer.begin_draw(Color::rgb(12, 12, 16));
+            viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+            renderer.end_draw_and_present(false);
+            let style_pills = viz
+                .hit_zones
+                .iter()
+                .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
+                .count();
+            let demo_pills = viz
+                .hit_zones
+                .iter()
+                .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
+                .count();
+            assert_eq!(style_pills, 7, "narrow ({narrow_w}px) switcher must expose all 7 style pills");
+            assert_eq!(demo_pills, 11, "narrow ({narrow_w}px) AudioLink strip must expose all 11 demo pills");
+        }
 
         assert_eq!(
             renderer.total_d2d_end_draw_errors(),
             0,
-            "all 9 styles, 9 AudioLink demos, and immersive HUD layers must produce 0 D2D EndDraw errors"
+            "all 7 styles, 11 AudioLink demos, and immersive HUD layers must produce 0 D2D EndDraw errors"
         );
 
         drop(renderer);
