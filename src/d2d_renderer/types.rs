@@ -743,6 +743,63 @@ impl LyricsAuroraPipeline {
     }
 }
 
+/// Three-tier visual rendering optimization profile controlling optical approximations in
+/// Liquid Glass shaders, Lyrics Aurora upscaling/resolution, and active lyrics glyph bloom.
+///
+/// All Tier 1 (100% pixel-equivalent) optimizations (hardware sRGB views, X-ROI backdrop strips,
+/// exterior shadow early-out, dedicated dither slots, 30 Hz aurora caching, zero-flush bloom)
+/// remain unconditionally active in every tier.
+/// - `Lossless`: Tier 1 only — 100% original optical fidelity (13-tap pyramid, 5-tap glass
+///   pre-blur, full RGB dispersion, 384x384 FP16 aurora, 1.0x balanced bloom).
+/// - `Balanced` (default): Tier 1 + Tier 2 — near-lossless optical shortcuts (1-tap rim/interface
+///   probes, interior dispersion gate keeping full rim chroma, single-pass HLSL IGN aurora
+///   upscale, 13-tap anti-shimmer pyramid preserved).
+/// - `Eco`: Tier 1 + Tier 2 + Tier 3 — maximum GPU savings for laptops / iGPUs (5-tap Dual-Kawase
+///   pyramid, 1-tap glass transmission, 128x128 aurora bake, 0.5x SPEED 30 fps active glow).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum VisualRenderTier {
+    Lossless,
+    #[default]
+    Balanced,
+    Eco,
+}
+
+impl VisualRenderTier {
+    #[inline]
+    pub const fn all() -> [Self; 3] {
+        [Self::Lossless, Self::Balanced, Self::Eco]
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Lossless => 0,
+            Self::Balanced => 1,
+            Self::Eco => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Lossless,
+            2 => Self::Eco,
+            _ => Self::Balanced,
+        }
+    }
+
+    #[inline]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Lossless => "无损画质",
+            Self::Balanced => "均衡优化",
+            Self::Eco => "极致省电",
+        }
+    }
+}
+
 #[inline]
 pub(in crate::d2d_renderer) fn is_latin_spacing_glyph(c: char) -> bool {
     if c.is_whitespace() || c.is_control() || is_cjk_lyrics_glyph(c) {

@@ -176,6 +176,7 @@ pub struct GlassSurfaceParams {
 pub enum DitherSurfaceSlot {
     Sidebar,
     AmbientExpand,
+    SolidCustomBg,
     CoverShadow,
 }
 
@@ -1530,7 +1531,9 @@ pub struct LiquidGlassGpu {
     atlas: Option<TileAtlas>,
     sidebar_surface: Option<CachedDitherSurface>,
     ambient_surface: Option<CachedDitherSurface>,
+    solid_bg_surface: Option<CachedDitherSurface>,
     cover_shadow_surface: Option<CachedDitherSurface>,
+    visual_tier: u8,
 }
 
 impl LiquidGlassGpu {
@@ -1707,9 +1710,21 @@ impl LiquidGlassGpu {
                 atlas,
                 sidebar_surface: None,
                 ambient_surface: None,
+                solid_bg_surface: None,
                 cover_shadow_surface: None,
+                visual_tier: 1,
             })
         }
+    }
+
+    #[inline]
+    pub fn visual_tier(&self) -> u8 {
+        self.visual_tier
+    }
+
+    #[inline]
+    pub fn set_visual_tier(&mut self, tier: u8) {
+        self.visual_tier = tier.min(2);
     }
 
     pub fn atlas_bitmap(&self) -> Option<&ID2D1Bitmap1> {
@@ -1724,6 +1739,7 @@ impl LiquidGlassGpu {
         self.full_window = None;
         self.local_region = None;
         self.ambient_surface = None;
+        self.solid_bg_surface = None;
         self.cover_shadow_surface = None;
         if include_atlas {
             self.atlas = None;
@@ -2196,6 +2212,7 @@ impl LiquidGlassGpu {
         let slot_ref = match slot {
             DitherSurfaceSlot::Sidebar => &mut self.sidebar_surface,
             DitherSurfaceSlot::AmbientExpand => &mut self.ambient_surface,
+            DitherSurfaceSlot::SolidCustomBg => &mut self.solid_bg_surface,
             DitherSurfaceSlot::CoverShadow => &mut self.cover_shadow_surface,
         };
         if let Some(ref s) = slot_ref {

@@ -1,5 +1,18 @@
 use super::*;
 
+/// Encapsulated GPU optimization state owned by the aurora/lyrics rendering subsystem
+/// (cached 30 Hz composited aurora output, single-pass HLSL upscale+IGN dither pipeline, etc.).
+#[derive(Default)]
+pub(in crate::d2d_renderer) struct AuroraOptState {
+    pub(in crate::d2d_renderer) cache_valid: bool,
+}
+
+impl AuroraOptState {
+    pub(in crate::d2d_renderer) fn reset(&mut self) {
+        self.cache_valid = false;
+    }
+}
+
 impl D2DRenderer {
     /// Rebuilt Apple Music dynamic flowing aurora ("流光", `free_blur = true`) and deep atmospheric
     /// creamy bokeh ("柔焦", `free_blur = false`) background renderer on a `384x384` FP16 GPU surface.
