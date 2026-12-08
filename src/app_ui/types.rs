@@ -436,6 +436,7 @@ pub enum AsyncMsg {
     },
     LibraryCardsLoaded {
         backend: PlaybackBackend,
+        epoch: u64,
         route_key: String,
         cards: Vec<MediaCardItem>,
     },
@@ -445,6 +446,7 @@ pub enum AsyncMsg {
     },
     SidebarPlaylistsLoaded {
         backend: PlaybackBackend,
+        epoch: u64,
         playlists: Vec<MediaCardItem>,
     },
     ContainerLoaded {
@@ -564,7 +566,10 @@ pub enum AsyncMsg {
         shelves: Vec<EditorialShelf>,
         cards: Vec<MediaCardItem>,
     },
-    NetEaseAccountVerified(netease_api::NetEaseAccountInfo),
+    NetEaseAccountVerified {
+        cookie: String,
+        info: netease_api::NetEaseAccountInfo,
+    },
     NetEaseQrStarted(NetEaseQrState),
     NetEaseQrPolled {
         unikey: String,
@@ -572,7 +577,10 @@ pub enum AsyncMsg {
         message: String,
         cookie: Option<String>,
     },
-    QQAccountVerified(qq_api::QQAccountInfo),
+    QQAccountVerified {
+        cookie: String,
+        info: qq_api::QQAccountInfo,
+    },
     QQQrSessionCreated(u64, Result<qq_api::QQQrSession, String>),
     QQQrPolled(String, Result<qq_api::QQQrPollResult, String>),
     LocalHomeLoaded(local_media::LocalHomeBundle),
@@ -623,7 +631,10 @@ pub enum AsyncMsg {
         is_hang: bool,
     },
     ClearPlaybackLoading,
-    BiliAccountVerified(bilibili_api::BiliAccountInfo),
+    BiliAccountVerified {
+        cookie: String,
+        info: bilibili_api::BiliAccountInfo,
+    },
     BiliQrStarted(NetEaseQrState),
     BiliQrPolled {
         unikey: String,
@@ -642,7 +653,11 @@ pub enum AsyncMsg {
     },
     WebAmStatusUpdated(WebAmStatus),
     SpotifyStatusUpdated(spotify_player::SpotifyWebStatus),
-    SpotifyAccountVerified(spotify_api::SpotifyAccountInfo),
+    SpotifyAccountVerified {
+        token: String,
+        auth_epoch: u64,
+        info: spotify_api::SpotifyAccountInfo,
+    },
     SpotifyDirectDetailOpened {
         seq: u64,
         backend: PlaybackBackend,
@@ -1802,18 +1817,72 @@ impl<'de> Deserialize<'de> for SharedPlaylistDetail {
     }
 }
 
-pub const PLAYLIST_CACHE_SCHEMA_VERSION: u32 = 3;
+pub const PLAYLIST_CACHE_SCHEMA_VERSION: u32 = 4;
+
+/// Single source of truth for which sidebar / playlist cache `kind` values belong to a given
+/// `PlaybackBackend`. The six cacheable backends form an exact partition of all `kind` strings,
+/// while `ExternalSmtc` owns no sidebar playlists.
+pub fn is_sidebar_playlist_kind_for_backend(kind: &str, backend: PlaybackBackend) -> bool {
+    match backend {
+        PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+            !kind.starts_with("ne-")
+                && !kind.starts_with("qq-")
+                && !kind.starts_with("bili-")
+                && kind != bilibili_api::BILI_HIRES_KIND
+                && !kind.eq_ignore_ascii_case("hires")
+                && !kind.starts_with("sp-")
+                && !kind.starts_with("local-")
+                && !kind.starts_with("webdav-")
+                && !kind.starts_with("subsonic-")
+        }
+        PlaybackBackend::NetEase => kind.starts_with("ne-"),
+        PlaybackBackend::QQMusic => kind.starts_with("qq-"),
+        PlaybackBackend::Bilibili => {
+            kind.starts_with("bili-")
+                || kind == bilibili_api::BILI_HIRES_KIND
+                || kind.eq_ignore_ascii_case("hires")
+        }
+        PlaybackBackend::Spotify => kind.starts_with("sp-"),
+        PlaybackBackend::Local => {
+            kind.starts_with("local-")
+                || kind.starts_with("webdav-")
+                || kind.starts_with("subsonic-")
+        }
+        PlaybackBackend::ExternalSmtc => false,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct PlaylistDiskCache {
     #[serde(default)]
     pub schema_version: u32,
+    #[serde(default)]
+    pub sidebar_by_backend: HashMap<String, Vec<CachedPlaylistSummary>>,
+    /// Legacy v3 unpartitioned sidebar playlist list retained solely for backward-compatible
+    /// deserialization of pre-v4 `playlists_cache_v1.json` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_playlists: Vec<CachedPlaylistSummary>,
+    #[serde(default)]
     pub details: HashMap<String, SharedPlaylistDetail>,
+    #[serde(default)]
     pub last_sync_unix_sec: u64,
 }
 
 impl PlaylistDiskCache {
+    pub fn backend_key(backend: PlaybackBackend) -> Option<&'static str> {
+        match backend {
+            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                Some("apple_music")
+            }
+            PlaybackBackend::NetEase => Some("netease"),
+            PlaybackBackend::QQMusic => Some("qqmusic"),
+            PlaybackBackend::Local => Some("local"),
+            PlaybackBackend::Bilibili => Some("bilibili"),
+            PlaybackBackend::Spotify => Some("spotify"),
+            PlaybackBackend::ExternalSmtc => None,
+        }
+    }
+
     pub fn cache_path() -> Option<PathBuf> {
         AppSettings::config_paths()
             .into_iter()
@@ -1870,13 +1939,79 @@ impl PlaylistDiskCache {
         self.last_sync_unix_sec = now_unix;
     }
 
-    pub fn upsert_sidebar(&mut self, pls: &[MediaCardItem], now_unix: u64) {
-        self.sidebar_playlists = pls
+    fn migrate_legacy_sidebar(&mut self) {
+        if self.sidebar_playlists.is_empty() {
+            return;
+        }
+        let legacy = std::mem::take(&mut self.sidebar_playlists);
+        const PARTITIONED_BACKENDS: [PlaybackBackend; 6] = [
+            PlaybackBackend::AppleMusicNative,
+            PlaybackBackend::NetEase,
+            PlaybackBackend::QQMusic,
+            PlaybackBackend::Local,
+            PlaybackBackend::Bilibili,
+            PlaybackBackend::Spotify,
+        ];
+        for backend in PARTITIONED_BACKENDS {
+            let Some(key) = Self::backend_key(backend) else {
+                continue;
+            };
+            if self.sidebar_by_backend.contains_key(key) {
+                continue;
+            }
+            let matched: Vec<CachedPlaylistSummary> = legacy
+                .iter()
+                .filter(|p| is_sidebar_playlist_kind_for_backend(&p.kind, backend))
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                self.sidebar_by_backend.insert(key.to_string(), matched);
+            }
+        }
+    }
+
+    pub fn upsert_sidebar_for(
+        &mut self,
+        backend: PlaybackBackend,
+        pls: &[MediaCardItem],
+        now_unix: u64,
+    ) {
+        let Some(key) = Self::backend_key(backend) else {
+            return;
+        };
+        self.migrate_legacy_sidebar();
+        let filtered: Vec<CachedPlaylistSummary> = pls
             .iter()
+            .filter(|c| is_sidebar_playlist_kind_for_backend(&c.kind, backend))
             .map(CachedPlaylistSummary::from_card)
             .collect();
+        self.sidebar_by_backend.insert(key.to_string(), filtered);
         self.schema_version = PLAYLIST_CACHE_SCHEMA_VERSION;
         self.last_sync_unix_sec = now_unix;
+    }
+
+    pub fn sidebar_for(&self, backend: PlaybackBackend) -> Vec<MediaCardItem> {
+        let Some(key) = Self::backend_key(backend) else {
+            return Vec::new();
+        };
+        let source = self
+            .sidebar_by_backend
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(self.sidebar_playlists.as_slice());
+        source
+            .iter()
+            .filter(|p| is_sidebar_playlist_kind_for_backend(&p.kind, backend))
+            .map(CachedPlaylistSummary::to_card)
+            .collect()
+    }
+
+    pub fn clear_sidebar_for(&mut self, backend: PlaybackBackend) {
+        let Some(key) = Self::backend_key(backend) else {
+            return;
+        };
+        self.migrate_legacy_sidebar();
+        self.sidebar_by_backend.remove(key);
     }
 }
 
@@ -2195,5 +2330,85 @@ mod playlist_cache_lmd_tests {
             Some("2026-05-05T00:00:00Z")
         );
         assert_eq!(cache.details[id].updated_unix_sec, 3);
+    }
+
+    #[test]
+    fn playlist_disk_cache_partitions_backends_and_heals_legacy_v3_poisoning() {
+        let legacy_bili_poisoned = r#"{
+            "schema_version": 3,
+            "sidebar_playlists": [
+                {"id": "toview", "kind": "bili-toview", "title": "稍后再看", "subtitle": "B 站", "description": "", "artwork_url": null, "badge": null},
+                {"id": "history", "kind": "bili-history", "title": "观看历史", "subtitle": "B 站", "description": "", "artwork_url": null, "badge": null},
+                {"id": "fav-1", "kind": "bili-fav", "title": "我的音乐收藏夹", "subtitle": "B 站", "description": "", "artwork_url": null, "badge": null},
+                {"id": "hires-1", "kind": "bili-hires", "title": "Hi-Res 精选", "subtitle": "B 站", "description": "", "artwork_url": null, "badge": null}
+            ],
+            "details": {},
+            "last_sync_unix_sec": 100
+        }"#;
+        let mut cache: PlaylistDiskCache =
+            serde_json::from_str(legacy_bili_poisoned).expect("legacy v3 cache parses");
+
+        assert!(cache.sidebar_for(PlaybackBackend::NetEase).is_empty());
+        assert!(cache.sidebar_for(PlaybackBackend::QQMusic).is_empty());
+        assert!(cache.sidebar_for(PlaybackBackend::AppleMusicNative).is_empty());
+        assert!(cache.sidebar_for(PlaybackBackend::AppleMusicWeb).is_empty());
+        assert!(cache.sidebar_for(PlaybackBackend::Spotify).is_empty());
+        assert!(cache.sidebar_for(PlaybackBackend::Local).is_empty());
+        assert!(cache.sidebar_for(PlaybackBackend::ExternalSmtc).is_empty());
+        assert_eq!(cache.sidebar_for(PlaybackBackend::Bilibili).len(), 4);
+
+        let mk_card = |id: &str, kind: &str, title: &str| MediaCardItem {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            title: title.to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        };
+
+        // Writing NetEase migrates legacy Bilibili entries into their own bucket, clears legacy
+        // unkeyed `sidebar_playlists`, and rejects foreign kinds from the NetEase bucket.
+        cache.upsert_sidebar_for(
+            PlaybackBackend::NetEase,
+            &[
+                mk_card("ne-1", "ne-playlist", "我喜欢的音乐"),
+                mk_card("fav-rogue", "bili-fav", "不应混入网易云"),
+            ],
+            200,
+        );
+        assert_eq!(cache.schema_version, PLAYLIST_CACHE_SCHEMA_VERSION);
+        assert!(cache.sidebar_playlists.is_empty());
+        let ne_cards = cache.sidebar_for(PlaybackBackend::NetEase);
+        assert_eq!(ne_cards.len(), 1);
+        assert_eq!(ne_cards[0].id, "ne-1");
+        assert_eq!(cache.sidebar_for(PlaybackBackend::Bilibili).len(), 4);
+
+        let serialized = serde_json::to_string(&cache).expect("serialize v4 cache");
+        assert!(
+            !serialized.contains("\"sidebar_playlists\""),
+            "clean v4 cache must omit empty legacy sidebar_playlists field"
+        );
+
+        // Apple Music Native & Web share the apple_music partition; ExternalSmtc never stores.
+        cache.upsert_sidebar_for(
+            PlaybackBackend::AppleMusicNative,
+            &[mk_card("p.am1", "library-playlists", "AM 歌单")],
+            201,
+        );
+        assert_eq!(cache.sidebar_for(PlaybackBackend::AppleMusicWeb).len(), 1);
+        cache.upsert_sidebar_for(
+            PlaybackBackend::ExternalSmtc,
+            &[mk_card("p.ext", "library-playlists", "Should Ignore")],
+            202,
+        );
+        assert!(cache.sidebar_for(PlaybackBackend::ExternalSmtc).is_empty());
+
+        // Clearing Bilibili removes only Bilibili's partition and leaves NetEase / AM untouched.
+        cache.clear_sidebar_for(PlaybackBackend::Bilibili);
+        assert!(cache.sidebar_for(PlaybackBackend::Bilibili).is_empty());
+        assert_eq!(cache.sidebar_for(PlaybackBackend::NetEase).len(), 1);
+        assert_eq!(cache.sidebar_for(PlaybackBackend::AppleMusicNative).len(), 1);
     }
 }

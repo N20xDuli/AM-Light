@@ -936,6 +936,8 @@ impl AppUi {
                 self.settings.spotify_user_id.clear();
                 self.settings.spotify_display_name.clear();
                 self.settings.spotify_is_premium = false;
+                self.bump_sidebar_epoch();
+                self.spotify_auth_epoch = self.spotify_auth_epoch.wrapping_add(1);
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
                 self.spotify_account = None;
@@ -943,6 +945,8 @@ impl AppUi {
                 self.spotify_status.logged_in = false;
                 self.spotify_status.token_captured = false;
                 self.spotify_status.window_visible = false;
+                self.playlist_cache.clear_sidebar_for(PlaybackBackend::Spotify);
+                self.save_playlist_cache_async();
                 if self.settings.playback_backend == PlaybackBackend::Spotify {
                     self.sidebar_playlists.clear();
                     self.recent_history_bundle = PlayHistoryBundle::default();
@@ -1027,6 +1031,7 @@ impl AppUi {
                 self.settings.netease_vip_label.clear();
                 self.settings.netease_vip_level = 0;
                 self.settings.netease_is_vip = false;
+                self.bump_sidebar_epoch();
                 self.save_settings();
                 self.netease_qr = None;
                 self.netease_account = netease_api::NetEaseAccountInfo {
@@ -1042,6 +1047,8 @@ impl AppUi {
                 self.listen_together.mutual_friends.clear();
                 self.listen_together.inbox_invites.clear();
                 self.listen_together.vip_warning = None;
+                self.playlist_cache.clear_sidebar_for(PlaybackBackend::NetEase);
+                self.save_playlist_cache_async();
                 if self.settings.playback_backend == PlaybackBackend::NetEase {
                     self.sidebar_playlists.clear();
                 }
@@ -1113,6 +1120,7 @@ impl AppUi {
                 self.settings.qq_cookie.clear();
                 self.settings.qq_uin.clear();
                 self.settings.qq_nickname.clear();
+                self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
                 self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
@@ -1124,6 +1132,8 @@ impl AppUi {
                     message: "已清除 QQ 音乐登录 Cookie".to_string(),
                     ..Default::default()
                 };
+                self.playlist_cache.clear_sidebar_for(PlaybackBackend::QQMusic);
+                self.save_playlist_cache_async();
                 if self.settings.playback_backend == PlaybackBackend::QQMusic {
                     self.sidebar_playlists.clear();
                 }
@@ -1322,6 +1332,7 @@ impl AppUi {
                 let prev_len = self.settings.local_sources.len();
                 self.settings.local_sources.retain(|s| s.id != id);
                 if self.settings.local_sources.len() != prev_len {
+                    self.bump_sidebar_epoch();
                     sync_backend_runtime_globals(&self.settings);
                     self.save_settings();
                     self.clear_page_mem_cache();
@@ -1333,6 +1344,8 @@ impl AppUi {
                         self.local_folders.clear();
                         self.local_playlists.clear();
                         self.local_home_summary.clear();
+                        self.playlist_cache.clear_sidebar_for(PlaybackBackend::Local);
+                        self.save_playlist_cache_async();
                         if self.settings.playback_backend == PlaybackBackend::Local {
                             self.home_shelves.clear();
                             self.browse_shelves.clear();
@@ -1434,6 +1447,7 @@ impl AppUi {
                 self.settings.bili_cookie.clear();
                 self.settings.bili_nickname.clear();
                 self.settings.bili_uid = 0;
+                self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
                 self.bili_qr = None;
@@ -1442,6 +1456,8 @@ impl AppUi {
                     message: "已退出 B 站账号（当前使用游客模式）".to_string(),
                     ..Default::default()
                 };
+                self.playlist_cache.clear_sidebar_for(PlaybackBackend::Bilibili);
+                self.save_playlist_cache_async();
                 if self.settings.playback_backend == PlaybackBackend::Bilibili {
                     self.sidebar_playlists.clear();
                 }
@@ -1751,21 +1767,23 @@ impl AppUi {
                 self.settings.token_cleared_by_user = true;
                 web_am_player::set_seed_user_token("");
                 self.save_settings();
-                self.sidebar_playlists.clear();
-                self.playlist_cache = PlaylistDiskCache::default();
-                if let Some(p) = PlaylistDiskCache::cache_path() {
-                    if self.wake_hwnd != 0 {
-                        self.rt.spawn(async move {
-                            let _ = tokio::task::spawn_blocking(move || fs::remove_file(p)).await;
-                        });
-                    } else {
-                        let _ = fs::remove_file(p);
-                    }
+                self.playlist_cache
+                    .clear_sidebar_for(PlaybackBackend::AppleMusicNative);
+                self.playlist_cache.details.retain(|_, d| {
+                    !is_sidebar_playlist_kind_for_backend(
+                        &d.kind,
+                        PlaybackBackend::AppleMusicNative,
+                    )
+                });
+                self.save_playlist_cache_async();
+                if self.settings.playback_backend.is_apple_music() {
+                    self.bump_sidebar_epoch();
+                    self.sidebar_playlists.clear();
+                    self.lib_cards.clear();
+                    self.lib_songs.clear();
+                    self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                    self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
                 }
-                self.lib_cards.clear();
-                self.lib_songs.clear();
-                self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
                 self.auth_result = None;
                 self.set_banner("已清除 Media-User-Token".to_string(), false);
             }

@@ -2689,6 +2689,7 @@ fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
         });
         let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
             backend: PlaybackBackend::AppleMusicNative,
+            epoch: ui.sidebar_epoch,
             playlists: vec![MediaCardItem {
                 id: "p.stale".to_string(),
                 kind: "library-playlists".to_string(),
@@ -4453,4 +4454,576 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
             CoUninitialize();
         }
     }
+}
+
+fn make_sidebar_test_card(id: &str, kind: &str, title: &str) -> MediaCardItem {
+    MediaCardItem {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    }
+}
+
+fn create_offscreen_test_renderer(
+    title: windows::core::PCWSTR,
+) -> (windows::Win32::Foundation::HWND, bool, D2DRenderer) {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let (hwnd, com_init) = unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            title,
+            WS_POPUP,
+            -32000,
+            -32000,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("CreateWindowExW");
+        (hwnd, com_init)
+    };
+    let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+    (hwnd, com_init, renderer)
+}
+
+fn destroy_offscreen_test_window(hwnd: windows::Win32::Foundation::HWND, com_init: bool) {
+    use windows::Win32::System::Com::CoUninitialize;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}
+
+#[test]
+fn netease_backend_never_restores_bilibili_sidebar_playlists_from_disk_cache() {
+    use windows::core::w;
+
+    let bili_cards = vec![
+        make_sidebar_test_card("toview", "bili-toview", "稍后再看"),
+        make_sidebar_test_card("history", "bili-history", "观看历史"),
+        make_sidebar_test_card("fav_99", "bili-fav", "B站音频收藏夹"),
+    ];
+    let ne_cards = vec![make_sidebar_test_card(
+        "ne_101",
+        "ne-playlist",
+        "我喜欢的音乐",
+    )];
+
+    // 1. Legacy v3 cache poisoned with Bilibili items never leaks into NetEase (guest or logged in).
+    let legacy_cache = PlaylistDiskCache {
+        schema_version: 3,
+        sidebar_by_backend: HashMap::new(),
+        sidebar_playlists: bili_cards
+            .iter()
+            .map(CachedPlaylistSummary::from_card)
+            .collect(),
+        details: HashMap::new(),
+        last_sync_unix_sec: 1_700_000_000,
+    };
+    assert!(legacy_cache.sidebar_for(PlaybackBackend::NetEase).is_empty());
+    assert_eq!(legacy_cache.sidebar_for(PlaybackBackend::Bilibili).len(), 3);
+
+    let mut guest_ne_settings = AppSettings::default();
+    guest_ne_settings.playback_backend = PlaybackBackend::NetEase;
+    assert!(
+        AppUi::restore_sidebar_playlists_from_cache(
+            &guest_ne_settings,
+            &legacy_cache,
+            PlaybackBackend::NetEase,
+        )
+        .is_empty()
+    );
+
+    let mut authed_ne_settings = guest_ne_settings.clone();
+    authed_ne_settings.netease_uid = 42;
+    authed_ne_settings.netease_cookie = "MUSIC_U=valid_ne_cookie_value".to_string();
+    assert!(
+        AppUi::restore_sidebar_playlists_from_cache(
+            &authed_ne_settings,
+            &legacy_cache,
+            PlaybackBackend::NetEase,
+        )
+        .is_empty()
+    );
+
+    // 2. Live UI switch: Bilibili -> NetEase (guest) -> Bilibili -> NetEase (logged in)
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightNetEaseBiliIsolationTest"));
+    let mut ui = AppUi::new(0);
+    ui.settings.bili_cookie = "SESSDATA=valid_bili_sess; DedeUserID=777".to_string();
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+    let bili_epoch = ui.sidebar_epoch;
+    let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+        backend: PlaybackBackend::Bilibili,
+        epoch: bili_epoch,
+        playlists: bili_cards.clone(),
+    });
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.sidebar_playlists.len(), 3);
+    assert_eq!(ui.playlist_cache.sidebar_for(PlaybackBackend::Bilibili).len(), 3);
+
+    // Switch to NetEase as guest: must NOT show Bilibili playlists!
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert!(
+        ui.sidebar_playlists.is_empty(),
+        "guest NetEase must never retain or restore Bilibili sidebar playlists"
+    );
+
+    // Switch back to Bilibili while still logged in: restores all 3 Bilibili playlists immediately.
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+    assert_eq!(ui.sidebar_playlists.len(), 3);
+    assert!(ui.sidebar_playlists.iter().all(|c| c.kind.starts_with("bili-")));
+
+    // Seed NetEase credentials + NetEase cache bucket, then switch Bilibili -> NetEase.
+    ui.settings.netease_uid = 42;
+    ui.settings.netease_cookie = "MUSIC_U=valid_ne_cookie_value".to_string();
+    ui.playlist_cache
+        .upsert_sidebar_for(PlaybackBackend::NetEase, &ne_cards, 1_700_000_100);
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].kind, "ne-playlist");
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_101");
+
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn stale_async_sidebar_and_library_cards_rejected_after_switch_and_logout() {
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightSidebarEpochGuardTest"));
+    let mut ui = AppUi::new(0);
+    ui.settings.netease_uid = 1001;
+    ui.settings.netease_cookie = "MUSIC_U=ne_tok_1".to_string();
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+
+    // Current-epoch SidebarPlaylistsLoaded succeeds and strips foreign-backend kinds.
+    let epoch_ne_1 = ui.sidebar_epoch;
+    let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+        backend: PlaybackBackend::NetEase,
+        epoch: epoch_ne_1,
+        playlists: vec![
+            make_sidebar_test_card("ne_1", "ne-playlist", "网易云歌单 1"),
+            make_sidebar_test_card("bili_rogue", "bili-fav", "偷渡的 B 站收藏夹"),
+        ],
+    });
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_1");
+
+    // Round-trip switch NetEase -> Bilibili -> NetEase bumps sidebar_epoch, rejecting stale responses.
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert!(ui.sidebar_epoch > epoch_ne_1);
+    let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+        backend: PlaybackBackend::NetEase,
+        epoch: epoch_ne_1,
+        playlists: vec![make_sidebar_test_card("ne_stale", "ne-playlist", "过期歌单")],
+    });
+    let _ = ui.tx.send(AsyncMsg::LibraryCardsLoaded {
+        backend: PlaybackBackend::NetEase,
+        epoch: epoch_ne_1,
+        route_key: "playlists".to_string(),
+        cards: vec![make_sidebar_test_card("ne_stale_lib", "ne-playlist", "过期库歌单")],
+    });
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_1");
+
+    // Same-backend logout clears live sidebar & disk bucket and rejects stale responses/verifications.
+    let pre_logout_epoch = ui.sidebar_epoch;
+    ui.execute_action(UiAction::ClearNetEaseAuth);
+    assert!(ui.sidebar_playlists.is_empty());
+    assert!(ui.playlist_cache.sidebar_for(PlaybackBackend::NetEase).is_empty());
+    assert!(ui.sidebar_epoch > pre_logout_epoch);
+
+    let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+        backend: PlaybackBackend::NetEase,
+        epoch: pre_logout_epoch,
+        playlists: vec![make_sidebar_test_card("ne_after_logout", "ne-playlist", "登出后残留")],
+    });
+    let _ = ui.tx.send(AsyncMsg::NetEaseAccountVerified {
+        cookie: "MUSIC_U=ne_tok_1".to_string(),
+        info: netease_api::NetEaseAccountInfo {
+            logged_in: true,
+            uid: 1001,
+            nickname: "OldUser".to_string(),
+            ..Default::default()
+        },
+    });
+    // Guest LibraryCardsLoaded("playlists") populates lib_cards for browsing but NOT sidebar_playlists.
+    let _ = ui.tx.send(AsyncMsg::LibraryCardsLoaded {
+        backend: PlaybackBackend::NetEase,
+        epoch: ui.sidebar_epoch,
+        route_key: "playlists".to_string(),
+        cards: vec![make_sidebar_test_card("ne_guest_chart", "ne-playlist", "游客推荐歌单")],
+    });
+    ui.drain_messages(&mut renderer);
+    assert!(
+        ui.sidebar_playlists.is_empty(),
+        "post-logout stale payloads and guest playlist pages must not populate sidebar_playlists"
+    );
+    assert!(!ui.netease_account.logged_in);
+    assert_eq!(ui.settings.netease_uid, 0);
+    assert_eq!(
+        ui.lib_cards.get("playlists").map(Vec::len),
+        Some(1),
+        "guest playlists route may still render browse fallback in lib_cards"
+    );
+
+    // Bilibili incomplete fav-only LibraryCardsLoaded must not clobber built-in 稍后再看 / 观看历史.
+    ui.settings.bili_cookie = "SESSDATA=ok; DedeUserID=888".to_string();
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+    let bili_ep = ui.sidebar_epoch;
+    let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+        backend: PlaybackBackend::Bilibili,
+        epoch: bili_ep,
+        playlists: vec![
+            make_sidebar_test_card("toview", "bili-toview", "稍后再看"),
+            make_sidebar_test_card("history", "bili-history", "观看历史"),
+            make_sidebar_test_card("fav_1", "bili-fav", "收藏夹 1"),
+        ],
+    });
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.sidebar_playlists.len(), 3);
+
+    let _ = ui.tx.send(AsyncMsg::LibraryCardsLoaded {
+        backend: PlaybackBackend::Bilibili,
+        epoch: bili_ep,
+        route_key: "playlists".to_string(),
+        cards: vec![make_sidebar_test_card("fav_1", "bili-fav", "收藏夹 1")],
+    });
+    ui.drain_messages(&mut renderer);
+    assert_eq!(
+        ui.sidebar_playlists.len(),
+        3,
+        "fav-only LibraryCardsLoaded must not strip Bilibili 稍后再看 / 观看历史"
+    );
+
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn am_sidebar_cache_refresh_and_auth_clears_isolate_other_backends() {
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightCrossBackendClearTest"));
+    let mut ui = AppUi::new(0);
+    ui.settings.user_token = "am_user_token_demo".to_string();
+    ui.settings.netease_uid = 77;
+    ui.settings.netease_cookie = "MUSIC_U=ne_live_cookie".to_string();
+    ui.settings.bili_cookie = "SESSDATA=bili_live_cookie; DedeUserID=9".to_string();
+
+    ui.playlist_cache.upsert_sidebar_for(
+        PlaybackBackend::NetEase,
+        &[make_sidebar_test_card("ne_pl_1", "ne-playlist", "网易云主歌单")],
+        1_700_000_010,
+    );
+    ui.playlist_cache.upsert_sidebar_for(
+        PlaybackBackend::Bilibili,
+        &[make_sidebar_test_card("fav_b1", "bili-fav", "B站收藏夹")],
+        1_700_000_011,
+    );
+    ui.playlist_cache.upsert_detail(
+        &ContainerDetailData {
+            id: "p.am_detail".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "AM Detail".to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: Vec::new(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        },
+        1_700_000_012,
+    );
+    ui.playlist_cache.upsert_detail(
+        &ContainerDetailData {
+            id: "ne_detail".to_string(),
+            kind: "ne-playlist".to_string(),
+            title: "NE Detail".to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            motion_video_url: None,
+            tracks: Vec::new(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        },
+        1_700_000_013,
+    );
+
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_pl_1");
+
+    // 1. Background AM sidebar cache refresh while on NetEase updates ONLY AM's partition.
+    let am_cards = vec![make_sidebar_test_card(
+        "p.am_new",
+        "library-playlists",
+        "AM 迁移新歌单",
+    )];
+    let _ = ui
+        .tx
+        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(am_cards.clone()));
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_pl_1");
+    assert_eq!(
+        ui.playlist_cache.sidebar_for(PlaybackBackend::NetEase).len(),
+        1
+    );
+    assert_eq!(
+        ui.playlist_cache
+            .sidebar_for(PlaybackBackend::AppleMusicNative)
+            .len(),
+        1
+    );
+
+    // 2. ClearUserToken while on NetEase removes ONLY Apple Music sidebar & detail cache entries.
+    let epoch_before_am_clear = ui.sidebar_epoch;
+    ui.execute_action(UiAction::ClearUserToken);
+    assert_eq!(
+        ui.sidebar_epoch, epoch_before_am_clear,
+        "ClearUserToken while on NetEase must not invalidate NetEase sidebar_epoch"
+    );
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_pl_1");
+    assert!(ui
+        .playlist_cache
+        .sidebar_for(PlaybackBackend::AppleMusicNative)
+        .is_empty());
+    assert!(!ui.playlist_cache.details.contains_key("p.am_detail"));
+    assert!(ui.playlist_cache.details.contains_key("ne_detail"));
+    assert_eq!(
+        ui.playlist_cache.sidebar_for(PlaybackBackend::NetEase).len(),
+        1
+    );
+    assert_eq!(
+        ui.playlist_cache
+            .sidebar_for(PlaybackBackend::Bilibili)
+            .len(),
+        1
+    );
+
+    // Late AmSidebarPlaylistsCacheRefreshed after ClearUserToken must be dropped.
+    let _ = ui
+        .tx
+        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(am_cards));
+    ui.drain_messages(&mut renderer);
+    assert!(ui
+        .playlist_cache
+        .sidebar_for(PlaybackBackend::AppleMusicNative)
+        .is_empty());
+
+    // 3. ClearBiliAuth clears Bilibili's disk partition without touching active NetEase sidebar.
+    ui.execute_action(UiAction::ClearBiliAuth);
+    assert!(ui
+        .playlist_cache
+        .sidebar_for(PlaybackBackend::Bilibili)
+        .is_empty());
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "ne_pl_1");
+    assert_eq!(
+        ui.playlist_cache.sidebar_for(PlaybackBackend::NetEase).len(),
+        1
+    );
+
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn external_smtc_sidebar_and_library_never_fall_through_to_apple_music() {
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightExternalSmtcIsolationTest"));
+    let mut ui = AppUi::new(0);
+    ui.settings.user_token = "am_token_present".to_string();
+    ui.playlist_cache.upsert_sidebar_for(
+        PlaybackBackend::AppleMusicNative,
+        &[make_sidebar_test_card(
+            "p.am_1",
+            "library-playlists",
+            "AM 播放列表",
+        )],
+        1_700_000_050,
+    );
+
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::ExternalSmtc));
+    assert!(ui.sidebar_playlists.is_empty());
+    assert!(ui
+        .playlist_cache
+        .sidebar_for(PlaybackBackend::ExternalSmtc)
+        .is_empty());
+
+    ui.fetch_sidebar_playlists();
+    ui.fetch_library_route(&PageRoute::LibPlaylists);
+    assert_eq!(
+        ui.lib_in_flight
+            .get("playlists")
+            .map(|c| c.load(std::sync::atomic::Ordering::Acquire)),
+        Some(0),
+        "ExternalSmtc fetch_library_route must return early without spawning Apple Music API tasks"
+    );
+
+    let _ = ui.tx.send(AsyncMsg::SidebarPlaylistsLoaded {
+        backend: PlaybackBackend::ExternalSmtc,
+        epoch: ui.sidebar_epoch,
+        playlists: vec![make_sidebar_test_card(
+            "p.am_leaked",
+            "library-playlists",
+            "Leaked AM Playlist",
+        )],
+    });
+    ui.drain_messages(&mut renderer);
+    assert!(ui.sidebar_playlists.is_empty());
+    assert!(ui
+        .playlist_cache
+        .sidebar_for(PlaybackBackend::ExternalSmtc)
+        .is_empty());
+
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn local_playlists_persist_per_backend_and_cache_scans_ignore_foreign_details() {
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightLocalAndDetailsIsolationTest"));
+    let mut ui = AppUi::new(0);
+    ui.settings.local_sources.push(LocalNasSource {
+        id: "src-local-1".to_string(),
+        name: "My Music".to_string(),
+        kind: LocalSourceKind::LocalFolder,
+        path_or_url: "C:\\Music".to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        recursive: true,
+    });
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Local));
+
+    let bundle = local_media::LocalHomeBundle {
+        playlists: vec![local_media::LocalCard {
+            id: "local-pl-1".to_string(),
+            kind: "local-playlist".to_string(),
+            title: "本地歌单 A".to_string(),
+            subtitle: "2 首".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }],
+        folders: vec![local_media::LocalCard {
+            id: "local-dir-1".to_string(),
+            kind: "local-folder".to_string(),
+            title: "FLAC 文件夹".to_string(),
+            subtitle: "10 首".to_string(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        }],
+        ..Default::default()
+    };
+    let _ = ui.tx.send(AsyncMsg::LocalHomeLoaded(bundle.clone()));
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.sidebar_playlists.len(), 2);
+    assert_eq!(ui.playlist_cache.sidebar_for(PlaybackBackend::Local).len(), 2);
+
+    // Switching away and back restores Local playlists from Local's own disk partition.
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert!(ui.sidebar_playlists.is_empty());
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Local));
+    assert_eq!(ui.sidebar_playlists.len(), 2);
+
+    // Removing the last local source clears live sidebar + Local cache and drops stale scans.
+    ui.execute_action(UiAction::RemoveLocalSource("src-local-1".to_string()));
+    assert!(ui.sidebar_playlists.is_empty());
+    assert!(ui.playlist_cache.sidebar_for(PlaybackBackend::Local).is_empty());
+    let _ = ui.tx.send(AsyncMsg::LocalHomeLoaded(bundle));
+    ui.drain_messages(&mut renderer);
+    assert!(
+        ui.sidebar_playlists.is_empty(),
+        "stale LocalHomeLoaded after removing all sources must be ignored"
+    );
+
+    // Seed playlist_cache.details across Apple Music, NetEase, and Bilibili.
+    let mk_detail = |id: &str, kind: &str, track_id: &str, track_name: &str| ContainerDetailData {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        title: id.to_string(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks: vec![test_track(track_id, track_name, "Artist")],
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    };
+    ui.playlist_cache.upsert_detail(
+        &mk_detail("p.am_only", "library-playlists", "111", "SharedNeedle AppleTrack"),
+        1_700_000_200,
+    );
+    ui.playlist_cache.upsert_detail(
+        &mk_detail("ne_only", "ne-playlist", "ne:222", "SharedNeedle NetEaseTrack"),
+        1_700_000_201,
+    );
+    ui.playlist_cache.upsert_detail(
+        &mk_detail("bili_only", "bili-fav", "bili:BV1:1", "SharedNeedle BiliTrack"),
+        1_700_000_202,
+    );
+
+    // Local search on NetEase must only match NetEase's cached playlist tracks.
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    ui.search_query = "SharedNeedle".to_string();
+    ui.refresh_local_search_matches();
+    assert_eq!(ui.search_local_songs.len(), 1);
+    assert_eq!(ui.search_local_songs[0].name, "SharedNeedle NetEaseTrack");
+
+    // AM background playlist sync snapshot must ignore foreign-backend cached details.
+    let am_sync_snap = AppUi::snapshot_cached_playlist_sync_state(
+        &ui.playlist_cache,
+        &ui.detail_mem_cache,
+        PlaybackBackend::AppleMusicNative,
+    );
+    assert!(am_sync_snap.contains_key("p.am_only"));
+    assert!(!am_sync_snap.contains_key("ne_only"));
+    assert!(!am_sync_snap.contains_key("bili_only"));
+
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
 }

@@ -554,6 +554,7 @@ impl AppUi {
         self.settings.user_token = norm.clone();
         self.settings.token_cleared_by_user = false;
         web_am_player::set_seed_user_token(&self.settings.user_token);
+        self.bump_sidebar_epoch();
         self.save_settings();
         self.token_box_focused = false;
 

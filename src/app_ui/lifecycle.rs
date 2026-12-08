@@ -54,11 +54,11 @@ impl AppUi {
         } else {
             PlaylistDiskCache::default()
         };
-        let initial_sidebar_pls = playlist_cache
-            .sidebar_playlists
-            .iter()
-            .map(CachedPlaylistSummary::to_card)
-            .collect();
+        let initial_sidebar_pls = Self::restore_sidebar_playlists_from_cache(
+            &settings,
+            &playlist_cache,
+            settings.playback_backend,
+        );
         let has_ne_cookie = netease_api::has_music_u_cookie(&settings.netease_cookie);
         let init_ne_account = netease_api::NetEaseAccountInfo {
             logged_in: has_ne_cookie,
@@ -256,6 +256,8 @@ impl AppUi {
             lib_cards: HashMap::new(),
             lib_songs: Vec::new(),
             sidebar_playlists: initial_sidebar_pls,
+            sidebar_epoch: 0,
+            spotify_auth_epoch: 0,
             detail_data: None,
             detail_loading: false,
             artist_release_tab: 0,
@@ -1451,11 +1453,57 @@ impl AppUi {
             let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
             if let Some(cfg) = to_write {
                 let _ = tokio::task::spawn_blocking(move || {
-                    cfg.save();
+                    cfg.save_to_paths(&AppSettings::config_paths());
                 })
                 .await;
             }
         });
+    }
+
+    pub(in crate::app_ui) fn settings_have_sidebar_playlist_credentials(
+        settings: &AppSettings,
+        backend: PlaybackBackend,
+    ) -> bool {
+        match backend {
+            PlaybackBackend::NetEase => {
+                settings.netease_uid > 0
+                    && netease_api::has_music_u_cookie(&settings.netease_cookie)
+            }
+            PlaybackBackend::QQMusic => !settings.qq_cookie.trim().is_empty(),
+            PlaybackBackend::Bilibili => !settings.bili_cookie.trim().is_empty(),
+            PlaybackBackend::Spotify => {
+                !settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session()
+            }
+            PlaybackBackend::Local => !settings.local_sources.is_empty(),
+            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                !settings.user_token.trim().is_empty()
+            }
+            PlaybackBackend::ExternalSmtc => false,
+        }
+    }
+
+    pub(in crate::app_ui) fn has_sidebar_playlist_credentials(
+        &self,
+        backend: PlaybackBackend,
+    ) -> bool {
+        Self::settings_have_sidebar_playlist_credentials(&self.settings, backend)
+    }
+
+    pub(in crate::app_ui) fn restore_sidebar_playlists_from_cache(
+        settings: &AppSettings,
+        playlist_cache: &PlaylistDiskCache,
+        backend: PlaybackBackend,
+    ) -> Vec<MediaCardItem> {
+        if Self::settings_have_sidebar_playlist_credentials(settings, backend) {
+            playlist_cache.sidebar_for(backend)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(in crate::app_ui) fn bump_sidebar_epoch(&mut self) -> u64 {
+        self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
+        self.sidebar_epoch
     }
 
     /// Synchronously flushes any debounced `settings_v2.json` and `playlist_cache` writes before window exit
@@ -1474,7 +1522,7 @@ impl AppUi {
                 .ok()
                 .and_then(|mut g| g.take())
                 .unwrap_or_else(|| self.settings.clone());
-            to_write.save();
+            to_write.save_to_paths(&AppSettings::config_paths());
         }
         if self
             .playlist_cache_dirty
@@ -3355,6 +3403,7 @@ impl AppUi {
             return;
         }
         let backend = self.settings.playback_backend;
+        let sidebar_epoch = self.sidebar_epoch;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         let sf = self.settings.storefront.clone();
@@ -3434,10 +3483,12 @@ impl AppUi {
                             let cards = parse_media_cards_slice(&items, "library-playlists");
                             let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                                 backend,
+                                epoch: sidebar_epoch,
                                 playlists: cards.clone(),
                             });
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend,
+                                epoch: sidebar_epoch,
                                 route_key: "playlists".to_string(),
                                 cards,
                             });
@@ -3446,6 +3497,7 @@ impl AppUi {
                             let cards = parse_media_cards_slice(&items, "library-albums");
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend,
+                                epoch: sidebar_epoch,
                                 route_key: "albums".to_string(),
                                 cards,
                             });
@@ -3454,6 +3506,7 @@ impl AppUi {
                             let cards = parse_media_cards_slice(&items, "library-albums");
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend,
+                                epoch: sidebar_epoch,
                                 route_key: "recent".to_string(),
                                 cards,
                             });
@@ -3494,6 +3547,7 @@ impl AppUi {
                             let cards = parse_media_cards_slice(&items, "library-artists");
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend,
+                                epoch: sidebar_epoch,
                                 route_key: "artists".to_string(),
                                 cards,
                             });
@@ -3574,6 +3628,7 @@ impl AppUi {
                             .collect();
                         let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                             backend,
+                            epoch: sidebar_epoch,
                             route_key: "playlists".to_string(),
                             cards: mapped,
                         });
@@ -3642,6 +3697,7 @@ impl AppUi {
                             .collect();
                         let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                             backend,
+                            epoch: sidebar_epoch,
                             route_key: "playlists".to_string(),
                             cards: mapped,
                         });
@@ -3683,10 +3739,10 @@ impl AppUi {
                         cards,
                     });
                     if let Some(favs) = f_res {
-                        let mapped: Vec<MediaCardItem> =
-                            favs.into_iter().map(bili_card_to_media_card).collect();
+                        let mapped = build_bili_sidebar_playlists(favs);
                         let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                             backend,
+                            epoch: sidebar_epoch,
                             route_key: "playlists".to_string(),
                             cards: mapped,
                         });
@@ -3719,10 +3775,12 @@ impl AppUi {
                             pls.into_iter().map(spotify_card_to_media_card).collect();
                         let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                             backend,
+                            epoch: sidebar_epoch,
                             playlists: mapped.clone(),
                         });
                         let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                             backend,
+                            epoch: sidebar_epoch,
                             route_key: "playlists".to_string(),
                             cards: mapped,
                         });

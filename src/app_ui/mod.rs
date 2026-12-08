@@ -298,6 +298,8 @@ pub struct AppUi {
     pub lib_cards: HashMap<String, Vec<MediaCardItem>>,
     pub lib_songs: Vec<AgentTrackInput>,
     pub sidebar_playlists: Vec<MediaCardItem>,
+    pub sidebar_epoch: u64,
+    spotify_auth_epoch: u64,
     pub detail_data: Option<ContainerDetailData>,
     pub detail_loading: bool,
     pub artist_release_tab: usize, // 0 = 全部, 1..=N = specific ArtistReleaseSection

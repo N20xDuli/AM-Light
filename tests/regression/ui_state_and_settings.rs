@@ -1316,7 +1316,10 @@ fn test_bug3_cover_artwork_accuracy_smtc_renderer_and_app_ui() {
     assert!(!tc.is_awaiting_fresh_thumb());
 
     // --- C. app_ui schema version, cache keys, URL upgrade safety & optimistic track switch ---
-    assert_eq!(PLAYLIST_CACHE_SCHEMA_VERSION, 3, "schema v3 forces legacy truncated v2 caches to revalidate");
+    assert_eq!(
+        PLAYLIST_CACHE_SCHEMA_VERSION, 4,
+        "schema v4 partitions sidebar playlists per backend and forces legacy unpartitioned caches to revalidate"
+    );
     assert_ne!(
         make_smtc_artwork_key("Song", "Artist", "Album", "B64_V1"),
         make_smtc_artwork_key("Song", "Artist", "Album", "B64_V2")

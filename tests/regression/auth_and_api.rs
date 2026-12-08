@@ -995,6 +995,7 @@ fn test_v0212_am_playlist_pagination_and_fast_search_overhaul() {
         AppUi, MediaCardItem, PageRoute, PlaylistDiskCache, SearchCatalogPayload, UiAction,
         PLAYLIST_CACHE_SCHEMA_VERSION,
     };
+    use am_light_lib::backends::PlaybackBackend;
 
     // 1. Apple Music pagination URL helpers preserve query params (`include`, `extend`, `limit`, `l`)
     let init_tracks =
@@ -1043,9 +1044,9 @@ fn test_v0212_am_playlist_pagination_and_fast_search_overhaul() {
         });
     }
     let mut cache = PlaylistDiskCache::default();
-    cache.upsert_sidebar(&many_pls, 1_700_000_000);
+    cache.upsert_sidebar_for(PlaybackBackend::AppleMusicNative, &many_pls, 1_700_000_000);
     assert_eq!(cache.schema_version, PLAYLIST_CACHE_SCHEMA_VERSION);
-    assert_eq!(cache.sidebar_playlists.len(), 85);
+    assert_eq!(cache.sidebar_for(PlaybackBackend::AppleMusicNative).len(), 85);
 
     // 3. Search zero-redraw typing, instant local matches, 0ms LRU cache hit, and stale seq guard
     let mut ui = AppUi::new(0);

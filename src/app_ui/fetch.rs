@@ -1033,7 +1033,9 @@ impl AppUi {
         self.lib_songs.clear();
         self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
         self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
-        self.sidebar_playlists.clear();
+        self.bump_sidebar_epoch();
+        self.sidebar_playlists =
+            Self::restore_sidebar_playlists_from_cache(&self.settings, &self.playlist_cache, next);
         self.clear_page_mem_cache();
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
         self.detail_data = None;
@@ -1142,7 +1144,7 @@ impl AppUi {
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
             if let Ok(info) = netease_api::verify_account(&cookie).await {
-                let _ = tx.send(AsyncMsg::NetEaseAccountVerified(info));
+                let _ = tx.send(AsyncMsg::NetEaseAccountVerified { cookie, info });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -1154,15 +1156,18 @@ impl AppUi {
         self.rt.spawn(async move {
             match qq_api::verify_account(&cookie).await {
                 Ok(info) => {
-                    let _ = tx.send(AsyncMsg::QQAccountVerified(info));
+                    let _ = tx.send(AsyncMsg::QQAccountVerified { cookie, info });
                     Self::post_ui_wake(hwnd);
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::QQAccountVerified(qq_api::QQAccountInfo {
-                        logged_in: false,
-                        message: e.clone(),
-                        ..Default::default()
-                    }));
+                    let _ = tx.send(AsyncMsg::QQAccountVerified {
+                        cookie,
+                        info: qq_api::QQAccountInfo {
+                            logged_in: false,
+                            message: e.clone(),
+                            ..Default::default()
+                        },
+                    });
                     if show_error_banner {
                         let _ = tx.send(AsyncMsg::BannerError(format!("验证 QQ 音乐账号失败: {e}")));
                     }
@@ -1178,6 +1183,7 @@ impl AppUi {
             return false;
         }
         self.settings.netease_cookie = norm.clone();
+        self.bump_sidebar_epoch();
         self.netease_account.logged_in = true;
         self.netease_account.message = "已保存网易云 Cookie，正在验证账号并同步歌单...".to_string();
         self.save_settings();
@@ -1205,6 +1211,7 @@ impl AppUi {
         if !uin.is_empty() {
             self.settings.qq_uin = uin;
         }
+        self.bump_sidebar_epoch();
         sync_backend_runtime_globals(&self.settings);
         self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
         self.qq_qr_session = None;
@@ -1224,15 +1231,18 @@ impl AppUi {
         self.rt.spawn(async move {
             match bilibili_api::verify_account(&cookie).await {
                 Ok(info) => {
-                    let _ = tx.send(AsyncMsg::BiliAccountVerified(info));
+                    let _ = tx.send(AsyncMsg::BiliAccountVerified { cookie, info });
                     Self::post_ui_wake(hwnd);
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::BiliAccountVerified(bilibili_api::BiliAccountInfo {
-                        logged_in: false,
-                        message: e.clone(),
-                        ..Default::default()
-                    }));
+                    let _ = tx.send(AsyncMsg::BiliAccountVerified {
+                        cookie,
+                        info: bilibili_api::BiliAccountInfo {
+                            logged_in: false,
+                            message: e.clone(),
+                            ..Default::default()
+                        },
+                    });
                     if show_error_banner {
                         let _ = tx.send(AsyncMsg::BannerError(format!("验证 B 站账号失败: {e}")));
                     }
@@ -1250,6 +1260,7 @@ impl AppUi {
             return false;
         }
         self.settings.bili_cookie = trimmed.to_string();
+        self.bump_sidebar_epoch();
         sync_backend_runtime_globals(&self.settings);
         self.bili_qr = None;
         self.bili_account.message = "已保存 B 站 Cookie，正在验证账号并同步收藏夹...".to_string();
@@ -1280,6 +1291,7 @@ impl AppUi {
     pub fn verify_spotify_account_async(&self, token: String, show_error_banner: bool) {
         let parsed = spotify_api::parse_spotify_credential(&token);
         let has_dpapi = spotify_api::has_saved_session();
+        let auth_epoch = self.spotify_auth_epoch;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
@@ -1297,17 +1309,23 @@ impl AppUi {
             };
             match res {
                 Ok(info) => {
-                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified(info));
+                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified {
+                        token,
+                        auth_epoch,
+                        info,
+                    });
                     Self::post_ui_wake(hwnd);
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified(
-                        spotify_api::SpotifyAccountInfo {
+                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified {
+                        token,
+                        auth_epoch,
+                        info: spotify_api::SpotifyAccountInfo {
                             logged_in: false,
                             message: e.clone(),
                             ..Default::default()
                         },
-                    ));
+                    });
                     if show_error_banner {
                         let _ = tx.send(AsyncMsg::BannerError(e));
                     }
@@ -1368,6 +1386,8 @@ impl AppUi {
         } else if Self::is_spotify_cookie_secret(&self.settings.spotify_token) {
             self.settings.spotify_token.clear();
         }
+        self.bump_sidebar_epoch();
+        self.spotify_auth_epoch = self.spotify_auth_epoch.wrapping_add(1);
         self.spotify_token_box_focused = false;
         let msg = if is_sp_dc {
             "已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库..."
@@ -1415,6 +1435,8 @@ impl AppUi {
                 self.settings.spotify_token.clear();
                 self.save_settings();
             }
+            self.bump_sidebar_epoch();
+            self.spotify_auth_epoch = self.spotify_auth_epoch.wrapping_add(1);
             if self.wake_hwnd != 0 {
                 self.verify_spotify_account_async(clean, false);
             }
@@ -1424,6 +1446,8 @@ impl AppUi {
             return false;
         }
         self.settings.spotify_token = clean.clone();
+        self.bump_sidebar_epoch();
+        self.spotify_auth_epoch = self.spotify_auth_epoch.wrapping_add(1);
         self.save_settings();
         if self.wake_hwnd != 0 {
             self.verify_spotify_account_async(clean, false);
@@ -1958,6 +1982,7 @@ impl AppUi {
             PlaybackBackend::Bilibili => {
                 let ck = non_empty_opt(&self.settings.bili_cookie);
                 let logged_in = ck.is_some();
+                let sidebar_epoch = self.sidebar_epoch;
                 let g_home = InFlightGuard::acquire(&self.home_in_flight, hwnd);
                 let g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
                 self.rt.spawn(async move {
@@ -1965,37 +1990,11 @@ impl AppUi {
                     match bilibili_api::fetch_home_bundle(ck.as_deref()).await {
                         Ok(bundle) => {
                             if logged_in {
-                                let mut sidebar_cards: Vec<MediaCardItem> = vec![
-                                    MediaCardItem {
-                                        id: "toview".to_string(),
-                                        kind: "bili-toview".to_string(),
-                                        title: "稍后再看".to_string(),
-                                        subtitle: "B 站稍后再看列表".to_string(),
-                                        description: String::new(),
-                                        artwork_url: None,
-                                        badge: Some("稍后再看".to_string()),
-                                        track_input: None,
-                                    },
-                                    MediaCardItem {
-                                        id: "history".to_string(),
-                                        kind: "bili-history".to_string(),
-                                        title: "观看历史".to_string(),
-                                        subtitle: "B 站云端历史记录".to_string(),
-                                        description: String::new(),
-                                        artwork_url: None,
-                                        badge: Some("历史".to_string()),
-                                        track_input: None,
-                                    },
-                                ];
-                                sidebar_cards.extend(
-                                    bundle
-                                        .fav_folders
-                                        .iter()
-                                        .cloned()
-                                        .map(bili_card_to_media_card),
-                                );
+                                let sidebar_cards =
+                                    build_bili_sidebar_playlists(bundle.fav_folders.iter().cloned());
                                 let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                                     backend,
+                                    epoch: sidebar_epoch,
                                     playlists: sidebar_cards,
                                 });
                             }
@@ -2016,6 +2015,7 @@ impl AppUi {
                 // AND unauthenticated Guest Browsing (Charts, Categories, Featured Playlists).
                 let tok = self.settings.spotify_token.trim().to_string();
                 let has_auth = !tok.is_empty() || spotify_api::has_saved_session();
+                let sidebar_epoch = self.sidebar_epoch;
                 let g_home = InFlightGuard::acquire(&self.home_in_flight, hwnd);
                 let g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
                 self.rt.spawn(async move {
@@ -2031,6 +2031,7 @@ impl AppUi {
                                     .collect();
                                 let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                                     backend,
+                                    epoch: sidebar_epoch,
                                     playlists,
                                 });
                             }
@@ -2414,7 +2415,11 @@ impl AppUi {
         if self.search_local_songs.len() < 5 {
             const MAX_CACHE_TRACK_SCAN: usize = 4_000;
             let mut scanned = 0usize;
+            let active_backend = self.settings.playback_backend;
             'cache_scan: for det in self.playlist_cache.details.values() {
+                if !is_sidebar_playlist_kind_for_backend(&det.kind, active_backend) {
+                    continue;
+                }
                 for tr in &det.tracks {
                     if self.search_local_songs.len() >= 5 || scanned >= MAX_CACHE_TRACK_SCAN {
                         break 'cache_scan;
@@ -2726,11 +2731,12 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         let backend = self.settings.playback_backend;
+        let epoch = self.sidebar_epoch;
         match backend {
             PlaybackBackend::NetEase => {
                 let uid = self.settings.netease_uid;
                 let ck = self.settings.netease_cookie.clone();
-                if uid == 0 || ck.trim().is_empty() {
+                if uid == 0 || !netease_api::has_music_u_cookie(&ck) {
                     return;
                 }
                 self.rt.spawn(async move {
@@ -2750,6 +2756,7 @@ impl AppUi {
                             .collect();
                         let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                             backend: PlaybackBackend::NetEase,
+                            epoch,
                             playlists: cards,
                         });
                         Self::post_ui_wake(hwnd);
@@ -2779,6 +2786,7 @@ impl AppUi {
                             .collect();
                         let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                             backend: PlaybackBackend::QQMusic,
+                            epoch,
                             playlists: cards,
                         });
                         Self::post_ui_wake(hwnd);
@@ -2810,6 +2818,7 @@ impl AppUi {
                         }
                         let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                             backend: PlaybackBackend::Local,
+                            epoch,
                             playlists: cards,
                         });
                         Self::post_ui_wake(hwnd);
@@ -2823,33 +2832,13 @@ impl AppUi {
                     return;
                 }
                 self.rt.spawn(async move {
-                    let mut cards: Vec<MediaCardItem> = vec![
-                        MediaCardItem {
-                            id: "toview".to_string(),
-                            kind: "bili-toview".to_string(),
-                            title: "稍后再看".to_string(),
-                            subtitle: "B 站稍后再看列表".to_string(),
-                            description: String::new(),
-                            artwork_url: None,
-                            badge: Some("稍后再看".to_string()),
-                            track_input: None,
-                        },
-                        MediaCardItem {
-                            id: "history".to_string(),
-                            kind: "bili-history".to_string(),
-                            title: "观看历史".to_string(),
-                            subtitle: "B 站云端历史记录".to_string(),
-                            description: String::new(),
-                            artwork_url: None,
-                            badge: Some("历史".to_string()),
-                            track_input: None,
-                        },
-                    ];
-                    if let Ok(favs) = bilibili_api::fetch_user_favorites(&ck).await {
-                        cards.extend(favs.into_iter().map(bili_card_to_media_card));
-                    }
+                    let favs = bilibili_api::fetch_user_favorites(&ck)
+                        .await
+                        .unwrap_or_default();
+                    let cards = build_bili_sidebar_playlists(favs);
                     let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                         backend: PlaybackBackend::Bilibili,
+                        epoch,
                         playlists: cards,
                     });
                     Self::post_ui_wake(hwnd);
@@ -2867,6 +2856,7 @@ impl AppUi {
                             pls.into_iter().map(spotify_card_to_media_card).collect();
                         let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                             backend: PlaybackBackend::Spotify,
+                            epoch,
                             playlists: cards,
                         });
                         Self::post_ui_wake(hwnd);
@@ -2874,7 +2864,8 @@ impl AppUi {
                 });
                 return;
             }
-            _ => {}
+            PlaybackBackend::ExternalSmtc => return,
+            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {}
         }
 
         let Some(utok) = non_empty_opt(&self.settings.user_token) else {
@@ -2894,6 +2885,7 @@ impl AppUi {
                 let cards = parse_media_cards_slice(&items, "library-playlists");
                 let _ = tx.send(AsyncMsg::SidebarPlaylistsLoaded {
                     backend,
+                    epoch,
                     playlists: cards,
                 });
                 Self::post_ui_wake(hwnd);
