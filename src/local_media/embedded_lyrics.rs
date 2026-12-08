@@ -1196,6 +1196,7 @@ pub(super) fn build_local_track_record(
     disk_index: Option<&mut DiskIndexFile>,
     dir_cache: &mut HashMap<String, DirImageInventory>,
     index_dirty: &mut bool,
+    mut local_art_keys: Option<&mut HashSet<String>>,
 ) -> Option<TrackRecord> {
     let owned_meta;
     let meta_fs = match prefetched_meta {
@@ -1226,7 +1227,10 @@ pub(super) fn build_local_track_record(
         .unwrap_or_else(|| parent_dir.to_string_lossy().to_string());
     let folder_id = format!("fld-{}", &md5_hex(canonical_path_key(parent_dir).as_bytes())[..16]);
 
-    // Try incremental disk cache first (self-healing if cached `local-art://` file was pruned!)
+    // Try incremental disk cache first (self-healing if cached `local-art://` file was pruned!).
+    // Scans pass a once-per-scan `local_art_cache` key snapshot so liveness is an O(1) RAM lookup
+    // instead of one `fs::metadata` syscall per track.
+    let keys_snapshot = local_art_keys.as_deref();
     let cached_hit = disk_index
         .as_deref()
         .and_then(|idx| idx.entries.get(&canon_key))
@@ -1235,7 +1239,7 @@ pub(super) fn build_local_track_record(
                 && e.mtime_secs == mtime_secs
                 && e.artwork_url
                     .as_deref()
-                    .is_none_or(local_artwork_cache_exists)
+                    .is_none_or(|u| local_art_url_is_live(u, keys_snapshot))
         })
         .cloned();
 
@@ -1302,6 +1306,18 @@ pub(super) fn build_local_track_record(
         new_entry
     };
 
+    // Keep the scan's key snapshot current so sibling tracks sharing a freshly re-extracted cover
+    // hit the O(1) fast path instead of re-parsing their audio files too.
+    if let Some(keys) = local_art_keys.as_deref_mut() {
+        if let Some(k) = entry
+            .artwork_url
+            .as_deref()
+            .and_then(crate::am_api::local_artwork_url_cache_key)
+        {
+            keys.insert(k);
+        }
+    }
+
     register_local_path_and_lyrics(&track_id, path);
 
     let effective_artwork = entry.artwork_url.or_else(|| {
@@ -1364,6 +1380,7 @@ pub fn tracks_from_local_file_paths(paths: &[PathBuf]) -> Vec<AgentTrackInput> {
             None,
             &mut dir_cache,
             &mut dummy_dirty,
+            None,
         ) {
             records.push(rec);
         }
@@ -1422,6 +1439,7 @@ pub(super) fn parse_m3u_playlist(
                     None,
                     &mut dir_cache,
                     &mut dummy_dirty,
+                    None,
                 ) {
                     tracks.push(rec.track.clone());
                     extra_records.push(rec);
@@ -1490,6 +1508,18 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut unreachable_root_keys: Vec<String> = Vec::new();
+    // ONE `read_dir` pass over `local_art_cache/` per scan (instead of one `stat` per track).
+    let mut local_art_keys = crate::am_api::snapshot_local_artwork_cache_keys();
+    // `local-art://` keys referenced by the index BEFORE this scan: the only candidates for orphan
+    // pruning, so covers produced outside library scans (direct opens, imports) are never deleted.
+    let pre_scan_art_keys: HashSet<String> = disk_index
+        .entries
+        .values()
+        .filter_map(|e| e.artwork_url.as_deref())
+        .filter_map(crate::am_api::local_artwork_url_cache_key)
+        .collect();
+    // Cleared on truncated / partially unreadable scans so orphan pruning never runs on them.
+    let mut scan_complete = true;
 
     for src in sources {
         let root = normalize_local_or_smb_path(&src.path_or_url);
@@ -1509,6 +1539,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
                     Some(&mut disk_index),
                     &mut dir_cache,
                     &mut index_dirty,
+                    Some(&mut local_art_keys),
                 ) {
                     records.push(rec);
                 }
@@ -1522,6 +1553,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
 
         while let Some((dir, depth)) = stack.pop() {
             let Ok(rd) = fs::read_dir(&dir) else {
+                scan_complete = false;
                 continue;
             };
             // Collect entries & reuse Windows FindNextFileW metadata with ZERO extra per-file stat() calls
@@ -1546,6 +1578,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
 
             for (entry_path, meta) in entries {
                 if count_for_src >= MAX_LOCAL_FILES_PER_SOURCE {
+                    scan_complete = false;
                     break;
                 }
                 if meta.is_dir() {
@@ -1584,6 +1617,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
                     Some(&mut disk_index),
                     &mut dir_cache,
                     &mut index_dirty,
+                    Some(&mut local_art_keys),
                 ) {
                     records.push(rec);
                     count_for_src += 1;
@@ -1636,7 +1670,61 @@ pub(super) fn scan_local_and_smb_sources_with_index(
         }
     }
 
+    if scan_complete {
+        prune_retired_scan_artwork(&pre_scan_art_keys, &disk_index, &records, &m3u_extra_records);
+    }
+
     (records, playlists, warnings, m3u_extra_records)
+}
+
+/// `local-art://` liveness check: O(1) lookup in a per-scan key snapshot when available, otherwise
+/// a single `fs::metadata` probe. Non-`local-art://` URLs are always considered live.
+pub(super) fn local_art_url_is_live(url: &str, keys: Option<&HashSet<String>>) -> bool {
+    match keys {
+        Some(set) => crate::am_api::local_artwork_url_cache_key(url).is_none_or(|k| set.contains(&k)),
+        None => local_artwork_cache_exists(url),
+    }
+}
+
+/// After a COMPLETE scan, deletes `local_art_cache/` files for keys the index referenced before the
+/// scan but nothing references anymore (deleted / retagged / removed-source tracks). Keys still used
+/// by retained index entries (incl. unreachable roots), this scan's records, M3U extras, or
+/// direct-file tracks are kept.
+pub(super) fn prune_retired_scan_artwork(
+    pre_scan_art_keys: &HashSet<String>,
+    disk_index: &DiskIndexFile,
+    records: &[TrackRecord],
+    m3u_extra_records: &[TrackRecord],
+) -> usize {
+    if pre_scan_art_keys.is_empty() {
+        return 0;
+    }
+    let key_of = crate::am_api::local_artwork_url_cache_key;
+    let mut live: HashSet<String> = disk_index
+        .entries
+        .values()
+        .filter_map(|e| e.artwork_url.as_deref())
+        .filter_map(key_of)
+        .collect();
+    for rec in records.iter().chain(m3u_extra_records.iter()) {
+        if let Some(k) = rec.track.artwork_url.as_deref().and_then(key_of) {
+            live.insert(k);
+        }
+    }
+    if let Ok(guard) = TRACK_RECORDS_BY_ID.read() {
+        for rec in guard.values() {
+            if rec.source_id == "direct-files" {
+                if let Some(k) = rec.track.artwork_url.as_deref().and_then(key_of) {
+                    live.insert(k);
+                }
+            }
+        }
+    }
+    let retired: HashSet<String> = pre_scan_art_keys.difference(&live).cloned().collect();
+    if retired.is_empty() {
+        return 0;
+    }
+    crate::am_api::prune_retired_local_artwork_keys(&retired, &live)
 }
 
 pub(super) fn scan_local_and_smb_sources_blocking(
@@ -1692,3 +1780,118 @@ pub(super) fn prune_stale_runtime_caches(
     sync_local_track_paths(&valid_local_paths);
 }
 
+
+#[cfg(test)]
+mod local_art_scan_tests {
+    use super::*;
+
+    fn tiny_wav() -> Vec<u8> {
+        let data = vec![0u8; 1764];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[test]
+    fn test_scan_uses_local_art_key_snapshot_self_heals_and_prunes_retired_covers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "amlight_local_art_scan_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(7)
+        ));
+        let lib_dir = tmp_dir.join("library");
+        let album_dir = lib_dir.join("Sunset Album");
+        let other_dir = lib_dir.join("Other Album");
+        let art_dir = tmp_dir.join("local_art_cache");
+        let legacy_dir = tmp_dir.join("legacy_art_cache");
+        fs::create_dir_all(&album_dir).expect("album dir");
+        fs::create_dir_all(&other_dir).expect("other dir");
+        fs::create_dir_all(&art_dir).expect("art dir");
+        fs::create_dir_all(&legacy_dir).expect("legacy dir");
+        crate::am_api::set_test_local_art_dirs(Some(art_dir.clone()), Some(legacy_dir.clone()));
+
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(b"SCAN_SNAPSHOT_COVER_PNG");
+        fs::write(album_dir.join("cover.png"), &png).expect("cover.png");
+        let t1 = album_dir.join("01 - Dawn.wav");
+        let t2 = album_dir.join("02 - Dusk.wav");
+        let t3 = other_dir.join("01 - Lonely.wav");
+        for p in [&t1, &t2, &t3] {
+            fs::write(p, tiny_wav()).expect("write wav");
+        }
+        let idx_path = tmp_dir.join("local_library.json");
+        let src = LocalNasSource {
+            id: make_source_id(LocalSourceKind::LocalFolder, &lib_dir.to_string_lossy()),
+            name: "ArtSnapshot".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: lib_dir.to_string_lossy().to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        };
+        let art_of = |recs: &[TrackRecord], p: &Path| {
+            recs.iter()
+                .find(|r| r.local_path.as_deref() == Some(p))
+                .and_then(|r| r.track.artwork_url.clone())
+        };
+
+        // 1. Cold scan writes the folder cover ONCE into isolated `local_art_cache/`
+        let (recs1, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        assert_eq!(recs1.len(), 3);
+        let url = art_of(&recs1, &t1).expect("t1 art");
+        assert!(url.starts_with("local-art://dir-"));
+        assert_eq!(art_of(&recs1, &t2).as_deref(), Some(url.as_str()));
+        let key = crate::am_api::local_artwork_url_cache_key(&url).expect("key");
+        let art_file = art_dir.join(format!("{key}.img"));
+        assert!(art_file.is_file());
+        assert!(!legacy_dir.join(format!("{key}.img")).exists());
+        assert!(crate::am_api::snapshot_local_artwork_cache_keys().contains(&key));
+
+        // 2. Snapshot-based liveness: a missing cache file self-heals on the next scan
+        let mut keys = crate::am_api::snapshot_local_artwork_cache_keys();
+        assert!(local_art_url_is_live(&url, Some(&keys)));
+        assert!(local_art_url_is_live("https://example.com/x.jpg", Some(&keys)));
+        keys.remove(&key);
+        assert!(!local_art_url_is_live(&url, Some(&keys)));
+        fs::remove_file(&art_file).expect("remove cached art");
+        assert!(!local_art_url_is_live(&url, None));
+        let (recs2, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        assert_eq!(art_of(&recs2, &t2).as_deref(), Some(url.as_str()));
+        assert!(art_file.is_file(), "pruned local art must be re-extracted");
+
+        // 3. Removing every track that referenced the cover retires (prunes) its cache file,
+        //    while covers produced outside scans are never touched
+        let foreign = crate::am_api::cache_local_artwork_bytes("emb-foreignforeignforeign", &png)
+            .expect("foreign art");
+        fs::remove_file(&t1).expect("rm t1");
+        fs::remove_file(&t2).expect("rm t2");
+        let (recs3, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        assert_eq!(recs3.len(), 1);
+        assert!(!art_file.exists(), "retired cover must be pruned after a complete scan");
+        assert!(crate::am_api::local_artwork_cache_exists(&foreign));
+
+        crate::am_api::set_test_local_art_dirs(None, None);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

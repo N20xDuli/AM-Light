@@ -29,10 +29,27 @@ pub(super) struct LocalCoverCacheState {
     pub(super) loaded: bool,
     pub(super) loaded_path: Option<PathBuf>,
     pub(super) file: LocalCoverCacheFile,
+    /// Monotonic mutation counter (never reset, even across path switches) so the disk writer can
+    /// reject any older snapshot that loses a race against a newer one.
+    pub(super) generation: u64,
+    /// In-memory entries differ from the last snapshot handed to the disk writer.
+    pub(super) dirty: bool,
+    /// A debounced background flush is already scheduled.
+    pub(super) flush_pending: bool,
 }
 
 pub(super) static LOCAL_COVER_CACHE: Lazy<Mutex<LocalCoverCacheState>> =
     Lazy::new(|| Mutex::new(LocalCoverCacheState::default()));
+
+/// Serializes `local_cover_cache.json` writes and records the newest generation persisted to disk,
+/// so an older snapshot can NEVER overwrite a newer one (fixes the concurrent tmp+rename race).
+pub(super) static LOCAL_COVER_CACHE_DISK_WRITE: Mutex<u64> = Mutex::new(0);
+
+/// Number of actual `local_cover_cache.json` writes (observability + write-amplification tests).
+pub(super) static LOCAL_COVER_CACHE_DISK_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Debounce window coalescing bursts of cover matches / negative misses into one disk write.
+pub(super) const LOCAL_COVER_CACHE_FLUSH_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub(super) static LOCAL_COVER_INFLIGHT: Lazy<Mutex<HashSet<String>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
@@ -60,6 +77,11 @@ pub(crate) fn lookup_track_album_from_tag(track_id: &str) -> Option<bool> {
 pub(super) static TEST_COVER_CACHE_PATH_OVERRIDE: Lazy<Mutex<Option<PathBuf>>> =
     Lazy::new(|| Mutex::new(None));
 
+/// Test-only: when `true`, puts against a test override path use the production debounced flush
+/// instead of the synchronous write-through that legacy tests rely on.
+#[cfg(test)]
+pub(super) static TEST_COVER_CACHE_FORCE_DEBOUNCE: AtomicBool = AtomicBool::new(false);
+
 #[cfg(test)]
 pub(crate) fn set_test_cover_cache_path_override(path: Option<PathBuf>) {
     if let Ok(mut g) = TEST_COVER_CACHE_PATH_OVERRIDE.lock() {
@@ -74,6 +96,8 @@ pub(crate) fn set_test_cover_cache_path_override(path: Option<PathBuf>) {
             version: LOCAL_COVER_CACHE_VERSION,
             entries: HashMap::new(),
         };
+        st.dirty = false;
+        st.flush_pending = false;
     }
     if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
         cd.clear();
@@ -174,6 +198,9 @@ pub(super) fn ensure_cover_cache_loaded(state: &mut LocalCoverCacheState) {
     if state.loaded && state.loaded_path == target {
         return;
     }
+    // The backing path only changes in tests (override switches); unflushed state of the previous
+    // path is intentionally discarded with it, exactly like the in-memory entries.
+    state.dirty = false;
     state.file = target
         .as_deref()
         .map(load_cover_cache_file_from_path)
@@ -221,7 +248,7 @@ pub(super) fn cover_cache_get_at(key: &str, now_secs: u64) -> CoverCacheLookup {
 }
 
 pub(super) fn cover_cache_put_at(key: String, url: Option<String>, source: &str, now_secs: u64) {
-    let snapshot_to_save = {
+    {
         let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
             return;
         };
@@ -240,13 +267,161 @@ pub(super) fn cover_cache_put_at(key: String, url: Option<String>, source: &str,
             },
         );
         prune_cover_cache_entries(&mut state.file, now_secs, LOCAL_COVER_CACHE_MAX_ENTRIES);
-        state
-            .loaded_path
-            .clone()
-            .map(|p| (p, state.file.clone()))
+        mark_cover_cache_dirty(&mut state);
+    }
+    schedule_or_flush_cover_cache();
+}
+
+/// Bumps the monotonic generation and marks the in-memory cache as needing a disk flush.
+pub(super) fn mark_cover_cache_dirty(state: &mut LocalCoverCacheState) {
+    state.generation = state.generation.wrapping_add(1);
+    state.dirty = true;
+}
+
+/// Writes `cache` to `path` under the disk write lock, skipping the write entirely when a snapshot
+/// with an equal or newer `generation` has already been persisted. Returns `Ok(true)` if written.
+#[cfg(test)]
+pub(super) fn write_cover_cache_snapshot(
+    path: &Path,
+    cache: &LocalCoverCacheFile,
+    generation: u64,
+) -> std::io::Result<bool> {
+    let mut last_written = LOCAL_COVER_CACHE_DISK_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    write_cover_cache_snapshot_locked(&mut last_written, path, cache, generation)
+}
+
+fn write_cover_cache_snapshot_locked(
+    last_written: &mut u64,
+    path: &Path,
+    cache: &LocalCoverCacheFile,
+    generation: u64,
+) -> std::io::Result<bool> {
+    if generation <= *last_written {
+        return Ok(false);
+    }
+    save_cover_cache_file_to_path(path, cache)?;
+    *last_written = generation;
+    LOCAL_COVER_CACHE_DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Synchronously persists the in-memory cover cache if (and only if) it is dirty. Safe to call from
+/// any thread (never from a Tokio async worker in hot paths; use `spawn_blocking`). Returns
+/// `Ok(true)` when a snapshot was written.
+///
+/// Lock order is ALWAYS disk-write lock -> state lock (state is held only to clone the snapshot), so
+/// when this returns, any snapshot taken by a concurrent flusher has also hit the disk.
+pub(super) fn flush_cover_cache_inner(
+    expected_path: Option<&Path>,
+    from_timer: bool,
+) -> std::io::Result<bool> {
+    let mut last_written = LOCAL_COVER_CACHE_DISK_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (path, snapshot, gen) = {
+        let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
+            return Ok(false);
+        };
+        let Some(path) = state.loaded_path.clone() else {
+            state.dirty = false;
+            if from_timer {
+                state.flush_pending = false;
+            }
+            return Ok(false);
+        };
+        if expected_path.is_some_and(|p| p != path.as_path()) {
+            // Belongs to another cache path (e.g. a previous test override): leave active state intact.
+            return Ok(false);
+        }
+        if from_timer {
+            state.flush_pending = false;
+        }
+        if !state.dirty {
+            return Ok(false);
+        }
+        state.dirty = false;
+        (path, state.file.clone(), state.generation)
     };
-    if let Some((path, file)) = snapshot_to_save {
-        let _ = save_cover_cache_file_to_path(&path, &file);
+    match write_cover_cache_snapshot_locked(&mut last_written, &path, &snapshot, gen) {
+        Ok(written) => Ok(written),
+        Err(e) => {
+            // Re-arm so the next put / explicit flush retries instead of losing these entries.
+            if let Ok(mut state) = LOCAL_COVER_CACHE.lock() {
+                if state.loaded_path.as_deref() == Some(path.as_path()) {
+                    state.dirty = true;
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Synchronously flushes pending cover-cache updates for the active cache path (call at the end of
+/// batch cover matching and on shutdown so zero matches are lost).
+pub fn flush_cover_cache_now() -> bool {
+    flush_cover_cache_inner(None, false).unwrap_or(false)
+}
+
+/// Synchronously flushes pending cover-cache updates only if `path` is the active cache file.
+pub fn flush_cover_cache_at(path: &Path) -> bool {
+    flush_cover_cache_inner(Some(path), false).unwrap_or(false)
+}
+
+/// Returns `true` when in-memory cover-cache changes have not been handed to the disk writer yet.
+pub(super) fn cover_cache_is_dirty() -> bool {
+    LOCAL_COVER_CACHE.lock().map(|s| s.dirty).unwrap_or(false)
+}
+
+/// Test override paths keep the legacy synchronous write-through (existing tests assert the file
+/// exists right after a put); the production path always debounces.
+fn cover_cache_write_through() -> bool {
+    #[cfg(test)]
+    {
+        !TEST_COVER_CACHE_FORCE_DEBOUNCE.load(Ordering::Acquire)
+            && TEST_COVER_CACHE_PATH_OVERRIDE
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Schedules ONE debounced background flush (dedicated thread, never a Tokio async worker) for a
+/// burst of puts, or writes through synchronously for test override paths.
+pub(super) fn schedule_or_flush_cover_cache() {
+    if cover_cache_write_through() {
+        let _ = flush_cover_cache_inner(None, false);
+        return;
+    }
+    let timer_path = {
+        let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
+            return;
+        };
+        if !state.dirty || state.flush_pending {
+            return;
+        }
+        let Some(path) = state.loaded_path.clone() else {
+            return;
+        };
+        state.flush_pending = true;
+        path
+    };
+    let spawned = std::thread::Builder::new()
+        .name("am-cover-cache-flush".to_string())
+        .spawn(move || {
+            std::thread::sleep(LOCAL_COVER_CACHE_FLUSH_DEBOUNCE);
+            let _ = flush_cover_cache_inner(Some(&timer_path), true);
+        });
+    if spawned.is_err() {
+        // Could not spawn a timer thread: leave it dirty for the next explicit flush.
+        if let Ok(mut state) = LOCAL_COVER_CACHE.lock() {
+            state.flush_pending = false;
+        }
     }
 }
 
@@ -278,7 +453,7 @@ pub fn clear_cover_cache_for_track(
             cd.remove(k);
         }
     }
-    let snapshot_to_save = {
+    {
         let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
             return;
         };
@@ -289,20 +464,15 @@ pub fn clear_cover_cache_for_track(
                 changed = true;
             }
         }
-        if changed {
-            let has_pos = state.file.entries.values().any(|e| e.url.is_some());
-            LOCAL_COVER_CACHE_HAS_POSITIVE.store(has_pos, Ordering::Release);
-            state
-                .loaded_path
-                .clone()
-                .map(|p| (p, state.file.clone()))
-        } else {
-            None
+        if !changed {
+            return;
         }
-    };
-    if let Some((path, file)) = snapshot_to_save {
-        let _ = save_cover_cache_file_to_path(&path, &file);
+        let has_pos = state.file.entries.values().any(|e| e.url.is_some());
+        LOCAL_COVER_CACHE_HAS_POSITIVE.store(has_pos, Ordering::Release);
+        mark_cover_cache_dirty(&mut state);
     }
+    // Explicit user action: persist immediately (generation-guarded, never races newer snapshots).
+    let _ = flush_cover_cache_inner(None, false);
 }
 
 /// Clears all negative cover cache entries and transient cooldowns so coverless tracks can be
@@ -311,7 +481,7 @@ pub fn clear_negative_cover_cache() -> usize {
     if let Ok(mut cd) = LOCAL_COVER_TRANSIENT_COOLDOWN.lock() {
         cd.clear();
     }
-    let (removed, snapshot_to_save) = {
+    let removed = {
         let Ok(mut state) = LOCAL_COVER_CACHE.lock() else {
             return 0;
         };
@@ -319,18 +489,14 @@ pub fn clear_negative_cover_cache() -> usize {
         let before = state.file.entries.len();
         state.file.entries.retain(|_, e| e.url.is_some());
         let removed = before.saturating_sub(state.file.entries.len());
-        let save = if removed > 0 {
-            state
-                .loaded_path
-                .clone()
-                .map(|p| (p, state.file.clone()))
-        } else {
-            None
-        };
-        (removed, save)
+        if removed > 0 {
+            mark_cover_cache_dirty(&mut state);
+        }
+        removed
     };
-    if let Some((path, file)) = snapshot_to_save {
-        let _ = save_cover_cache_file_to_path(&path, &file);
+    if removed > 0 {
+        // Explicit user action: persist immediately (generation-guarded).
+        let _ = flush_cover_cache_inner(None, false);
     }
     removed
 }
@@ -1800,6 +1966,19 @@ where
         }
     }
 
+    // Batch finished: persist every match / confirmed miss now (off the async worker) instead of
+    // waiting for the debounce timer, so nothing is lost if the app exits right after.
+    if cover_cache_is_dirty() {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _ = handle.spawn_blocking(flush_cover_cache_now).await;
+            }
+            Err(_) => {
+                flush_cover_cache_now();
+            }
+        }
+    }
+
     matched_by_track_id
 }
 
@@ -1822,3 +2001,179 @@ pub(super) fn parse_mp4_bytes(bytes: &[u8]) -> ParsedAudioMeta {
     parse_mp4_reader(&mut cur, bytes.len() as u64)
 }
 
+
+#[cfg(test)]
+mod cover_cache_flush_tests {
+    use super::*;
+
+    fn unique_cache_path(tag: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "amlight_cover_flush_{tag}_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(5)
+            ))
+            .join("local_cover_cache.json")
+    }
+
+    fn current_generation() -> u64 {
+        LOCAL_COVER_CACHE.lock().map(|s| s.generation).unwrap_or(0)
+    }
+
+    #[test]
+    fn test_debounced_cover_cache_coalesces_concurrent_puts_into_one_latest_flush() {
+        let path = unique_cache_path("debounce");
+        set_test_cover_cache_path_override(Some(path.clone()));
+        TEST_COVER_CACHE_FORCE_DEBOUNCE.store(true, Ordering::Release);
+
+        let gen_before = current_generation();
+        let writes_before = LOCAL_COVER_CACHE_DISK_WRITES.load(Ordering::Relaxed);
+        let now = unix_now_secs();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        cover_cache_put_at(
+                            format!("trk:t{t}|i{i}"),
+                            if i % 2 == 0 {
+                                Some(format!("https://is1-ssl.mzstatic.com/image/{t}/{i}/600x600bb.jpg"))
+                            } else {
+                                None
+                            },
+                            "itunes",
+                            now,
+                        );
+                    }
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().expect("put thread");
+        }
+
+        // 400 puts -> 400 monotonic generations, but ZERO per-put synchronous disk rewrites
+        assert!(current_generation() >= gen_before + 400);
+        assert_eq!(
+            LOCAL_COVER_CACHE_DISK_WRITES.load(Ordering::Relaxed),
+            writes_before,
+            "debounced puts must not trigger per-put disk writes"
+        );
+        assert!(cover_cache_is_dirty());
+        assert!(!path.exists(), "debounced puts must not rewrite the cache file per put");
+        assert!(LOCAL_COVER_CACHE.lock().map(|s| s.flush_pending).unwrap_or(false));
+
+        // Batch-end flush writes the exact latest snapshot ONCE
+        assert!(flush_cover_cache_at(&path));
+        assert_eq!(
+            LOCAL_COVER_CACHE_DISK_WRITES.load(Ordering::Relaxed),
+            writes_before + 1,
+            "400 coalesced puts must flush in exactly ONE disk write"
+        );
+        assert!(!cover_cache_is_dirty());
+        let on_disk = load_cover_cache_file_from_path(&path);
+        assert_eq!(on_disk.entries.len(), 400);
+        assert_eq!(
+            on_disk.entries.get("trk:t7|i48").and_then(|e| e.url.clone()).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/7/48/600x600bb.jpg")
+        );
+        assert!(on_disk.entries.get("trk:t3|i49").is_some_and(|e| e.url.is_none()));
+        // Nothing dirty -> no redundant rewrite; foreign path -> no write
+        assert!(!flush_cover_cache_now());
+        cover_cache_put_at("trk:late|x".to_string(), None, "", now);
+        assert!(!flush_cover_cache_at(&path.with_file_name("other.json")));
+        assert!(flush_cover_cache_now());
+        assert!(load_cover_cache_file_from_path(&path).entries.contains_key("trk:late|x"));
+
+        TEST_COVER_CACHE_FORCE_DEBOUNCE.store(false, Ordering::Release);
+        set_test_cover_cache_path_override(None);
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_cover_cache_generation_guard_rejects_older_snapshot_and_races_never_lose_entries() {
+        let path = unique_cache_path("generation");
+        set_test_cover_cache_path_override(Some(path.clone()));
+        TEST_COVER_CACHE_FORCE_DEBOUNCE.store(true, Ordering::Release);
+
+        // Reserve 10 generations so manual snapshots never collide with real puts
+        let base = {
+            let mut st = LOCAL_COVER_CACHE.lock().expect("state");
+            st.generation += 10;
+            st.generation - 10
+        };
+        let mk = |key: &str| {
+            let mut f = LocalCoverCacheFile {
+                version: LOCAL_COVER_CACHE_VERSION,
+                entries: HashMap::new(),
+            };
+            f.entries.insert(
+                key.to_string(),
+                LocalCoverCacheEntry {
+                    url: None,
+                    source: String::new(),
+                    updated_at: 1,
+                    last_used_at: 1,
+                },
+            );
+            f
+        };
+        assert!(write_cover_cache_snapshot(&path, &mk("newer"), base + 5).expect("write newer"));
+        // A stale writer that lost the race must NOT clobber the newer snapshot on disk
+        assert!(!write_cover_cache_snapshot(&path, &mk("older"), base + 3).expect("skip older"));
+        assert!(!write_cover_cache_snapshot(&path, &mk("same"), base + 5).expect("skip equal"));
+        let on_disk = load_cover_cache_file_from_path(&path);
+        assert!(on_disk.entries.contains_key("newer"));
+        assert!(!on_disk.entries.contains_key("older"));
+
+        // Concurrent puts racing concurrent flushers: final flush holds every entry
+        let now = unix_now_secs();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flusher = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = flush_cover_cache_now();
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..60 {
+                        cover_cache_put_at(format!("alb:w{t}|{i}"), None, "", now);
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().expect("writer");
+        }
+        stop.store(true, Ordering::Release);
+        flusher.join().expect("flusher");
+        let _ = flush_cover_cache_now();
+
+        let last_written = *LOCAL_COVER_CACHE_DISK_WRITE.lock().expect("disk lock");
+        assert_eq!(last_written, current_generation(), "disk holds the newest generation");
+        let final_disk = load_cover_cache_file_from_path(&path);
+        for t in 0..4 {
+            for i in 0..60 {
+                assert!(
+                    final_disk.entries.contains_key(&format!("alb:w{t}|{i}")),
+                    "lost alb:w{t}|{i}"
+                );
+            }
+        }
+
+        TEST_COVER_CACHE_FORCE_DEBOUNCE.store(false, Ordering::Release);
+        set_test_cover_cache_path_override(None);
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}

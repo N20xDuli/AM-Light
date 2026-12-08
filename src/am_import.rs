@@ -564,6 +564,35 @@ pub fn parse_flac_streaminfo(bytes: &[u8]) -> Option<FlacStreamInfo> {
     })
 }
 
+/// Maximum number of leading bytes needed to parse the FLAC `fLaC` marker + `STREAMINFO` block
+/// (4 + 4 + 34 = 42 bytes, rounded up).
+pub const FLAC_STREAMINFO_HEAD_BYTES: usize = 64;
+
+/// Reads at most [`FLAC_STREAMINFO_HEAD_BYTES`] leading bytes from `reader` (looping over short
+/// reads until the buffer is full or EOF), returning the buffer and the number of valid bytes.
+pub fn read_flac_head<R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<([u8; FLAC_STREAMINFO_HEAD_BYTES], usize)> {
+    let mut head = [0u8; FLAC_STREAMINFO_HEAD_BYTES];
+    let mut n = 0usize;
+    while n < head.len() {
+        match reader.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((head, n))
+}
+
+/// Parses FLAC `STREAMINFO` from a file by reading only its first 64 bytes (never the whole file).
+pub fn read_flac_streaminfo_from_path(path: &Path) -> std::io::Result<Option<FlacStreamInfo>> {
+    let mut file = fs::File::open(path)?;
+    let (head, n) = read_flac_head(&mut file)?;
+    Ok(parse_flac_streaminfo(&head[..n]))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FlacMetadata {
     pub title: Option<String>,
@@ -721,8 +750,8 @@ fn convert_flac_to_alac_mf(flac_path: &Path, alac_m4a_path: &Path) -> Result<(),
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    let head = fs::read(flac_path).map_err(|e| format!("读取 FLAC 文件失败: {e}"))?;
-    let flac_info = parse_flac_streaminfo(&head);
+    let flac_info = read_flac_streaminfo_from_path(flac_path)
+        .map_err(|e| format!("读取 FLAC 文件失败: {e}"))?;
 
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -3944,6 +3973,72 @@ pub fn merge_am_and_netease_search_songs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_flac_streaminfo_reads_only_64_byte_head_of_multi_mb_file() {
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: usize,
+        }
+        impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        // fLaC + last-block STREAMINFO header (len 34) + 44.1 kHz / 2 ch / 16-bit body
+        let mut flac = Vec::with_capacity(4 * 1024 * 1024);
+        flac.extend_from_slice(b"fLaC");
+        flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&4096u16.to_be_bytes());
+        si[2..4].copy_from_slice(&4096u16.to_be_bytes());
+        // sample_rate(20) | channels-1(3) | bps-1(5) packed into bytes 10..13
+        let packed: u32 = (44_100u32 << 12) | (1 << 9) | (15 << 4);
+        si[10..14].copy_from_slice(&packed.to_be_bytes());
+        flac.extend_from_slice(&si);
+        flac.resize(4 * 1024 * 1024, 0xA5);
+
+        let dir = std::env::temp_dir().join(format!(
+            "amlight_flac_head_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        fs::create_dir_all(&dir).expect("create tmp dir");
+        let path = dir.join("big.flac");
+        fs::write(&path, &flac).expect("write synthetic flac");
+
+        let expected = FlacStreamInfo {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+        };
+        let mut reader = CountingReader {
+            inner: fs::File::open(&path).expect("open flac"),
+            bytes_read: 0,
+        };
+        let (head, n) = read_flac_head(&mut reader).expect("read head");
+        assert_eq!(n, FLAC_STREAMINFO_HEAD_BYTES);
+        assert!(reader.bytes_read <= 64, "read {} bytes", reader.bytes_read);
+        assert_eq!(parse_flac_streaminfo(&head[..n]), Some(expected));
+        assert_eq!(
+            read_flac_streaminfo_from_path(&path).expect("path parse"),
+            Some(expected)
+        );
+
+        // Truncated (< 42 bytes) and non-FLAC files parse to None without errors
+        let short = dir.join("short.flac");
+        fs::write(&short, &flac[..20]).expect("write short");
+        assert_eq!(read_flac_streaminfo_from_path(&short).expect("short"), None);
+        assert!(read_flac_streaminfo_from_path(&dir.join("missing.flac")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn sample_entry(artist: &str, title: &str) -> AmPendingSyncEntry {
         AmPendingSyncEntry {

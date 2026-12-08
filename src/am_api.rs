@@ -408,22 +408,124 @@ fn sanitize_local_artwork_key(raw: &str) -> String {
     }
 }
 
-/// Caches embedded or sidecar local artwork bytes into `ART_DISK_DIR/{cache_key}.img`
-/// (skipping redundant writes if already present) and returns `"local-art://{cache_key}"`.
+/// Caches embedded or sidecar local artwork bytes into the dedicated, never-LRU-pruned
+/// `local_art_cache/{cache_key}.img` (skipping redundant writes if already present) and returns
+/// `"local-art://{cache_key}"`.
 pub fn cache_local_artwork_bytes(cache_key: &str, bytes: &[u8]) -> Option<String> {
     if bytes.len() < 16 {
         return None;
     }
-    let dir = ART_DISK_DIR.as_ref()?;
+    let dir = local_art_disk_dir()?;
     let safe_key = sanitize_local_artwork_key(cache_key);
     let target = dir.join(format!("{safe_key}.img"));
     let already_ok = std::fs::metadata(&target)
         .map(|m| m.is_file() && m.len() >= 16)
         .unwrap_or(false);
     if !already_ok {
-        write_artwork_cache_file_atomic(&target, bytes).ok()?;
+        if write_artwork_cache_file_atomic(&target, bytes).is_err() {
+            // Directory may have been removed at runtime: recreate once and retry.
+            std::fs::create_dir_all(&dir).ok()?;
+            write_artwork_cache_file_atomic(&target, bytes).ok()?;
+        }
     }
     Some(format!("local-art://{safe_key}"))
+}
+
+/// Dedicated directory for embedded/sidecar local artwork (`local-art://` keys), isolated from the
+/// HTTP `art_cache` so `prune_art_cache_dir`'s 640-file / 64 MiB LRU can never evict local covers.
+/// Lives next to `art_cache` (same `paths` helper and test-sandbox override).
+#[cfg(not(test))]
+static LOCAL_ART_DISK_DIR: Lazy<Option<std::path::PathBuf>> = Lazy::new(|| {
+    let dir = crate::paths::legacy_hyphen_local_root()?.join("local_art_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+});
+
+#[cfg(test)]
+static TEST_LOCAL_ART_DIRS: Lazy<std::sync::Mutex<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)>> =
+    Lazy::new(|| std::sync::Mutex::new((None, None)));
+
+/// Test-only: redirects `local_art_cache` (first) and the legacy `art_cache` fallback (second) into
+/// `%TEMP%` sandboxes. `None` for local resolves to a per-process temp dir; `None` for legacy
+/// disables the legacy fallback so tests never touch the real `%LOCALAPPDATA%` art cache.
+#[cfg(test)]
+pub(crate) fn set_test_local_art_dirs(
+    local: Option<std::path::PathBuf>,
+    legacy: Option<std::path::PathBuf>,
+) {
+    if let Ok(mut g) = TEST_LOCAL_ART_DIRS.lock() {
+        *g = (local, legacy);
+    }
+}
+
+#[cfg(not(test))]
+fn local_art_disk_dir() -> Option<std::path::PathBuf> {
+    LOCAL_ART_DISK_DIR.clone()
+}
+
+#[cfg(test)]
+fn local_art_disk_dir() -> Option<std::path::PathBuf> {
+    let dir = TEST_LOCAL_ART_DIRS
+        .lock()
+        .ok()
+        .and_then(|g| g.0.clone())
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "amlight_local_art_cache_test_{}",
+                std::process::id()
+            ))
+        });
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// Legacy location of `local-art://` files (pre-isolation builds wrote them into `art_cache`).
+#[cfg(not(test))]
+fn legacy_local_art_disk_dir() -> Option<std::path::PathBuf> {
+    ART_DISK_DIR.clone()
+}
+
+#[cfg(test)]
+fn legacy_local_art_disk_dir() -> Option<std::path::PathBuf> {
+    TEST_LOCAL_ART_DIRS.lock().ok().and_then(|g| g.1.clone())
+}
+
+#[inline]
+fn local_art_file_ok(p: &std::path::Path) -> bool {
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.len() >= 16)
+        .unwrap_or(false)
+}
+
+/// Returns `true` for keys produced by local embedded/sidecar artwork extraction (`emb-`, `dir-`,
+/// `stem-`), used to recognise legacy local covers inside the shared HTTP `art_cache`.
+fn is_local_art_key_prefix(key: &str) -> bool {
+    key.starts_with("emb-") || key.starts_with("dir-") || key.starts_with("stem-")
+}
+
+/// Resolves the on-disk file for a `local-art://<key>`: `local_art_cache/` first, then legacy
+/// `art_cache/` for backwards compatibility with caches written by older builds.
+fn resolve_local_artwork_path(raw_key: &str) -> Option<std::path::PathBuf> {
+    let file_name = format!("{}.img", sanitize_local_artwork_key(raw_key));
+    let primary = local_art_disk_dir().map(|d| d.join(&file_name));
+    if let Some(ref p) = primary {
+        if local_art_file_ok(p) {
+            return primary;
+        }
+    }
+    if let Some(legacy) = legacy_local_art_disk_dir().map(|d| d.join(&file_name)) {
+        if local_art_file_ok(&legacy) {
+            return Some(legacy);
+        }
+    }
+    primary
+}
+
+/// Returns the sanitized cache key of a `local-art://<key>` URL (`None` for any other URL).
+pub fn local_artwork_url_cache_key(url: &str) -> Option<String> {
+    url.trim()
+        .strip_prefix("local-art://")
+        .map(sanitize_local_artwork_key)
 }
 
 /// Returns `true` if a `local-art://<key>` cache file still exists and is non-empty on disk
@@ -432,14 +534,114 @@ pub fn local_artwork_cache_exists(url: &str) -> bool {
     let Some(raw_key) = url.trim().strip_prefix("local-art://") else {
         return true;
     };
-    let Some(dir) = ART_DISK_DIR.as_ref() else {
-        return false;
+    resolve_local_artwork_path(raw_key).is_some_and(|p| local_art_file_ok(&p))
+}
+
+fn collect_local_art_keys(
+    dir: &std::path::Path,
+    legacy_only: bool,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
     };
-    let safe_key = sanitize_local_artwork_key(raw_key);
-    let target = dir.join(format!("{safe_key}.img"));
-    std::fs::metadata(&target)
-        .map(|m| m.is_file() && m.len() >= 16)
-        .unwrap_or(false)
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".img") else {
+            continue;
+        };
+        if stem.is_empty() || (legacy_only && !is_local_art_key_prefix(stem)) {
+            continue;
+        }
+        // `DirEntry::metadata` is served from the FindNextFileW record on Windows (no extra stat).
+        if e.metadata().is_ok_and(|m| m.is_file() && m.len() >= 16) {
+            out.insert(stem.to_string());
+        }
+    }
+}
+
+/// Builds the set of all valid (`>= 16` bytes) local artwork cache keys with a SINGLE `read_dir`
+/// pass over `local_art_cache/` (plus one pass over legacy `art_cache/` for `emb-`/`dir-`/`stem-`
+/// keys), so library scans check `local-art://` liveness in O(1) RAM instead of one `stat` per track.
+pub fn snapshot_local_artwork_cache_keys() -> std::collections::HashSet<String> {
+    let mut keys = std::collections::HashSet::new();
+    if let Some(dir) = local_art_disk_dir() {
+        collect_local_art_keys(&dir, false, &mut keys);
+    }
+    if let Some(legacy) = legacy_local_art_disk_dir() {
+        collect_local_art_keys(&legacy, true, &mut keys);
+    }
+    keys
+}
+
+/// Deletes every `.img` in `local_art_cache/` whose key is not in `live_keys` (plus stale `.tmp`
+/// leftovers older than 60s). Never touches the HTTP `art_cache`. Only call this when the caller
+/// owns ALL live `local-art://` references (e.g. after a complete library scan). Returns the number
+/// of deleted files.
+pub fn prune_orphan_local_artwork_cache(live_keys: &std::collections::HashSet<String>) -> usize {
+    let Some(dir) = local_art_disk_dir() else {
+        return 0;
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let path = e.path();
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.ends_with(".tmp") {
+            let stale = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mt| now.duration_since(mt).ok())
+                .is_some_and(|d| d >= Duration::from_secs(60));
+            if stale && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".img") else {
+            continue;
+        };
+        if !live_keys.contains(stem) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Deletes only the `retired` keys (keys a scan previously referenced but no longer does) that are
+/// absent from `live_keys`, inside `local_art_cache/` only. Safer than a full orphan sweep because
+/// covers produced outside library scans (direct file opens, imports) are never candidates.
+pub fn prune_retired_local_artwork_keys(
+    retired: &std::collections::HashSet<String>,
+    live_keys: &std::collections::HashSet<String>,
+) -> usize {
+    let Some(dir) = local_art_disk_dir() else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for key in retired {
+        if live_keys.contains(key) {
+            continue;
+        }
+        let safe_key = sanitize_local_artwork_key(key);
+        if safe_key != *key {
+            continue;
+        }
+        if std::fs::remove_file(dir.join(format!("{safe_key}.img"))).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[inline]
@@ -532,13 +734,15 @@ pub async fn fetch_artwork_bytes_if_current(
 
     let trimmed_url = url.trim();
 
-    // Fast-path 1: cached embedded/sidecar local artwork (`local-art://<cache_key>`)
+    // Fast-path 1: cached embedded/sidecar local artwork (`local-art://<cache_key>`), read from the
+    // isolated `local_art_cache/` first with a legacy `art_cache/` fallback for older caches.
     if let Some(raw_key) = trimmed_url.strip_prefix("local-art://") {
-        let safe_key = sanitize_local_artwork_key(raw_key);
-        let p = ART_DISK_DIR
-            .as_ref()
-            .ok_or_else(|| "本地封面缓存目录不可用".to_string())?
-            .join(format!("{safe_key}.img"));
+        let file_name = format!("{}.img", sanitize_local_artwork_key(raw_key));
+        let primary = local_art_disk_dir().map(|d| d.join(&file_name));
+        let legacy = legacy_local_art_disk_dir().map(|d| d.join(&file_name));
+        if primary.is_none() && legacy.is_none() {
+            return Err("本地封面缓存目录不可用".to_string());
+        }
         let disk_permit = ART_DISK_READ_SEM
             .acquire()
             .await
@@ -546,13 +750,23 @@ pub async fn fetch_artwork_bytes_if_current(
         if is_stale() {
             return Err("CANCELLED".to_string());
         }
-        let read_res = tokio::task::spawn_blocking(move || std::fs::read(p)).await;
+        let read_res = tokio::task::spawn_blocking(move || {
+            for p in [primary, legacy].into_iter().flatten() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if bytes.len() >= 16 {
+                        return Some(bytes);
+                    }
+                }
+            }
+            None
+        })
+        .await;
         drop(disk_permit);
         if is_stale() {
             return Err("CANCELLED".to_string());
         }
         match read_res {
-            Ok(Ok(bytes)) if bytes.len() >= 16 => return Ok(bytes),
+            Ok(Some(bytes)) => return Ok(bytes),
             _ => return Err("本地封面缓存缺失".to_string()),
         }
     }
@@ -5856,6 +6070,105 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn test_local_art_cache_isolated_from_http_lru_with_legacy_fallback_and_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "amlight_local_art_iso_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(3)
+        ));
+        let local_dir = root.join("local_art_cache");
+        let legacy_dir = root.join("art_cache");
+        std::fs::create_dir_all(&local_dir).expect("create local dir");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        set_test_local_art_dirs(Some(local_dir.clone()), Some(legacy_dir.clone()));
+
+        let img = |tag: &str| {
+            let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0];
+            v.extend_from_slice(format!("LOCAL_ART_PAYLOAD_{tag}_0123456789").as_bytes());
+            v
+        };
+
+        // 1. New local covers land in the isolated `local_art_cache/`, never in HTTP `art_cache/`
+        let url = cache_local_artwork_bytes("emb-aaaaaaaaaaaaaaaaaaaa", &img("emb")).expect("cache emb");
+        assert_eq!(url, "local-art://emb-aaaaaaaaaaaaaaaaaaaa");
+        assert!(local_dir.join("emb-aaaaaaaaaaaaaaaaaaaa.img").is_file());
+        assert!(!legacy_dir.join("emb-aaaaaaaaaaaaaaaaaaaa.img").exists());
+        let dir_url = cache_local_artwork_bytes("dir-bbbbbbbbbbbbbbbbbbbb", &img("dir")).expect("cache dir");
+        assert!(cache_local_artwork_bytes("stem-tiny", b"short").is_none());
+
+        // 2. Flooding + LRU-pruning the HTTP art cache (640 cap) can never evict local covers
+        for i in 0..12u64 {
+            std::fs::write(legacy_dir.join(format!("{:016x}.img", i + 1)), img(&i.to_string()))
+                .expect("write http cache file");
+        }
+        let pruned = prune_art_cache_dir(&legacy_dir, 4, 2, u64::MAX, u64::MAX);
+        assert!(pruned >= 10);
+        assert!(local_artwork_cache_exists(&url));
+        assert!(local_artwork_cache_exists(&dir_url));
+
+        // 3. Legacy `art_cache/{key}.img` written by older builds still resolves (exists + load)
+        std::fs::write(legacy_dir.join("stem-cccccccccccccccccccc.img"), img("legacy"))
+            .expect("write legacy local art");
+        std::fs::write(legacy_dir.join("emb-tinytinytinytinytiny.img"), b"tiny").expect("tiny");
+        let legacy_url = "local-art://stem-cccccccccccccccccccc";
+        assert!(local_artwork_cache_exists(legacy_url));
+        assert!(!local_artwork_cache_exists("local-art://emb-tinytinytinytinytiny"));
+        assert!(!local_artwork_cache_exists("local-art://emb-missingmissingmissing"));
+        assert!(local_artwork_cache_exists("https://example.com/a.jpg"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        assert_eq!(
+            rt.block_on(fetch_artwork_bytes(legacy_url, false)).expect("load legacy"),
+            img("legacy")
+        );
+        assert_eq!(
+            rt.block_on(fetch_artwork_bytes(&url, false)).expect("load local"),
+            img("emb")
+        );
+
+        // 4. Single-pass key snapshot: all valid local keys + legacy local-prefixed keys only
+        let keys = snapshot_local_artwork_cache_keys();
+        assert!(keys.contains("emb-aaaaaaaaaaaaaaaaaaaa"));
+        assert!(keys.contains("dir-bbbbbbbbbbbbbbbbbbbb"));
+        assert!(keys.contains("stem-cccccccccccccccccccc"));
+        assert!(!keys.contains("emb-tinytinytinytinytiny"), "files < 16 bytes are invalid");
+        assert!(
+            !keys.iter().any(|k| k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit())),
+            "HTTP art_cache hash files must not be reported as local art keys"
+        );
+        assert_eq!(
+            local_artwork_url_cache_key(" local-art://emb-aaaaaaaaaaaaaaaaaaaa ").as_deref(),
+            Some("emb-aaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(local_artwork_url_cache_key("file:///C:/a.jpg"), None);
+
+        // 5. Retired-key pruning only deletes retired keys that are no longer live
+        let mut retired = std::collections::HashSet::new();
+        retired.insert("dir-bbbbbbbbbbbbbbbbbbbb".to_string());
+        retired.insert("emb-aaaaaaaaaaaaaaaaaaaa".to_string());
+        let mut live = std::collections::HashSet::new();
+        live.insert("emb-aaaaaaaaaaaaaaaaaaaa".to_string());
+        assert_eq!(prune_retired_local_artwork_keys(&retired, &live), 1);
+        assert!(local_artwork_cache_exists(&url));
+        assert!(!local_artwork_cache_exists(&dir_url));
+
+        // 6. Full orphan sweep touches ONLY `local_art_cache/` (legacy dir untouched)
+        cache_local_artwork_bytes("stem-dddddddddddddddddddd", &img("orphan")).expect("orphan");
+        assert_eq!(prune_orphan_local_artwork_cache(&live), 1);
+        assert!(local_artwork_cache_exists(&url));
+        assert!(!local_dir.join("stem-dddddddddddddddddddd.img").exists());
+        assert!(legacy_dir.join("stem-cccccccccccccccccccc.img").is_file());
+
+        set_test_local_art_dirs(None, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn artist_release_views_and_path_builders_match_amp_contract() {
