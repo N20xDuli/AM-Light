@@ -2953,7 +2953,10 @@ fn chorus_ema_alpha(dt_sec: f32, tau_sec: f32) -> f32 {
     (1.0 - (-dt_sec / tau_sec).exp()).clamp(0.0, 1.0)
 }
 
-/// Real-time, system-volume-invariant Chorus (副歌 / Kiai Time) detector.
+/// Legacy heuristic Chorus (副歌 / Kiai Time) baseline detector.
+///
+/// Retained as a public baseline (used by `E:\am-light-kiai\extractor`); AM-Light
+/// production live and synthetic pipelines use [`crate::chorus_detector::ChorusEngine`].
 ///
 /// Combines pre-AGC relative loudness lift (`short_db - long_db`, which cancels
 /// any constant system volume offset), spectral fullness & upper-mid density,
@@ -5537,8 +5540,7 @@ mod win {
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
                 let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
-                let mut chorus = ChorusDetector::new();
-                let mut last_spec_64 = [0.0f32; 64];
+                let mut chorus = crate::chorus_detector::ChorusEngine::new_embedded();
                 let mut spec_analyzer = SharedSpectrumAnalyzer::new();
                 let mut spec_buf_4096: Vec<[f32; 2]> = vec![[0.0, 0.0]; 4096];
                 let mut canonical_scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
@@ -5549,6 +5551,7 @@ mod win {
                 let mut last_raw_packet_at = Instant::now() - Duration::from_secs(10);
                 let mut was_silent_long = false;
                 let mut was_live_prev = false;
+                let mut was_full_viz = false;
                 let mut last_dev_check = Instant::now();
                 let mut last_shared_fft = Instant::now() - Duration::from_secs(1);
                 let mut last_forensic_fft = Instant::now() - Duration::from_secs(1);
@@ -5607,7 +5610,6 @@ mod win {
                         }
                         if !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
                             chorus.reset();
-                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                             {
                                 let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5716,7 +5718,6 @@ mod win {
                             accum = ForensicAccumulator::new(c.sample_rate);
                             tempo.reset();
                             chorus.reset();
-                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
                             {
@@ -5881,9 +5882,6 @@ mod win {
                         // Commit raw stereo samples (for forensic FFT) and run canonical 48 kHz AGC pipeline
                         let mut mono_tail_for_fft = false;
                         let mut shared_fft_kind: u8 = 0; // 0=none, 1=mini2048 (~30Hz), 2=full4096 (~60Hz)
-                        let mut block_rms_db = -96.0f32;
-                        let mut block_width_pct = 0.0f32;
-                        let mut has_block_metrics = false;
                         canonical_scratch.clear();
                         {
                             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5953,9 +5951,6 @@ mod win {
                                     rs.dynamic_range_db = rs.dynamic_range_db * 0.65 + crest * 0.35;
                                     rs.phase_correlation = rs.phase_correlation * 0.6 + corr * 0.4;
                                     rs.stereo_width_pct = rs.stereo_width_pct * 0.6 + width * 0.4;
-                                    block_rms_db = drms;
-                                    block_width_pct = width;
-                                    has_block_metrics = true;
                                 } else if !is_live {
                                     rs.peak_db_l = -96.0;
                                     rs.peak_db_r = -96.0;
@@ -6017,7 +6012,6 @@ mod win {
                         if shared_fft_kind == 2 {
                             last_shared_fft = Instant::now();
                             let bands = spec_analyzer.compute_canonical_stereo_4096(&spec_buf_4096);
-                            last_spec_64 = bands.raw_64;
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = bands.raw_32;
@@ -6033,7 +6027,6 @@ mod win {
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = r32;
                         } else if !is_live && was_live_prev {
-                            last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.raw_32 = [0.0; 32];
@@ -6043,20 +6036,17 @@ mod win {
                             sp.raw_120 = [0.0; 120];
                         }
 
-                        if full_viz && is_live && has_block_metrics {
-                            let block_dt =
-                                (total_frames as f32) / (c.sample_rate.max(8_000) as f32);
-                            chorus.observe(
-                                block_dt,
-                                block_rms_db,
-                                block_width_pct,
-                                &last_spec_64,
-                                tempo.recent_flux(),
-                            );
-                            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-                            cs.active = chorus.is_active();
-                            cs.intensity = chorus.intensity();
+                        if full_viz && is_live && !pcm_scratch.is_empty() {
+                            if let Some(out) = chorus.push_pcm(&pcm_scratch, c.sample_rate) {
+                                let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+                                cs.active = out.active;
+                                cs.intensity = out.intensity;
+                            }
+                        } else if !full_viz && was_full_viz {
+                            chorus.reset();
+                            clear_shared_chorus();
                         }
+                        was_full_viz = full_viz;
 
                         // Wake idle UI window immediately when audio transitions from silence -> active
                         let onset_now = is_live && !was_live_prev;
@@ -6245,7 +6235,7 @@ pub use win::{
 struct SyntheticDspState {
     accum: ForensicAccumulator,
     tempo: TempoTracker,
-    chorus: ChorusDetector,
+    chorus: crate::chorus_detector::ChorusEngine,
     silent_sec: f32,
     spec_analyzer: SharedSpectrumAnalyzer,
     canonical_scratch: Vec<[f32; 2]>,
@@ -6260,7 +6250,7 @@ impl Default for SyntheticDspState {
         Self {
             accum,
             tempo: TempoTracker::new(CANONICAL_VIZ_SR),
-            chorus: ChorusDetector::new(),
+            chorus: crate::chorus_detector::ChorusEngine::new_embedded(),
             silent_sec: 0.0,
             spec_analyzer: SharedSpectrumAnalyzer::new(),
             canonical_scratch: Vec::with_capacity(2048),
@@ -6347,9 +6337,6 @@ pub fn push_synthetic_audio_batch(
 
     let flen = synth.accum.fft_len();
     synth.forensic_mono_buf.resize(flen, 0.0);
-    let mut block_rms_db = -96.0f32;
-    let mut block_width_pct = 0.0f32;
-    let mut has_block_metrics = false;
     let is_live = {
         let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
         rs.device_id = "synthetic-dac".to_string();
@@ -6394,9 +6381,6 @@ pub fn push_synthetic_audio_batch(
             rs.dynamic_range_db = crest;
             rs.phase_correlation = corr;
             rs.stereo_width_pct = width;
-            block_rms_db = drms;
-            block_width_pct = width;
-            has_block_metrics = true;
 
             rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096);
             let start = (rs.write_pos + RING_LEN - flen) & RING_MASK;
@@ -6445,18 +6429,12 @@ pub fn push_synthetic_audio_batch(
             ts.beat_seq = tempo.beat_seq;
         }
 
-        if has_block_metrics {
-            let block_dt = (pcm_lr.len() as f32) / (sr as f32);
-            chorus.observe(
-                block_dt,
-                block_rms_db,
-                block_width_pct,
-                &bands.raw_64,
-                tempo.recent_flux(),
-            );
-            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-            cs.active = chorus.is_active();
-            cs.intensity = chorus.intensity();
+        if !pcm_lr.is_empty() {
+            if let Some(out) = chorus.push_pcm(pcm_lr, sr) {
+                let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+                cs.active = out.active;
+                cs.intensity = out.intensity;
+            }
         }
 
         accum.observe_pcm_samples(pcm_lr);
@@ -7152,18 +7130,13 @@ mod tests {
         assert!(snap_sf.active_apps.is_empty());
     }
 
-    #[test]
-    fn chorus_detector_distinguishes_verse_and_chorus_invariantly_across_volume() {
-        let _lock = lock_viz_globals();
-        let _restore = SynthStyleGuard::new();
-        set_synthetic_mode_active(true);
-
-        let sr = 48_000u32;
-        let block_len = 1_200usize; // 25 ms per block (40 Hz block rate)
-        let block_dt = (block_len as f32) / (sr as f32);
+    /// Generates a deterministic 3-section stereo track (6s Verse -> 5s Chorus -> 5s Verse)
+    /// as `(verse_blocks, chorus_blocks, verse_return_blocks)` of length `block_len` at `sr`.
+    fn synth_verse_chorus_blocks(
+        sr: u32,
+        block_len: usize,
+    ) -> (Vec<Vec<[f32; 2]>>, Vec<Vec<[f32; 2]>>, Vec<Vec<[f32; 2]>>) {
         let tau = std::f64::consts::TAU;
-
-        // Deterministic PRNG for realistic stereo hi-hat / snare transients
         let synth_noise = |idx: u64| -> f32 {
             let x = idx
                 .wrapping_mul(6364136223846793005)
@@ -7171,10 +7144,6 @@ mod tests {
             ((x >> 33) as f32 / (u32::MAX as f32 * 0.5)) - 1.0
         };
 
-        // Pre-render one canonical 3-section track:
-        //   Section 1: 6s Verse (-24 dBFS, narrow stereo, warm sparse fundamentals)
-        //   Section 2: 5s Chorus (-16 dBFS, wide stereo, rich multi-harmonics + kick/snare/hi-hat)
-        //   Section 3: 5s Verse (-24 dBFS, return to sparse verse)
         let verse_target_rms = 10.0f32.powf(-24.0 / 20.0);
         let chorus_target_rms = 10.0f32.powf(-16.0 / 20.0);
 
@@ -7187,7 +7156,6 @@ mod tests {
                 let base = 0.58 * (tau * 196.0 * t).sin()
                     + 0.34 * (tau * 293.66 * t + 0.3).sin()
                     + 0.22 * (tau * 392.0 * t + 0.7).sin();
-                // Narrow mono-ish stereo pad
                 let l = (base + 0.02 * (tau * 294.2 * t).sin()) as f32;
                 let r = (base - 0.02 * (tau * 294.2 * t).sin()) as f32;
                 *slot = [l, r];
@@ -7216,7 +7184,6 @@ mod tests {
                 let eighth_pos = t / eighth_period;
                 let within_eighth = (eighth_pos - eighth_pos.floor()) * eighth_period;
 
-                // Punchy kick on beats 0,2 and crisp stereo snare on beats 1,3
                 let kick = if beat_idx % 2 == 0 {
                     let env = (-within_beat * 26.0).exp();
                     let freq = 55.0 + 110.0 * (-within_beat * 55.0).exp();
@@ -7233,7 +7200,6 @@ mod tests {
                 let n_l = synth_noise(n as u64 * 2 + 1) as f64;
                 let n_r = synth_noise(n as u64 * 2 + 17) as f64;
 
-                // Wide multi-harmonic supersaw/chord bed spanning 110 Hz .. 9 kHz
                 let mut bed_l = 0.0f64;
                 let mut bed_r = 0.0f64;
                 for &(fl, fr, amp) in &[
@@ -7273,7 +7239,192 @@ mod tests {
         let sec2_blocks = 200usize; // 5.0 s
         let sec3_blocks = 200usize; // 5.0 s
 
-        let run_sequence = |volume_scale: f32| -> (
+        let s1 = (0..sec1_blocks).map(make_verse_block).collect();
+        let s2 = (0..sec2_blocks)
+            .map(|b| make_chorus_block(sec1_blocks + b))
+            .collect();
+        let s3 = (0..sec3_blocks)
+            .map(|b| make_verse_block(sec1_blocks + sec2_blocks + b))
+            .collect();
+        (s1, s2, s3)
+    }
+
+    #[test]
+    fn chorus_detector_distinguishes_verse_and_chorus_invariantly_across_volume() {
+        let sr = 48_000u32;
+        let block_len = 1_200usize; // 25 ms per block (40 Hz block rate)
+        let block_dt = (block_len as f32) / (sr as f32);
+        let (sec1, sec2, sec3) = synth_verse_chorus_blocks(sr, block_len);
+
+        let run_legacy_heuristic = |volume_scale: f32| -> ((bool, f32), (bool, f32), (bool, f32)) {
+            let mut canonical = CanonicalVizStream::default();
+            let mut spec_analyzer = SharedSpectrumAnalyzer::new();
+            let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
+            let mut chorus = ChorusDetector::new();
+            let mut canonical_scratch = Vec::with_capacity(2048);
+            let mut fft_stereo_4096 = vec![[0.0f32; 2]; 4096];
+            let mut scaled = vec![[0.0f32; 2]; block_len];
+
+            let mut feed = |raw: &[[f32; 2]]| -> (bool, f32) {
+                let mut sum_sq = 0.0f32;
+                let mut sum_mid2 = 0.0f32;
+                let mut sum_side2 = 0.0f32;
+                for (dst, &[l, r]) in scaled.iter_mut().zip(raw.iter()) {
+                    let sl = l * volume_scale;
+                    let sr_s = r * volume_scale;
+                    *dst = [sl, sr_s];
+                    let m = 0.5 * (sl + sr_s);
+                    let s = 0.5 * (sl - sr_s);
+                    sum_sq += 0.5 * (sl * sl + sr_s * sr_s);
+                    sum_mid2 += m * m;
+                    sum_side2 += s * s;
+                }
+                canonical.push_batch(sr, &scaled, Some(&mut canonical_scratch));
+                assert!(canonical.active_signal());
+                canonical.copy_latest_stereo(&mut fft_stereo_4096);
+                let bands = spec_analyzer.compute_canonical_stereo_4096(&fft_stereo_4096);
+                if !canonical_scratch.is_empty() {
+                    tempo.observe_stereo_pcm(&canonical_scratch);
+                }
+                let rms = (sum_sq / (scaled.len() as f32)).sqrt();
+                let drms = (20.0 * rms.max(1.58e-5).log10()).clamp(-96.0, 0.0);
+                let tot_ms = sum_mid2 + sum_side2;
+                let width = if tot_ms > 1e-9 {
+                    ((sum_side2 / tot_ms).sqrt() * 140.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                chorus.observe(block_dt, drms, width, &bands.raw_64, tempo.recent_flux());
+                (chorus.is_active(), chorus.intensity())
+            };
+
+            let mut out_s1 = (false, 0.0);
+            for block in &sec1 {
+                out_s1 = feed(block);
+            }
+            let mut out_s2 = (false, 0.0);
+            for block in &sec2 {
+                out_s2 = feed(block);
+            }
+            let mut out_s3 = (false, 0.0);
+            for block in &sec3 {
+                out_s3 = feed(block);
+            }
+            (out_s1, out_s2, out_s3)
+        };
+
+        let (v1_full, ch_full, v2_full) = run_legacy_heuristic(1.0);
+        let (v1_quiet, ch_quiet, v2_quiet) = run_legacy_heuristic(0.10);
+
+        for (label, s1, s2, s3) in [
+            ("100% volume (0 dB)", v1_full, ch_full, v2_full),
+            ("10% volume (-20 dB)", v1_quiet, ch_quiet, v2_quiet),
+        ] {
+            assert!(
+                !s1.0 && s1.1 < 0.15,
+                "{label}: end of Section 1 (Verse) expected active=false, intensity<0.15, got active={}, intensity={:.4}",
+                s1.0,
+                s1.1
+            );
+            assert!(
+                s2.0 && s2.1 > 0.65,
+                "{label}: end of Section 2 (Chorus) expected active=true, intensity>0.65, got active={}, intensity={:.4}",
+                s2.0,
+                s2.1
+            );
+            assert!(
+                !s3.0 && s3.1 < 0.20,
+                "{label}: end of Section 3 (Verse return) expected active=false, intensity<0.20, got active={}, intensity={:.4}",
+                s3.0,
+                s3.1
+            );
+        }
+
+        assert!(
+            (ch_full.1 - ch_quiet.1).abs() < 0.08,
+            "legacy ChorusDetector intensity must be volume-invariant: full={:.4}, quiet={:.4}",
+            ch_full.1,
+            ch_quiet.1
+        );
+    }
+
+    #[test]
+    fn neural_chorus_synthetic_pipeline_volume_invariance_separation_and_silence_decay() {
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        set_synthetic_mode_active(true);
+
+        let sr = 48_000u32;
+        let block_len = 1_200usize; // 25 ms per block (40 Hz block rate)
+        let block_dt = (block_len as f32) / (sr as f32);
+        let (sec1, sec2, sec3) = synth_verse_chorus_blocks(sr, block_len);
+
+        // 1. Live embedded neural ChorusEngine: volume invariance (100% vs 10%), section separation, and reset determinism.
+        let run_neural_direct = |volume_scale: f32| -> (Vec<f32>, Vec<f32>, Vec<f32>, bool, bool) {
+            let mut eng = crate::chorus_detector::ChorusEngine::new_embedded();
+            let mut scaled = vec![[0.0f32; 2]; block_len];
+            let mut p_s1 = Vec::new();
+            let mut p_s2 = Vec::new();
+            let mut p_s3 = Vec::new();
+            let mut s1_active_end = false;
+            let mut s3_active_end = false;
+
+            for (sec_idx, section) in [&sec1, &sec2, &sec3].into_iter().enumerate() {
+                for raw in section {
+                    for (dst, &[l, r]) in scaled.iter_mut().zip(raw.iter()) {
+                        *dst = [l * volume_scale, r * volume_scale];
+                    }
+                    if let Some(out) = eng.push_pcm(&scaled, sr) {
+                        assert!(out.probability.is_finite() && (0.0..=1.0).contains(&out.probability));
+                        assert!(out.intensity.is_finite() && (0.0..=1.0).contains(&out.intensity));
+                        match sec_idx {
+                            0 => {
+                                p_s1.push(out.probability);
+                                s1_active_end = out.active;
+                            }
+                            1 => p_s2.push(out.probability),
+                            _ => {
+                                p_s3.push(out.probability);
+                                s3_active_end = out.active;
+                            }
+                        }
+                    }
+                }
+            }
+            (p_s1, p_s2, p_s3, s1_active_end, s3_active_end)
+        };
+
+        let (p1_full, p2_full, p3_full, s1_act_full, s3_act_full) = run_neural_direct(1.0);
+        let (p1_quiet, p2_quiet, p3_quiet, s1_act_quiet, s3_act_quiet) = run_neural_direct(0.10);
+
+        assert!(!s1_act_full && !s3_act_full && !s1_act_quiet && !s3_act_quiet);
+        assert_eq!(p1_full.len(), p1_quiet.len());
+        assert_eq!(p2_full.len(), p2_quiet.len());
+        assert_eq!(p3_full.len(), p3_quiet.len());
+        for (a, b) in p1_full
+            .iter()
+            .chain(p2_full.iter())
+            .chain(p3_full.iter())
+            .zip(p1_quiet.iter().chain(p2_quiet.iter()).chain(p3_quiet.iter()))
+        {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "embedded neural chorus probability must be volume-invariant across 0 dB vs -20 dB: full={a}, quiet={b}"
+            );
+        }
+
+        let s1_max = p1_full.iter().copied().fold(0.0f32, f32::max);
+        let s2_max = p2_full.iter().copied().fold(0.0f32, f32::max);
+        let s1_last = *p1_full.last().expect("s1 hops");
+        let s2_last = *p2_full.last().expect("s2 hops");
+        let s3_last = *p3_full.last().expect("s3 hops");
+        assert!(
+            s2_max > s1_max * 4.0 && s2_last > s1_last * 5.0 && s2_last > s3_last * 5.0,
+            "neural chorus probability must separate louder wide chorus from verse: s1=(max={s1_max:.4}, last={s1_last:.4}), s2=(max={s2_max:.4}, last={s2_last:.4}), s3=(last={s3_last:.4})"
+        );
+
+        // 2. End-to-end push_synthetic_audio_batch -> SHARED_CHORUS -> sample_live_visualizer volume invariance and reset isolation.
+        let run_synth_pipeline = |volume_scale: f32| -> (
             LiveVisualizerSnapshot,
             LiveVisualizerSnapshot,
             LiveVisualizerSnapshot,
@@ -7283,74 +7434,64 @@ mod tests {
                 for (dst, &[l, r]) in scaled.iter_mut().zip(raw.iter()) {
                     *dst = [l * volume_scale, r * volume_scale];
                 }
-                push_synthetic_audio_batch("Synthetic Chorus DAC", sr, 24, &scaled, reset);
+                push_synthetic_audio_batch("Synthetic Neural Chorus DAC", sr, 24, &scaled, reset);
                 sample_live_visualizer(block_dt)
             };
 
             let mut snap_s1 = LiveVisualizerSnapshot::default();
-            for b in 0..sec1_blocks {
-                let raw = make_verse_block(b);
-                snap_s1 = feed(&raw, b == 0);
+            for (i, raw) in sec1.iter().enumerate() {
+                snap_s1 = feed(raw, i == 0);
             }
             let mut snap_s2 = LiveVisualizerSnapshot::default();
-            for b in 0..sec2_blocks {
-                let raw = make_chorus_block(sec1_blocks + b);
-                snap_s2 = feed(&raw, false);
+            for raw in &sec2 {
+                snap_s2 = feed(raw, false);
             }
             let mut snap_s3 = LiveVisualizerSnapshot::default();
-            for b in 0..sec3_blocks {
-                let raw = make_verse_block(sec1_blocks + sec2_blocks + b);
-                snap_s3 = feed(&raw, false);
+            for raw in &sec3 {
+                snap_s3 = feed(raw, false);
             }
             (snap_s1, snap_s2, snap_s3)
         };
 
-        let (v1_full, ch_full, v2_full) = run_sequence(1.0);
-        let (v1_quiet, ch_quiet, v2_quiet) = run_sequence(0.10);
+        let (sv1_a, sch_a, sv2_a) = run_synth_pipeline(1.0);
+        let (sv1_q, sch_q, sv2_q) = run_synth_pipeline(0.10);
+        let (sv1_b, sch_b, sv2_b) = run_synth_pipeline(1.0);
 
-        for (label, s1, s2, s3) in [
-            ("100% volume (0 dB)", &v1_full, &ch_full, &v2_full),
-            ("10% volume (-20 dB)", &v1_quiet, &ch_quiet, &v2_quiet),
-        ] {
-            assert!(
-                s1.active_signal && s2.active_signal && s3.active_signal,
-                "{label}: all sections must keep active_signal=true"
-            );
-            assert!(
-                !s1.chorus_active && s1.chorus_intensity < 0.15,
-                "{label}: end of Section 1 (Verse) expected chorus_active=false, intensity<0.15, got active={}, intensity={:.4}",
-                s1.chorus_active,
-                s1.chorus_intensity
-            );
-            assert!(
-                s2.chorus_active && s2.chorus_intensity > 0.65,
-                "{label}: end of Section 2 (Chorus) expected chorus_active=true, intensity>0.65, got active={}, intensity={:.4}",
-                s2.chorus_active,
-                s2.chorus_intensity
-            );
-            assert!(
-                !s3.chorus_active && s3.chorus_intensity < 0.20,
-                "{label}: end of Section 3 (Verse return) expected chorus_active=false, intensity<0.20, got active={}, intensity={:.4}",
-                s3.chorus_active,
-                s3.chorus_intensity
-            );
+        for (a, b) in [(&sv1_a, &sv1_q), (&sch_a, &sch_q), (&sv2_a, &sv2_q)] {
+            assert!(a.active_signal && b.active_signal);
+            assert_eq!(a.chorus_active, b.chorus_active);
+            assert!((a.chorus_intensity - b.chorus_intensity).abs() < 1e-3);
+        }
+        for (a, b) in [(&sv1_a, &sv1_b), (&sch_a, &sch_b), (&sv2_a, &sv2_b)] {
+            assert_eq!(a.chorus_active, b.chorus_active);
+            assert_eq!(a.chorus_intensity.to_bits(), b.chorus_intensity.to_bits());
         }
 
-        // Volume invariance check: 100% vs 10% volume must yield nearly identical chorus intensity
-        assert!(
-            (ch_full.chorus_intensity - ch_quiet.chorus_intensity).abs() < 0.08,
-            "chorus_intensity must be volume-invariant: full={:.4}, quiet={:.4}",
-            ch_full.chorus_intensity,
-            ch_quiet.chorus_intensity
-        );
+        // 3. Silence decay and SHARED_CHORUS clearing: active chorus propagates during live audio,
+        //    clears active immediately on silence, and smoothly decays intensity to 0.0.
+        {
+            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+            cs.active = true;
+            cs.intensity = 0.85;
+        }
+        let snap_seeded = sample_live_visualizer(1.0 / 60.0);
+        assert!(snap_seeded.active_signal);
+        assert!(snap_seeded.chorus_active);
+        assert!(snap_seeded.chorus_intensity >= 0.80);
 
-        // Silence decay check: when !active_signal, chorus_active clears immediately and intensity decays smoothly to 0.0
-        let sil = vec![[0.0f32; 2]; sr as usize];
-        push_synthetic_audio_batch("Synthetic Chorus DAC", sr, 24, &sil, false);
+        let sil = vec![[0.0f32; 2]; (sr as usize) * 3];
+        push_synthetic_audio_batch("Synthetic Neural Chorus DAC", sr, 24, &sil, false);
         let snap_sil = sample_live_visualizer(1.0 / 60.0);
         assert!(!snap_sil.active_signal);
         assert!(!snap_sil.chorus_active);
-        assert!(snap_sil.chorus_intensity <= v2_quiet.chorus_intensity);
+        assert!(snap_sil.chorus_intensity < snap_seeded.chorus_intensity);
+
+        let mut snap_decayed = snap_sil;
+        for _ in 0..120 {
+            snap_decayed = sample_live_visualizer(1.0 / 60.0);
+        }
+        assert!(!snap_decayed.chorus_active);
+        assert!(snap_decayed.chorus_intensity < 0.01);
     }
 
     #[test]
