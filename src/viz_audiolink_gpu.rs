@@ -50,7 +50,7 @@ pub enum AudioLinkDemo {
     ChronoTerrain,
     /// Geometric hexagonal AudioLink LED wall driven by radial delay rings + ColorChord strip + live Bus HUD.
     ColorChordMatrix,
-    /// Minimalist hair-thin monochrome/silver traveling wave ribbons driven by delayed derivative flux.
+    /// Minimalist 30px-tall rigid horizontal light-conduit bars with traveling luminous derivative segments.
     MinimalLines,
     /// Architectural topographic contour elevation print sculpted by delayed derivative pulses.
     ContourLines,
@@ -62,10 +62,14 @@ pub enum AudioLinkDemo {
     StageLights,
     /// Clockwork orbital timepiece rendered in `visualizers.rs` driven by `AudioLinkBus` Chronotensity.
     ClockworkOrbit,
+    /// Silk wave backdrop rendered in `visualizers.rs` ("丝绸波纹").
+    SilkBackdrop,
+    /// Classic WMP Alchemy plasma ribbons rendered in `visualizers.rs` ("XP 炼金").
+    WmpAlchemy,
 }
 
 impl AudioLinkDemo {
-    pub const ALL: [AudioLinkDemo; 9] = [
+    pub const ALL: [AudioLinkDemo; 11] = [
         Self::PulseTunnel,
         Self::ChronoTerrain,
         Self::ColorChordMatrix,
@@ -75,6 +79,8 @@ impl AudioLinkDemo {
         Self::AmbientLights,
         Self::StageLights,
         Self::ClockworkOrbit,
+        Self::SilkBackdrop,
+        Self::WmpAlchemy,
     ];
 
     pub fn next(self) -> Self {
@@ -87,13 +93,15 @@ impl AudioLinkDemo {
             Self::ConcentricRings => Self::AmbientLights,
             Self::AmbientLights => Self::StageLights,
             Self::StageLights => Self::ClockworkOrbit,
-            Self::ClockworkOrbit => Self::PulseTunnel,
+            Self::ClockworkOrbit => Self::SilkBackdrop,
+            Self::SilkBackdrop => Self::WmpAlchemy,
+            Self::WmpAlchemy => Self::PulseTunnel,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::PulseTunnel => Self::ClockworkOrbit,
+            Self::PulseTunnel => Self::WmpAlchemy,
             Self::ChronoTerrain => Self::PulseTunnel,
             Self::ColorChordMatrix => Self::ChronoTerrain,
             Self::MinimalLines => Self::ColorChordMatrix,
@@ -102,6 +110,8 @@ impl AudioLinkDemo {
             Self::AmbientLights => Self::ConcentricRings,
             Self::StageLights => Self::AmbientLights,
             Self::ClockworkOrbit => Self::StageLights,
+            Self::SilkBackdrop => Self::ClockworkOrbit,
+            Self::WmpAlchemy => Self::SilkBackdrop,
         }
     }
 
@@ -116,11 +126,16 @@ impl AudioLinkDemo {
             Self::AmbientLights => "氛围灯影",
             Self::StageLights => "绘光舞台",
             Self::ClockworkOrbit => "时计星轨",
+            Self::SilkBackdrop => "丝绸波纹",
+            Self::WmpAlchemy => "XP 炼金",
         }
     }
 
     pub const fn is_gpu_shader(self) -> bool {
-        !matches!(self, Self::StageLights | Self::ClockworkOrbit)
+        !matches!(
+            self,
+            Self::StageLights | Self::ClockworkOrbit | Self::SilkBackdrop | Self::WmpAlchemy
+        )
     }
 }
 
@@ -1620,22 +1635,38 @@ float4 main(PSIn i) : SV_Target {
 "#;
 
 /// Demo 4: MinimalLines ("纯线波纹")
-/// Ultra-clean scientific vector art on deep charcoal-obsidian (#07080D): 16 horizontal
-/// hair-thin anti-aliased ribbons (`fwidth` AA, 1px strokes) sampling delayed derivative flux
-/// across `x = uv.x * 118.0` with a whisper of `ALPASS_WAVEFORM`. Calm flat hairlines when
-/// music is steady; luminous alabaster ripples traveling left-to-right on transient beats.
+/// Architectural rigid horizontal light-conduit bars on deep matte obsidian (#06070B):
+/// 8 dead-straight 30px-tall horizontal rails (`y = yCenter`, zero wave deformation) with
+/// matte dark body (#10131C), crisp 1px bevels (#1D2232), and precision end caps (`4%..96%` W).
+/// Completely calm dark rails at rest; AudioLink derivative flux sends bright luminous segments
+/// gliding left-to-right through each rigid 30px conduit with restrained edge light spill.
 const HLSL_PS_MINIMAL_LINES: &str = r#"
+float4 minimalBarCubic(uint band, float xTex) {
+    float x = clamp(xTex, 0.0, 127.0);
+    uint y = min(band, 3u);
+    uint x0 = (uint)floor(x);
+    uint x1 = min(x0 + 1u, 127u);
+    float f = frac(x);
+    float s = f * f * (3.0 - 2.0 * f);
+    return lerp(AudioLinkData(uint2(x0, y)), AudioLinkData(uint2(x1, y)), s);
+}
+
+// Unit-spaced C1-smooth Gaussian filter (step = 1.0 texel <= Nyquist) eliminates
+// picket-fence comb ripples so each transient renders as one sleek luminous light segment.
+float4 minimalBarSmooth(uint band, float xTex) {
+    float4 acc = minimalBarCubic(band, xTex) * 0.26;
+    acc += (minimalBarCubic(band, xTex - 1.0) + minimalBarCubic(band, xTex + 1.0)) * 0.21;
+    acc += (minimalBarCubic(band, xTex - 2.0) + minimalBarCubic(band, xTex + 2.0)) * 0.12;
+    acc += (minimalBarCubic(band, xTex - 3.0) + minimalBarCubic(band, xTex + 3.0)) * 0.04;
+    return acc;
+}
+
 float4 main(PSIn i) : SV_Target {
     float2 size = max(uViewport.xy, float2(1.0, 1.0));
     float2 pos = i.pos.xy;
     float2 uv = pos / size;
-    float pxX = 1.0 / size.x;
-
-    float4 ch[4];
-    ch[0] = AudioLinkChrono(0u);
-    ch[1] = AudioLinkChrono(1u);
-    ch[2] = AudioLinkChrono(2u);
-    ch[3] = AudioLinkChrono(3u);
+    float W = size.x;
+    float H = size.y;
 
     float3 theme[4];
     theme[0] = AudioLinkTheme(0u);
@@ -1643,75 +1674,90 @@ float4 main(PSIn i) : SV_Target {
     theme[2] = AudioLinkTheme(2u);
     theme[3] = AudioLinkTheme(3u);
 
-    // Deep charcoal-obsidian ground (#07080D) with ultra-subtle center poise
-    float3 bg = float3(0.027, 0.031, 0.051);
+    // Deep matte obsidian canvas (#06070B) with subtle studio poise
+    float3 col = float3(0.024, 0.027, 0.043);
     float2 vc = uv - 0.5;
-    bg *= 1.0 - 0.22 * dot(vc, vc);
+    col *= 1.0 - 0.14 * dot(vc, vc);
 
-    // Razor-thin 1px vertical scientific grid hairlines (4 divisions)
-    float gridDistPx = abs(frac(uv.x * 5.0 + 0.5) - 0.5) / max(pxX * 5.0, 1e-5);
-    float vertGrid = (1.0 - smoothstep(0.35, 1.15, gridDistPx))
-        * smoothstep(0.08, 0.12, uv.y) * smoothstep(0.92, 0.88, uv.y)
-        * smoothstep(0.06, 0.10, uv.x) * smoothstep(0.94, 0.90, uv.x);
-    float3 col = bg + float3(0.028, 0.033, 0.050) * vertGrid;
+    // Exact 30.0px rigid bar height at 720p+ (scales proportionally below 720p so 8 bars never collide)
+    float scaleY = min(H / 720.0, 1.0);
+    float halfH = 15.0 * scaleY;
+    float pitch = H * 0.105;
 
-    // Horizontal architectural margin window
-    float edgeEnv = smoothstep(0.025, 0.095, uv.x) * smoothstep(0.975, 0.905, uv.x);
-    float marginVis = smoothstep(0.038, 0.052, uv.x) * smoothstep(0.962, 0.948, uv.x);
+    float xLeft = floor(0.04 * W + 0.5);
+    float xRight = floor(0.96 * W + 0.5);
+    float barW = max(xRight - xLeft, 1.0);
+    float xCenter = 0.5 * (xLeft + xRight);
+    float rCap = clamp(halfH * 0.18, 1.0, 2.5);
+    float2 boxHalf = float2(0.5 * barW, halfH);
+
+    float spillScale = max(14.0 * scaleY, 2.0);
+    float spillCutoff = halfH + spillScale * 3.8;
 
     [unroll]
-    for (int idx = 0; idx < 16; idx++) {
-        uint b = (uint)idx & 3u;
-        float trackTier = (float)(idx >> 2);
-        float baseY = lerp(0.145, 0.855, ((float)idx + 0.5) / 16.0);
+    for (int idx = 0; idx < 8; idx++) {
+        // Strictly straight horizontal bar centered at yCenter (ZERO vertical displacement or deformation)
+        float yCenter = floor(0.5 * H + ((float)idx - 3.5) * pitch + 0.5);
+        float dy = abs(pos.y - yCenter);
 
-        // Stagger delay slightly across the 4 passes of each band so pulses glide in canon;
-        // smooth 5-tap Gaussian filter turns sharp attack edges into graceful standing-wave swells
-        float delayTex = clamp(uv.x * 118.0 + trackTier * 2.6, 0.0, 127.0);
-        float delay01 = delayTex / 127.0;
-        float4 bd = AudioLinkBandSmooth(b, delay01, 2.3);
-        float pulse = saturate(bd.r);
-        float edge = saturate(bd.g);
-        float soft = saturate(bd.b);
+        if (dy < spillCutoff) {
+            float2 rel = float2(pos.x - xCenter, pos.y - yCenter);
+            float2 qBox = abs(rel) - (boxHalf - float2(rCap, rCap));
+            float sdBar = length(max(qBox, 0.0)) + min(max(qBox.x, qBox.y), 0.0) - rCap;
+            float barMask = 1.0 - smoothstep(-0.55, 0.55, sdBar);
 
-        // Whisper of stereo-mono waveform blended into the hair-thin displacement
-        float wf = AudioLinkWave(frac(uv.x * 0.92 + (float)idx * 0.043)).z;
-        float carrier = 0.78 + 0.22 * cos(uv.x * 22.0 - ch[b].x * 1.10 + (float)idx * 0.85);
-        float disp = -(pulse * 0.038 * carrier + soft * 0.012 + wf * (0.0028 + 0.0085 * pulse)) * edgeEnv;
+            uint band = (uint)idx & 3u;
+            float phaseOff = (float)(idx >> 2) * 10.0;
+            float u = saturate((pos.x - xLeft) / barW);
+            float delayTex = clamp(u * 116.0 + phaseOff, 0.0, 127.0);
 
-        float f = uv.y - (baseY + disp);
-        float fw = max(fwidth(f), uViewport.w);
-        float distPx = abs(f) / fw;
+            float4 bd = minimalBarSmooth(band, delayTex);
+            float pulse = saturate(bd.r * 1.15);
+            float edge = saturate(
+                minimalBarCubic(band, delayTex).g * 0.50
+                    + (minimalBarCubic(band, delayTex - 0.85).g
+                        + minimalBarCubic(band, delayTex + 0.85).g)
+                        * 0.25
+            );
+            float glowSeg = smoothstep(0.06, 0.72, pulse);
 
-        // Crisp 1px hair-thin anti-aliased stroke + delicate flux-gated micro-halo
-        float lineCore = (1.0 - smoothstep(0.38, 1.32, distPx)) * marginVis;
-        float lineHalo = exp(-distPx * 0.38) * (0.03 + 0.30 * pulse + 0.18 * edge) * marginVis;
+            float3 themeCol = theme[band];
 
-        // Subtle plotter occlusion directly beneath active crests keeps overlapping ribbons sharp
-        float underMask = smoothstep(-1.5, 1.2, f / fw) * (1.0 - smoothstep(1.2, 9.0, f / fw));
-        col *= 1.0 - underMask * (0.14 + 0.30 * pulse) * marginVis;
+            // Resting architectural conduit: matte #10131C body + crisp 1px #1D2232 top/bottom bevel & end caps
+            float normDy = saturate(dy / max(halfH, 1.0));
+            float groove = 0.88 + 0.14 * (normDy * normDy);
+            float3 railBody = float3(0.063, 0.075, 0.110) * groove;
+            float bevelMask = 1.0 - smoothstep(0.0, 1.15, abs(sdBar + 0.75));
+            float topCatch = (rel.y < 0.0) ? 1.14 : 0.88;
+            float capEdge = 1.0 - smoothstep(1.5, 4.5, min(pos.x - xLeft, xRight - pos.x));
+            float3 railCol = lerp(
+                railBody,
+                float3(0.114, 0.133, 0.196) * topCatch,
+                saturate(bevelMask + capEdge * 0.35)
+            );
 
-        // Restrained palette: cool silver-slate at rest -> crisp alabaster-white on flux peaks
-        // with only a subtle whisper of AudioLinkTheme(b) strictly on high derivative crests
-        float3 restCol = float3(0.28, 0.32, 0.41);
-        float3 crestBase = float3(0.96, 0.98, 1.00);
-        float3 accentCrest = lerp(crestBase, lerp(theme[b], crestBase, 0.54), saturate(pulse * 0.65 + edge * 0.35));
-        float3 lineCol = lerp(restCol, accentCrest, saturate(pulse * 1.20 + edge * 0.45));
-        float lumBoost = 0.58 + 0.90 * pulse + 0.32 * edge;
+            // Traveling luminous light segment gliding strictly inside the rigid 30px bar
+            float coreProfile = pow(max(1.0 - normDy, 1e-4), 0.55);
+            float3 segTint = lerp(themeCol, float3(0.96, 0.98, 1.00), 0.55 * coreProfile);
+            float3 leadEdge = lerp(themeCol, float3(1.00, 0.99, 0.98), 0.72)
+                * (edge * 0.25 * (0.35 + 0.65 * coreProfile));
+            float3 litAdd = segTint * (0.50 + 1.05 * coreProfile) * glowSeg
+                + leadEdge * smoothstep(0.03, 0.22, pulse)
+                + lerp(themeCol, float3(0.96, 0.98, 1.00), 0.35) * bevelMask * glowSeg * 0.55;
 
-        col += lineCol * (lineCore * lumBoost + lineHalo * 0.42);
+            col = lerp(col, railCol + litAdd, barMask);
+
+            // Restrained soft ambient light spill right outside the lit segment without deforming bar edges
+            float outDist = max(sdBar, 0.0);
+            float spill = exp(-outDist / spillScale) * (1.0 - barMask) * glowSeg * 0.22;
+            col += themeCol * spill;
+        }
     }
-
-    // Crisp 1px vertical registration rails at left & right print margins
-    float railPx = min(abs(uv.x - 0.036), abs(uv.x - 0.964)) / max(pxX, 1e-5);
-    float railMask = (1.0 - smoothstep(0.4, 1.25, railPx))
-        * smoothstep(0.11, 0.135, uv.y) * smoothstep(0.89, 0.865, uv.y);
-    col += float3(0.16, 0.19, 0.26) * railMask * 0.40;
 
     col = alTonemap(col);
     float n1 = alHash(pos + float2(0.51, 2.13));
     float n2 = alHash(pos + float2(6.37, 4.19));
-    col += (n1 + n2 - 1.0) * (1.2 / 255.0);
+    col += (n1 + n2 - 1.0) * (1.0 / 255.0);
     return float4(saturate(col), 1.0);
 }
 "#;
@@ -2582,7 +2628,8 @@ impl AudioLinkGpu {
 
     /// Uploads `bus` to the dynamic `128 x 16` `RGBA32F` `_AudioTexture` SRV, renders one frame
     /// of a GPU shader `demo`, and returns the shared DXGI/D2D bitmap for immediate `DrawBitmap`
-    /// composition. Returns `None` cleanly for non-GPU demos (`StageLights`, `ClockworkOrbit`).
+    /// composition. Returns `None` cleanly for non-GPU demos (`StageLights`, `ClockworkOrbit`,
+    /// `SilkBackdrop`, `WmpAlchemy`).
     pub fn render(
         &mut self,
         dc: &ID2D1DeviceContext,
@@ -2604,7 +2651,10 @@ impl AudioLinkGpu {
             AudioLinkDemo::ContourLines => (4.0f32, &self.ps_contour_lines),
             AudioLinkDemo::ConcentricRings => (5.0f32, &self.ps_concentric_rings),
             AudioLinkDemo::AmbientLights => (6.0f32, &self.ps_ambient_lights),
-            AudioLinkDemo::StageLights | AudioLinkDemo::ClockworkOrbit => return None,
+            AudioLinkDemo::StageLights
+            | AudioLinkDemo::ClockworkOrbit
+            | AudioLinkDemo::SilkBackdrop
+            | AudioLinkDemo::WmpAlchemy => return None,
         };
 
         let (tw, th) = resolve_target_size(width_px, height_px);
@@ -2982,7 +3032,7 @@ mod tests {
 
     #[test]
     fn audiolink_bus_delay_line_propagates_and_chrono_advances() {
-        assert_eq!(AudioLinkDemo::ALL.len(), 9);
+        assert_eq!(AudioLinkDemo::ALL.len(), 11);
         for i in 0..AudioLinkDemo::ALL.len() {
             let cur = AudioLinkDemo::ALL[i];
             let next = AudioLinkDemo::ALL[(i + 1) % AudioLinkDemo::ALL.len()];
@@ -3000,6 +3050,8 @@ mod tests {
         assert_eq!(AudioLinkDemo::AmbientLights.label(), "氛围灯影");
         assert_eq!(AudioLinkDemo::StageLights.label(), "绘光舞台");
         assert_eq!(AudioLinkDemo::ClockworkOrbit.label(), "时计星轨");
+        assert_eq!(AudioLinkDemo::SilkBackdrop.label(), "丝绸波纹");
+        assert_eq!(AudioLinkDemo::WmpAlchemy.label(), "XP 炼金");
 
         assert_eq!(
             AudioLinkDemo::ALL
@@ -3008,8 +3060,17 @@ mod tests {
                 .count(),
             7
         );
+        assert_eq!(
+            AudioLinkDemo::ALL
+                .iter()
+                .filter(|d| !d.is_gpu_shader())
+                .count(),
+            4
+        );
         assert!(!AudioLinkDemo::StageLights.is_gpu_shader());
         assert!(!AudioLinkDemo::ClockworkOrbit.is_gpu_shader());
+        assert!(!AudioLinkDemo::SilkBackdrop.is_gpu_shader());
+        assert!(!AudioLinkDemo::WmpAlchemy.is_gpu_shader());
 
         assert_eq!(std::mem::size_of::<AudioLinkFrameCB>() % 16, 0);
 
@@ -3271,7 +3332,7 @@ mod tests {
     fn renders_all_seven_audiolink_gpu_demos_and_saves_previews() {
         let dump_dir = std::env::var("AM_LIGHT_AUDIOLINK_PREVIEW_DIR").ok();
         let (width, height): (u32, u32) = if dump_dir.is_some() {
-            (960, 540)
+            (1280, 720)
         } else {
             (480, 270)
         };
@@ -3319,26 +3380,25 @@ mod tests {
         }
 
         // Non-GPU demos must cleanly return None without touching D2D/D3D state
-        assert!(gpu
-            .render(
-                renderer.d2d_dc(),
-                width,
-                height,
-                AudioLinkDemo::StageLights,
-                &bus,
-                136.0 / 60.0
-            )
-            .is_none());
-        assert!(gpu
-            .render(
-                renderer.d2d_dc(),
-                width,
-                height,
-                AudioLinkDemo::ClockworkOrbit,
-                &bus,
-                136.0 / 60.0
-            )
-            .is_none());
+        for non_gpu in [
+            AudioLinkDemo::StageLights,
+            AudioLinkDemo::ClockworkOrbit,
+            AudioLinkDemo::SilkBackdrop,
+            AudioLinkDemo::WmpAlchemy,
+        ] {
+            assert!(
+                gpu.render(
+                    renderer.d2d_dc(),
+                    width,
+                    height,
+                    non_gpu,
+                    &bus,
+                    136.0 / 60.0
+                )
+                .is_none(),
+                "Non-GPU variant {non_gpu:?} must return None from AudioLinkGpu::render"
+            );
+        }
 
         let gpu_demos: Vec<AudioLinkDemo> = AudioLinkDemo::ALL
             .into_iter()
@@ -3377,7 +3437,10 @@ mod tests {
                     AudioLinkDemo::ContourLines => "audiolink_contour_lines.png",
                     AudioLinkDemo::ConcentricRings => "audiolink_concentric_rings.png",
                     AudioLinkDemo::AmbientLights => "audiolink_ambient_lights.png",
-                    AudioLinkDemo::StageLights | AudioLinkDemo::ClockworkOrbit => unreachable!(),
+                    AudioLinkDemo::StageLights
+                    | AudioLinkDemo::ClockworkOrbit
+                    | AudioLinkDemo::SilkBackdrop
+                    | AudioLinkDemo::WmpAlchemy => unreachable!(),
                 };
                 renderer
                     .save_backbuffer_to_png(&std::path::Path::new(dir).join(fname))
@@ -3529,6 +3592,199 @@ mod tests {
         );
         renderer.end_draw_and_present(false);
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+        drop(gpu);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn minimal_lines_renders_exact_30px_rigid_bars_with_traveling_luminous_segments() {
+        let width: u32 = 1280;
+        let height: u32 = 720;
+        let hwnd = create_hidden_test_window(width as i32, height as i32);
+        let mut renderer =
+            D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new 1280x720 host");
+        let d3d = renderer.d3d_device().expect("D3D11 device must be available");
+        let mut gpu = AudioLinkGpu::new(&d3d, renderer.d2d_dc())
+            .expect("AudioLinkGpu::new must succeed for 1280x720 MinimalLines test");
+
+        let pixel_luma = |bgra: &[u8], x: u32, y: u32| -> u8 {
+            let idx = ((y * width + x) * 4) as usize;
+            let b = bgra[idx] as u32;
+            let g = bgra[idx + 1] as u32;
+            let r = bgra[idx + 2] as u32;
+            ((r * 299 + g * 587 + b * 114) / 1000) as u8
+        };
+
+        // 1. Render resting state (silent bus) and measure exact 30px bar geometry across X
+        let silent_bus = AudioLinkBus::new();
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp_rest = gpu
+            .render(
+                renderer.d2d_dc(),
+                width,
+                height,
+                AudioLinkDemo::MinimalLines,
+                &silent_bus,
+                0.0,
+            )
+            .expect("MinimalLines resting render must succeed")
+            .clone();
+        renderer.draw_d2d_bitmap(
+            &bmp_rest,
+            RectF::new(0.0, 0.0, width as f32, height as f32),
+            0.0,
+            1.0,
+        );
+        renderer.end_draw_and_present(false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        if let Ok(dir) = std::env::var("AM_LIGHT_AUDIOLINK_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            renderer
+                .save_backbuffer_to_png(
+                    &std::path::Path::new(&dir).join("audiolink_minimal_lines_rest_1280x720.png"),
+                )
+                .expect("save resting MinimalLines PNG must succeed");
+        }
+        let (rw, rh, rest_bgra) = renderer.readback_backbuffer_bgra().unwrap();
+        assert_eq!((rw, rh), (width, height));
+
+        // Measure contiguous bar spans along multiple columns inside [4%..96%] width
+        let sample_cols: [u32; 5] = [200, 420, 640, 860, 1080];
+        let mut ref_spans: Vec<(u32, u32)> = Vec::new();
+        for &col_x in &sample_cols {
+            let mut spans: Vec<(u32, u32)> = Vec::new();
+            let mut in_bar = false;
+            let mut start_y = 0u32;
+            for y in 0..height {
+                let lit = pixel_luma(&rest_bgra, col_x, y) >= 13;
+                if lit && !in_bar {
+                    in_bar = true;
+                    start_y = y;
+                } else if !lit && in_bar {
+                    in_bar = false;
+                    spans.push((start_y, y - 1));
+                }
+            }
+            if in_bar {
+                spans.push((start_y, height - 1));
+            }
+            assert_eq!(
+                spans.len(),
+                8,
+                "Expected exactly 8 horizontal rails at x={col_x}, found {spans:?}"
+            );
+            for (bar_idx, &(y0, y1)) in spans.iter().enumerate() {
+                let thickness = y1 - y0 + 1;
+                assert_eq!(
+                    thickness, 30,
+                    "Bar {bar_idx} at x={col_x} must be exact 30px tall, got {thickness}px ({y0}..={y1})"
+                );
+            }
+            if ref_spans.is_empty() {
+                ref_spans = spans;
+            } else {
+                assert_eq!(
+                    spans, ref_spans,
+                    "Bars must be 100% rigid straight horizontal lines with zero bend across x={col_x}"
+                );
+            }
+        }
+
+        // 2. Render active rhythmic transient pulses and verify traveling glowing segments + ZERO deformation
+        let accent = Color::rgb(250, 45, 72);
+        let mut bus = AudioLinkBus::new();
+        for frame_idx in 0..136 {
+            let (spec_l, spec_r, wave_l, wave_r, beat_pulse, beat_phase) =
+                synth_music_frame(frame_idx);
+            bus.step(
+                1.0 / 60.0,
+                true,
+                &spec_l,
+                &spec_r,
+                &wave_l,
+                &wave_r,
+                beat_pulse,
+                beat_phase,
+                128.0,
+                accent,
+            );
+        }
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp_act = gpu
+            .render(
+                renderer.d2d_dc(),
+                width,
+                height,
+                AudioLinkDemo::MinimalLines,
+                &bus,
+                136.0 / 60.0,
+            )
+            .expect("MinimalLines active render must succeed")
+            .clone();
+        renderer.draw_d2d_bitmap(
+            &bmp_act,
+            RectF::new(0.0, 0.0, width as f32, height as f32),
+            0.0,
+            1.0,
+        );
+        renderer.end_draw_and_present(false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        let (_, _, active_bgra) = renderer.readback_backbuffer_bgra().unwrap();
+
+        // For every bar: verify (a) bright traveling segments exist AND dark unlit rail sections remain,
+        // and (b) bright bar core remains strictly bounded within the exact resting 30px [y0..=y1] span!
+        for (bar_idx, &(y0, y1)) in ref_spans.iter().enumerate() {
+            let y_mid = (y0 + y1) / 2;
+            let mut max_center_luma = 0u8;
+            let mut min_center_luma = 255u8;
+            let mut brightest_x = 640u32;
+            for x in 80..(width - 80) {
+                let l = pixel_luma(&active_bgra, x, y_mid);
+                if l > max_center_luma {
+                    max_center_luma = l;
+                    brightest_x = x;
+                }
+                min_center_luma = min_center_luma.min(l);
+            }
+            assert!(
+                max_center_luma >= 140,
+                "Bar {bar_idx} must display bright luminous pulse segments (max_luma={max_center_luma})"
+            );
+            assert!(
+                min_center_luma <= 45,
+                "Bar {bar_idx} must retain calm dark unlit rail sections between pulses (min_luma={min_center_luma})"
+            );
+
+            // At the brightest glowing segment column, verify sharp 30px top/bottom drop-off:
+            // pixels inside [y0..=y1] are bright, while 2px outside [y0 - 2] and [y1 + 2] drop sharply.
+            let inside_top = pixel_luma(&active_bgra, brightest_x, y0 + 1);
+            let inside_bot = pixel_luma(&active_bgra, brightest_x, y1 - 1);
+            let outside_top = pixel_luma(&active_bgra, brightest_x, y0.saturating_sub(2));
+            let outside_bot = pixel_luma(&active_bgra, brightest_x, (y1 + 2).min(height - 1));
+            assert!(
+                inside_top > outside_top.saturating_add(45)
+                    && inside_bot > outside_bot.saturating_add(45),
+                "Bar {bar_idx} at brightest x={brightest_x} must preserve razor-sharp undeformed 30px edges \
+                 (in_top={inside_top}, out_top={outside_top}, in_bot={inside_bot}, out_bot={outside_bot})"
+            );
+        }
+
+        // Verify dark negative space midway between adjacent bars stays dark even during active pulses
+        for pair in ref_spans.windows(2) {
+            let gap_y = (pair[0].1 + pair[1].0) / 2;
+            let mut max_gap_luma = 0u8;
+            for x in (80..(width - 80)).step_by(8) {
+                max_gap_luma = max_gap_luma.max(pixel_luma(&active_bgra, x, gap_y));
+            }
+            assert!(
+                max_gap_luma < 45,
+                "Dark negative space at y={gap_y} between bars must remain clean (max_gap_luma={max_gap_luma})"
+            );
+        }
 
         drop(gpu);
         drop(renderer);

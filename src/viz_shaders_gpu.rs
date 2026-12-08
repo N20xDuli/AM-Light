@@ -847,6 +847,7 @@ struct PSIn {
 
 static const float OSU_TAU = 6.28318530718;
 static const float OSU_DTHETA = 6.28318530718 / 200.0;
+static const float OSU_HALF_CHORD = 0.01570731731; // sin(pi / 200): exact LogoVisualisation.cs:220 half-width
 
 float hash12(float2 p) {
     float3 p3 = frac(float3(p.xyx) * 0.1031);
@@ -1178,13 +1179,13 @@ float4 main(PSIn i) : SV_Target {
             centerSlot -= 200;
         }
 
-        // Constant pixel-width rectangular bars matching LogoVisualisation.cs:220, framed in
-        // minDim units so the larger disc (0.315..0.328) + 200x5 sunburst stays unclipped in
-        // 16:10 and 16:9 viewports.
-        float halfW = max(discR * OSU_DTHETA * 0.37, 0.80);
-        float barMaxLenPx = minDim * (0.175 + 0.008 * kiai);
+        // Exact LogoVisualisation.cs:220 constant-width bars touching edge-to-edge right at discR:
+        // halfW = discR * sin(pi / 200). Adjacent widthMasks sum to 1.0 at rPx == discR (zero
+        // picket-fence gaps), then naturally fan out into crisp radial beams further outward.
+        float halfW = max(discR * OSU_HALF_CHORD, 0.75);
+        float barStartR = discR * 0.96;
+        float barMaxLenPx = minDim * 0.169;
         float visCore = 0.0;
-        float visGlow = 0.0;
 
         [unroll]
         for (int sOff = -1; sOff <= 1; sOff++) {
@@ -1199,59 +1200,44 @@ float4 main(PSIn i) : SV_Target {
             float2 rayDir = float2(cos(rayAng), sin(rayAng));
             float2 rayTan = float2(-rayDir.y, rayDir.x);
 
-            float along = dot(dPx, rayDir) - discR * 0.985;
+            float projR = dot(dPx, rayDir);
             float perp = abs(dot(dPx, rayTan));
-            float widthMask = 1.0 - smoothstep(halfW - 0.55, halfW + 0.55, perp);
-            float glowWidth = exp(-(perp * perp) / max(halfW * halfW * 5.2, 2.0));
+            float widthMask = 1.0 - smoothstep(halfW - 0.50, halfW + 0.50, perp);
 
-            if (along > -1.0 && (widthMask > 0.001 || glowWidth > 0.01)) {
-                float innerEdge = smoothstep(-0.8, 0.8, along);
+            if (projR > barStartR - 1.0 && widthMask > 0.001) {
+                float innerEdge = smoothstep(barStartR - 0.50, barStartR + 0.50, projR);
+                float along = projR - discR;
 
                 [unroll]
                 for (int roundIdx = 0; roundIdx < 5; roundIdx++) {
-                    // Round j places bar i at (i + j * 40) % 200, so slot samples (slot - j * 40) % 200.
-                    int binIdx = slot + (5 - roundIdx) * 40;
+                    // Round j places bar i at (i + j * 40) % 200; summing j = 0..4 visits
+                    // {slot, slot + 40, slot + 80, slot + 120, slot + 160} mod 200.
+                    int binIdx = slot + roundIdx * 40;
                     if (binIdx >= 200) {
                         binIdx -= 200;
                     }
                     float amp = sampleBar(binIdx);
                     if (amp > 0.002) {
                         float barLen = amp * barMaxLenPx;
-                        float tipMask = 1.0 - smoothstep(barLen - 1.0, barLen + 0.8, along);
-                        float barMask = widthMask * innerEdge * tipMask;
-                        visCore += barMask * (0.25 * visAlpha);
-
-                        float glowTip = 1.0 - smoothstep(barLen * 0.68, barLen * 1.12 + 6.0, along);
-                        visGlow += glowWidth * innerEdge * glowTip * (0.046 * visAlpha) * (0.35 + 0.65 * amp);
+                        float tipMask = 1.0 - smoothstep(barLen - 0.65, barLen + 0.65, along);
+                        // LogoVisualisation.cs:77,172: Color4.White.Opacity(0.2f) with additive
+                        // blending, modulated by OsuLogo's visAlpha (0.50 Verse, 0.85..0.90 Kiai).
+                        visCore += (widthMask * innerEdge * tipMask) * (0.20 * visAlpha);
                     }
                 }
             }
         }
 
-        // Restrained cool-white feather in Verse; brighter prismatic feather glow behind the 200x5
-        // snow-white sunburst during Chorus / Kiai Time.
-        float prismPhase = theta * 3.0 + rotRad * 2.0;
-        float3 prismTint = 0.66 + 0.34 * float3(
-            cos(prismPhase),
-            cos(prismPhase + 2.0943951),
-            cos(prismPhase + 4.1887902)
-        );
-        float3 verseHaloTint = lerp(accent, float3(0.86, 0.90, 1.0), 0.68);
-        float3 kiaiHaloTint = lerp(lerp(accent, float3(1.0, 0.58, 0.84), 0.42), prismTint, 0.44);
-        float3 rayHaloTint = lerp(verseHaloTint, kiaiHaloTint, kiai);
-        float glowBoost = lerp(0.70, 1.85, kiai) * (1.0 + 0.24 * kiai * beat);
-
-        col += rayHaloTint * (visGlow * glowBoost);
         col += float3(1.0, 1.0, 1.0) * visCore;
     }
 
     // ------------------------------------------------------------------------
     // 5. Center Circular Cookie (OsuLogo.cs:172-213) + Crisp Pure-White Rim
     // ------------------------------------------------------------------------
-    // Tight refined white outer drop-bloom so the white ring pops cleanly from the rays.
+    // Tiny pure-white rim corona right outside discR so the white ring separates cleanly.
     float outerRimDist = max(rPx - discR, 0.0);
-    float outerDropBloom = exp(-outerRimDist / max(discR * 0.050, 5.5)) * (0.16 + 0.09 * beat + 0.08 * kiai);
-    col += lerp(accent, float3(1.0, 1.0, 1.0), 0.84) * outerDropBloom;
+    float outerDropBloom = exp(-outerRimDist / max(discR * 0.036, 4.0)) * (0.12 + 0.06 * beat);
+    col += float3(1.0, 1.0, 1.0) * outerDropBloom;
 
     float ringThick = max(discR * 0.064, 4.0);
     float innerR = discR - ringThick;
@@ -2450,38 +2436,71 @@ mod tests {
         let mut gpu = VizShadersGpu::new(&d3d, renderer.d2d_dc())
             .expect("VizShadersGpu::new must compile all HLSL shaders including osu_lazer");
 
-        // Build an authentic osu!lazer FFT amplitude profile (strong bass crest, lively mid
-        // peaks, sharp harmonic needles, and quiet valleys so the 5 overlapping rounds form
-        // osu!'s signature multi-tier snow-white sunburst with crisp radial separation).
-        let mut bars = [0.0f32; 200];
-        for (i, slot) in bars.iter_mut().enumerate() {
-            let t = i as f32 / 200.0;
-            let bass_crest = (-((t - 0.06) / 0.09).powi(2)).exp() * 0.86
-                * (0.65 + 0.35 * (t * 90.0).cos().abs());
-            let low_mid = (-((t - 0.24) / 0.08).powi(2)).exp() * 0.52
-                * (0.40 + 0.60 * (t * 140.0 + 0.4).sin().powi(2));
-            let mid_peak = (-((t - 0.48) / 0.11).powi(2)).exp() * 0.34
-                * (0.25 + 0.75 * (t * 190.0 + 1.1).cos().powi(4));
-            let high_glint = (-((t - 0.74) / 0.12).powi(2)).exp() * 0.20
-                * (0.20 + 0.80 * (t * 240.0).sin().powi(4));
-            let needle = if i % 17 == 3 {
-                0.42
-            } else if i % 11 == 5 {
-                0.24
-            } else {
+        // Realistic linear-FFT osu!lazer spectrum driven through LogoVisualisation.cs's exact
+        // updateAmplitudes (index_change = 5 every 50 ms, decay = 0.0024/ms, kiaiMultiplier =
+        // 0.5x Verse / 1.0x Kiai) with rot_rad = 0.0 so the previews demonstrate authentic
+        // multi-round stepped translucent white cascades.
+        let sample_linear_fft = |step: usize, bin: usize| -> f32 {
+            let fi = bin as f32;
+            // Land step 17 right on a punchy beat peak (cos(0) = 1.0) so Kiai peaks hit ~0.94
+            // and Verse peaks hit ~0.47 while earlier beats form authentic multi-round trails.
+            let steps_ago = (17 - step) as f32;
+            let beat_env = 0.56 + 0.44 * (steps_ago * 0.68).cos().abs();
+            // Dramatic low-frequency kick/bass peak (bins 0..24) tapering steeply like a real linear FFT.
+            let bass = (-((fi - 4.0) / 8.0).powi(2)).exp()
+                * (0.96 * beat_env)
+                * (0.72 + 0.28 * (fi * 1.25 - steps_ago * 0.35).cos());
+            // Low-mid & vocal formant ridges (bins 18..72) with natural valleys.
+            let low_mid = (-((fi - 22.0) / 10.5).powi(2)).exp()
+                * (0.64 * beat_env)
+                * (0.45 + 0.55 * (fi * 1.45 + (step as f32) * 0.6).sin().powi(2));
+            let mid_formant = (-((fi - 54.0) / 11.0).powi(2)).exp()
+                * 0.42
+                * (0.25 + 0.75 * (fi * 1.90 + (step as f32) * 0.9).cos().powi(4));
+            // Sparse upper-mid / brilliance spikes (bins 85..185) separated by near-zero gaps.
+            let high_ridge = (-((fi - 102.0) / 14.0).powi(2)).exp()
+                * 0.24
+                * (fi * 2.30 + (step as f32) * 1.1).sin().powi(4);
+            let air_glint = (-((fi - 152.0) / 16.0).powi(2)).exp()
+                * 0.14
+                * (fi * 2.75 + (step as f32) * 0.7).cos().powi(6);
+            let raw = bass + low_mid + mid_formant + high_ridge + air_glint;
+            if raw < 0.025 {
                 0.0
-            };
-            *slot = (bass_crest + low_mid + mid_peak + high_glint + needle).clamp(0.0, 0.96);
-        }
+            } else {
+                raw.clamp(0.0, 0.95)
+            }
+        };
+        let simulate_logo_vis = |kiai_mult: f32| -> [f32; 200] {
+            let mut state = [0.0f32; 200];
+            let mut index_offset = 0usize;
+            for step in 0..18 {
+                let decay = 50.0 * 0.0024;
+                for v in &mut state {
+                    *v = (*v - decay * (*v + 0.03)).max(0.0);
+                }
+                for i in 0..200 {
+                    let src_bin = (i + index_offset) % 200;
+                    let target = sample_linear_fft(step, src_bin) * kiai_mult;
+                    if target > state[i] {
+                        state[i] = target;
+                    }
+                }
+                index_offset = (index_offset + 5) % 200;
+            }
+            state
+        };
+        let verse_bars = simulate_logo_vis(0.5);
+        let kiai_bars = simulate_logo_vis(1.0);
 
         let verse_params = OsuLazerParams {
             time_sec: 4.25,
             tri_scroll_bg: 1.40,
             tri_scroll_disc: 1.95,
-            rot_rad: 0.12,
+            rot_rad: 0.0,
             center_uv: [0.5, 0.5],
             disc_radius_norm: 0.315,
-            vis_alpha: 0.54,
+            vis_alpha: 0.50,
             kiai_blend: 0.0,
             bass: 0.42,
             beat_pulse: 0.16,
@@ -2492,17 +2511,17 @@ mod tests {
             flash_alpha: 0.0,
             has_artwork: false,
             accent_rgb: [1.0, 0.4, 171.0 / 255.0],
-            bars_200: bars,
+            bars_200: verse_bars,
         };
 
         let kiai_params = OsuLazerParams {
             time_sec: 4.25,
             tri_scroll_bg: 1.40,
             tri_scroll_disc: 1.95,
-            rot_rad: 0.12,
+            rot_rad: 0.0,
             center_uv: [0.5, 0.5],
             disc_radius_norm: 0.328,
-            vis_alpha: 0.90,
+            vis_alpha: 0.85,
             kiai_blend: 1.0,
             bass: 0.78,
             beat_pulse: 0.85,
@@ -2513,7 +2532,7 @@ mod tests {
             flash_alpha: 0.08,
             has_artwork: false,
             accent_rgb: [1.0, 0.4, 171.0 / 255.0],
-            bars_200: bars,
+            bars_200: kiai_bars,
         };
 
         let render_frame = |renderer: &mut D2DRenderer,
@@ -2589,10 +2608,14 @@ mod tests {
         let mut kiai_rim_total_px = 0usize;
         let mut verse_ray_bright_px = 0usize;
         let mut verse_ray_dark_px = 0usize;
+        let mut verse_ray_clipped_px = 0usize;
+        let mut verse_rim_seam_dark_px = 0usize;
+        let mut verse_rim_seam_total_px = 0usize;
         let mut verse_ray_luma_sum = 0.0f64;
         let mut verse_ray_px = 0usize;
         let mut kiai_ray_luma_sum = 0.0f64;
         let mut kiai_ray_px = 0usize;
+        let mut kiai_outer_crest_px = 0usize;
         let mut kiai_impact_white_px = 0usize;
         let mut kiai_impact_total_px = 0usize;
         let mut verse_stage_luma_sum = 0.0f64;
@@ -2649,18 +2672,36 @@ mod tests {
                         kiai_rim_white_px += 1;
                     }
                 }
-                if dist > verse_disc_r * 1.06 && dist < verse_disc_r + min_dim * 0.15 {
-                    verse_ray_luma_sum += vluma as f64;
-                    verse_ray_px += 1;
-                    if vr >= 145 && vg >= 140 && vb >= 145 {
-                        verse_ray_bright_px += 1;
-                    } else if vluma < 85 {
-                        verse_ray_dark_px += 1;
+                // Immediately outside the white ring (+2..+5 px), touching constant-width bars
+                // must form a continuous silky translucent white skirt with zero dark picket-fence gaps.
+                if dist > verse_disc_r + 2.0 && dist < verse_disc_r + 5.0 {
+                    verse_rim_seam_total_px += 1;
+                    if vluma < 65 {
+                        verse_rim_seam_dark_px += 1;
                     }
                 }
-                if dist > kiai_disc_r * 1.06 && dist < kiai_disc_r + min_dim * 0.16 {
+                if dist > verse_disc_r * 1.04 && dist < verse_disc_r + min_dim * 0.14 {
+                    verse_ray_luma_sum += vluma as f64;
+                    verse_ray_px += 1;
+                    // Verse (0.5x amplitude, visAlpha=0.50 -> 0.10 per round) renders crisp
+                    // translucent white stepped layers rather than clipped solid white.
+                    if vr >= 72 && vg >= 70 && vb >= 78 && vr.abs_diff(vg) <= 32 {
+                        verse_ray_bright_px += 1;
+                    } else if vluma < 52 {
+                        verse_ray_dark_px += 1;
+                    }
+                    if vr >= 245 && vg >= 245 && vb >= 245 {
+                        verse_ray_clipped_px += 1;
+                    }
+                }
+                if dist > kiai_disc_r * 1.04 && dist < kiai_disc_r + min_dim * 0.16 {
                     kiai_ray_luma_sum += kluma as f64;
                     kiai_ray_px += 1;
+                }
+                if dist > kiai_disc_r + min_dim * 0.095 && dist < kiai_disc_r + min_dim * 0.16 {
+                    if kluma >= 115 {
+                        kiai_outer_crest_px += 1;
+                    }
                 }
                 if (dist - kiai_disc_r * kiai_params.impact_scale).abs() < 2.2 {
                     kiai_impact_total_px += 1;
@@ -2724,16 +2765,24 @@ mod tests {
             "verse and kiai 200x5 sunburst rays must stay framed without top/bottom viewport clipping"
         );
 
-        // 2. Additive sunburst rays + Chorus/Kiai visual lift + MenuSideFlashes + impactContainer.
+        // 2. Authentic edge-to-edge translucent white 200x5 LogoVisualisation + Kiai lift.
         assert!(
-            verse_ray_bright_px > 1200 && verse_ray_dark_px > 5000,
-            "additive 200x5 sunburst rays must show crisp white rays separated by dark gaps (bright={verse_ray_bright_px}, dark={verse_ray_dark_px})"
+            verse_rim_seam_total_px > 1000 && verse_rim_seam_dark_px == 0,
+            "adjacent bars must touch seamlessly right outside the white ring with zero picket-fence dark gaps ({verse_rim_seam_dark_px}/{verse_rim_seam_total_px})"
+        );
+        assert!(
+            verse_ray_bright_px > 2000 && verse_ray_dark_px > 5000,
+            "verse 200x5 translucent white fan must show crisp neutral-white layers against dark stage (bright={verse_ray_bright_px}, dark={verse_ray_dark_px})"
+        );
+        assert_eq!(
+            verse_ray_clipped_px, 0,
+            "verse translucent white bars (0.20 * 0.50 per round) must not clip to harsh solid white, got {verse_ray_clipped_px} clipped pixels"
         );
         let verse_ray_mean = verse_ray_luma_sum / (verse_ray_px.max(1) as f64);
         let kiai_ray_mean = kiai_ray_luma_sum / (kiai_ray_px.max(1) as f64);
         assert!(
-            kiai_ray_mean > verse_ray_mean + 18.0,
-            "kiai sunburst + MenuGlow must be strictly brighter than verse (verse={verse_ray_mean:.1}, kiai={kiai_ray_mean:.1})"
+            kiai_ray_mean > verse_ray_mean + 25.0 && kiai_outer_crest_px > 1500,
+            "kiai 1.0x sunburst + MenuGlow must be strongly brighter and extend further outward than 0.5x verse (verse={verse_ray_mean:.1}, kiai={kiai_ray_mean:.1}, kiai_outer_crest_px={kiai_outer_crest_px})"
         );
         assert!(
             kiai_impact_total_px > 100 && kiai_impact_white_px > kiai_impact_total_px * 85 / 100,
