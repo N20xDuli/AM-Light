@@ -49,6 +49,7 @@ pub mod theme;
 #[cfg(feature = "full-app")]
 pub mod updater;
 pub mod viz_support;
+pub mod viz_wmp;
 #[cfg(feature = "full-app")]
 pub mod watchdog;
 
@@ -58,6 +59,8 @@ pub mod app_ui;
 pub mod d2d_renderer;
 #[cfg(target_os = "windows")]
 pub mod liquid_glass_gpu;
+#[cfg(target_os = "windows")]
+pub mod viz_shaders_gpu;
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod lyrics_view;
 #[cfg(all(feature = "full-app", target_os = "windows"))]

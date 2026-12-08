@@ -1,0 +1,1658 @@
+#![cfg(target_os = "windows")]
+
+//! Native Direct3D 11 HLSL living backdrop shader engine ported from
+//! `nya-owo/cloudy` (Silk, Summer Pool) and `chthollyphile/folia-major` (Latent).
+//!
+//! All Direct3D 11 commands execute inside an isolated `ID3DDeviceContextState`
+//! (`SwapDeviceContextState`) so Direct2D 1.1's cached pipeline state is never clobbered.
+
+use crate::theme::Color;
+use std::ffi::c_void;
+use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
+    ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11Texture2D, ID3D11VertexShader, ID3DDeviceContextState, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+/// Selectable GPU-rendered Cloudy / Folia living backdrop preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudyBackdropPreset {
+    /// Cloudy Silk domain-warped folds + specular sheen ("丝绸流光").
+    Silk,
+    /// Cloudy Summer Pool Voronoi caustics + beat ripples + drifting leaves + sun glints ("夏日波纹").
+    Pool,
+    /// Folia x Cloudy 6-color swirled mesh + 4x4 Bayer ordered-dithered warped light band ("隐现像素").
+    Latent,
+}
+
+impl CloudyBackdropPreset {
+    pub const ALL: [Self; 3] = [Self::Silk, Self::Pool, Self::Latent];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Silk => Self::Pool,
+            Self::Pool => Self::Latent,
+            Self::Latent => Self::Silk,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Silk => "丝绸流光",
+            Self::Pool => "夏日波纹",
+            Self::Latent => "隐现像素",
+        }
+    }
+}
+
+/// Per-frame parameters passed into [`VizShadersGpu::render`].
+#[derive(Clone, Copy, Debug)]
+pub struct VizBackdropParams {
+    pub preset: CloudyBackdropPreset,
+    pub time_sec: f32,
+    pub mesh_time_sec: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub high: f32,
+    pub beat_pulse: f32,
+    pub dpi_scale: f32,
+    /// Pointer in centered height-normalized coords + stir strength (x, y, strength, 0).
+    pub pointer: [f32; 4],
+    /// Pointer drag velocity (vx, vy).
+    pub pointer_pull: [f32; 2],
+    /// Palette colors (linear/sRGB 0..1 RGBA): deep + 5 accent colors (from cover/theme).
+    pub palette: [[f32; 4]; 6],
+    /// Up to 8 active beat water drops for Pool: [norm_x, norm_y, birth_time, strength].
+    pub drops: [[f32; 4]; 8],
+    /// Up to 6 drifting leaves for Pool: [norm_x, norm_y, angle_rad, half_len].
+    pub leaves: [[f32; 4]; 6],
+}
+
+impl Default for VizBackdropParams {
+    fn default() -> Self {
+        Self {
+            preset: CloudyBackdropPreset::Silk,
+            time_sec: 0.0,
+            mesh_time_sec: 0.0,
+            bass: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            beat_pulse: 0.0,
+            dpi_scale: 1.0,
+            pointer: [0.0; 4],
+            pointer_pull: [0.0; 2],
+            palette: palette_from_accent(Color::rgb(250, 45, 72), CloudyBackdropPreset::Silk),
+            drops: [[0.0; 4]; 8],
+            leaves: [
+                [0.20, 0.26, 0.6, 0.048],
+                [0.83, 0.60, 2.9, 0.057],
+                [0.46, 0.86, 5.2, 0.066],
+                [0.66, 0.18, 4.1, 0.050],
+                [0.0; 4],
+                [0.0; 4],
+            ],
+        }
+    }
+}
+
+// ============================================================================
+// Palette Derivation (Cloudy Silk / Summer Pool / Folia Latent)
+// ============================================================================
+
+#[inline]
+fn clean_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn turn_hue(h: f32, deg: f32) -> f32 {
+    (h + deg).rem_euclid(360.0)
+}
+
+#[inline]
+fn rgb_luma(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let r = clean_f32(r, 0.0).clamp(0.0, 1.0);
+    let g = clean_f32(g, 0.0).clamp(0.0, 1.0);
+    let b = clean_f32(b, 0.0).clamp(0.0, 1.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let s = if max_c > 1e-6 { delta / max_c } else { 0.0 };
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max_c - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max_c - g).abs() <= 1e-6 {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    (h.rem_euclid(360.0), s, max_c)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = clean_f32(h, 0.0).rem_euclid(360.0);
+    let s = clean_f32(s, 0.0).clamp(0.0, 1.0);
+    let v = clean_f32(v, 0.0).clamp(0.0, 1.0);
+    let c = v * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = if hp < 1.0 {
+        (c, x, 0.0)
+    } else if hp < 2.0 {
+        (x, c, 0.0)
+    } else if hp < 3.0 {
+        (0.0, c, x)
+    } else if hp < 4.0 {
+        (0.0, x, c)
+    } else if hp < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = v - c;
+    [
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    ]
+}
+
+fn silk_tone(rgb: [f32; 3], target_lum: f32) -> [f32; 4] {
+    let (h, s_raw, _) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+    let s = if s_raw > 0.12 {
+        (s_raw * 1.15).clamp(0.30, 0.80)
+    } else {
+        0.0
+    };
+    let col = hsv_to_rgb(h, s, 1.0);
+    let k = target_lum / rgb_luma(col).max(1e-3);
+    [
+        (col[0] * k).clamp(0.0, 1.0),
+        (col[1] * k).clamp(0.0, 1.0),
+        (col[2] * k).clamp(0.0, 1.0),
+        1.0,
+    ]
+}
+
+fn pool_tone(h: f32, sat: f32, turn: f32, k: f32, lum: f32) -> [f32; 4] {
+    let col = hsv_to_rgb(turn_hue(h, turn), sat * k, 1.0);
+    let scale = lum / rgb_luma(col).max(1e-3);
+    [
+        (col[0] * scale).clamp(0.0, 1.0),
+        (col[1] * scale).clamp(0.0, 1.0),
+        (col[2] * scale).clamp(0.0, 1.0),
+        1.0,
+    ]
+}
+
+/// Builds a rich harmonious 6-color dark-mode palette (`[deep, c1, c2, c3, c4, c5]`)
+/// calibrated to each Cloudy / Folia backdrop preset from an album or theme `accent`.
+pub fn palette_from_accent(accent: Color, preset: CloudyBackdropPreset) -> [[f32; 4]; 6] {
+    let ar = clean_f32(accent.r, 0.25).clamp(0.0, 1.0);
+    let ag = clean_f32(accent.g, 0.30).clamp(0.0, 1.0);
+    let ab = clean_f32(accent.b, 0.40).clamp(0.0, 1.0);
+    let (h, s, _) = rgb_to_hsv(ar, ag, ab);
+
+    match preset {
+        CloudyBackdropPreset::Silk => {
+            let ground = hsv_to_rgb(h, s.min(0.75), 1.0);
+            let deep = silk_tone(ground, 0.12);
+            let more = [
+                [ar, ag, ab],
+                hsv_to_rgb(turn_hue(h, 28.0), s, 1.0),
+                hsv_to_rgb(turn_hue(h, -32.0), s, 1.0),
+                hsv_to_rgb(turn_hue(h, 16.0), s, 1.0),
+            ];
+            let mut lightest = 0usize;
+            for i in 1..4 {
+                if rgb_luma(more[i]) > rgb_luma(more[lightest]) {
+                    lightest = i;
+                }
+            }
+            let whitened = [
+                more[lightest][0] * 0.65 + 0.35,
+                more[lightest][1] * 0.65 + 0.35,
+                more[lightest][2] * 0.65 + 0.35,
+            ];
+            let c1 = silk_tone(more[0], 0.26);
+            let c2 = silk_tone(more[1], 0.35);
+            let c3 = silk_tone(more[2], 0.45);
+            let c4 = silk_tone(whitened, 0.74);
+            let c5 = silk_tone(more[3], 0.56);
+            [deep, c1, c2, c3, c4, c5]
+        }
+        CloudyBackdropPreset::Pool => {
+            // Honor Cloudy's sunlit turquoise summer pool (~186 deg) by default, gently steered
+            // within the turquoise/aqua band toward the active cover/theme hue.
+            const BASE_POOL_HUE: f32 = 186.0;
+            let mut pool_h = BASE_POOL_HUE;
+            if s > 0.12 {
+                let dh = (h - BASE_POOL_HUE + 540.0).rem_euclid(360.0) - 180.0;
+                pool_h = turn_hue(BASE_POOL_HUE, (dh * 0.08).clamp(-10.0, 10.0));
+            }
+            let sat = 0.80 - 0.36 * pool_h.to_radians().cos().max(0.0);
+            let shifted_h = turn_hue(pool_h, 38.0 * (-((pool_h - 55.0) / 28.0).powi(2)).exp());
+            let deep = pool_tone(shifted_h, sat, 0.0, 1.0, 0.41);
+            let step_a = pool_tone(shifted_h, sat, -3.0, 0.92, 0.49);
+            let step_b = pool_tone(shifted_h, sat, -6.0, 0.80, 0.58);
+            let caustic_rgb = hsv_to_rgb(shifted_h, 0.06, 1.0);
+            let caustic = [caustic_rgb[0], caustic_rgb[1], caustic_rgb[2], 1.0];
+            let leaf_dark = [0.62, 0.82, 0.36, 1.0];
+            let leaf_light = [0.80, 0.92, 0.46, 1.0];
+            [deep, step_a, step_b, caustic, leaf_dark, leaf_light]
+        }
+        CloudyBackdropPreset::Latent => {
+            let ground = hsv_to_rgb(h, s.min(0.75), 1.0);
+            let more = [
+                [ar, ag, ab],
+                hsv_to_rgb(turn_hue(h, 28.0), s, 1.0),
+                hsv_to_rgb(turn_hue(h, -32.0), s, 1.0),
+                hsv_to_rgb(turn_hue(h, 16.0), s, 1.0),
+            ];
+            let c0_deep = silk_tone(ground, 0.10);
+            let c1 = silk_tone(more[0], 0.30);
+            let c2 = silk_tone(more[1], 0.22);
+            let c3 = silk_tone(more[2], 0.34);
+            let c4 = silk_tone(more[3], 0.18);
+            let c5_src = [
+                more[2][0] * 0.80 + 0.20,
+                more[2][1] * 0.80 + 0.20,
+                more[2][2] * 0.80 + 0.20,
+            ];
+            let c5 = silk_tone(c5_src, 0.40);
+            [c0_deep, c1, c2, c3, c4, c5]
+        }
+    }
+}
+
+/// Derives Latent's dark ground veil (`bg`), dither dark color (`back`), and vivid highlight
+/// (`front`) from a 6-color palette, matching Cloudy's `latentColors` luminance balance.
+fn derive_latent_overlay_colors(palette: &[[f32; 4]; 6]) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let ground = [
+        clean_f32(palette[0][0], 0.08).clamp(0.0, 1.0),
+        clean_f32(palette[0][1], 0.08).clamp(0.0, 1.0),
+        clean_f32(palette[0][2], 0.10).clamp(0.0, 1.0),
+    ];
+    let bg = silk_tone(ground, 0.05);
+    let back = silk_tone(ground, 0.18);
+
+    let mut vivid = [
+        clean_f32(palette[1][0], 0.5).clamp(0.0, 1.0),
+        clean_f32(palette[1][1], 0.5).clamp(0.0, 1.0),
+        clean_f32(palette[1][2], 0.5).clamp(0.0, 1.0),
+    ];
+    let mut best_s = -1.0f32;
+    for entry in &palette[1..6] {
+        let rgb = [
+            clean_f32(entry[0], 0.0).clamp(0.0, 1.0),
+            clean_f32(entry[1], 0.0).clamp(0.0, 1.0),
+            clean_f32(entry[2], 0.0).clamp(0.0, 1.0),
+        ];
+        let (_, s, _) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+        if s >= 0.30 {
+            vivid = rgb;
+            best_s = s;
+            break;
+        }
+        if s > best_s {
+            vivid = rgb;
+            best_s = s;
+        }
+    }
+    let front = if best_s < 0.12 {
+        [180.0 / 255.0, 180.0 / 255.0, 180.0 / 255.0, 1.0]
+    } else {
+        let (vh, _, _) = rgb_to_hsv(vivid[0], vivid[1], vivid[2]);
+        let rgb = hsv_to_rgb(vh, best_s.clamp(0.45, 0.60), 0.72);
+        [rgb[0], rgb[1], rgb[2], 1.0]
+    };
+    (bg, back, front)
+}
+
+// ============================================================================
+// HLSL Shaders (SM 4.0: compatible with D3D 10.0..11.1 HW and WARP)
+// ============================================================================
+
+const HLSL_VS_FULLSCREEN: &str = r#"
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+"#;
+
+const HLSL_CB_DECLARATION: &str = r#"
+cbuffer VizBackdropCB : register(b0) {
+    float4 uViewport;     // xy = size px, z = effective dpi_scale, w = aspect
+    float4 uTimeAudio;    // x = time_sec, y = mesh_time_sec, z = bass, w = mid
+    float4 uAudioGrain;   // x = high, y = beat_pulse, z = grain_zoom, w = unused
+    float4 uLatentMesh;   // x = mesh_zoom, y = distortion, z = swirl, w = sat
+    float4 uLatentBlend;  // x = bri, y = opacity, z = over_veil, w = unused
+    float4 uPointer;      // xy = centered height-norm pointer, z = stir strength, w = unused
+    float4 uPointerPull;  // xy = drag velocity (vx, vy), zw = unused
+    float4 uPal[6];       // 0..5 palette RGBA
+    float4 uLatentBg;     // rgb = dark ground veil
+    float4 uLatentBack;   // rgb = dither dark band color
+    float4 uLatentFront;  // rgb = dither light band color
+    float4 uDrops[8];     // [norm_x, norm_y, birth_time, strength]
+    float4 uLeaves[6];    // [norm_x, norm_y, angle_rad, half_len]
+};
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+"#;
+
+/// Cloudy Silk: 4-octave rotated gradient-noise domain-warped folds, pointer stir vortex,
+/// 4 bass-swelled color bands, analytic finite-difference surface normal, top-right specular
+/// sheen amplified by treble (`high`), radial corner vignette, and subtle anti-banding dither.
+const HLSL_PS_CLOUDY_SILK_BODY: &str = r#"
+float hash(float2 p) {
+    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float2 slope(float2 p) {
+    float2 q = float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)));
+    return -1.0 + 2.0 * frac(sin(q) * 43758.5453);
+}
+
+float wave(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = dot(slope(i), f);
+    float b = dot(slope(i + float2(1.0, 0.0)), f - float2(1.0, 0.0));
+    float c = dot(slope(i + float2(0.0, 1.0)), f - float2(0.0, 1.0));
+    float d = dot(slope(i + float2(1.0, 1.0)), f - float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float folds(float2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    [unroll]
+    for (int i = 0; i < 4; i++) {
+        v += amp * wave(p);
+        p = float2(0.8 * p.x + 0.6 * p.y, -0.6 * p.x + 0.8 * p.y) * 2.03 + 11.7;
+        amp *= 0.5;
+    }
+    return v;
+}
+
+float2 strands(float2 p) {
+    float2 d = p - uPointer.xy;
+    float g = exp(-dot(d, d) * 7.0) * uPointer.z;
+    p += float2(-d.y, d.x) * g * 0.9 + uPointerPull.xy * g * 0.35;
+    return float2(0.878 * p.x + 0.479 * p.y, -0.479 * p.x + 0.878 * p.y) * float2(0.26, 0.9);
+}
+
+float band(float x, float sharp) {
+    return pow(max(0.5 + 0.5 * sin(x), 1e-6), sharp);
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float px = 1.0 / size.y;
+    float2 p = float2(pos.x - 0.5 * size.x, 0.5 * size.y - pos.y) * px;
+    float t = uTimeAudio.x;
+    float bass = saturate(uTimeAudio.z);
+    float high = saturate(uAudioGrain.x);
+
+    float2 s = strands(p);
+    float2 q = float2(
+        folds(s * 1.1 + float2(0.0, t * 0.11)),
+        folds(s * 1.1 + float2(4.7, 1.9 - t * 0.09))
+    );
+    float2 sr = s * 1.2 + q * 1.5;
+    float2 r = float2(
+        folds(sr + float2(1.7, 9.2) + t * 0.06),
+        folds(sr + float2(8.3, 2.8) - t * 0.05)
+    );
+    float f = folds(s + r * 1.7 + float2(t * 0.03, 0.0));
+    float ph = f * 1.5 + r.x * 0.8 + q.y * 0.4;
+
+    float m1 = smoothstep(-0.22, 0.14, q.x);
+    float m2 = smoothstep(-0.16, 0.20, q.y);
+    float m3 = smoothstep(-0.10, 0.22, r.y);
+    float m4 = smoothstep(0.0, 0.26, r.x - q.x);
+    float swell = 0.92 + 0.18 * bass;
+
+    float3 c = uPal[0].rgb;
+    c = lerp(c, uPal[1].rgb, saturate(band(ph * 6.0, 2.6) * m1 * 0.92 * swell));
+    c = lerp(c, uPal[2].rgb, saturate(band(ph * 5.0 + 2.1, 3.4) * m2 * 0.85 * swell));
+    c = lerp(c, uPal[3].rgb, saturate(band(ph * 9.0 + 4.0, 8.0) * m3 * 0.80 * swell));
+    c = lerp(c, uPal[4].rgb, saturate(band(ph * 15.0 + 1.0, 18.0) * m4 * 0.90));
+
+    // Analytic finite-difference surface normal for smooth highlight crests without 2x2 quad stairsteps.
+    float2 rx = r + float2(ddx(r.x), ddx(r.y));
+    float2 ry = r - float2(ddy(r.x), ddy(r.y));
+    float fx = folds(strands(p + float2(px, 0.0)) + rx * 1.7 + float2(t * 0.03, 0.0));
+    float fy = folds(strands(p + float2(0.0, px)) + ry * 1.7 + float2(t * 0.03, 0.0));
+    float broad = r.x * 0.8 + q.y * 0.4;
+    float2 gr = float2((fx - f) * 1.5 + ddx(broad), (fy - f) * 1.5 - ddy(broad)) * size.y * 0.045;
+    float3 n = normalize(float3(-gr, 1.0));
+
+    float lit = dot(n, normalize(float3(0.35, 0.55, 0.76)));
+    c *= 0.7 + 0.42 * lit;
+    float spec = pow(max(dot(n, normalize(float3(0.2, 0.4, 0.9))), 0.0), 40.0);
+    c += spec * 0.1 * (1.0 + 0.8 * high) * (0.5 + uPal[4].rgb);
+
+    // Subtle radial corner vignette + anti-banding dither.
+    float2 vc = pos / size - 0.5;
+    c *= 1.0 - 0.3 * dot(vc, vc);
+    c += (hash(pos * 1.31 + float2(0.7, 3.3)) - 0.5) * 0.008;
+    return float4(saturate(c), 1.0);
+}
+"#;
+
+/// Cloudy Summer Pool: unified single-pass fusion of `poolSource` + `poolOverSource`
+/// (two-step sunlit water bands, 8 beat drops with bend/wash/triple thinning ripples,
+/// swaying refracted Voronoi caustic net, 6 drifting leaves with floor shadows & midrib,
+/// and 4-pointed twinkling sun glints).
+const HLSL_PS_CLOUDY_POOL_BODY: &str = r#"
+static const float POOL_LIFE = 3.4;
+
+float hash(float2 p) {
+    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float reach(float age) {
+    return 0.34 * (1.0 - exp(-0.7 * age));
+}
+
+float2 dropAt(float4 dr, float aspect) {
+    return float2(dr.x * aspect, 0.08 + 0.84 * dr.y);
+}
+
+float2 leaf(float2 p, float4 lf, float aspect, float soft) {
+    if (lf.w <= 0.0001) {
+        return float2(0.0, 0.0);
+    }
+    float2 rel = p - float2(lf.x * aspect, lf.y);
+    float cs = cos(lf.z);
+    float sn = sin(lf.z);
+    float2 l = float2(rel.x * cs + rel.y * sn, rel.y * cs - rel.x * sn) / lf.w;
+    float wide = 0.34 * (1.0 - l.x * l.x);
+    return float2(smoothstep(0.0, soft / lf.w, wide - abs(l.y)), l.y / 0.34);
+}
+
+float2 spot(float2 g, float t) {
+    float2 h = float2(hash(g), hash(g + float2(17.3, 5.1)));
+    return 0.5 + 0.36 * sin(t * 0.45 + 6.2831853 * h);
+}
+
+float net(float2 x, float t) {
+    float2 n = floor(x);
+    float2 f = frac(x);
+    float2 mg = float2(0.0, 0.0);
+    float2 mr = float2(0.0, 0.0);
+    float md = 8.0;
+    [unroll]
+    for (int j = 0; j < 3; j++) {
+        [unroll]
+        for (int i = 0; i < 3; i++) {
+            float2 g = float2((float)i - 1.0, (float)j - 1.0);
+            float2 r = g + spot(n + g, t) - f;
+            float d = dot(r, r);
+            if (d < md) {
+                md = d;
+                mr = r;
+                mg = g;
+            }
+        }
+    }
+    md = 8.0;
+    [unroll]
+    for (int j2 = 0; j2 < 3; j2++) {
+        [unroll]
+        for (int i2 = 0; i2 < 3; i2++) {
+            float2 g = mg + float2((float)i2 - 1.0, (float)j2 - 1.0);
+            float2 r = g + spot(n + g, t) - f;
+            float2 diff = r - mr;
+            if (dot(diff, diff) > 0.00001) {
+                md = min(md, dot(0.5 * (mr + r), normalize(diff)));
+            }
+        }
+    }
+    return md;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+    float aspect = size.x / size.y;
+    float2 p = float2(uv.x * aspect, uv.y);
+    float t = uTimeAudio.x;
+    float bass = saturate(uTimeAudio.z);
+    float thick = max(1.0, size.y / 820.0);
+
+    // 1. Beat drops: refraction bend, water wash, and 3 concentric thinning ripple rings.
+    float2 bend = float2(0.0, 0.0);
+    float wash = 0.0;
+    float ring = 0.0;
+    [unroll]
+    for (int idx = 0; idx < 8; idx++) {
+        float4 dr = uDrops[idx];
+        float age = t - dr.z;
+        if (dr.w > 0.0 && age > 0.0 && age < POOL_LIFE) {
+            float2 off = p - dropAt(dr, aspect);
+            float d = length(off);
+            float r = reach(age);
+            float u = d - r;
+            float left = 1.0 - age / POOL_LIFE;
+            float env = exp(-u * u / 0.0012) * dr.w * left;
+            bend += (off / max(d, 0.0001)) * (sin(u * 110.0) * env * 0.012);
+            wash += env * smoothstep(0.0, 0.3, age);
+
+            float fade = min(dr.w * 1.2, 1.0) * pow(max(left, 1e-6), 1.5);
+            float w = thick * (1.9 - 1.1 * age / POOL_LIFE);
+            [unroll]
+            for (int k = 0; k < 3; k++) {
+                float fk = (float)k;
+                float rr = r * (1.0 - 0.28 * fk);
+                float far = abs(d - rr) * size.y;
+                float wk = w * (1.0 - 0.22 * fk);
+                float show = smoothstep(0.012, 0.03, rr) * (1.0 - 0.33 * fk);
+                ring = max(ring, (1.0 - smoothstep(wk - 0.7, wk + 0.7, far)) * fade * show);
+            }
+        }
+    }
+
+    // 2. Two-step sunlit water depth bands + ripple wash.
+    float v = 0.5
+        + 0.25 * sin(p.x * 3.1 + t * 0.07 + 1.3 * sin(p.y * 2.3 - t * 0.05))
+        + 0.25 * sin(p.y * 3.7 - t * 0.06 + 1.1 * sin(p.x * 2.9 + t * 0.04));
+    v += 0.3 * (0.5 - 0.5 * (uv.x + uv.y)) + 0.05 * bass;
+    float e = 2.2 / size.y;
+    float3 c = uPal[0].rgb;
+    c = lerp(c, uPal[1].rgb, smoothstep(-e, e, v - 0.56));
+    c = lerp(c, uPal[2].rgb, smoothstep(-e, e, v - 0.80));
+    c = lerp(c, uPal[2].rgb, min(0.3 * wash, 0.4));
+
+    // 3. Soft offset shadows of the drifting leaves on the pool floor.
+    [unroll]
+    for (int ln = 0; ln < 6; ln++) {
+        float2 lf = leaf(p + bend - float2(0.012, 0.018), uLeaves[ln], aspect, 5.0 / size.y);
+        c = lerp(c, uPal[0].rgb * 0.76, 0.5 * lf.x);
+    }
+
+    c += (hash(pos * 1.31 + float2(0.7, 3.3)) - 0.5) * 0.008;
+
+    // 4. Swaying Voronoi caustic light net refracted by expanding beat rings.
+    float2 sway = float2(
+        sin(p.y * 6.3 + t * 0.31) + 0.45 * sin(p.y * 15.0 + p.x * 4.0 - t * 0.42),
+        cos(p.x * 5.7 - t * 0.27) + 0.45 * cos(p.x * 14.0 + p.y * 5.0 + t * 0.37)
+    );
+    float2 q = (p + bend + 0.04 * sway) * 3.6;
+    float netFar = net(q, t) / 3.6 * size.y;
+    float netW = 0.0022 * size.y * (0.75 + 0.6 * smoothstep(-0.6, 0.8, sin(q.x * 1.3 + q.y * 0.9 + t * 0.2)));
+    float web = (1.0 - smoothstep(netW - 0.7, netW + 0.7, netFar)) * (0.36 + 0.3 * bass);
+    float3 lightCol = uPal[3].rgb;
+    c = lerp(c, lightCol, saturate(web));
+    c = lerp(c, lightCol, saturate(ring));
+
+    // 5. Subtle 4-pointed twinkling sun glints.
+    float cell = size.y / 3.3;
+    float2 sp = pos / cell;
+    float2 id = floor(sp);
+    float h = hash(id + float2(3.7, 9.1));
+    if (h < 0.62) {
+        float h2 = hash(id + float2(8.3, 1.9));
+        float2 at = float2(hash(id + float2(1.3, 2.9)), hash(id + float2(6.1, 4.3))) * 0.6 + 0.2;
+        float st = max(sin(t * (0.5 + 0.7 * h2) + h * 60.0), 0.0);
+        float st2 = st * st;
+        float tw = st2 * st2 * st;
+        float rad = (0.015 + 0.016 * h2) * size.y * (0.4 + 0.6 * tw) * (0.9 + 0.3 * bass);
+        float2 rel = abs((frac(sp) - at) * cell) / max(rad, 1e-4);
+        float star = pow(max(rel.x, 1e-6), 0.55) + pow(max(rel.y, 1e-6), 0.55);
+        float m = (1.0 - smoothstep(0.9, 1.0, star)) * smoothstep(0.0, 0.25, tw);
+        c = lerp(c, float3(1.0, 1.0, 1.0), saturate(m));
+    }
+
+    // 6. Crisp drifting summer leaves with two-tone halves and midrib highlight.
+    [unroll]
+    for (int lk = 0; lk < 6; lk++) {
+        float2 lf = leaf(p, uLeaves[lk], aspect, 1.4 / size.y);
+        if (lf.x > 0.0) {
+            float3 green = lerp(float3(0.62, 0.82, 0.36), float3(0.80, 0.92, 0.46), step(0.0, lf.y));
+            green = lerp(float3(0.50, 0.72, 0.30), green, smoothstep(0.03, 0.09, abs(lf.y)));
+            c = lerp(c, green, saturate(lf.x));
+        }
+    }
+
+    return float4(saturate(c), 1.0);
+}
+"#;
+
+/// Folia x Cloudy Latent: 6-color inverse-distance-weighted swirled mesh gradient driven by
+/// `mesh_time_sec` + 5-iteration cosine-warped glowing light band sampled on integer physical
+/// pixel cells, quantized through the exact 4x4 Bayer ordered-dithering matrix, blended over
+/// the mesh in CSS `soft-light` mode, and veiled by a subtle dark ground for UI legibility.
+const HLSL_PS_FOLIA_LATENT_BODY: &str = r#"
+float modPos(float x, float y) {
+    return x - y * floor(x / y);
+}
+
+float2 modPos2(float2 x, float y) {
+    return x - y * floor(x / y);
+}
+
+float bayer2(float x, float y) {
+    return modPos(2.0 * x + 3.0 * y, 4.0);
+}
+
+float bayer4(float2 c) {
+    float2 q = modPos2(c, 4.0);
+    float2 lo = modPos2(q, 2.0);
+    float2 hi = floor(q * 0.5);
+    return (4.0 * bayer2(lo.x, lo.y) + bayer2(hi.x, hi.y)) / 16.0;
+}
+
+float3 softLight(float3 b, float3 s) {
+    float3 bc = saturate(b);
+    float3 d = lerp(((16.0 * bc - 12.0) * bc + 4.0) * bc, sqrt(bc), step(0.25, bc));
+    return lerp(
+        bc - (1.0 - 2.0 * s) * bc * (1.0 - bc),
+        bc + (2.0 * s - 1.0) * (d - bc),
+        step(0.5, s)
+    );
+}
+
+float3 meshAt(float2 p, float2 size) {
+    float meshZoom = max(uLatentMesh.x, 0.1);
+    float distortion = uLatentMesh.y;
+    float swirl = uLatentMesh.z;
+    float sat = uLatentMesh.w;
+    float bri = uLatentBlend.x;
+
+    float2 q = (p - 0.5 * size) / meshZoom;
+    float2 uv = float2(q.x, -q.y) / max(min(size.x, size.y), 1.0) + 0.5;
+    float t = 0.5 * (uTimeAudio.y + 41.5);
+    float rad = smoothstep(0.0, 1.0, length(uv - 0.5));
+    float ce = 1.0 - rad;
+    [unroll]
+    for (int i = 1; i <= 2; i++) {
+        float fi = (float)i;
+        float sy = smoothstep(0.0, 1.0, uv.y);
+        uv.x += distortion * ce / fi * sin(t + fi * 0.4 * sy) * cos(0.2 * t + fi * 2.4 * sy);
+        float sx = smoothstep(0.0, 1.0, uv.x);
+        uv.y += distortion * ce / fi * cos(t + fi * 2.0 * sx);
+    }
+    float a = -3.0 * swirl * rad;
+    float2 d = uv - 0.5;
+    float ca = cos(a);
+    float sa = sin(a);
+    float2 ur = float2(ca * d.x - sa * d.y, sa * d.x + ca * d.y) + 0.5;
+
+    float3 col = float3(0.0, 0.0, 0.0);
+    float tw = 0.0;
+    [unroll]
+    for (int k = 0; k < 6; k++) {
+        float fk = (float)k;
+        float pa = fk * 0.37;
+        float pb = 0.6 + frac(fk / 3.0) * 0.9;
+        float pc = 0.8 + frac((fk + 1.0) / 4.0);
+        float2 at = 0.5 + 0.5 * float2(sin(t * pb + pa), cos(t * pc + pa * 1.5));
+        float w = 1.0 / (pow(max(length(ur - at), 1e-6), 3.5) + 0.001);
+        col += uPal[k].rgb * w;
+        tw += w;
+    }
+    col /= max(tw, 1e-6);
+    float l = dot(col, float3(0.2126, 0.7152, 0.0722));
+    return saturate(lerp(float3(l, l, l), col, sat) * bri);
+}
+
+float warpAt(float2 cell) {
+    float grainZoom = max(uAudioGrain.z, 0.1);
+    float2 su = (cell / grainZoom / 0.6 + 0.5) * 0.003;
+    float t = 0.5 * uTimeAudio.x;
+    [unroll]
+    for (int i = 1; i < 6; i++) {
+        float fi = (float)i;
+        su.x += 0.6 / fi * cos(fi * 2.5 * su.y + t);
+        su.y += 0.6 / fi * cos(fi * 1.5 * su.x + t);
+    }
+    float sh = 0.15 / max(0.001, abs(sin(t - su.y - su.x)));
+    return smoothstep(0.02, 1.0, sh);
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float scale = max(uViewport.z, 0.25);
+
+    float3 col = meshAt(pos, size);
+
+    // Snap Bayer grain cell size to integer physical pixels: px = max(2.0, round(2.5 * dpi_scale)).
+    float px = max(2.0, floor(2.5 * scale + 0.5));
+    float2 g = (pos - 0.5 * size) / px;
+    float2 gf = floor(g);
+    float2 cell = (gf + 0.5) * px / scale;
+
+    float res = step(0.5, warpAt(float2(cell.x, -cell.y)) + bayer4(gf) - 0.5);
+    float3 band = lerp(uLatentBack.rgb, uLatentFront.rgb, res);
+    col = lerp(col, softLight(col, band), saturate(uLatentBlend.y));
+    col = lerp(col, uLatentBg.rgb, saturate(uLatentBlend.z));
+
+    return float4(saturate(col), 1.0);
+}
+"#;
+
+// ============================================================================
+// Constant Buffer (strictly 16-byte aligned, 30 x float4 = 480 bytes)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VizBackdropCB {
+    viewport: [f32; 4],
+    time_audio: [f32; 4],
+    audio_grain: [f32; 4],
+    latent_mesh: [f32; 4],
+    latent_blend: [f32; 4],
+    pointer: [f32; 4],
+    pointer_pull: [f32; 4],
+    palette: [[f32; 4]; 6],
+    latent_bg: [f32; 4],
+    latent_back: [f32; 4],
+    latent_front: [f32; 4],
+    drops: [[f32; 4]; 8],
+    leaves: [[f32; 4]; 6],
+}
+
+// ============================================================================
+// D3D11 Runtime Shader Compiler (d3dcompiler_47.dll — zero extra Cargo deps)
+// ============================================================================
+
+type D3DCompileFn = unsafe extern "system" fn(
+    p_src_data: *const c_void,
+    src_data_size: usize,
+    p_source_name: *const u8,
+    p_defines: *const c_void,
+    p_include: *const c_void,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> HRESULT;
+
+fn load_d3d_compile() -> Option<(HMODULE, D3DCompileFn)> {
+    const CANDIDATES: &[&[u16]] = &[
+        &[
+            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
+            b'4' as u16, b'7' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ],
+        &[
+            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
+            b'4' as u16, b'6' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ],
+        &[
+            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
+            b'4' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ],
+    ];
+    unsafe {
+        for &wide in CANDIDATES {
+            if let Ok(hmod) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
+                if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr())) {
+                    let func: D3DCompileFn = std::mem::transmute(proc_ptr);
+                    return Some((hmod, func));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compile_hlsl_with_warnings(
+    compile_fn: D3DCompileFn,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+) -> Result<(Vec<u8>, String), String> {
+    unsafe {
+        let mut code_raw: *mut c_void = std::ptr::null_mut();
+        let mut err_raw: *mut c_void = std::ptr::null_mut();
+        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
+        let hr = compile_fn(
+            source.as_ptr() as *const c_void,
+            source.len(),
+            name_nul.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            b"main\0".as_ptr(),
+            target_nul.as_ptr(),
+            1 << 15,
+            0,
+            &mut code_raw,
+            &mut err_raw,
+        );
+        let err_msg = if !err_raw.is_null() {
+            let err_blob = ID3DBlob::from_raw(err_raw);
+            let ptr = err_blob.GetBufferPointer() as *const u8;
+            let len = err_blob.GetBufferSize();
+            if !ptr.is_null() && len > 0 {
+                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if hr.is_err() || code_raw.is_null() {
+            return Err(format!(
+                "D3DCompile failed (hr={:#x}): {}",
+                hr.0 as u32,
+                err_msg.trim()
+            ));
+        }
+        let code_blob = ID3DBlob::from_raw(code_raw);
+        let ptr = code_blob.GetBufferPointer() as *const u8;
+        let len = code_blob.GetBufferSize();
+        if ptr.is_null() || len == 0 {
+            return Err("D3DCompile returned empty bytecode".to_string());
+        }
+        Ok((std::slice::from_raw_parts(ptr, len).to_vec(), err_msg))
+    }
+}
+
+fn compile_hlsl(
+    compile_fn: D3DCompileFn,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+) -> Result<Vec<u8>, String> {
+    compile_hlsl_with_warnings(compile_fn, source, name_nul, target_nul).map(|(bc, _)| bc)
+}
+
+// ============================================================================
+// Reusable DXGI/D2D Render Surface & Context State Isolation Guard
+// ============================================================================
+
+struct RenderSurface {
+    _tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    d2d_bmp: ID2D1Bitmap1,
+    width: u32,
+    height: u32,
+}
+
+impl RenderSurface {
+    fn create(
+        device: &ID3D11Device,
+        dc: &ID2D1DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let w = width.clamp(64, 1920);
+        let h = height.clamp(64, 1080);
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                .map_err(|e| format!("CreateTexture2D viz backdrop: {e}"))?;
+            let tex = tex_opt.ok_or_else(|| "viz backdrop texture null".to_string())?;
+
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv_opt))
+                .map_err(|e| format!("CreateRenderTargetView viz backdrop: {e}"))?;
+            let rtv = rtv_opt.ok_or_else(|| "viz backdrop rtv null".to_string())?;
+
+            let surface: IDXGISurface = tex
+                .cast()
+                .map_err(|e| format!("viz backdrop IDXGISurface cast: {e}"))?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let d2d_bmp = dc
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface viz backdrop: {e}"))?;
+
+            Ok(Self {
+                _tex: tex,
+                rtv,
+                d2d_bmp,
+                width: w,
+                height: h,
+            })
+        }
+    }
+}
+
+struct ContextStateGuard<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    ctx1: &'a ID3D11DeviceContext1,
+    prev: Option<ID3DDeviceContextState>,
+}
+
+impl<'a> ContextStateGuard<'a> {
+    unsafe fn enter(
+        ctx: &'a ID3D11DeviceContext,
+        ctx1: &'a ID3D11DeviceContext1,
+        viz_state: &ID3DDeviceContextState,
+    ) -> Self {
+        let mut prev: Option<ID3DDeviceContextState> = None;
+        ctx1.SwapDeviceContextState(viz_state, Some(&mut prev));
+        Self { ctx, ctx1, prev }
+    }
+}
+
+impl<'a> Drop for ContextStateGuard<'a> {
+    fn drop(&mut self) {
+        unsafe {
+            let empty_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
+            self.ctx.OMSetRenderTargets(Some(&empty_rtvs), None);
+            if let Some(ref prev) = self.prev {
+                self.ctx1.SwapDeviceContextState(prev, None);
+            }
+        }
+    }
+}
+
+fn resolve_target_size(width_px: u32, height_px: u32, preset: CloudyBackdropPreset) -> (u32, u32) {
+    let w = width_px.max(1) as f32;
+    let h = height_px.max(1) as f32;
+    let (max_w, max_h) = match preset {
+        CloudyBackdropPreset::Silk | CloudyBackdropPreset::Pool => (1280.0_f32, 720.0_f32),
+        CloudyBackdropPreset::Latent => (1920.0_f32, 1080.0_f32),
+    };
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    let tw = ((w * scale).round() as u32).clamp(64, 1920);
+    let th = ((h * scale).round() as u32).clamp(64, 1080);
+    (tw, th)
+}
+
+// ============================================================================
+// VizShadersGpu Engine
+// ============================================================================
+
+/// Native Direct3D 11 HLSL renderer for Cloudy Silk, Cloudy Summer Pool, and Folia Latent.
+pub struct VizShadersGpu {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    ctx1: ID3D11DeviceContext1,
+    ctx_state: ID3DDeviceContextState,
+    _compiler_mod: HMODULE,
+
+    vs_quad: ID3D11VertexShader,
+    ps_silk: ID3D11PixelShader,
+    ps_pool: ID3D11PixelShader,
+    ps_latent: ID3D11PixelShader,
+    cb_viz: ID3D11Buffer,
+    blend_replace: ID3D11BlendState,
+    raster_scissor: ID3D11RasterizerState,
+
+    surface: Option<RenderSurface>,
+}
+
+impl VizShadersGpu {
+    /// Compiles all 3 HLSL backdrop pixel shaders + fullscreen triangle VS via `d3dcompiler_47.dll`
+    /// and initializes an isolated `ID3DDeviceContextState` on `device`.
+    pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
+        let (compiler_mod, compile_fn) =
+            load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
+
+        let silk_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_SILK_BODY}");
+        let pool_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_POOL_BODY}");
+        let latent_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_FOLIA_LATENT_BODY}");
+
+        let vs_bc = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"viz_vs.hlsl\0", b"vs_4_0\0")?;
+        let ps_silk_bc =
+            compile_hlsl(compile_fn, &silk_src, b"cloudy_silk.hlsl\0", b"ps_4_0\0")?;
+        let ps_pool_bc =
+            compile_hlsl(compile_fn, &pool_src, b"cloudy_pool.hlsl\0", b"ps_4_0\0")?;
+        let ps_latent_bc =
+            compile_hlsl(compile_fn, &latent_src, b"folia_latent.hlsl\0", b"ps_4_0\0")?;
+
+        unsafe {
+            let device1: ID3D11Device1 = device
+                .cast()
+                .map_err(|e| format!("ID3D11Device1 cast failed: {e}"))?;
+            let ctx = device
+                .GetImmediateContext()
+                .map_err(|e| format!("GetImmediateContext failed: {e}"))?;
+            let ctx1: ID3D11DeviceContext1 = ctx
+                .cast()
+                .map_err(|e| format!("ID3D11DeviceContext1 cast failed: {e}"))?;
+
+            let fl = device.GetFeatureLevel();
+            let fls = [fl];
+            let mut chosen_fl = D3D_FEATURE_LEVEL_11_0;
+            let mut ctx_state_opt: Option<ID3DDeviceContextState> = None;
+            device1
+                .CreateDeviceContextState(
+                    0,
+                    &fls,
+                    D3D11_SDK_VERSION,
+                    &ID3D11Device::IID,
+                    Some(&mut chosen_fl),
+                    Some(&mut ctx_state_opt),
+                )
+                .map_err(|e| format!("CreateDeviceContextState failed: {e}"))?;
+            let ctx_state = ctx_state_opt.ok_or_else(|| "ctx_state null".to_string())?;
+
+            let mut vs_opt: Option<ID3D11VertexShader> = None;
+            device
+                .CreateVertexShader(&vs_bc, None, Some(&mut vs_opt))
+                .map_err(|e| format!("CreateVertexShader failed: {e}"))?;
+            let vs_quad = vs_opt.ok_or_else(|| "vs_quad null".to_string())?;
+
+            let create_ps = |bc: &[u8], label: &str| -> Result<ID3D11PixelShader, String> {
+                let mut ps_opt: Option<ID3D11PixelShader> = None;
+                device
+                    .CreatePixelShader(bc, None, Some(&mut ps_opt))
+                    .map_err(|e| format!("CreatePixelShader {label} failed: {e}"))?;
+                ps_opt.ok_or_else(|| format!("{label} null"))
+            };
+            let ps_silk = create_ps(&ps_silk_bc, "ps_silk")?;
+            let ps_pool = create_ps(&ps_pool_bc, "ps_pool")?;
+            let ps_latent = create_ps(&ps_latent_bc, "ps_latent")?;
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: ((std::mem::size_of::<VizBackdropCB>() as u32) + 15) & !15,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut cb_opt: Option<ID3D11Buffer> = None;
+            device
+                .CreateBuffer(&cb_desc, None, Some(&mut cb_opt))
+                .map_err(|e| format!("CreateBuffer cb_viz: {e}"))?;
+            let cb_viz = cb_opt.ok_or_else(|| "cb_viz null".to_string())?;
+
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: false.into(),
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            };
+            let mut blend_opt: Option<ID3D11BlendState> = None;
+            device
+                .CreateBlendState(&blend_desc, Some(&mut blend_opt))
+                .map_err(|e| format!("CreateBlendState: {e}"))?;
+            let blend_replace = blend_opt.ok_or_else(|| "blend_replace null".to_string())?;
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                FrontCounterClockwise: false.into(),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: false.into(),
+                ScissorEnable: true.into(),
+                MultisampleEnable: false.into(),
+                AntialiasedLineEnable: false.into(),
+            };
+            let mut rast_opt: Option<ID3D11RasterizerState> = None;
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rast_opt))
+                .map_err(|e| format!("CreateRasterizerState: {e}"))?;
+            let raster_scissor = rast_opt.ok_or_else(|| "raster_scissor null".to_string())?;
+
+            {
+                let _guard = ContextStateGuard::enter(&ctx, &ctx1, &ctx_state);
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.IASetInputLayout(None);
+                ctx.VSSetShader(&vs_quad, None);
+                ctx.RSSetState(&raster_scissor);
+                ctx.OMSetBlendState(&blend_replace, None, 0xFFFF_FFFF);
+            }
+
+            Ok(Self {
+                device: device.clone(),
+                ctx,
+                ctx1,
+                ctx_state,
+                _compiler_mod: compiler_mod,
+                vs_quad,
+                ps_silk,
+                ps_pool,
+                ps_latent,
+                cb_viz,
+                blend_replace,
+                raster_scissor,
+                surface: None,
+            })
+        }
+    }
+
+    /// Releases the cached DXGI/D2D render target surface on resize or memory trim.
+    pub fn release_surfaces(&mut self) {
+        self.surface = None;
+    }
+
+    unsafe fn write_cb(&self, data: &VizBackdropCB) -> bool {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if self
+            .ctx
+            .Map(&self.cb_viz, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .is_err()
+            || mapped.pData.is_null()
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(
+            data as *const VizBackdropCB,
+            mapped.pData as *mut VizBackdropCB,
+            1,
+        );
+        self.ctx.Unmap(&self.cb_viz, 0);
+        true
+    }
+
+    /// Renders one frame of `params.preset` into the reusable DXGI/D2D bitmap and returns it for
+    /// immediate composition via `ID2D1DeviceContext::DrawBitmap`.
+    pub fn render(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        params: &VizBackdropParams,
+    ) -> Option<&ID2D1Bitmap1> {
+        if width_px == 0 || height_px == 0 {
+            return None;
+        }
+
+        let (tw, th) = resolve_target_size(width_px, height_px, params.preset);
+        let need_alloc = match &self.surface {
+            Some(s) => s.width != tw || s.height != th,
+            None => true,
+        };
+        if need_alloc {
+            let created = RenderSurface::create(&self.device, dc, tw, th).ok()?;
+            self.surface = Some(created);
+        }
+        let rtv = self.surface.as_ref()?.rtv.clone();
+
+        let bass = clean_f32(params.bass, 0.0).clamp(0.0, 1.0);
+        let mid = clean_f32(params.mid, 0.0).clamp(0.0, 1.0);
+        let high = clean_f32(params.high, 0.0).clamp(0.0, 1.0);
+        let beat_pulse = clean_f32(params.beat_pulse, 0.0).clamp(0.0, 1.0);
+        let dpi_scale = clean_f32(params.dpi_scale, 1.0).clamp(0.5, 4.0);
+        let res_ratio = (tw as f32) / (width_px.max(1) as f32);
+        let eff_dpi = (dpi_scale * res_ratio).clamp(0.5, 4.0);
+
+        let power = (bass * 0.38 + mid * 0.42 + high * 0.20 + beat_pulse * 0.18).clamp(0.0, 1.0);
+        let (latent_bg, latent_back, latent_front) = derive_latent_overlay_colors(&params.palette);
+
+        let cb = VizBackdropCB {
+            viewport: [tw as f32, th as f32, eff_dpi, (tw as f32) / (th as f32)],
+            time_audio: [
+                clean_f32(params.time_sec, 0.0),
+                clean_f32(params.mesh_time_sec, 0.0),
+                bass,
+                mid,
+            ],
+            audio_grain: [high, beat_pulse, 1.015 + 0.025 * bass, 0.0],
+            latent_mesh: [
+                1.025 + 0.018 * power,
+                0.80 + 0.62 * power,
+                0.10 + 0.38 * mid,
+                1.04 + 0.34 * mid,
+            ],
+            latent_blend: [
+                0.94 + 0.16 * power,
+                (0.55 * (1.0 + 0.45 * bass + 0.15 * beat_pulse)).min(0.95),
+                0.35,
+                0.0,
+            ],
+            pointer: [
+                clean_f32(params.pointer[0], 0.0),
+                clean_f32(params.pointer[1], 0.0),
+                clean_f32(params.pointer[2], 0.0).clamp(0.0, 2.0),
+                0.0,
+            ],
+            pointer_pull: [
+                clean_f32(params.pointer_pull[0], 0.0),
+                clean_f32(params.pointer_pull[1], 0.0),
+                0.0,
+                0.0,
+            ],
+            palette: params.palette,
+            latent_bg,
+            latent_back,
+            latent_front,
+            drops: params.drops,
+            leaves: params.leaves,
+        };
+
+        let ps = match params.preset {
+            CloudyBackdropPreset::Silk => &self.ps_silk,
+            CloudyBackdropPreset::Pool => &self.ps_pool,
+            CloudyBackdropPreset::Latent => &self.ps_latent,
+        };
+
+        unsafe {
+            let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
+            if !self.write_cb(&cb) {
+                return None;
+            }
+            self.ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.IASetInputLayout(None);
+            self.ctx.VSSetShader(&self.vs_quad, None);
+            self.ctx.PSSetShader(ps, None);
+            self.ctx.RSSetState(&self.raster_scissor);
+            self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
+            let cbs = [Some(self.cb_viz.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let rtvs = [Some(rtv)];
+            self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: tw as f32,
+                Height: th as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = RECT {
+                left: 0,
+                top: 0,
+                right: tw as i32,
+                bottom: th as i32,
+            };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.RSSetScissorRects(Some(&[sc]));
+            self.ctx.Draw(3, 0);
+        }
+
+        self.surface.as_ref().map(|s| &s.d2d_bmp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d2d_renderer::D2DRenderer;
+    use crate::theme::RectF;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+        WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+
+    fn create_hidden_test_window(w_px: i32, h_px: i32) -> HWND {
+        unsafe extern "system" fn test_wnd_proc(
+            h: HWND,
+            m: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = w!("AMLightVizShadersGpuTestHost");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls,
+                PCWSTR(w!("AM Light VizShadersGpu Test").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                w_px,
+                h_px,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW for VizShadersGpu test")
+        }
+    }
+
+    #[test]
+    fn presets_cycle_labels_and_palettes_are_valid() {
+        assert_eq!(CloudyBackdropPreset::ALL.len(), 3);
+        assert_eq!(CloudyBackdropPreset::Silk.next(), CloudyBackdropPreset::Pool);
+        assert_eq!(CloudyBackdropPreset::Pool.next(), CloudyBackdropPreset::Latent);
+        assert_eq!(CloudyBackdropPreset::Latent.next(), CloudyBackdropPreset::Silk);
+        assert_eq!(CloudyBackdropPreset::Silk.label(), "丝绸流光");
+        assert_eq!(CloudyBackdropPreset::Pool.label(), "夏日波纹");
+        assert_eq!(CloudyBackdropPreset::Latent.label(), "隐现像素");
+
+        let accent = Color::rgb(250, 45, 72);
+        for preset in CloudyBackdropPreset::ALL {
+            let pal = palette_from_accent(accent, preset);
+            for c in pal {
+                for ch in c {
+                    assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+                }
+            }
+        }
+        // Pool must default to Cloudy's cool sunlit turquoise summer water (blue/green > red).
+        let pool_pal = palette_from_accent(accent, CloudyBackdropPreset::Pool);
+        assert!(
+            pool_pal[0][2] > pool_pal[0][0] && pool_pal[0][1] > pool_pal[0][0],
+            "Pool deep water must retain sunlit turquoise hue, got {:?}",
+            pool_pal[0]
+        );
+        // Silk must preserve accent hue warmth (red > blue for crimson accent) and monotonic tones.
+        let silk_pal = palette_from_accent(accent, CloudyBackdropPreset::Silk);
+        assert!(
+            silk_pal[1][0] > silk_pal[1][2],
+            "Silk C1 must preserve crimson accent hue, got {:?}",
+            silk_pal[1]
+        );
+        assert!(
+            rgb_luma([silk_pal[4][0], silk_pal[4][1], silk_pal[4][2]])
+                > rgb_luma([silk_pal[0][0], silk_pal[0][1], silk_pal[0][2]]) + 0.35
+        );
+        // Latent must keep deep ground in slot 0 and richer bright stops in slots 1..6.
+        let latent_pal = palette_from_accent(accent, CloudyBackdropPreset::Latent);
+        assert!(
+            rgb_luma([latent_pal[0][0], latent_pal[0][1], latent_pal[0][2]])
+                < rgb_luma([latent_pal[5][0], latent_pal[5][1], latent_pal[5][2]])
+        );
+        // Constant buffer size must be a strict multiple of 16 bytes for D3D11.
+        assert_eq!(std::mem::size_of::<VizBackdropCB>() % 16, 0);
+
+        // Resolution caps: Silk/Pool cap at 1280x720 for 144 FPS; Latent stays full 1080p for crisp Bayer cells.
+        assert_eq!(resolve_target_size(1920, 1080, CloudyBackdropPreset::Silk), (1280, 720));
+        assert_eq!(resolve_target_size(1920, 1080, CloudyBackdropPreset::Pool), (1280, 720));
+        assert_eq!(resolve_target_size(1920, 1080, CloudyBackdropPreset::Latent), (1920, 1080));
+        assert_eq!(resolve_target_size(16, 16, CloudyBackdropPreset::Silk), (64, 64));
+    }
+
+    #[test]
+    fn all_hlsl_shaders_compile_with_zero_warnings() {
+        let (_hmod, compile_fn) =
+            load_d3d_compile().expect("d3dcompiler_47.dll must be available on Windows");
+        let silk_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_SILK_BODY}");
+        let pool_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_POOL_BODY}");
+        let latent_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_FOLIA_LATENT_BODY}");
+        let cases: &[(&str, &str, &[u8], &[u8])] = &[
+            ("vs_fullscreen", HLSL_VS_FULLSCREEN, b"viz_vs.hlsl\0", b"vs_4_0\0"),
+            ("ps_silk", &silk_src, b"cloudy_silk.hlsl\0", b"ps_4_0\0"),
+            ("ps_pool", &pool_src, b"cloudy_pool.hlsl\0", b"ps_4_0\0"),
+            ("ps_latent", &latent_src, b"folia_latent.hlsl\0", b"ps_4_0\0"),
+        ];
+        for &(label, src, name, target) in cases {
+            let (bc, warnings) = compile_hlsl_with_warnings(compile_fn, src, name, target)
+                .unwrap_or_else(|e| panic!("{label} compile failed: {e}"));
+            assert!(bc.len() > 64, "{label} produced unexpectedly small bytecode");
+            assert!(
+                warnings.trim().is_empty(),
+                "{label} emitted HLSL compiler warnings:\n{warnings}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_all_three_cloudy_and_folia_hlsl_presets_via_d3d11_d2d() {
+        let dump_dir = std::env::var("AM_LIGHT_TEST_VIZ_DIR").ok();
+        let (width, height): (u32, u32) = if dump_dir.is_some() { (640, 360) } else { (320, 180) };
+        let hwnd = create_hidden_test_window(width as i32, height as i32);
+        let mut renderer =
+            D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new offscreen host");
+        let d3d = renderer.d3d_device().expect("D3D11 device must be available");
+        let mut gpu =
+            VizShadersGpu::new(&d3d, renderer.d2d_dc()).expect("VizShadersGpu::new must compile all 3 HLSL shaders");
+
+        let accent = Color::rgb(250, 45, 72);
+        let mut frames: Vec<(CloudyBackdropPreset, Vec<u8>)> = Vec::with_capacity(3);
+
+        for preset in CloudyBackdropPreset::ALL {
+            let params = VizBackdropParams {
+                preset,
+                time_sec: 2.35,
+                mesh_time_sec: 3.10,
+                bass: 0.62,
+                mid: 0.48,
+                high: 0.55,
+                beat_pulse: 0.70,
+                dpi_scale: 1.0,
+                pointer: [0.15, -0.10, 0.55, 0.0],
+                pointer_pull: [0.12, -0.06],
+                palette: palette_from_accent(accent, preset),
+                drops: [
+                    [0.35, 0.45, 1.65, 0.95],
+                    [0.68, 0.52, 1.95, 0.85],
+                    [0.50, 0.30, 0.80, 0.70],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                ],
+                leaves: [
+                    [0.20, 0.26, 0.6, 0.048],
+                    [0.83, 0.60, 2.9, 0.057],
+                    [0.46, 0.86, 5.2, 0.066],
+                    [0.66, 0.18, 4.1, 0.050],
+                    [0.0; 4],
+                    [0.0; 4],
+                ],
+            };
+
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let bmp = gpu
+                .render(renderer.d2d_dc(), width, height, &params)
+                .expect("VizShadersGpu::render must return a valid D2D bitmap")
+                .clone();
+            renderer.draw_d2d_bitmap(&bmp, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+            renderer.end_draw_and_present(false);
+            assert_eq!(
+                renderer.total_d2d_end_draw_errors(),
+                0,
+                "D2D EndDraw must have zero errors after rendering {preset:?}"
+            );
+
+            if let Some(ref dir) = dump_dir {
+                let fname = match preset {
+                    CloudyBackdropPreset::Silk => "preview_silk.png",
+                    CloudyBackdropPreset::Pool => "preview_pool.png",
+                    CloudyBackdropPreset::Latent => "preview_latent.png",
+                };
+                let _ = renderer.save_backbuffer_to_png(&std::path::Path::new(dir).join(fname));
+            }
+
+            let (rw, rh, bgra) = renderer
+                .readback_backbuffer_bgra()
+                .expect("readback_backbuffer_bgra must succeed");
+            assert_eq!((rw, rh), (width, height));
+
+            // Verify non-black frame with real spatial variation (not a flat clear color).
+            let mut sum_luma = 0.0f64;
+            let mut min_luma = 255u8;
+            let mut max_luma = 0u8;
+            let mut non_black = 0usize;
+            for px in bgra.chunks_exact(4) {
+                let b = px[0] as u32;
+                let g = px[1] as u32;
+                let r = px[2] as u32;
+                let luma = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+                sum_luma += luma as f64;
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                if r > 8 || g > 8 || b > 8 {
+                    non_black += 1;
+                }
+            }
+            let total_px = (width * height) as usize;
+            let mean_luma = sum_luma / (total_px as f64);
+            assert!(
+                non_black > total_px * 9 / 10 && mean_luma > 10.0,
+                "{preset:?} rendered mostly black (non_black={non_black}/{total_px}, mean_luma={mean_luma:.1})"
+            );
+            assert!(
+                max_luma.saturating_sub(min_luma) >= 18,
+                "{preset:?} rendered flat frame without shader structure (min={min_luma}, max={max_luma})"
+            );
+
+            frames.push((preset, bgra));
+        }
+
+        // Verify all 3 presets produced visually distinct frames from each other.
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                let (pa, ref fa) = frames[i];
+                let (pb, ref fb) = frames[j];
+                let diff_px = fa
+                    .chunks_exact(4)
+                    .zip(fb.chunks_exact(4))
+                    .filter(|(a, b)| {
+                        (a[0] as i32 - b[0] as i32).abs()
+                            + (a[1] as i32 - b[1] as i32).abs()
+                            + (a[2] as i32 - b[2] as i32).abs()
+                            > 24
+                    })
+                    .count();
+                assert!(
+                    diff_px > ((width * height) as usize) / 2,
+                    "{pa:?} and {pb:?} must render distinct frames, got only {diff_px} differing pixels"
+                );
+            }
+        }
+
+        // Verify Pool leaf & turquoise water pixels actually appear in the rendered frame.
+        let pool_bgra = &frames[1].1;
+        let green_leaf_px = pool_bgra
+            .chunks_exact(4)
+            .filter(|px| px[1] > px[0].saturating_add(30) && px[1] > px[2].saturating_add(10))
+            .count();
+        assert!(
+            green_leaf_px > 20,
+            "Pool preset must render drifting green leaf pixels, got {green_leaf_px}"
+        );
+
+        // Verify Silk pointer stir physically alters pixels when stir strength changes.
+        let mut silk_still = VizBackdropParams {
+            preset: CloudyBackdropPreset::Silk,
+            time_sec: 2.35,
+            bass: 0.62,
+            high: 0.55,
+            pointer: [0.0, 0.0, 0.0, 0.0],
+            palette: palette_from_accent(accent, CloudyBackdropPreset::Silk),
+            ..Default::default()
+        };
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp_still = gpu.render(renderer.d2d_dc(), width, height, &silk_still).unwrap().clone();
+        renderer.draw_d2d_bitmap(&bmp_still, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+        renderer.end_draw_and_present(false);
+        let (_, _, f_still) = renderer.readback_backbuffer_bgra().unwrap();
+
+        silk_still.pointer = [0.0, 0.0, 1.0, 0.0];
+        silk_still.pointer_pull = [0.35, -0.25];
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp_stir = gpu.render(renderer.d2d_dc(), width, height, &silk_still).unwrap().clone();
+        renderer.draw_d2d_bitmap(&bmp_stir, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+        renderer.end_draw_and_present(false);
+        let (_, _, f_stir) = renderer.readback_backbuffer_bgra().unwrap();
+        let stir_diff = f_still
+            .chunks_exact(4)
+            .zip(f_stir.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 12
+            })
+            .count();
+        assert!(
+            stir_diff > 150,
+            "Silk pointer stir must visibly warp folds, got {stir_diff} changed pixels"
+        );
+
+        // Exercise release_surfaces + re-allocation seamlessly.
+        gpu.release_surfaces();
+        let params = VizBackdropParams::default();
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let bmp = gpu
+            .render(renderer.d2d_dc(), width, height, &params)
+            .expect("render after release_surfaces must lazily recreate surface")
+            .clone();
+        renderer.draw_d2d_bitmap(&bmp, RectF::new(0.0, 0.0, width as f32, height as f32), 0.0, 1.0);
+        renderer.end_draw_and_present(false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+        drop(gpu);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
