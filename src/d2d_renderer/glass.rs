@@ -716,18 +716,33 @@ impl D2DRenderer {
         let top_half_h = ((copy_top_px + 1) / 2).max(16);
         let bot_half_h = ((bot_copy_h + 1) / 2).max(16);
 
+        // Honor glass X-spans: capture only the padded horizontal union that glass surfaces
+        // in each strip can sample (16 px snapped so mip texel phase matches full width).
+        let top_span_n = (self.glass_top_x_span_count as usize).min(2);
+        let (top_roi_x, top_roi_w) = crate::liquid_glass_gpu::strip_capture_roi_x(
+            &self.glass_top_x_spans_px[..top_span_n],
+            self.width_px,
+            s,
+        );
+        let bot_spans: &[(u32, u32)] = match self.glass_bot_x_span_px {
+            Some(ref sp) => std::slice::from_ref(sp),
+            None => &[],
+        };
+        let (bot_roi_x, bot_roi_w) =
+            crate::liquid_glass_gpu::strip_capture_roi_x(bot_spans, self.width_px, s);
+
         if use_strips {
             if use_gpu_glass {
                 if let Some(ref mut gpu) = self.liquid_glass_gpu {
                     gpu.release_full_window_surface();
                     if !gpu.has_slot(GlassBackdropSlot::TopStrip)
-                        || self.glass_gpu_top_w != self.width_px
+                        || self.glass_gpu_top_w != top_roi_w
                         || self.glass_gpu_top_h != copy_top_px
                     {
                         self.glass_cache_valid_top = false;
                     }
                     if !gpu.has_slot(GlassBackdropSlot::BottomStrip)
-                        || self.glass_gpu_bot_w != self.width_px
+                        || self.glass_gpu_bot_w != bot_roi_w
                         || self.glass_gpu_bot_h != bot_copy_h
                     {
                         self.glass_cache_valid_bot = false;
@@ -838,9 +853,9 @@ impl D2DRenderer {
                         if gpu.capture_and_build_pyramid(
                             GlassBackdropSlot::TopStrip,
                             &active_tgt,
+                            top_roi_x,
                             0,
-                            0,
-                            self.width_px,
+                            top_roi_w,
                             copy_top_px,
                         ) {
                             did_pyramid = true;
@@ -852,9 +867,9 @@ impl D2DRenderer {
                         if gpu.capture_and_build_pyramid(
                             GlassBackdropSlot::BottomStrip,
                             &active_tgt,
-                            0,
+                            bot_roi_x,
                             copy_bot_px,
-                            self.width_px,
+                            bot_roi_w,
                             bot_copy_h,
                         ) {
                             did_pyramid = true;
@@ -892,7 +907,7 @@ impl D2DRenderer {
                 if use_strips {
                     if draw_top {
                         self.glass_cache_valid_top = true;
-                        self.glass_gpu_top_w = self.width_px;
+                        self.glass_gpu_top_w = top_roi_w;
                         self.glass_gpu_top_h = copy_top_px;
                         self.glass_cache_top_px = raw_top_px;
                         self.glass_cache_top_x_spans_px = self.glass_top_x_spans_px;
@@ -900,7 +915,7 @@ impl D2DRenderer {
                     }
                     if draw_bot {
                         self.glass_cache_valid_bot = true;
-                        self.glass_gpu_bot_w = self.width_px;
+                        self.glass_gpu_bot_w = bot_roi_w;
                         self.glass_gpu_bot_h = bot_copy_h;
                         self.glass_cache_bot_px = raw_bot_px;
                         self.glass_cache_bot_x_span_px = self.glass_bot_x_span_px;
@@ -2500,7 +2515,24 @@ impl D2DRenderer {
             GlassBackdropSlot::SolidColor
         } else if self.glass_snapshot_active && self.glass_gpu_snapshot_ready {
             if self.glass_snapshot_strip_mode {
+                // Strip pyramids only cover the padded X-span ROI, so surfaces outside the
+                // declared spans fall back to a local capture (same rule as the D2D path).
+                let top_x_ok = if self.glass_top_x_span_count > 0 {
+                    let n = (self.glass_top_x_span_count as usize).min(2);
+                    self.glass_top_x_spans_px[..n].iter().any(|&(l, r)| {
+                        rx_px >= (l as f32) - 2.0 && (rx_px + rw_px) <= (r as f32) + 2.0
+                    })
+                } else {
+                    true
+                };
+                let bot_x_ok = match self.glass_bot_x_span_px {
+                    Some((bl, br)) => {
+                        rx_px >= (bl as f32) - 2.0 && (rx_px + rw_px) <= (br as f32) + 2.0
+                    }
+                    None => true,
+                };
                 let top_ok = self.glass_strip_top_px > 0
+                    && top_x_ok
                     && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0
                     && self
                         .liquid_glass_gpu
@@ -2508,6 +2540,7 @@ impl D2DRenderer {
                         .map(|g| g.has_slot(GlassBackdropSlot::TopStrip))
                         .unwrap_or(false);
                 let bot_ok = self.glass_strip_bot_px < self.height_px
+                    && bot_x_ok
                     && ry_px >= (self.glass_strip_bot_px as f32) - 2.0
                     && self
                         .liquid_glass_gpu
@@ -2858,7 +2891,7 @@ impl D2DRenderer {
         if self.liquid_glass_gpu.is_none() || dst_rect.w <= 0.5 || dst_rect.h <= 0.5 {
             return false;
         }
-        let bmp = {
+        let (bmp, used_w, used_h) = {
             let cur_seq = self.dc_flush_seq.get();
             let first = match self.liquid_glass_gpu.as_mut() {
                 Some(gpu) => gpu.render_dithered_ambient(&self.dc, slot, &params, cur_seq),
@@ -2914,7 +2947,15 @@ impl D2DRenderer {
             } else {
                 D2D1_INTERPOLATION_MODE_LINEAR
             };
-            self.dc.DrawBitmap(&bmp, Some(&dst_rc), 1.0, interp, None, None);
+            // High-watermark backing: sample only the logical `(0, 0, used_w, used_h)` region.
+            let src_rc = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: used_w as f32,
+                bottom: used_h as f32,
+            };
+            self.dc
+                .DrawBitmap(&bmp, Some(&dst_rc), 1.0, interp, Some(&src_rc), None);
             let main_dpi = 96.0 * s;
             self.dc.SetDpi(main_dpi, main_dpi);
             self.dc.SetTransform(&saved_xf);

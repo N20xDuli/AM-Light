@@ -50,7 +50,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -241,17 +244,105 @@ VSOut main(uint vid : SV_VertexID) {
 }
 "#;
 
-/// 13-tap Dual-Filter Downsample (`FS_DOWN` from webgl-apple-liquid-glass) with sRGB-linear
-/// averaging so blurred backdrop mip levels retain luminous saturation without dark haloes.
-const HLSL_PS_DOWN: &str = r#"
+/// Shared downsample header: source texture, sampler, `DownCB` (backing-space UV mapping so
+/// bucketed high-watermark pyramids can render into a sub-rectangle of a larger backing
+/// texture), and the fullscreen-triangle pixel input.
+macro_rules! hlsl_down_header {
+    () => {
+        r#"
 Texture2D<float4> gSrc : register(t0);
 SamplerState gLin : register(s0);
 
 cbuffer DownCB : register(b0) {
-    float2 uTexel;
-    float2 uPad;
+    float2 uTexel;    // 1 / source backing size (one source texel in backing UV)
+    float2 uUvScale;  // output viewport UV -> source backing UV scale
+    float2 uUvMin;    // first valid source texel center (backing UV)
+    float2 uUvMax;    // last valid source texel center (backing UV)
 };
 
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+"#
+    };
+}
+
+/// Hardware-sRGB sample: the pyramid SRV is `B8G8R8A8_UNORM_SRGB`, so texels arrive already
+/// linearized by the texture unit (zero software `srgbToLinear`/`linearToSrgb` `pow()` calls).
+/// Rare premultiplied translucent pixels in Mip 0 un-premultiply cleanly in linear space.
+macro_rules! hlsl_down_sample_hw {
+    () => {
+        r#"
+float3 sampleLin(float2 uv) {
+    float4 s = gSrc.SampleLevel(gLin, clamp(uv, uUvMin, uUvMax), 0.0);
+    return (s.a > 0.002 && s.a < 0.998) ? saturate(s.rgb / (s.a * s.a)) : s.rgb;
+}
+"#
+    };
+}
+
+/// 13-tap Dual-Filter Downsample body (`FS_DOWN` from webgl-apple-liquid-glass).
+macro_rules! hlsl_down_13tap_body {
+    ($ret:expr) => {
+        concat!(
+            r#"
+float4 main(PSIn i) : SV_Target {
+    float2 t = uTexel;
+    float2 uv = i.uv * uUvScale;
+    float3 a = sampleLin(uv) * 0.125;
+    float3 b = (sampleLin(uv + float2(-t.x, -t.y)) +
+                sampleLin(uv + float2( t.x, -t.y)) +
+                sampleLin(uv + float2(-t.x,  t.y)) +
+                sampleLin(uv + float2( t.x,  t.y))) * 0.125;
+    float3 c = (sampleLin(uv + float2(-2.0 * t.x, 0.0)) +
+                sampleLin(uv + float2( 2.0 * t.x, 0.0)) +
+                sampleLin(uv + float2(0.0, -2.0 * t.y)) +
+                sampleLin(uv + float2(0.0,  2.0 * t.y))) * 0.0625;
+    float3 d = (sampleLin(uv + float2(-2.0 * t.x, -2.0 * t.y)) +
+                sampleLin(uv + float2( 2.0 * t.x, -2.0 * t.y)) +
+                sampleLin(uv + float2(-2.0 * t.x,  2.0 * t.y)) +
+                sampleLin(uv + float2( 2.0 * t.x,  2.0 * t.y))) * 0.03125;
+    return "#,
+            $ret,
+            r#";
+}
+"#
+        )
+    };
+}
+
+/// 13-tap Dual-Filter Downsample with hardware sRGB linearization (SRGB SRV in, SRGB RTV out).
+/// Used for `Lossless` and `Balanced` visual tiers.
+const HLSL_PS_DOWN: &str = concat!(
+    hlsl_down_header!(),
+    hlsl_down_sample_hw!(),
+    hlsl_down_13tap_body!("float4(saturate(a + b + c + d), 1.0)")
+);
+
+/// 5-tap Dual-Kawase downsample (hardware sRGB) bound only for the `Eco` visual tier.
+const HLSL_PS_DOWN_FAST: &str = concat!(
+    hlsl_down_header!(),
+    hlsl_down_sample_hw!(),
+    r#"
+float4 main(PSIn i) : SV_Target {
+    float2 t = uTexel;
+    float2 uv = i.uv * uUvScale;
+    float3 a = sampleLin(uv) * 0.5;
+    float3 b = (sampleLin(uv + float2(-t.x, -t.y)) +
+                sampleLin(uv + float2( t.x, -t.y)) +
+                sampleLin(uv + float2(-t.x,  t.y)) +
+                sampleLin(uv + float2( t.x,  t.y))) * 0.125;
+    return float4(saturate(a + b), 1.0);
+}
+"#
+);
+
+/// Reference 13-tap downsample with software sRGB<->linear conversion. Used only as a clean
+/// fallback when the driver rejects `B8G8R8A8_TYPELESS` pyramids or their `_SRGB` views.
+const HLSL_PS_DOWN_SW: &str = concat!(
+    hlsl_down_header!(),
+    r#"
 float3 srgbToLinear(float3 c) {
     c = max(c, 0.0);
     float3 low = c / 12.92;
@@ -267,35 +358,13 @@ float3 linearToSrgb(float3 c) {
 }
 
 float3 sampleLin(float2 uv) {
-    float4 s = gSrc.SampleLevel(gLin, saturate(uv), 0.0);
+    float4 s = gSrc.SampleLevel(gLin, clamp(uv, uUvMin, uUvMax), 0.0);
     float3 rgb = (s.a > 0.002 && s.a < 0.998) ? saturate(s.rgb / s.a) : s.rgb;
     return srgbToLinear(rgb);
 }
-
-struct PSIn {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-float4 main(PSIn i) : SV_Target {
-    float2 t = uTexel;
-    float2 uv = i.uv;
-    float3 a = sampleLin(uv) * 0.125;
-    float3 b = (sampleLin(uv + float2(-t.x, -t.y)) +
-                sampleLin(uv + float2( t.x, -t.y)) +
-                sampleLin(uv + float2(-t.x,  t.y)) +
-                sampleLin(uv + float2( t.x,  t.y))) * 0.125;
-    float3 c = (sampleLin(uv + float2(-2.0 * t.x, 0.0)) +
-                sampleLin(uv + float2( 2.0 * t.x, 0.0)) +
-                sampleLin(uv + float2(0.0, -2.0 * t.y)) +
-                sampleLin(uv + float2(0.0,  2.0 * t.y))) * 0.0625;
-    float3 d = (sampleLin(uv + float2(-2.0 * t.x, -2.0 * t.y)) +
-                sampleLin(uv + float2( 2.0 * t.x, -2.0 * t.y)) +
-                sampleLin(uv + float2(-2.0 * t.x,  2.0 * t.y)) +
-                sampleLin(uv + float2( 2.0 * t.x,  2.0 * t.y))) * 0.03125;
-    return float4(saturate(linearToSrgb(a + b + c + d)), 1.0);
-}
-"#;
+"#,
+    hlsl_down_13tap_body!("float4(saturate(linearToSrgb(a + b + c + d)), 1.0)")
+);
 
 /// Unified Liquid Glass Fragment Shader fusing:
 /// - Oliverrr V2 clear/regular optical equations (exact SDF, `softMax` continuous ridge normals,
@@ -323,6 +392,7 @@ cbuffer GlassCB : register(b0) {
     float4 uShadow;        // x = closeA, y = farA, z = offsetY px, w = spread px
     float4 uSolidBg;       // rgb = solid fallback bg, a = solidMode (>0.5 skips backdrop fetch)
     float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = dualRimArc, w = padLimitPx
+    float4 uBackdropBounds; // xy = valid backdrop UV max (used / backing), z = qualityTier (0 Lossless, 1 Balanced, 2 Eco), w = unused
 };
 
 static const float FROST_PREBLUR_SCALE = 0.05;
@@ -401,16 +471,27 @@ float2 opticalNormal(float2 pt, float2 sdfNormal) {
     return normalize(p + sdfNormal * 0.0001);
 }
 
-float3 backdropLod(float2 uv, float lod) {
-    if (uSolidBg.a > 0.5) {
-        return uSolidBg.rgb;
-    }
+// Clamp backdrop UVs to the valid (logical) region of a possibly larger high-watermark backing
+// texture, accounting for the active mip's half-texel margin so coarser mips never bleed stale
+// backing texels outside `[0, uBackdropBounds.xy]`.
+float2 clampBackdropUv(float2 uv, float lod) {
     float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
-    float2 margin = 0.5 / res;
-    float2 cuv = clamp(uv, margin, 1.0 - margin);
     float maxMip = max(uBackdropInfo.z - 1.0, 0.0);
-    float4 s = gBackdrop.SampleLevel(gLin, cuv, clamp(lod, 0.0, maxMip));
-    return (s.a > 0.002 && s.a < 0.998) ? saturate(s.rgb / s.a) : s.rgb;
+    float mipScale = exp2(clamp(lod, 0.0, maxMip));
+    float2 margin = (0.5 * mipScale) / res;
+    return clamp(uv, margin, max(uBackdropBounds.xy - margin, margin));
+}
+
+float3 backdropLod(float2 uv, float lod) {
+    float3 outCol = uSolidBg.rgb;
+    if (uSolidBg.a <= 0.5) {
+        float maxMip = max(uBackdropInfo.z - 1.0, 0.0);
+        float clod = clamp(lod, 0.0, maxMip);
+        float2 cuv = clampBackdropUv(uv, clod);
+        float4 s = gBackdrop.SampleLevel(gLin, cuv, clod);
+        outCol = (s.a > 0.002 && s.a < 0.998) ? saturate(s.rgb / s.a) : s.rgb;
+    }
+    return outCol;
 }
 
 float footprintLod(float2 uv) {
@@ -420,32 +501,63 @@ float footprintLod(float2 uv) {
     return 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8));
 }
 
-float3 softBackdrop(float2 uv, float radius) {
-    if (uSolidBg.a > 0.5) return uSolidBg.rgb;
-    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+// Single hardware-trilinear tap approximating the 5-tap cross (the cross adds ~0.22 r of spread,
+// i.e. roughly +0.15 LOD on top of the base footprint).
+static const float LITE_LOD_BIAS = 0.15;
+
+float3 softBackdropLite(float2 uv, float radius) {
     float lod = log2(max(radius * 0.9, 1.0));
-    float2 r = float2(max(radius * 0.42, 0.35), max(radius * 0.42, 0.35)) / res;
-    float2 c = clamp(uv, 0.5 / res, 1.0 - 0.5 / res);
-    float3 col = backdropLod(c, lod) * 0.44;
-    col += backdropLod(c + float2(r.x, 0.0), lod) * 0.14;
-    col += backdropLod(c - float2(r.x, 0.0), lod) * 0.14;
-    col += backdropLod(c + float2(0.0, r.y), lod) * 0.14;
-    col += backdropLod(c - float2(0.0, r.y), lod) * 0.14;
+    return backdropLod(uv, lod + LITE_LOD_BIAS);
+}
+
+float3 preBlurredBackdropLite(float2 uv, float radius, float footprint) {
+    float lod = (radius <= 0.15) ? footprint : (max(log2(max(radius * 0.9, 1e-3)), footprint) + LITE_LOD_BIAS);
+    return backdropLod(uv, lod);
+}
+
+float3 softBackdrop(float2 uv, float radius) {
+    float3 col = uSolidBg.rgb;
+    if (uSolidBg.a <= 0.5) {
+        [branch]
+        if (uBackdropBounds.z >= 1.5) {
+            col = softBackdropLite(uv, radius);
+        } else {
+            float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+            float lod = log2(max(radius * 0.9, 1.0));
+            float2 r = float2(max(radius * 0.42, 0.35), max(radius * 0.42, 0.35)) / res;
+            float2 c = clampBackdropUv(uv, lod);
+            col = backdropLod(c, lod) * 0.44;
+            col += backdropLod(c + float2(r.x, 0.0), lod) * 0.14;
+            col += backdropLod(c - float2(r.x, 0.0), lod) * 0.14;
+            col += backdropLod(c + float2(0.0, r.y), lod) * 0.14;
+            col += backdropLod(c - float2(0.0, r.y), lod) * 0.14;
+        }
+    }
     return col;
 }
 
 float3 preBlurredBackdrop(float2 uv, float radius, float footprint) {
-    if (uSolidBg.a > 0.5) return uSolidBg.rgb;
-    if (radius <= 0.15) return backdropLod(uv, footprint);
-    float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
-    float lod = max(log2(max(radius * 0.9, 1e-3)), footprint);
-    float2 r = float2(radius * 0.42, radius * 0.42) / res;
-    float2 c = clamp(uv, 0.5 / res, 1.0 - 0.5 / res);
-    float3 col = backdropLod(c, lod) * 0.44;
-    col += backdropLod(c + float2(r.x, 0.0), lod) * 0.14;
-    col += backdropLod(c - float2(r.x, 0.0), lod) * 0.14;
-    col += backdropLod(c + float2(0.0, r.y), lod) * 0.14;
-    col += backdropLod(c - float2(0.0, r.y), lod) * 0.14;
+    float3 col = uSolidBg.rgb;
+    if (uSolidBg.a <= 0.5) {
+        if (radius <= 0.15) {
+            col = backdropLod(uv, footprint);
+        } else {
+            [branch]
+            if (uBackdropBounds.z >= 1.5) {
+                col = preBlurredBackdropLite(uv, radius, footprint);
+            } else {
+                float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
+                float lod = max(log2(max(radius * 0.9, 1e-3)), footprint);
+                float2 r = float2(radius * 0.42, radius * 0.42) / res;
+                float2 c = clampBackdropUv(uv, lod);
+                col = backdropLod(c, lod) * 0.44;
+                col += backdropLod(c + float2(r.x, 0.0), lod) * 0.14;
+                col += backdropLod(c - float2(r.x, 0.0), lod) * 0.14;
+                col += backdropLod(c + float2(0.0, r.y), lod) * 0.14;
+                col += backdropLod(c - float2(0.0, r.y), lod) * 0.14;
+            }
+        }
+    }
     return col;
 }
 
@@ -453,8 +565,16 @@ float3 interfaceColor(float2 pt, float2 nrm, float preBlur) {
     float2 res = max(uBackdropInfo.xy, float2(1.0, 1.0));
     float radius = max(2.0, preBlur);
     float probeStep = 1.8 * max(uBackdropInfo.w, 1.0);
-    float3 outCol = softBackdrop((pt + nrm * probeStep) / res, radius);
-    float3 inCol  = softBackdrop((pt - nrm * probeStep) / res, radius);
+    float3 outCol;
+    float3 inCol;
+    [branch]
+    if (uBackdropBounds.z >= 0.5) {
+        outCol = softBackdropLite((pt + nrm * probeStep) / res, radius);
+        inCol  = softBackdropLite((pt - nrm * probeStep) / res, radius);
+    } else {
+        outCol = softBackdrop((pt + nrm * probeStep) / res, radius);
+        inCol  = softBackdrop((pt - nrm * probeStep) / res, radius);
+    }
     float outVal = max(outCol.r, max(outCol.g, outCol.b));
     float inVal  = max(inCol.r,  max(inCol.g,  inCol.b));
     float outL = max(luminance(outCol), outVal * 0.72);
@@ -476,6 +596,32 @@ float4 main(PSIn i) : SV_Target {
 
     float d = shapeSdf(pt);
     float edgeAA = max(fwidth(d), 0.72);
+    // Compute screen-space derivative in uniform control flow BEFORE exterior early-out!
+    float baseLod = footprintLod(pt / res);
+
+    // Exterior-only smooth Gaussian two-tier drop shadow windowed cleanly to 0 before tile edge
+    // (zero interior darkening, zero rectangular tile-box cutoff on bright Lyrics/aurora backgrounds!)
+    float shOffY = uShadow.z;
+    float shSpread = max(uShadow.w, 1.5);
+    float dsFar = max(shapeSdf(pt - float2(0.0, shOffY * 1.20)), 0.0);
+    float dsClose = max(shapeSdf(pt - float2(0.0, shOffY * 0.42)), 0.0);
+    float sigFar = shSpread * 0.92;
+    float sigClose = shSpread * 0.36;
+    float shFar = exp(-0.5 * (dsFar * dsFar) / (sigFar * sigFar)) * uShadow.y;
+    float shClose = exp(-0.5 * (dsClose * dsClose) / (sigClose * sigClose)) * uShadow.x;
+    float padLim = max(uExtra.w, shSpread * 2.4);
+    float tileWin = 1.0 - smoothstep(padLim * 0.58, padLim, max(d, 0.0));
+    float shadowA = clamp((shFar + shClose) * tileWin * smoothstep(-0.25, 0.95, d), 0.0, 0.62);
+
+    float n0 = hash12(i.pos.xy + float2(17.0, 59.0));
+    float n1 = hash12(i.pos.yx + float2(83.0, 11.0));
+    float dither = (n0 - n1) * (0.85 / 255.0);
+
+    // Exterior shadow early-out BEFORE shapeField normals, pow(), opticalNormal, lensShift & chroma!
+    if (d > 2.2 * edgeAA) {
+        float sa = (shadowA > 0.002) ? saturate(shadowA + dither * 0.65) : 0.0;
+        return float4(0.0, 0.0, 0.0, sa);
+    }
 
     float2 center = uShapeGeom.xy;
     float2 hs = max(uShapeGeom.zw, float2(1.0, 1.0));
@@ -490,7 +636,7 @@ float4 main(PSIn i) : SV_Target {
 
     float depth = clamp(-d / max(12.0 * dpr, effMinH * 0.62), 0.0, 1.0);
     float refractionSupport = max(12.0 * dpr, effMinH * 0.52);
-    float edgeCurve = pow(1.0 - smoothstep(0.0, refractionSupport, -d), 2.2);
+    float edgeCurve = pow(saturate(1.0 - smoothstep(0.0, refractionSupport, -d)), 2.2);
     float2 local = (pt - center) / hs;
 
     float edgeDepth = max(-d, 0.0);
@@ -500,9 +646,9 @@ float4 main(PSIn i) : SV_Target {
     float causticShade = causticT * causticT * (3.0 - 2.0 * causticT);
 
     // One-sided exit capture profile (Oliverrr V2): single optical fold, zero contour reversal
-    float captureProfile = pow(1.0 - captureX, 1.64);
+    float captureProfile = pow(saturate(1.0 - captureX), 1.64);
     float refractionX = clamp(edgeDepth / refractionSupport, 0.0, 1.0);
-    float refractionProfile = pow(1.0 - refractionX, 2.2);
+    float refractionProfile = pow(saturate(1.0 - refractionX), 2.2);
     float opticalNormalMix = smoothstep(0.12, 0.55, captureX);
     float2 bendNormal = normalize(lerp(nrm, opticalNormal(pt, nrm), opticalNormalMix));
     float2 inward = -bendNormal;
@@ -540,41 +686,24 @@ float4 main(PSIn i) : SV_Target {
     float frostRadius = clamp(uOptics1.x, 0.0, 1.0) * effMinH * 2.0 * FROST_PREBLUR_SCALE;
     float preBlur = sqrt(frostRadius * frostRadius + uOptics1.y * uOptics1.y);
 
-    // Compute derivatives in uniform control flow BEFORE early branch!
-    float lodG = footprintLod(uvG);
-    float lodR = footprintLod(uvR);
-    float lodB = footprintLod(uvB);
+    float lodG = baseLod;
+    float lodR = baseLod;
+    float lodB = baseLod;
     float2 echoUv = (pt - nrm * (11.0 * dpr)) / res;
-    float echoLod = footprintLod(echoUv);
+    float echoLod = baseLod;
 
-    // Exterior-only smooth Gaussian two-tier drop shadow windowed cleanly to 0 before tile edge
-    // (zero interior darkening, zero rectangular tile-box cutoff on bright Lyrics/aurora backgrounds!)
-    float shOffY = uShadow.z;
-    float shSpread = max(uShadow.w, 1.5);
-    float dsFar = max(shapeSdf(pt - float2(0.0, shOffY * 1.20)), 0.0);
-    float dsClose = max(shapeSdf(pt - float2(0.0, shOffY * 0.42)), 0.0);
-    float sigFar = shSpread * 0.92;
-    float sigClose = shSpread * 0.36;
-    float shFar = exp(-0.5 * (dsFar * dsFar) / (sigFar * sigFar)) * uShadow.y;
-    float shClose = exp(-0.5 * (dsClose * dsClose) / (sigClose * sigClose)) * uShadow.x;
-    float padLim = max(uExtra.w, shSpread * 2.4);
-    float tileWin = 1.0 - smoothstep(padLim * 0.58, padLim, max(d, 0.0));
-    float shadowA = clamp((shFar + shClose) * tileWin * smoothstep(-0.25, 0.95, d), 0.0, 0.62);
+    float qTier = uBackdropBounds.z;
+    bool liteTaps = qTier >= 0.5;
 
-    float n0 = hash12(i.pos.xy + float2(17.0, 59.0));
-    float n1 = hash12(i.pos.yx + float2(83.0, 11.0));
-    float dither = (n0 - n1) * (0.85 / 255.0);
-
-    if (d > 2.2 * edgeAA) {
-        float sa = (shadowA > 0.002) ? saturate(shadowA + dither * 0.65) : 0.0;
-        return float4(0.0, 0.0, 0.0, sa);
-    }
-
-    // 1. Transmitted refracted backdrop + conditional RGB dispersion
+    // 1. Transmitted refracted backdrop + conditional RGB dispersion (Balanced/Eco skip separate
+    //    R/B fetches only in the flat interior where the prism split is sub-pixel; curved rims keep it)
+    bool doDisp = disp > 0.02 && uSolidBg.a <= 0.5
+        && (qTier < 0.5 || rawChromaLen >= 0.35 || edgeCurve >= 0.04);
     float3 sg = preBlurredBackdrop(uvG, preBlur, lodG);
     float3 sr = sg;
     float3 sb = sg;
-    if (disp > 0.02 && uSolidBg.a <= 0.5) {
+    [branch]
+    if (doDisp) {
         sr = preBlurredBackdrop(uvR, preBlur, lodR);
         sb = preBlurredBackdrop(uvB, preBlur, lodB);
     }
@@ -582,7 +711,7 @@ float4 main(PSIn i) : SV_Target {
     float causticMix = causticShade * 0.18;
     if (causticMix > 0.001 && causticBlur > preBlur && uSolidBg.a <= 0.5) {
         sg = lerp(sg, softBackdrop(uvG, causticBlur), causticMix);
-        if (disp > 0.02) {
+        if (doDisp) {
             sr = lerp(sr, softBackdrop(uvR, causticBlur), causticMix);
             sb = lerp(sb, softBackdrop(uvB, causticBlur), causticMix);
         } else {
@@ -638,8 +767,15 @@ float4 main(PSIn i) : SV_Target {
     float rimMix = clamp((thinRim * 0.40 + innerRim * 0.16 + fresnel * 0.10)
                          * uOptics2.x * uOptics2.y * hoverBoost * vertWeight, 0.0, 0.72);
     if (rimMix > 0.0005 && uSolidBg.a <= 0.5) {
-        float3 refl = softBackdrop((pt + nrm * (8.0 * dpr + refr * 0.17)) / res,
-                                   max(5.2 * dpr, preBlur));
+        float2 reflUv = (pt + nrm * (8.0 * dpr + refr * 0.17)) / res;
+        float reflRadius = max(5.2 * dpr, preBlur);
+        float3 refl;
+        [branch]
+        if (liteTaps) {
+            refl = softBackdropLite(reflUv, reflRadius);
+        } else {
+            refl = softBackdrop(reflUv, reflRadius);
+        }
         float3 adaptiveRim = refl * 1.45 + float3(0.06, 0.04, 0.08);
         adaptiveRim = lerp(adaptiveRim, float3(0.96, 0.97, 1.0), 0.26);
         adaptiveRim = lerp(adaptiveRim, float3(0.035, 0.028, 0.045),
@@ -656,7 +792,13 @@ float4 main(PSIn i) : SV_Target {
     // Internal reflection echo
     float echoMix = exp(-pow((d + 11.0 * dpr) / (5.5 * dpr), 2.0)) * 0.075 * uOptics2.x * uOptics2.w;
     if (echoMix > 0.0005 && uSolidBg.a <= 0.5) {
-        float3 echoCol = preBlurredBackdrop(echoUv, preBlur, echoLod);
+        float3 echoCol;
+        [branch]
+        if (liteTaps) {
+            echoCol = preBlurredBackdropLite(echoUv, preBlur, echoLod);
+        } else {
+            echoCol = preBlurredBackdrop(echoUv, preBlur, echoLod);
+        }
         color = lerp(color, echoCol * 1.14, echoMix);
     }
 
@@ -863,8 +1005,14 @@ float4 main(PSIn i) : SV_Target {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DownCB {
+    /// One source texel in source backing UV.
     texel: [f32; 2],
-    pad: [f32; 2],
+    /// Output viewport UV -> source backing UV scale.
+    uv_scale: [f32; 2],
+    /// First valid source texel center (backing UV).
+    uv_min: [f32; 2],
+    /// Last valid source texel center (backing UV).
+    uv_max: [f32; 2],
 }
 
 /// Strictly vertical unit light direction in D3D11 screen space (`+Y` down):
@@ -888,6 +1036,8 @@ struct GlassCB {
     shadow: [f32; 4],
     solid_bg: [f32; 4],
     extra: [f32; 4],
+    /// xy = valid backdrop UV max (`used / backing`), z = quality tier (`0/1/2`), w = unused.
+    backdrop_bounds: [f32; 4],
 }
 
 #[repr(C)]
@@ -1123,6 +1273,16 @@ fn compile_hlsl(
     name_nul: &[u8],
     target_nul: &[u8],
 ) -> Result<Vec<u8>, String> {
+    compile_hlsl_diag(compile_fn, source, name_nul, target_nul).map(|(code, _warnings)| code)
+}
+
+/// Compiles HLSL and returns `(bytecode, compiler warnings)`.
+fn compile_hlsl_diag(
+    compile_fn: D3DCompileFn,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+) -> Result<(Vec<u8>, String), String> {
     unsafe {
         let mut code_raw: *mut c_void = std::ptr::null_mut();
         let mut err_raw: *mut c_void = std::ptr::null_mut();
@@ -1165,7 +1325,7 @@ fn compile_hlsl(
         if ptr.is_null() || len == 0 {
             return Err("D3DCompile returned empty bytecode".to_string());
         }
-        Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+        Ok((std::slice::from_raw_parts(ptr, len).to_vec(), err_msg.trim().to_string()))
     }
 }
 
@@ -1173,25 +1333,118 @@ fn compile_hlsl(
 // Mip Pyramid & Tile Atlas Resources
 // ============================================================================
 
+/// Rounds a texture dimension up to the next 64 px bucket (minimum 64).
+#[inline]
+fn bucket_dim_64(v: u32) -> u32 {
+    v.max(1).div_ceil(64).saturating_mul(64).max(64)
+}
+
+/// High-watermark reallocation policy shared by bucketed pyramids and dithered surfaces:
+/// grow when the logical size no longer fits, shrink only when the backing is more than 2x
+/// oversized on an axis (and larger than 256 px) so spring-morphing popovers and gradual
+/// cover-shadow animations reuse one texture across every intermediate frame.
+#[inline]
+fn high_watermark_needs_realloc(cap_w: u32, cap_h: u32, w: u32, h: u32) -> bool {
+    cap_w < w
+        || cap_h < h
+        || (cap_w > w.saturating_mul(2) && cap_w > 256)
+        || (cap_h > h.saturating_mul(2) && cap_h > 256)
+}
+
+#[inline]
+fn mip_count_for(w: u32, h: u32) -> u32 {
+    let max_dim = w.max(h).max(1);
+    (32 - max_dim.leading_zeros()).clamp(1, 5)
+}
+
+/// Tight horizontal capture ROI `(x0, width)` for a top/bottom glass strip, given the glass
+/// x-spans (physical px) that will sample it. The union is padded by `48 DIP` (covers rim
+/// reflection reach, interface probes and blur footprint) and snapped outward to 16 px so every
+/// mip level (`<= 5` levels) keeps the same texel phase as a full-width capture. Returns the full
+/// window width when `spans` is empty.
+pub(crate) fn strip_capture_roi_x(spans: &[(u32, u32)], width_px: u32, dpi_scale: f32) -> (u32, u32) {
+    let full = (0, width_px);
+    let mut union: Option<(u32, u32)> = None;
+    for &(l, r) in spans.iter().filter(|&&(l, r)| r > l) {
+        union = Some(match union {
+            Some((ul, ur)) => (ul.min(l), ur.max(r)),
+            None => (l, r),
+        });
+    }
+    let Some((l, r)) = union else {
+        return full;
+    };
+    if width_px < 2 {
+        return full;
+    }
+    let s = if dpi_scale.is_finite() { dpi_scale.max(1.0) } else { 1.0 };
+    let pad = (48.0 * s).ceil() as u32;
+    let x0 = (l.saturating_sub(pad) / 16) * 16;
+    let x1 = r.saturating_add(pad).div_ceil(16).saturating_mul(16).min(width_px);
+    if x1 <= x0 + 1 {
+        return full;
+    }
+    (x0, x1 - x0)
+}
+
 struct BackdropPyramid {
     tex: ID3D11Texture2D,
+    /// Non-sRGB (`UNORM`) view sampled by the glass shader: returns sRGB-encoded values with
+    /// trilinear filtering in encoded space, exactly like the reference `UNORM` pyramid.
     full_srv: ID3D11ShaderResourceView,
+    /// Per-mip views read by the downsample pass (`UNORM_SRGB` when `hw_srgb`).
     mip_srvs: Vec<ID3D11ShaderResourceView>,
+    /// Per-mip render targets written by the downsample pass (`UNORM_SRGB` when `hw_srgb`).
     mip_rtvs: Vec<ID3D11RenderTargetView>,
+    /// Backing texture size (`cap`).
     width: u32,
     height: u32,
+    /// Allocated mip levels of the backing texture.
     mip_levels: u32,
+    /// Logical (valid) captured size inside the backing texture.
+    used_w: u32,
+    used_h: u32,
+    /// Mip levels valid for the current logical capture.
+    used_mips: u32,
+    /// Hardware sRGB views available (`B8G8R8A8_TYPELESS` texture).
+    hw_srgb: bool,
     origin_x_px: f32,
     origin_y_px: f32,
 }
 
 impl BackdropPyramid {
+    /// Creates a pyramid backing of `width x height`. Prefers a `B8G8R8A8_TYPELESS` texture
+    /// with `_UNORM_SRGB` mip views (hardware sRGB linearize/encode in the downsample pass),
+    /// falling back cleanly to the reference `B8G8R8A8_UNORM` texture if any view is rejected.
     fn create(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
+        match Self::create_with(device, width, height, true) {
+            Ok(p) => Ok(p),
+            Err(_) => Self::create_with(device, width, height, false),
+        }
+    }
+
+    fn create_with(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        hw_srgb: bool,
+    ) -> Result<Self, String> {
         let w = width.max(2);
         let h = height.max(2);
-        let max_dim = w.max(h);
-        let possible_mips = (32 - max_dim.leading_zeros()).max(1);
-        let mip_levels = possible_mips.min(5);
+        let mip_levels = mip_count_for(w, h);
+        let (tex_fmt, plain_fmt, mip_fmt): (DXGI_FORMAT, DXGI_FORMAT, DXGI_FORMAT) = if hw_srgb {
+            (
+                DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            )
+        } else {
+            (
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            )
+        };
 
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -1199,7 +1452,7 @@ impl BackdropPyramid {
                 Height: h,
                 MipLevels: mip_levels,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: tex_fmt,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -1216,7 +1469,7 @@ impl BackdropPyramid {
             let tex = tex_opt.ok_or_else(|| "backdrop pyramid texture null".to_string())?;
 
             let full_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: plain_fmt,
                 ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
                 Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
@@ -1235,7 +1488,7 @@ impl BackdropPyramid {
             let mut mip_rtvs = Vec::with_capacity((mip_levels.saturating_sub(1)) as usize);
             for m in 0..(mip_levels.saturating_sub(1)) {
                 let s_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: mip_fmt,
                     ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
                     Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                         Texture2D: D3D11_TEX2D_SRV {
@@ -1251,7 +1504,7 @@ impl BackdropPyramid {
                 mip_srvs.push(s_opt.ok_or_else(|| "mip_srv null".to_string())?);
 
                 let r_desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: mip_fmt,
                     ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
                     Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_RENDER_TARGET_VIEW_DESC_0 {
                         Texture2D: D3D11_TEX2D_RTV { MipSlice: m + 1 },
@@ -1272,6 +1525,10 @@ impl BackdropPyramid {
                 width: w,
                 height: h,
                 mip_levels,
+                used_w: w,
+                used_h: h,
+                used_mips: mip_levels,
+                hw_srgb,
                 origin_x_px: 0.0,
                 origin_y_px: 0.0,
             })
@@ -1426,8 +1683,12 @@ struct CachedDitherSurface {
     _tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     d2d_bmp: ID2D1Bitmap1,
-    width: u32,
-    height: u32,
+    /// Backing texture size (64 px bucketed high-watermark).
+    cap_w: u32,
+    cap_h: u32,
+    /// Logical rendered size inside the backing texture (`(0, 0, used_w, used_h)`).
+    used_w: u32,
+    used_h: u32,
     last_hash: u64,
     valid: bool,
     written_at_flush_seq: u64,
@@ -1437,11 +1698,11 @@ impl CachedDitherSurface {
     fn create(
         device: &ID3D11Device,
         dc: &ID2D1DeviceContext,
-        width: u32,
-        height: u32,
+        cap_w: u32,
+        cap_h: u32,
     ) -> Result<Self, String> {
-        let w = width.clamp(2, 4096);
-        let h = height.clamp(2, 4096);
+        let w = cap_w.clamp(2, 4096);
+        let h = cap_h.clamp(2, 4096);
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -1491,8 +1752,10 @@ impl CachedDitherSurface {
                 _tex: tex,
                 rtv,
                 d2d_bmp,
-                width: w,
-                height: h,
+                cap_w: w,
+                cap_h: h,
+                used_w: 0,
+                used_h: 0,
                 last_hash: 0,
                 valid: false,
                 written_at_flush_seq: u64::MAX,
@@ -1513,7 +1776,12 @@ pub struct LiquidGlassGpu {
     _compiler_mod: HMODULE,
 
     vs_quad: ID3D11VertexShader,
+    /// 13-tap hardware-sRGB downsample (`Lossless` / `Balanced`).
     ps_down: ID3D11PixelShader,
+    /// 5-tap hardware-sRGB Dual-Kawase downsample (`Eco` only).
+    ps_down_fast: ID3D11PixelShader,
+    /// Reference 13-tap software-sRGB downsample (fallback for non-TYPELESS pyramids).
+    ps_down_sw: ID3D11PixelShader,
     ps_glass: ID3D11PixelShader,
     ps_ambient: ID3D11PixelShader,
     cb_down: ID3D11Buffer,
@@ -1546,6 +1814,10 @@ impl LiquidGlassGpu {
 
         let vs_bc = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0")?;
         let ps_down_bc = compile_hlsl(compile_fn, HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0")?;
+        let ps_down_fast_bc =
+            compile_hlsl(compile_fn, HLSL_PS_DOWN_FAST, b"glass_down_fast.hlsl\0", b"ps_4_0\0")?;
+        let ps_down_sw_bc =
+            compile_hlsl(compile_fn, HLSL_PS_DOWN_SW, b"glass_down_sw.hlsl\0", b"ps_4_0\0")?;
         let ps_glass_bc =
             compile_hlsl(compile_fn, HLSL_PS_LIQUID_GLASS, b"glass_v2.hlsl\0", b"ps_4_0\0")?;
         let ps_ambient_bc = compile_hlsl(
@@ -1593,6 +1865,18 @@ impl LiquidGlassGpu {
                 .CreatePixelShader(&ps_down_bc, None, Some(&mut ps_down_opt))
                 .map_err(|e| format!("CreatePixelShader ps_down failed: {e}"))?;
             let ps_down = ps_down_opt.ok_or_else(|| "ps_down null".to_string())?;
+
+            let mut ps_down_fast_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&ps_down_fast_bc, None, Some(&mut ps_down_fast_opt))
+                .map_err(|e| format!("CreatePixelShader ps_down_fast failed: {e}"))?;
+            let ps_down_fast = ps_down_fast_opt.ok_or_else(|| "ps_down_fast null".to_string())?;
+
+            let mut ps_down_sw_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&ps_down_sw_bc, None, Some(&mut ps_down_sw_opt))
+                .map_err(|e| format!("CreatePixelShader ps_down_sw failed: {e}"))?;
+            let ps_down_sw = ps_down_sw_opt.ok_or_else(|| "ps_down_sw null".to_string())?;
 
             let mut ps_glass_opt: Option<ID3D11PixelShader> = None;
             device
@@ -1695,6 +1979,8 @@ impl LiquidGlassGpu {
                 _compiler_mod: compiler_mod,
                 vs_quad,
                 ps_down,
+                ps_down_fast,
+                ps_down_sw,
                 ps_glass,
                 ps_ambient,
                 cb_down,
@@ -1866,15 +2152,32 @@ impl LiquidGlassGpu {
             };
 
             let device = self.device.clone();
+            let visual_tier = self.visual_tier;
             let Some(slot_opt) = self.slot_mut(slot) else {
                 return false;
             };
+            // `LocalRegion` (spring-morphing popovers / menus / modals) uses a 64 px bucketed
+            // high-watermark backing; strips and full-window captures keep exact-size backings.
+            let bucketed = matches!(slot, GlassBackdropSlot::LocalRegion);
             let need_realloc = match slot_opt {
+                Some(pyr) if bucketed => {
+                    high_watermark_needs_realloc(pyr.width, pyr.height, w, h)
+                }
                 Some(pyr) => pyr.width != w || pyr.height != h,
                 None => true,
             };
             if need_realloc {
-                match BackdropPyramid::create(&device, w, h) {
+                let (cw, ch) = if bucketed {
+                    // 25% growth headroom so a spring-opening popover crosses only a couple of
+                    // buckets (the >2x shrink rule still bounds the waste).
+                    (
+                        bucket_dim_64(w.saturating_add(w / 4)),
+                        bucket_dim_64(h.saturating_add(h / 4)),
+                    )
+                } else {
+                    (w, h)
+                };
+                match BackdropPyramid::create(&device, cw, ch) {
                     Ok(pyr) => *slot_opt = Some(pyr),
                     Err(_) => return false,
                 }
@@ -1884,13 +2187,26 @@ impl LiquidGlassGpu {
             };
             pyr.origin_x_px = src_x as f32;
             pyr.origin_y_px = src_y as f32;
+            pyr.used_w = w;
+            pyr.used_h = h;
+            pyr.used_mips = mip_count_for(w, h).min(pyr.mip_levels);
             let dst_tex = pyr.tex.clone();
-            let mip_levels = pyr.mip_levels;
+            let mip_levels = pyr.used_mips;
+            let cap_w = pyr.width;
+            let cap_h = pyr.height;
+            let hw_srgb = pyr.hw_srgb;
             let mip_srvs = pyr.mip_srvs.clone();
             let mip_rtvs = pyr.mip_rtvs.clone();
 
             let Ok(dst_res) = dst_tex.cast::<ID3D11Resource>() else {
                 return false;
+            };
+            let down_ps = if !hw_srgb {
+                self.ps_down_sw.clone()
+            } else if visual_tier >= 2 {
+                self.ps_down_fast.clone()
+            } else {
+                self.ps_down.clone()
             };
 
             let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
@@ -1909,7 +2225,7 @@ impl LiquidGlassGpu {
             self.ctx
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(&self.ps_down, None);
+            self.ctx.PSSetShader(&down_ps, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
             let samps = [Some(self.sampler_lin.clone())];
@@ -1917,14 +2233,33 @@ impl LiquidGlassGpu {
             let cbs = [Some(self.cb_down.clone())];
             self.ctx.PSSetConstantBuffers(0, Some(&cbs));
 
-            let mut prev_w = w;
-            let mut prev_h = h;
+            // Backing (`cap`) and valid (`used`) extents of the previous mip level. Exact-size
+            // pyramids have `valid == cap`, which reduces to the reference full-viewport mapping.
+            let mut prev_cap_w = cap_w;
+            let mut prev_cap_h = cap_h;
+            let mut prev_valid_w = w;
+            let mut prev_valid_h = h;
             for m in 1..mip_levels {
-                let mw = (prev_w / 2).max(1);
-                let mh = (prev_h / 2).max(1);
+                let cur_cap_w = (prev_cap_w / 2).max(1);
+                let cur_cap_h = (prev_cap_h / 2).max(1);
+                let mw = prev_valid_w.div_ceil(2).min(cur_cap_w).max(1);
+                let mh = prev_valid_h.div_ceil(2).min(cur_cap_h).max(1);
+                // When logical size is smaller than the high-watermark backing, write 1 clamped
+                // gutter texel along the right/bottom edge so fractional trilinear LODs never
+                // blend stale backing VRAM into the boundary.
+                let draw_w = if mw < cur_cap_w { (mw + 1).min(cur_cap_w) } else { mw };
+                let draw_h = if mh < cur_cap_h { (mh + 1).min(cur_cap_h) } else { mh };
                 let cb = DownCB {
-                    texel: [1.0 / (prev_w as f32), 1.0 / (prev_h as f32)],
-                    pad: [0.0, 0.0],
+                    texel: [1.0 / (prev_cap_w as f32), 1.0 / (prev_cap_h as f32)],
+                    uv_scale: [
+                        draw_w as f32 / cur_cap_w as f32,
+                        draw_h as f32 / cur_cap_h as f32,
+                    ],
+                    uv_min: [0.5 / (prev_cap_w as f32), 0.5 / (prev_cap_h as f32)],
+                    uv_max: [
+                        (prev_valid_w as f32 - 0.5) / (prev_cap_w as f32),
+                        (prev_valid_h as f32 - 0.5) / (prev_cap_h as f32),
+                    ],
                 };
                 if !self.write_cb(&self.cb_down, &cb) {
                     return false;
@@ -1934,16 +2269,16 @@ impl LiquidGlassGpu {
                 let vp = D3D11_VIEWPORT {
                     TopLeftX: 0.0,
                     TopLeftY: 0.0,
-                    Width: mw as f32,
-                    Height: mh as f32,
+                    Width: draw_w as f32,
+                    Height: draw_h as f32,
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
                 let sc = RECT {
                     left: 0,
                     top: 0,
-                    right: mw as i32,
-                    bottom: mh as i32,
+                    right: draw_w as i32,
+                    bottom: draw_h as i32,
                 };
                 self.ctx.OMSetRenderTargets(Some(&rtv), None);
                 self.ctx.RSSetViewports(Some(&[vp]));
@@ -1957,8 +2292,10 @@ impl LiquidGlassGpu {
                 self.ctx.PSSetShaderResources(0, Some(&empty_srvs));
                 self.ctx.OMSetRenderTargets(Some(&empty_rtvs), None);
 
-                prev_w = mw;
-                prev_h = mh;
+                prev_cap_w = cur_cap_w;
+                prev_cap_h = cur_cap_h;
+                prev_valid_w = mw;
+                prev_valid_h = mh;
             }
             true
         }
@@ -2011,9 +2348,18 @@ impl LiquidGlassGpu {
             }
         }
 
-        let (solid_mode, backdrop_srv, bg_ox, bg_oy, bg_w, bg_h, bg_mips) =
+        let (solid_mode, backdrop_srv, bg_ox, bg_oy, bg_w, bg_h, bg_mips, bg_bounds) =
             if let Some(sb) = params.solid_bg {
-                (Some(sb), None, 0.0f32, 0.0f32, 128.0f32, 128.0f32, 1.0f32)
+                (
+                    Some(sb),
+                    None,
+                    0.0f32,
+                    0.0f32,
+                    128.0f32,
+                    128.0f32,
+                    1.0f32,
+                    [1.0f32, 1.0f32],
+                )
             } else {
                 let Some(pyr) = self.slot_ref(slot) else {
                     return Err(GlassRenderError::Unavailable);
@@ -2025,9 +2371,14 @@ impl LiquidGlassGpu {
                     pyr.origin_y_px,
                     pyr.width as f32,
                     pyr.height as f32,
-                    pyr.mip_levels as f32,
+                    pyr.used_mips.max(1) as f32,
+                    [
+                        (pyr.used_w as f32 / pyr.width.max(1) as f32).min(1.0),
+                        (pyr.used_h as f32 / pyr.height.max(1) as f32).min(1.0),
+                    ],
                 )
             };
+        let quality_tier = self.visual_tier.min(2) as f32;
 
         let Some(atlas) = self.atlas.as_mut() else {
             return Err(GlassRenderError::Unavailable);
@@ -2112,6 +2463,7 @@ impl LiquidGlassGpu {
                 opt.dual_rim_arc,
                 pad_xy as f32,
             ],
+            backdrop_bounds: [bg_bounds[0], bg_bounds[1], quality_tier, 0.0],
         };
 
         unsafe {
@@ -2168,13 +2520,17 @@ impl LiquidGlassGpu {
     /// Returns the cached `ID2D1Bitmap1` immediately with **0 D3D11 work** when the content hash
     /// and dimensions are unchanged! Returns `Err(GlassRenderError::AtlasFull)` if the same slot
     /// would be overwritten within the same unflushed D2D batch so the caller can flush once first.
+    ///
+    /// The backing texture is a 64 px bucketed high-watermark allocation; the returned `(w, h)`
+    /// is the logical rendered size, which callers must pass as the `DrawBitmap` source rectangle
+    /// `(0, 0, w, h)`.
     pub fn render_dithered_ambient(
         &mut self,
         dc: &ID2D1DeviceContext,
         slot: DitherSurfaceSlot,
         params: &DitherAmbientParams,
         dc_flush_seq: u64,
-    ) -> Result<ID2D1Bitmap1, GlassRenderError> {
+    ) -> Result<(ID2D1Bitmap1, u32, u32), GlassRenderError> {
         let w = params.width_px.clamp(2, 4096);
         let h = params.height_px.clamp(2, 4096);
         let cb = AmbientCB {
@@ -2216,8 +2572,8 @@ impl LiquidGlassGpu {
             DitherSurfaceSlot::CoverShadow => &mut self.cover_shadow_surface,
         };
         if let Some(ref s) = slot_ref {
-            if s.valid && s.width == w && s.height == h && s.last_hash == content_hash {
-                return Ok(s.d2d_bmp.clone());
+            if s.valid && s.used_w == w && s.used_h == h && s.last_hash == content_hash {
+                return Ok((s.d2d_bmp.clone(), w, h));
             }
             if s.valid && s.written_at_flush_seq == dc_flush_seq {
                 // Signal caller to flush pending D2D commands referencing the previous texture
@@ -2226,12 +2582,17 @@ impl LiquidGlassGpu {
         }
 
         let need_alloc = match slot_ref {
-            Some(s) => s.width != w || s.height != h,
+            Some(s) => high_watermark_needs_realloc(s.cap_w, s.cap_h, w, h),
             None => true,
         };
         if need_alloc {
-            let created = CachedDitherSurface::create(&self.device, dc, w, h)
-                .map_err(|_| GlassRenderError::Unavailable)?;
+            let created = CachedDitherSurface::create(
+                &self.device,
+                dc,
+                bucket_dim_64(w).clamp(64, 4096),
+                bucket_dim_64(h).clamp(64, 4096),
+            )
+            .map_err(|_| GlassRenderError::Unavailable)?;
             *slot_ref = Some(created);
         }
         let Some(surf) = slot_ref.as_mut() else {
@@ -2239,6 +2600,8 @@ impl LiquidGlassGpu {
         };
         let rtv = surf.rtv.clone();
         let out_bmp = surf.d2d_bmp.clone();
+        surf.used_w = w;
+        surf.used_h = h;
         surf.last_hash = content_hash;
         surf.valid = true;
         surf.written_at_flush_seq = dc_flush_seq;
@@ -2278,7 +2641,7 @@ impl LiquidGlassGpu {
             self.ctx.Draw(3, 0);
         }
 
-        Ok(out_bmp)
+        Ok((out_bmp, w, h))
     }
 }
 
@@ -2372,22 +2735,508 @@ mod tests {
     fn hlsl_shaders_compile_cleanly_on_d3dcompiler() {
         let (_hmod, compile_fn) =
             load_d3d_compile().expect("d3dcompiler_47.dll must be available on Windows");
-        let vs = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0")
-            .expect("VS_FULLSCREEN must compile");
-        let ps_down = compile_hlsl(compile_fn, HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0")
-            .expect("PS_DOWN must compile");
-        let ps_glass =
-            compile_hlsl(compile_fn, HLSL_PS_LIQUID_GLASS, b"glass_v2.hlsl\0", b"ps_4_0\0")
-                .expect("PS_LIQUID_GLASS must compile");
-        let ps_ambient = compile_hlsl(
-            compile_fn,
-            HLSL_PS_AMBIENT_BACKDROP,
-            b"ambient_dither.hlsl\0",
-            b"ps_4_0\0",
+        let shaders: [(&str, &str, &[u8], &[u8], usize); 6] = [
+            ("VS_FULLSCREEN", HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0", 64),
+            ("PS_DOWN", HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0", 64),
+            ("PS_DOWN_FAST", HLSL_PS_DOWN_FAST, b"glass_down_fast.hlsl\0", b"ps_4_0\0", 64),
+            ("PS_DOWN_SW", HLSL_PS_DOWN_SW, b"glass_down_sw.hlsl\0", b"ps_4_0\0", 64),
+            ("PS_LIQUID_GLASS", HLSL_PS_LIQUID_GLASS, b"glass_v2.hlsl\0", b"ps_4_0\0", 256),
+            ("PS_AMBIENT", HLSL_PS_AMBIENT_BACKDROP, b"ambient_dither.hlsl\0", b"ps_4_0\0", 128),
+        ];
+        for (name, src, file, target, min_len) in shaders {
+            let (code, warnings) = compile_hlsl_diag(compile_fn, src, file, target)
+                .unwrap_or_else(|e| panic!("{name} must compile: {e}"));
+            assert!(code.len() > min_len, "{name} bytecode too small");
+            assert!(
+                warnings.is_empty(),
+                "{name} must compile with zero warnings, got: {warnings}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_watermark_bucketing_policy() {
+        assert_eq!(bucket_dim_64(1), 64);
+        assert_eq!(bucket_dim_64(64), 64);
+        assert_eq!(bucket_dim_64(65), 128);
+        assert_eq!(bucket_dim_64(1919), 1920);
+        // Fits -> no realloc; growth -> realloc; >2x oversize beyond 256 -> shrink.
+        assert!(!high_watermark_needs_realloc(384, 448, 360, 420));
+        assert!(!high_watermark_needs_realloc(384, 448, 200, 230));
+        assert!(high_watermark_needs_realloc(384, 448, 385, 420));
+        assert!(high_watermark_needs_realloc(384, 448, 360, 449));
+        assert!(high_watermark_needs_realloc(1024, 448, 300, 420));
+        // Small backings never shrink-thrash.
+        assert!(!high_watermark_needs_realloc(192, 128, 40, 20));
+    }
+
+    #[test]
+    fn strip_capture_roi_is_padded_snapped_and_clamped() {
+        // No spans -> full width.
+        assert_eq!(strip_capture_roi_x(&[], 1600, 1.5), (0, 1600));
+        // Single span: padded by 48 DIP (72 px @ 1.5x) and snapped outward to 16 px.
+        let (x0, w) = strip_capture_roi_x(&[(600, 1000)], 1600, 1.5);
+        assert_eq!(x0 % 16, 0);
+        assert!(x0 <= 600 - 72 && x0 + 16 > 600 - 72, "x0={x0}");
+        assert!(x0 + w >= 1000 + 72 && x0 + w <= 1000 + 72 + 16, "x1={}", x0 + w);
+        // Two spans -> tight union.
+        let (ux0, uw) = strip_capture_roi_x(&[(1200, 1300), (100, 300)], 1600, 1.0);
+        assert_eq!(ux0, 48);
+        assert_eq!(ux0 + uw, 1360);
+        // Clamped at window edges.
+        assert_eq!(strip_capture_roi_x(&[(10, 1590)], 1600, 2.0), (0, 1600));
+    }
+
+    // ------------------------------------------------------------------------
+    // WARP-backed GPU tests (D3D11 WARP + D2D 1.1 offscreen, no window).
+    // ------------------------------------------------------------------------
+
+    use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1CreateFactory, ID2D1Factory1, D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    };
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+    struct TestEnv {
+        device: ID3D11Device,
+        dc: ID2D1DeviceContext,
+        target: ID2D1Bitmap1,
+        width: u32,
+        height: u32,
+    }
+
+    fn make_env(width: u32, height: u32) -> TestEnv {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .expect("WARP D3D11 device");
+            let device = device.expect("device");
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("d2d factory");
+            let dxgi: IDXGIDevice = device.cast().expect("IDXGIDevice");
+            let d2d_device = factory.CreateDevice(&dxgi).expect("d2d device");
+            let dc = d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .expect("d2d dc");
+
+            // Colorful opaque backdrop: horizontal hue ramp + vertical luminance stripes.
+            let mut pixels = vec![0u8; (width * height * 4) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let i = ((y * width + x) * 4) as usize;
+                    let stripe = if (x / 24 + y / 24) % 2 == 0 { 40 } else { 0 };
+                    pixels[i] = (((x * 255) / width.max(1)) as u8).saturating_add(stripe);
+                    pixels[i + 1] = ((y * 255) / height.max(1)) as u8;
+                    pixels[i + 2] = (255 - (x * 255) / width.max(1)) as u8;
+                    pixels[i + 3] = 255;
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let target = dc
+                .CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    Some(pixels.as_ptr() as *const c_void),
+                    width * 4,
+                    &props,
+                )
+                .expect("target bitmap");
+            TestEnv {
+                device,
+                dc,
+                target,
+                width,
+                height,
+            }
+        }
+    }
+
+    fn read_region(device: &ID3D11Device, tex: &ID3D11Texture2D, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .expect("staging");
+            let staging = staging.expect("staging tex");
+            let ctx = device.GetImmediateContext().expect("ctx");
+            let src_box = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + w,
+                bottom: y + h,
+                back: 1,
+            };
+            let dst_res: ID3D11Resource = staging.cast().expect("res");
+            let src_res: ID3D11Resource = tex.cast().expect("res");
+            ctx.CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            for row in 0..h {
+                let src = (mapped.pData as *const u8).add((row * mapped.RowPitch) as usize);
+                std::ptr::copy_nonoverlapping(
+                    src,
+                    out.as_mut_ptr().add((row * w * 4) as usize),
+                    (w * 4) as usize,
+                );
+            }
+            ctx.Unmap(&dst_res, 0);
+            out
+        }
+    }
+
+    fn atlas_tile_pixels(env: &TestEnv, gpu: &LiquidGlassGpu, tile: &RenderedGlassTile) -> Vec<u8> {
+        let atlas = gpu.atlas.as_ref().expect("atlas");
+        read_region(
+            &env.device,
+            &atlas._tex,
+            tile.src_px.x as u32,
+            tile.src_px.y as u32,
+            tile.src_px.w as u32,
+            tile.src_px.h as u32,
         )
-        .expect("PS_AMBIENT_BACKDROP must compile");
+    }
+
+    fn pill_params(x: f32, y: f32, w: f32, h: f32) -> GlassSurfaceParams {
+        GlassSurfaceParams {
+            rect_px: RectF::new(x, y, w, h),
+            radius_px: h * 0.5,
+            dpr: 1.0,
+            sigma_dip: 14.0,
+            tint: Color::rgba(18, 20, 26, 0.22),
+            rim_mul: 1.0,
+            refraction_blend: 1.0,
+            hover_t: 0.3,
+            press_t: 0.0,
+            caustic_px: (x + w * 0.5, y + h * 0.5),
+            caustic_strength: 0.1,
+            shadow_close_a: 0.18,
+            shadow_far_a: 0.09,
+            shadow_dy_dip: 1.8,
+            is_button: false,
+            is_prominent_light: false,
+            solid_bg: None,
+            blur_boost: 0.0,
+            tuning: LiquidGlassTuning::default(),
+        }
+    }
+
+    fn dither_params(w: u32, h: u32, mode: u32) -> DitherAmbientParams {
+        DitherAmbientParams {
+            width_px: w,
+            height_px: h,
+            mode,
+            dpr: 1.0,
+            base_top: Color::rgba(40, 60, 120, 1.0),
+            base_bot: Color::rgba(10, 20, 40, 1.0),
+            orb_pos_rad: [[w as f32 * 0.3, h as f32 * 0.3, 80.0, 60.0]; 4],
+            orb_col: [Color::rgba(200, 80, 120, 0.6); 4],
+            top_sheen_h_px: 20.0,
+            top_sheen_alpha: 0.05,
+            dither_amp_lsb: 1.2,
+            global_alpha: if mode == 2 { 0.8 } else { 1.0 },
+            origin_geom_px: [w as f32 * 0.5, h as f32 * 0.5, w as f32 * 0.3, h as f32 * 0.3],
+            expand_params: [0.6, 18.0, 14.0, 0.0],
+        }
+    }
+
+    /// Counts pixels with non-zero alpha and the mean RGB of interior (alpha ~ 1) pixels.
+    fn coverage(px: &[u8]) -> (usize, usize) {
+        let mut nonzero = 0;
+        let mut opaque = 0;
+        for p in px.chunks_exact(4) {
+            if p[3] > 0 {
+                nonzero += 1;
+            }
+            if p[3] >= 250 && (p[0] as u32 + p[1] as u32 + p[2] as u32) > 0 {
+                opaque += 1;
+            }
+        }
+        (nonzero, opaque)
+    }
+
+    #[test]
+    fn gpu_all_visual_tiers_render_glass_and_dither_cleanly() {
+        let env = make_env(960, 540);
+        for tier in 0u8..=2 {
+            let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("LiquidGlassGpu::new");
+            gpu.set_visual_tier(tier);
+            assert_eq!(gpu.visual_tier(), tier);
+
+            // Top strip (full width) + bottom strip (X-ROI) + local region captures.
+            assert!(gpu.capture_and_build_pyramid(
+                GlassBackdropSlot::TopStrip,
+                &env.target,
+                0,
+                0,
+                env.width,
+                120
+            ));
+            assert!(
+                gpu.top_strip.as_ref().map(|p| p.hw_srgb).unwrap_or(false),
+                "B8G8R8A8_TYPELESS pyramid with _SRGB views must be available on WARP"
+            );
+            assert!(gpu.capture_and_build_pyramid(
+                GlassBackdropSlot::BottomStrip,
+                &env.target,
+                160,
+                400,
+                640,
+                140
+            ));
+            assert!(gpu.capture_and_build_pyramid(
+                GlassBackdropSlot::LocalRegion,
+                &env.target,
+                300,
+                150,
+                330,
+                250
+            ));
+
+            let mut seq = 1u64;
+            let cases = [
+                (GlassBackdropSlot::TopStrip, pill_params(200.0, 30.0, 420.0, 56.0)),
+                (GlassBackdropSlot::BottomStrip, pill_params(260.0, 450.0, 440.0, 62.0)),
+                (GlassBackdropSlot::LocalRegion, {
+                    let mut p = pill_params(330.0, 180.0, 270.0, 190.0);
+                    p.radius_px = 18.0;
+                    p.tint = Color::rgba(22, 24, 30, 0.56);
+                    p
+                }),
+                (GlassBackdropSlot::SolidColor, {
+                    let mut p = pill_params(40.0, 20.0, 34.0, 34.0);
+                    p.is_button = true;
+                    p.solid_bg = Some(Color::rgba(30, 30, 36, 1.0));
+                    p
+                }),
+            ];
+            for (slot, params) in cases {
+                let tile = gpu
+                    .render_surface(&env.dc, slot, &params, seq)
+                    .unwrap_or_else(|e| panic!("tier {tier} {slot:?} render_surface: {e:?}"));
+                let px = atlas_tile_pixels(&env, &gpu, &tile);
+                let (nonzero, opaque) = coverage(&px);
+                assert!(
+                    nonzero > 0 && opaque > (params.rect_px.w * params.rect_px.h * 0.5) as usize,
+                    "tier {tier} {slot:?}: glass tile must cover its shape (nonzero={nonzero}, opaque={opaque})"
+                );
+                seq += 1;
+            }
+
+            for (slot, mode) in [
+                (DitherSurfaceSlot::Sidebar, 0u32),
+                (DitherSurfaceSlot::AmbientExpand, 1),
+                (DitherSurfaceSlot::SolidCustomBg, 0),
+                (DitherSurfaceSlot::CoverShadow, 2),
+            ] {
+                let (_bmp, w, h) = gpu
+                    .render_dithered_ambient(&env.dc, slot, &dither_params(300, 200, mode), seq)
+                    .unwrap_or_else(|e| panic!("tier {tier} {slot:?} dither: {e:?}"));
+                assert_eq!((w, h), (300, 200));
+                let surf = match slot {
+                    DitherSurfaceSlot::Sidebar => gpu.sidebar_surface.as_ref(),
+                    DitherSurfaceSlot::AmbientExpand => gpu.ambient_surface.as_ref(),
+                    DitherSurfaceSlot::SolidCustomBg => gpu.solid_bg_surface.as_ref(),
+                    DitherSurfaceSlot::CoverShadow => gpu.cover_shadow_surface.as_ref(),
+                }
+                .expect("surface");
+                assert_eq!((surf.cap_w, surf.cap_h), (320, 256));
+                let px = read_region(&env.device, &surf._tex, 0, 0, w, h);
+                let (nonzero, _) = coverage(&px);
+                assert!(nonzero > 1000, "tier {tier} {slot:?} dither must render (nonzero={nonzero})");
+            }
+        }
+    }
+
+    #[test]
+    fn solid_custom_bg_and_ambient_expand_do_not_thrash_same_flush_seq() {
+        let env = make_env(640, 480);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu");
+        let seq = 7u64;
+        let solid = dither_params(640, 480, 0);
+        let expand = dither_params(600, 420, 1);
+        let (solid_bmp, ..) = gpu
+            .render_dithered_ambient(&env.dc, DitherSurfaceSlot::SolidCustomBg, &solid, seq)
+            .expect("solid");
+        let (expand_bmp, ..) = gpu
+            .render_dithered_ambient(&env.dc, DitherSurfaceSlot::AmbientExpand, &expand, seq)
+            .expect("expand");
+        for _ in 0..4 {
+            let (s2, ..) = gpu
+                .render_dithered_ambient(&env.dc, DitherSurfaceSlot::SolidCustomBg, &solid, seq)
+                .expect("solid cache hit on same flush seq");
+            let (e2, ..) = gpu
+                .render_dithered_ambient(&env.dc, DitherSurfaceSlot::AmbientExpand, &expand, seq)
+                .expect("expand cache hit on same flush seq");
+            assert_eq!(s2.as_raw(), solid_bmp.as_raw());
+            assert_eq!(e2.as_raw(), expand_bmp.as_raw());
+        }
+        assert_ne!(solid_bmp.as_raw(), expand_bmp.as_raw());
+    }
+
+    #[test]
+    fn cover_shadow_high_watermark_avoids_realloc_across_animation_steps() {
+        let env = make_env(640, 480);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu");
+        let mut seq = 1u64;
+        let mut allocations = 0usize;
+        let mut last_raw: Option<*mut c_void> = None;
+        let mut steps = 0usize;
+        // Spring grow 300 -> 380 px then settle back to 340 px, 2 px per frame.
+        let sizes: Vec<u32> = (300..=380).step_by(2).chain((340..380).rev().step_by(2)).collect();
+        for &sz in &sizes {
+            let params = dither_params(sz, sz, 2);
+            let (bmp, w, h) = gpu
+                .render_dithered_ambient(&env.dc, DitherSurfaceSlot::CoverShadow, &params, seq)
+                .expect("cover shadow");
+            assert_eq!((w, h), (sz, sz));
+            let surf = gpu.cover_shadow_surface.as_ref().expect("surface");
+            assert!(surf.cap_w >= sz && surf.cap_h >= sz);
+            assert_eq!(surf.cap_w % 64, 0);
+            assert_eq!((surf.used_w, surf.used_h), (sz, sz));
+            if last_raw != Some(bmp.as_raw()) {
+                allocations += 1;
+                last_raw = Some(bmp.as_raw());
+            }
+            seq += 1;
+            steps += 1;
+        }
+        assert!(steps > 50);
         assert!(
-            vs.len() > 64 && ps_down.len() > 64 && ps_glass.len() > 256 && ps_ambient.len() > 128
+            allocations <= 2,
+            "high-watermark must avoid per-frame realloc (allocations={allocations} over {steps} steps)"
+        );
+    }
+
+    #[test]
+    fn local_region_high_watermark_avoids_realloc_across_popover_morph() {
+        let env = make_env(960, 720);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu");
+        let mut allocations = 0usize;
+        let mut last_raw: Option<*mut c_void> = None;
+        let mut seq = 1u64;
+        let mut steps = 0usize;
+        // Spring-morphing popover: 220x160 -> 400x460 with overshoot, then settle to 380x440.
+        for i in 0..=40u32 {
+            let t = i as f32 / 40.0;
+            let spring = 1.0 - (-6.0 * t).exp() * (9.0 * t).cos();
+            let w = (220.0 + 180.0 * spring).round() as u32 + 56;
+            let h = (160.0 + 300.0 * spring).round() as u32 + 56;
+            let w = w.min(env.width - 120);
+            let h = h.min(env.height - 100);
+            assert!(gpu.capture_and_build_pyramid(
+                GlassBackdropSlot::LocalRegion,
+                &env.target,
+                100,
+                80,
+                w,
+                h
+            ));
+            let pyr = gpu.local_region.as_ref().expect("local pyramid");
+            assert!(pyr.width >= w && pyr.height >= h);
+            assert_eq!((pyr.used_w, pyr.used_h), (w, h));
+            if last_raw != Some(pyr.tex.as_raw()) {
+                allocations += 1;
+                last_raw = Some(pyr.tex.as_raw());
+            }
+            let mut p = pill_params(128.0, 108.0, (w - 56) as f32, (h - 56) as f32);
+            p.radius_px = 18.0;
+            p.tint = Color::rgba(22, 24, 30, 0.56);
+            let tile = gpu
+                .render_surface(&env.dc, GlassBackdropSlot::LocalRegion, &p, seq)
+                .expect("local render");
+            let (nonzero, opaque) = coverage(&atlas_tile_pixels(&env, &gpu, &tile));
+            assert!(nonzero > 0 && opaque > 0);
+            seq += 1;
+            steps += 1;
+        }
+        assert!(
+            allocations <= 5,
+            "LocalRegion must not reallocate per morph frame (allocations={allocations} over {steps} steps)"
+        );
+    }
+
+    #[test]
+    fn x_roi_offset_pyramid_capture_matches_full_width_capture() {
+        let env = make_env(1280, 400);
+        let spans = [(480u32, 860u32)];
+        let (roi_x, roi_w) = strip_capture_roi_x(&spans, env.width, 1.0);
+        assert!(roi_x > 0 && roi_w < env.width);
+        let params = pill_params(500.0, 24.0, 340.0, 62.0);
+
+        let render = |x: u32, w: u32| -> Vec<u8> {
+            let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu");
+            gpu.set_visual_tier(0);
+            assert!(gpu.capture_and_build_pyramid(
+                GlassBackdropSlot::TopStrip,
+                &env.target,
+                x,
+                0,
+                w,
+                140
+            ));
+            let tile = gpu
+                .render_surface(&env.dc, GlassBackdropSlot::TopStrip, &params, 1)
+                .expect("render");
+            atlas_tile_pixels(&env, &gpu, &tile)
+        };
+        let roi_px = render(roi_x, roi_w);
+        let full_px = render(0, env.width);
+        assert_eq!(roi_px.len(), full_px.len());
+        let (nonzero, opaque) = coverage(&roi_px);
+        assert!(nonzero > 0 && opaque > (340.0 * 62.0 * 0.5) as usize);
+        let mut max_diff = 0u8;
+        let mut sum_diff = 0u64;
+        for (a, b) in roi_px.iter().zip(full_px.iter()) {
+            let d = a.abs_diff(*b);
+            max_diff = max_diff.max(d);
+            sum_diff += d as u64;
+        }
+        let mean = sum_diff as f64 / roi_px.len() as f64;
+        assert!(
+            max_diff <= 2 && mean < 0.05,
+            "X-ROI capture must match full-width capture (max_diff={max_diff}, mean={mean:.4})"
         );
     }
 }
