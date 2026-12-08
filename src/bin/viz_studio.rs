@@ -19,7 +19,7 @@ mod studio {
         D2DRenderer, GlassBtnVariant, SfIcon, TextAlign, BACKDROP_DIRTY_ALL,
     };
     use am_light_lib::theme::{RectF, Theme};
-    use am_light_lib::viz_shaders_gpu::CloudyBackdropPreset;
+    use am_light_lib::viz_audiolink_gpu::AudioLinkDemo;
     use am_light_lib::viz_support::{AudioPrefs, VizTrackMeta};
     use am_light_lib::viz_wmp::{WmpAlchemyPreset, WmpBarsPreset};
     use am_light_lib::visualizers::{VisualizerState, VizHitAction, VizStyle};
@@ -52,7 +52,8 @@ mod studio {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-        VK_ESCAPE, VK_LEFT, VK_NUMPAD1, VK_NUMPAD9, VK_RIGHT, VK_SPACE,
+        VK_ESCAPE, VK_LEFT, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD9, VK_OEM_MINUS, VK_RIGHT, VK_SPACE,
+        VK_SUBTRACT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -238,6 +239,7 @@ mod studio {
         Stereo,
         HardLeft,
         HardRight,
+        SoundfieldShowcase,
     }
 
     #[derive(Clone, Debug)]
@@ -302,6 +304,99 @@ mod studio {
             let nyq = sr_f * 0.5;
 
             match mode {
+                AudioSourceMode::SynthMusic | AudioSourceMode::LiveWasapi
+                    if self.pan == PanOverride::SoundfieldShowcase =>
+                {
+                    // Rich 5-band stereo showcase for SoundfieldLab QA:
+                    // Band 0 (<160Hz): centered punchy kick + bass (high correlation, narrow width)
+                    // Band 1 (160..500Hz): warm low-mid synth strongly panned Left
+                    // Band 2 (500..2kHz): wide sweeping stereo mid chord/lead across L <-> R
+                    // Band 3 (2k..6kHz): bright high-mid arpeggio strongly panned Right
+                    // Band 4 (>6kHz): wide airy treble sparkle with ~125-deg phase spread (populates 360-deg lower quadrants)
+                    const BEAT_PERIOD: f64 = 60.0 / 124.0;
+                    for _ in 0..frame_count {
+                        let t = (self.sample_index as f64) / sr_f;
+                        self.sample_index = self.sample_index.wrapping_add(1);
+
+                        let beat_idx = (t / BEAT_PERIOD).floor() as u64;
+                        let beat_t = t - (beat_idx as f64) * BEAT_PERIOD;
+                        let eighth_t = t % (BEAT_PERIOD * 0.5);
+                        let sixteenth_t = t % (BEAT_PERIOD * 0.25);
+
+                        // Band 0: Bass (<160 Hz) near center with punchy crest
+                        let kick_env = (-beat_t * 16.0).exp();
+                        let kick_phase =
+                            TAU * (58.0 * beat_t + (64.0 / 30.0) * (1.0 - (-beat_t * 30.0).exp()));
+                        let kick = kick_phase.sin() * 0.36 * kick_env;
+                        let bass_freq = match (beat_idx / 4) % 4 {
+                            0 => 92.5,
+                            1 => 82.41,
+                            2 => 103.83,
+                            _ => 77.78,
+                        };
+                        let bass = (TAU * bass_freq * t).sin()
+                            * 0.24
+                            * (0.50 + 0.50 * (-eighth_t * 7.0).exp());
+                        let b0_pan = 0.05 * (TAU * 0.35 * t).sin();
+                        let b0_l = (kick + bass) * ((1.0 - b0_pan) * 0.5).sqrt();
+                        let b0_r = (kick + bass) * ((1.0 + b0_pan) * 0.5).sqrt();
+
+                        // Band 1: Low-Mid (160..500 Hz) strongly panned Left with breathing modulation
+                        let b1_pan = (-0.88 + 0.10 * (TAU * 0.44 * t).sin()).clamp(-0.96, -0.72);
+                        let b1_env = 0.58 + 0.42 * (-beat_t * 4.8).exp();
+                        let b1_sig = ((TAU * 270.0 * t).sin() * 0.34
+                            + (TAU * 395.0 * t + 0.7).sin() * 0.26)
+                            * b1_env;
+                        let b1_l = b1_sig * ((1.0 - b1_pan) * 0.5).sqrt();
+                        let b1_r = b1_sig * ((1.0 + b1_pan) * 0.5).sqrt();
+
+                        // Band 2: Mid (500..2000 Hz) wide stereo with sweeping L <-> R azimuth & phase spread
+                        let b2_pan = (0.88 * (TAU * 0.62 * t).sin()).clamp(-0.94, 0.94);
+                        let b2_env = 0.52 + 0.48 * (-eighth_t * 5.5).exp();
+                        let b2_sl = ((TAU * 880.0 * t).sin() * 0.32
+                            + (TAU * 1380.0 * t + 0.4).sin() * 0.24)
+                            * b2_env;
+                        let b2_sr = ((TAU * 880.0 * t + 1.05).sin() * 0.32
+                            + (TAU * 1380.0 * t + 1.48).sin() * 0.24)
+                            * b2_env;
+                        let b2_l = b2_sl * ((1.0 - b2_pan) * 0.5).sqrt();
+                        let b2_r = b2_sr * ((1.0 + b2_pan) * 0.5).sqrt();
+
+                        // Band 3: High-Mid (2000..6000 Hz) strongly panned Right with lively arp envelope
+                        let b3_pan = (0.90 + 0.08 * (TAU * 0.51 * t).cos()).clamp(0.76, 0.97);
+                        let arp_env = 0.45 + 0.55 * (-sixteenth_t * 14.0).exp();
+                        let arp_f = match beat_idx % 4 {
+                            0 => 2860.0,
+                            1 => 3580.0,
+                            2 => 3180.0,
+                            _ => 4240.0,
+                        };
+                        let b3_sig = ((TAU * arp_f * t).sin() * 0.28
+                            + (TAU * (arp_f * 1.32).min(nyq * 0.92) * t + 0.9).sin() * 0.20)
+                            * arp_env;
+                        let b3_l = b3_sig * ((1.0 - b3_pan) * 0.5).sqrt();
+                        let b3_r = b3_sig * ((1.0 + b3_pan) * 0.5).sqrt();
+
+                        // Band 4: Treble (>6000 Hz) wide shimmer with ~125-deg phase spread for 360-deg lower quadrants
+                        let b4_env = 0.48 + 0.52 * (-sixteenth_t * 22.0).exp();
+                        let ph_shift = 2.18 + 0.42 * (TAU * 0.77 * t).sin();
+                        let mut b4_l = 0.0;
+                        let mut b4_r = 0.0;
+                        for &(f, w) in &[(8_200.0, 0.16), (11_600.0, 0.14), (15_200.0, 0.11)] {
+                            if f < nyq * 0.95 {
+                                b4_l += (TAU * f * t).sin() * w * b4_env;
+                                b4_r += (TAU * f * t + ph_shift).sin() * w * b4_env;
+                            }
+                        }
+
+                        // Mild dynamic crest modulation so pinpoint clouds expand cleanly into -6 dB .. 0 dB zone
+                        let crest_gate = 0.62 + 0.58 * (-beat_t * 5.2).exp();
+                        let sig_l = (b0_l + b1_l + b2_l + b3_l + b4_l) * 0.58 * crest_gate;
+                        let sig_r = (b0_r + b1_r + b2_r + b3_r + b4_r) * 0.58 * crest_gate;
+                        let (fl, fr) = self.apply_pan_and_amp(sig_l as f32, sig_r as f32, amp);
+                        out.push([fl, fr]);
+                    }
+                }
                 AudioSourceMode::SynthMusic | AudioSourceMode::LiveWasapi => {
                     // 124 BPM multi-band stereo groove + broadband harmonic comb up to 38 kHz (when sr >= 88.2k)
                     const BEAT_PERIOD: f64 = 60.0 / 124.0;
@@ -489,15 +584,9 @@ mod studio {
         #[inline]
         fn apply_pan_and_amp(&self, l: f32, r: f32, amp: f32) -> (f32, f32) {
             let (pl, pr) = match self.pan {
-                PanOverride::Stereo => (l, r),
-                PanOverride::HardLeft => {
-                    let m = 0.5 * (l + r);
-                    (m * 1.25, m * 0.04)
-                }
-                PanOverride::HardRight => {
-                    let m = 0.5 * (l + r);
-                    (m * 0.04, m * 1.25)
-                }
+                PanOverride::Stereo | PanOverride::SoundfieldShowcase => (l, r),
+                PanOverride::HardLeft => (l * 1.08 + r * 0.14, l * 0.16 + r * 0.26),
+                PanOverride::HardRight => (l * 0.26 + r * 0.16, l * 0.14 + r * 1.08),
             };
             ((pl * amp).clamp(-0.98, 0.98), (pr * amp).clamp(-0.98, 0.98))
         }
@@ -569,6 +658,11 @@ mod studio {
             let dt = dt_sec.clamp(0.001, 0.05);
             let inst_fps = (1.0 / dt).clamp(10.0, 240.0);
             self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
+
+            // Keep audio_viz DSP gating synchronized BEFORE sampling snapshots so
+            // AudioInspector and SoundfieldLab populate soundstage points on frame 0.
+            audio_viz::set_active_viz_style_inspector(self.viz.style == VizStyle::AudioInspector);
+            audio_viz::set_active_viz_style_soundfield(self.viz.style == VizStyle::SoundfieldLab);
 
             if self.source.is_synthetic() {
                 let sr = self.sim_sr.hz();
@@ -987,7 +1081,10 @@ mod studio {
 
         fn cycle_active_sub_preset(&mut self) {
             let act = match self.viz.style {
-                VizStyle::AudioInspector => Some(VizHitAction::ToggleSoundstageColorMode),
+                VizStyle::AudioInspector | VizStyle::SoundfieldLab => {
+                    Some(VizHitAction::ToggleSoundstageColorMode)
+                }
+                VizStyle::AudioLink => Some(VizHitAction::CycleAudioLinkDemo),
                 VizStyle::ChernobylRods => Some(VizHitAction::ToggleReactorSubStyle),
                 VizStyle::WmpBarsWaves => Some(VizHitAction::CycleWmpBarsPreset),
                 VizStyle::WmpAlchemy => Some(VizHitAction::CycleWmpAlchemyPreset),
@@ -1091,6 +1188,10 @@ mod studio {
                         }
                     }
                 }
+                VizHitAction::CycleAudioLinkDemo => {
+                    self.viz
+                        .apply_local_action(&VizHitAction::CycleAudioLinkDemo);
+                }
                 other => {
                     self.viz.apply_local_action(&other);
                 }
@@ -1100,12 +1201,28 @@ mod studio {
         fn handle_keydown(&mut self, hwnd: HWND, vk: u16, renderer: &mut D2DRenderer) -> bool {
             if (0x31..=0x39).contains(&vk) {
                 let idx = (vk - 0x31) as usize;
-                self.viz.style = VizStyle::ALL[idx];
+                if let Some(&st) = VizStyle::ALL.get(idx) {
+                    self.viz.style = st;
+                }
                 return true;
             }
             if vk >= VK_NUMPAD1.0 && vk <= VK_NUMPAD9.0 {
                 let idx = (vk - VK_NUMPAD1.0) as usize;
-                self.viz.style = VizStyle::ALL[idx];
+                if let Some(&st) = VizStyle::ALL.get(idx) {
+                    self.viz.style = st;
+                }
+                return true;
+            }
+            if vk == 0x30 || vk == VK_NUMPAD0.0 {
+                if let Some(&st) = VizStyle::ALL.get(9) {
+                    self.viz.style = st;
+                }
+                return true;
+            }
+            if vk == VK_OEM_MINUS.0 || vk == VK_SUBTRACT.0 {
+                if let Some(&st) = VizStyle::ALL.get(10) {
+                    self.viz.style = st;
+                }
                 return true;
             }
             match vk {
@@ -1839,12 +1956,12 @@ mod studio {
         }
     }
 
-    fn select_cloudy_preset(viz: &mut VisualizerState, target: CloudyBackdropPreset) {
-        for _ in 0..CloudyBackdropPreset::ALL.len() {
-            if viz.cloudy_backdrop_preset() == target {
+    fn select_audiolink_demo(viz: &mut VisualizerState, target: AudioLinkDemo) {
+        for _ in 0..AudioLinkDemo::ALL.len() {
+            if viz.audiolink_demo() == target {
                 return;
             }
-            viz.apply_local_action(&VizHitAction::CycleCloudyBackdropPreset);
+            viz.apply_local_action(&VizHitAction::CycleAudioLinkDemo);
         }
     }
 
@@ -2068,53 +2185,142 @@ mod studio {
             app.snap.rms_db
         );
 
-        // Switch to lively 48 kHz SynthMusic @ 100% volume for visual styles 03..14
+        // 03. SoundfieldLab (5-band multicolor mode + rich dynamic L/R 5-band stereo showcase)
+        app.viz.style = VizStyle::SoundfieldLab;
+        app.viz.soundstage_multicolor = true;
         app.source = AudioSourceMode::SynthMusic;
         app.sim_sr = SimSampleRate::Hz48000;
         app.sim_volume = SimVolume::Pct100;
         app.custom_expected_specs = None;
         app.synth.reset();
+        app.synth.pan = PanOverride::SoundfieldShowcase;
+        app.synth_reset_pending = true;
+        app.viz.apply_local_action(&VizHitAction::InspectorReset);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            124,
+            dt,
+            None,
+            &out_dir.join("03_soundfield_lab.png"),
+            false,
+        )?;
+        let (sf_corr, sf_width, sf_bal) = app.viz.soundfield_band_metrics();
+        let (liss_e, liss_px) = app.viz.soundfield_lissajous_stats();
+        let wf_px = app.viz.soundfield_pan_waterfall_non_zero();
+        println!(
+            "SCENE_03_SOUNDFIELD_LAB: semi_lit={} liss_px={} liss_e={:.2} wf_px={} corr=[{:.2},{:.2},{:.2},{:.2},{:.2}] width=[{:.0},{:.0},{:.0},{:.0},{:.0}] bal=[{:.2},{:.2},{:.2},{:.2},{:.2}]",
+            app.viz.soundstage_stats().0,
+            liss_px,
+            liss_e,
+            wf_px,
+            sf_corr[0], sf_corr[1], sf_corr[2], sf_corr[3], sf_corr[4],
+            sf_width[0], sf_width[1], sf_width[2], sf_width[3], sf_width[4],
+            sf_bal[0], sf_bal[1], sf_bal[2], sf_bal[3], sf_bal[4],
+        );
+
+        // Switch to lively 48 kHz SynthMusic @ 100% volume for styles 04..12
+        app.source = AudioSourceMode::SynthMusic;
+        app.sim_sr = SimSampleRate::Hz48000;
+        app.sim_volume = SimVolume::Pct100;
+        app.custom_expected_specs = None;
+        app.synth.reset();
+        app.synth.pan = PanOverride::Stereo;
         app.synth_reset_pending = true;
 
-        // 03. OsuCircle mid-beat (60 frames = 1.00s, right near 124 BPM beat 3 peak @ 0.968s)
+        // 04. OsuCircle (osu!lazer GPU 200x5 additive sunburst + impact shock ring near beat peak)
         app.viz.style = VizStyle::OsuCircle;
+        let mut osu_beats_seen = 0u32;
+        for _ in 0..96 {
+            app.step_audio_and_viz(dt, None);
+            if app.snap.beat_triggered {
+                osu_beats_seen += 1;
+            }
+        }
+        // Advance until a strong beat trigger fires (guaranteed to trigger impact shock ring),
+        // then advance 5 frames (~83 ms) so the crisp white shock ring expands cleanly outside the rim.
+        let mut hit_impact_beat = false;
+        for _ in 0..140 {
+            app.step_audio_and_viz(dt, None);
+            if app.snap.beat_triggered {
+                osu_beats_seen += 1;
+                if osu_beats_seen % 4 == 0 || app.snap.bass_energy > 0.55 {
+                    hit_impact_beat = true;
+                    break;
+                }
+            }
+        }
         step_and_render_capture(
             &mut app,
             &mut renderer,
-            59,
+            5,
             dt,
             None,
-            &out_dir.join("03_osu_circle.png"),
+            &out_dir.join("04_osu_lazer.png"),
             false,
         )?;
+        println!(
+            "SCENE_04_OSU_LAZER: beats_seen={} hit_impact_beat={} bpm={:.1} bass={:.2}",
+            osu_beats_seen, hit_impact_beat, app.snap.estimated_bpm, app.snap.bass_energy
+        );
 
-        // 04. Reactor Core (3D Matrix Core sub-style)
-        app.viz.style = VizStyle::ChernobylRods;
-        app.viz.reactor_sub_style = 0;
+        // 05. AudioLink Demo 1 — PulseTunnel (128 frames populates full 128-frame delay corridor)
+        app.viz.style = VizStyle::AudioLink;
+        select_audiolink_demo(&mut app.viz, AudioLinkDemo::PulseTunnel);
         step_and_render_capture(
             &mut app,
             &mut renderer,
-            45,
+            128,
             dt,
             None,
-            &out_dir.join("04_reactor_core.png"),
+            &out_dir.join("05_audiolink_tunnel.png"),
             false,
         )?;
 
-        // 05. WMP Bars & Waves — OceanMist (72 frames @ 60 Hz = 36 WMP ticks so 16-frame trails bloom)
+        // 06. AudioLink Demo 2 — ChronoTerrain (110 frames)
+        app.viz.style = VizStyle::AudioLink;
+        select_audiolink_demo(&mut app.viz, AudioLinkDemo::ChronoTerrain);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            110,
+            dt,
+            None,
+            &out_dir.join("06_audiolink_terrain.png"),
+            false,
+        )?;
+
+        // 07. AudioLink Demo 3 — ColorChordMatrix + Live _AudioTexture Bus Monitor HUD (110 frames)
+        app.viz.style = VizStyle::AudioLink;
+        select_audiolink_demo(&mut app.viz, AudioLinkDemo::ColorChordMatrix);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            110,
+            dt,
+            None,
+            &out_dir.join("07_audiolink_matrix.png"),
+            false,
+        )?;
+
+        // 08. WMP Bars & Waves — OceanMist at 1:1 stage resolution
+        // Render 1 warmup frame first so WmpBarsWavesEngine::ensure_size locks exact 1:1 dimensions
+        // before accumulating the 72-frame mist trail.
         app.viz.style = VizStyle::WmpBarsWaves;
         select_wmp_bars_preset(&mut app.viz, WmpBarsPreset::OceanMist);
+        app.step_audio_and_viz(dt, None);
+        app.render_frame(&mut renderer, dt, 0.0, false, 0);
         step_and_render_capture(
             &mut app,
             &mut renderer,
             72,
             dt,
             None,
-            &out_dir.join("05_wmp_bars_ocean_mist.png"),
+            &out_dir.join("08_wmp_ocean_mist.png"),
             false,
         )?;
 
-        // 06. WMP Bars & Waves — FireStorm (72 frames @ 60 Hz = 36 WMP ticks so flames rise)
+        // 09. WMP Bars & Waves — FireStorm (72 frames @ 60 Hz = 36 WMP ticks so flames rise)
         app.viz.style = VizStyle::WmpBarsWaves;
         select_wmp_bars_preset(&mut app.viz, WmpBarsPreset::FireStorm);
         step_and_render_capture(
@@ -2123,11 +2329,11 @@ mod studio {
             72,
             dt,
             None,
-            &out_dir.join("06_wmp_bars_fire_storm.png"),
+            &out_dir.join("09_wmp_fire_storm.png"),
             false,
         )?;
 
-        // 07. WMP Bars & Waves — Classic WMP10 (green bars + floating blue peak caps)
+        // 10. WMP Bars & Waves — Classic WMP10 Bars (green bars + floating blue peak caps)
         app.viz.style = VizStyle::WmpBarsWaves;
         select_wmp_bars_preset(&mut app.viz, WmpBarsPreset::BarsWmp10);
         step_and_render_capture(
@@ -2136,99 +2342,37 @@ mod studio {
             56,
             dt,
             None,
-            &out_dir.join("07_wmp_bars_classic.png"),
+            &out_dir.join("10_wmp_classic_bars.png"),
             false,
         )?;
 
-        // 08. WMP Alchemy — SwirlSilk (92 frames @ 60 Hz = 46 WMP ticks for swirling silk feedback)
+        // 11. WMP Bars & Waves — Scope WMP10 (razor-thin anti-aliased CRT waveform)
+        app.viz.style = VizStyle::WmpBarsWaves;
+        select_wmp_bars_preset(&mut app.viz, WmpBarsPreset::ScopeWmp10);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            48,
+            dt,
+            None,
+            &out_dir.join("11_wmp_scope.png"),
+            false,
+        )?;
+
+        // 12. WMP Alchemy — SwirlSilk (72 frames @ 60 Hz = 36 WMP ticks for swirling silk feedback)
         app.viz.style = VizStyle::WmpAlchemy;
         select_wmp_alchemy_preset(&mut app.viz, WmpAlchemyPreset::SwirlSilk);
         step_and_render_capture(
             &mut app,
             &mut renderer,
-            92,
+            72,
             dt,
             None,
-            &out_dir.join("08_wmp_alchemy.png"),
+            &out_dir.join("12_wmp_alchemy.png"),
             false,
         )?;
 
-        // 09. Cloudy Analysis Deck (260 frames = 4.3s so vinyl, spectrogram waterfall, and loudness curve populate richly)
-        app.viz.style = VizStyle::CloudyAnalysis;
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            260,
-            dt,
-            None,
-            &out_dir.join("09_cloudy_analysis.png"),
-            false,
-        )?;
-
-        // 10. Cloudy Backdrop — Silk HLSL
-        app.viz.style = VizStyle::CloudyBackdrop;
-        select_cloudy_preset(&mut app.viz, CloudyBackdropPreset::Silk);
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            40,
-            dt,
-            None,
-            &out_dir.join("10_cloudy_backdrop_silk.png"),
-            false,
-        )?;
-
-        // 11. Cloudy Backdrop — Pool HLSL (beat drops + caustics + leaves)
-        app.viz.style = VizStyle::CloudyBackdrop;
-        select_cloudy_preset(&mut app.viz, CloudyBackdropPreset::Pool);
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            55,
-            dt,
-            None,
-            &out_dir.join("11_cloudy_backdrop_pool.png"),
-            false,
-        )?;
-
-        // 12. Cloudy Backdrop — Latent HLSL (4x4 Bayer pixel band)
-        app.viz.style = VizStyle::CloudyBackdrop;
-        select_cloudy_preset(&mut app.viz, CloudyBackdropPreset::Latent);
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            40,
-            dt,
-            None,
-            &out_dir.join("12_cloudy_backdrop_latent.png"),
-            false,
-        )?;
-
-        // 13. Folia Pendolo (toothed gears + 60-tick dial + starfield)
-        app.viz.style = VizStyle::FoliaPendolo;
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            50,
-            dt,
-            None,
-            &out_dir.join("13_folia_pendolo.png"),
-            false,
-        )?;
-
-        // 14. Folia Lumiere (volumetric light cones + 3D dot cubes + water-mirror ripples)
-        app.viz.style = VizStyle::FoliaLumiere;
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            58,
-            dt,
-            None,
-            &out_dir.join("14_folia_lumiere.png"),
-            false,
-        )?;
-
-        // 15. Soundstage Mid-Play Fade (Left-panned phosphor fading out while fresh Right trace lights up!)
+        // 13. Soundstage Mid-Play Fade (640x384 pinpoint surface: Left fading while fresh Right lights up)
         app.viz.style = VizStyle::AudioInspector;
         app.viz.soundstage_multicolor = false;
         app.source = AudioSourceMode::SynthMusic;
@@ -2245,25 +2389,25 @@ mod studio {
             app.step_audio_and_viz(dt, None);
             app.render_frame(&mut renderer, dt, 0.0, false, 0);
         }
-        // Shift hard pan from Left -> Right for 8 frames (~0.13s): Left phosphor fades continuously while Right lights up!
+        // Shift pan Left -> Right for 5 frames (~0.083s): exp(-7.8 * 0.083) ~= 0.52 left persistence while Right lights up
         app.synth.pan = PanOverride::HardRight;
         step_and_render_capture(
             &mut app,
             &mut renderer,
-            8,
+            5,
             dt,
             None,
-            &out_dir.join("15_soundstage_fade_midplay.png"),
+            &out_dir.join("13_soundstage_fade_midplay.png"),
             true,
         )?;
         let e_midplay = app.viz.soundstage_max_energy();
         println!(
-            "SCENE_15_MIDPLAY_PAN: soundstage_max_energy={:.3} lit_px={}",
+            "SCENE_13_MIDPLAY_PAN: soundstage_max_energy={:.3} lit_px={}",
             e_midplay,
             app.viz.soundstage_stats().0
         );
 
-        // 16. Soundstage Stopped Fade (0.35s = 21 frames after switching to pure digital silence!)
+        // 14. Soundstage Stopped Fade (0.35s = 21 frames after switching to pure digital silence)
         app.source = AudioSourceMode::SynthSilence;
         app.synth.pan = PanOverride::Stereo;
         step_and_render_capture(
@@ -2272,12 +2416,12 @@ mod studio {
             21,
             dt,
             Some(0.0),
-            &out_dir.join("16_soundstage_fade_stopped.png"),
+            &out_dir.join("14_soundstage_fade_stopped.png"),
             true,
         )?;
         let e_stopped = app.viz.soundstage_max_energy();
         println!(
-            "SCENE_16_STOPPED_FADE_350MS: soundstage_max_energy={:.3} (ratio={:.2}x vs midplay) lit_px={}",
+            "SCENE_14_STOPPED_FADE_350MS: soundstage_max_energy={:.3} (ratio={:.2}x vs midplay) lit_px={}",
             e_stopped,
             if e_midplay > 1e-4 {
                 e_stopped / e_midplay
@@ -2285,6 +2429,46 @@ mod studio {
                 0.0
             },
             app.viz.soundstage_stats().0
+        );
+
+        // 15. Narrow 860x640 Responsive 2-Row (6+5) Switcher Bar Proof on SoundfieldLab
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                860,
+                640,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        renderer.resize(860, 640, 1.0);
+        app.viz.style = VizStyle::SoundfieldLab;
+        app.viz.soundstage_multicolor = true;
+        app.source = AudioSourceMode::SynthMusic;
+        app.sim_sr = SimSampleRate::Hz48000;
+        app.sim_volume = SimVolume::Pct100;
+        app.custom_expected_specs = None;
+        app.synth.reset();
+        app.synth.pan = PanOverride::SoundfieldShowcase;
+        app.synth_reset_pending = true;
+        app.viz.apply_local_action(&VizHitAction::InspectorReset);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            118,
+            dt,
+            None,
+            &out_dir.join("15_narrow_switcher_2row.png"),
+            false,
+        )?;
+        println!(
+            "SCENE_15_NARROW_SWITCHER: size={}x{} semi_lit={} wf_px={}",
+            renderer.width_px,
+            renderer.height_px,
+            app.viz.soundstage_stats().0,
+            app.viz.soundfield_pan_waterfall_non_zero()
         );
 
         let d2d_errors = renderer.total_d2d_end_draw_errors();
@@ -2300,7 +2484,7 @@ mod studio {
         if d2d_errors != 0 {
             return Err(format!("non-zero D2D EndDraw errors: {d2d_errors}"));
         }
-        println!("CAPTURE_ALL_OK count=16 d2d_errors={d2d_errors}");
+        println!("CAPTURE_ALL_OK count=15 d2d_errors={d2d_errors}");
         Ok(())
     }
 

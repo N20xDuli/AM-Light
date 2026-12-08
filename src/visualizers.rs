@@ -287,7 +287,7 @@ impl SoundstagePhosphorSurface {
 
     fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
         const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
-        const ENERGY: f32 = 0.36;
+        const ENERGY: f32 = 0.56;
 
         let w = self.w;
         let h = self.h;
@@ -364,9 +364,9 @@ impl SoundstagePhosphorSurface {
                 out[3] = 0;
                 continue;
             }
-            let a = (1.0 - (-lum * 1.15).exp()).clamp(0.0, 0.94);
+            let a = (1.0 - (-lum * 1.40).exp()).clamp(0.0, 0.96);
             let inv = 1.0 / lum;
-            let core_lift = (1.0 - (-lum * 0.28).exp()).clamp(0.0, 0.28);
+            let core_lift = (1.0 - (-lum * 0.26).exp()).clamp(0.0, 0.26);
             let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
             let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
             let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
@@ -483,7 +483,7 @@ impl LissajousPhosphorSurface {
 
     fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
         const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
-        const ENERGY: f32 = 0.36;
+        const ENERGY: f32 = 0.56;
 
         let w = self.w;
         let h = self.h;
@@ -558,9 +558,9 @@ impl LissajousPhosphorSurface {
                 out[3] = 0;
                 continue;
             }
-            let a = (1.0 - (-lum * 1.15).exp()).clamp(0.0, 0.94);
+            let a = (1.0 - (-lum * 1.40).exp()).clamp(0.0, 0.96);
             let inv = 1.0 / lum;
-            let core_lift = (1.0 - (-lum * 0.28).exp()).clamp(0.0, 0.28);
+            let core_lift = (1.0 - (-lum * 0.26).exp()).clamp(0.0, 0.26);
             let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
             let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
             let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
@@ -2207,8 +2207,9 @@ impl VisualizerState {
                     };
 
                 if need_semi || need_liss || need_wf || need_metrics {
+                    let from_band_pts = !snap.soundstage_band_pts.is_empty();
                     let fallback_bands;
-                    let band_pts: &[[f32; 3]] = if !snap.soundstage_band_pts.is_empty() {
+                    let band_pts: &[[f32; 3]] = if from_band_pts {
                         &snap.soundstage_band_pts
                     } else if !snap.soundstage_lr.is_empty() {
                         fallback_bands = crate::audio_viz::split_stereo_5band_soundstage(
@@ -2219,8 +2220,13 @@ impl VisualizerState {
                     } else {
                         &[]
                     };
-                    let splat_gain = if snap.audio_seq > 0 {
-                        1.28
+                    let semi_gain = if snap.audio_seq > 0 {
+                        if from_band_pts { 3.1 } else { 2.4 }
+                    } else {
+                        self.soundstage_gain
+                    };
+                    let liss_gain = if snap.audio_seq > 0 {
+                        if from_band_pts { 2.9 } else { 2.2 }
                     } else {
                         self.soundstage_gain
                     };
@@ -2232,7 +2238,7 @@ impl VisualizerState {
                         if !band_pts.is_empty() {
                             self.soundstage_surface.splat_points(
                                 band_pts,
-                                splat_gain,
+                                semi_gain,
                                 self.soundstage_multicolor,
                             );
                             injected = true;
@@ -2245,7 +2251,7 @@ impl VisualizerState {
                         if !band_pts.is_empty() {
                             self.soundfield_lab.lissajous.splat_points(
                                 band_pts,
-                                splat_gain,
+                                liss_gain,
                                 self.soundstage_multicolor,
                             );
                             liss_injected = true;
@@ -2258,7 +2264,7 @@ impl VisualizerState {
                         if !band_pts.is_empty() {
                             self.soundfield_lab.pan_wf.push_points(
                                 band_pts,
-                                splat_gain,
+                                semi_gain,
                                 self.soundstage_multicolor,
                             );
                         }
@@ -4822,8 +4828,10 @@ impl VisualizerState {
             (panel.h - 94.0).max(80.0),
         );
         let cx = stage_rect.center_x();
-        let rad = (stage_rect.w * 0.455).min(stage_rect.h - 24.0).max(40.0);
-        let cy = (stage_rect.bottom() - 10.0).max(stage_rect.y + rad + 16.0);
+        let rad = (stage_rect.w * 0.465).min(stage_rect.h - 40.0).max(40.0);
+        let cy_min = stage_rect.y + rad + 22.0;
+        let cy_max = (stage_rect.bottom() - 14.0).max(cy_min);
+        let cy = (stage_rect.center_y() + rad * 0.46).clamp(cy_min, cy_max);
 
         let arc_key = (cx.to_bits(), cy.to_bits(), rad.to_bits());
         if self.soundstage_arcs_cache.0 != arc_key.0
@@ -5211,8 +5219,10 @@ impl VisualizerState {
             (panel.h - 38.0).max(40.0),
         );
         let cx = inner.center_x();
-        let rad = (inner.w * 0.45).min(inner.h - 20.0).max(26.0);
-        let cy = (inner.bottom() - 6.0).max(inner.y + rad + 14.0);
+        let rad = (inner.w * 0.455).min(inner.h - 26.0).max(28.0);
+        let cy_min = inner.y + rad + 16.0;
+        let cy_max = (inner.bottom() - 8.0).max(cy_min);
+        let cy = (inner.center_y() + rad * 0.44).clamp(cy_min, cy_max);
 
         // Polar compass reference arcs (upper semicircle 0..PI) + radial azimuth spokes
         for (frac, a) in [(1.0f32, 0.14f32), (0.66, 0.09), (0.33, 0.06)] {
@@ -5290,7 +5300,8 @@ impl VisualizerState {
                 (((k as f32) / 31.0) * 2.0 - 1.0) * 0.55
             };
             let theta = -PI * 0.5 + pan.clamp(-1.0, 1.0) * max_azim;
-            let len = rad * (0.14 + 0.84 * mag);
+            let shaped_mag = (mag * 1.18).clamp(0.0, 1.0).powf(0.75);
+            let len = rad * (0.16 + 0.80 * shaped_mag);
             let half_w = (4.8 - (band as f32) * 0.55).to_radians();
             let col = SOUNDSTAGE_BAND_COLORS[band];
 
@@ -5473,9 +5484,14 @@ impl VisualizerState {
         let wid_x = corr_num_x + num_corr_w + col_gap;
         let wid_num_x = wid_x + wid_bar_w + 4.0;
 
+        let corr_hdr = if corr_bar_w < 54.0 {
+            "相位"
+        } else {
+            "-1 0 +1"
+        };
         r.draw_mono_text(
-            "-1   0   +1",
-            RectF::new(corr_x, inner.y, corr_bar_w, 12.0),
+            corr_hdr,
+            RectF::new(corr_x - 8.0, inner.y, corr_bar_w + 16.0, 12.0),
             8.4,
             500,
             Theme::TEXT_MUTED,
