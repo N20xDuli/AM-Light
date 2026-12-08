@@ -2,7 +2,6 @@ use super::*;
 
 impl AppUi {
     pub(in crate::app_ui) fn draw_settings_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
-        let start_y = y;
         let cw = w.min(700.0);
         let cx = x0 + ((w - cw) * 0.5).max(0.0);
         let view_h = r.logical_height();
@@ -12,24 +11,47 @@ impl AppUi {
         self.token_box_rect = RectF::default();
         self.nas_editor.field_rects = [RectF::default(); 3];
 
-        // Centered iPadOS Settings Title
-        if y + 36.0 >= -40.0 && y <= view_h + 40.0 {
-            r.draw_text(
-                "设置",
-                RectF::new(cx, y, cw, 34.0),
-                22.0,
-                700,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Center,
-                true,
-                false,
+        let settle_dy = self.settings_nav.content_settle_spring.value;
+        if self.settings_nav.mode == settings_nav::SettingsDockMode::Overview {
+            // Centered iPadOS Settings Title + Stage 1 Bento Overview Grid (Content layer)
+            let title_alpha = (1.0 - self.settings_nav.dock_alpha_spring.value.clamp(0.0, 1.0))
+                .clamp(0.0, 1.0);
+            if title_alpha > 0.01 && y + 36.0 >= -40.0 && y <= view_h + 40.0 {
+                r.draw_text(
+                    "设置",
+                    RectF::new(cx, y, cw, 34.0),
+                    22.0,
+                    700,
+                    Theme::TEXT_PRIMARY.with_alpha(Theme::TEXT_PRIMARY.a * title_alpha),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+            y += settings_nav::DOCKED_CONTENT_TOP_SPACER;
+            let (hero_rects, hero_h) = settings_nav::SettingsNavState::compute_hero_layout(cx, y, cw);
+            self.settings_nav.sync_hero_layout(hero_rects, hero_h);
+            if self.settings_nav.flight.is_none() {
+                self.draw_settings_bento_hero(r, &hero_rects, view_h);
+            }
+            y += hero_h + settings_nav::HERO_BOTTOM_GAP + settle_dy;
+        } else {
+            // Keep resting Overview hero geometry fresh across window resizes for reverse bloom.
+            let (rest_hero_rects, hero_h) = settings_nav::SettingsNavState::compute_hero_layout(
+                cx,
+                settings_nav::SETTINGS_CONTENT_START_Y + settings_nav::DOCKED_CONTENT_TOP_SPACER,
+                cw,
             );
+            self.settings_nav.sync_hero_layout(rest_hero_rects, hero_h);
+            y += settings_nav::DOCKED_CONTENT_TOP_SPACER + settle_dy;
         }
-        y += 46.0;
+        let sec1_base_y = y;
 
         // --------------------------------------------------------------------
         // Section 1: 播放后端与音乐源 (2-row crisp iPadOS grid) + 界面语言
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::Sources, y - sec1_base_y);
         {
             let card_h = 144.0f32;
             let foot_h = if matches!(active_be, PlaybackBackend::AppleMusicWeb | PlaybackBackend::Spotify) {
@@ -627,7 +649,7 @@ impl AppUi {
                 y += sec_h;
             }
             PlaybackBackend::Local => {
-                y = self.draw_local_nas_and_lyrics_settings_section(r, cx, y, start_y, cw, view_h);
+                y = self.draw_local_nas_and_lyrics_settings_section(r, cx, y, sec1_base_y, cw, view_h);
             }
             PlaybackBackend::Bilibili => {
                 let has_qr = self.bili_qr.is_some();
@@ -1320,7 +1342,7 @@ impl AppUi {
 
                 let tbox = RectF::new(cx + 18.0, cy + 150.0, cw - 36.0, 36.0);
                 self.token_box_rect = tbox;
-                let tbox_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                let tbox_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                     && tbox.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.fill_rounded_rect(
                     tbox,
@@ -1488,7 +1510,9 @@ impl AppUi {
         {
             if self.settings_scroll_to_compat_diag {
                 self.settings_scroll_to_compat_diag = false;
-                let compat_rel_y = (y - start_y - 16.0).max(0.0);
+                self.settings_nav
+                    .dock_instant(settings_nav::SettingsSectionId::Sources);
+                let compat_rel_y = (y - sec1_base_y - 10.0).max(0.0);
                 self.scroll_target_y = compat_rel_y;
             }
             let compat_opt = self.amp_compat.clone();
@@ -1903,12 +1927,14 @@ impl AppUi {
         }
 
         if active_be != PlaybackBackend::Local {
-            y = self.draw_local_nas_and_lyrics_settings_section(r, cx, y, start_y, cw, view_h);
+            y = self.draw_local_nas_and_lyrics_settings_section(r, cx, y, sec1_base_y, cw, view_h);
         }
 
         // --------------------------------------------------------------------
         // Section 3: 音频 (Authentic iPadOS Settings -> Music Audio Group)
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::Audio, y - sec1_base_y);
         {
             let card_h = 52.0 + 48.0 + 54.0 + 48.0 + 48.0 + 48.0;
             let foot_h = 32.0f32;
@@ -2099,6 +2125,8 @@ impl AppUi {
         // --------------------------------------------------------------------
         // Section 4: 外观与显示 (Liquid Glass, Style & Optics, Transparency, Motion, Custom Background, Corner Radius, Close Action)
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::Appearance, y - sec1_base_y);
         {
             let show_glass_tuning =
                 self.settings.liquid_glass_enabled && !self.settings.reduce_transparency;
@@ -2350,7 +2378,7 @@ impl AppUi {
                         for (rgb, _name) in CUSTOM_BG_SWATCHES {
                             let sr = RectF::new(sx, sw_y, sw_sz, sw_sz);
                             let selected = self.settings.custom_bg_color == rgb;
-                            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                            let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                                 && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
                             let col = Color::rgb(rgb[0], rgb[1], rgb[2]);
                             if selected {
@@ -2765,6 +2793,8 @@ impl AppUi {
         // --------------------------------------------------------------------
         // Section 5: 性能与缓存 (SWR Page Cache, Memory Release, Collapsible 性能策略, Refresh, Clear)
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::Performance, y - sec1_base_y);
         {
             let perf_expanded_h = if self.perf_policy_expanded {
                 72.0 + 318.0 + 274.0 + 44.0
@@ -3342,6 +3372,8 @@ impl AppUi {
         // --------------------------------------------------------------------
         // Section 6: 歌词显示与动效
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::Lyrics, y - sec1_base_y);
         {
             let card_h = 82.0 + lyr_extra + 48.0 * 13.0 + 52.0 * 4.0 + 56.0 + 78.0 + 48.0 + 54.0;
             let foot_h = 44.0f32;
@@ -3952,6 +3984,8 @@ impl AppUi {
         // --------------------------------------------------------------------
         // Section 7: 可视化与动态封面
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::Visualizer, y - sec1_base_y);
         {
             let card_h = 82.0 + viz_extra + 48.0 * 2.0 + 98.0;
             let foot_h = 32.0f32;
@@ -4323,6 +4357,8 @@ impl AppUi {
         // --------------------------------------------------------------------
         // Section 9: 关于与更新
         // --------------------------------------------------------------------
+        self.settings_nav
+            .record_section_offset(settings_nav::SettingsSectionId::About, y - sec1_base_y);
         {
             let has_dl = self.latest_release_info.is_some() || self.update_latest_url.is_some();
             let row_count = 6 + usize::from(has_dl);
@@ -4470,7 +4506,15 @@ impl AppUi {
             y += sec_h;
         }
 
-        y
+        self.settings_nav.finish_section_offsets();
+        self.settings_nav.resolve_pending_jump(
+            &mut self.scroll_y,
+            &mut self.scroll_target_y,
+            &mut self.scroll_vel_y,
+            self.settings.reduce_motion,
+        );
+
+        y - settle_dy
     }
 
     /// Collapsible Apple-HIG 4-step walkthrough card for the Apple Music Native backend.
@@ -4509,7 +4553,7 @@ impl AppUi {
 
             // Header row (click anywhere on header to expand / collapse)
             let hdr_rect = RectF::new(cx, y, cw, HEADER_H);
-            let hdr_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            let hdr_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                 && hdr_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
             if hdr_hov {
                 r.fill_rounded_rect(
@@ -4791,6 +4835,431 @@ impl AppUi {
         }
 
         y + sec_h
+    }
+
+    fn settings_section_summary(&self, sec: settings_nav::SettingsSectionId) -> String {
+        use settings_nav::SettingsSectionId;
+        match sec {
+            SettingsSectionId::Sources => self.settings.playback_backend.short_label().to_string(),
+            SettingsSectionId::Audio => {
+                if self.settings.follow_system_default_output {
+                    "系统默认".to_string()
+                } else {
+                    let pref_id = self.settings.preferred_output_device_id.trim();
+                    let found = if !pref_id.is_empty() {
+                        self.devices.iter().find(|d| d.id == pref_id)
+                    } else {
+                        None
+                    };
+                    if let Some(dev) = found {
+                        let name = dev.name.trim();
+                        if name.chars().count() > 18 {
+                            let short: String = name.chars().take(17).collect();
+                            format!("{short}…")
+                        } else if !name.is_empty() {
+                            name.to_string()
+                        } else {
+                            "自定义设备".to_string()
+                        }
+                    } else {
+                        "自定义设备".to_string()
+                    }
+                }
+            }
+            SettingsSectionId::Appearance => {
+                if self.glass_off() {
+                    "标准材质".to_string()
+                } else {
+                    "液态玻璃".to_string()
+                }
+            }
+            SettingsSectionId::Performance => match self.settings.visual_render_tier {
+                VisualRenderTier::Lossless => "渲染：高".to_string(),
+                VisualRenderTier::Balanced => "渲染：中".to_string(),
+                VisualRenderTier::Eco => "渲染：低".to_string(),
+            },
+            SettingsSectionId::Lyrics => {
+                if self.settings.lyrics_auto_emphasis {
+                    "自动强调".to_string()
+                } else {
+                    "逐字同步".to_string()
+                }
+            }
+            SettingsSectionId::Visualizer => {
+                if self.settings.motion_artwork_enabled {
+                    "动态封面".to_string()
+                } else {
+                    "静态封面".to_string()
+                }
+            }
+            SettingsSectionId::About => format!("v{APP_VERSION}"),
+        }
+    }
+
+    fn draw_settings_bento_hero(
+        &mut self,
+        r: &mut D2DRenderer,
+        rects: &[RectF; settings_nav::SettingsSectionId::COUNT],
+        view_h: f32,
+    ) {
+        let guard_y = self.settings_top_guard_y();
+        for (i, &sec) in settings_nav::SettingsSectionId::ALL.iter().enumerate() {
+            let card = rects[i];
+            if card.bottom() < -40.0 || card.y > view_h + 40.0 {
+                continue;
+            }
+            let hov = self.mouse_pos.1 >= guard_y && card.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let pressed = hov && self.mouse_down;
+            let fill = if pressed {
+                Color::rgba(44, 44, 52, 0.96)
+            } else if hov {
+                Color::rgba(36, 36, 42, 0.94)
+            } else {
+                Color::rgba(26, 26, 30, 0.90)
+            };
+            let rim = Color::rgba(255, 255, 255, if hov { 0.15 } else { 0.09 });
+            r.fill_rounded_rect(card, settings_nav::HERO_CARD_RADIUS, fill);
+            r.stroke_rounded_rect(card, settings_nav::HERO_CARD_RADIUS, rim, 1.0);
+
+            let chip_sz = 28.0f32;
+            let chip = RectF::new(
+                card.x + 12.0,
+                card.center_y() - chip_sz * 0.5,
+                chip_sz,
+                chip_sz,
+            );
+            r.fill_rounded_rect(
+                chip,
+                8.0,
+                Color::rgba(255, 255, 255, if hov { 0.10 } else { 0.07 }),
+            );
+            let icon_sz = 14.0f32;
+            r.draw_icon(
+                sec.icon(),
+                RectF::new(
+                    chip.center_x() - icon_sz * 0.5,
+                    chip.center_y() - icon_sz * 0.5,
+                    icon_sz,
+                    icon_sz,
+                ),
+                Color::rgba(255, 255, 255, if hov { 1.0 } else { 0.84 }),
+            );
+
+            let tx = chip.right() + 10.0;
+            let tw = (card.right() - 10.0 - tx).max(20.0);
+            r.draw_text(
+                sec.short_title(),
+                RectF::new(tx, card.center_y() - 18.0, tw, 19.0),
+                13.5,
+                600,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let sub = self.settings_section_summary(sec);
+            r.draw_text(
+                &sub,
+                RectF::new(tx, card.center_y() + 1.0, tw, 16.0),
+                11.2,
+                400,
+                Color::rgba(255, 255, 255, 0.62),
+                TextAlign::Left,
+                true,
+                false,
+            );
+
+            self.hit_regions.push(HitRegion {
+                rect: card,
+                action: UiAction::SettingsJumpSection(sec),
+            });
+        }
+    }
+
+    pub(in crate::app_ui) fn draw_settings_dock_overlay(
+        &mut self,
+        r: &mut D2DRenderer,
+        content_area: RectF,
+    ) {
+        self.settings_nav.sync_dock_layout(content_area);
+        let bar_rect = self.settings_nav.dock_bar_rect;
+        let overview_btn = self.settings_nav.overview_btn_rect;
+        let pill_rects = self.settings_nav.dock_pill_rects;
+        let compact_pills = self.settings_nav.compact_pills;
+        let dock_alpha = self.settings_nav.dock_alpha_spring.value.clamp(0.0, 1.0);
+        let interactive = self.settings_nav.mode == settings_nav::SettingsDockMode::Docked;
+
+        if dock_alpha > 0.01 {
+            r.draw_liquid_glass_ex(
+                bar_rect,
+                settings_nav::DOCK_BAR_RADIUS,
+                16.0,
+                Color::rgba(20, 20, 25, 0.50),
+                Theme::GLASS_RIM_LIGHT,
+                dock_alpha,
+                0.85,
+                0.0,
+                self.glass_off(),
+            );
+
+            // Overview bloom button `[⊞]`
+            let ov_hov = interactive && overview_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let ov_pressed = ov_hov && self.mouse_down;
+            if ov_hov {
+                r.fill_rounded_rect(
+                    overview_btn,
+                    settings_nav::DOCK_PILL_RADIUS,
+                    Color::rgba(
+                        255,
+                        255,
+                        255,
+                        (if ov_pressed { 0.16 } else { 0.11 }) * dock_alpha,
+                    ),
+                );
+            }
+            let grid_sz = 13.5f32;
+            r.draw_icon(
+                SfIcon::Grid,
+                RectF::new(
+                    overview_btn.center_x() - grid_sz * 0.5,
+                    overview_btn.center_y() - grid_sz * 0.5,
+                    grid_sz,
+                    grid_sz,
+                ),
+                Color::rgba(255, 255, 255, (if ov_hov { 1.0 } else { 0.78 }) * dock_alpha),
+            );
+            if interactive {
+                self.hit_regions.push(HitRegion {
+                    rect: overview_btn,
+                    action: UiAction::SettingsExpandOverview,
+                });
+            }
+
+            // Hairline vertical divider between Overview button and section pills
+            let div_x = overview_btn.right() + 5.5;
+            r.draw_line(
+                div_x,
+                bar_rect.y + 9.0,
+                div_x,
+                bar_rect.bottom() - 9.0,
+                Color::rgba(255, 255, 255, 0.14 * dock_alpha),
+                1.0,
+            );
+
+            // Draw settled static pills only when morph flight is inactive (prevents double rendering)
+            if self.settings_nav.flight.is_none() {
+                for (i, &sec) in settings_nav::SettingsSectionId::ALL.iter().enumerate() {
+                    let pr = pill_rects[i];
+                    let active = self.settings_nav.active_section == sec;
+                    let hov = interactive && pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    if active {
+                        r.fill_rounded_rect(
+                            pr,
+                            settings_nav::DOCK_PILL_RADIUS,
+                            Color::rgba(255, 255, 255, 0.14 * dock_alpha),
+                        );
+                        r.stroke_rounded_rect(
+                            pr,
+                            settings_nav::DOCK_PILL_RADIUS,
+                            Color::rgba(255, 255, 255, 0.12 * dock_alpha),
+                            1.0,
+                        );
+                    } else if hov {
+                        r.fill_rounded_rect(
+                            pr,
+                            settings_nav::DOCK_PILL_RADIUS,
+                            Color::rgba(255, 255, 255, 0.07 * dock_alpha),
+                        );
+                    }
+                    let fg = if active || hov {
+                        Color::rgba(255, 255, 255, dock_alpha)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.72 * dock_alpha)
+                    };
+                    let weight = if active { 600 } else { 500 };
+                    let font_sz = if compact_pills { 11.4 } else { 12.0 };
+                    let icon_sz = 12.0f32;
+                    let gap = 5.0f32;
+                    let translated = i18n::translate_ui_text(sec.short_title());
+                    let text_w = r.measure_single_line_text_width(&translated, font_sz, weight);
+                    let show_icon = (!compact_pills || active) && (text_w + icon_sz + gap + 12.0 <= pr.w);
+                    if show_icon {
+                        let cluster_w = (icon_sz + gap + text_w).min((pr.w - 8.0).max(16.0));
+                        let sx = pr.center_x() - cluster_w * 0.5;
+                        r.draw_icon(
+                            sec.icon(),
+                            RectF::new(sx, pr.center_y() - icon_sz * 0.5, icon_sz, icon_sz),
+                            fg,
+                        );
+                        let tx = sx + icon_sz + gap;
+                        let tw = (pr.right() - 4.0 - tx).max(12.0);
+                        r.draw_text(
+                            sec.short_title(),
+                            RectF::new(tx, pr.y, tw, pr.h),
+                            font_sz,
+                            weight,
+                            fg,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                    } else {
+                        r.draw_text(
+                            sec.short_title(),
+                            pr.inset(3.0, 0.0),
+                            font_sz,
+                            weight,
+                            fg,
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                    }
+                    if interactive {
+                        self.hit_regions.push(HitRegion {
+                            rect: pr,
+                            action: UiAction::SettingsJumpSection(sec),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Flying morph surfaces bridging Stage 1 Bento cards <-> Stage 2 Docked pills
+        if let Some(to_mode) = self.settings_nav.flight.as_ref().map(|f| f.to_mode) {
+            let (target_rects, target_rad) = match to_mode {
+                settings_nav::SettingsDockMode::Docked => (pill_rects, settings_nav::DOCK_PILL_RADIUS),
+                settings_nav::SettingsDockMode::Overview => {
+                    (self.settings_nav.hero_rects, settings_nav::HERO_CARD_RADIUS)
+                }
+            };
+            let samples = self.settings_nav.sample_flight_rects(&target_rects, target_rad);
+            let to_docked = to_mode == settings_nav::SettingsDockMode::Docked;
+            for (i, &sec) in settings_nav::SettingsSectionId::ALL.iter().enumerate() {
+                let (rect, rad, t) = samples[i];
+                let pill_t = if to_docked { t } else { 1.0 - t };
+                let active = self.settings_nav.active_section == sec;
+                let card_fill = Color::rgba(26, 26, 30, 0.92);
+                let fill = if active {
+                    // Keep dark obsidian body during flight before settling into the crisp raised active pill
+                    let mid = Color::rgba(46, 46, 52, 0.72);
+                    let end = Color::rgba(255, 255, 255, 0.14);
+                    if pill_t < 0.65 {
+                        card_fill.lerp(mid, pill_t / 0.65)
+                    } else {
+                        mid.lerp(end, (pill_t - 0.65) / 0.35)
+                    }
+                } else {
+                    // Preserve dark obsidian RGB while fading alpha cleanly (zero milky gray wash mid-air)
+                    Color::rgba(26, 26, 30, 0.92 * (1.0 - pill_t).powf(1.25))
+                };
+                let card_rim = Color::rgba(255, 255, 255, 0.09);
+                let pill_rim = if active {
+                    Color::rgba(255, 255, 255, 0.12)
+                } else {
+                    Color::rgba(255, 255, 255, 0.0)
+                };
+                let rim = card_rim.lerp(pill_rim, pill_t);
+                r.fill_rounded_rect(rect, rad, fill);
+                if rim.a > 0.005 {
+                    r.stroke_rounded_rect(rect, rad, rim, 1.0);
+                }
+
+                let card_detail_a = (1.0 - pill_t * 2.6).clamp(0.0, 1.0);
+                let font_sz = 13.5 + (12.0 - 13.5) * pill_t;
+                let weight = if active || pill_t < 0.5 { 600 } else { 500 };
+                let fg_a = if active { 1.0 } else { 0.96 - 0.24 * pill_t };
+                let fg = Color::rgba(255, 255, 255, fg_a);
+
+                if card_detail_a > 0.02 && rect.w >= 72.0 {
+                    let chip_sz = 28.0f32;
+                    let chip = RectF::new(
+                        rect.x + 12.0,
+                        rect.center_y() - chip_sz * 0.5,
+                        chip_sz,
+                        chip_sz,
+                    );
+                    r.fill_rounded_rect(
+                        chip,
+                        8.0,
+                        Color::rgba(255, 255, 255, 0.07 * card_detail_a),
+                    );
+                }
+
+                let icon_sz = 14.0 + (12.0 - 14.0) * pill_t;
+                let translated = i18n::translate_ui_text(sec.short_title());
+                let text_w = r.measure_single_line_text_width(&translated, font_sz, weight);
+                let show_pill_icon = (!compact_pills || active) && (text_w + icon_sz + 16.0 <= rect.w);
+                let icon_alpha = if show_pill_icon {
+                    0.84 + (if active { 0.16 } else { -0.12 }) * pill_t
+                } else {
+                    0.84 * card_detail_a
+                };
+
+                let card_tx = rect.x + 50.0;
+                let card_ty = rect.center_y() - 18.0;
+                let cluster_w = (icon_sz + 5.0 + text_w).min((rect.w - 8.0).max(16.0));
+                let pill_icon_cx = rect.center_x() - cluster_w * 0.5 + icon_sz * 0.5;
+                let pill_tx = if show_pill_icon {
+                    pill_icon_cx + icon_sz * 0.5 + 5.0
+                } else {
+                    (rect.center_x() - text_w * 0.5).max(rect.x + 3.0)
+                };
+                let pill_ty = rect.center_y() - 9.5;
+                let tx = card_tx + (pill_tx - card_tx) * pill_t;
+                let ty = card_ty + (pill_ty - card_ty) * pill_t;
+
+                let card_icon_cx = rect.x + 26.0;
+                let icon_cx = (card_icon_cx + (pill_icon_cx - card_icon_cx) * pill_t)
+                    .min(tx - icon_sz * 0.5 - 4.0);
+                if icon_alpha > 0.02 {
+                    r.draw_icon(
+                        sec.icon(),
+                        RectF::new(
+                            icon_cx - icon_sz * 0.5,
+                            rect.center_y() - icon_sz * 0.5,
+                            icon_sz,
+                            icon_sz,
+                        ),
+                        Color::rgba(255, 255, 255, icon_alpha.clamp(0.0, 1.0)),
+                    );
+                }
+
+                let tw = (rect.right() - 4.0 - tx).max(16.0);
+                r.draw_text(
+                    sec.short_title(),
+                    RectF::new(tx, ty, tw, 19.0),
+                    font_sz,
+                    weight,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+
+                if card_detail_a > 0.02 && rect.h >= 40.0 {
+                    let sub = self.settings_section_summary(sec);
+                    let sub_tw = (rect.right() - 10.0 - tx).max(16.0);
+                    r.draw_text(
+                        &sub,
+                        RectF::new(tx, rect.center_y() + 1.0, sub_tw, 16.0),
+                        11.2,
+                        400,
+                        Color::rgba(255, 255, 255, 0.62 * card_detail_a),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
+
+                if interactive {
+                    self.hit_regions.push(HitRegion {
+                        rect: pill_rects[i],
+                        action: UiAction::SettingsJumpSection(sec),
+                    });
+                }
+            }
+        }
     }
 }
 

@@ -4298,3 +4298,164 @@ fn context_menu_close_uses_live_absolute_anchor_when_trigger_moves() {
     assert_eq!(s100, win_rect);
     assert!(r100 <= 0.01);
 }
+
+#[test]
+fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
+    use settings_nav::{SettingsDockMode, SettingsSectionId};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightSettingsPlanETest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_TEST_SETTINGS_PLAN_E_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = false;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    ui.route = PageRoute::Settings;
+    ui.route_trans = 1.0;
+
+    // 1. Stage 1 Overview (1280x820)
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Overview);
+    assert!(!ui.settings_nav.is_dock_bar_visible());
+    assert!(ui.settings_nav.section_offsets_valid);
+    for i in 1..SettingsSectionId::COUNT {
+        assert!(
+            ui.settings_nav.section_offsets_y[i] > ui.settings_nav.section_offsets_y[i - 1],
+            "section offset {i} ({}) must exceed previous ({})",
+            ui.settings_nav.section_offsets_y[i],
+            ui.settings_nav.section_offsets_y[i - 1]
+        );
+    }
+    let bento_hits = ui
+        .hit_regions
+        .iter()
+        .filter(|hr| matches!(hr.action, UiAction::SettingsJumpSection(_)))
+        .count();
+    assert_eq!(bento_hits, SettingsSectionId::COUNT);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("01_overview_1280x820.png"))
+            .expect("save 01_overview_1280x820.png");
+    }
+
+    // 2. Mid-flight Morph (Overview -> Docked via clicking Lyrics Bento card)
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Lyrics));
+    for _ in 0..5 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Docked);
+    assert_eq!(ui.settings_nav.active_section, SettingsSectionId::Lyrics);
+    assert!(ui.settings_nav.flight.is_some());
+    assert!(ui.settings_nav.is_animating());
+    assert!(ui.settings_nav.is_dock_bar_visible());
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("02_midflight_1280x820.png"))
+            .expect("save 02_midflight_1280x820.png");
+    }
+
+    // 3. Stage 2 Docked Settled (1280x820)
+    for _ in 0..90 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Docked);
+    assert_eq!(ui.settings_nav.active_section, SettingsSectionId::Lyrics);
+    assert!(ui.settings_nav.flight.is_none());
+    assert!(!ui.settings_nav.is_animating());
+    assert!(ui.settings_nav.is_dock_bar_visible());
+    let has_overview_btn = ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::SettingsExpandOverview));
+    assert!(has_overview_btn, "docked bar must expose overview bloom button");
+    let dock_pill_hits = ui
+        .hit_regions
+        .iter()
+        .filter(|hr| matches!(hr.action, UiAction::SettingsJumpSection(_)))
+        .count();
+    assert_eq!(dock_pill_hits, SettingsSectionId::COUNT);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("03_docked_1280x820.png"))
+            .expect("save 03_docked_1280x820.png");
+    }
+
+    // 4. Compact Docked (960x760)
+    renderer.resize(960, 760, 1.0);
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
+    for _ in 0..60 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Docked);
+    assert_eq!(ui.settings_nav.active_section, SettingsSectionId::Appearance);
+    assert!(
+        ui.settings_nav.dock_pill_rects[SettingsSectionId::COUNT - 1].right()
+            <= ui.settings_nav.dock_bar_rect.right() - 4.5
+    );
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("04_compact_docked_960x760.png"))
+            .expect("save 04_compact_docked_960x760.png");
+    }
+
+    // 5. Reverse Bloom back to Overview (1280x820)
+    renderer.resize(1280, 820, 1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    ui.execute_action(UiAction::SettingsExpandOverview);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Overview);
+    assert!(ui.settings_nav.flight.is_some());
+    for _ in 0..90 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(ui.settings_nav.flight.is_none());
+    assert!(!ui.settings_nav.is_dock_bar_visible());
+    assert!(ui.scroll_y.abs() < 0.01);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

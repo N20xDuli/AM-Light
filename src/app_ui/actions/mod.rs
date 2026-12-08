@@ -3632,6 +3632,26 @@ impl AppUi {
             UiAction::DismissBanner => {
                 self.banner_text = None;
             }
+            UiAction::SettingsJumpSection(section) => {
+                self.settings_nav.jump_to_section(
+                    section,
+                    &mut self.scroll_y,
+                    &mut self.scroll_target_y,
+                    &mut self.scroll_vel_y,
+                    self.settings.reduce_motion,
+                );
+                self.backdrop_fp.valid = false;
+            }
+            UiAction::SettingsExpandOverview => {
+                if self.settings_nav.expand_overview(
+                    &mut self.scroll_y,
+                    &mut self.scroll_target_y,
+                    &mut self.scroll_vel_y,
+                    self.settings.reduce_motion,
+                ) {
+                    self.backdrop_fp.valid = false;
+                }
+            }
         }
     }
 }

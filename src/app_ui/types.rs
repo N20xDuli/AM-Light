@@ -944,6 +944,8 @@ pub enum UiAction {
     RevealDownload(String),
     DeleteDownload(String),
     // Settings actions
+    SettingsJumpSection(settings_nav::SettingsSectionId),
+    SettingsExpandOverview,
     SetAppLanguage(AppLanguage),
     SetPlaybackBackend(PlaybackBackend),
     StartWebAmLogin,

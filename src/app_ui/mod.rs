@@ -563,6 +563,7 @@ pub struct AppUi {
     pub recent_playback_mismatches: Vec<PlaybackMismatchEvent>,
     pub settings_scroll_to_compat_diag: bool,
     pub settings_scroll_to_local_nas: bool,
+    pub settings_nav: settings_nav::SettingsNavState,
     pub detail_req_seq: u64,
     pub albums_cover_flow: bool,
     pub cover_flow_index: f32,

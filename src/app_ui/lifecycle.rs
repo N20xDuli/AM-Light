@@ -508,6 +508,7 @@ impl AppUi {
             recent_playback_mismatches: Vec::new(),
             settings_scroll_to_compat_diag: false,
             settings_scroll_to_local_nas: false,
+            settings_nav: settings_nav::SettingsNavState::new(),
             detail_req_seq: 0,
             albums_cover_flow: false,
             cover_flow_index: 0.0,
@@ -2196,6 +2197,7 @@ impl AppUi {
             || self.cover_return_anim.is_some()
             || self.has_active_album_bg_motion()
             || self.has_active_custom_bg_animation
+            || (self.route == PageRoute::Settings && self.settings_nav.is_animating())
             || self.route == PageRoute::Visualizer
             || lyr_open_t > 0.004
             || max_trans_active;
@@ -2478,6 +2480,13 @@ impl AppUi {
                 std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
                 self.am_native_guide_expanded.hash(&mut ch);
                 self.perf_policy_expanded.hash(&mut ch);
+                std::mem::discriminant(&self.settings_nav.mode).hash(&mut ch);
+                self.settings_nav.active_section.hash(&mut ch);
+                self.settings_nav.compact_pills.hash(&mut ch);
+                (self.settings_nav.dock_alpha_spring.value.clamp(0.0, 1.0) * 255.0)
+                    .round()
+                    .to_bits()
+                    .hash(&mut ch);
                 self.settings.visual_render_tier.as_u8().hash(&mut ch);
                 self.settings.lyrics_auto_emphasis.hash(&mut ch);
                 self.settings.lyrics_tagged_emphasis_fx.to_bits().hash(&mut ch);
@@ -3749,6 +3758,9 @@ impl AppUi {
         if !self.top_bar_guard_spring.is_settled_norm() {
             return true;
         }
+        if self.route == PageRoute::Settings && self.settings_nav.is_animating() {
+            return true;
+        }
         if (self.route == PageRoute::Visualizer && !self.show_lyrics_overlay)
             || self.show_lyrics_overlay
         {
@@ -3965,6 +3977,9 @@ impl AppUi {
             return true;
         }
         if !self.top_bar_guard_spring.is_settled_norm() {
+            return true;
+        }
+        if self.route == PageRoute::Settings && self.settings_nav.is_animating() {
             return true;
         }
         if self.route_trans < 0.998 {

@@ -200,6 +200,7 @@ impl AppUi {
             if entry.route != PageRoute::Settings {
                 self.settings_scroll_to_compat_diag = false;
                 self.settings_scroll_to_local_nas = false;
+                self.settings_nav.on_leave_settings();
             }
             if entry.route != PageRoute::LocalMusic {
                 self.local_filter_focused = false;

@@ -84,6 +84,15 @@ impl AppUi {
         );
     }
 
+    #[inline]
+    pub(in crate::app_ui) fn settings_top_guard_y(&self) -> f32 {
+        if self.route == PageRoute::Settings {
+            self.settings_nav.top_guard_bottom()
+        } else {
+            TOP_BAR_GUARD_H
+        }
+    }
+
     pub(in crate::app_ui) fn draw_ipad_pill_btn(
         &mut self,
         r: &mut D2DRenderer,
@@ -94,7 +103,7 @@ impl AppUi {
         action: Option<UiAction>,
     ) {
         let hov = action.is_some()
-            && self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            && self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         let pressed = hov && self.mouse_down;
         let (bg, fg, weight) = if let Some(acc) = accent_opt {
@@ -197,7 +206,7 @@ impl AppUi {
                 seg_w,
                 seg_h,
             );
-            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                 && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
             if sel {
                 r.fill_rounded_rect(sr, 7.2, Color::rgb(64, 64, 70));
@@ -271,7 +280,7 @@ impl AppUi {
     ) {
         let n = norm.clamp(0.0, 1.0);
         let hov = is_dragging
-            || (self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            || (self.mouse_pos.1 >= self.settings_top_guard_y()
                 && hit.contains(self.mouse_pos.0, self.mouse_pos.1));
         r.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 0.16));
         if n > 0.004 {
@@ -299,7 +308,7 @@ impl AppUi {
         is_on: bool,
         action: UiAction,
     ) {
-        let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+        let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
@@ -394,7 +403,7 @@ impl AppUi {
         action: Option<UiAction>,
     ) {
         let hov = action.is_some()
-            && self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            && self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
@@ -467,7 +476,7 @@ impl AppUi {
         action: Option<UiAction>,
     ) {
         let hov = action.is_some()
-            && self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            && self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
@@ -560,7 +569,9 @@ impl AppUi {
     ) -> f32 {
         if self.settings_scroll_to_local_nas {
             self.settings_scroll_to_local_nas = false;
-            self.scroll_target_y = (y - start_y - 16.0).max(0.0);
+            self.settings_nav
+                .dock_instant(settings_nav::SettingsSectionId::Sources);
+            self.scroll_target_y = (y - start_y - 10.0).max(0.0);
         }
         let be_accent = PlaybackBackend::Local.accent_color();
         let editor_open = self.nas_editor.open;
@@ -723,7 +734,7 @@ impl AppUi {
                     let fr = RectF::new(cx + 18.0, cur_y, cw - 36.0, 34.0);
                     self.nas_editor.field_rects[f_idx as usize] = fr;
                     let focused = self.nas_editor.focused_field == Some(f_idx);
-                    let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                    let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                         && fr.contains(self.mouse_pos.0, self.mouse_pos.1);
                     r.fill_rounded_rect(
                         fr,

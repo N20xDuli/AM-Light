@@ -2274,6 +2274,23 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("发光", ["發光", "Glow", "発光", "발광"]),
         ("放大", ["放大", "Scale", "拡大", "확대"]),
         ("飘动", ["飄動", "Float", "浮遊", "부유"]),
+        // --- Settings Plan E Navigation (Overview Bento & Docked Capsule) ---
+        ("音乐源", ["音樂來源", "Sources", "ソース", "음악 소스"]),
+        ("外观", ["外觀", "Appearance", "外観", "외관"]),
+        ("性能", ["效能", "Performance", "パフォーマンス", "성능"]),
+        ("歌词", ["歌詞", "Lyrics", "歌詞", "가사"]),
+        ("关于", ["關於", "About", "情報", "정보"]),
+        ("返回总览", ["返回總覽", "Overview", "一覧に戻る", "개요로 돌아가기"]),
+        ("自定义设备", ["自訂裝置", "Custom Device", "カスタム機器", "사용자 지정 장치"]),
+        ("标准材质", ["標準材質", "Standard", "標準マテリアル", "표준 재질"]),
+        ("液态玻璃", ["液態玻璃", "Liquid Glass", "Liquid Glass", "리퀴드 글래스"]),
+        ("自动强调", ["自動強調", "Auto Emphasis", "自動強調", "자동 강조"]),
+        ("逐字同步", ["逐字同步", "Word Sync", "単語同期", "단어 동기화"]),
+        ("动态封面", ["動態封面", "Motion Art", "モーションアート", "모션 아트워크"]),
+        ("静态封面", ["靜態封面", "Static Art", "静止アート", "정적 아트워크"]),
+        ("渲染：高", ["渲染：高", "Render: High", "描画：高", "렌더링: 높음"]),
+        ("渲染：中", ["渲染：中", "Render: Medium", "描画：中", "렌더링: 중간"]),
+        ("渲染：低", ["渲染：低", "Render: Low", "描画：低", "렌더링: 낮음"]),
         // --- Apple Music Native Backend Setup Guide ---
         ("原装后端配置引导", [
             "原裝後端設定引導",
@@ -6001,6 +6018,50 @@ mod tests {
             }
             let en = translate_ui_text_for(sample, ResolvedLang::En);
             assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn settings_plan_e_strings_translate_in_all_five_locales() {
+        let keys = [
+            "音乐源",
+            "音频",
+            "外观",
+            "性能",
+            "歌词",
+            "可视化",
+            "关于",
+            "返回总览",
+            "自定义设备",
+            "标准材质",
+            "液态玻璃",
+            "自动强调",
+            "逐字同步",
+            "动态封面",
+            "静态封面",
+            "系统默认",
+            "渲染：高",
+            "渲染：中",
+            "渲染：低",
+        ];
+        for key in keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(key, lang);
+                if key == "外观" && lang == ResolvedLang::Ja {
+                    assert_eq!(tr.as_ref(), "外観");
+                } else if key == "歌词" && lang == ResolvedLang::Ja {
+                    assert_eq!(tr.as_ref(), "歌詞");
+                } else {
+                    assert_ne!(
+                        tr.as_ref(),
+                        key,
+                        "missing translation for '{key}' in {lang:?}"
+                    );
+                }
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
         }
     }
 }

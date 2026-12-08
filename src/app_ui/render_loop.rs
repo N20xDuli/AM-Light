@@ -938,6 +938,22 @@ impl AppUi {
             self.last_sidebar_eq_rect = None;
         }
         let content_area = RectF::new(sb_layout_w, 0.0, (win_w - sb_layout_w).max(200.0), win_h);
+        if self.route == PageRoute::Settings {
+            self.settings_nav.sync_dock_layout(content_area);
+            let _ = self.settings_nav.dock_from_scroll(
+                &mut self.scroll_y,
+                &mut self.scroll_target_y,
+                self.settings.reduce_motion,
+            );
+            self.settings_nav.step(
+                dt,
+                self.settings.reduce_motion,
+                self.scroll_y,
+                self.scroll_target_y,
+                self.scroll_vel_y,
+                self.max_scroll_y,
+            );
+        }
         let tb_guard_a = if self.route == PageRoute::Visualizer {
             0.0
         } else {
@@ -1618,7 +1634,12 @@ impl AppUi {
         }
 
         self.draw_main_content_layer(r, content_area, win_rect, pre_drew_custom_bg);
-        clip_hit_regions_below_topbar(&mut self.hit_regions, TOP_BAR_GUARD_H);
+        let top_clip = if self.route == PageRoute::Settings {
+            self.settings_nav.top_guard_bottom()
+        } else {
+            TOP_BAR_GUARD_H
+        };
+        clip_hit_regions_below_topbar(&mut self.hit_regions, top_clip);
 
         // Full-window Retracting Album-Color Velvet Sheet on NavigateBack (shrinks from 0..win_w
         // seamlessly across the sidebar boundary back into the origin card while sidebar UI stays on top!)
@@ -1720,7 +1741,30 @@ impl AppUi {
         self.draw_cover_return_overlay(r);
 
         let nav_sb_t = if is_narrow { 0.0 } else { sb_open_t };
-        // Single per-frame GPU backdrop snapshot shared by floating top-bar buttons + MiniPlayer
+        let settings_dock_visible =
+            self.route == PageRoute::Settings && self.settings_nav.is_dock_bar_visible();
+        if settings_dock_visible {
+            let dock_a = self.settings_nav.dock_alpha_spring.value.clamp(0.0, 1.0);
+            if dock_a > 0.01 {
+                let top_a = if custom_bg_active_now {
+                    0.66 * dock_a
+                } else {
+                    0.92 * dock_a
+                };
+                let feather = RectF::new(content_area.x, 0.0, content_area.w, 108.0);
+                r.fill_linear_gradient_rect(
+                    feather,
+                    0.0,
+                    feather.x,
+                    0.0,
+                    feather.x,
+                    feather.h,
+                    Color::rgba(8, 8, 10, top_a),
+                    Color::rgba(8, 8, 10, 0.0),
+                );
+            }
+        }
+        // Single per-frame GPU backdrop snapshot shared by floating top-bar buttons + Settings Dock + MiniPlayer
         // across ALL main pages including Settings (refracting scrolling Settings cards & custom background in real time!).
         let glass_off_now = self.glass_off();
         if !glass_off_now {
@@ -1804,18 +1848,30 @@ impl AppUi {
             } else {
                 let pill_w = (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
                 let pill_x = content_area.center_x() - pill_w * 0.5;
+                let (top_spans, top_span_count) = if settings_dock_visible {
+                    (
+                        [(content_area.x + 14.0, content_area.right() - 14.0), (0.0, 0.0)],
+                        1u8,
+                    )
+                } else {
+                    (
+                        [
+                            (content_area.x + 14.0, content_area.x + 98.0),
+                            (content_area.right() - 372.0, content_area.right() - 14.0),
+                        ],
+                        2u8,
+                    )
+                };
                 r.set_glass_snapshot_x_rois(
-                    [
-                        (content_area.x + 14.0, content_area.x + 98.0),
-                        (content_area.right() - 372.0, content_area.right() - 14.0),
-                    ],
-                    2,
+                    top_spans,
+                    top_span_count,
                     Some((pill_x - 4.0, pill_x + pill_w + 4.0)),
                 );
             }
+            let top_strip_dip = if settings_dock_visible { 104.0 } else { 54.0 };
             r.begin_glass_backdrop_snapshot_strips_ex(
                 false,
-                54.0,
+                top_strip_dip,
                 82.0,
                 top_bar_solid_bg,
                 dirty_mask,
@@ -1824,6 +1880,9 @@ impl AppUi {
             self.backdrop_fp.valid = false;
         }
         self.draw_top_floating_nav(r, content_area, nav_sb_t);
+        if settings_dock_visible {
+            self.draw_settings_dock_overlay(r, content_area);
+        }
         self.draw_floating_mini_player(r, content_area);
         if !glass_off_now {
             r.end_glass_backdrop_snapshot();

@@ -2355,6 +2355,11 @@ impl AppUi {
         if next != PageRoute::Settings {
             self.settings_scroll_to_compat_diag = false;
             self.settings_scroll_to_local_nas = false;
+            self.settings_nav.on_leave_settings();
+        } else if record_history {
+            self.settings_nav.on_leave_settings();
+            self.settings_nav.mode = settings_nav::SettingsDockMode::Overview;
+            self.settings_nav.dock_alpha_spring.snap(0.0);
         }
         if next != PageRoute::LocalMusic {
             self.local_filter_focused = false;

@@ -1746,6 +1746,12 @@ mod win_app {
                                 {
                                     ctx.ui.albums_cover_flow = false;
                                     handled = true;
+                                } else if ctx.ui.route == PageRoute::Settings
+                                    && ctx.ui.settings_nav.mode
+                                        == crate::app_ui::settings_nav::SettingsDockMode::Docked
+                                {
+                                    ctx.ui.execute_action(UiAction::SettingsExpandOverview);
+                                    handled = true;
                                 }
                             } else if crate::is_alt_left_back_shortcut(vk, alt, ctrl, shift) {
                                 suppress_default = true;

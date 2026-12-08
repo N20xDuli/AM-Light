@@ -139,6 +139,17 @@ impl AppUi {
             return;
         }
         if self.route != PageRoute::Visualizer {
+            if self.route == PageRoute::Settings
+                && self.settings_nav.on_upward_wheel_at_top(
+                    px,
+                    &mut self.scroll_y,
+                    &mut self.scroll_target_y,
+                    &mut self.scroll_vel_y,
+                    self.settings.reduce_motion,
+                )
+            {
+                return;
+            }
             self.scroll_target_y = (self.scroll_target_y - px).clamp(0.0, self.max_scroll_y);
             if self.settings.reduce_motion {
                 self.scroll_y = self.scroll_target_y;
