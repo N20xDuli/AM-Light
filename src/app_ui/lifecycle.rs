@@ -2528,6 +2528,7 @@ impl AppUi {
                 std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
                 self.am_native_guide_expanded.hash(&mut ch);
                 self.perf_policy_expanded.hash(&mut ch);
+                self.settings_nav.disclosures.hash(&mut ch);
                 std::mem::discriminant(&self.settings_nav.mode).hash(&mut ch);
                 self.settings_nav.active_section.hash(&mut ch);
                 self.settings_nav.compact_pills.hash(&mut ch);

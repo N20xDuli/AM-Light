@@ -2289,6 +2289,36 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("渲染：高", ["渲染：高", "Render: High", "描画：高", "렌더링: 높음"]),
         ("渲染：中", ["渲染：中", "Render: Medium", "描画：中", "렌더링: 중간"]),
         ("渲染：低", ["渲染：低", "Render: Low", "描画：低", "렌더링: 낮음"]),
+        ("诊断与修复", [
+            "診斷與修復",
+            "Diagnostics & Repair",
+            "診断と修復",
+            "진단 및 복구"
+        ]),
+        ("高级显示与动效", [
+            "進階顯示與動態",
+            "Display & Motion",
+            "表示とモーション",
+            "디스플레이 및 모션"
+        ]),
+        ("排版与字体", [
+            "排版與字體",
+            "Typography & Font",
+            "書体とレイアウト",
+            "서체 및 레이아웃"
+        ]),
+        ("动效与刷新率", [
+            "動態與更新率",
+            "Motion & Refresh Rate",
+            "モーションと更新頻度",
+            "모션 및 주사율"
+        ]),
+        ("正常", ["正常", "Normal", "正常", "정상"]),
+        ("发现异常", ["發現異常", "Issue Found", "異常を検出", "문제 발견"]),
+        ("有播放异常", ["有播放異常", "Playback Issues", "再生エラーあり", "재생 오류 있음"]),
+        ("检测中", ["偵測中", "Checking", "確認中", "확인 중"]),
+        ("已减弱动效", ["已減弱動態", "Reduced Motion", "動きを減らす", "동작 줄이기"]),
+        ("低透明", ["低透明", "Low Transparency", "透明度低減", "투명도 낮춤"]),
         // --- Apple Music Native Backend Setup Guide ---
         ("原装后端配置引导", [
             "原裝後端設定引導",
@@ -6040,6 +6070,16 @@ mod tests {
             "渲染：高",
             "渲染：中",
             "渲染：低",
+            "诊断与修复",
+            "高级显示与动效",
+            "排版与字体",
+            "动效与刷新率",
+            "正常",
+            "发现异常",
+            "有播放异常",
+            "检测中",
+            "已减弱动效",
+            "低透明",
         ];
         for key in keys {
             assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
@@ -6049,6 +6089,8 @@ mod tests {
                     assert_eq!(tr.as_ref(), "外観");
                 } else if key == "歌词" && lang == ResolvedLang::Ja {
                     assert_eq!(tr.as_ref(), "歌詞");
+                } else if key == "正常" && lang == ResolvedLang::Ja {
+                    assert_eq!(tr.as_ref(), "正常");
                 } else {
                     assert_ne!(
                         tr.as_ref(),

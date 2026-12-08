@@ -961,6 +961,7 @@ pub enum UiAction {
     // Settings actions
     SettingsJumpSection(settings_nav::SettingsSectionId),
     SettingsExpandOverview,
+    ToggleSettingsDisclosure(settings_nav::SettingsDisclosureSection),
     SetAppLanguage(AppLanguage),
     SetPlaybackBackend(PlaybackBackend),
     StartWebAmLogin,

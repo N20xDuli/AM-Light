@@ -1480,6 +1480,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::SetAppLanguage(_) => "SetAppLanguage",
         UiAction::SettingsJumpSection(_) => "SettingsJumpSection",
         UiAction::SettingsExpandOverview => "SettingsExpandOverview",
+        UiAction::ToggleSettingsDisclosure(_) => "ToggleSettingsDisclosure",
         UiAction::SetPlaybackBackend(_) => "SetPlaybackBackend",
         UiAction::StartWebAmLogin => "StartWebAmLogin",
         UiAction::ToggleWebAmWindow => "ToggleWebAmWindow",

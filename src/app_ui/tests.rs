@@ -4456,6 +4456,202 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
     }
 }
 
+#[test]
+fn settings_disclosures_real_d2d_collapsed_and_expanded_zero_errors() {
+    use settings_nav::{SettingsDisclosureSection, SettingsDockMode, SettingsSectionId};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightSettingsFoldTest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_TEST_SETTINGS_FOLD_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut ui = AppUi::new(0);
+    for sec in SettingsDisclosureSection::ALL {
+        assert!(
+            !ui.settings_nav.is_disclosure_open(sec),
+            "{sec:?} must default collapsed"
+        );
+    }
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    ui.route = PageRoute::Settings;
+    ui.route_trans = 1.0;
+
+    // 1. Overview mode with all 4 disclosures collapsed
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Overview);
+    let folded_overview_max_scroll = ui.max_scroll_y;
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("01_overview_folded_1280x820.png"))
+            .expect("save 01_overview_folded_1280x820.png");
+    }
+
+    // Verify toggling each disclosure flips state & increases max_scroll_y by expected bounds
+    for (sec, min_delta) in [
+        (SettingsDisclosureSection::Diagnostics, 150.0f32),
+        (SettingsDisclosureSection::AppearanceAdvanced, 200.0f32),
+        (SettingsDisclosureSection::LyricsTypography, 200.0f32),
+        (SettingsDisclosureSection::LyricsMotion, 500.0f32),
+    ] {
+        ui.execute_action(UiAction::ToggleSettingsDisclosure(sec));
+        assert!(ui.settings_nav.is_disclosure_open(sec));
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        let delta = ui.max_scroll_y - folded_overview_max_scroll;
+        assert!(
+            delta > min_delta,
+            "{sec:?} expand delta {delta:.1}px must exceed {min_delta:.1}px"
+        );
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+        ui.execute_action(UiAction::ToggleSettingsDisclosure(sec));
+        assert!(!ui.settings_nav.is_disclosure_open(sec));
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        assert!(
+            (ui.max_scroll_y - folded_overview_max_scroll).abs() < 0.1,
+            "{sec:?} collapse must restore baseline max_scroll_y"
+        );
+    }
+
+    // Exercise edge-case layout combinations so height assertions cover every branch
+    ui.execute_action(UiAction::ToggleSettingsDisclosure(
+        SettingsDisclosureSection::AppearanceAdvanced,
+    ));
+    for mode in [
+        CustomBgMode::SolidColor,
+        CustomBgMode::CustomMedia,
+        CustomBgMode::Default,
+    ] {
+        ui.settings.custom_bg_mode = mode;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    }
+    ui.settings.reduce_transparency = true;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    ui.settings.reduce_transparency = false;
+    ui.execute_action(UiAction::ToggleSettingsDisclosure(
+        SettingsDisclosureSection::AppearanceAdvanced,
+    ));
+    ui.execute_action(UiAction::ToggleSettingsDisclosure(
+        SettingsDisclosureSection::LyricsMotion,
+    ));
+    ui.settings.lyrics_fps_cap = FpsCap::Custom;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    ui.settings.lyrics_fps_cap = FpsCap::VSync;
+    ui.execute_action(UiAction::ToggleSettingsDisclosure(
+        SettingsDisclosureSection::LyricsMotion,
+    ));
+
+    // 2. Docked on Appearance with 高级显示与动效 folded
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Docked);
+    assert_eq!(ui.settings_nav.active_section, SettingsSectionId::Appearance);
+    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::AppearanceAdvanced));
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("02_appearance_folded_1280x820.png"))
+            .expect("save 02_appearance_folded_1280x820.png");
+    }
+
+    // 3. Docked on Lyrics with both 排版与字体 & 动效与刷新率 folded
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Lyrics));
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Docked);
+    assert_eq!(ui.settings_nav.active_section, SettingsSectionId::Lyrics);
+    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::LyricsTypography));
+    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::LyricsMotion));
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("03_lyrics_folded_1280x820.png"))
+            .expect("save 03_lyrics_folded_1280x820.png");
+    }
+
+    // 4. Docked on Lyrics with 排版与字体 expanded
+    ui.execute_action(UiAction::ToggleSettingsDisclosure(
+        SettingsDisclosureSection::LyricsTypography,
+    ));
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::LyricsTypography));
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("04_lyrics_typography_expanded_1280x820.png"))
+            .expect("save 04_lyrics_typography_expanded_1280x820.png");
+    }
+
+    // 5. OpenSettingsToDiagnostics auto-expands Diagnostics and docks cleanly
+    ui.execute_action(UiAction::ToggleSettingsDisclosure(
+        SettingsDisclosureSection::LyricsTypography,
+    ));
+    ui.execute_action(UiAction::SettingsExpandOverview);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Overview);
+    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
+
+    ui.execute_action(UiAction::OpenSettingsToDiagnostics);
+    assert!(ui.settings_scroll_to_compat_diag);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(!ui.settings_scroll_to_compat_diag);
+    assert!(ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
+    assert_eq!(ui.settings_nav.mode, SettingsDockMode::Docked);
+    assert_eq!(ui.settings_nav.active_section, SettingsSectionId::Sources);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}
+
 fn make_sidebar_test_card(id: &str, kind: &str, title: &str) -> MediaCardItem {
     MediaCardItem {
         id: id.to_string(),

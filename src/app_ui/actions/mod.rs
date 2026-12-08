@@ -3670,6 +3670,10 @@ impl AppUi {
                     self.backdrop_fp.valid = false;
                 }
             }
+            UiAction::ToggleSettingsDisclosure(section) => {
+                self.settings_nav.toggle_disclosure(section);
+                self.backdrop_fp.valid = false;
+            }
         }
     }
 }

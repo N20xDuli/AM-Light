@@ -1412,217 +1412,173 @@ impl AppUi {
             y += sec_h;
         }
 
-        // Apple Music Native DRM Diagnostics Card
-        if active_be == PlaybackBackend::AppleMusicNative {
-            let card_h = 104.0f32;
-            let sec_h = 27.0 + card_h + 20.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "播放故障诊断与 DRM 修复");
-                let card = RectF::new(cx, cy, cw, card_h);
-                Self::draw_ipad_card_box(r, card, false);
-
-                r.draw_text(
-                    "原版 Apple Music 无法播放 / 点歌秒切修复",
-                    RectF::new(cx + 18.0, cy, (cw - 280.0).max(150.0), 48.0),
-                    14.0,
-                    500,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let need_fix = self.drm_diag.checked
-                    && (!self.drm_diag.healthy || !self.drm_diag.hklm_redirections.is_empty());
-                let repair_lbl = if self.drm_repair_running {
-                    "修复中..."
-                } else {
-                    "一键修复"
-                };
-                let mut dx = cx + cw - 18.0;
-                for (lbl, bw, acc, act) in [
-                    ("项目主页", 72.0f32, None, UiAction::OpenDrmFixRepo),
-                    ("重新检测", 72.0, None, UiAction::CheckDrmHealth),
-                    (
-                        repair_lbl,
-                        80.0,
-                        if need_fix { Some(Theme::ACCENT_RED) } else { None },
-                        UiAction::RunDrmRepair,
-                    ),
-                ] {
-                    dx -= bw;
-                    let br = RectF::new(dx, cy + 10.0, bw, 28.0);
-                    self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
-                    dx -= 6.0;
-                }
-                Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
-
-                let (sum_txt, sum_col) = if !self.drm_diag.checked {
-                    (
-                        "正在检测 Anisette / ADI 设备身份与权限状态...",
-                        Color::rgba(255, 255, 255, 0.56),
-                    )
-                } else if !self.drm_diag.healthy {
-                    (self.drm_diag.summary.as_str(), Theme::ACCENT_RED)
-                } else if !self.drm_diag.hklm_redirections.is_empty() {
-                    (self.drm_diag.summary.as_str(), Theme::SIGNAL_AMBER)
-                } else {
-                    (self.drm_diag.summary.as_str(), Theme::SIGNAL_GREEN)
-                };
-                r.draw_text(
-                    sum_txt,
-                    RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
-                    12.2,
-                    500,
-                    sum_col,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let det_txt = if self.drm_diag.checked {
-                    self.drm_diag.detail.as_str()
-                } else {
-                    "支持无管理员权限快速检测，或一键备份并修复目录写入权限与第三方重定向"
-                };
-                r.draw_text(
-                    det_txt,
-                    RectF::new(cx + 18.0, cy + 77.0, cw - 36.0, 18.0),
-                    11.4,
-                    400,
-                    Color::rgba(255, 255, 255, 0.46),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-            }
-            y += sec_h;
-        }
-
-        // Apple Music Core Version & Command Table + Detailed Playback Mismatch Panel
+        // Diagnostics & Repair progressive disclosure (folds DRM + AMP Core Version / Mismatches)
         if active_be == PlaybackBackend::AppleMusicNative
             || !self.recent_playback_mismatches.is_empty()
         {
             if self.settings_scroll_to_compat_diag {
                 self.settings_scroll_to_compat_diag = false;
+                self.settings_nav.set_disclosure_open(
+                    settings_nav::SettingsDisclosureSection::Diagnostics,
+                    true,
+                );
                 self.settings_nav
                     .dock_instant(settings_nav::SettingsSectionId::Sources);
-                let compat_rel_y = (y - sec1_base_y - 10.0).max(0.0);
-                self.scroll_target_y = compat_rel_y;
+                let diag_rel_y = (y - sec1_base_y - 10.0).max(0.0);
+                self.scroll_target_y = diag_rel_y;
+                if self.settings.reduce_motion {
+                    self.scroll_y = diag_rel_y;
+                    self.scroll_vel_y = 0.0;
+                }
             }
-            let compat_opt = self.amp_compat.clone();
-            let mismatch_cnt = self.recent_playback_mismatches.len();
-            let has_mismatches = mismatch_cnt > 0;
-            let has_extra_compat_note = compat_opt.as_ref().is_some_and(|rep| {
-                rep.installed
-                    && !rep.is_outdated
-                    && (!rep.profile_diff_notes.is_empty()
-                        || (!rep.live_verified
-                            && rep
-                                .live_probe_note
-                                .as_deref()
-                                .is_some_and(|n| !n.trim().is_empty())))
-            });
-            let base_h: f32 = match &compat_opt {
-                None => 104.0,
-                Some(rep) if !rep.installed => 122.0,
-                Some(rep) if rep.is_outdated => 146.0,
-                Some(_) if has_extra_compat_note => 126.0,
-                Some(_) => 104.0,
-            };
-            let err_box_h: f32 = if mismatch_cnt > 1 { 184.0 } else { 162.0 };
-            let err_panel_h: f32 = if has_mismatches {
-                10.0 + 34.0 + err_box_h + 14.0
+
+            let diag_open = self
+                .settings_nav
+                .is_disclosure_open(settings_nav::SettingsDisclosureSection::Diagnostics);
+            let has_mismatches = !self.recent_playback_mismatches.is_empty();
+            let drm_unhealthy = self.drm_diag.checked && !self.drm_diag.healthy;
+            let drm_redirect =
+                self.drm_diag.checked && !self.drm_diag.hklm_redirections.is_empty();
+            let amp_problem = self
+                .amp_compat
+                .as_ref()
+                .is_some_and(|rep| !rep.installed || rep.is_outdated);
+            let amp_ok = self
+                .amp_compat
+                .as_ref()
+                .is_some_and(|rep| rep.installed && !rep.is_outdated);
+            let drm_ok = self.drm_diag.checked
+                && self.drm_diag.healthy
+                && self.drm_diag.hklm_redirections.is_empty();
+            let diag_summary = if has_mismatches {
+                "有播放异常"
+            } else if drm_unhealthy || drm_redirect || amp_problem {
+                "发现异常"
+            } else if drm_ok && amp_ok {
+                "正常"
             } else {
-                0.0
+                "检测中"
             };
-            let card_h = base_h + err_panel_h;
-            let sec_h = 27.0 + card_h + 20.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                let cy = Self::draw_ipad_section_header(
-                    r,
-                    cx,
-                    y,
-                    cw,
-                    "Apple Music 内核版本与命令表",
-                );
-                let card = RectF::new(cx, cy, cw, card_h);
-                Self::draw_ipad_card_box(r, card, false);
-                if has_mismatches {
-                    r.stroke_rounded_rect(card, 16.0, Theme::ACCENT_RED.with_alpha(0.36), 1.0);
-                }
+            let diag_dot_col = if has_mismatches || drm_unhealthy {
+                Some(Theme::ACCENT_RED)
+            } else if drm_redirect || amp_problem {
+                Some(Theme::SIGNAL_AMBER)
+            } else {
+                None
+            };
 
-                // Header row right-side action pills
-                let show_upgrade_btn = compat_opt
-                    .as_ref()
-                    .is_some_and(|rep| rep.is_outdated || !rep.installed);
-                let verify_lbl = if self.amp_compat_checking {
-                    "检测中..."
-                } else {
-                    "检测命令表"
-                };
-                let mut rx = cx + cw - 18.0;
-                let verify_w = 98.0f32;
-                rx -= verify_w;
-                let verify_rect = RectF::new(rx, cy + 10.0, verify_w, 28.0);
-                self.draw_ipad_pill_btn(
-                    r,
-                    verify_rect,
-                    verify_lbl,
-                    None,
-                    false,
-                    if self.amp_compat_checking {
-                        None
-                    } else {
-                        Some(UiAction::VerifyAmpCommandTable)
-                    },
-                );
-                if show_upgrade_btn {
-                    let upg_lbl = if compat_opt.as_ref().is_some_and(|rep| !rep.installed) {
-                        "安装 Apple Music"
-                    } else {
-                        "升级 Apple Music"
-                    };
-                    let upg_w = 136.0f32;
-                    rx -= 6.0 + upg_w;
-                    let upg_rect = RectF::new(rx, cy + 10.0, upg_w, 28.0);
-                    // High-contrast warm amber-orange accent (>= 4.7:1 with white 600pt label)
-                    self.draw_ipad_pill_btn(
+            {
+                let hdr_h = 48.0f32;
+                let sec_h = hdr_h + 16.0;
+                if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+                    let card = RectF::new(cx, y, cw, hdr_h);
+                    Self::draw_ipad_card_box(r, card, true);
+                    if has_mismatches {
+                        r.stroke_rounded_rect(card, 18.0, Theme::ACCENT_RED.with_alpha(0.36), 1.0);
+                    }
+                    self.draw_ipad_value_row(
                         r,
-                        upg_rect,
-                        upg_lbl,
-                        Some(Color::rgb(188, 86, 6)),
-                        false,
-                        Some(UiAction::OpenAppleMusicStore),
+                        card,
+                        "诊断与修复",
+                        diag_summary,
+                        Some(if diag_open {
+                            SfIcon::ChevronDown
+                        } else {
+                            SfIcon::ChevronRight
+                        }),
+                        Some(UiAction::ToggleSettingsDisclosure(
+                            settings_nav::SettingsDisclosureSection::Diagnostics,
+                        )),
                     );
+                    if let Some(dot_col) = diag_dot_col {
+                        r.fill_circle(cx + 9.0, y + 24.0, 3.5, dot_col);
+                    }
                 }
-                let title_w = (rx - (cx + 18.0) - 10.0).max(140.0);
-                r.draw_text(
-                    "AMPLibraryAgent 版本与控制指令映射",
-                    RectF::new(cx + 18.0, cy, title_w, 48.0),
-                    14.0,
-                    500,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
+                y += sec_h;
+            }
 
-                // Status & Command Summary body
-                match &compat_opt {
-                    None => {
+            if diag_open {
+                // Apple Music Native DRM Diagnostics Card
+                if active_be == PlaybackBackend::AppleMusicNative {
+                    let card_h = 104.0f32;
+                    let sec_h = 27.0 + card_h + 20.0;
+                    if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+                        let cy = Self::draw_ipad_section_header(
+                            r,
+                            cx,
+                            y,
+                            cw,
+                            "播放故障诊断与 DRM 修复",
+                        );
+                        let card = RectF::new(cx, cy, cw, card_h);
+                        Self::draw_ipad_card_box(r, card, false);
+
                         r.draw_text(
-                            "正在检测本机 Apple Music 版本与命令表...",
-                            RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
-                            12.2,
+                            "原版 Apple Music 无法播放 / 点歌秒切修复",
+                            RectF::new(cx + 18.0, cy, (cw - 280.0).max(150.0), 48.0),
+                            14.0,
                             500,
-                            Color::rgba(255, 255, 255, 0.56),
+                            Theme::TEXT_PRIMARY,
                             TextAlign::Left,
                             true,
                             false,
                         );
+                        let need_fix = self.drm_diag.checked
+                            && (!self.drm_diag.healthy
+                                || !self.drm_diag.hklm_redirections.is_empty());
+                        let repair_lbl = if self.drm_repair_running {
+                            "修复中..."
+                        } else {
+                            "一键修复"
+                        };
+                        let mut dx = cx + cw - 18.0;
+                        for (lbl, bw, acc, act) in [
+                            ("项目主页", 72.0f32, None, UiAction::OpenDrmFixRepo),
+                            ("重新检测", 72.0, None, UiAction::CheckDrmHealth),
+                            (
+                                repair_lbl,
+                                80.0,
+                                if need_fix { Some(Theme::ACCENT_RED) } else { None },
+                                UiAction::RunDrmRepair,
+                            ),
+                        ] {
+                            dx -= bw;
+                            let br = RectF::new(dx, cy + 10.0, bw, 28.0);
+                            self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
+                            dx -= 6.0;
+                        }
+                        Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
+
+                        let (sum_txt, sum_col) = if !self.drm_diag.checked {
+                            (
+                                "正在检测 Anisette / ADI 设备身份与权限状态...",
+                                Color::rgba(255, 255, 255, 0.56),
+                            )
+                        } else if !self.drm_diag.healthy {
+                            (self.drm_diag.summary.as_str(), Theme::ACCENT_RED)
+                        } else if !self.drm_diag.hklm_redirections.is_empty() {
+                            (self.drm_diag.summary.as_str(), Theme::SIGNAL_AMBER)
+                        } else {
+                            (self.drm_diag.summary.as_str(), Theme::SIGNAL_GREEN)
+                        };
                         r.draw_text(
-                            "启动时自动静态解析 AMPLibraryAgent 命令表，支持 1.1792+ 与旧版自动兼容",
-                            RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 18.0),
+                            sum_txt,
+                            RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
+                            12.2,
+                            500,
+                            sum_col,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let det_txt = if self.drm_diag.checked {
+                            self.drm_diag.detail.as_str()
+                        } else {
+                            "支持无管理员权限快速检测，或一键备份并修复目录写入权限与第三方重定向"
+                        };
+                        r.draw_text(
+                            det_txt,
+                            RectF::new(cx + 18.0, cy + 77.0, cw - 36.0, 18.0),
                             11.4,
                             400,
                             Color::rgba(255, 255, 255, 0.46),
@@ -1631,122 +1587,430 @@ impl AppUi {
                             false,
                         );
                     }
-                    Some(rep) if !rep.installed => {
-                        r.draw_text(
-                            "未检测到微软商店版 Apple Music 客户端",
-                            RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
-                            12.4,
-                            600,
-                            Theme::SIGNAL_AMBER,
-                            TextAlign::Left,
-                            true,
-                            false,
+                    y += sec_h;
+                }
+
+                // Apple Music Core Version & Command Table + Detailed Playback Mismatch Panel
+                {
+                    let compat_opt = self.amp_compat.clone();
+                    let mismatch_cnt = self.recent_playback_mismatches.len();
+                    let has_mismatches = mismatch_cnt > 0;
+                    let has_extra_compat_note = compat_opt.as_ref().is_some_and(|rep| {
+                        rep.installed
+                            && !rep.is_outdated
+                            && (!rep.profile_diff_notes.is_empty()
+                                || (!rep.live_verified
+                                    && rep
+                                        .live_probe_note
+                                        .as_deref()
+                                        .is_some_and(|n| !n.trim().is_empty())))
+                    });
+                    let base_h: f32 = match &compat_opt {
+                        None => 104.0,
+                        Some(rep) if !rep.installed => 122.0,
+                        Some(rep) if rep.is_outdated => 146.0,
+                        Some(_) if has_extra_compat_note => 126.0,
+                        Some(_) => 104.0,
+                    };
+                    let err_box_h: f32 = if mismatch_cnt > 1 { 184.0 } else { 162.0 };
+                    let err_panel_h: f32 = if has_mismatches {
+                        10.0 + 34.0 + err_box_h + 14.0
+                    } else {
+                        0.0
+                    };
+                    let card_h = base_h + err_panel_h;
+                    let sec_h = 27.0 + card_h + 20.0;
+                    if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+                        let cy = Self::draw_ipad_section_header(
+                            r,
+                            cx,
+                            y,
+                            cw,
+                            "Apple Music 内核版本与命令表",
                         );
-                        r.draw_text(
-                            "原生 Apple Music 后端依赖微软商店版客户端（建议安装 1.1792+ 最新版）；也可点击上方「安装 Apple Music」前往商店安装，或切换为 Apple Music 网页后端。",
-                            RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 36.0),
-                            11.5,
-                            400,
-                            Color::rgba(255, 255, 255, 0.62),
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                    }
-                    Some(rep) if rep.is_outdated => {
-                        let top_line = format!(
-                            "{} · 已切换旧版兼容模式（建议升级至 1.1792+）",
-                            rep.version_display()
-                        );
-                        r.draw_text(
-                            &top_line,
-                            RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
-                            12.4,
-                            600,
-                            Theme::SIGNAL_AMBER,
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                        r.draw_text(
-                            "检测到旧版 Apple Music，已自动切换旧版兼容模式；旧版 AMPLibraryAgent 调试与维护成本较高，建议通过微软商店升级至 1.1792+。",
-                            RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 36.0),
-                            11.5,
-                            400,
-                            Color::rgba(255, 255, 255, 0.68),
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                        let cmd_line = format!(
-                            "{} · {}",
-                            Self::format_compat_source(rep),
-                            rep.core_cmd_summary()
-                        );
-                        r.draw_text(
-                            &cmd_line,
-                            RectF::new(cx + 18.0, cy + 118.0, cw - 36.0, 18.0),
-                            11.2,
-                            400,
-                            Color::rgba(255, 255, 255, 0.48),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                    }
-                    Some(rep) => {
-                        let status_line = format!(
-                            "{} · {} · {}",
-                            rep.version_display(),
-                            Self::format_compat_profile(rep.profile_id),
-                            Self::format_compat_source(rep)
-                        );
-                        r.draw_text(
-                            &status_line,
-                            RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
-                            12.3,
-                            500,
-                            Theme::SIGNAL_GREEN,
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                        let cmd_line = if rep.live_verified {
-                            format!("{} · 运行时探针已校验", rep.core_cmd_summary())
+                        let card = RectF::new(cx, cy, cw, card_h);
+                        Self::draw_ipad_card_box(r, card, false);
+                        if has_mismatches {
+                            r.stroke_rounded_rect(
+                                card,
+                                16.0,
+                                Theme::ACCENT_RED.with_alpha(0.36),
+                                1.0,
+                            );
+                        }
+
+                        // Header row right-side action pills
+                        let show_upgrade_btn = compat_opt
+                            .as_ref()
+                            .is_some_and(|rep| rep.is_outdated || !rep.installed);
+                        let verify_lbl = if self.amp_compat_checking {
+                            "检测中..."
                         } else {
-                            rep.core_cmd_summary()
+                            "检测命令表"
                         };
+                        let mut rx = cx + cw - 18.0;
+                        let verify_w = 98.0f32;
+                        rx -= verify_w;
+                        let verify_rect = RectF::new(rx, cy + 10.0, verify_w, 28.0);
+                        self.draw_ipad_pill_btn(
+                            r,
+                            verify_rect,
+                            verify_lbl,
+                            None,
+                            false,
+                            if self.amp_compat_checking {
+                                None
+                            } else {
+                                Some(UiAction::VerifyAmpCommandTable)
+                            },
+                        );
+                        if show_upgrade_btn {
+                            let upg_lbl =
+                                if compat_opt.as_ref().is_some_and(|rep| !rep.installed) {
+                                    "安装 Apple Music"
+                                } else {
+                                    "升级 Apple Music"
+                                };
+                            let upg_w = 136.0f32;
+                            rx -= 6.0 + upg_w;
+                            let upg_rect = RectF::new(rx, cy + 10.0, upg_w, 28.0);
+                            // High-contrast warm amber-orange accent (>= 4.7:1 with white 600pt label)
+                            self.draw_ipad_pill_btn(
+                                r,
+                                upg_rect,
+                                upg_lbl,
+                                Some(Color::rgb(188, 86, 6)),
+                                false,
+                                Some(UiAction::OpenAppleMusicStore),
+                            );
+                        }
+                        let title_w = (rx - (cx + 18.0) - 10.0).max(140.0);
                         r.draw_text(
-                            &cmd_line,
-                            RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 18.0),
-                            11.4,
-                            400,
-                            Color::rgba(255, 255, 255, 0.50),
+                            "AMPLibraryAgent 版本与控制指令映射",
+                            RectF::new(cx + 18.0, cy, title_w, 48.0),
+                            14.0,
+                            500,
+                            Theme::TEXT_PRIMARY,
                             TextAlign::Left,
                             true,
                             false,
                         );
-                        if !rep.profile_diff_notes.is_empty() {
+                        Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
+
+                        // Status & Command Summary body
+                        match &compat_opt {
+                            None => {
+                                r.draw_text(
+                                    "正在检测本机 Apple Music 版本与命令表...",
+                                    RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
+                                    12.2,
+                                    500,
+                                    Color::rgba(255, 255, 255, 0.56),
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                                r.draw_text(
+                                    "启动时自动静态解析 AMPLibraryAgent 命令表，支持 1.1792+ 与旧版自动兼容",
+                                    RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 18.0),
+                                    11.4,
+                                    400,
+                                    Color::rgba(255, 255, 255, 0.46),
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                            }
+                            Some(rep) if !rep.installed => {
+                                r.draw_text(
+                                    "未检测到微软商店版 Apple Music 客户端",
+                                    RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
+                                    12.4,
+                                    600,
+                                    Theme::SIGNAL_AMBER,
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                                r.draw_text(
+                                    "原生 Apple Music 后端依赖微软商店版客户端（建议安装 1.1792+ 最新版）；也可点击上方「安装 Apple Music」前往商店安装，或切换为 Apple Music 网页后端。",
+                                    RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 36.0),
+                                    11.5,
+                                    400,
+                                    Color::rgba(255, 255, 255, 0.62),
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                            }
+                            Some(rep) if rep.is_outdated => {
+                                let top_line = format!(
+                                    "{} · 已切换旧版兼容模式（建议升级至 1.1792+）",
+                                    rep.version_display()
+                                );
+                                r.draw_text(
+                                    &top_line,
+                                    RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
+                                    12.4,
+                                    600,
+                                    Theme::SIGNAL_AMBER,
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                                r.draw_text(
+                                    "检测到旧版 Apple Music，已自动切换旧版兼容模式；旧版 AMPLibraryAgent 调试与维护成本较高，建议通过微软商店升级至 1.1792+。",
+                                    RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 36.0),
+                                    11.5,
+                                    400,
+                                    Color::rgba(255, 255, 255, 0.68),
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                let cmd_line = format!(
+                                    "{} · {}",
+                                    Self::format_compat_source(rep),
+                                    rep.core_cmd_summary()
+                                );
+                                r.draw_text(
+                                    &cmd_line,
+                                    RectF::new(cx + 18.0, cy + 118.0, cw - 36.0, 18.0),
+                                    11.2,
+                                    400,
+                                    Color::rgba(255, 255, 255, 0.48),
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                            }
+                            Some(rep) => {
+                                let status_line = format!(
+                                    "{} · {} · {}",
+                                    rep.version_display(),
+                                    Self::format_compat_profile(rep.profile_id),
+                                    Self::format_compat_source(rep)
+                                );
+                                r.draw_text(
+                                    &status_line,
+                                    RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
+                                    12.3,
+                                    500,
+                                    Theme::SIGNAL_GREEN,
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                                let cmd_line = if rep.live_verified {
+                                    format!("{} · 运行时探针已校验", rep.core_cmd_summary())
+                                } else {
+                                    rep.core_cmd_summary()
+                                };
+                                r.draw_text(
+                                    &cmd_line,
+                                    RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 18.0),
+                                    11.4,
+                                    400,
+                                    Color::rgba(255, 255, 255, 0.50),
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                                if !rep.profile_diff_notes.is_empty() {
+                                    r.draw_text(
+                                        "命令表与内置版本记录存在差异，已优先采用静态解析结果（点击「检测命令表」导出明细）",
+                                        RectF::new(cx + 18.0, cy + 99.0, cw - 36.0, 18.0),
+                                        11.2,
+                                        500,
+                                        Theme::SIGNAL_AMBER,
+                                        TextAlign::Left,
+                                        true,
+                                        false,
+                                    );
+                                } else if !rep.live_verified {
+                                    if let Some(note) = rep
+                                        .live_probe_note
+                                        .as_deref()
+                                        .filter(|n| !n.trim().is_empty())
+                                    {
+                                        r.draw_text(
+                                            note,
+                                            RectF::new(cx + 18.0, cy + 99.0, cw - 36.0, 18.0),
+                                            11.2,
+                                            400,
+                                            Color::rgba(255, 255, 255, 0.46),
+                                            TextAlign::Left,
+                                            true,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // Detailed Playback Mismatch Error Panel (attached inside card whenever mismatches exist)
+                        if let Some(latest) = self.recent_playback_mismatches.last().cloned() {
+                            let div_y = cy + base_h;
+                            Self::draw_ipad_divider(r, cx, cw, div_y);
+                            let py = div_y + 10.0;
+
+                            let mut ex = cx + cw - 18.0;
+                            let clr_w = 100.0f32;
+                            ex -= clr_w;
+                            self.draw_ipad_pill_btn(
+                                r,
+                                RectF::new(ex, py, clr_w, 26.0),
+                                "清除错误提示",
+                                None,
+                                true,
+                                Some(UiAction::ClearPlaybackMismatchErrors),
+                            );
+                            let log_w = 118.0f32;
+                            ex -= 6.0 + log_w;
+                            self.draw_ipad_pill_btn(
+                                r,
+                                RectF::new(ex, py, log_w, 26.0),
+                                "打开日志目录",
+                                None,
+                                false,
+                                Some(UiAction::OpenLogsFolder),
+                            );
+
+                            // Error sub-header with crisp red indicator dot
+                            r.fill_circle(cx + 23.0, py + 13.0, 4.2, Theme::ACCENT_RED);
+                            let total_cnt =
+                                mismatch_cnt.max(self.playback_mismatch_unread_count as usize);
+                            let hdr_txt = format!(
+                                "播放异常详情 ({} 条 · {})",
+                                total_cnt, latest.timestamp_display
+                            );
                             r.draw_text(
-                                "命令表与内置版本记录存在差异，已优先采用静态解析结果（点击「检测命令表」导出明细）",
-                                RectF::new(cx + 18.0, cy + 99.0, cw - 36.0, 18.0),
-                                11.2,
-                                500,
-                                Theme::SIGNAL_AMBER,
+                                &hdr_txt,
+                                RectF::new(
+                                    cx + 34.0,
+                                    py,
+                                    (ex - (cx + 34.0) - 8.0).max(120.0),
+                                    26.0,
+                                ),
+                                12.8,
+                                600,
+                                Color::rgb(255, 105, 97),
                                 TextAlign::Left,
                                 true,
                                 false,
                             );
-                        } else if !rep.live_verified {
-                            if let Some(note) = rep
-                                .live_probe_note
-                                .as_deref()
-                                .filter(|n| !n.trim().is_empty())
-                            {
+
+                            let box_rect = RectF::new(cx + 18.0, py + 34.0, cw - 36.0, err_box_h);
+                            r.fill_rounded_rect(box_rect, 10.0, Color::rgba(250, 45, 72, 0.085));
+                            r.stroke_rounded_rect(
+                                box_rect,
+                                10.0,
+                                Theme::ACCENT_RED.with_alpha(0.26),
+                                1.0,
+                            );
+
+                            let ix = box_rect.x + 12.0;
+                            let iw = (box_rect.w - 24.0).max(120.0);
+                            let mut iy = box_rect.y + 10.0;
+
+                            let cmd_txt = if latest.err_code != 0 {
+                                format!(
+                                    "发送指令：{} (ID {}) · 返回错误码：{}",
+                                    latest.command_name, latest.command_id, latest.err_code
+                                )
+                            } else {
+                                format!(
+                                    "发送指令：{} (ID {})",
+                                    latest.command_name, latest.command_id
+                                )
+                            };
+                            r.draw_text(
+                                &cmd_txt,
+                                RectF::new(ix, iy, iw, 18.0),
+                                11.6,
+                                500,
+                                Theme::TEXT_PRIMARY,
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            iy += 20.0;
+
+                            let exp_txt = format!(
+                                "预期曲目：{}",
+                                Self::format_track_id_pair(
+                                    &latest.expected_title,
+                                    &latest.expected_adam_id
+                                )
+                            );
+                            r.draw_text(
+                                &exp_txt,
+                                RectF::new(ix, iy, iw, 18.0),
+                                11.4,
+                                400,
+                                Color::rgba(255, 255, 255, 0.76),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            iy += 20.0;
+
+                            let act_txt = format!(
+                                "实际播放：{}",
+                                Self::format_track_id_pair(
+                                    &latest.actual_title,
+                                    &latest.actual_adam_id
+                                )
+                            );
+                            r.draw_text(
+                                &act_txt,
+                                RectF::new(ix, iy, iw, 18.0),
+                                11.4,
+                                400,
+                                Color::rgba(255, 255, 255, 0.76),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            iy += 22.0;
+
+                            if !latest.summary.trim().is_empty() {
                                 r.draw_text(
-                                    note,
-                                    RectF::new(cx + 18.0, cy + 99.0, cw - 36.0, 18.0),
-                                    11.2,
+                                    &latest.summary,
+                                    RectF::new(ix, iy, iw, 30.0),
+                                    11.8,
+                                    500,
+                                    Color::rgb(255, 168, 162),
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                            }
+                            iy += 32.0;
+
+                            if !latest.detail.trim().is_empty() {
+                                r.draw_text(
+                                    &latest.detail,
+                                    RectF::new(ix, iy, iw, 46.0),
+                                    11.1,
+                                    400,
+                                    Color::rgba(255, 255, 255, 0.58),
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                            }
+                            iy += 48.0;
+
+                            if mismatch_cnt > 1 {
+                                let hist_txt = format!(
+                                    "会话内已记录最近 {} 条异常，完整诊断上下文均已写入 amlight.log",
+                                    mismatch_cnt
+                                );
+                                r.draw_text(
+                                    &hist_txt,
+                                    RectF::new(ix, iy, iw, 18.0),
+                                    10.8,
                                     400,
                                     Color::rgba(255, 255, 255, 0.46),
                                     TextAlign::Left,
@@ -1756,167 +2020,9 @@ impl AppUi {
                             }
                         }
                     }
-                }
-
-                // Detailed Playback Mismatch Error Panel (attached inside card whenever mismatches exist)
-                if let Some(latest) = self.recent_playback_mismatches.last().cloned() {
-                    let div_y = cy + base_h;
-                    Self::draw_ipad_divider(r, cx, cw, div_y);
-                    let py = div_y + 10.0;
-
-                    let mut ex = cx + cw - 18.0;
-                    let clr_w = 100.0f32;
-                    ex -= clr_w;
-                    self.draw_ipad_pill_btn(
-                        r,
-                        RectF::new(ex, py, clr_w, 26.0),
-                        "清除错误提示",
-                        None,
-                        true,
-                        Some(UiAction::ClearPlaybackMismatchErrors),
-                    );
-                    let log_w = 118.0f32;
-                    ex -= 6.0 + log_w;
-                    self.draw_ipad_pill_btn(
-                        r,
-                        RectF::new(ex, py, log_w, 26.0),
-                        "打开日志目录",
-                        None,
-                        false,
-                        Some(UiAction::OpenLogsFolder),
-                    );
-
-                    // Error sub-header with crisp red indicator dot
-                    r.fill_circle(cx + 23.0, py + 13.0, 4.2, Theme::ACCENT_RED);
-                    let total_cnt = mismatch_cnt.max(self.playback_mismatch_unread_count as usize);
-                    let hdr_txt = format!(
-                        "播放异常详情 ({} 条 · {})",
-                        total_cnt, latest.timestamp_display
-                    );
-                    r.draw_text(
-                        &hdr_txt,
-                        RectF::new(cx + 34.0, py, (ex - (cx + 34.0) - 8.0).max(120.0), 26.0),
-                        12.8,
-                        600,
-                        Color::rgb(255, 105, 97),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-
-                    let box_rect = RectF::new(cx + 18.0, py + 34.0, cw - 36.0, err_box_h);
-                    r.fill_rounded_rect(box_rect, 10.0, Color::rgba(250, 45, 72, 0.085));
-                    r.stroke_rounded_rect(box_rect, 10.0, Theme::ACCENT_RED.with_alpha(0.26), 1.0);
-
-                    let ix = box_rect.x + 12.0;
-                    let iw = (box_rect.w - 24.0).max(120.0);
-                    let mut iy = box_rect.y + 10.0;
-
-                    let cmd_txt = if latest.err_code != 0 {
-                        format!(
-                            "发送指令：{} (ID {}) · 返回错误码：{}",
-                            latest.command_name, latest.command_id, latest.err_code
-                        )
-                    } else {
-                        format!(
-                            "发送指令：{} (ID {})",
-                            latest.command_name, latest.command_id
-                        )
-                    };
-                    r.draw_text(
-                        &cmd_txt,
-                        RectF::new(ix, iy, iw, 18.0),
-                        11.6,
-                        500,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    iy += 20.0;
-
-                    let exp_txt = format!(
-                        "预期曲目：{}",
-                        Self::format_track_id_pair(
-                            &latest.expected_title,
-                            &latest.expected_adam_id
-                        )
-                    );
-                    r.draw_text(
-                        &exp_txt,
-                        RectF::new(ix, iy, iw, 18.0),
-                        11.4,
-                        400,
-                        Color::rgba(255, 255, 255, 0.76),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    iy += 20.0;
-
-                    let act_txt = format!(
-                        "实际播放：{}",
-                        Self::format_track_id_pair(&latest.actual_title, &latest.actual_adam_id)
-                    );
-                    r.draw_text(
-                        &act_txt,
-                        RectF::new(ix, iy, iw, 18.0),
-                        11.4,
-                        400,
-                        Color::rgba(255, 255, 255, 0.76),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    iy += 22.0;
-
-                    if !latest.summary.trim().is_empty() {
-                        r.draw_text(
-                            &latest.summary,
-                            RectF::new(ix, iy, iw, 30.0),
-                            11.8,
-                            500,
-                            Color::rgb(255, 168, 162),
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                    }
-                    iy += 32.0;
-
-                    if !latest.detail.trim().is_empty() {
-                        r.draw_text(
-                            &latest.detail,
-                            RectF::new(ix, iy, iw, 46.0),
-                            11.1,
-                            400,
-                            Color::rgba(255, 255, 255, 0.58),
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                    }
-                    iy += 48.0;
-
-                    if mismatch_cnt > 1 {
-                        let hist_txt = format!(
-                            "会话内已记录最近 {} 条异常，完整诊断上下文均已写入 amlight.log",
-                            mismatch_cnt
-                        );
-                        r.draw_text(
-                            &hist_txt,
-                            RectF::new(ix, iy, iw, 18.0),
-                            10.8,
-                            400,
-                            Color::rgba(255, 255, 255, 0.46),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                    }
+                    y += sec_h;
                 }
             }
-            y += sec_h;
         }
 
         if active_be != PlaybackBackend::Local {
@@ -2116,11 +2222,14 @@ impl AppUi {
         }
 
         // --------------------------------------------------------------------
-        // Section 4: 外观与显示 (Liquid Glass, Style & Optics, Transparency, Motion, Custom Background, Corner Radius, Close Action)
+        // Section 4: 外观与显示 (Liquid Glass, Custom Background, Close Action + Collapsible 高级显示与动效)
         // --------------------------------------------------------------------
         self.settings_nav
             .record_section_offset(settings_nav::SettingsSectionId::Appearance, y - sec1_base_y);
         {
+            let adv_open = self
+                .settings_nav
+                .is_disclosure_open(settings_nav::SettingsDisclosureSection::AppearanceAdvanced);
             let show_glass_tuning =
                 self.settings.liquid_glass_enabled && !self.settings.reduce_transparency;
             let glass_tuning_h = if show_glass_tuning {
@@ -2134,7 +2243,12 @@ impl AppUi {
                 CustomBgMode::CustomMedia => 76.0 + 60.0 + 60.0,
             };
             let custom_bg_h = 52.0 + custom_bg_detail_h;
-            let card_h = 48.0 * 3.0 + glass_tuning_h + custom_bg_h + 82.0 + 52.0;
+            let adv_expanded_h = if adv_open {
+                glass_tuning_h + 48.0 + 48.0 + 82.0
+            } else {
+                0.0
+            };
+            let card_h = 48.0 + custom_bg_h + 52.0 + 48.0 + adv_expanded_h;
             let foot_h = 34.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -2143,6 +2257,7 @@ impl AppUi {
                 Self::draw_ipad_card_box(r, card, false);
                 let mut py = cy;
 
+                // Row 1: Liquid Glass master toggle (always visible)
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, py, cw, 48.0),
@@ -2155,139 +2270,7 @@ impl AppUi {
                 py += 48.0;
                 Self::draw_ipad_divider(r, cx, cw, py);
 
-                if show_glass_tuning {
-                    // Row 1b: Liquid Glass optical style preset (`自适应` / `清澈通透` / `柔和磨砂`)
-                    r.draw_text(
-                        "液态玻璃风格",
-                        RectF::new(cx + 18.0, py, 156.0, 52.0),
-                        14.2,
-                        400,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    let style_seg_w = (cw - 190.0).clamp(220.0, 326.0);
-                    self.draw_ipad_segmented(
-                        r,
-                        RectF::new(cx + cw - 18.0 - style_seg_w, py + 10.0, style_seg_w, 32.0),
-                        [
-                            (
-                                "自适应",
-                                self.settings.liquid_glass_style == LiquidGlassStyle::Auto,
-                                UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Auto),
-                            ),
-                            (
-                                "清澈通透",
-                                self.settings.liquid_glass_style == LiquidGlassStyle::Clear,
-                                UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Clear),
-                            ),
-                            (
-                                "柔和磨砂",
-                                self.settings.liquid_glass_style == LiquidGlassStyle::Frosted,
-                                UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Frosted),
-                            ),
-                        ],
-                        11.8,
-                        false,
-                    );
-                    py += 52.0;
-                    Self::draw_ipad_divider(r, cx, cw, py);
-
-                    // Row 1c: Optical refraction & edge-capture strength slider (`0%..=180%`)
-                    let cur_refr = self.settings.liquid_glass_refraction.clamp(0.0, 1.8);
-                    r.draw_text(
-                        "光学折射强度",
-                        RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
-                        14.0,
-                        400,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    r.draw_mono_text(
-                        &format!("{:.0}%", cur_refr * 100.0),
-                        RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
-                        12.8,
-                        500,
-                        Color::rgba(255, 255, 255, 0.56),
-                        TextAlign::Right,
-                        true,
-                    );
-                    let refr_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
-                    let refr_hit = RectF::new(refr_bar.x - 6.0, py + 28.0, refr_bar.w + 12.0, 30.0);
-                    self.draw_ipad_slider(
-                        r,
-                        refr_bar,
-                        refr_hit,
-                        cur_refr / 1.8,
-                        matches!(self.active_drag, Some(ActiveDrag::LiquidGlassRefraction(_))),
-                        UiAction::ScrubLiquidGlassRefraction(refr_bar),
-                    );
-                    py += 62.0;
-                    Self::draw_ipad_divider(r, cx, cw, py);
-
-                    // Row 1d: Edge RGB chromatic dispersion strength slider (`0%..=200%`)
-                    let cur_disp = self.settings.liquid_glass_dispersion.clamp(0.0, 2.0);
-                    r.draw_text(
-                        "边缘色散强度",
-                        RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
-                        14.0,
-                        400,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    r.draw_mono_text(
-                        &format!("{:.0}%", cur_disp * 100.0),
-                        RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
-                        12.8,
-                        500,
-                        Color::rgba(255, 255, 255, 0.56),
-                        TextAlign::Right,
-                        true,
-                    );
-                    let disp_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
-                    let disp_hit = RectF::new(disp_bar.x - 6.0, py + 28.0, disp_bar.w + 12.0, 30.0);
-                    self.draw_ipad_slider(
-                        r,
-                        disp_bar,
-                        disp_hit,
-                        cur_disp / 2.0,
-                        matches!(self.active_drag, Some(ActiveDrag::LiquidGlassDispersion(_))),
-                        UiAction::ScrubLiquidGlassDispersion(disp_bar),
-                    );
-                    py += 62.0;
-                    Self::draw_ipad_divider(r, cx, cw, py);
-                }
-
-                self.draw_ipad_toggle_row(
-                    r,
-                    RectF::new(cx, py, cw, 48.0),
-                    202,
-                    "降低透明度",
-                    "",
-                    self.settings.reduce_transparency,
-                    UiAction::ToggleReduceTransparency,
-                );
-                py += 48.0;
-                Self::draw_ipad_divider(r, cx, cw, py);
-
-                self.draw_ipad_toggle_row(
-                    r,
-                    RectF::new(cx, py, cw, 48.0),
-                    203,
-                    "减弱动态效果",
-                    "",
-                    self.settings.reduce_motion,
-                    UiAction::ToggleReduceMotion,
-                );
-                py += 48.0;
-                Self::draw_ipad_divider(r, cx, cw, py);
-
-                // Row 3b: Custom Background Mode (`应用背景`: 默认深黑 / 纯色背景 / 图片与矢量)
+                // Row 2: Custom Background Mode (`应用背景`: 默认深黑 / 纯色背景 / 图片与矢量)
                 r.draw_text(
                     "应用背景",
                     RectF::new(cx + 18.0, py, 148.0, 52.0),
@@ -2687,55 +2670,7 @@ impl AppUi {
                     }
                 }
 
-                // Row 4: Window Corner Radius presets + flat slider
-                let cur_rad = self.settings.window_corner_radius.clamp(0.0, 28.0);
-                r.draw_text(
-                    "沉浸式窗口边框圆角",
-                    RectF::new(cx + 18.0, py + 11.0, 220.0, 22.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                r.draw_mono_text(
-                    &format!("{:.0} px", cur_rad),
-                    RectF::new(cx + cw - 92.0, py + 11.0, 74.0, 22.0),
-                    12.8,
-                    500,
-                    Color::rgba(255, 255, 255, 0.52),
-                    TextAlign::Right,
-                    true,
-                );
-                let rad_seg_w = 248.0f32.min(cw * 0.44);
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + 18.0, py + 41.0, rad_seg_w, 30.0),
-                    [
-                        ("直角 0px", (cur_rad - 0.0).abs() < 0.45, UiAction::SetWindowCornerRadius(0.0)),
-                        ("默认 12px", (cur_rad - 12.0).abs() < 0.45, UiAction::SetWindowCornerRadius(12.0)),
-                        ("大圆角 22px", (cur_rad - 22.0).abs() < 0.45, UiAction::SetWindowCornerRadius(22.0)),
-                    ],
-                    11.5,
-                    false,
-                );
-                let rad_bar_x = cx + 18.0 + rad_seg_w + 16.0;
-                let rad_bar_w = (cx + cw - 24.0 - rad_bar_x).max(80.0);
-                let rad_bar = RectF::new(rad_bar_x, py + 54.0, rad_bar_w, 4.0);
-                let rad_hit = RectF::new(rad_bar.x - 6.0, py + 40.0, rad_bar.w + 12.0, 32.0);
-                self.draw_ipad_slider(
-                    r,
-                    rad_bar,
-                    rad_hit,
-                    cur_rad / 28.0,
-                    matches!(self.active_drag, Some(ActiveDrag::WindowCornerRadius(_))),
-                    UiAction::ScrubWindowCornerRadius(rad_bar),
-                );
-                py += 82.0;
-                Self::draw_ipad_divider(r, cx, cw, py);
-
-                // Row 5: Close Window Behavior (`关闭窗口时`: 每次询问 / 最小化到托盘 / 直接退出)
+                // Row 3: Close Window Behavior (`关闭窗口时`: 每次询问 / 最小化到托盘 / 直接退出)
                 r.draw_text(
                     "关闭窗口时",
                     RectF::new(cx + 18.0, py, 148.0, 52.0),
@@ -2770,6 +2705,240 @@ impl AppUi {
                     11.8,
                     false,
                 );
+                py += 52.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                // Row 4: Progressive Disclosure (`高级显示与动效`)
+                let cur_rad = self.settings.window_corner_radius.clamp(0.0, 28.0);
+                let mut adv_parts: Vec<String> = Vec::with_capacity(4);
+                if show_glass_tuning {
+                    let style_zh = match self.settings.liquid_glass_style {
+                        LiquidGlassStyle::Auto => "自适应",
+                        LiquidGlassStyle::Clear => "清澈通透",
+                        LiquidGlassStyle::Frosted => "柔和磨砂",
+                    };
+                    adv_parts.push(i18n::translate_ui_text(style_zh).into_owned());
+                }
+                adv_parts.push(format!("{:.0}px", cur_rad));
+                if self.settings.reduce_transparency {
+                    adv_parts.push(i18n::translate_ui_text("低透明").into_owned());
+                }
+                if self.settings.reduce_motion {
+                    adv_parts.push(i18n::translate_ui_text("已减弱动效").into_owned());
+                }
+                let adv_summary = adv_parts.join(" · ");
+                self.draw_ipad_value_row(
+                    r,
+                    RectF::new(cx, py, cw, 48.0),
+                    "高级显示与动效",
+                    &adv_summary,
+                    Some(if adv_open {
+                        SfIcon::ChevronDown
+                    } else {
+                        SfIcon::ChevronRight
+                    }),
+                    Some(UiAction::ToggleSettingsDisclosure(
+                        settings_nav::SettingsDisclosureSection::AppearanceAdvanced,
+                    )),
+                );
+                py += 48.0;
+
+                if adv_open {
+                    Self::draw_ipad_divider(r, cx, cw, py);
+
+                    if show_glass_tuning {
+                        // Liquid Glass optical style preset (`自适应` / `清澈通透` / `柔和磨砂`)
+                        r.draw_text(
+                            "液态玻璃风格",
+                            RectF::new(cx + 18.0, py, 156.0, 52.0),
+                            14.2,
+                            400,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let style_seg_w = (cw - 190.0).clamp(220.0, 326.0);
+                        self.draw_ipad_segmented(
+                            r,
+                            RectF::new(cx + cw - 18.0 - style_seg_w, py + 10.0, style_seg_w, 32.0),
+                            [
+                                (
+                                    "自适应",
+                                    self.settings.liquid_glass_style == LiquidGlassStyle::Auto,
+                                    UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Auto),
+                                ),
+                                (
+                                    "清澈通透",
+                                    self.settings.liquid_glass_style == LiquidGlassStyle::Clear,
+                                    UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Clear),
+                                ),
+                                (
+                                    "柔和磨砂",
+                                    self.settings.liquid_glass_style == LiquidGlassStyle::Frosted,
+                                    UiAction::SetLiquidGlassStyle(LiquidGlassStyle::Frosted),
+                                ),
+                            ],
+                            11.8,
+                            false,
+                        );
+                        py += 52.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+
+                        // Optical refraction & edge-capture strength slider (`0%..=180%`)
+                        let cur_refr = self.settings.liquid_glass_refraction.clamp(0.0, 1.8);
+                        r.draw_text(
+                            "光学折射强度",
+                            RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
+                            14.0,
+                            400,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_mono_text(
+                            &format!("{:.0}%", cur_refr * 100.0),
+                            RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
+                            12.8,
+                            500,
+                            Color::rgba(255, 255, 255, 0.56),
+                            TextAlign::Right,
+                            true,
+                        );
+                        let refr_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
+                        let refr_hit =
+                            RectF::new(refr_bar.x - 6.0, py + 28.0, refr_bar.w + 12.0, 30.0);
+                        self.draw_ipad_slider(
+                            r,
+                            refr_bar,
+                            refr_hit,
+                            cur_refr / 1.8,
+                            matches!(self.active_drag, Some(ActiveDrag::LiquidGlassRefraction(_))),
+                            UiAction::ScrubLiquidGlassRefraction(refr_bar),
+                        );
+                        py += 62.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+
+                        // Edge RGB chromatic dispersion strength slider (`0%..=200%`)
+                        let cur_disp = self.settings.liquid_glass_dispersion.clamp(0.0, 2.0);
+                        r.draw_text(
+                            "边缘色散强度",
+                            RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
+                            14.0,
+                            400,
+                            Theme::TEXT_PRIMARY,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_mono_text(
+                            &format!("{:.0}%", cur_disp * 100.0),
+                            RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
+                            12.8,
+                            500,
+                            Color::rgba(255, 255, 255, 0.56),
+                            TextAlign::Right,
+                            true,
+                        );
+                        let disp_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
+                        let disp_hit =
+                            RectF::new(disp_bar.x - 6.0, py + 28.0, disp_bar.w + 12.0, 30.0);
+                        self.draw_ipad_slider(
+                            r,
+                            disp_bar,
+                            disp_hit,
+                            cur_disp / 2.0,
+                            matches!(self.active_drag, Some(ActiveDrag::LiquidGlassDispersion(_))),
+                            UiAction::ScrubLiquidGlassDispersion(disp_bar),
+                        );
+                        py += 62.0;
+                        Self::draw_ipad_divider(r, cx, cw, py);
+                    }
+
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, py, cw, 48.0),
+                        202,
+                        "降低透明度",
+                        "",
+                        self.settings.reduce_transparency,
+                        UiAction::ToggleReduceTransparency,
+                    );
+                    py += 48.0;
+                    Self::draw_ipad_divider(r, cx, cw, py);
+
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, py, cw, 48.0),
+                        203,
+                        "减弱动态效果",
+                        "",
+                        self.settings.reduce_motion,
+                        UiAction::ToggleReduceMotion,
+                    );
+                    py += 48.0;
+                    Self::draw_ipad_divider(r, cx, cw, py);
+
+                    // Window Corner Radius presets + flat slider
+                    r.draw_text(
+                        "沉浸式窗口边框圆角",
+                        RectF::new(cx + 18.0, py + 11.0, 220.0, 22.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_mono_text(
+                        &format!("{:.0} px", cur_rad),
+                        RectF::new(cx + cw - 92.0, py + 11.0, 74.0, 22.0),
+                        12.8,
+                        500,
+                        Color::rgba(255, 255, 255, 0.52),
+                        TextAlign::Right,
+                        true,
+                    );
+                    let rad_seg_w = 248.0f32.min(cw * 0.44);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, py + 41.0, rad_seg_w, 30.0),
+                        [
+                            (
+                                "直角 0px",
+                                (cur_rad - 0.0).abs() < 0.45,
+                                UiAction::SetWindowCornerRadius(0.0),
+                            ),
+                            (
+                                "默认 12px",
+                                (cur_rad - 12.0).abs() < 0.45,
+                                UiAction::SetWindowCornerRadius(12.0),
+                            ),
+                            (
+                                "大圆角 22px",
+                                (cur_rad - 22.0).abs() < 0.45,
+                                UiAction::SetWindowCornerRadius(22.0),
+                            ),
+                        ],
+                        11.5,
+                        false,
+                    );
+                    let rad_bar_x = cx + 18.0 + rad_seg_w + 16.0;
+                    let rad_bar_w = (cx + cw - 24.0 - rad_bar_x).max(80.0);
+                    let rad_bar = RectF::new(rad_bar_x, py + 54.0, rad_bar_w, 4.0);
+                    let rad_hit = RectF::new(rad_bar.x - 6.0, py + 40.0, rad_bar.w + 12.0, 32.0);
+                    self.draw_ipad_slider(
+                        r,
+                        rad_bar,
+                        rad_hit,
+                        cur_rad / 28.0,
+                        matches!(self.active_drag, Some(ActiveDrag::WindowCornerRadius(_))),
+                        UiAction::ScrubWindowCornerRadius(rad_bar),
+                    );
+                    py += 82.0;
+                }
+                debug_assert!((py - (cy + card_h)).abs() < 0.01);
 
                 Self::draw_ipad_section_footer(
                     r,
@@ -3363,12 +3532,28 @@ impl AppUi {
         let viz_extra = if viz_custom_open { 40.0f32 } else { 0.0f32 };
 
         // --------------------------------------------------------------------
-        // Section 6: 歌词显示与动效
+        // Section 6: 歌词显示与动效 (Core controls + Collapsible 排版与字体 & 动效与刷新率)
         // --------------------------------------------------------------------
         self.settings_nav
             .record_section_offset(settings_nav::SettingsSectionId::Lyrics, y - sec1_base_y);
         {
-            let card_h = 82.0 + lyr_extra + 48.0 * 13.0 + 52.0 * 4.0 + 56.0 + 78.0 + 48.0 + 54.0;
+            let typo_open = self
+                .settings_nav
+                .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsTypography);
+            let motion_open = self
+                .settings_nav
+                .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsMotion);
+            let typo_expanded_h = if typo_open {
+                78.0 + 48.0 + 54.0 + 52.0 + 48.0
+            } else {
+                0.0
+            };
+            let motion_expanded_h = if motion_open {
+                82.0 + lyr_extra + 48.0 * 8.0 + 52.0 * 3.0
+            } else {
+                0.0
+            };
+            let card_h = 48.0 * 4.0 + 56.0 + 48.0 * 2.0 + typo_expanded_h + motion_expanded_h;
             let foot_h = 44.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -3377,130 +3562,32 @@ impl AppUi {
                 Self::draw_ipad_card_box(r, card, false);
                 let mut ry = cy;
 
-                // Row 1: Lyrics FPS Cap
-                let lyr_resolved = self
-                    .settings
-                    .lyrics_fps_cap
-                    .resolved_label(mon_hz, self.settings.lyrics_custom_fps);
-                r.draw_text(
-                    "歌词页面刷新率",
-                    RectF::new(cx + 18.0, ry + 11.0, 220.0, 22.0),
-                    14.5,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                r.draw_text(
-                    &format!("当前屏幕 {} Hz · 目标刷新率：{}", mon_hz, lyr_resolved),
-                    RectF::new(cx + 220.0, ry + 12.0, cw - 238.0, 20.0),
-                    11.8,
-                    400,
-                    Color::rgba(255, 255, 255, 0.48),
-                    TextAlign::Right,
-                    true,
-                    false,
-                );
-                let lyr_cap_items: [(&str, bool, UiAction); 5] = std::array::from_fn(|i| {
-                    let cap = FpsCap::ALL[i];
-                    (
-                        cap.label(),
-                        self.settings.lyrics_fps_cap == cap,
-                        UiAction::SetLyricsFpsCap(cap),
-                    )
-                });
-                self.draw_ipad_segmented(
+                // Row 1: Immersive mode toggle (always visible)
+                self.draw_ipad_toggle_row(
                     r,
-                    RectF::new(cx + 18.0, ry + 41.0, cw - 36.0, 32.0),
-                    lyr_cap_items,
-                    11.8,
-                    false,
+                    RectF::new(cx, ry, cw, 48.0),
+                    402,
+                    "歌词页沉浸模式",
+                    "",
+                    self.settings.lyrics_immersive_mode,
+                    UiAction::ToggleLyricsImmersiveMode,
                 );
-                ry += 82.0;
+                ry += 48.0;
 
-                if lyr_custom_open {
-                    let cur_fps = self.settings.lyrics_custom_fps.clamp(30, 360);
-                    let dec_r = RectF::new(cx + 18.0, ry + 4.0, 28.0, 26.0);
-                    self.draw_ipad_pill_btn(
-                        r,
-                        dec_r,
-                        "-",
-                        None,
-                        false,
-                        Some(UiAction::SetLyricsCustomFps(cur_fps.saturating_sub(1).max(30))),
-                    );
-                    let bar_x = cx + 56.0;
-                    let bar_w = (cw - 178.0).max(120.0);
-                    let fps_bar = RectF::new(bar_x, ry + 15.0, bar_w, 4.0);
-                    let fps_hit = RectF::new(bar_x - 6.0, ry + 1.0, bar_w + 12.0, 32.0);
-                    self.draw_ipad_slider(
-                        r,
-                        fps_bar,
-                        fps_hit,
-                        (cur_fps as f32 - 30.0) / 330.0,
-                        matches!(self.active_drag, Some(ActiveDrag::LyricsCustomFps(_))),
-                        UiAction::ScrubLyricsCustomFps(fps_bar),
-                    );
-                    let inc_r = RectF::new(bar_x + bar_w + 10.0, ry + 4.0, 28.0, 26.0);
-                    self.draw_ipad_pill_btn(
-                        r,
-                        inc_r,
-                        "+",
-                        None,
-                        false,
-                        Some(UiAction::SetLyricsCustomFps((cur_fps + 1).min(360))),
-                    );
-                    r.draw_mono_text(
-                        &format!("{} Hz", cur_fps),
-                        RectF::new(inc_r.right() + 8.0, ry + 4.0, 62.0, 26.0),
-                        12.4,
-                        500,
-                        Color::rgba(255, 255, 255, 0.65),
-                        TextAlign::Right,
-                        true,
-                    );
-                    ry += 40.0;
-                }
+                // Row 2: Auto-detect lyrics emphasis toggle (always visible)
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, ry, cw, 48.0),
+                    405,
+                    "自动检测歌词强调",
+                    "",
+                    self.settings.lyrics_auto_emphasis,
+                    UiAction::ToggleLyricsAutoEmphasis,
+                );
+                ry += 48.0;
 
-                for (k, title, on, act) in [
-                    (
-                        401u64,
-                        "后台失焦时歌词页自动降频（60/72 自适应）",
-                        self.settings.lyrics_limit_unfocused_fps,
-                        UiAction::ToggleLyricsLimitUnfocusedFps,
-                    ),
-                    (
-                        402,
-                        "歌词页沉浸模式",
-                        self.settings.lyrics_immersive_mode,
-                        UiAction::ToggleLyricsImmersiveMode,
-                    ),
-                    (
-                        403,
-                        "歌词页流动封面纹理 (FreeBlur)",
-                        self.settings.lyrics_free_blur,
-                        UiAction::ToggleLyricsBlurMode,
-                    ),
-                    (
-                        404,
-                        "西文歌词按词律动",
-                        self.settings.lyrics_latin_by_word,
-                        UiAction::ToggleLyricsLatinByWord,
-                    ),
-                    (
-                        405,
-                        "自动检测歌词强调",
-                        self.settings.lyrics_auto_emphasis,
-                        UiAction::ToggleLyricsAutoEmphasis,
-                    ),
-                ] {
-                    Self::draw_ipad_divider(r, cx, cw, ry);
-                    self.draw_ipad_toggle_row(r, RectF::new(cx, ry, cw, 48.0), k, title, "", on, act);
-                    ry += 48.0;
-                }
-
-                // Independent Emphasis Effect Chips: Tagged vs. Auto-Detected (`[发光] [放大] [飘动]`)
+                // Rows 3–4: Independent Emphasis Effect Chips (`[发光] [放大] [飘动]`)
                 let tagged_fx = self.settings.lyrics_tagged_emphasis_fx;
                 let auto_fx = self.settings.lyrics_auto_emphasis_fx;
                 let auto_emph_on = self.settings.lyrics_auto_emphasis;
@@ -3559,208 +3646,7 @@ impl AppUi {
                     ry += 48.0;
                 }
 
-                for (k, title, on, act) in [
-                    (
-                        410u64,
-                        "英文长词单字符飘动",
-                        self.settings.lyrics_latin_long_word_float,
-                        UiAction::ToggleLyricsLatinLongWordFloat,
-                    ),
-                    (
-                        406,
-                        "歌词进度边界弹性波浪",
-                        self.settings.lyrics_frontier_wave,
-                        UiAction::ToggleLyricsFrontierWave,
-                    ),
-                    (
-                        409,
-                        "中文/日文等方块字扭曲动效",
-                        self.settings.lyrics_cjk_wave_shear,
-                        UiAction::ToggleLyricsCjkWaveShear,
-                    ),
-                    (
-                        407,
-                        "末尾停留整词渐亮",
-                        self.settings.lyrics_end_hold_glow,
-                        UiAction::ToggleLyricsEndHoldGlow,
-                    ),
-                    (
-                        408,
-                        "未唱歌词轻度降采样节能",
-                        self.settings.lyrics_blur_downsample,
-                        UiAction::ToggleLyricsBlurDownsample,
-                    ),
-                    (
-                        411,
-                        "繁体歌词自动隐藏翻译",
-                        self.settings.lyrics_auto_hide_trad_zh_translation,
-                        UiAction::ToggleLyricsAutoHideTradZhTranslation,
-                    ),
-                ] {
-                    Self::draw_ipad_divider(r, cx, cw, ry);
-                    self.draw_ipad_toggle_row(r, RectF::new(cx, ry, cw, 48.0), k, title, "", on, act);
-                    ry += 48.0;
-                }
-
-                Self::draw_ipad_divider(r, cx, cw, ry);
-                r.draw_text(
-                    "英文歌词字间距",
-                    RectF::new(cx + 18.0, ry, 180.0, 52.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let sp_w = (cw - 216.0).min(340.0).max(220.0);
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + cw - 18.0 - sp_w, ry + 10.0, sp_w, 32.0),
-                    [
-                        (
-                            "标准 (0 px)",
-                            self.settings.lyrics_latin_letter_spacing
-                                == LyricsLatinLetterSpacing::Standard,
-                            UiAction::SetLyricsLatinLetterSpacing(
-                                LyricsLatinLetterSpacing::Standard,
-                            ),
-                        ),
-                        (
-                            "紧凑 (-1 px)",
-                            self.settings.lyrics_latin_letter_spacing
-                                == LyricsLatinLetterSpacing::Compact,
-                            UiAction::SetLyricsLatinLetterSpacing(
-                                LyricsLatinLetterSpacing::Compact,
-                            ),
-                        ),
-                        (
-                            "更紧 (-2 px)",
-                            self.settings.lyrics_latin_letter_spacing
-                                == LyricsLatinLetterSpacing::Tighter,
-                            UiAction::SetLyricsLatinLetterSpacing(
-                                LyricsLatinLetterSpacing::Tighter,
-                            ),
-                        ),
-                    ],
-                    11.5,
-                    false,
-                );
-                ry += 52.0;
-
-                Self::draw_ipad_divider(r, cx, cw, ry);
-                r.draw_text(
-                    "歌词上浮距离",
-                    RectF::new(cx + 18.0, ry, 180.0, 52.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let ld_w = (cw - 216.0).min(300.0).max(200.0);
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + cw - 18.0 - ld_w, ry + 10.0, ld_w, 32.0),
-                    [
-                        (
-                            "轻柔",
-                            self.settings.lyrics_lift_distance == LyricsLiftDistance::Small,
-                            UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Small),
-                        ),
-                        (
-                            "适中",
-                            self.settings.lyrics_lift_distance == LyricsLiftDistance::Medium,
-                            UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Medium),
-                        ),
-                        (
-                            "明显",
-                            self.settings.lyrics_lift_distance == LyricsLiftDistance::Large,
-                            UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Large),
-                        ),
-                    ],
-                    11.8,
-                    false,
-                );
-                ry += 52.0;
-
-                Self::draw_ipad_divider(r, cx, cw, ry);
-                r.draw_text(
-                    "非强调歌词附加发光 / 放大",
-                    RectF::new(cx + 18.0, ry, 210.0, 52.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let fx_w = (cw - 246.0).min(340.0).max(220.0);
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + cw - 18.0 - fx_w, ry + 10.0, fx_w, 32.0),
-                    [
-                        (
-                            "关闭",
-                            self.settings.lyrics_non_emphasis_effect == NonEmphasisLyricsEffect::None,
-                            UiAction::SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect::None),
-                        ),
-                        (
-                            "仅发光",
-                            self.settings.lyrics_non_emphasis_effect == NonEmphasisLyricsEffect::GlowOnly,
-                            UiAction::SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect::GlowOnly),
-                        ),
-                        (
-                            "仅放大",
-                            self.settings.lyrics_non_emphasis_effect == NonEmphasisLyricsEffect::ScaleOnly,
-                            UiAction::SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect::ScaleOnly),
-                        ),
-                        (
-                            "发光 + 放大",
-                            self.settings.lyrics_non_emphasis_effect == NonEmphasisLyricsEffect::Both,
-                            UiAction::SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect::Both),
-                        ),
-                    ],
-                    11.5,
-                    false,
-                );
-                ry += 52.0;
-
-                Self::draw_ipad_divider(r, cx, cw, ry);
-                r.draw_text(
-                    "歌词背景渲染管线",
-                    RectF::new(cx + 18.0, ry, 210.0, 52.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let pipe_w = (cw - 246.0).min(280.0).max(196.0);
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + cw - 18.0 - pipe_w, ry + 10.0, pipe_w, 32.0),
-                    [
-                        (
-                            "新版高精度",
-                            self.settings.lyrics_aurora_pipeline
-                                == LyricsAuroraPipeline::HighPrecision,
-                            UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::HighPrecision),
-                        ),
-                        (
-                            "经典轻量",
-                            self.settings.lyrics_aurora_pipeline == LyricsAuroraPipeline::Legacy,
-                            UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::Legacy),
-                        ),
-                    ],
-                    11.8,
-                    false,
-                );
-                ry += 52.0;
-
-                // Lyrics Font Size (`75% - 150%`)
+                // Row 5: Lyrics Font Size (`75% - 150%`, always visible)
                 Self::draw_ipad_divider(r, cx, cw, ry);
                 let cur_scale = self
                     .settings
@@ -3836,60 +3722,9 @@ impl AppUi {
                 );
                 ry += 56.0;
 
-                // Lyrics Font Weight (`Light / Regular / Medium / SemiBold / Bold / ExtraBold`)
+                // Row 6: Progressive Disclosure (`排版与字体`)
                 Self::draw_ipad_divider(r, cx, cw, ry);
                 let cur_weight = self.settings.lyrics_font_style.weight_preset();
-                r.draw_text(
-                    "歌词字体粗细",
-                    RectF::new(cx + 18.0, ry + 9.0, 180.0, 22.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                r.draw_mono_text(
-                    &format!("{}", cur_weight.as_u16()),
-                    RectF::new(cx + cw - 78.0, ry + 10.0, 60.0, 20.0),
-                    11.8,
-                    500,
-                    Color::rgba(255, 255, 255, 0.50),
-                    TextAlign::Right,
-                    true,
-                );
-                let weight_items: [(&str, bool, UiAction); 6] = std::array::from_fn(|i| {
-                    let preset = d2d_renderer::LyricsFontWeightPreset::ALL[i];
-                    (
-                        preset.label_zh(),
-                        cur_weight == preset,
-                        UiAction::SetLyricsFontWeight(preset),
-                    )
-                });
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + 18.0, ry + 37.0, cw - 36.0, 32.0),
-                    weight_items,
-                    11.6,
-                    false,
-                );
-                ry += 78.0;
-
-                // Lyrics Font Italic Toggle
-                Self::draw_ipad_divider(r, cx, cw, ry);
-                self.draw_ipad_toggle_row(
-                    r,
-                    RectF::new(cx, ry, cw, 48.0),
-                    412,
-                    "歌词斜体显示",
-                    "",
-                    self.settings.lyrics_font_style.lyrics_font_italic,
-                    UiAction::ToggleLyricsFontItalic,
-                );
-                ry += 48.0;
-
-                // Custom Lyrics Font Import & Reset
-                Self::draw_ipad_divider(r, cx, cw, ry);
                 let has_custom_font = self.settings.lyrics_font_style.has_custom_font();
                 let custom_font_lbl = if has_custom_font {
                     if self
@@ -3904,8 +3739,8 @@ impl AppUi {
                         )
                         .file_stem()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("自定义字体")
-                        .to_string()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| i18n::translate_ui_text("自定义字体").into_owned())
                     } else {
                         self.settings
                             .lyrics_font_style
@@ -3913,54 +3748,507 @@ impl AppUi {
                             .clone()
                     }
                 } else {
-                    "系统默认".to_string()
+                    i18n::translate_ui_text("系统默认").into_owned()
                 };
-                let reset_w = if has_custom_font { 82.0f32 } else { 0.0f32 };
-                let import_w = 96.0f32;
-                let btns_total_w = import_w + if has_custom_font { reset_w + 8.0 } else { 0.0 };
-                r.draw_text(
-                    "自定义歌词字体",
-                    RectF::new(cx + 18.0, ry + 7.0, (cw - btns_total_w - 48.0).max(120.0), 22.0),
-                    14.2,
-                    400,
-                    Theme::TEXT_PRIMARY,
-                    TextAlign::Left,
-                    true,
-                    false,
+                let typo_summary = format!(
+                    "{} · {}",
+                    i18n::translate_ui_text(cur_weight.label_zh()),
+                    custom_font_lbl
                 );
-                r.draw_text(
-                    &custom_font_lbl,
-                    RectF::new(cx + 18.0, ry + 29.0, (cw - btns_total_w - 48.0).max(120.0), 18.0),
-                    11.8,
-                    500,
-                    if has_custom_font {
-                        Theme::ACCENT_RED.with_alpha(0.92)
-                    } else {
-                        Theme::TEXT_SECONDARY
-                    },
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let import_x = cx + cw - 18.0 - btns_total_w;
-                self.draw_ipad_pill_btn(
+                self.draw_ipad_value_row(
                     r,
-                    RectF::new(import_x, ry + 12.0, import_w, 30.0),
-                    "导入字体...",
-                    None,
-                    false,
-                    Some(UiAction::ImportLyricsCustomFont),
+                    RectF::new(cx, ry, cw, 48.0),
+                    "排版与字体",
+                    &typo_summary,
+                    Some(if typo_open {
+                        SfIcon::ChevronDown
+                    } else {
+                        SfIcon::ChevronRight
+                    }),
+                    Some(UiAction::ToggleSettingsDisclosure(
+                        settings_nav::SettingsDisclosureSection::LyricsTypography,
+                    )),
                 );
-                if has_custom_font {
+                ry += 48.0;
+
+                if typo_open {
+                    // Lyrics Font Weight (`Light / Regular / Medium / SemiBold / Bold / ExtraBold`)
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    r.draw_text(
+                        "歌词字体粗细",
+                        RectF::new(cx + 18.0, ry + 9.0, 180.0, 22.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_mono_text(
+                        &format!("{}", cur_weight.as_u16()),
+                        RectF::new(cx + cw - 78.0, ry + 10.0, 60.0, 20.0),
+                        11.8,
+                        500,
+                        Color::rgba(255, 255, 255, 0.50),
+                        TextAlign::Right,
+                        true,
+                    );
+                    let weight_items: [(&str, bool, UiAction); 6] = std::array::from_fn(|i| {
+                        let preset = d2d_renderer::LyricsFontWeightPreset::ALL[i];
+                        (
+                            preset.label_zh(),
+                            cur_weight == preset,
+                            UiAction::SetLyricsFontWeight(preset),
+                        )
+                    });
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, ry + 37.0, cw - 36.0, 32.0),
+                        weight_items,
+                        11.6,
+                        false,
+                    );
+                    ry += 78.0;
+
+                    // Lyrics Font Italic Toggle
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, ry, cw, 48.0),
+                        412,
+                        "歌词斜体显示",
+                        "",
+                        self.settings.lyrics_font_style.lyrics_font_italic,
+                        UiAction::ToggleLyricsFontItalic,
+                    );
+                    ry += 48.0;
+
+                    // Custom Lyrics Font Import & Reset
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    let reset_w = if has_custom_font { 82.0f32 } else { 0.0f32 };
+                    let import_w = 96.0f32;
+                    let btns_total_w = import_w + if has_custom_font { reset_w + 8.0 } else { 0.0 };
+                    r.draw_text(
+                        "自定义歌词字体",
+                        RectF::new(cx + 18.0, ry + 7.0, (cw - btns_total_w - 48.0).max(120.0), 22.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        &custom_font_lbl,
+                        RectF::new(
+                            cx + 18.0,
+                            ry + 29.0,
+                            (cw - btns_total_w - 48.0).max(120.0),
+                            18.0,
+                        ),
+                        11.8,
+                        500,
+                        if has_custom_font {
+                            Theme::ACCENT_RED.with_alpha(0.92)
+                        } else {
+                            Theme::TEXT_SECONDARY
+                        },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let import_x = cx + cw - 18.0 - btns_total_w;
                     self.draw_ipad_pill_btn(
                         r,
-                        RectF::new(import_x + import_w + 8.0, ry + 12.0, reset_w, 30.0),
-                        "恢复默认",
+                        RectF::new(import_x, ry + 12.0, import_w, 30.0),
+                        "导入字体...",
                         None,
                         false,
-                        Some(UiAction::ResetLyricsCustomFont),
+                        Some(UiAction::ImportLyricsCustomFont),
                     );
+                    if has_custom_font {
+                        self.draw_ipad_pill_btn(
+                            r,
+                            RectF::new(import_x + import_w + 8.0, ry + 12.0, reset_w, 30.0),
+                            "恢复默认",
+                            None,
+                            false,
+                            Some(UiAction::ResetLyricsCustomFont),
+                        );
+                    }
+                    ry += 54.0;
+
+                    // Latin lyrics letter spacing
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    r.draw_text(
+                        "英文歌词字间距",
+                        RectF::new(cx + 18.0, ry, 180.0, 52.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let sp_w = (cw - 216.0).min(340.0).max(220.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - sp_w, ry + 10.0, sp_w, 32.0),
+                        [
+                            (
+                                "标准 (0 px)",
+                                self.settings.lyrics_latin_letter_spacing
+                                    == LyricsLatinLetterSpacing::Standard,
+                                UiAction::SetLyricsLatinLetterSpacing(
+                                    LyricsLatinLetterSpacing::Standard,
+                                ),
+                            ),
+                            (
+                                "紧凑 (-1 px)",
+                                self.settings.lyrics_latin_letter_spacing
+                                    == LyricsLatinLetterSpacing::Compact,
+                                UiAction::SetLyricsLatinLetterSpacing(
+                                    LyricsLatinLetterSpacing::Compact,
+                                ),
+                            ),
+                            (
+                                "更紧 (-2 px)",
+                                self.settings.lyrics_latin_letter_spacing
+                                    == LyricsLatinLetterSpacing::Tighter,
+                                UiAction::SetLyricsLatinLetterSpacing(
+                                    LyricsLatinLetterSpacing::Tighter,
+                                ),
+                            ),
+                        ],
+                        11.5,
+                        false,
+                    );
+                    ry += 52.0;
+
+                    // Auto-hide Traditional Chinese translation toggle
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, ry, cw, 48.0),
+                        411,
+                        "繁体歌词自动隐藏翻译",
+                        "",
+                        self.settings.lyrics_auto_hide_trad_zh_translation,
+                        UiAction::ToggleLyricsAutoHideTradZhTranslation,
+                    );
+                    ry += 48.0;
                 }
+
+                // Row 7: Progressive Disclosure (`动效与刷新率`)
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                let fps_part = match self.settings.lyrics_fps_cap {
+                    FpsCap::Hz60 => "60 Hz".to_string(),
+                    FpsCap::Hz72 => "72 Hz".to_string(),
+                    FpsCap::Adaptive60_72 => i18n::translate_ui_text("自适应 [60/72]").into_owned(),
+                    FpsCap::VSync => i18n::translate_ui_text("垂直同步").into_owned(),
+                    FpsCap::Custom => {
+                        format!("{} Hz", self.settings.lyrics_custom_fps.clamp(30, 360))
+                    }
+                };
+                let lift_zh = match self.settings.lyrics_lift_distance {
+                    LyricsLiftDistance::Small => "轻柔",
+                    LyricsLiftDistance::Medium => "适中",
+                    LyricsLiftDistance::Large => "明显",
+                };
+                let motion_summary = format!("{} · {}", fps_part, i18n::translate_ui_text(lift_zh));
+                self.draw_ipad_value_row(
+                    r,
+                    RectF::new(cx, ry, cw, 48.0),
+                    "动效与刷新率",
+                    &motion_summary,
+                    Some(if motion_open {
+                        SfIcon::ChevronDown
+                    } else {
+                        SfIcon::ChevronRight
+                    }),
+                    Some(UiAction::ToggleSettingsDisclosure(
+                        settings_nav::SettingsDisclosureSection::LyricsMotion,
+                    )),
+                );
+                ry += 48.0;
+
+                if motion_open {
+                    // Lyrics FPS Cap
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    let lyr_resolved = self
+                        .settings
+                        .lyrics_fps_cap
+                        .resolved_label(mon_hz, self.settings.lyrics_custom_fps);
+                    r.draw_text(
+                        "歌词页面刷新率",
+                        RectF::new(cx + 18.0, ry + 11.0, 220.0, 22.0),
+                        14.5,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        &format!("当前屏幕 {} Hz · 目标刷新率：{}", mon_hz, lyr_resolved),
+                        RectF::new(cx + 220.0, ry + 12.0, cw - 238.0, 20.0),
+                        11.8,
+                        400,
+                        Color::rgba(255, 255, 255, 0.48),
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                    let lyr_cap_items: [(&str, bool, UiAction); 5] = std::array::from_fn(|i| {
+                        let cap = FpsCap::ALL[i];
+                        (
+                            cap.label(),
+                            self.settings.lyrics_fps_cap == cap,
+                            UiAction::SetLyricsFpsCap(cap),
+                        )
+                    });
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, ry + 41.0, cw - 36.0, 32.0),
+                        lyr_cap_items,
+                        11.8,
+                        false,
+                    );
+                    ry += 82.0;
+
+                    if lyr_custom_open {
+                        let cur_fps = self.settings.lyrics_custom_fps.clamp(30, 360);
+                        let dec_r = RectF::new(cx + 18.0, ry + 4.0, 28.0, 26.0);
+                        self.draw_ipad_pill_btn(
+                            r,
+                            dec_r,
+                            "-",
+                            None,
+                            false,
+                            Some(UiAction::SetLyricsCustomFps(
+                                cur_fps.saturating_sub(1).max(30),
+                            )),
+                        );
+                        let bar_x = cx + 56.0;
+                        let bar_w = (cw - 178.0).max(120.0);
+                        let fps_bar = RectF::new(bar_x, ry + 15.0, bar_w, 4.0);
+                        let fps_hit = RectF::new(bar_x - 6.0, ry + 1.0, bar_w + 12.0, 32.0);
+                        self.draw_ipad_slider(
+                            r,
+                            fps_bar,
+                            fps_hit,
+                            (cur_fps as f32 - 30.0) / 330.0,
+                            matches!(self.active_drag, Some(ActiveDrag::LyricsCustomFps(_))),
+                            UiAction::ScrubLyricsCustomFps(fps_bar),
+                        );
+                        let inc_r = RectF::new(bar_x + bar_w + 10.0, ry + 4.0, 28.0, 26.0);
+                        self.draw_ipad_pill_btn(
+                            r,
+                            inc_r,
+                            "+",
+                            None,
+                            false,
+                            Some(UiAction::SetLyricsCustomFps((cur_fps + 1).min(360))),
+                        );
+                        r.draw_mono_text(
+                            &format!("{} Hz", cur_fps),
+                            RectF::new(inc_r.right() + 8.0, ry + 4.0, 62.0, 26.0),
+                            12.4,
+                            500,
+                            Color::rgba(255, 255, 255, 0.65),
+                            TextAlign::Right,
+                            true,
+                        );
+                        ry += 40.0;
+                    }
+
+                    for (k, title, on, act) in [
+                        (
+                            401u64,
+                            "后台失焦时歌词页自动降频（60/72 自适应）",
+                            self.settings.lyrics_limit_unfocused_fps,
+                            UiAction::ToggleLyricsLimitUnfocusedFps,
+                        ),
+                        (
+                            403,
+                            "歌词页流动封面纹理 (FreeBlur)",
+                            self.settings.lyrics_free_blur,
+                            UiAction::ToggleLyricsBlurMode,
+                        ),
+                        (
+                            404,
+                            "西文歌词按词律动",
+                            self.settings.lyrics_latin_by_word,
+                            UiAction::ToggleLyricsLatinByWord,
+                        ),
+                        (
+                            410,
+                            "英文长词单字符飘动",
+                            self.settings.lyrics_latin_long_word_float,
+                            UiAction::ToggleLyricsLatinLongWordFloat,
+                        ),
+                        (
+                            406,
+                            "歌词进度边界弹性波浪",
+                            self.settings.lyrics_frontier_wave,
+                            UiAction::ToggleLyricsFrontierWave,
+                        ),
+                        (
+                            409,
+                            "中文/日文等方块字扭曲动效",
+                            self.settings.lyrics_cjk_wave_shear,
+                            UiAction::ToggleLyricsCjkWaveShear,
+                        ),
+                        (
+                            407,
+                            "末尾停留整词渐亮",
+                            self.settings.lyrics_end_hold_glow,
+                            UiAction::ToggleLyricsEndHoldGlow,
+                        ),
+                        (
+                            408,
+                            "未唱歌词轻度降采样节能",
+                            self.settings.lyrics_blur_downsample,
+                            UiAction::ToggleLyricsBlurDownsample,
+                        ),
+                    ] {
+                        Self::draw_ipad_divider(r, cx, cw, ry);
+                        self.draw_ipad_toggle_row(
+                            r,
+                            RectF::new(cx, ry, cw, 48.0),
+                            k,
+                            title,
+                            "",
+                            on,
+                            act,
+                        );
+                        ry += 48.0;
+                    }
+
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    r.draw_text(
+                        "歌词上浮距离",
+                        RectF::new(cx + 18.0, ry, 180.0, 52.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let ld_w = (cw - 216.0).min(300.0).max(200.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - ld_w, ry + 10.0, ld_w, 32.0),
+                        [
+                            (
+                                "轻柔",
+                                self.settings.lyrics_lift_distance == LyricsLiftDistance::Small,
+                                UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Small),
+                            ),
+                            (
+                                "适中",
+                                self.settings.lyrics_lift_distance == LyricsLiftDistance::Medium,
+                                UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Medium),
+                            ),
+                            (
+                                "明显",
+                                self.settings.lyrics_lift_distance == LyricsLiftDistance::Large,
+                                UiAction::SetLyricsLiftDistance(LyricsLiftDistance::Large),
+                            ),
+                        ],
+                        11.8,
+                        false,
+                    );
+                    ry += 52.0;
+
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    r.draw_text(
+                        "非强调歌词附加发光 / 放大",
+                        RectF::new(cx + 18.0, ry, 210.0, 52.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let fx_w = (cw - 246.0).min(340.0).max(220.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - fx_w, ry + 10.0, fx_w, 32.0),
+                        [
+                            (
+                                "关闭",
+                                self.settings.lyrics_non_emphasis_effect
+                                    == NonEmphasisLyricsEffect::None,
+                                UiAction::SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect::None),
+                            ),
+                            (
+                                "仅发光",
+                                self.settings.lyrics_non_emphasis_effect
+                                    == NonEmphasisLyricsEffect::GlowOnly,
+                                UiAction::SetLyricsNonEmphasisEffect(
+                                    NonEmphasisLyricsEffect::GlowOnly,
+                                ),
+                            ),
+                            (
+                                "仅放大",
+                                self.settings.lyrics_non_emphasis_effect
+                                    == NonEmphasisLyricsEffect::ScaleOnly,
+                                UiAction::SetLyricsNonEmphasisEffect(
+                                    NonEmphasisLyricsEffect::ScaleOnly,
+                                ),
+                            ),
+                            (
+                                "发光 + 放大",
+                                self.settings.lyrics_non_emphasis_effect
+                                    == NonEmphasisLyricsEffect::Both,
+                                UiAction::SetLyricsNonEmphasisEffect(NonEmphasisLyricsEffect::Both),
+                            ),
+                        ],
+                        11.5,
+                        false,
+                    );
+                    ry += 52.0;
+
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    r.draw_text(
+                        "歌词背景渲染管线",
+                        RectF::new(cx + 18.0, ry, 210.0, 52.0),
+                        14.2,
+                        400,
+                        Theme::TEXT_PRIMARY,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let pipe_w = (cw - 246.0).min(280.0).max(196.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - pipe_w, ry + 10.0, pipe_w, 32.0),
+                        [
+                            (
+                                "新版高精度",
+                                self.settings.lyrics_aurora_pipeline
+                                    == LyricsAuroraPipeline::HighPrecision,
+                                UiAction::SetLyricsAuroraPipeline(
+                                    LyricsAuroraPipeline::HighPrecision,
+                                ),
+                            ),
+                            (
+                                "经典轻量",
+                                self.settings.lyrics_aurora_pipeline
+                                    == LyricsAuroraPipeline::Legacy,
+                                UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::Legacy),
+                            ),
+                        ],
+                        11.8,
+                        false,
+                    );
+                    ry += 52.0;
+                }
+                debug_assert!((ry - (cy + card_h)).abs() < 0.01);
 
                 Self::draw_ipad_section_footer(
                     r,

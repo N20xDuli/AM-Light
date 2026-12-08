@@ -88,6 +88,31 @@ impl SettingsSectionId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum SettingsDisclosureSection {
+    Diagnostics = 0,
+    AppearanceAdvanced = 1,
+    LyricsTypography = 2,
+    LyricsMotion = 3,
+}
+
+impl SettingsDisclosureSection {
+    pub const COUNT: usize = 4;
+
+    pub const ALL: [SettingsDisclosureSection; Self::COUNT] = [
+        SettingsDisclosureSection::Diagnostics,
+        SettingsDisclosureSection::AppearanceAdvanced,
+        SettingsDisclosureSection::LyricsTypography,
+        SettingsDisclosureSection::LyricsMotion,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DockBarLayout {
     pub bar_rect: RectF,
@@ -178,6 +203,7 @@ pub struct SettingsNavState {
     pub up_wheel_accum: f32,
     pub docked_elapsed_sec: f32,
     pub suppress_spy_until_scroll_settled: bool,
+    pub disclosures: [bool; SettingsDisclosureSection::COUNT],
     last_spy_scroll_y: f32,
 }
 
@@ -207,8 +233,25 @@ impl SettingsNavState {
             up_wheel_accum: 0.0,
             docked_elapsed_sec: 0.0,
             suppress_spy_until_scroll_settled: false,
+            disclosures: [false; SettingsDisclosureSection::COUNT],
             last_spy_scroll_y: 0.0,
         }
+    }
+
+    #[inline]
+    pub fn is_disclosure_open(&self, sec: SettingsDisclosureSection) -> bool {
+        self.disclosures[sec.index()]
+    }
+
+    #[inline]
+    pub fn toggle_disclosure(&mut self, sec: SettingsDisclosureSection) {
+        let idx = sec.index();
+        self.disclosures[idx] = !self.disclosures[idx];
+    }
+
+    #[inline]
+    pub fn set_disclosure_open(&mut self, sec: SettingsDisclosureSection, open: bool) {
+        self.disclosures[sec.index()] = open;
     }
 
     pub fn compute_hero_layout(
@@ -960,5 +1003,29 @@ mod tests {
         assert!(!nav.is_animating());
         assert!(nav.dock_alpha_spring.value.abs() < 1e-4);
         assert!(scroll_y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn disclosures_default_collapsed_and_toggle_independently() {
+        let mut nav = SettingsNavState::new();
+        for sec in SettingsDisclosureSection::ALL {
+            assert!(!nav.is_disclosure_open(sec), "{sec:?} must default collapsed");
+        }
+        assert_eq!(nav.disclosures, [false; SettingsDisclosureSection::COUNT]);
+
+        nav.toggle_disclosure(SettingsDisclosureSection::AppearanceAdvanced);
+        assert!(nav.is_disclosure_open(SettingsDisclosureSection::AppearanceAdvanced));
+        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
+        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::LyricsTypography));
+        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::LyricsMotion));
+
+        nav.set_disclosure_open(SettingsDisclosureSection::Diagnostics, true);
+        assert!(nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
+        nav.set_disclosure_open(SettingsDisclosureSection::Diagnostics, true);
+        assert!(nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
+
+        nav.toggle_disclosure(SettingsDisclosureSection::AppearanceAdvanced);
+        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::AppearanceAdvanced));
+        assert!(nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
     }
 }
