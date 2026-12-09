@@ -998,6 +998,12 @@ impl D2DRenderer {
                 dcomp_device,
                 dcomp_target,
                 dcomp_visual,
+                dcomp_scale_xform: None,
+                dcomp_translate_xform: None,
+                dcomp_transform_group: None,
+                dcomp_effect_group: None,
+                dcomp_window_fx_attached: false,
+                dcomp_window_opacity_attached: false,
                 premultiplied_swapchain,
                 needs_dcomp_commit: false,
                 swap_buffer_count,
@@ -2101,6 +2107,181 @@ impl D2DRenderer {
         let _ = self.recreate_backbuffer_target();
     }
 
+    /// Returns `true` when DirectComposition premultiplied visual transforms are available.
+    #[inline]
+    pub fn supports_dcomp_window_transitions(&self) -> bool {
+        self.premultiplied_swapchain
+            && self.dcomp_device.is_some()
+            && self.dcomp_visual.is_some()
+    }
+
+    /// Returns `true` while any DirectComposition transform or opacity effect is attached to the root visual.
+    #[inline]
+    pub fn is_dcomp_window_transition_attached(&self) -> bool {
+        self.dcomp_window_fx_attached || self.dcomp_window_opacity_attached
+    }
+
+    fn ensure_dcomp_window_fx_objects(&mut self) -> bool {
+        if self.dcomp_scale_xform.is_some()
+            && self.dcomp_translate_xform.is_some()
+            && self.dcomp_transform_group.is_some()
+            && self.dcomp_effect_group.is_some()
+        {
+            return true;
+        }
+        let Some(ref dcomp) = self.dcomp_device else {
+            return false;
+        };
+        unsafe {
+            let Ok(scale) = dcomp.CreateScaleTransform() else {
+                return false;
+            };
+            let Ok(translate) = dcomp.CreateTranslateTransform() else {
+                return false;
+            };
+            let Ok(scale_t) = scale.cast::<IDCompositionTransform>() else {
+                return false;
+            };
+            let Ok(trans_t) = translate.cast::<IDCompositionTransform>() else {
+                return false;
+            };
+            let Ok(group) = dcomp.CreateTransformGroup(&[Some(scale_t), Some(trans_t)]) else {
+                return false;
+            };
+            let Ok(effect) = dcomp.CreateEffectGroup() else {
+                return false;
+            };
+            self.dcomp_scale_xform = Some(scale);
+            self.dcomp_translate_xform = Some(translate);
+            self.dcomp_transform_group = Some(group);
+            self.dcomp_effect_group = Some(effect);
+            true
+        }
+    }
+
+    /// Applies a [`WindowTransitionSample`] to the premultiplied DirectComposition root visual
+    /// (`CreateScaleTransform` + `CreateTranslateTransform` -> `CreateTransformGroup`, plus
+    /// `CreateEffectGroup::SetOpacity2` when `opacity < 1.0`) with ZERO per-frame `ResizeBuffers`.
+    ///
+    /// - When `sample.is_identity()`, delegates directly to [`Self::clear_window_transition_dcomp`]
+    ///   so steady-state DWM resumes direct flip / MPO with zero overhead.
+    /// - Pass `commit_now = true` when arming before a frame presents (e.g. pre-arming
+    ///   `RestoreFromMinimize` at `opacity = 0.0` before `ShowWindow` to eliminate any 1-frame flash).
+    ///   Pass `commit_now = false` during a render frame so `end_window_draw_and_present` batches
+    ///   `dcomp.Commit()` immediately after `Present`.
+    pub fn apply_window_transition_dcomp(
+        &mut self,
+        sample: WindowTransitionSample,
+        commit_now: bool,
+    ) -> bool {
+        if !self.supports_dcomp_window_transitions() {
+            return false;
+        }
+        if sample.is_identity() {
+            self.clear_window_transition_dcomp();
+            return true;
+        }
+        if !self.ensure_dcomp_window_fx_objects() {
+            return false;
+        }
+        let cx_px = (self.width_px as f32) * 0.5;
+        let cy_px = (self.height_px as f32) * 0.5;
+        let sx = if sample.scale_x.is_finite() {
+            sample.scale_x.clamp(0.1, 2.0)
+        } else {
+            1.0
+        };
+        let sy = if sample.scale_y.is_finite() {
+            sample.scale_y.clamp(0.1, 2.0)
+        } else {
+            1.0
+        };
+        let tx_px = if sample.translate_x.is_finite() {
+            sample.translate_x * self.dpi_scale
+        } else {
+            0.0
+        };
+        let ty_px = if sample.translate_y.is_finite() {
+            sample.translate_y * self.dpi_scale
+        } else {
+            0.0
+        };
+        let op = if sample.opacity.is_finite() {
+            sample.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        unsafe {
+            if let (Some(ref scale), Some(ref translate), Some(ref group), Some(ref eff), Some(ref vis), Some(ref dcomp)) = (
+                &self.dcomp_scale_xform,
+                &self.dcomp_translate_xform,
+                &self.dcomp_transform_group,
+                &self.dcomp_effect_group,
+                &self.dcomp_visual,
+                &self.dcomp_device,
+            ) {
+                let _ = scale.SetCenterX2(cx_px);
+                let _ = scale.SetCenterY2(cy_px);
+                let _ = scale.SetScaleX2(sx);
+                let _ = scale.SetScaleY2(sy);
+                let _ = translate.SetOffsetX2(tx_px);
+                let _ = translate.SetOffsetY2(ty_px);
+
+                if !self.dcomp_window_fx_attached {
+                    let _ = vis.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    );
+                    let _ = vis.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT);
+                    let _ = vis.SetTransform(group);
+                    self.dcomp_window_fx_attached = true;
+                }
+
+                if sample.needs_opacity_effect() {
+                    let _ = eff.SetOpacity2(op);
+                    if !self.dcomp_window_opacity_attached {
+                        if let Ok(eff_base) = eff.cast::<IDCompositionEffect>() {
+                            let _ = vis.SetEffect(&eff_base);
+                            self.dcomp_window_opacity_attached = true;
+                        }
+                    }
+                } else if self.dcomp_window_opacity_attached {
+                    let _ = vis.SetEffect(None::<&IDCompositionEffect>);
+                    self.dcomp_window_opacity_attached = false;
+                }
+
+                if commit_now {
+                    let _ = dcomp.Commit();
+                    self.needs_dcomp_commit = false;
+                } else {
+                    self.needs_dcomp_commit = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Unconditionally detaches DirectComposition transform & opacity effect from the root visual
+    /// (`SetTransform(None)` + `SetEffect(None)` + `Commit()`) so steady-state DWM uses direct flip /
+    /// MPO with zero overhead and zero visual artifacts.
+    pub fn clear_window_transition_dcomp(&mut self) {
+        if let (Some(ref vis), Some(ref dcomp)) = (&self.dcomp_visual, &self.dcomp_device) {
+            unsafe {
+                let _ = vis.SetTransform(None::<&IDCompositionTransform>);
+                let _ = vis.SetEffect(None::<&IDCompositionEffect>);
+                let _ = vis.SetBorderMode(DCOMPOSITION_BORDER_MODE_INHERIT);
+                let _ = vis.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT,
+                );
+                let _ = dcomp.Commit();
+            }
+        }
+        self.dcomp_window_fx_attached = false;
+        self.dcomp_window_opacity_attached = false;
+        self.needs_dcomp_commit = false;
+    }
+
     pub fn logical_width(&self) -> f32 {
         (self.width_px as f32) / self.dpi_scale
     }
@@ -2563,9 +2744,13 @@ impl D2DRenderer {
         }
     }
 
-    /// Reads back the finished DXGI swapchain backbuffer via a D3D11 staging texture and writes a
-    /// lossless 32-bit BGRA PNG (un-premultiplying alpha for crisp transparent rounded corners).
-    pub fn save_backbuffer_to_png(&self, out_path: &std::path::Path) -> Result<(), String> {
+    fn write_bgra_to_png(
+        &self,
+        w: u32,
+        h: u32,
+        bgra: &[u8],
+        out_path: &std::path::Path,
+    ) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::GENERIC_WRITE;
@@ -2574,8 +2759,6 @@ impl D2DRenderer {
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-
-        let (w, h, bgra) = self.readback_backbuffer_bgra()?;
         let stride = (w as usize) * 4;
         unsafe {
             let stream = self
@@ -2616,7 +2799,7 @@ impl D2DRenderer {
                 .SetPixelFormat(&mut pixel_fmt)
                 .map_err(|e| format!("WIC frame.SetPixelFormat: {e}"))?;
             frame
-                .WritePixels(h, stride as u32, &bgra)
+                .WritePixels(h, stride as u32, bgra)
                 .map_err(|e| format!("WIC WritePixels: {e}"))?;
             frame.Commit().map_err(|e| format!("WIC frame.Commit: {e}"))?;
             encoder
@@ -2624,6 +2807,274 @@ impl D2DRenderer {
                 .map_err(|e| format!("WIC encoder.Commit: {e}"))?;
             Ok(())
         }
+    }
+
+    /// Reads back the finished DXGI swapchain backbuffer via a D3D11 staging texture and writes a
+    /// lossless 32-bit BGRA PNG (un-premultiplying alpha for crisp transparent rounded corners).
+    pub fn save_backbuffer_to_png(&self, out_path: &std::path::Path) -> Result<(), String> {
+        let (w, h, bgra) = self.readback_backbuffer_bgra()?;
+        self.write_bgra_to_png(w, h, &bgra, out_path)
+    }
+
+    /// Offscreen Direct2D compositor mirror of the DirectComposition visual pipeline.
+    ///
+    /// Copies the last presented swapchain backbuffer into a GPU-readable `ID2D1Bitmap1`, composites
+    /// it onto a premultiplied-alpha offscreen `ID2D1Bitmap1` target using the exact shared
+    /// [`WindowTransitionSample::to_affine_2d`] transform and opacity (`D2D1_INTERPOLATION_MODE_LINEAR`),
+    /// checks `dc.EndDraw()` (`total_d2d_end_draw_errors` tracks any failure), restores the swapchain
+    /// backbuffer target, and returns un-premultiplied 32-bit BGRA pixels `(w, h, bgra)`.
+    pub fn composite_backbuffer_with_window_transition_to_bgra(
+        &mut self,
+        sample: WindowTransitionSample,
+        backdrop_color: Option<Color>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        };
+
+        unsafe {
+            let buf_idx =
+                if self.backbuffer_rotated_after_present.get() && self.swap_buffer_count > 1 {
+                    self.swap_buffer_count - 1
+                } else {
+                    0
+                };
+            let backbuf: ID3D11Texture2D = self
+                .swap_chain
+                .GetBuffer(buf_idx)
+                .map_err(|e| format!("GetBuffer({buf_idx}): {e}"))?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            backbuf.GetDesc(&mut desc);
+            let w = desc.Width;
+            let h = desc.Height;
+            if w == 0 || h == 0 {
+                return Err("zero backbuffer size".to_string());
+            }
+
+            let d3d_dev: ID3D11Device = self
+                .dxgi_device
+                .cast()
+                .map_err(|e| format!("dxgi->d3d11 cast: {e}"))?;
+            let d3d_ctx = d3d_dev
+                .GetImmediateContext()
+                .map_err(|e| format!("GetImmediateContext: {e}"))?;
+
+            // 1. Copy swapchain backbuffer into a GPU-readable SRV texture for D2D DrawBitmap
+            let src_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut src_tex_opt: Option<ID3D11Texture2D> = None;
+            d3d_dev
+                .CreateTexture2D(&src_desc, None, Some(&mut src_tex_opt))
+                .map_err(|e| format!("CreateTexture2D src mirror: {e}"))?;
+            let src_tex = src_tex_opt.ok_or_else(|| "src mirror texture null".to_string())?;
+            let src_dst_res: ID3D11Resource =
+                src_tex.cast().map_err(|e| format!("src_tex cast: {e}"))?;
+            let backbuf_res: ID3D11Resource =
+                backbuf.cast().map_err(|e| format!("backbuf cast: {e}"))?;
+            d3d_ctx.CopyResource(&src_dst_res, &backbuf_res);
+
+            // 2. Create premultiplied-alpha offscreen render target texture for D2D compositing
+            let dst_desc = D3D11_TEXTURE2D_DESC {
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                ..src_desc
+            };
+            let mut dst_tex_opt: Option<ID3D11Texture2D> = None;
+            d3d_dev
+                .CreateTexture2D(&dst_desc, None, Some(&mut dst_tex_opt))
+                .map_err(|e| format!("CreateTexture2D dst mirror: {e}"))?;
+            let dst_tex = dst_tex_opt.ok_or_else(|| "dst mirror texture null".to_string())?;
+
+            let dpi = 96.0 * self.dpi_scale.max(1.0);
+            let src_alpha_mode = if self.premultiplied_swapchain {
+                D2D1_ALPHA_MODE_PREMULTIPLIED
+            } else {
+                D2D1_ALPHA_MODE_IGNORE
+            };
+            let src_surface: IDXGISurface =
+                src_tex.cast().map_err(|e| format!("src IDXGISurface: {e}"))?;
+            let src_bmp = self
+                .dc
+                .CreateBitmapFromDxgiSurface(
+                    &src_surface,
+                    Some(&D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: src_alpha_mode,
+                        },
+                        dpiX: dpi,
+                        dpiY: dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    }),
+                )
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface src: {e}"))?;
+
+            let dst_surface: IDXGISurface =
+                dst_tex.cast().map_err(|e| format!("dst IDXGISurface: {e}"))?;
+            let dst_bmp = self
+                .dc
+                .CreateBitmapFromDxgiSurface(
+                    &dst_surface,
+                    Some(&D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: dpi,
+                        dpiY: dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    }),
+                )
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface dst: {e}"))?;
+
+            // 3. Composite with the exact shared WindowTransitionSample transform & opacity
+            let lw = (w as f32) / self.dpi_scale.max(1.0);
+            let lh = (h as f32) / self.dpi_scale.max(1.0);
+            let [m11, m12, m21, m22, m31, m32] = sample.to_affine_2d(lw, lh, 1.0);
+            let xf = Matrix3x2 {
+                M11: m11,
+                M12: m12,
+                M21: m21,
+                M22: m22,
+                M31: m31,
+                M32: m32,
+            };
+            let dst_rc = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: lw,
+                bottom: lh,
+            };
+            let op = if sample.opacity.is_finite() {
+                sample.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            self.dc.SetTarget(&dst_bmp);
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.dc.BeginDraw();
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let clear_col = backdrop_color.unwrap_or(Color::rgba(0, 0, 0, 0.0));
+            self.dc.Clear(Some(&to_d2d_color(clear_col)));
+            if op > 0.0005 {
+                self.dc.SetTransform(&xf);
+                self.dc.DrawBitmap(
+                    &src_bmp,
+                    Some(&dst_rc),
+                    op,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let hr_end = self.dc.EndDraw(None, None);
+            self.dc_flush_seq.set(self.dc_flush_seq.get().wrapping_add(1));
+
+            // Always restore original swapchain backbuffer target before returning
+            if let Some(ref orig) = self.target_bitmap {
+                self.dc.SetTarget(orig);
+                self.dc.SetDpi(dpi, dpi);
+            } else {
+                self.dc.SetTarget(None);
+            }
+
+            if let Err(e) = hr_end {
+                self.bump_stat(|st| st.d2d_end_draw_errors = st.d2d_end_draw_errors.saturating_add(1));
+                self.total_d2d_end_draw_errors
+                    .set(self.total_d2d_end_draw_errors.get().saturating_add(1));
+                return Err(format!("offscreen window transition compositor EndDraw failed: {e}"));
+            }
+
+            // 4. Read back composited offscreen texture via staging buffer & un-premultiply BGRA
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..src_desc
+            };
+            let mut staging_opt: Option<ID3D11Texture2D> = None;
+            d3d_dev
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
+                .map_err(|e| format!("CreateTexture2D staging mirror: {e}"))?;
+            let staging = staging_opt.ok_or_else(|| "staging mirror texture null".to_string())?;
+            let stg_res: ID3D11Resource =
+                staging.cast().map_err(|e| format!("staging cast: {e}"))?;
+            let dst_res: ID3D11Resource =
+                dst_tex.cast().map_err(|e| format!("dst_tex cast: {e}"))?;
+            d3d_ctx.CopyResource(&stg_res, &dst_res);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            d3d_ctx
+                .Map(&stg_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging mirror: {e}"))?;
+
+            let stride = (w as usize) * 4;
+            let mut bgra = vec![0u8; stride * (h as usize)];
+            let src_base = mapped.pData as *const u8;
+            let row_pitch = mapped.RowPitch as usize;
+            for y in 0..(h as usize) {
+                let src_row = std::slice::from_raw_parts(src_base.add(y * row_pitch), stride);
+                let dst_row = &mut bgra[y * stride..(y + 1) * stride];
+                for x in 0..(w as usize) {
+                    let i = x * 4;
+                    let a = src_row[i + 3];
+                    if a == 255 {
+                        dst_row[i] = src_row[i];
+                        dst_row[i + 1] = src_row[i + 1];
+                        dst_row[i + 2] = src_row[i + 2];
+                        dst_row[i + 3] = 255;
+                    } else if a == 0 {
+                        dst_row[i] = 0;
+                        dst_row[i + 1] = 0;
+                        dst_row[i + 2] = 0;
+                        dst_row[i + 3] = 0;
+                    } else {
+                        let a16 = a as u16;
+                        dst_row[i] = (((src_row[i] as u16) * 255 + a16 / 2) / a16).min(255) as u8;
+                        dst_row[i + 1] =
+                            (((src_row[i + 1] as u16) * 255 + a16 / 2) / a16).min(255) as u8;
+                        dst_row[i + 2] =
+                            (((src_row[i + 2] as u16) * 255 + a16 / 2) / a16).min(255) as u8;
+                        dst_row[i + 3] = a;
+                    }
+                }
+            }
+            d3d_ctx.Unmap(&stg_res, 0);
+            Ok((w, h, bgra))
+        }
+    }
+
+    /// Offscreen Direct2D verification compositor helper writing a deterministic PNG with the exact
+    /// shared [`WindowTransitionSample`] transform & opacity applied.
+    pub fn composite_backbuffer_with_window_transition_to_png(
+        &mut self,
+        sample: WindowTransitionSample,
+        backdrop_color: Option<Color>,
+        out_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let (w, h, bgra) =
+            self.composite_backbuffer_with_window_transition_to_bgra(sample, backdrop_color)?;
+        self.write_bgra_to_png(w, h, &bgra, out_path)
     }
 
     pub fn set_transform(&self, m: &Matrix3x2) {

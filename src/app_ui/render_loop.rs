@@ -153,11 +153,14 @@ impl AppUi {
         } else if perf_d.request_lightweight_trim {
             self.run_lightweight_memory_trim(r);
         }
-        if self.win_max_trans < 1.0 {
+        if self.window_transition.is_active() {
+            let _ = self.window_transition.step(dt, self.settings.reduce_motion);
+            self.win_max_trans = self.window_transition.compat_progress();
+        } else if self.win_max_trans < 1.0 {
             if self.settings.reduce_motion {
                 self.win_max_trans = 1.0;
             } else {
-                self.win_max_trans = (self.win_max_trans + dt / 0.21).min(1.0);
+                self.win_max_trans = (self.win_max_trans + dt / 0.24).min(1.0);
             }
         }
         if self.route == PageRoute::LibAlbums && self.albums_cover_flow {
@@ -1036,6 +1039,7 @@ impl AppUi {
             && !self.has_active_custom_bg_animation
             && !pending_home_settle
             && !r.has_active_artwork_fade()
+            && !self.window_transition.is_active()
             && self.win_max_trans >= 0.998
             && self.cover_launch_anim.is_none()
             && self.cover_return_anim.is_none()
@@ -1327,6 +1331,7 @@ impl AppUi {
                 }
             }
             self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
+            self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0
             } else {
@@ -1459,6 +1464,7 @@ impl AppUi {
                 self.draw_close_prompt_modal(r, win_rect);
             }
             self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
+            self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0
             } else {
@@ -1509,6 +1515,9 @@ impl AppUi {
         };
         self.last_dirty_plan = dirty_plan.clone();
         if !r.begin_draw_dirty(Theme::BG_PRIMARY, &dirty_plan) {
+            if self.window_transition.take_needs_dcomp_reset() {
+                r.clear_window_transition_dcomp();
+            }
             self.last_rendered_motion_seq = cur_global_motion_seq;
             return;
         }
@@ -1612,29 +1621,9 @@ impl AppUi {
             self.sidebar_nav_rect = RectF::default();
         }
 
-        // 1. LAYER 1: Content Layer with smooth nonlinear page-transition entrance!
-        // Plus subtle window maximize/restore centered scale transition (when reduce_motion is OFF)!
-        let max_trans_active = self.win_max_trans < 0.998 && !self.settings.reduce_motion;
-        self.in_window_max_transform = max_trans_active;
-        if max_trans_active {
-            let t = self.win_max_trans.clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            let sc = if self.win_max_going_max {
-                0.972 + 0.028 * ease
-            } else {
-                1.026 - 0.026 * ease
-            };
-            let cx = win_w * 0.5;
-            let cy = win_h * 0.5;
-            r.set_transform(&windows_numerics::Matrix3x2 {
-                M11: sc,
-                M12: 0.0,
-                M21: 0.0,
-                M22: sc,
-                M31: cx * (1.0 - sc),
-                M32: cy * (1.0 - sc),
-            });
-        }
+        // 1. LAYER 1: Content Layer rendered strictly 1:1 into the swapchain backbuffer.
+        // Whole-window Maximize / Restore / Minimize / Restore-from-Minimize transitions run
+        // purely on the DirectComposition visual (zero double-scale, zero per-frame ResizeBuffers).
         // Resolve album backdrop palette early so full-window backdrop spans `0..win_w` seamlessly!
         self.update_album_bg_expand_palette(r);
 
@@ -2031,7 +2020,6 @@ impl AppUi {
                     && self.route != PageRoute::Settings
                     && self.scroll_y <= 2.0
                     && trans_dy.abs() < 0.5
-                    && !max_trans_active
                     && self.cover_launch_anim.is_none()
                     && self.cover_return_anim.is_none()
                     && self.sidebar_open_spring.is_settled_norm()
@@ -2052,13 +2040,11 @@ impl AppUi {
                     sb_layout_w,
                     tb_guard_a,
                     trans_dy,
-                    max_trans_active,
+                    false,
                     lyr_open_t,
                     top_bar_solid_bg.is_some(),
                 );
-                if max_trans_active {
-                    r.set_glass_snapshot_x_rois([(0.0, 0.0); 2], 0, None);
-                } else {
+                {
                     let pill_w = (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
                     let pill_x = content_area.center_x() - pill_w * 0.5;
                     let (top_spans, top_span_count) = if settings_dock_visible {
@@ -2177,10 +2163,6 @@ impl AppUi {
             })
         {
             self.draw_banner_toast(r, content_area, &msg, is_err);
-        }
-        if max_trans_active {
-            r.reset_transform();
-            self.in_window_max_transform = false;
         }
 
         // Decay any hover entries whose items scrolled offscreen so `hover_alphas` reaches empty!
@@ -2318,6 +2300,7 @@ impl AppUi {
 
         // Never combine Present(1..=4, 0) VBlank block with explicit hr_timer wait!
         self.has_active_glass_motion = !self.glass_off() && r.has_active_glass_motion();
+        self.sync_window_transition_to_renderer(r);
         let sync_int = if live_resize_no_vsync {
             0
         } else {
@@ -2371,6 +2354,7 @@ impl AppUi {
             self.last_home_scene_fp = self.compute_home_settled_scene_fp(r, sb_layout_w, tb_guard_a);
             self.settled_home_baseline_valid = !self.has_active_ui_motion_excluding_motion_fade()
                 && !r.has_active_artwork_fade()
+                && !self.window_transition.is_active()
                 && self.win_max_trans >= 0.998
                 && self.cover_launch_anim.is_none()
                 && self.cover_return_anim.is_none()
@@ -2379,6 +2363,21 @@ impl AppUi {
                 && !eq_in_home_content;
         } else {
             self.settled_home_baseline_valid = false;
+        }
+    }
+
+    /// Synchronizes the unified [`WindowTransitionState`] onto the DirectComposition root visual
+    /// (called across Main, Lyrics fast path, Visualizer, and Minimal Mode right before Present).
+    pub(in crate::app_ui) fn sync_window_transition_to_renderer(&mut self, r: &mut D2DRenderer) {
+        if let Some(sample) = self.window_transition.current_sample() {
+            if sample.done && !self.window_transition.is_holding_minimized_visual() {
+                r.clear_window_transition_dcomp();
+                let _ = self.window_transition.take_needs_dcomp_reset();
+            } else {
+                r.apply_window_transition_dcomp(sample, false);
+            }
+        } else if self.window_transition.take_needs_dcomp_reset() {
+            r.clear_window_transition_dcomp();
         }
     }
 

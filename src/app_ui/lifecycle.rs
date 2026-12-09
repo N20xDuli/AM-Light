@@ -524,6 +524,7 @@ impl AppUi {
             cover_return_anim: None,
             win_max_trans: 1.0,
             win_max_going_max: false,
+            window_transition: WindowTransitionState::new(),
             last_mem_trim_at: now
                 .checked_sub(std::time::Duration::from_secs(60))
                 .unwrap_or(now),
@@ -596,7 +597,6 @@ impl AppUi {
             album_bg_expand: None,
             album_bg_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0),
             album_content_trans: None,
-            in_window_max_transform: false,
             backdrop_fp: BackdropFingerprint::default(),
             am_native_guide_expanded: false,
             perf_policy_expanded: false,
@@ -1763,8 +1763,92 @@ impl AppUi {
     }
 
     pub fn on_window_maximize_toggled(&mut self, going_maximized: bool) {
+        self.on_window_maximize_toggled_with_rects(going_maximized, None, None);
+    }
+
+    /// Arms a DirectComposition Maximize or RestoreFromMaximize transition using optional
+    /// pre/post window rectangles in DIPs. Suppressed automatically during borderless fullscreen.
+    pub fn on_window_maximize_toggled_with_rects(
+        &mut self,
+        going_maximized: bool,
+        from_rect: Option<WindowRectDip>,
+        to_rect: Option<WindowRectDip>,
+    ) {
         self.win_max_going_max = going_maximized;
-        self.win_max_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+        if self.is_window_fullscreen {
+            self.win_max_trans = 1.0;
+            return;
+        }
+        let kind = if going_maximized {
+            WindowTransitionKind::Maximize
+        } else {
+            WindowTransitionKind::RestoreFromMaximize
+        };
+        let sample =
+            self.window_transition
+                .start(kind, from_rect, to_rect, self.settings.reduce_motion);
+        self.win_max_trans = if sample.done { 1.0 } else { 0.0 };
+    }
+
+    /// Evaluates `WM_SYSCOMMAND(SC_MINIMIZE)` against `reduce_motion`, re-entry bypass, and
+    /// DirectComposition availability.
+    pub fn handle_syscommand_minimize(
+        &mut self,
+        bypass_reentry: bool,
+        already_minimized_or_hidden: bool,
+        dcomp_available: bool,
+    ) -> MinimizeCommandDecision {
+        let decision = self.window_transition.decide_syscommand_minimize(
+            bypass_reentry,
+            already_minimized_or_hidden,
+            dcomp_available,
+            self.settings.reduce_motion,
+        );
+        self.win_max_trans = self.window_transition.compat_progress();
+        decision
+    }
+
+    /// Arms a `RestoreFromMinimize` glide-in (`scale 0.90->1.0`, `translate_y +28->0 DIP`,
+    /// `opacity 0.0->1.0`), or snaps immediately to identity when `reduce_motion == true`.
+    pub fn arm_restore_from_minimize_transition(&mut self) -> WindowTransitionSample {
+        let sample = self.window_transition.start(
+            WindowTransitionKind::RestoreFromMinimize,
+            None,
+            None,
+            self.settings.reduce_motion,
+        );
+        self.win_max_trans = self.window_transition.compat_progress();
+        sample
+    }
+
+    /// Cancels an in-flight or pending deferred `Minimize` glide-out (e.g. user activated,
+    /// clicked, restored, toggled fullscreen/minimal, or closed the window during the ~155ms glide).
+    pub fn cancel_pending_minimize_transition(&mut self) -> bool {
+        let canceled = self.window_transition.cancel_pending_minimize();
+        if canceled {
+            self.win_max_trans = self.window_transition.compat_progress();
+        }
+        canceled
+    }
+
+    /// Cancels any active window transition and requests DirectComposition reset to identity/1.0.
+    pub fn cancel_window_transition(&mut self) -> bool {
+        let canceled = self.window_transition.cancel_all();
+        if canceled {
+            self.win_max_trans = 1.0;
+        }
+        canceled
+    }
+
+    /// Consumes the pending OS `ShowWindow(SW_MINIMIZE)` trigger once the glide-out completes.
+    pub fn take_pending_os_minimize(&mut self) -> bool {
+        self.window_transition.take_pending_os_minimize()
+    }
+
+    /// Marks the deferred `ShowWindow(SW_MINIMIZE)` complete and requests DComp visual reset.
+    pub fn finish_os_minimize_commit(&mut self) {
+        self.window_transition.finish_os_minimize_commit();
+        self.win_max_trans = 1.0;
     }
 
     pub fn on_key_down(&mut self, vk: u16) -> bool {
@@ -3268,7 +3352,7 @@ impl AppUi {
             morph.radius,
             morph.content_alpha.clamp(0.0, 1.0),
         );
-        let applied_xform = if !self.in_window_max_transform && target.w > 1.0 && target.h > 1.0 {
+        let applied_xform = if target.w > 1.0 && target.h > 1.0 {
             let sx = (morph.rect.w / target.w).clamp(0.25, 1.12);
             let sy = (morph.rect.h / target.h).clamp(0.25, 1.12);
             let su = (sx * 0.5 + sy * 0.5).clamp(0.30, 1.10);
@@ -4061,6 +4145,7 @@ impl AppUi {
         if self.playback_loading
             || self.active_drag.is_some()
             || self.playlist_diff_anim.is_some()
+            || self.window_transition.is_active()
             || self.win_max_trans < 0.998
             || self.cover_launch_anim.is_some()
             || self.cover_return_anim.is_some()
@@ -4151,6 +4236,9 @@ impl AppUi {
     /// monitor refresh rate, window focus state, and independent Visualizer/Lyrics settings.
     pub fn effective_frame_pacing(&self) -> (u32, u32, Option<u64>) {
         let mon = self.current_monitor_hz.clamp(30, 500);
+        if self.window_transition.is_active() {
+            return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
+        }
         if self.show_lyrics_overlay || self.lyrics_open_spring.value > 0.004 {
             let focused = resolve_cap_sync_and_hz(
                 self.settings.lyrics_fps_cap,
@@ -4283,6 +4371,9 @@ impl AppUi {
     pub fn needs_continuous_animation(&self) -> bool {
         if self.is_window_minimized {
             return false;
+        }
+        if self.window_transition.is_active() {
+            return true;
         }
         if self.playback_loading
             || self.playlist_diff_anim.is_some()

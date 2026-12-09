@@ -56,6 +56,7 @@ pub mod viz_support;
 pub mod viz_wmp;
 #[cfg(feature = "full-app")]
 pub mod watchdog;
+pub mod window_transition;
 
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod app_ui;
@@ -625,9 +626,9 @@ mod win_app {
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
         HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
         IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
-        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN,
-        SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SIZE_MINIMIZED,
+        SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
         SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
         WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
@@ -635,9 +636,9 @@ mod win_app {
         WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
         WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
-        WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+        WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+        WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_TRAYICON: u32 = WM_APP + 42;
@@ -668,6 +669,12 @@ mod win_app {
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
         /// Saved pre-fullscreen window style & desktop placement before entering borderless fullscreen.
         saved_fullscreen_window: Option<crate::SavedFullscreenWindow>,
+        /// Last settled visible window rect in DIPs (anchors DirectComposition Maximize/Unmaximize transforms).
+        last_window_rect_dip: Option<crate::window_transition::WindowRectDip>,
+        /// Internal re-entry bypass flag so deferred `ShowWindow(SW_MINIMIZE)` never loops.
+        bypass_minimize_intercept: bool,
+        /// Suppresses spurious maximize/unmaximize transitions while switching borderless fullscreen or minimal mode.
+        suppress_maximize_transition: bool,
         /// Set true when exiting via Tray menu "退出 AM Light" or confirmed close exit.
         force_exit: bool,
         tray_added: bool,
@@ -893,11 +900,83 @@ mod win_app {
         }
     }
 
+    unsafe fn query_window_rect_dip(
+        hwnd: HWND,
+        scale: f32,
+    ) -> Option<crate::window_transition::WindowRectDip> {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_ok() {
+            crate::window_transition::WindowRectDip::from_ltrb_px(
+                wr.left, wr.top, wr.right, wr.bottom, scale,
+            )
+        } else {
+            None
+        }
+    }
+
+    fn cancel_pending_minimize_in_ctx(ctx: &mut WindowContext) -> bool {
+        if ctx.ui.cancel_pending_minimize_transition() {
+            let _ = ctx.ui.window_transition.take_needs_dcomp_reset();
+            ctx.renderer.clear_window_transition_dcomp();
+            ctx.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn arm_restore_from_minimize_in_ctx(ctx: &mut WindowContext) {
+        let sample = ctx.ui.arm_restore_from_minimize_transition();
+        if sample.done {
+            let _ = ctx.ui.window_transition.take_needs_dcomp_reset();
+            ctx.renderer.clear_window_transition_dcomp();
+        } else {
+            ctx.renderer.apply_window_transition_dcomp(sample, true);
+        }
+        ctx.dirty = true;
+    }
+
+    /// Commits a deferred OS `ShowWindow(hwnd, SW_MINIMIZE)` outside `WIN_CTX` once the ~155ms
+    /// DirectComposition glide-out completes (`opacity == 0.0`), guarded by `bypass_minimize_intercept`
+    /// so `WM_SYSCOMMAND` can never re-enter or loop. Returns `true` if `SW_MINIMIZE` was issued.
+    unsafe fn flush_pending_os_minimize_if_needed(hwnd: HWND) -> bool {
+        let mut should_minimize = false;
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    if ctx.ui.take_pending_os_minimize() {
+                        ctx.bypass_minimize_intercept = true;
+                        should_minimize = true;
+                    }
+                }
+            }
+        });
+        if !should_minimize {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    ctx.bypass_minimize_intercept = false;
+                    ctx.ui.finish_os_minimize_commit();
+                    if ctx.ui.window_transition.take_needs_dcomp_reset() {
+                        ctx.renderer.clear_window_transition_dcomp();
+                    }
+                }
+            }
+        });
+        true
+    }
+
     unsafe fn hide_window_to_tray(hwnd: HWND) {
         let mut snapshot: Option<(bool, HICON, String, bool, bool)> = None;
         WIN_CTX.with(|cell| {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
+                    let _ = ctx.ui.cancel_window_transition();
+                    let _ = ctx.ui.window_transition.take_needs_dcomp_reset();
+                    ctx.renderer.clear_window_transition_dcomp();
                     let tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
                     let cancel_timer = ctx.tray_tooltip_timer_armed;
                     ctx.tray_tooltip_timer_armed = false;
@@ -946,6 +1025,13 @@ mod win_app {
 
         if tray_ok {
             crate::logger::info("tray", "Hiding main window to system tray (SW_HIDE)");
+            WIN_CTX.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(ctx) = borrow.as_mut() {
+                        ctx.ui.pause_motion_art_for_minimize();
+                    }
+                }
+            });
             let _ = ShowWindow(hwnd, SW_HIDE);
             if !hint_shown {
                 let balloon_ok = show_tray_minimized_balloon(hwnd);
@@ -982,6 +1068,21 @@ mod win_app {
     }
 
     unsafe fn restore_and_focus_window(hwnd: HWND) {
+        let restoring_from_hidden_or_iconic =
+            IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    if !cancel_pending_minimize_in_ctx(ctx)
+                        && (restoring_from_hidden_or_iconic || ctx.ui.is_window_minimized)
+                    {
+                        // Pre-arm RestoreFromMinimize BEFORE ShowWindow so frame 0 starts at
+                        // opacity 0.0 / scale 0.90 / +28 DIP with ZERO 1-frame full-opacity flash!
+                        arm_restore_from_minimize_in_ctx(ctx);
+                    }
+                }
+            }
+        });
         let _ = ShowWindow(hwnd, SW_SHOW);
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -991,7 +1092,7 @@ mod win_app {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
                     ctx.ui.resume_from_minimize();
-                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                    let _ = sync_window_geometry_if_needed(hwnd, ctx, true);
                     ctx.dirty = true;
                 }
             }
@@ -1144,7 +1245,11 @@ mod win_app {
         ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
     }
 
-    unsafe fn sync_window_geometry_if_needed(hwnd: HWND, ctx: &mut WindowContext) -> bool {
+    unsafe fn sync_window_geometry_if_needed(
+        hwnd: HWND,
+        ctx: &mut WindowContext,
+        suppress_max_anim: bool,
+    ) -> bool {
         if IsIconic(hwnd).as_bool() {
             return false;
         }
@@ -1159,6 +1264,7 @@ mod win_app {
         }
         let maximized = IsZoomed(hwnd).as_bool();
         let scale = dpi_scale_for_hwnd(hwnd);
+        let cur_rect_dip = query_window_rect_dip(hwnd, scale);
         let prev_max = ctx.ui.is_window_maximized;
         let max_changed = maximized != prev_max;
         let changed = w_px != ctx.renderer.width_px
@@ -1167,12 +1273,28 @@ mod win_app {
             || max_changed;
         if changed {
             ctx.ui.is_window_maximized = maximized;
-            if max_changed && !ctx.ui.is_window_fullscreen {
-                ctx.ui.on_window_maximize_toggled(maximized);
+            if max_changed
+                && !suppress_max_anim
+                && !ctx.suppress_maximize_transition
+                && !ctx.ui.is_window_fullscreen
+                && !ctx.ui.window_transition.is_kind(
+                    crate::window_transition::WindowTransitionKind::RestoreFromMinimize,
+                )
+            {
+                ctx.ui.on_window_maximize_toggled_with_rects(
+                    maximized,
+                    ctx.last_window_rect_dip,
+                    cur_rect_dip,
+                );
             }
             ctx.renderer.resize(w_px, h_px, scale);
             ctx.ui.lyrics_view.on_viewport_changed();
             ctx.dirty = true;
+        }
+        if !ctx.suppress_maximize_transition {
+            if let Some(r_dip) = cur_rect_dip {
+                ctx.last_window_rect_dip = Some(r_dip);
+            }
         }
         changed
     }
@@ -1429,6 +1551,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
                             ctx.in_sizemove = true;
                             ctx.last_modal_render = Instant::now();
                         }
@@ -1447,7 +1570,7 @@ mod win_app {
                             ctx.in_sizemove = false;
                             ctx.force_mon_refresh = true;
                             refresh_window_monitor_metrics(hwnd, ctx, true);
-                            let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                             ctx.dirty = true;
                         }
                     }
@@ -1501,7 +1624,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 if ctx.in_sizemove {
-                                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                    let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                                     {
                                         let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
                                         let _ = ctx.ui.drain_messages(&mut ctx.renderer);
@@ -1531,15 +1654,108 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_SYSCOMMAND => {
+                let cmd = crate::window_transition::syscommand_code(wparam.0);
+                if cmd == crate::window_transition::SC_MINIMIZE_CMD {
+                    let mut intercept_for_anim = false;
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let already_iconic = IsIconic(hwnd).as_bool()
+                                    || !IsWindowVisible(hwnd).as_bool();
+                                let decision = ctx.ui.handle_syscommand_minimize(
+                                    ctx.bypass_minimize_intercept,
+                                    already_iconic,
+                                    ctx.renderer.supports_dcomp_window_transitions(),
+                                );
+                                match decision {
+                                    crate::window_transition::MinimizeCommandDecision::AnimateDeferred => {
+                                        if let Some(sample) = ctx.ui.window_transition.current_sample() {
+                                            ctx.renderer.apply_window_transition_dcomp(sample, true);
+                                        }
+                                        ctx.dirty = true;
+                                        intercept_for_anim = true;
+                                    }
+                                    crate::window_transition::MinimizeCommandDecision::SwallowDuplicate => {
+                                        intercept_for_anim = true;
+                                    }
+                                    crate::window_transition::MinimizeCommandDecision::CommitOsImmediately => {
+                                        if ctx.ui.window_transition.take_needs_dcomp_reset() {
+                                            ctx.renderer.clear_window_transition_dcomp();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if intercept_for_anim {
+                        return LRESULT(0);
+                    }
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                } else if cmd == crate::window_transition::SC_RESTORE_CMD {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if !cancel_pending_minimize_in_ctx(ctx)
+                                    && (IsIconic(hwnd).as_bool() || ctx.ui.is_window_minimized)
+                                {
+                                    // Pre-arm RestoreFromMinimize BEFORE DefWindowProcW unhides the HWND
+                                    // so frame 0 is already at opacity 0.0 (zero 1-frame full-opacity flash).
+                                    arm_restore_from_minimize_in_ctx(ctx);
+                                }
+                            }
+                        }
+                    });
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                } else if cmd == crate::window_transition::SC_MAXIMIZE_CMD
+                    || cmd == crate::window_transition::SC_CLOSE_CMD
+                {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let _ = cancel_pending_minimize_in_ctx(ctx);
+                            }
+                        }
+                    });
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_SHOWWINDOW => {
+                if wparam.0 != 0 {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if !cancel_pending_minimize_in_ctx(ctx)
+                                    && ctx.ui.is_window_minimized
+                                    && !ctx.ui.window_transition.is_kind(
+                                        crate::window_transition::WindowTransitionKind::RestoreFromMinimize,
+                                    )
+                                {
+                                    arm_restore_from_minimize_in_ctx(ctx);
+                                }
+                            }
+                        }
+                    });
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_SIZE => {
                 let w_px = (lparam.0 as u32) & 0xFFFF;
                 let h_px = ((lparam.0 as u32) >> 16) & 0xFFFF;
-                let iconic = IsIconic(hwnd).as_bool();
+                let iconic =
+                    wparam.0 == (SIZE_MINIMIZED as usize) || IsIconic(hwnd).as_bool();
                 if iconic {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 let was_min = ctx.ui.is_window_minimized;
+                                ctx.ui.finish_os_minimize_commit();
+                                if ctx.ui.window_transition.take_needs_dcomp_reset() {
+                                    ctx.renderer.clear_window_transition_dcomp();
+                                }
                                 ctx.ui.pause_motion_art_for_minimize();
                                 if !was_min
                                     && (ctx.ui.is_aggressive_memory_trim_enabled()
@@ -1555,8 +1771,16 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
+                                let was_min = ctx.ui.is_window_minimized;
                                 ctx.ui.resume_from_minimize();
-                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                if was_min
+                                    && !ctx.ui.window_transition.is_kind(
+                                        crate::window_transition::WindowTransitionKind::RestoreFromMinimize,
+                                    )
+                                {
+                                    arm_restore_from_minimize_in_ctx(ctx);
+                                }
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx, was_min);
                                 // Real-time live layout + non-blocking D2D/DComp present during resize/restore!
                                 let dt = ctx
                                     .last_modal_render
@@ -1587,7 +1811,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 ctx.force_mon_refresh = true;
-                                if sync_window_geometry_if_needed(hwnd, ctx) {
+                                if sync_window_geometry_if_needed(hwnd, ctx, false) {
                                     ctx.dirty = true;
                                 }
                             }
@@ -1627,7 +1851,7 @@ mod win_app {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.force_mon_refresh = true;
                             refresh_window_monitor_metrics(hwnd, ctx, true);
-                            let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                             ctx.ui.lyrics_view.on_viewport_changed();
                             ctx.dirty = true;
                         }
@@ -1643,7 +1867,11 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.ui.is_window_focused = !deactivated;
-                            if deactivated {
+                            if !deactivated {
+                                // Cancel-on-activate safety: abort any in-flight deferred minimize
+                                // glide-out immediately so the window stays visible & responsive!
+                                let _ = cancel_pending_minimize_in_ctx(ctx);
+                            } else {
                                 // P1-6: Restrict heavy SetProcessWorkingSetSize / IDXGIDevice3::Trim()
                                 // to minimized state; visible unfocused windows (e.g. second-monitor
                                 // Lyrics) only run zero-stall lightweight cache shrink!
@@ -1706,7 +1934,7 @@ mod win_app {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.force_mon_refresh = true;
                             refresh_window_monitor_metrics(hwnd, ctx, true);
-                            let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                             ctx.ui.lyrics_view.on_viewport_changed();
                             ctx.dirty = true;
                         }
@@ -1721,7 +1949,7 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                                 if ctx.in_sizemove {
                                     let dt = ctx
                                         .last_modal_render
@@ -1785,6 +2013,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
                             ctx.ui.on_mouse_down(px / scale, py / scale);
                             ctx.dirty = true;
                         }
@@ -1874,6 +2103,13 @@ mod win_app {
             }
 
             WM_SYSKEYDOWN => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
+                        }
+                    }
+                });
                 let vk = wparam.0 as u16;
                 let alt_down = (lparam.0 & (1 << 29)) != 0;
                 let is_repeat = (lparam.0 & (1 << 30)) != 0;
@@ -1935,6 +2171,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
                             if vk == VK_ESCAPE.0 {
                                 handled = ctx.ui.handle_escape_key();
                             } else if crate::is_f11_fullscreen_shortcut(vk, alt, ctrl, shift)
@@ -2046,6 +2283,8 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
+                            ctx.suppress_maximize_transition = true;
                             let enter = ctx.ui.minimal_mode;
                             if enter {
                                 if ctx.saved_normal_window.is_none() {
@@ -2136,12 +2375,25 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx, true);
+                                ctx.suppress_maximize_transition = false;
+                                let scale_after = dpi_scale_for_hwnd(hwnd);
+                                if let Some(r_dip) = query_window_rect_dip(hwnd, scale_after) {
+                                    ctx.last_window_rect_dip = Some(r_dip);
+                                }
                                 ctx.dirty = true;
                             }
                         }
                     });
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.suppress_maximize_transition = false;
+                            }
+                        }
+                    });
                 }
                 LRESULT(0)
             }
@@ -2156,6 +2408,8 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
+                            ctx.suppress_maximize_transition = true;
                             if ctx.ui.is_window_fullscreen {
                                 action = Some(FsSyncAction::Enter {
                                     already_saved: ctx.saved_fullscreen_window.is_some(),
@@ -2282,13 +2536,26 @@ mod win_app {
                             if let Some(ctx) = borrow.as_mut() {
                                 ctx.force_mon_refresh = true;
                                 refresh_window_monitor_metrics(hwnd, ctx, true);
-                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx, true);
+                                ctx.suppress_maximize_transition = false;
+                                let scale_after = dpi_scale_for_hwnd(hwnd);
+                                if let Some(r_dip) = query_window_rect_dip(hwnd, scale_after) {
+                                    ctx.last_window_rect_dip = Some(r_dip);
+                                }
                                 ctx.ui.lyrics_view.on_viewport_changed();
                                 ctx.dirty = true;
                             }
                         }
                     });
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.suppress_maximize_transition = false;
+                            }
+                        }
+                    });
                 }
                 LRESULT(0)
             }
@@ -2377,6 +2644,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
                             if ctx.force_exit {
                                 already_forced = true;
                             } else {
@@ -2814,6 +3082,9 @@ mod win_app {
                     force_mon_refresh: false,
                     saved_normal_window: None,
                     saved_fullscreen_window: None,
+                    last_window_rect_dip: query_window_rect_dip(hwnd, scale),
+                    bypass_minimize_intercept: false,
+                    suppress_maximize_transition: false,
                     force_exit: false,
                     tray_added,
                     tray_icon,
@@ -2856,7 +3127,7 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             if !is_minimized {
-                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                             }
                             let force_mon = ctx.force_mon_refresh;
                             ctx.force_mon_refresh = false;
@@ -2916,7 +3187,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 if !IsIconic(hwnd).as_bool() {
-                                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                    let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                                 }
                                 ctx.ui.current_monitor_hz = ctx.monitor_hz;
                                 ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
@@ -2937,6 +3208,13 @@ mod win_app {
                             crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in animating render");
                         }
                     });
+
+                    // Commit deferred OS minimize outside WIN_CTX borrow right after the final
+                    // opacity-0.0 frame presented, skipping frame wait so idle sleep engages immediately!
+                    if flush_pending_os_minimize_if_needed(hwnd) {
+                        next_sw_deadline = None;
+                        continue;
+                    }
 
                     // Single-source pacing:
                     // - Focused hardware VSync (`sync_interval > 0`): driven by DXGI VBlank; only guard occluded early return.
@@ -3041,7 +3319,7 @@ mod win_app {
                         WIN_CTX.with(|cell| {
                             if let Ok(mut borrow) = cell.try_borrow_mut() {
                                 if let Some(ctx) = borrow.as_mut() {
-                                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                    let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                                     ctx.ui.current_monitor_hz = ctx.monitor_hz;
                                     ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
                                     ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
@@ -3060,6 +3338,9 @@ mod win_app {
                                 crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in idle draw");
                             }
                         });
+                        if flush_pending_os_minimize_if_needed(hwnd) {
+                            continue;
+                        }
                         // Re-check if that state change started an animation before sleeping!
                         let started_anim = WIN_CTX.with(|cell| {
                             cell.try_borrow()

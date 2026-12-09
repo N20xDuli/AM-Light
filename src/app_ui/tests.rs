@@ -6681,3 +6681,557 @@ fn offscreen_d2d_fullscreen_lyrics_and_visualizer_visual_proof() {
         }
     }
 }
+
+#[test]
+fn window_transition_fullscreen_suppression_reduce_motion_and_cancel_wiring() {
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = false;
+    ui.is_window_minimized = false;
+
+    // 1. Fullscreen suppression: toggling maximize while in borderless fullscreen must NOT arm transform
+    ui.route = PageRoute::Visualizer;
+    assert!(ui.set_fullscreen_mode(true));
+    assert!(ui.is_window_fullscreen);
+    ui.on_window_maximize_toggled_with_rects(
+        true,
+        Some(WindowRectDip::new(100.0, 80.0, 1100.0, 700.0)),
+        Some(WindowRectDip::new(0.0, 0.0, 1920.0, 1080.0)),
+    );
+    assert!(
+        !ui.window_transition.is_active(),
+        "borderless fullscreen must suppress spurious maximize transition"
+    );
+    assert_eq!(ui.win_max_trans, 1.0);
+    assert!(ui.set_fullscreen_mode(false));
+
+    // 2. Normal Maximize / Unmaximize arm transition & wake animation loop cleanly
+    ui.on_window_maximize_toggled_with_rects(
+        true,
+        Some(WindowRectDip::new(100.0, 80.0, 1100.0, 700.0)),
+        Some(WindowRectDip::new(0.0, 0.0, 1920.0, 1040.0)),
+    );
+    assert!(ui.window_transition.is_kind(WindowTransitionKind::Maximize));
+    assert!(ui.needs_continuous_animation());
+    assert_eq!(ui.effective_frame_pacing().0, 1, "active transition must pace at native VSync");
+
+    // 3. Deferred Minimize + cancel-on-fullscreen / cancel-on-minimal safety
+    assert_eq!(
+        ui.handle_syscommand_minimize(false, false, true),
+        MinimizeCommandDecision::AnimateDeferred
+    );
+    assert!(ui.window_transition.is_minimizing());
+    assert!(ui.set_fullscreen_mode(true));
+    assert!(
+        !ui.window_transition.is_minimizing(),
+        "entering fullscreen during minimize glide-out must cancel pending minimize"
+    );
+    assert!(ui.window_transition.take_needs_dcomp_reset());
+    assert!(ui.set_fullscreen_mode(false));
+
+    assert_eq!(
+        ui.handle_syscommand_minimize(false, false, true),
+        MinimizeCommandDecision::AnimateDeferred
+    );
+    ui.set_minimal_mode(true);
+    assert!(
+        !ui.window_transition.is_minimizing(),
+        "entering minimal mode during minimize glide-out must cancel pending minimize"
+    );
+    assert!(ui.window_transition.take_needs_dcomp_reset());
+    ui.set_minimal_mode(false);
+
+    // 4. reduce_motion == true snaps all 4 transitions immediately on frame 0
+    ui.settings.reduce_motion = true;
+    ui.on_window_maximize_toggled(true);
+    assert!(!ui.window_transition.is_active());
+    assert_eq!(ui.win_max_trans, 1.0);
+    assert!(ui.window_transition.take_needs_dcomp_reset());
+
+    ui.on_window_maximize_toggled(false);
+    assert!(!ui.window_transition.is_active());
+    assert!(ui.window_transition.take_needs_dcomp_reset());
+
+    assert_eq!(
+        ui.handle_syscommand_minimize(false, false, true),
+        MinimizeCommandDecision::CommitOsImmediately
+    );
+    assert!(!ui.window_transition.is_active());
+    assert!(ui.window_transition.take_needs_dcomp_reset());
+
+    let res_s = ui.arm_restore_from_minimize_transition();
+    assert_eq!(res_s, WindowTransitionSample::IDENTITY);
+    assert!(!ui.window_transition.is_active());
+    assert!(ui.window_transition.take_needs_dcomp_reset());
+}
+
+#[test]
+fn offscreen_d2d_window_transitions_visual_proof() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    crate::audio_viz::set_viz_subscribed(false);
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightWindowTransProofTest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_WINDOW_TRANSITION_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // Upload vibrant synthetic artwork so Home cards, MiniPlayer, and Lyrics look rich and realistic
+    let covers: [(&str, [Color; 4], (f32, f32, f32)); 4] = [
+        (
+            "https://proof.amlight.local/covers/wt_midnight.jpg",
+            [
+                Color::rgb(230, 62, 108),
+                Color::rgb(54, 132, 232),
+                Color::rgb(26, 36, 98),
+                Color::rgb(248, 152, 92),
+            ],
+            (225.0, 66.0, 114.0),
+        ),
+        (
+            "https://proof.amlight.local/covers/wt_cyan.jpg",
+            [
+                Color::rgb(34, 184, 214),
+                Color::rgb(30, 96, 178),
+                Color::rgb(18, 42, 74),
+                Color::rgb(132, 224, 235),
+            ],
+            (46.0, 188.0, 214.0),
+        ),
+        (
+            "https://proof.amlight.local/covers/wt_amber.jpg",
+            [
+                Color::rgb(236, 134, 48),
+                Color::rgb(184, 58, 72),
+                Color::rgb(78, 28, 44),
+                Color::rgb(248, 206, 116),
+            ],
+            (236.0, 138.0, 56.0),
+        ),
+        (
+            "https://proof.amlight.local/covers/wt_violet.jpg",
+            [
+                Color::rgb(154, 82, 236),
+                Color::rgb(76, 62, 198),
+                Color::rgb(34, 24, 88),
+                Color::rgb(228, 132, 232),
+            ],
+            (158.0, 88.0, 236.0),
+        ),
+    ];
+    for (url, pal, (cr, cg, cb)) in covers {
+        let size = 256u32;
+        let mut pixels = vec![0u8; (size * size * 4) as usize];
+        let s = size as f32;
+        for y in 0..size {
+            let v = (y as f32) / (s - 1.0);
+            for x in 0..size {
+                let u = (x as f32) / (s - 1.0);
+                let dist = ((u - 0.5).hypot(v - 0.5) * 2.0).min(1.0);
+                let glow = (1.0 - dist).powf(1.6) * 0.55;
+                let r = (24.0 + cr * (0.45 + 0.55 * u) * (1.0 - 0.35 * v) + 255.0 * glow)
+                    .clamp(0.0, 255.0) as u8;
+                let g = (26.0 + cg * (0.35 + 0.65 * v) + 220.0 * glow * 0.65).clamp(0.0, 255.0)
+                    as u8;
+                let b = (42.0 + cb * (0.55 + 0.45 * (1.0 - u)) + 240.0 * glow * 0.5)
+                    .clamp(0.0, 255.0) as u8;
+                let off = ((y * size + x) * 4) as usize;
+                pixels[off] = b;
+                pixels[off + 1] = g;
+                pixels[off + 2] = r;
+                pixels[off + 3] = 255;
+            }
+        }
+        let dec = crate::d2d_renderer::DecodedArtworkCpu {
+            pixels: pixels.clone(),
+            width: size,
+            height: size,
+            palette: pal,
+        };
+        assert!(renderer.upload_decoded_artwork(url.to_string(), dec, true));
+        let dec2 = crate::d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: size,
+            height: size,
+            palette: pal,
+        };
+        assert!(renderer.upload_decoded_artwork(url.to_string(), dec2, false));
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = false;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.window_corner_radius = 18.0;
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.top_bar_guard_spring.snap(0.0);
+    ui.home_shelves = vec![
+        EditorialShelf {
+            title: "为你精选".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: vec![
+                am_api::EditorialItem {
+                    id: "alb-1".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Midnight Resonance".to_string(),
+                    subtitle: "Aurora Synth Ensemble".to_string(),
+                    artwork_url: covers[0].0.to_string(),
+                    ..Default::default()
+                },
+                am_api::EditorialItem {
+                    id: "alb-2".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Glass Horizon".to_string(),
+                    subtitle: "Tide & Echo".to_string(),
+                    artwork_url: covers[1].0.to_string(),
+                    ..Default::default()
+                },
+                am_api::EditorialItem {
+                    id: "alb-3".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Amber Nocturne".to_string(),
+                    subtitle: "Solstice Quartet".to_string(),
+                    artwork_url: covers[2].0.to_string(),
+                    ..Default::default()
+                },
+                am_api::EditorialItem {
+                    id: "alb-4".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Ultraviolet Drift".to_string(),
+                    subtitle: "Neon Harbor".to_string(),
+                    artwork_url: covers[3].0.to_string(),
+                    ..Default::default()
+                },
+            ],
+        },
+        EditorialShelf {
+            title: "最近常听".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: vec![
+                am_api::EditorialItem {
+                    id: "alb-5".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Velvet Harbor".to_string(),
+                    subtitle: "Sora & Kaito".to_string(),
+                    artwork_url: covers[3].0.to_string(),
+                    ..Default::default()
+                },
+                am_api::EditorialItem {
+                    id: "alb-6".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Signal in Blue".to_string(),
+                    subtitle: "Monolith Radio".to_string(),
+                    artwork_url: covers[1].0.to_string(),
+                    ..Default::default()
+                },
+                am_api::EditorialItem {
+                    id: "alb-7".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Golden Hour Tape".to_string(),
+                    subtitle: "Cinder Club".to_string(),
+                    artwork_url: covers[2].0.to_string(),
+                    ..Default::default()
+                },
+                am_api::EditorialItem {
+                    id: "alb-8".to_string(),
+                    kind: "albums".to_string(),
+                    title: "Afterglow Suite".to_string(),
+                    subtitle: "Aurora Synth Ensemble".to_string(),
+                    artwork_url: covers[0].0.to_string(),
+                    ..Default::default()
+                },
+            ],
+        },
+    ];
+    ui.smtc.active = true;
+    ui.smtc.status = "Paused".to_string();
+    ui.smtc.title = "Velvet Horizon".to_string();
+    ui.smtc.artist = "Aurora Synth Ensemble".to_string();
+    ui.smtc.album = "Midnight Resonance".to_string();
+    ui.smtc.artwork_url = Some(covers[0].0.to_string());
+    ui.smtc.duration_sec = 218.0;
+    ui.smtc.position_sec = 64.0;
+    ui.playhead_anchor_sec = 64.0;
+    ui.playhead_anchor_inst = Instant::now();
+    ui.smtc.audio_quality = Some("Hi-Res 无损 ALAC · 24-bit / 96 kHz".to_string());
+
+    // Warm up a couple settled frames so glass snapshots & layouts are fully populated
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let desktop_backdrop = Some(Color::rgba(14, 18, 28, 1.0));
+
+    // ---- Proof 1: Maximize mid-transition (scale/settle in flight, zero ghosting) ----
+    ui.is_window_maximized = true;
+    ui.on_window_maximize_toggled_with_rects(
+        true,
+        Some(WindowRectDip::new(36.0, 96.0, 960.0, 620.0)),
+        Some(WindowRectDip::new(0.0, 0.0, 1280.0, 820.0)),
+    );
+    // Advance ~48ms (20% of 240ms) so scale (~0.94) & gentle directional inset are crisp and clear
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+    }
+    let s_max_mid = ui
+        .window_transition
+        .current_sample()
+        .expect("maximize mid-flight sample");
+    assert!(!s_max_mid.done);
+    assert!(s_max_mid.scale_x > 0.88 && s_max_mid.scale_x < 0.97);
+    assert_eq!(s_max_mid.opacity, 1.0);
+    if renderer.supports_dcomp_window_transitions() {
+        assert!(renderer.is_dcomp_window_transition_attached());
+    }
+    let (mw, mh, max_mid_trans_bgra) = renderer
+        .composite_backbuffer_with_window_transition_to_bgra(s_max_mid, None)
+        .expect("composite maximize mid transparent");
+    assert_eq!((mw, mh), (1280, 820));
+    // Outer margin pixel at (2, 2) must be transparent because the window is scaled inward
+    assert_eq!(max_mid_trans_bgra[(2 * 1280 + 2) * 4 + 3], 0);
+    // Center pixel must be fully opaque (opacity == 1.0)
+    assert_eq!(max_mid_trans_bgra[(410 * 1280 + 640) * 4 + 3], 255);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .composite_backbuffer_with_window_transition_to_png(
+                s_max_mid,
+                desktop_backdrop,
+                &dir.join("01_maximize_mid_transition.png"),
+            )
+            .expect("save 01_maximize_mid_transition.png");
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // ---- Proof 2: Maximize settled (crisp square edges, DComp transform cleared) ----
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+    }
+    assert!(!ui.window_transition.is_active());
+    assert_eq!(ui.win_max_trans, 1.0);
+    assert!(
+        !renderer.is_dcomp_window_transition_attached(),
+        "settled maximize must detach DirectComposition transform/effect for zero steady-state cost"
+    );
+    let (_, _, max_settled_bgra) = renderer
+        .composite_backbuffer_with_window_transition_to_bgra(
+            WindowTransitionSample::IDENTITY,
+            None,
+        )
+        .expect("composite maximize settled");
+    // All 4 extreme corners must be opaque (crisp square maximized edges, zero corner cutout)
+    for (cx, cy) in [(0usize, 0usize), (1279, 0), (0, 819), (1279, 819)] {
+        assert_eq!(
+            max_settled_bgra[(cy * 1280 + cx) * 4 + 3],
+            255,
+            "maximized settled corner ({cx},{cy}) must be crisp opaque square"
+        );
+    }
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .composite_backbuffer_with_window_transition_to_png(
+                WindowTransitionSample::IDENTITY,
+                desktop_backdrop,
+                &dir.join("02_maximize_settled.png"),
+            )
+            .expect("save 02_maximize_settled.png");
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // ---- Proof 3: Minimize mid-glide-out (scale down + downward translate + alpha fade) ----
+    ui.is_window_maximized = false;
+    ui.step_and_render_ex(&mut renderer, 0.016, true);
+    assert_eq!(
+        ui.handle_syscommand_minimize(false, false, true),
+        MinimizeCommandDecision::AnimateDeferred
+    );
+    // Advance ~70ms into 155ms glide-out (~45% progress: scale ~0.90, +30 DIP down, opacity ~0.57)
+    for _ in 0..5 {
+        ui.step_and_render_ex(&mut renderer, 0.014, true);
+    }
+    let s_min_mid = ui
+        .window_transition
+        .current_sample()
+        .expect("minimize mid-flight sample");
+    assert!(!s_min_mid.done);
+    assert!(s_min_mid.scale_x < 0.96 && s_min_mid.scale_x > 0.88);
+    assert!(s_min_mid.translate_y > 16.0 && s_min_mid.translate_y < 36.0);
+    assert!(s_min_mid.opacity > 0.25 && s_min_mid.opacity < 0.80);
+    if renderer.supports_dcomp_window_transitions() {
+        assert!(renderer.is_dcomp_window_transition_attached());
+    }
+    let (_, _, min_mid_trans_bgra) = renderer
+        .composite_backbuffer_with_window_transition_to_bgra(s_min_mid, None)
+        .expect("composite minimize mid transparent");
+    let expected_min_a = (s_min_mid.opacity * 255.0).round() as i32;
+    let center_min_a = min_mid_trans_bgra[(440 * 1280 + 640) * 4 + 3] as i32;
+    assert!(
+        (center_min_a - expected_min_a).abs() <= 4,
+        "minimize premultiplied alpha mismatch: got {center_min_a}, expected ~{expected_min_a}"
+    );
+    // Top edge at (640, 12) must be transparent due to scale-down + downward translate
+    assert_eq!(min_mid_trans_bgra[(12 * 1280 + 640) * 4 + 3], 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .composite_backbuffer_with_window_transition_to_png(
+                s_min_mid,
+                desktop_backdrop,
+                &dir.join("03_minimize_mid_glide_out.png"),
+            )
+            .expect("save 03_minimize_mid_glide_out.png");
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // Complete minimize glide-out -> pending OS minimize fires -> finish & clear DComp cleanly
+    for _ in 0..8 {
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+    }
+    assert!(ui.take_pending_os_minimize());
+    ui.finish_os_minimize_commit();
+    if ui.window_transition.take_needs_dcomp_reset() {
+        renderer.clear_window_transition_dcomp();
+    }
+    assert!(!renderer.is_dcomp_window_transition_attached());
+
+    // ---- Proof 4: Restore-from-minimize mid-glide-in (clean premultiplied alpha, zero flash) ----
+    let s_res0 = ui.arm_restore_from_minimize_transition();
+    assert_eq!(s_res0.opacity, 0.0, "restore frame 0 must be 0.0 opacity (zero flash)");
+    assert!((s_res0.scale_x - 0.90).abs() < 1e-4);
+    assert!((s_res0.translate_y - 28.0).abs() < 1e-3);
+    // Advance ~64ms into 200ms glide-in (32% progress: scale ~0.968, +8.8 DIP, opacity ~0.54)
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+    }
+    let s_res_mid = ui
+        .window_transition
+        .current_sample()
+        .expect("restore mid-flight sample");
+    assert!(!s_res_mid.done);
+    assert!(s_res_mid.scale_x > 0.92 && s_res_mid.scale_x < 0.99);
+    assert!(s_res_mid.translate_y > 3.0 && s_res_mid.translate_y < 22.0);
+    assert!(s_res_mid.opacity > 0.35 && s_res_mid.opacity < 0.78);
+    let (_, _, res_mid_trans_bgra) = renderer
+        .composite_backbuffer_with_window_transition_to_bgra(s_res_mid, None)
+        .expect("composite restore mid transparent");
+    let expected_res_a = (s_res_mid.opacity * 255.0).round() as i32;
+    let center_res_a = res_mid_trans_bgra[(420 * 1280 + 640) * 4 + 3] as i32;
+    assert!(
+        (center_res_a - expected_res_a).abs() <= 4,
+        "restore premultiplied alpha mismatch: got {center_res_a}, expected ~{expected_res_a}"
+    );
+    assert_eq!(res_mid_trans_bgra[(4 * 1280 + 640) * 4 + 3], 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .composite_backbuffer_with_window_transition_to_png(
+                s_res_mid,
+                desktop_backdrop,
+                &dir.join("04_restore_from_minimize_mid.png"),
+            )
+            .expect("save 04_restore_from_minimize_mid.png");
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // ---- Proof 5: reduce_motion == true immediate crisp settled frame ----
+    ui.settings.reduce_motion = true;
+    ui.is_window_maximized = false;
+    ui.on_window_maximize_toggled(false);
+    assert!(!ui.window_transition.is_active());
+    assert!(ui.window_transition.needs_dcomp_reset_at_rest());
+    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    assert!(
+        !renderer.is_dcomp_window_transition_attached(),
+        "reduce_motion must immediately clear DirectComposition transform/effect on frame 0"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .composite_backbuffer_with_window_transition_to_png(
+                WindowTransitionSample::IDENTITY,
+                desktop_backdrop,
+                &dir.join("05_reduce_motion_settled.png"),
+            )
+            .expect("save 05_reduce_motion_settled.png");
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // ---- Cross-mode smoke: Lyrics fast path, Visualizer, and Minimal Mode all drive DComp cleanly ----
+    ui.settings.reduce_motion = false;
+    // Lyrics fast path
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.arm_restore_from_minimize_transition();
+    ui.step_and_render_ex(&mut renderer, 0.016, true);
+    if renderer.supports_dcomp_window_transitions() {
+        assert!(renderer.is_dcomp_window_transition_attached());
+    }
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+    }
+    assert!(!renderer.is_dcomp_window_transition_attached());
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+
+    // Visualizer
+    ui.navigate_to(PageRoute::Visualizer);
+    ui.route_trans = 1.0;
+    ui.on_window_maximize_toggled(true);
+    ui.step_and_render_ex(&mut renderer, 0.016, true);
+    if renderer.supports_dcomp_window_transitions() {
+        assert!(renderer.is_dcomp_window_transition_attached());
+    }
+    for _ in 0..18 {
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+    }
+    assert!(!renderer.is_dcomp_window_transition_attached());
+
+    // Minimal Mode fast path
+    ui.set_minimal_mode(true);
+    assert_eq!(
+        ui.handle_syscommand_minimize(false, false, true),
+        MinimizeCommandDecision::AnimateDeferred
+    );
+    ui.step_and_render_ex(&mut renderer, 0.016, true);
+    if renderer.supports_dcomp_window_transitions() {
+        assert!(renderer.is_dcomp_window_transition_attached());
+    }
+    assert!(ui.cancel_pending_minimize_transition());
+    ui.step_and_render_ex(&mut renderer, 0.016, true);
+    assert!(!renderer.is_dcomp_window_transition_attached());
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

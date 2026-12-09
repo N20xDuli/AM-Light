@@ -91,6 +91,11 @@ use runtime_ctx::sync_backend_runtime_globals;
 pub use crate::d2d_renderer::VisualRenderTier;
 /// Independent visual effect controls for tagged vs. auto-detected emphasized lyrics.
 pub use crate::lyrics::LyricsEmphasisEffectConfig;
+/// Unified DirectComposition window transition state machine & sample types.
+pub use crate::window_transition::{
+    MinimizeCommandDecision, WindowRectDip, WindowTransitionKind, WindowTransitionSample,
+    WindowTransitionState,
+};
 
 fn backend_to_u8(b: PlaybackBackend) -> u8 {
     b.to_u8()
@@ -579,6 +584,7 @@ pub struct AppUi {
     pub cover_return_anim: Option<CoverReturnAnimState>,
     pub win_max_trans: f32,
     pub win_max_going_max: bool,
+    pub window_transition: WindowTransitionState,
     last_mem_trim_at: Instant,
     pending_route_mem_trim: bool,
     pending_heavy_mem_trim: bool,
@@ -651,7 +657,6 @@ pub struct AppUi {
     pub album_bg_expand: Option<AlbumBgExpandState>,
     pub album_bg_expand_spring: lyrics::Spring1D,
     pub album_content_trans: Option<AlbumContentTransitionState>,
-    in_window_max_transform: bool,
     backdrop_fp: BackdropFingerprint,
     // Collapsible Apple Music Native Backend Setup Guide state
     pub am_native_guide_expanded: bool,

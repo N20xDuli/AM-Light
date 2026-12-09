@@ -1097,6 +1097,7 @@ impl AppUi {
     /// - Mutually exclusive with Minimal Mode: entering fullscreen exits Minimal Mode first.
     /// - Posts `WM_APP_SYNC_FULLSCREEN_WINDOW` so `wnd_proc` applies Win32 placement safely outside `WIN_CTX`.
     pub fn set_fullscreen_mode(&mut self, enable: bool) -> bool {
+        let _ = self.cancel_pending_minimize_transition();
         if enable {
             if !self.can_enter_fullscreen() {
                 return false;
@@ -1172,6 +1173,7 @@ impl AppUi {
     // ========================================================================
 
     pub fn set_minimal_mode(&mut self, enable: bool) {
+        let _ = self.cancel_pending_minimize_transition();
         if self.minimal_mode == enable {
             return;
         }

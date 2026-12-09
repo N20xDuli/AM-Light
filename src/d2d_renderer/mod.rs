@@ -23,7 +23,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_U, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
+    IDCompositionScaleTransform, IDCompositionTarget, IDCompositionTransform,
+    IDCompositionTranslateTransform, IDCompositionVisual,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_INHERIT,
+    DCOMPOSITION_BORDER_MODE_SOFT,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D12DAffineTransform, CLSID_D2D1ArithmeticComposite, CLSID_D2D1Border,
@@ -277,6 +282,10 @@ mod glass;
 mod text_and_lyrics;
 mod types;
 
+pub use crate::window_transition::{
+    MinimizeCommandDecision, WindowRectDip, WindowTransitionKind, WindowTransitionSample,
+    WindowTransitionState,
+};
 pub use types::*;
 
 pub struct D2DRenderer {
@@ -294,6 +303,12 @@ pub struct D2DRenderer {
     pub dcomp_device: Option<IDCompositionDevice>,
     pub dcomp_target: Option<IDCompositionTarget>,
     pub dcomp_visual: Option<IDCompositionVisual>,
+    dcomp_scale_xform: Option<IDCompositionScaleTransform>,
+    dcomp_translate_xform: Option<IDCompositionTranslateTransform>,
+    dcomp_transform_group: Option<IDCompositionTransform>,
+    dcomp_effect_group: Option<IDCompositionEffectGroup>,
+    dcomp_window_fx_attached: bool,
+    dcomp_window_opacity_attached: bool,
     pub premultiplied_swapchain: bool,
     pub needs_dcomp_commit: bool,
     pub swap_buffer_count: u32,
@@ -769,6 +784,11 @@ pub(crate) fn step_glass_spring_state(st: &mut GlassAnimState, dt: f32) {
 impl Drop for D2DRenderer {
     fn drop(&mut self) {
         self.unbind_glass_effect_inputs();
+        self.clear_window_transition_dcomp();
+        self.dcomp_transform_group = None;
+        self.dcomp_scale_xform = None;
+        self.dcomp_translate_xform = None;
+        self.dcomp_effect_group = None;
         self.release_album_transition_surfaces();
         self.release_lyrics_transition_surfaces();
         self.motion_textures.clear();
