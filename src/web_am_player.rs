@@ -2936,6 +2936,7 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<SmtcState, Stri
         return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
     }
     if act == "shuffle" {
+        tokio::time::sleep(Duration::from_millis(80)).await;
         sync_queue_from_musickit(port).await;
     }
     poll_playback_state_core(false).await.map(|(st, _)| st)

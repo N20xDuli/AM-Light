@@ -1613,27 +1613,29 @@ impl AgentSession {
     ) -> Result<WindowStartResult, LibraryResolveError> {
         // Cancel any deferred `queueLater` or user `queueNext` armed by an earlier play epoch before starting anew,
         // rolling back undispatched user queue-next items from `SHARED.queue_tracks` if still on their epoch.
+        // Stash any pending live-shuffle upcoming replacement so it is preserved if this start fails.
+        let saved_pending_upcoming_replace = self.pending_upcoming_queue_replace.take();
         self.cancel_pending_queue_later();
         let _ = self.cancel_pending_user_queue_next_with_rollback();
 
         let Some(plan) = plan_window_playback(windowed, rel_selected, get_desired_repeat_mode())
         else {
+            self.pending_upcoming_queue_replace = saved_pending_upcoming_replace;
             return Err(LibraryResolveError::NotSynced("无可播放曲目".to_string()));
         };
 
-        let (resp, chosen_library_item_id) = match &plan.initial {
+        let start_res: Result<(PlistValue, Option<String>), LibraryResolveError> = match &plan.initial {
             PlannedPlaybackSegment::Store {
                 tracks,
                 selected_index,
             } => {
                 let params = build_store_start_params(tracks, *selected_index, start_action);
                 self.grace_until = Instant::now() + Duration::from_secs(6);
-                let resp = self
-                    .exec_playback_cmd(self.cmds.start_or_queue_playback, Some(params))
-                    .map_err(LibraryResolveError::Transport)?;
-                (resp, None)
+                self.exec_playback_cmd(self.cmds.start_or_queue_playback, Some(params))
+                    .map(|resp| (resp, None))
+                    .map_err(LibraryResolveError::Transport)
             }
-            PlannedPlaybackSegment::Library { tracks } => {
+            PlannedPlaybackSegment::Library { tracks } => (|| {
                 let chosen = tracks.first().ok_or_else(|| {
                     LibraryResolveError::NotSynced("无可播放曲目".to_string())
                 })?;
@@ -1664,7 +1666,14 @@ impl AgentSession {
                 } else if start_action == "pause" {
                     let _ = self.exec_playback_cmd(self.cmds.pause, None);
                 }
-                (resp, Some(lib_id))
+                Ok((resp, Some(lib_id)))
+            })(),
+        };
+        let (resp, chosen_library_item_id) = match start_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.pending_upcoming_queue_replace = saved_pending_upcoming_replace;
+                return Err(err);
             }
         };
 
@@ -1683,6 +1692,8 @@ impl AgentSession {
                     Instant::now(),
                 );
             }
+        } else {
+            self.pending_upcoming_queue_replace = saved_pending_upcoming_replace;
         }
 
         Ok(WindowStartResult {

@@ -878,6 +878,7 @@ impl AppUi {
             let hide_w = self.settings.web_am_hide_window;
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
+            self.activate_playing_backend(PlaybackBackend::AppleMusicWeb);
             if shuffle {
                 self.apply_shuffle_mode(true);
             } else if self.shuffle_on {
