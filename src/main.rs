@@ -481,7 +481,7 @@ mod tests {
             }
         }
         assert_eq!(FpsCap::VSync.target_interval_ns(), None);
-        assert_eq!(VizStyle::ALL.len(), 7);
+        assert_eq!(VizStyle::ALL.len(), 4);
         assert_eq!(VizStyle::AudioInspector.label(), "音质鉴真");
 
         // 5. Verify spatial audio flavors are hidden by default (`show_advanced_spatial == false`)
@@ -1163,7 +1163,8 @@ mod tests {
         use am_light_lib::visualizers::VisualizerState;
 
         let mut viz = VisualizerState::default();
-        viz.style = VizStyle::ChernobylRods;
+        viz.style = VizStyle::AudioLink;
+        viz.set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
 
         // 1. Silence: rods must stay calmly at 0.0 px
         let silent_snap = LiveVisualizerSnapshot::default();
@@ -1302,7 +1303,9 @@ mod tests {
             "Reactor Core must default to 3D Luminescent Cuboid Matrix Core (style 0)"
         );
         ui.hit_regions.clear();
-        ui.viz_state.style = VizStyle::ChernobylRods;
+        ui.viz_state.style = VizStyle::AudioLink;
+        ui.viz_state
+            .set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
         assert_eq!(ui.viz_state.reactor_sub_style, 0);
         ui.viz_state.hit_zones.push(VizHitZone {
             rect: RectF::new(20.0, 100.0, 800.0, 500.0),
@@ -1444,7 +1447,8 @@ mod tests {
         );
 
         let mut viz = VisualizerState::default();
-        viz.style = VizStyle::ChernobylRods;
+        viz.style = VizStyle::AudioLink;
+        viz.set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
         let mut max_rod_seen = 0.0f32;
         let mut mean_rod_seen = 0.0f32;
 
@@ -6818,7 +6822,8 @@ lo48.m3u8\n";
             0.0,
             "step_active on AudioInspector must NOT burn CPU stepping inactive 37x37 Matrix Core"
         );
-        viz_active.style = am_light_lib::visualizers::VizStyle::ChernobylRods;
+        viz_active.style = am_light_lib::visualizers::VizStyle::AudioLink;
+        viz_active.set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
         viz_active.reactor_sub_style = 0;
         for _ in 0..15 {
             viz_active.step_active(&loud_snap, 1.0 / 60.0, false);

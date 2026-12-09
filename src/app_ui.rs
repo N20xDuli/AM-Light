@@ -763,6 +763,9 @@ pub struct AppSettings {
     /// Neural chorus detector sensitivity preset (`Aggressive` vs `Conservative`).
     #[serde(default)]
     pub kiai_sensitivity: crate::audio_viz::ChorusSensitivity,
+    /// Enable AudioLink derivative reactivity on OsuCircle full-stage rising triangles.
+    #[serde(default = "default_true")]
+    pub osu_tri_audiolink: bool,
 }
 
 impl Default for AppSettings {
@@ -860,6 +863,7 @@ impl Default for AppSettings {
             custom_bg_blur: default_custom_bg_blur(),
             kiai_detector_mode: crate::audio_viz::KiaiDetectorMode::Neural,
             kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
+            osu_tri_audiolink: true,
         }
     }
 }
@@ -3750,6 +3754,7 @@ impl AppUi {
 
         let mut viz_state = VisualizerState::default();
         viz_state.style = settings.viz_default_style;
+        viz_state.set_osu_tri_audiolink(settings.osu_tri_audiolink);
         crate::audio_viz::set_kiai_detector_mode(settings.kiai_detector_mode);
         crate::audio_viz::set_kiai_sensitivity(settings.kiai_sensitivity);
 
@@ -19037,6 +19042,12 @@ impl AppUi {
                 self.last_mouse_move_at = Instant::now();
                 self.save_settings();
             }
+            VizHitAction::ToggleOsuTriAudioLink => {
+                self.settings.osu_tri_audiolink = self.viz_state.osu_tri_audiolink();
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
+                self.save_settings();
+            }
             VizHitAction::InspectorReset => {
                 audio_viz::trigger_inspector_reset();
             }
@@ -19067,7 +19078,7 @@ impl AppUi {
                     self.execute_action(UiAction::SelectOutputDevice(next_id));
                 }
             }
-            VizHitAction::CycleWmpBarsPreset
+            VizHitAction::CycleCurvedStageBg
             | VizHitAction::CycleWmpAlchemyPreset
             | VizHitAction::CycleCloudyBackdropPreset
             | VizHitAction::CycleAudioLinkDemo
@@ -57332,7 +57343,9 @@ mod tests {
             "silent ambient Visualizer on 144Hz monitor should cap to 60-72Hz, got {ambient_hz}"
         );
         ui.settings.reduce_motion = true;
-        ui.viz_state.style = VizStyle::ChernobylRods;
+        ui.viz_state.style = VizStyle::AudioLink;
+        ui.viz_state
+            .set_audiolink_demo(crate::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
         assert!(
             !ui.viz_state.wants_ambient_frame(true),
             "wants_ambient_frame must respect reduce_motion"
