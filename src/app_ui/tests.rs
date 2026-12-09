@@ -3057,9 +3057,13 @@ fn managed_settled_paused_sync_and_qq_qr_seq_poll_race_guards() {
 
     // 2. Finding #5: Stale `QQQrSessionCreated` after Cancel/Switch/Paste is ignored, and stale
     //    `QQQrPolled` does not clear the active session's `qq_qr_poll_in_flight` flag.
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
     };
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -3175,8 +3179,12 @@ fn managed_settled_paused_sync_and_qq_qr_seq_poll_race_guards() {
         "LyricsLibraryIndexed(refetch_playing=true) must trigger lyrics refetch after rebuild"
     );
 
+    drop(renderer);
     unsafe {
         let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
     }
 }
 
@@ -5222,4 +5230,176 @@ fn local_playlists_persist_per_backend_and_cache_scans_ignore_foreign_details() 
     drop(ui);
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
+}
+
+
+#[test]
+fn visualizer_merge_full_window_d2d_proof_zero_errors() {
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let prev_mode = crate::audio_viz::get_kiai_detector_mode();
+    let prev_sens = crate::audio_viz::get_kiai_sensitivity();
+    crate::audio_viz::set_viz_subscribed(false);
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightVizMergeProof"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_TEST_VIZ_MERGE_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = false;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    ui.route = PageRoute::Visualizer;
+    ui.route_trans = 1.0;
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title = "Midnight Resonance".to_string();
+    ui.smtc.artist = "Aurora Synth Ensemble".to_string();
+    ui.smtc.duration_sec = 218.0;
+    ui.smtc.position_sec = 74.5;
+    ui.smtc.audio_quality = Some("Hi-Res 无损 ALAC · 24-bit / 96 kHz".to_string());
+
+    let sr = 48_000u32;
+    let mut accum = crate::audio_viz::ForensicAccumulator::new(sr);
+    let block_len = 960usize;
+    let mut pcm = vec![[0.0f32; 2]; block_len];
+    let mut phase = 0.0f64;
+    let pi2 = std::f64::consts::TAU;
+    let mut feed_frames = |ui: &mut AppUi, renderer: &mut D2DRenderer, count: usize, dt: f32| {
+        for fi in 0..count {
+            let beat = ((fi as f32) * 0.28).sin().max(0.0).powf(2.0);
+            for s in pcm.iter_mut() {
+                let t = phase / (sr as f64);
+                let l = ((pi2 * 65.4 * t).sin() as f32) * (0.28 + 0.24 * beat)
+                    + ((pi2 * 261.6 * t).sin() as f32) * 0.16
+                    + ((pi2 * 1046.5 * t).sin() as f32) * 0.10
+                    + ((pi2 * 4800.0 * t).sin() as f32) * 0.06;
+                let r = ((pi2 * 65.4 * t).sin() as f32) * (0.28 + 0.24 * beat)
+                    + ((pi2 * 329.6 * t + 0.7).sin() as f32) * 0.16
+                    + ((pi2 * 1318.5 * t + 0.4).sin() as f32) * 0.10
+                    + ((pi2 * 6400.0 * t + 1.1).sin() as f32) * 0.06;
+                *s = [l.clamp(-0.92, 0.92), r.clamp(-0.92, 0.92)];
+                phase += 1.0;
+            }
+            crate::audio_viz::feed_synthetic_stereo_for_capture(
+                "Studio DAC USB Audio",
+                sr,
+                24,
+                &pcm,
+                &mut accum,
+            );
+            crate::audio_viz::set_viz_subscribed(false);
+            ui.step_and_render_ex(renderer, dt, true);
+        }
+    };
+
+    // 1. Audio Inspector with 5-band multicolor soundstage
+    ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::AudioInspector));
+    ui.viz_state.soundstage_multicolor = true;
+    feed_frames(&mut ui, &mut renderer, 45, 0.032);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("viz_audio_inspector_1280x820.png"))
+            .expect("save viz_audio_inspector_1280x820.png");
+    }
+
+    // 2. OsuCircle immersive mode + Kiai detector mode & Aggressive/Conservative switcher wiring
+    ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::OsuCircle));
+    ui.handle_viz_action(VizHitAction::ToggleKiaiDetectorMode);
+    assert_eq!(
+        ui.settings.kiai_detector_mode,
+        crate::audio_viz::KiaiDetectorMode::Heuristic
+    );
+    ui.handle_viz_action(VizHitAction::ToggleKiaiDetectorMode);
+    assert_eq!(
+        ui.settings.kiai_detector_mode,
+        crate::audio_viz::KiaiDetectorMode::Neural
+    );
+    ui.handle_viz_action(VizHitAction::ToggleKiaiSensitivity);
+    assert_eq!(
+        ui.settings.kiai_sensitivity,
+        crate::audio_viz::ChorusSensitivity::Conservative
+    );
+    ui.handle_viz_action(VizHitAction::ToggleKiaiSensitivity);
+    assert_eq!(
+        ui.settings.kiai_sensitivity,
+        crate::audio_viz::ChorusSensitivity::Aggressive
+    );
+    feed_frames(&mut ui, &mut renderer, 24, 1.0 / 60.0);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("viz_osu_kiai_1280x820.png"))
+            .expect("save viz_osu_kiai_1280x820.png");
+    }
+
+    // 3. AudioLink GPU immersive mode
+    ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::AudioLink));
+    feed_frames(&mut ui, &mut renderer, 24, 1.0 / 60.0);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("viz_audiolink_gpu_1280x820.png"))
+            .expect("save viz_audiolink_gpu_1280x820.png");
+    }
+
+    // Flush global synthetic ring back to silence so subsequent tests observe an idle audio bus.
+    let silence = vec![[0.0f32; 2]; 4096];
+    for _ in 0..16 {
+        crate::audio_viz::feed_synthetic_stereo_for_capture(
+            "Studio DAC USB Audio",
+            sr,
+            24,
+            &silence,
+            &mut accum,
+        );
+        if !crate::audio_viz::is_audio_currently_active() {
+            break;
+        }
+    }
+    assert!(
+        !crate::audio_viz::is_audio_currently_active(),
+        "synthetic test feed must leave global audio_viz ring silent on teardown"
+    );
+    crate::audio_viz::trigger_inspector_reset();
+    crate::audio_viz::set_kiai_detector_mode(prev_mode);
+    crate::audio_viz::set_kiai_sensitivity(prev_sens);
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
 }

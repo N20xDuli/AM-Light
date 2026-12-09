@@ -493,7 +493,7 @@ impl D2DRenderer {
                 });
             });
 
-            let _ = crate::am_agent::init_process_com_security();
+            let _ = crate::viz_support::init_process_com_security();
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("WICImagingFactory 失败: {e}"))?;
@@ -1152,6 +1152,7 @@ impl D2DRenderer {
                 glass_gpu_bot_h: 0,
                 glass_tuning: LiquidGlassTuning::default(),
                 glass_shadow_scale: 1.0,
+                #[cfg(feature = "full-app")]
                 custom_bg_engine: CustomBgEngine::default(),
                 glass_anim_states: std::cell::RefCell::new(HashMap::new()),
                 last_glass_surface_rects: std::cell::RefCell::new(Vec::with_capacity(24)),
@@ -1182,6 +1183,11 @@ impl D2DRenderer {
                 waterfall_head_col: 0,
                 waterfall_scroll_acc: 0.0,
                 waterfall_display_max_hz: 24_000.0,
+                viz_surfaces: Vec::new(),
+                viz_shaders_gpu: None,
+                viz_shaders_gpu_failed: false,
+                audiolink_gpu: None,
+                audiolink_gpu_failed: false,
                 font_cache: HashMap::new(),
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
@@ -1223,6 +1229,10 @@ impl D2DRenderer {
 
     pub fn d3d_device(&self) -> Option<ID3D11Device> {
         Some(self.d3d_device.clone())
+    }
+
+    pub fn d2d_dc(&self) -> &ID2D1DeviceContext {
+        &self.dc
     }
 
     pub fn has_d3d_video_support(&self) -> bool {
@@ -1437,7 +1447,7 @@ impl D2DRenderer {
         let Some(k) = artwork_key else {
             return true;
         };
-        let stem = crate::am_api::artwork_canonical_stem(k);
+        let stem = crate::viz_support::artwork_canonical_stem(k);
         if !self.hero_cache.contains_key(&stem) && !self.thumb_cache.contains_key(&stem) {
             return true;
         }

@@ -8,6 +8,7 @@ impl D2DRenderer {
     /// Renders the user's configured custom background (SolidColor with zero-banding GPU dither,
     /// static/animated WIC bitmap, static/animated Vector SVG with SMIL & CSS `@keyframes`, or
     /// looping video) into `area`. Returns `true` when a custom background was rendered.
+    #[cfg(feature = "full-app")]
     pub fn draw_custom_background(
         &mut self,
         area: RectF,
@@ -19,6 +20,7 @@ impl D2DRenderer {
     }
 
     /// Deterministic timestamp variant of `draw_custom_background` for animated SVG / GIF QA tests.
+    #[cfg(feature = "full-app")]
     pub fn draw_custom_background_at_time(
         &mut self,
         area: RectF,
@@ -111,6 +113,7 @@ impl D2DRenderer {
 
     /// Returns `true` when the active custom background requires live animation frames
     /// (animated SVG, GIF, animated WebP, or looping video) and `!reduce_motion`.
+    #[cfg(feature = "full-app")]
     pub fn has_active_custom_bg_animation(
         &self,
         cfg: &CustomBgConfig,
@@ -120,12 +123,14 @@ impl D2DRenderer {
     }
 
     /// Returns the detected media kind of the currently loaded custom background asset.
+    #[cfg(feature = "full-app")]
     #[inline]
     pub fn loaded_custom_bg_media_kind(&self) -> CustomBgMediaKind {
         self.custom_bg_engine.media_kind()
     }
 
     /// Releases custom background GPU bitmaps, blur scratch surfaces, and background video workers.
+    #[cfg(feature = "full-app")]
     pub fn release_custom_bg_resources(&mut self) {
         self.custom_bg_engine.release_all();
     }
@@ -994,7 +999,7 @@ impl D2DRenderer {
         if utf16.is_empty() {
             return;
         }
-        let has_any_cjk = text.chars().any(crate::lyrics::is_cjk_char);
+        let has_any_cjk = text.chars().any(crate::viz_support::is_cjk_char);
         let cjk_size = (eff_size * LYRICS_CJK_SIZE_SCALE).clamp(eff_size, 128.0);
         unsafe {
             let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, rect.w, rect.h) else {
@@ -1003,7 +1008,7 @@ impl D2DRenderer {
             if has_any_cjk && !has_custom_cjk {
                 let has_latin_alnum = text
                     .chars()
-                    .any(|c| c.is_alphanumeric() && !crate::lyrics::is_cjk_char(c));
+                    .any(|c| c.is_alphanumeric() && !crate::viz_support::is_cjk_char(c));
                 if !has_latin_alnum {
                     let full_range = DWRITE_TEXT_RANGE {
                         startPosition: 0,
@@ -1107,7 +1112,7 @@ impl D2DRenderer {
             true,
         )?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        let has_any_cjk = text.chars().any(crate::lyrics::is_cjk_char);
+        let has_any_cjk = text.chars().any(crate::viz_support::is_cjk_char);
         let cjk_size = (eff_size * LYRICS_CJK_SIZE_SCALE).clamp(eff_size, 128.0);
         let spacing_runs = compute_latin_spacing_runs(text, eff_size, latin_spacing);
         unsafe {
@@ -1118,7 +1123,7 @@ impl D2DRenderer {
             if has_any_cjk && !utf16.is_empty() && !has_custom_cjk {
                 let has_latin_alnum = text
                     .chars()
-                    .any(|c| c.is_alphanumeric() && !crate::lyrics::is_cjk_char(c));
+                    .any(|c| c.is_alphanumeric() && !crate::viz_support::is_cjk_char(c));
                 if !has_latin_alnum {
                     let full_range = DWRITE_TEXT_RANGE {
                         startPosition: 0,

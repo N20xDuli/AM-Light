@@ -358,6 +358,7 @@ pub struct AppUi {
     pub show_more_popover: bool,
 
     pub viz_state: VisualizerState,
+    pub immersive_viz_hud_alpha: f32,
     pub latest_viz_snap: LiveVisualizerSnapshot,
     pub lyrics_view: LyricsViewState,
     pub current_lyrics_key: String,

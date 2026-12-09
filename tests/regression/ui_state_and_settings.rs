@@ -101,7 +101,7 @@ fn test_edge_cases_empty_inputs_silence_fps_caps_and_hidden_spatial() {
     assert_eq!(tier_96k, "hires_lossless", "expected hires_lossless, cut={cut_96k}");
     assert!(cut_96k >= 35_500.0);
 
-    // 4. Visualizer FPS cap options (>= 60 Hz up to VSync) & all 5 styles
+    // 4. Visualizer FPS cap options (>= 60 Hz up to VSync) & all 7 styles
     for cap in FpsCap::ALL {
         if let Some(ns) = cap.target_interval_ns() {
             assert!(
@@ -112,7 +112,7 @@ fn test_edge_cases_empty_inputs_silence_fps_caps_and_hidden_spatial() {
         }
     }
     assert_eq!(FpsCap::VSync.target_interval_ns(), None);
-    assert_eq!(VizStyle::ALL.len(), 5);
+    assert_eq!(VizStyle::ALL.len(), 7);
     assert_eq!(VizStyle::AudioInspector.label(), "音质鉴真");
 
     // 5. Verify spatial audio flavors are hidden by default (`show_advanced_spatial == false`)

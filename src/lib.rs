@@ -1,55 +1,88 @@
+#[cfg(feature = "full-app")]
 pub mod am_agent;
+#[cfg(feature = "full-app")]
 pub mod am_api;
+#[cfg(feature = "full-app")]
 pub mod am_import;
+#[cfg(feature = "full-app")]
 pub mod amp_compat;
 pub mod audio_viz;
+pub mod chorus_detector;
+#[cfg(feature = "full-app")]
 pub mod backends;
+#[cfg(feature = "full-app")]
 pub mod bilibili_api;
+#[cfg(feature = "full-app")]
 pub mod binaural_dsp;
+#[cfg(feature = "full-app")]
 pub mod bplist;
+#[cfg(feature = "full-app")]
 pub mod custom_bg;
+#[cfg(feature = "full-app")]
 pub mod downloads;
+#[cfg(feature = "full-app")]
 pub mod drm_fix;
+#[cfg(feature = "full-app")]
 pub mod http_client;
 pub mod i18n;
+#[cfg(feature = "full-app")]
 pub mod listen_together;
+#[cfg(feature = "full-app")]
 pub mod local_media;
 pub mod logger;
+#[cfg(feature = "full-app")]
 pub mod lyrics;
+#[cfg(feature = "full-app")]
 pub mod motion_art;
+#[cfg(feature = "full-app")]
 pub mod netease_api;
 pub mod paths;
+#[cfg(feature = "full-app")]
 pub mod perf_policy;
+#[cfg(feature = "full-app")]
 pub mod playlist_export;
+#[cfg(feature = "full-app")]
 pub mod qq_api;
+#[cfg(feature = "full-app")]
 pub mod smtc;
+#[cfg(feature = "full-app")]
 pub mod spotify_api;
+#[cfg(feature = "full-app")]
 pub mod sync_guard;
 pub mod theme;
+#[cfg(feature = "full-app")]
 pub mod updater;
+pub mod viz_support;
+pub mod viz_wmp;
+#[cfg(feature = "full-app")]
 pub mod watchdog;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod app_ui;
 #[cfg(target_os = "windows")]
 pub mod d2d_renderer;
 #[cfg(target_os = "windows")]
 pub mod liquid_glass_gpu;
 #[cfg(target_os = "windows")]
+pub mod viz_shaders_gpu;
+#[cfg(target_os = "windows")]
+pub mod viz_audiolink_gpu;
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod lyrics_view;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod native_player;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod spotify_player;
 #[cfg(target_os = "windows")]
 pub mod visualizers;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod web_am_player;
 
 /// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
 #[cfg(target_os = "windows")]
 pub use crate::d2d_renderer::VisualRenderTier;
 /// Independent visual effect controls for tagged vs. auto-detected emphasized lyrics.
+#[cfg(feature = "full-app")]
 pub use crate::lyrics::LyricsEmphasisEffectConfig;
 
 /// Windows 11 EcoQoS / background timer-resolution power throttling mode for the UI process.
@@ -192,6 +225,7 @@ pub fn compute_monotonic_sw_wait_ns(
 }
 
 /// Formats the Windows notification-area tooltip for the current playing track.
+#[cfg(feature = "full-app")]
 pub fn format_tray_tooltip(track_title: &str) -> String {
     let trimmed = track_title.trim();
     if trimmed.is_empty() {
@@ -203,9 +237,11 @@ pub fn format_tray_tooltip(track_title: &str) -> String {
 
 /// Minimum interval between consecutive `Shell_NotifyIconW(NIM_MODIFY)` tooltip updates during
 /// rapid track-change bursts so a slow `explorer.exe` cannot stall `WndProc`.
+#[cfg(feature = "full-app")]
 pub const TRAY_TOOLTIP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Returns `true` when `next_tip` represents an empty or default/reset tray tooltip (`""` or `"AM Light"`).
+#[cfg(feature = "full-app")]
 #[inline]
 pub fn is_tray_tooltip_reset(next_tip: &str) -> bool {
     let trimmed = next_tip.trim();
@@ -213,6 +249,7 @@ pub fn is_tray_tooltip_reset(next_tip: &str) -> bool {
 }
 
 /// Decision returned by [`TrayTooltipGate::evaluate`].
+#[cfg(feature = "full-app")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayTooltipDecision {
     /// Identical to the last successfully applied tooltip — skip `Shell_NotifyIconW` RPC.
@@ -225,12 +262,14 @@ pub enum TrayTooltipDecision {
 
 /// Deduplicates and rate-limits Windows tray tooltip updates while caching only the last
 /// **successfully applied** tooltip string.
+#[cfg(feature = "full-app")]
 #[derive(Clone, Debug, Default)]
 pub struct TrayTooltipGate {
     last_applied_tooltip: Option<String>,
     last_applied_at: Option<std::time::Instant>,
 }
 
+#[cfg(feature = "full-app")]
 impl TrayTooltipGate {
     pub const fn new() -> Self {
         Self {
@@ -284,10 +323,12 @@ impl TrayTooltipGate {
 }
 
 /// Maximum number of dropped items processed in a single `WM_DROPFILES` event.
+#[cfg(feature = "full-app")]
 pub const MAX_DROPPED_FILES_PER_EVENT: usize = 256;
 
 /// Returns `true` when a dropped path is either a supported audio file or a directory
 /// (`path.is_dir()`).
+#[cfg(feature = "full-app")]
 #[inline]
 pub fn is_dropped_audio_or_dir(path: &std::path::Path) -> bool {
     if path.is_dir() {
@@ -307,6 +348,7 @@ pub fn is_dropped_audio_or_dir(path: &std::path::Path) -> bool {
 
 /// Classifies dropped `WM_DROPFILES` paths (capped at [`MAX_DROPPED_FILES_PER_EVENT`]) into
 /// `(audio_and_dir_paths, first_lyrics_path)`.
+#[cfg(feature = "full-app")]
 pub fn classify_dropped_paths<I>(
     paths: I,
 ) -> (Vec<std::path::PathBuf>, Option<std::path::PathBuf>)
@@ -327,6 +369,7 @@ where
 
 /// Encodes UTF-8 text into a fixed-size UTF-16 buffer `[u16; N]`, safely truncated to at most
 /// `N - 1` UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+#[cfg(feature = "full-app")]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut buf = [0u16; N];
     if N == 0 {
@@ -351,18 +394,21 @@ pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
 
 /// Encodes a tray tooltip into `NOTIFYICONDATAW.szTip` (`[u16; 128]`), safely truncated to at most
 /// 127 UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+#[cfg(feature = "full-app")]
 pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
     encode_utf16_fixed::<128>(text)
 }
 
 /// Encodes a tray balloon title into `NOTIFYICONDATAW.szInfoTitle` (`[u16; 64]`), safely truncated
 /// to at most 63 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
+#[cfg(feature = "full-app")]
 pub fn encode_tray_info_title_utf16(text: &str) -> [u16; 64] {
     encode_utf16_fixed::<64>(text)
 }
 
 /// Encodes a tray balloon body into `NOTIFYICONDATAW.szInfo` (`[u16; 256]`), safely truncated
 /// to at most 255 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
+#[cfg(feature = "full-app")]
 pub fn encode_tray_info_body_utf16(text: &str) -> [u16; 256] {
     encode_utf16_fixed::<256>(text)
 }
@@ -382,12 +428,14 @@ pub fn physical_size_from_monitor_rect(left: i32, top: i32, right: i32, bottom: 
 }
 
 /// Returns `true` when a `WM_XBUTTONUP` `wParam` identifies mouse side-back button `XBUTTON1` (`1`).
+#[cfg(feature = "full-app")]
 #[inline]
 pub fn is_xbutton1_wparam(wparam_val: usize) -> bool {
     ((wparam_val >> 16) & 0xFFFF) as u16 == 1
 }
 
 /// Returns `true` for the bare `Alt+Left` back-navigation shortcut (excluding `Ctrl`/`Shift` chords).
+#[cfg(feature = "full-app")]
 #[inline]
 pub fn is_alt_left_back_shortcut(
     vk: u16,
@@ -402,7 +450,7 @@ pub fn is_alt_left_back_shortcut(
     vk == vk_left && alt_down && !ctrl_down && !shift_down
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 mod win_app {
     use crate::am_agent;
     use crate::app_ui::{
@@ -2804,12 +2852,13 @@ mod win_app {
     }
 }
 
+#[cfg(feature = "full-app")]
 pub fn run() {
     #[cfg(target_os = "windows")]
     win_app::run_native_app();
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full-app"))]
 mod tray_tests {
     use super::{
         encode_tray_info_body_utf16, encode_tray_info_title_utf16, encode_tray_tip_utf16,

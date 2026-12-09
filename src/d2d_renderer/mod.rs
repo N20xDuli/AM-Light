@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+#[cfg(feature = "full-app")]
 use crate::custom_bg::{CustomBgConfig, CustomBgEngine, CustomBgMediaKind, CustomBgMode};
 use crate::liquid_glass_gpu::{
     DitherAmbientParams, DitherSurfaceSlot, GlassBackdropSlot, GlassRenderError,
@@ -260,7 +261,7 @@ pub fn eval_marquee_next_wake_sec(
 
 #[inline]
 fn is_cjk_lyrics_glyph(c: char) -> bool {
-    crate::lyrics::is_cjk_char(c)
+    crate::viz_support::is_cjk_char(c)
         || matches!(
             c as u32,
             0x3000..=0x303F // CJK Symbols & Punctuation (`、`, `。`, `「`, `」`, `《`, `》`)
@@ -447,6 +448,7 @@ pub struct D2DRenderer {
     glass_gpu_bot_h: u32,
     glass_tuning: LiquidGlassTuning,
     glass_shadow_scale: f32,
+    #[cfg(feature = "full-app")]
     custom_bg_engine: CustomBgEngine,
     glass_anim_states: std::cell::RefCell<HashMap<u64, GlassAnimState>>,
     last_glass_surface_rects: std::cell::RefCell<Vec<RectF>>,
@@ -483,6 +485,11 @@ pub struct D2DRenderer {
     pub waterfall_head_col: u32,
     pub waterfall_scroll_acc: f32,
     pub waterfall_display_max_hz: f32,
+    viz_surfaces: Vec<Option<(u32, u32, ID2D1Bitmap1)>>,
+    viz_shaders_gpu: Option<crate::viz_shaders_gpu::VizShadersGpu>,
+    viz_shaders_gpu_failed: bool,
+    audiolink_gpu: Option<crate::viz_audiolink_gpu::AudioLinkGpu>,
+    audiolink_gpu_failed: bool,
 
     font_cache: HashMap<FontKey, IDWriteTextFormat>,
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,
@@ -752,6 +759,9 @@ impl Drop for D2DRenderer {
     fn drop(&mut self) {
         self.unbind_glass_effect_inputs();
         self.motion_textures.clear();
+        self.viz_surfaces.clear();
+        self.viz_shaders_gpu = None;
+        self.audiolink_gpu = None;
         self.mf_dxgi_device_manager = None;
         unsafe {
             for slot in &mut self.glass_effect_pool {
@@ -764,6 +774,7 @@ impl Drop for D2DRenderer {
         self.radial_glow_cache.borrow_mut().clear();
         self.glass_shadow_cache.borrow_mut().clear();
         self.icon_geom_cache.borrow_mut().clear();
+        #[cfg(feature = "full-app")]
         self.custom_bg_engine.release_all();
         self.glass_image_brush = None;
         self.glass_caustic_brush = None;

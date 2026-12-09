@@ -138,7 +138,7 @@ fn hero_cache_upgrades_in_place_and_prevents_downgrade() {
     assert!(renderer.has_artwork_with_min_dim(url_600, true, 1400));
     assert!(renderer.has_artwork_with_min_dim(url_1400, true, 1400));
     assert_eq!(renderer.cached_artwork_max_dim(url_600, true), Some(1400));
-    let stem = crate::am_api::artwork_canonical_stem(url_600);
+    let stem = crate::viz_support::artwork_canonical_stem(url_600);
     assert!(
         renderer.hero_cache.get(&stem).and_then(|c| c.fade_in_start).is_none(),
         "in-place resolution upgrade must NOT trigger a fade-in black flash"
@@ -1128,8 +1128,8 @@ fn draw_rounded_artwork_with_underlay_and_crisp_repeat_one() {
     // 2. Primary uploads as brand-new (inside 180ms fade_in_start window) with different stem ->
     //    underlay crossfade draws fallback underneath + fading primary on top (NO dark BG_ELEVATED dip!)
     assert!(renderer.insert_artwork_bytes(prim_url.to_string(), &bmp_prim, true));
-    let fb_stem = crate::am_api::artwork_canonical_stem(fb_url);
-    let prim_stem = crate::am_api::artwork_canonical_stem(prim_url);
+    let fb_stem = crate::viz_support::artwork_canonical_stem(fb_url);
+    let prim_stem = crate::viz_support::artwork_canonical_stem(prim_url);
     assert_ne!(fb_stem, prim_stem);
     let fb_lru_before = renderer.thumb_cache.get(&fb_stem).unwrap().last_used.get();
     let prim_lru_before = renderer.hero_cache.get(&prim_stem).unwrap().last_used.get();
@@ -1404,53 +1404,58 @@ fn liquid_glass_vertical_rim_dither_expand_and_custom_bg_pixel_qa() {
     );
 
     // (D) Animated SVG custom background renders live pixel differences between t=0.0s and t=0.5s
-    let tmp_dir = std::env::temp_dir();
-    let svg_path = tmp_dir.join(format!("amlight_qa_anim_{}.svg", std::process::id()));
-    let anim_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360">
-        <rect width="480" height="360" fill="#101424"/>
-        <circle cx="80" cy="180" r="70" fill="#ff2d55">
-            <animate attributeName="cx" values="80;400;80" dur="2s" repeatCount="indefinite"/>
-        </circle>
-    </svg>"##;
-    std::fs::write(&svg_path, anim_svg).expect("write temp anim svg");
-    let svg_cfg = CustomBgConfig {
-        mode: CustomBgMode::CustomMedia,
-        color_rgb: [18, 22, 32],
-        media_path: svg_path.to_string_lossy().into_owned(),
-        dim: 0.10,
-        blur_dip: 0.0,
-    };
+    #[cfg(feature = "full-app")]
+    {
+        let tmp_dir = std::env::temp_dir();
+        let svg_path = tmp_dir.join(format!("amlight_qa_anim_{}.svg", std::process::id()));
+        let anim_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360">
+            <rect width="480" height="360" fill="#101424"/>
+            <circle cx="80" cy="180" r="70" fill="#ff2d55">
+                <animate attributeName="cx" values="80;400;80" dur="2s" repeatCount="indefinite"/>
+            </circle>
+        </svg>"##;
+        std::fs::write(&svg_path, anim_svg).expect("write temp anim svg");
+        let svg_cfg = CustomBgConfig {
+            mode: CustomBgMode::CustomMedia,
+            color_rgb: [18, 22, 32],
+            media_path: svg_path.to_string_lossy().into_owned(),
+            dim: 0.10,
+            blur_dip: 0.0,
+        };
 
-    renderer.begin_draw(Color::rgb(0, 0, 0));
-    assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.0, false));
-    unsafe {
-        assert!(renderer.dc.EndDraw(None, None).is_ok());
-    }
-    let (_, _, f0) = renderer.readback_backbuffer_bgra().expect("readback svg t=0");
-    assert_eq!(renderer.loaded_custom_bg_media_kind(), CustomBgMediaKind::AnimatedSvg);
-    assert!(renderer.has_active_custom_bg_animation(&svg_cfg, false));
-    assert!(!renderer.has_active_custom_bg_animation(&svg_cfg, true));
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.0, false));
+        unsafe {
+            assert!(renderer.dc.EndDraw(None, None).is_ok());
+        }
+        let (_, _, f0) = renderer.readback_backbuffer_bgra().expect("readback svg t=0");
+        assert_eq!(renderer.loaded_custom_bg_media_kind(), CustomBgMediaKind::AnimatedSvg);
+        assert!(renderer.has_active_custom_bg_animation(&svg_cfg, false));
+        assert!(!renderer.has_active_custom_bg_animation(&svg_cfg, true));
 
-    renderer.begin_draw(Color::rgb(0, 0, 0));
-    assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.5, false));
-    unsafe {
-        assert!(renderer.dc.EndDraw(None, None).is_ok());
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        assert!(renderer.draw_custom_background_at_time(area, &svg_cfg, 0.5, false));
+        unsafe {
+            assert!(renderer.dc.EndDraw(None, None).is_ok());
+        }
+        let (_, _, f1) = renderer.readback_backbuffer_bgra().expect("readback svg t=0.5");
+        let diff_px = f0
+            .chunks_exact(4)
+            .zip(f1.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 30
+            })
+            .count();
+        assert!(
+            diff_px > 4000,
+            "animated SVG must render distinct live frames at t=0.0s vs t=0.5s, got {diff_px} changed pixels"
+        );
+        renderer.release_custom_bg_resources();
+        let _ = std::fs::remove_file(&svg_path);
     }
-    let (_, _, f1) = renderer.readback_backbuffer_bgra().expect("readback svg t=0.5");
-    let diff_px = f0
-        .chunks_exact(4)
-        .zip(f1.chunks_exact(4))
-        .filter(|(a, b)| {
-            (a[0] as i32 - b[0] as i32).abs()
-                + (a[1] as i32 - b[1] as i32).abs()
-                + (a[2] as i32 - b[2] as i32).abs()
-                > 30
-        })
-        .count();
-    assert!(
-        diff_px > 4000,
-        "animated SVG must render distinct live frames at t=0.0s vs t=0.5s, got {diff_px} changed pixels"
-    );
 
     // (E) Airy Lyrics soft cover shadow renders cleanly with zero halo above cover top
     renderer.begin_draw(Color::rgb(120, 120, 130));
@@ -1472,9 +1477,6 @@ fn liquid_glass_vertical_rim_dither_expand_and_custom_bg_pixel_qa() {
         below_bot < bg_luma && (bg_luma - below_bot) < bg_luma * 0.24,
         "Lyrics cover shadow below cover must stay airy (<24% darkening, bg={bg_luma:.1}, below={below_bot:.1})"
     );
-
-    renderer.release_custom_bg_resources();
-    let _ = std::fs::remove_file(&svg_path);
 
     // (F) Verify push_rounded_opacity_layer & push_rounded_clip mask curved corners cleanly
     renderer.begin_draw(Color::rgb(10, 10, 14));

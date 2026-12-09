@@ -651,6 +651,7 @@ pub fn import_custom_font_file(src_path: &Path) -> Result<(PathBuf, String), Str
 /// Safe on both UI and worker threads: pauses the UI hang watchdog via
 /// [`crate::watchdog::enter_modal_pause`] while the modal dialog is open and balances STA COM
 /// initialization cleanly.
+#[cfg(feature = "full-app")]
 pub fn pick_custom_font_file(owner_hwnd: usize) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -1599,6 +1600,7 @@ pub struct RenderFrameStats {
     pub d2d_end_draw_errors: u64,
 }
 
+#[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) struct MotionDxgiSlot {
     pub(in crate::d2d_renderer) dxgi_tex_ptr: usize,
     pub(in crate::d2d_renderer) width: u32,
@@ -1608,6 +1610,7 @@ pub(in crate::d2d_renderer) struct MotionDxgiSlot {
     pub(in crate::d2d_renderer) _dxgi_tex_keepalive: ID3D11Texture2D,
 }
 
+#[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) struct MotionTextureEntry {
     /// 2-slot ping-pong cache matching double-buffered DXVA `out_tex` (zero COM re-wrap on alternating frames!).
     pub(in crate::d2d_renderer) dxgi_slots: [Option<MotionDxgiSlot>; 2],

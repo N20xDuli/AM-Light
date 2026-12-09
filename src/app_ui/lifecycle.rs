@@ -30,6 +30,8 @@ impl AppUi {
 
         let mut viz_state = VisualizerState::default();
         viz_state.style = settings.viz_default_style;
+        crate::audio_viz::set_kiai_detector_mode(settings.kiai_detector_mode);
+        crate::audio_viz::set_kiai_sensitivity(settings.kiai_sensitivity);
 
         let mut lyrics_view = LyricsViewState::default();
         lyrics_view.music_free_blur = settings.lyrics_free_blur;
@@ -319,6 +321,7 @@ impl AppUi {
             show_queue_popover: false,
             show_more_popover: false,
             viz_state,
+            immersive_viz_hud_alpha: 1.0,
             latest_viz_snap: LiveVisualizerSnapshot::default(),
             lyrics_view,
             current_lyrics_key: String::new(),
@@ -4182,6 +4185,18 @@ impl AppUi {
         }
         if !self.show_lyrics_overlay && self.has_active_mini_player_marquee() {
             return true;
+        }
+        if self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && !self.viz_state.style.is_instrument()
+        {
+            if (self.immersive_viz_hud_alpha > 0.004 && self.immersive_viz_hud_alpha < 0.996)
+                || (self.immersive_viz_hud_alpha > 0.01
+                    && !self.settings.reduce_motion
+                    && self.last_mouse_move_at.elapsed().as_secs_f32() < 3.2)
+            {
+                return true;
+            }
         }
         if self.route == PageRoute::Visualizer
             && !self.show_lyrics_overlay

@@ -711,7 +711,7 @@ impl D2DRenderer {
             return false;
         }
         let art_bmp = artwork_key.and_then(|k| {
-            let stem = crate::am_api::artwork_canonical_stem(k);
+            let stem = crate::viz_support::artwork_canonical_stem(k);
             let art = self
                 .hero_cache
                 .get(&stem)
@@ -723,7 +723,7 @@ impl D2DRenderer {
             return false;
         };
         let stem = artwork_key
-            .map(crate::am_api::artwork_canonical_stem)
+            .map(crate::viz_support::artwork_canonical_stem)
             .unwrap_or_default();
 
         let use_fp16 = self.use_fp16_aurora();
@@ -1400,7 +1400,7 @@ impl D2DRenderer {
     }
 
     pub fn has_artwork(&self, key: &str, hero_res: bool) -> bool {
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         if hero_res {
             self.hero_cache.contains_key(&stem)
         } else {
@@ -1423,7 +1423,7 @@ impl D2DRenderer {
     /// Returns the cached decoded `max(width, height)` pixel dimension for `key` (by canonical stem),
     /// or `None` if not present in the requested cache tier.
     pub fn cached_artwork_max_dim(&self, key: &str, hero_res: bool) -> Option<u32> {
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         let entry = if hero_res {
             self.hero_cache.get(&stem)
         } else {
@@ -1440,7 +1440,7 @@ impl D2DRenderer {
     }
 
     pub fn get_artwork_palette(&self, key: &str) -> Option<[Color; 4]> {
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         self.hero_cache
             .get(&stem)
             .or_else(|| self.thumb_cache.get(&stem))
@@ -1453,7 +1453,7 @@ impl D2DRenderer {
         decoded_cpu: DecodedArtworkCpu,
         hero_res: bool,
     ) -> bool {
-        let stem = crate::am_api::artwork_canonical_stem(&key);
+        let stem = crate::viz_support::artwork_canonical_stem(&key);
         let incoming_dim = decoded_cpu.width.max(decoded_cpu.height);
 
         // No-downgrade guard: never replace a sharper already-cached bitmap (e.g. 384px card or
@@ -1748,7 +1748,7 @@ impl D2DRenderer {
         if key.is_empty() {
             return None;
         }
-        let stem = crate::am_api::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem(key);
         let art = if hero_res {
             self.hero_cache
                 .get(&stem)
@@ -1916,6 +1916,7 @@ impl D2DRenderer {
         }
     }
 
+    #[cfg(feature = "full-app")]
     pub(in crate::d2d_renderer) fn evict_motion_textures_if_full(&mut self, incoming_key: &str) {
         if self.motion_textures.contains_key(incoming_key) {
             return;
@@ -1936,6 +1937,7 @@ impl D2DRenderer {
 
     /// Opacity-aware alias for [`D2DRenderer::draw_motion_artwork`] for smooth static-to-motion
     /// crossfades.
+    #[cfg(feature = "full-app")]
     pub fn draw_motion_artwork_alpha(
         &mut self,
         frame: &crate::motion_art::MotionFrameSnapshot,
@@ -1957,6 +1959,7 @@ impl D2DRenderer {
     /// Zero-copy DXGI (`CreateBitmapFromDxgiSurface`, 2-slot ping-pong cache matching double-buffered
     /// DXVA `out_tex`) or target-resolution CPU-fallback (`CopyFromMemory`) renderer for
     /// `MotionFrameSnapshot` with a bounded 28-entry LRU cache, `LINEAR` aspect-fill scaling, and zero `PushLayer`.
+    #[cfg(feature = "full-app")]
     pub fn draw_motion_artwork(
         &mut self,
         frame: &crate::motion_art::MotionFrameSnapshot,
@@ -3249,6 +3252,270 @@ impl D2DRenderer {
                     );
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra_surface(
+        &mut self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        bgra_premul: &[u8],
+        dest: RectF,
+        radius: f32,
+        linear: bool,
+        opacity: f32,
+    ) {
+        let a = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if width == 0 || height == 0 || dest.w <= 0.0 || dest.h <= 0.0 || a <= 0.001 {
+            return;
+        }
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = (row_bytes as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if bgra_premul.len() < total_bytes {
+            return;
+        }
+        if self.viz_surfaces.len() <= slot {
+            self.viz_surfaces.resize_with(slot + 1, || None);
+        }
+        let need_create = !matches!(
+            self.viz_surfaces[slot],
+            Some((w, h, _)) if w == width && h == height
+        );
+        if need_create {
+            unsafe {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                self.viz_surfaces[slot] = self
+                    .dc
+                    .CreateBitmap(
+                        D2D_SIZE_U { width, height },
+                        Some(bgra_premul.as_ptr() as *const c_void),
+                        row_bytes,
+                        &props,
+                    )
+                    .ok()
+                    .map(|bmp| (width, height, bmp));
+            }
+        } else if let Some((_, _, ref bmp)) = self.viz_surfaces[slot] {
+            unsafe {
+                let _ = bmp.CopyFromMemory(
+                    None,
+                    bgra_premul.as_ptr() as *const c_void,
+                    row_bytes,
+                );
+            }
+        }
+        let Some((_, _, ref bmp)) = self.viz_surfaces[slot] else {
+            return;
+        };
+        self.draw_d2d_bitmap_interp(bmp, dest, radius, linear, a);
+    }
+
+    pub fn draw_d2d_bitmap(
+        &mut self,
+        bmp: &ID2D1Bitmap1,
+        dest: RectF,
+        radius: f32,
+        opacity: f32,
+    ) {
+        self.draw_d2d_bitmap_interp(bmp, dest, radius, true, opacity);
+    }
+
+    pub fn draw_cloudy_backdrop(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        params: &crate::viz_shaders_gpu::VizBackdropParams,
+    ) -> bool {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        if self.viz_shaders_gpu.is_none() && !self.viz_shaders_gpu_failed {
+            match crate::viz_shaders_gpu::VizShadersGpu::new(&self.d3d_device, &self.dc) {
+                Ok(gpu) => self.viz_shaders_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn("viz_gpu", &format!("VizShadersGpu init failed: {err}"));
+                    self.viz_shaders_gpu_failed = true;
+                    return false;
+                }
+            }
+        }
+        let dpi = if self.dpi_scale.is_finite() {
+            self.dpi_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let mut phys_w = (dest.w * dpi).round().max(64.0);
+        let mut phys_h = (dest.h * dpi).round().max(64.0);
+        let max_w = match params.preset {
+            crate::viz_shaders_gpu::CloudyBackdropPreset::Silk
+            | crate::viz_shaders_gpu::CloudyBackdropPreset::Pool => 960.0_f32,
+            crate::viz_shaders_gpu::CloudyBackdropPreset::Latent => 1920.0_f32,
+        };
+        if phys_w > max_w {
+            let scale = max_w / phys_w;
+            phys_w = max_w;
+            phys_h = (phys_h * scale).max(64.0);
+        }
+        let w_px = (phys_w.round() as u32).clamp(64, 1920);
+        let h_px = (phys_h.round() as u32).clamp(64, 1080);
+
+        let bmp_opt = {
+            let Some(ref mut gpu) = self.viz_shaders_gpu else {
+                return false;
+            };
+            gpu.render(&self.dc, w_px, h_px, params).cloned()
+        };
+        let Some(bmp) = bmp_opt else {
+            return false;
+        };
+        self.draw_d2d_bitmap(&bmp, dest, radius, 1.0);
+        true
+    }
+
+    fn capped_gpu_target_px(&self, dest: RectF, max_w: f32, max_h: f32) -> (u32, u32) {
+        let dpi = if self.dpi_scale.is_finite() {
+            self.dpi_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let phys_w = (dest.w * dpi).round();
+        let phys_h = (dest.h * dpi).round();
+        if !phys_w.is_finite() || !phys_h.is_finite() {
+            return (max_w.round() as u32, max_h.round() as u32);
+        }
+        let raw_w = phys_w.max(64.0);
+        let raw_h = phys_h.max(64.0);
+        let scale = (max_w / raw_w).min(max_h / raw_h).min(1.0);
+        let w_px = (raw_w * scale).round().clamp(64.0, max_w) as u32;
+        let h_px = (raw_h * scale).round().clamp(64.0, max_h) as u32;
+        (w_px, h_px)
+    }
+
+    pub fn draw_osu_lazer_stage(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        params: &crate::viz_shaders_gpu::OsuLazerParams,
+    ) -> bool {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        if self.viz_shaders_gpu.is_none() && !self.viz_shaders_gpu_failed {
+            match crate::viz_shaders_gpu::VizShadersGpu::new(&self.d3d_device, &self.dc) {
+                Ok(gpu) => self.viz_shaders_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn("viz_gpu", &format!("VizShadersGpu init failed: {err}"));
+                    self.viz_shaders_gpu_failed = true;
+                    return false;
+                }
+            }
+        }
+        let (w_px, h_px) = self.capped_gpu_target_px(dest, 1440.0, 900.0);
+        let bmp_opt = {
+            let Some(ref mut gpu) = self.viz_shaders_gpu else {
+                return false;
+            };
+            gpu.render_osu_lazer(&self.dc, w_px, h_px, params).cloned()
+        };
+        let Some(bmp) = bmp_opt else {
+            return false;
+        };
+        self.draw_d2d_bitmap(&bmp, dest, radius, 1.0);
+        true
+    }
+
+    pub fn draw_audiolink_demo(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        demo: crate::viz_audiolink_gpu::AudioLinkDemo,
+        bus: &crate::viz_audiolink_gpu::AudioLinkBus,
+        time_sec: f32,
+    ) -> bool {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        if self.audiolink_gpu.is_none() && !self.audiolink_gpu_failed {
+            match crate::viz_audiolink_gpu::AudioLinkGpu::new(&self.d3d_device, &self.dc) {
+                Ok(gpu) => self.audiolink_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn("viz_gpu", &format!("AudioLinkGpu init failed: {err}"));
+                    self.audiolink_gpu_failed = true;
+                    return false;
+                }
+            }
+        }
+        let (w_px, h_px) = self.capped_gpu_target_px(dest, 1280.0, 720.0);
+        let bmp_opt = {
+            let Some(ref mut gpu) = self.audiolink_gpu else {
+                return false;
+            };
+            gpu.render(&self.dc, w_px, h_px, demo, bus, time_sec).cloned()
+        };
+        let Some(bmp) = bmp_opt else {
+            return false;
+        };
+        self.draw_d2d_bitmap(&bmp, dest, radius, 1.0);
+        true
+    }
+
+    fn draw_d2d_bitmap_interp(
+        &self,
+        bmp: &ID2D1Bitmap1,
+        dest: RectF,
+        radius: f32,
+        linear: bool,
+        opacity: f32,
+    ) {
+        let a = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if dest.w <= 0.0 || dest.h <= 0.0 || a <= 0.001 {
+            return;
+        }
+        let clipped = if radius.is_finite() && radius > 0.5 {
+            self.push_rounded_clip(dest, radius)
+        } else {
+            false
+        };
+        let interp = if linear {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        } else {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        };
+        unsafe {
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&to_d2d_rect(dest)),
+                a,
+                interp,
+                None,
+                None,
+            );
+        }
+        if clipped {
+            self.pop_layer();
         }
     }
 }

@@ -462,6 +462,12 @@ pub struct AppSettings {
     /// Custom background Gaussian softness blur radius (`0.0..=24.0` DIP).
     #[serde(default = "default_custom_bg_blur")]
     pub custom_bg_blur: f32,
+    /// Active Kiai / chorus detector scheme (`Neural` embedded model vs `Heuristic` baseline).
+    #[serde(default)]
+    pub kiai_detector_mode: crate::audio_viz::KiaiDetectorMode,
+    /// Neural chorus detector sensitivity preset (`Aggressive` vs `Conservative`).
+    #[serde(default)]
+    pub kiai_sensitivity: crate::audio_viz::ChorusSensitivity,
 }
 
 impl Default for AppSettings {
@@ -560,6 +566,8 @@ impl Default for AppSettings {
             custom_bg_path: String::new(),
             custom_bg_dim: default_custom_bg_dim(),
             custom_bg_blur: default_custom_bg_blur(),
+            kiai_detector_mode: crate::audio_viz::KiaiDetectorMode::Neural,
+            kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
         }
     }
 }

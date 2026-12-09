@@ -74,12 +74,7 @@ pub fn inspect_and_log_command_table(
 pub fn disconnect_agent() -> Result<(), String> {
     Ok(())
 }
-pub fn init_process_com_security() -> i32 {
-    0
-}
-pub fn com_security_init_hr() -> i32 {
-    0
-}
+pub use crate::viz_support::{com_security_init_hr, init_process_com_security};
 pub fn playback_event_count() -> u64 {
     0
 }

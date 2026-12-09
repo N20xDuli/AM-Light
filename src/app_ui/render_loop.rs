@@ -1589,14 +1589,58 @@ impl AppUi {
         // Resolve album backdrop palette early so full-window backdrop spans `0..win_w` seamlessly!
         self.update_album_bg_expand_palette(r);
 
+        let immersive_viz_active = on_visualizer_page
+            && !self.show_lyrics_overlay
+            && !self.viz_state.style.is_instrument();
+        if immersive_viz_active {
+            let idle_sec = self
+                .last_mouse_move_at
+                .elapsed()
+                .as_secs_f32()
+                .min(self.last_user_interaction_at.elapsed().as_secs_f32());
+            let near_edges = self.mouse_pos.0 >= 0.0
+                && self.mouse_pos.1 >= 0.0
+                && (self.mouse_pos.1 < 146.0
+                    || self.mouse_pos.1 > (win_h - 110.0).max(0.0)
+                    || (!is_narrow
+                        && sb_open_t > 0.003
+                        && self.mouse_pos.0 < Theme::SIDEBAR_WIDTH + 16.0));
+            let want_hud = self.settings.reduce_motion
+                || self.mouse_down
+                || self.context_menu.is_some()
+                || self.show_queue_popover
+                || self.show_more_popover
+                || self.show_output_device_popover
+                || idle_sec < 2.8
+                || (near_edges && idle_sec < 6.0);
+            let target_a = if want_hud { 1.0 } else { 0.0 };
+            if self.settings.reduce_motion {
+                self.immersive_viz_hud_alpha = target_a;
+            } else {
+                let rate = if target_a > self.immersive_viz_hud_alpha {
+                    14.0
+                } else {
+                    3.2
+                };
+                let k = (1.0 - (-rate * dt).exp()).clamp(0.02, 1.0);
+                self.immersive_viz_hud_alpha += (target_a - self.immersive_viz_hud_alpha) * k;
+                if (target_a - self.immersive_viz_hud_alpha).abs() < 0.004 {
+                    self.immersive_viz_hud_alpha = target_a;
+                }
+            }
+        } else {
+            self.immersive_viz_hud_alpha = 1.0;
+        }
+
         // Pre-compute docked sidebar geometry & whether its base backdrop can sit at Z=0
         // beneath the full-window expanding/retracting album-color sheet (no vertical wall at `x = sb_w`!).
         let docked_sb_visible = !is_narrow && sb_open_t > 0.003;
         let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
         let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
         let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
-        let docked_sb_backdrop_at_z0 =
-            docked_sb_visible && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
+        let docked_sb_backdrop_at_z0 = docked_sb_visible
+            && !immersive_viz_active
+            && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
 
         if docked_sb_backdrop_at_z0 {
             self.draw_docked_sidebar_backdrop_surface(r, docked_sb_rect);
@@ -1725,14 +1769,31 @@ impl AppUi {
 
         // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
         if docked_sb_visible {
-            let pushed_sb = if docked_sb_alpha < 0.995 && r.width_px < 1920 {
-                r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), docked_sb_alpha)
+            if immersive_viz_active {
+                let hud_a = self.immersive_viz_hud_alpha.clamp(0.0, 1.0);
+                let sb_a = (docked_sb_alpha * hud_a).clamp(0.0, 1.0);
+                if hud_a > 0.02 && sb_a > 0.02 {
+                    r.fill_rect(docked_sb_rect, Color::rgba(8, 9, 14, 0.42 * sb_a));
+                    let pushed_sb = if sb_a < 0.995 {
+                        r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), sb_a)
+                    } else {
+                        false
+                    };
+                    self.draw_ipad_sidebar(r, docked_sb_rect, false, true);
+                    if pushed_sb {
+                        r.pop_layer();
+                    }
+                }
             } else {
-                false
-            };
-            self.draw_ipad_sidebar(r, docked_sb_rect, !pushed_sb, docked_sb_backdrop_at_z0);
-            if pushed_sb {
-                r.pop_layer();
+                let pushed_sb = if docked_sb_alpha < 0.995 && r.width_px < 1920 {
+                    r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), docked_sb_alpha)
+                } else {
+                    false
+                };
+                self.draw_ipad_sidebar(r, docked_sb_rect, !pushed_sb, docked_sb_backdrop_at_z0);
+                if pushed_sb {
+                    r.pop_layer();
+                }
             }
         }
 

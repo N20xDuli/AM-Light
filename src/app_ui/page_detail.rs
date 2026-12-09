@@ -32,8 +32,15 @@ impl AppUi {
         } else {
             (0.20 + 0.80 * ease).clamp(0.0, 1.0)
         };
+        let trans_layer_bounds = if self.route == PageRoute::Visualizer
+            && !self.viz_state.style.is_instrument()
+        {
+            win_rect
+        } else {
+            area
+        };
         let pushed_trans = if trans_alpha < 0.996 && !self.settings.reduce_motion && r.width_px < 1920 {
-            r.push_opacity_layer(area, trans_alpha)
+            r.push_opacity_layer(trans_layer_bounds, trans_alpha)
         } else {
             false
         };
@@ -50,11 +57,16 @@ impl AppUi {
             let mpos = self.mouse_pos;
             let mdown = self.mouse_down;
             let red_tr = self.glass_off();
+            let viz_track = crate::viz_support::VizTrackMeta::from(&self.smtc);
+            if !self.viz_state.style.is_instrument() {
+                self.viz_state
+                    .set_immersive_viewport(win_rect, self.immersive_viz_hud_alpha);
+            }
             self.viz_state.draw(
                 r,
                 viz_area,
                 &self.latest_viz_snap,
-                &self.smtc,
+                &viz_track,
                 self.smtc.stream_specs.as_ref(),
                 self.smtc.audio_quality.as_deref(),
                 &self.audio_prefs,

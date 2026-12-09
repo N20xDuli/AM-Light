@@ -738,6 +738,13 @@ impl AppUi {
         }
         let was_in_tb = prev.0 >= 0.0 && prev.1 >= 0.0 && prev.1 < TOP_BAR_GUARD_H;
         let now_in_tb = x >= 0.0 && y >= 0.0 && y < TOP_BAR_GUARD_H;
+        if self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && !self.viz_state.style.is_instrument()
+            && self.immersive_viz_hud_alpha < 0.99
+        {
+            return true;
+        }
         let tb_changed = was_in_tb != now_in_tb;
         let over_now = x >= 0.0 && y >= 0.0 && self.is_interactive_at(x, y);
         let changed_over = over_now != self.last_hovered_interactive;
@@ -1570,10 +1577,24 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn handle_viz_action(&mut self, act: VizHitAction) {
+        self.viz_state.apply_local_action(&act);
         match act {
             VizHitAction::SelectStyle(st) => {
-                self.viz_state.style = st;
                 self.settings.viz_default_style = st;
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
+                self.save_settings();
+            }
+            VizHitAction::ToggleKiaiDetectorMode => {
+                self.settings.kiai_detector_mode = crate::audio_viz::get_kiai_detector_mode();
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
+                self.save_settings();
+            }
+            VizHitAction::ToggleKiaiSensitivity => {
+                self.settings.kiai_sensitivity = crate::audio_viz::get_kiai_sensitivity();
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
                 self.save_settings();
             }
             VizHitAction::InspectorReset => {
@@ -1606,15 +1627,13 @@ impl AppUi {
                     self.execute_action(UiAction::SelectOutputDevice(next_id));
                 }
             }
-            VizHitAction::CycleXpSubPreset => {
-                self.viz_state.xp_sub_preset = (self.viz_state.xp_sub_preset + 1) % 3;
-            }
-            VizHitAction::ToggleReactorSubStyle => {
-                self.viz_state.reactor_sub_style = (self.viz_state.reactor_sub_style + 1) % 2;
-            }
-            VizHitAction::ToggleSoundstageColorMode => {
-                self.viz_state.soundstage_multicolor = !self.viz_state.soundstage_multicolor;
-            }
+            VizHitAction::CycleWmpBarsPreset
+            | VizHitAction::CycleWmpAlchemyPreset
+            | VizHitAction::CycleCloudyBackdropPreset
+            | VizHitAction::CycleAudioLinkDemo
+            | VizHitAction::SelectAudioLinkDemo(_)
+            | VizHitAction::ToggleReactorSubStyle
+            | VizHitAction::ToggleSoundstageColorMode => {}
         }
     }
 }

@@ -4,7 +4,6 @@ use std::fs;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicI32;
-use std::sync::Once;
 
 pub(in crate::am_agent::win) const AMP_PROXY_DLL_BYTES: &[u8] = include_bytes!("../../../c_proxy/amp_proxy.dll");
 
@@ -156,17 +155,6 @@ pub(in crate::am_agent::win) struct PROCESSENTRY32W {
 extern "system" {
     pub(in crate::am_agent::win) fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> HRESULT;
     pub(in crate::am_agent::win) fn CoUninitialize();
-    pub(in crate::am_agent::win) fn CoInitializeSecurity(
-        p_sec_desc: *mut c_void,
-        c_auth_svc: i32,
-        as_auth_svc: *mut c_void,
-        p_reserved1: *mut c_void,
-        dw_authn_level: u32,
-        dw_imp_level: u32,
-        p_auth_list: *mut c_void,
-        dw_capabilities: u32,
-        p_reserved3: *mut c_void,
-    ) -> HRESULT;
     pub(in crate::am_agent::win) fn CoCreateInstance(
         rclsid: *const GUID,
         p_unk_outer: *mut c_void,
@@ -1576,51 +1564,7 @@ impl Drop for ComGuard {
     }
 }
 
-pub(in crate::am_agent::win) static COM_SEC_ONCE: Once = Once::new();
-pub(in crate::am_agent::win) static COM_SEC_HR: AtomicI32 = AtomicI32::new(i32::MIN);
-
-pub fn init_process_com_security() -> i32 {
-    unsafe {
-        COM_SEC_ONCE.call_once(|| {
-            // NULL security descriptor + RPC_C_AUTHN_LEVEL_NONE disables DCOM ACL rejection
-            // for reverse callbacks from MSIX AppContainer `AMPLibraryAgent.exe`.
-            let mut hr = CoInitializeSecurity(
-                null_mut(),
-                -1,
-                null_mut(),
-                null_mut(),
-                1, // RPC_C_AUTHN_LEVEL_NONE
-                2, // RPC_C_IMP_LEVEL_IDENTIFY
-                null_mut(),
-                0, // EOAC_NONE
-                null_mut(),
-            );
-            if hr == 0x8004_01F0u32 as i32 {
-                let _com_guard = ComGuard::init_mta();
-                hr = CoInitializeSecurity(
-                    null_mut(),
-                    -1,
-                    null_mut(),
-                    null_mut(),
-                    1, // RPC_C_AUTHN_LEVEL_NONE
-                    2, // RPC_C_IMP_LEVEL_IDENTIFY
-                    null_mut(),
-                    0,
-                    null_mut(),
-                );
-            }
-            if hr == 0x8001_0119u32 as i32 {
-                hr = 0;
-            }
-            COM_SEC_HR.store(hr, Ordering::Release);
-        });
-        COM_SEC_HR.load(Ordering::Acquire)
-    }
-}
-
-pub fn com_security_init_hr() -> i32 {
-    COM_SEC_HR.load(Ordering::Acquire)
-}
+pub use crate::viz_support::{com_security_init_hr, init_process_com_security};
 
 pub fn playback_event_count() -> u64 {
     PB_EVENT_COUNT.load(Ordering::Relaxed)

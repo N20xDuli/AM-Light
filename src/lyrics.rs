@@ -1794,27 +1794,7 @@ fn is_combining_or_modifier(c: char) -> bool {
     )
 }
 
-/// Returns `true` for Chinese Hanzi / CJK Ideographs, Japanese Hiragana / Katakana,
-/// Korean Hangul / Jamo, and Bopomofo characters (which always animate per-`字`).
-pub fn is_cjk_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x1100..=0x11FF // Hangul Jamo
-            | 0x2E80..=0x2FDF // CJK Radicals / Kangxi
-            | 0x3005..=0x3007 // Ideographic iteration / zero (`々`, `〆`, `〇`)
-            | 0x3040..=0x30FF // Hiragana & Katakana
-            | 0x3100..=0x312F // Bopomofo
-            | 0x3130..=0x318F // Hangul Compatibility Jamo
-            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
-            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
-            | 0x4E00..=0x9FFF // CJK Unified Ideographs
-            | 0xA960..=0xA97F // Hangul Jamo Extended-A
-            | 0xAC00..=0xD7FF // Hangul Syllables & Extended-B
-            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
-            | 0xFF65..=0xFF9F // Halfwidth Katakana
-            | 0x20000..=0x323AF // CJK Unified Ideographs Extensions B..G
-    )
-}
+pub use crate::viz_support::is_cjk_char;
 
 /// Subdivides multi-character syllables/words into individual character (`字`) units across ALL scripts
 /// (used when the user explicitly disables English per-word mode).

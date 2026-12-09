@@ -50,65 +50,7 @@ pub struct AgentStatus {
     pub volume: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioPrefs {
-    pub lossless_enabled: bool,
-    pub streaming_audio_quality: i64,
-    pub download_audio_quality: i64,
-    pub dolby_atmos_setting: i64,
-    pub download_multichannel_audio: bool,
-    pub sound_check_enabled: bool,
-    pub crossfade_songs_enabled: bool,
-    pub crossfade_songs_seconds: i64,
-    pub library_location_url: Option<String>,
-}
-
-impl Default for AudioPrefs {
-    fn default() -> Self {
-        Self {
-            lossless_enabled: true,
-            streaming_audio_quality: 20,
-            download_audio_quality: 20,
-            dolby_atmos_setting: 10,
-            download_multichannel_audio: false,
-            sound_check_enabled: false,
-            crossfade_songs_enabled: false,
-            crossfade_songs_seconds: 6,
-            library_location_url: None,
-        }
-    }
-}
-
-impl AudioPrefs {
-    pub fn sanitized(&self) -> Self {
-        let norm_tier = |v: i64| -> i64 {
-            if v >= 20 {
-                20
-            } else if v >= 15 {
-                15
-            } else {
-                10
-            }
-        };
-        let norm_atmos = match self.dolby_atmos_setting {
-            20 => 20,
-            30 => 30,
-            _ => 10,
-        };
-        Self {
-            lossless_enabled: self.lossless_enabled,
-            streaming_audio_quality: norm_tier(self.streaming_audio_quality),
-            download_audio_quality: norm_tier(self.download_audio_quality),
-            dolby_atmos_setting: norm_atmos,
-            download_multichannel_audio: self.download_multichannel_audio,
-            sound_check_enabled: self.sound_check_enabled,
-            crossfade_songs_enabled: self.crossfade_songs_enabled,
-            crossfade_songs_seconds: self.crossfade_songs_seconds.clamp(1, 12),
-            library_location_url: self.library_location_url.clone(),
-        }
-    }
-}
+pub use crate::viz_support::AudioPrefs;
 
 #[derive(Clone, Debug, Default)]
 pub struct CachedTrackMeta {
