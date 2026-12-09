@@ -1952,6 +1952,19 @@ pub fn play_tracks(
         .map_err(|_| "发送播放指令超时".to_string())?
 }
 
+/// Jumps directly to `index` inside the live Apple Music playback queue WITHOUT overwriting
+/// `original_queue` or double-shuffling when Shuffle is active.
+pub fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
+    let _guard = enter_play_cmd_in_flight();
+    let (r_tx, r_rx) = mpsc::sync_channel(1);
+    send_to_worker(WorkerCmd::JumpQueueIndex {
+        index,
+        reply: r_tx,
+    })?;
+    r_rx.recv_timeout(Duration::from_secs(25))
+        .map_err(|_| "发送切歌指令超时".to_string())?
+}
+
 pub fn queue_next_track(track: AgentTrackInput) -> Result<SmtcState, String> {
     let (r_tx, r_rx) = mpsc::sync_channel(1);
     send_to_worker(WorkerCmd::QueueNext { track, reply: r_tx })?;

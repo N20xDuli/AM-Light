@@ -4812,3 +4812,441 @@ fn tlc_finding_4_failed_explicit_skip_preserves_preflight_guards_and_blocks_late
     assert_eq!(snap2.transition_from_pqi, None);
     assert!(snap2.is_playback_settled_for_queue_next());
 }
+
+#[test]
+fn live_shuffle_params_always_disable_agent_internal_shuffle_and_preserve_selected_index_zero() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_shuffle = get_desired_shuffle();
+    set_desired_shuffle(true);
+
+    let tracks = vec![
+        sample_track("1001", Some("1001"), "Alpha", "Artist A"),
+        sample_track("1002", Some("1002"), "Beta", "Artist B"),
+        sample_track("1003", Some("1003"), "Gamma", "Artist C"),
+    ];
+    let store_params = build_store_start_params(&tracks, 0, "play");
+    let sp = store_params
+        .get("storeParams")
+        .expect("storeParams dict must exist");
+    assert_eq!(
+        sp.get("shuffle").and_then(PlistValue::as_bool),
+        Some(false),
+        "storeParams must ALWAYS explicitly send shuffle=false even when DESIRED_SHUFFLE is true"
+    );
+    assert_eq!(
+        sp.get("selectedTrackIndex").and_then(PlistValue::as_i64),
+        Some(0),
+        "storeParams must preserve selectedTrackIndex=0 for Issue #4 RepeatOne protection"
+    );
+    assert_eq!(
+        store_params.get("action").and_then(PlistValue::as_str),
+        Some("play")
+    );
+
+    let lib_desc = build_library_item_descriptor(
+        "DBID:0x0011223344556677-PID:0x8899aabbccddeeff-PPID:0x0-PIPID:0x0-IKIND:eSong",
+        Some("song"),
+    );
+    for action in ["play", "queueNext", "queueLater"] {
+        let lp = build_library_playback_params(vec![lib_desc.clone()], action);
+        let inner = lp.get("libraryParams").expect("libraryParams dict");
+        assert_eq!(
+            inner.get("shuffle").and_then(PlistValue::as_str),
+            Some("off"),
+            "libraryParams action={action} must ALWAYS send shuffle='off' even when DESIRED_SHUFFLE is true"
+        );
+    }
+
+    set_desired_shuffle(prev_shuffle);
+}
+
+#[test]
+fn live_shuffle_prepare_last_track_populates_all_other_tracks_with_selected_index_zero() {
+    let tracks: Vec<AgentTrackInput> = (0..6)
+        .map(|i| {
+            sample_track(
+                &format!("{}", 2000 + i),
+                Some(&format!("{}", 2000 + i)),
+                &format!("Track {i}"),
+                "Artist",
+            )
+        })
+        .collect();
+
+    // Starting at the LAST track (index 5) with shuffle ON must keep Track 5 at active[0]
+    // and place ALL 5 other tracks shuffled into active[1..], while saving unshuffled original_queue.
+    let (active, orig, active_idx, shuf_active) =
+        prepare_play_tracks_queue(tracks.clone(), 5, true, 0x5EED_1234_ABCD_0001);
+    assert!(shuf_active);
+    assert_eq!(active_idx, 0);
+    assert_eq!(active.len(), 6);
+    assert_eq!(active[0].id, "2005");
+    assert_eq!(orig, tracks);
+
+    let mut active_ids: Vec<&str> = active.iter().map(|t| t.id.as_str()).collect();
+    active_ids.sort_unstable();
+    assert_eq!(
+        active_ids,
+        vec!["2000", "2001", "2002", "2003", "2004", "2005"],
+        "shuffled active queue must contain every track without loss or duplication"
+    );
+
+    // Planning playback window keeps selectedTrackIndex == 0 and sends all 5 shuffled tracks into Up Next!
+    let (win, rel) = slice_playback_window(&active, active_idx);
+    assert_eq!(rel, 0);
+    let plan = plan_window_playback(win, rel, RepeatMode::Off).expect("plan");
+    assert_eq!(plan.loaded_prefix_offset, 0);
+    assert_eq!(plan.loaded_initial_end_offset, 5);
+    match plan.initial {
+        PlannedPlaybackSegment::Store {
+            tracks: seg_tracks,
+            selected_index,
+        } => {
+            assert_eq!(selected_index, 0);
+            assert_eq!(seg_tracks.len(), 6);
+            assert_eq!(seg_tracks[0].id, "2005");
+        }
+        other => panic!("expected Store initial segment, got {other:?}"),
+    }
+}
+
+#[test]
+fn live_shuffle_hot_enable_idempotent_and_hot_disable_restores_original_queue_and_offsets() {
+    let tracks = vec![
+        sample_track("3000", Some("3000"), "S0", "A"),
+        sample_track("i.lib1", None, "U1", "A"),
+        sample_track("3002", Some("3002"), "S2", "A"),
+        sample_track("3003", Some("3003"), "S3", "A"),
+        sample_track("i.lib4", None, "U4", "A"),
+        sample_track("3005", Some("3005"), "S5", "A"),
+    ];
+    let mut full_queue = tracks.clone();
+    let mut original_queue = tracks.clone();
+    let mut shuffle_active = false;
+
+    // 1. Hot-enable shuffle while playing the LAST track (index 5 = "3005")
+    let t_on = apply_live_shuffle_toggle(
+        true,
+        &mut shuffle_active,
+        &mut full_queue,
+        &mut original_queue,
+        5,
+        0xCAFE_BABE_1234_5678,
+        RepeatMode::Off,
+    );
+    assert!(t_on.changed);
+    assert!(shuffle_active);
+    assert_eq!(t_on.new_full_pos, 0);
+    assert_eq!(t_on.rel_pos, 0);
+    assert_eq!(t_on.loaded_prefix_offset, 0);
+    assert_eq!(t_on.loaded_initial_end_offset, 0);
+    assert_eq!(full_queue[0].id, "3005");
+    assert_eq!(original_queue, tracks);
+
+    // Every remaining track (both catalog & uploaded) must appear in `upcoming_runs` in exact order
+    let mut planned_upcoming_ids = Vec::new();
+    for seg in &t_on.upcoming_runs {
+        match seg {
+            PlannedPlaybackSegment::Store { tracks: st, .. } => {
+                planned_upcoming_ids.extend(st.iter().map(|t| t.id.as_str()));
+            }
+            PlannedPlaybackSegment::Library { tracks: lt } => {
+                planned_upcoming_ids.extend(lt.iter().map(|t| t.id.as_str()));
+            }
+        }
+    }
+    let expected_upcoming_ids: Vec<&str> = full_queue[1..].iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(planned_upcoming_ids, expected_upcoming_ids);
+
+    // 2. Repeated hot-enable is idempotent (no double-shuffle)
+    let snapshot_shuffled = full_queue.clone();
+    let t_dup = apply_live_shuffle_toggle(
+        true,
+        &mut shuffle_active,
+        &mut full_queue,
+        &mut original_queue,
+        0,
+        0xDEAD_BEEF_9999_8888,
+        RepeatMode::Off,
+    );
+    assert!(!t_dup.changed);
+    assert_eq!(full_queue, snapshot_shuffled);
+    assert_eq!(original_queue, tracks);
+
+    // 3. Simulate jumping to index 3 inside the shuffled queue WITHOUT overwriting original_queue
+    //    (matching `execute_worker_jump_queue_index`), then hot-disable shuffle!
+    let jumped_id = full_queue[3].id.clone();
+    let expected_orig_idx = tracks
+        .iter()
+        .position(|t| t.id == jumped_id)
+        .expect("jumped track exists in original_queue");
+    let t_off = apply_live_shuffle_toggle(
+        false,
+        &mut shuffle_active,
+        &mut full_queue,
+        &mut original_queue,
+        3,
+        0,
+        RepeatMode::All,
+    );
+    assert!(t_off.changed);
+    assert!(!shuffle_active);
+    assert_eq!(full_queue, tracks, "hot-disable must restore exact original_queue");
+    assert_eq!(original_queue, tracks);
+    assert_eq!(t_off.new_full_pos, expected_orig_idx);
+    assert_eq!(t_off.rel_pos, expected_orig_idx);
+    assert_eq!(t_off.loaded_prefix_offset, expected_orig_idx);
+    assert_eq!(t_off.loaded_initial_end_offset, expected_orig_idx);
+
+    // With RepeatMode::All, `upcoming_runs` wraps cleanly: tail + prefix (total = len - 1)
+    let mut off_upcoming_ids = Vec::new();
+    for seg in &t_off.upcoming_runs {
+        match seg {
+            PlannedPlaybackSegment::Store { tracks: st, .. } => {
+                off_upcoming_ids.extend(st.iter().map(|t| t.id.as_str()));
+            }
+            PlannedPlaybackSegment::Library { tracks: lt } => {
+                off_upcoming_ids.extend(lt.iter().map(|t| t.id.as_str()));
+            }
+        }
+    }
+    let mut expected_wrap: Vec<&str> = tracks[expected_orig_idx + 1..]
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    expected_wrap.extend(tracks[..expected_orig_idx].iter().map(|t| t.id.as_str()));
+    assert_eq!(off_upcoming_ids, expected_wrap);
+
+    // If restored track isn't at index 0, `resolve_manual_prev_route` uses ExplicitStart cleanly
+    // because `loaded_prefix_offset == rel_pos`!
+    if expected_orig_idx > 0 {
+        let empty_cache = HashMap::new();
+        let prev_route = resolve_manual_prev_route(
+            RepeatMode::All,
+            1.0,
+            false,
+            t_off.loaded_prefix_offset,
+            t_off.loaded_initial_end_offset,
+            &t_off.window,
+            t_off.rel_pos,
+            &full_queue,
+            Some(tracks[expected_orig_idx].effective_adam_id_str()),
+            None,
+            Some(tracks[expected_orig_idx].id.as_str()),
+            None,
+            &tracks[expected_orig_idx].name,
+            &tracks[expected_orig_idx].artist_name,
+            &empty_cache,
+        );
+        match prev_route {
+            ManualSkipRoute::ExplicitStart {
+                window,
+                rel_selected,
+                ..
+            } => {
+                assert_eq!(window[rel_selected].id, tracks[expected_orig_idx - 1].id);
+            }
+            other => panic!("expected ExplicitStart for restored prefix prev, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn live_shuffle_binary_verified_5034_5035_plists_and_upcoming_section_extraction() {
+    // 1. DeletePlayQueueItems (5034) uses literal "[pqiID]" key with CFNumber (Int) values & skips 0
+    let del = build_delete_play_queue_items_params(&[0, 101, 202, 303]);
+    let arr = del
+        .get("[pqiID]")
+        .and_then(PlistValue::as_array)
+        .expect("[pqiID] array");
+    assert_eq!(
+        arr,
+        &[
+            PlistValue::Int(101),
+            PlistValue::Int(202),
+            PlistValue::Int(303)
+        ]
+    );
+
+    // 2. ClearPlayQueueSection (5035) uses "kind" + "virtualIndex"
+    let clr = build_clear_play_queue_section_params("manual", 0);
+    assert_eq!(clr.get("kind").and_then(PlistValue::as_str), Some("manual"));
+    assert_eq!(clr.get("virtualIndex").and_then(PlistValue::as_i64), Some(0));
+
+    // 3. PlayPlayQueueItem (5032) uses "pqiID" Int
+    let play_item = build_play_play_queue_item_params(777);
+    assert_eq!(
+        play_item.get("pqiID").and_then(PlistValue::as_i64),
+        Some(777)
+    );
+
+    // 4. `extract_upcoming_queue_clear_targets` excludes "history", "current", empty sections,
+    //    and never includes `current_pqi_id` even if duplicated.
+    let state_resp = PlistValue::dict([(
+        "responseDict",
+        PlistValue::dict([(
+            "Sections",
+            PlistValue::Array(vec![
+                PlistValue::dict([
+                    ("kind", PlistValue::String("history".to_string())),
+                    ("virtualIndex", PlistValue::Int(0)),
+                    (
+                        "items",
+                        PlistValue::Array(vec![PlistValue::dict([("pqiID", PlistValue::Int(1))])]),
+                    ),
+                ]),
+                PlistValue::dict([
+                    ("kind", PlistValue::String("current".to_string())),
+                    ("virtualIndex", PlistValue::Int(0)),
+                    (
+                        "items",
+                        PlistValue::Array(vec![PlistValue::dict([("pqiID", PlistValue::Int(10))])]),
+                    ),
+                ]),
+                PlistValue::dict([
+                    ("kind", PlistValue::String("manual".to_string())),
+                    ("virtualIndex", PlistValue::Int(0)),
+                    (
+                        "items",
+                        PlistValue::Array(vec![
+                            PlistValue::dict([("pqiID", PlistValue::Int(10))]), // dup current -> skip!
+                            PlistValue::dict([("pqiID", PlistValue::Int(11))]),
+                            PlistValue::dict([("pqiID", PlistValue::Int(11))]), // dup -> skip!
+                            PlistValue::dict([("pqiID", PlistValue::Int(12))]),
+                        ]),
+                    ),
+                ]),
+                PlistValue::dict([
+                    ("kind", PlistValue::String("main".to_string())),
+                    ("virtualIndex", PlistValue::Int(1)),
+                    (
+                        "items",
+                        PlistValue::Array(vec![PlistValue::dict([("pqiID", PlistValue::Int(21))])]),
+                    ),
+                ]),
+                PlistValue::dict([
+                    ("kind", PlistValue::String("AutoPlay".to_string())),
+                    ("virtualIndex", PlistValue::Int(2)),
+                    ("items", PlistValue::Array(vec![])),
+                ]),
+            ]),
+        )]),
+    )]);
+
+    let targets = extract_upcoming_queue_clear_targets(&state_resp);
+    assert_eq!(
+        targets,
+        vec![
+            UpcomingQueueClearTarget {
+                kind: "manual".to_string(),
+                virtual_index: 0,
+                pqi_ids: vec![11, 12],
+            },
+            UpcomingQueueClearTarget {
+                kind: "main".to_string(),
+                virtual_index: 1,
+                pqi_ids: vec![21],
+            },
+        ]
+    );
+}
+
+#[test]
+fn live_shuffle_pending_upcoming_replace_waits_for_settlement_and_supports_immediate_next() {
+    let tracks = vec![
+        sample_track("4000", Some("4000"), "T0", "A"),
+        sample_track("4001", Some("4001"), "T1", "A"),
+        sample_track("4002", Some("4002"), "T2", "A"),
+    ];
+    let now = Instant::now();
+    let runs = vec![PlannedPlaybackSegment::Store {
+        tracks: vec![tracks[2].clone(), tracks[1].clone()],
+        selected_index: 0,
+    }];
+    let pending = PendingUpcomingQueueReplace {
+        cmd_epoch: 5,
+        runs: runs.clone(),
+        armed_at: now,
+    };
+
+    // Unsettled preflight snapshot -> Wait
+    let mut snap = SharedSnapshot::default();
+    snap.active = true;
+    snap.status = "Playing".to_string();
+    snap.cmd_epoch = 5;
+    snap.resolved_epoch = 5;
+    snap.settled_play_epoch = 0;
+    snap.pending_play_tracks = true;
+    snap.pqi_id = Some(99);
+    snap.title = "T0".to_string();
+    assert_eq!(pending.evaluate(&snap, now), PendingQueueLaterAction::Wait);
+
+    // Settled for cmd_epoch 5 -> DispatchNext
+    snap.pending_play_tracks = false;
+    snap.settled_play_epoch = 5;
+    assert_eq!(
+        pending.evaluate(&snap, now),
+        PendingQueueLaterAction::DispatchNext
+    );
+
+    // Epoch changed or Stopped -> Discard
+    snap.cmd_epoch = 6;
+    assert_eq!(pending.evaluate(&snap, now), PendingQueueLaterAction::Discard);
+    snap.cmd_epoch = 5;
+    snap.status = "Stopped".to_string();
+    assert_eq!(pending.evaluate(&snap, now), PendingQueueLaterAction::Discard);
+
+    // Externally-started session (`cmd_epoch == 0`, `settled_play_epoch == 1`) also dispatches!
+    let ext_pending = PendingUpcomingQueueReplace {
+        cmd_epoch: 0,
+        runs: runs.clone(),
+        armed_at: now,
+    };
+    let mut ext_snap = SharedSnapshot::default();
+    ext_snap.active = true;
+    ext_snap.status = "Playing".to_string();
+    ext_snap.cmd_epoch = 0;
+    ext_snap.settled_play_epoch = 1;
+    ext_snap.pqi_id = Some(50);
+    ext_snap.title = "External Track".to_string();
+    assert_eq!(
+        ext_pending.evaluate(&ext_snap, now),
+        PendingQueueLaterAction::DispatchNext
+    );
+    let ext_later = PendingQueueLater::new_for_live_replace(0, runs.clone(), false, now)
+        .expect("external live replace queue");
+    assert_eq!(
+        ext_later.evaluate(&ext_snap, Some(0), now),
+        PendingQueueLaterAction::DispatchNext
+    );
+
+    // Clicking "next" while `PendingUpcomingQueueReplace` is armed uses ExplicitStart on shuffled next
+    let shuffled = vec![tracks[0].clone(), tracks[2].clone(), tracks[1].clone()];
+    let synth = PendingQueueLater::new_for_live_replace(5, runs, false, now).expect("synth");
+    let empty_cache = HashMap::new();
+    let route = resolve_manual_next_route(
+        RepeatMode::Off,
+        Some(&synth),
+        false,
+        &shuffled,
+        0,
+        &shuffled,
+        Some("4000"),
+        None,
+        Some("4000"),
+        None,
+        "T0",
+        "A",
+        &empty_cache,
+    );
+    match route {
+        ManualSkipRoute::ExplicitStart {
+            window,
+            rel_selected,
+            ..
+        } => {
+            assert_eq!(window[rel_selected].id, "4002");
+        }
+        other => panic!("expected ExplicitStart to shuffled next T2, got {other:?}"),
+    }
+}

@@ -640,13 +640,20 @@ impl AppUi {
     /// Hot-switches shuffle mode across all engines and the live hybrid queue without
     /// interrupting the currently playing track.
     pub fn apply_shuffle_mode(&mut self, enabled: bool) {
+        let was_shuffle = self.shuffle_on;
         self.shuffle_on = enabled;
         native_player::set_shuffle(enabled);
-        spotify_player::set_shuffle(enabled);
+        {
+            let _enter = self.rt.enter();
+            spotify_player::set_shuffle(enabled);
+        }
         am_agent::set_desired_shuffle(enabled);
         web_am_player::set_desired_shuffle(enabled);
 
-        if self.hybrid_queue_active && self.hybrid_queue.len() > 1 {
+        if self.hybrid_queue_active
+            && self.hybrid_queue.len() > 1
+            && (was_shuffle != enabled || (enabled && self.hybrid_original_queue.is_empty()))
+        {
             if enabled {
                 let seed = (std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -673,7 +680,8 @@ impl AppUi {
             self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
         }
 
-        if self.wake_hwnd != 0 {
+        if self.wake_hwnd != 0 && !self.hybrid_queue_active {
+            let hwnd = self.wake_hwnd;
             let playing_be = self.effective_playing_backend();
             if playing_be == PlaybackBackend::AppleMusicNative
                 && (am_agent::is_agent_active() || am_agent::is_agent_connected())
@@ -681,10 +689,12 @@ impl AppUi {
                 self.rt.spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || am_agent::set_shuffle_mode(enabled))
                         .await;
+                    Self::post_ui_wake(hwnd);
                 });
             } else if playing_be == PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
                 self.rt.spawn(async move {
                     let _ = web_am_player::set_shuffle(enabled).await;
+                    Self::post_ui_wake(hwnd);
                 });
             }
         }

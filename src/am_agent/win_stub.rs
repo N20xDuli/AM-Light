@@ -30,6 +30,9 @@ pub fn play_tracks(
 ) -> Result<SmtcState, String> {
     Err("仅支持 Windows 平台".to_string())
 }
+pub fn jump_to_queue_index(_index: usize) -> Result<SmtcState, String> {
+    Err("仅支持 Windows 平台".to_string())
+}
 pub fn queue_next_track(_track: AgentTrackInput) -> Result<SmtcState, String> {
     Err("仅支持 Windows 平台".to_string())
 }

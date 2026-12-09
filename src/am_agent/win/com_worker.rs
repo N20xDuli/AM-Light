@@ -41,6 +41,62 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
     if tracks.is_empty() {
         return Err("无可播放曲目".to_string());
     }
+    let desired_shuffle = DESIRED_SHUFFLE.load(Ordering::Acquire);
+    let seed = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64)
+        ^ (PLAY_CMD_EPOCH
+            .load(Ordering::Acquire)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let (active_tracks, orig_tracks, active_start_idx, shuffle_active) =
+        prepare_play_tracks_queue(tracks, start_index, desired_shuffle, seed);
+    execute_worker_start_tracks_inner(
+        session,
+        last_queue_sync,
+        active_tracks,
+        active_start_idx,
+        Some((orig_tracks, shuffle_active)),
+    )
+}
+
+pub(in crate::am_agent::win) unsafe fn execute_worker_jump_queue_index(
+    session: &mut Option<AgentSession>,
+    last_queue_sync: &mut Instant,
+    index: usize,
+) -> Result<SmtcState, String> {
+    let live_queue = SHARED
+        .read()
+        .ok()
+        .map(|s| s.queue_tracks.clone())
+        .filter(|q| !q.is_empty())
+        .or_else(|| {
+            session
+                .as_ref()
+                .map(|s| s.last_queue.clone())
+                .filter(|q| !q.is_empty())
+        })
+        .unwrap_or_default();
+    if live_queue.is_empty() {
+        return Err("无可播放曲目".to_string());
+    }
+    let safe_idx = index.min(live_queue.len() - 1);
+    execute_worker_start_tracks_inner(session, last_queue_sync, live_queue, safe_idx, None)
+}
+
+unsafe fn execute_worker_start_tracks_inner(
+    session: &mut Option<AgentSession>,
+    last_queue_sync: &mut Instant,
+    tracks: Vec<AgentTrackInput>,
+    start_index: usize,
+    replace_orig_and_shuffle: Option<(Vec<AgentTrackInput>, bool)>,
+) -> Result<SmtcState, String> {
+    if tracks.is_empty() {
+        return Err("无可播放曲目".to_string());
+    }
+    let preserved_orig = session
+        .as_ref()
+        .map(|s| (s.original_queue.clone(), s.shuffle_active));
     if session.is_none() {
         *session = Some(AgentSession::connect()?);
     }
@@ -240,6 +296,15 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
             }
             let cur_vol = SHARED.read().map(|s| s.volume).unwrap_or(0.75);
             if let Some(sess) = session.as_mut() {
+                if let Some((orig_q, shuf_active)) = replace_orig_and_shuffle {
+                    sess.original_queue = orig_q;
+                    sess.shuffle_active = shuf_active;
+                } else if let Some((orig_q, shuf_active)) = preserved_orig {
+                    if sess.original_queue.is_empty() && !orig_q.is_empty() {
+                        sess.original_queue = orig_q;
+                    }
+                    sess.shuffle_active = shuf_active;
+                }
                 let _ = sess.exec_playback_cmd(
                     sess.cmds.set_volume,
                     Some(PlistValue::dict([(
@@ -247,16 +312,14 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
                         PlistValue::Real(cur_vol.clamp(0.0, 1.0)),
                     )])),
                 );
-                let desired_shuf = if DESIRED_SHUFFLE.load(Ordering::Acquire) {
-                    "tracks"
-                } else {
-                    "off"
-                };
+                // Keep AMPLibraryAgent's internal shuffle strictly OFF: AM Light manages
+                // shuffle deterministically in Rust so manual/library/mixed queues work
+                // identically and mPreflightHandler never clobbers shuffle state.
                 let _ = sess.exec_playback_cmd(
                     sess.cmds.set_shuffle_mode,
                     Some(PlistValue::dict([(
                         "shuffle",
-                        PlistValue::String(desired_shuf.to_string()),
+                        PlistValue::String("off".to_string()),
                     )])),
                 );
                 sess.apply_desired_repeat_mode_if_needed();
@@ -767,6 +830,14 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         );
                         let _ = reply.send(res);
                     }
+                    Ok(WorkerCmd::JumpQueueIndex { index, reply }) => {
+                        let res = execute_worker_jump_queue_index(
+                            &mut session,
+                            &mut last_queue_sync,
+                            index,
+                        );
+                        let _ = reply.send(res);
+                    }
                     Ok(WorkerCmd::QueueNext { track, reply }) => {
                         let res = execute_worker_queue_next(
                             &mut session,
@@ -849,6 +920,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             prev_pos,
                             mut last_queue_backup,
                             mut shared_queue_backup,
+                            original_queue_backup,
+                            shuffle_active_backup,
                         ) = {
                             let snap_ctx = SHARED
                                 .read()
@@ -886,9 +959,15 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         Vec::new(),
                                     )
                                 });
-                            let q = session
+                            let (q, orig_q, shuf_act) = session
                                 .as_ref()
-                                .map(|s| s.last_queue.clone())
+                                .map(|s| {
+                                    (
+                                        s.last_queue.clone(),
+                                        s.original_queue.clone(),
+                                        s.shuffle_active,
+                                    )
+                                })
                                 .unwrap_or_default();
                             (
                                 snap_ctx.0,
@@ -903,6 +982,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 snap_ctx.9,
                                 q,
                                 snap_ctx.10,
+                                orig_q,
+                                shuf_act,
                             )
                         };
 
@@ -935,6 +1016,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             match AgentSession::connect() {
                                 Ok(mut s) => {
                                     s.last_queue = last_queue_backup.clone();
+                                    s.original_queue = original_queue_backup.clone();
+                                    s.shuffle_active = shuffle_active_backup;
                                     session = Some(s);
                                     just_connected = true;
                                 }
@@ -962,6 +1045,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         let mut sent_cmd_id: u32 = 0;
                         let mut sent_params_summary = format!("action={effective_action}");
                         let mut prev_snap_backup: Option<SharedSnapshot> = None;
+                        let mut reconnect_shuffle_runs: Option<(Vec<PlannedPlaybackSegment>, u64)> =
+                            None;
                         let mut skip_arm_ctx: Option<(
                             u64,
                             u32,
@@ -1263,9 +1348,28 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                                 shared_queue_backup = snap.queue_tracks.clone();
                                             }
                                         }
+                                        let synthetic_pending_replace = if sess
+                                            .pending_queue_later
+                                            .is_none()
+                                        {
+                                            sess.pending_upcoming_queue_replace
+                                                .as_ref()
+                                                .and_then(|p| {
+                                                    PendingQueueLater::new_for_live_replace(
+                                                        p.cmd_epoch,
+                                                        p.runs.clone(),
+                                                        false,
+                                                        p.armed_at,
+                                                    )
+                                                })
+                                        } else {
+                                            None
+                                        };
                                         resolve_manual_next_route(
                                             repeat_mode,
-                                            sess.pending_queue_later.as_ref(),
+                                            sess.pending_queue_later
+                                                .as_ref()
+                                                .or(synthetic_pending_replace.as_ref()),
                                             false,
                                             &sess.last_queue,
                                             sess.last_queue_pos,
@@ -1445,17 +1549,103 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 "shuffle" => {
                                     let on = value.unwrap_or(0.0) >= 0.5;
                                     DESIRED_SHUFFLE.store(on, Ordering::Release);
-                                    let mode_str = if on { "tracks" } else { "off" };
-                                    sent_cmd_name = "SetShuffleMode";
-                                    sent_cmd_id = sess.cmds.set_shuffle_mode;
-                                    sent_params_summary = format!("shuffle={mode_str}");
-                                    sess.exec_playback_cmd(
-                                        sent_cmd_id,
-                                        Some(PlistValue::dict([(
-                                            "shuffle",
-                                            PlistValue::String(mode_str.to_string()),
-                                        )])),
+                                    sent_cmd_name = "HotSwitchShuffle";
+                                    sent_cmd_id = sess.cmds.clear_play_queue_section;
+                                    sent_params_summary =
+                                        format!("shuffle={}", if on { "on" } else { "off" });
+
+                                    let mut full_queue = if !shared_queue_backup.is_empty() {
+                                        shared_queue_backup.clone()
+                                    } else if !sess.last_queue.is_empty() {
+                                        sess.last_queue.clone()
+                                    } else if let Ok(Some(live)) =
+                                        sess.sync_queue_state_inner(true)
+                                    {
+                                        let mut seeded = Vec::with_capacity(live.up_next.len() + 1);
+                                        if let Some(c) = live.current {
+                                            seeded.push(c);
+                                        }
+                                        seeded.extend(live.up_next);
+                                        seeded
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let cur_pos = resolve_current_pos_in_queue(
+                                        &full_queue,
+                                        (full_queue.len() == sess.last_queue.len())
+                                            .then_some(sess.last_queue_pos),
+                                        prev_aid.as_deref(),
+                                        prev_cloud_id.as_deref(),
+                                        prev_req_id.as_deref(),
+                                        prev_lib_id.as_deref(),
+                                        &prev_title,
+                                        &prev_artist,
+                                        &sess.cloud_lib_id_cache,
                                     )
+                                    .unwrap_or(0);
+                                    let seed = (std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_nanos()
+                                        as u64)
+                                        ^ (PLAY_CMD_EPOCH
+                                            .load(Ordering::Acquire)
+                                            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                                    let transition = apply_live_shuffle_toggle(
+                                        on,
+                                        &mut sess.shuffle_active,
+                                        &mut full_queue,
+                                        &mut sess.original_queue,
+                                        cur_pos,
+                                        seed,
+                                        get_desired_repeat_mode(),
+                                    );
+                                    if transition.changed {
+                                        sess.cancel_pending_queue_later();
+                                        sess.cancel_pending_user_queue_next();
+                                        sess.last_queue = transition.window;
+                                        sess.last_queue_pos = transition.rel_pos;
+                                        sess.loaded_queue_prefix_offset =
+                                            transition.loaded_prefix_offset;
+                                        sess.loaded_queue_initial_end_offset =
+                                            transition.loaded_initial_end_offset;
+                                        if let Ok(mut snap) = SHARED.write() {
+                                            snap.queue_tracks = full_queue;
+                                        }
+                                        let (cur_epoch, is_settled, is_active) = SHARED
+                                            .read()
+                                            .map(|s| {
+                                                (
+                                                    s.cmd_epoch,
+                                                    s.is_playback_settled_for_queue_next(),
+                                                    s.active && s.status != "Stopped",
+                                                )
+                                            })
+                                            .unwrap_or((0, false, false));
+                                        if !is_active {
+                                            Ok(PlistValue::Null)
+                                        } else if !is_settled {
+                                            sess.pending_upcoming_queue_replace =
+                                                Some(PendingUpcomingQueueReplace {
+                                                    cmd_epoch: cur_epoch,
+                                                    runs: transition.upcoming_runs,
+                                                    armed_at: Instant::now(),
+                                                });
+                                            Ok(PlistValue::Null)
+                                        } else {
+                                            reconnect_shuffle_runs = Some((
+                                                transition.upcoming_runs.clone(),
+                                                cur_epoch,
+                                            ));
+                                            sess.replace_upcoming_queue_in_agent(
+                                                transition.upcoming_runs,
+                                                cur_epoch,
+                                            )
+                                            .map(|()| PlistValue::Null)
+                                        }
+                                    } else {
+                                        Ok(PlistValue::Null)
+                                    }
                                 }
                                 "repeat" => {
                                     let mode = RepeatMode::from_u8(
@@ -1486,14 +1676,53 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             && !just_connected
                             && matches!(
                                 effective_action,
-                                "play" | "pause" | "stop" | "prev" | "next" | "seek" | "volume"
+                                "play"
+                                    | "pause"
+                                    | "stop"
+                                    | "prev"
+                                    | "next"
+                                    | "seek"
+                                    | "volume"
+                                    | "shuffle"
+                                    | "repeat"
                             )
                         {
+                            // Preserve any in-memory shuffle/queue state already updated on the
+                            // outgoing session before dropping its stale COM proxy cleanly.
+                            let reconnect_state = session.as_ref().map(|s| {
+                                (
+                                    s.last_queue.clone(),
+                                    s.original_queue.clone(),
+                                    s.shuffle_active,
+                                    s.last_queue_pos,
+                                    s.loaded_queue_prefix_offset,
+                                    s.loaded_queue_initial_end_offset,
+                                )
+                            });
                             // Drop old `AgentSession` cleanly via `Drop` (unregisters delegates,
                             // clears `ACTIVE_LIB_LOCK`, and releases COM proxy).
                             session = None;
                             if let Ok(mut fresh) = AgentSession::connect() {
-                                fresh.last_queue = last_queue_backup;
+                                if let Some((
+                                    lq,
+                                    oq,
+                                    shuf_act,
+                                    lq_pos,
+                                    prefix_off,
+                                    end_off,
+                                )) = reconnect_state
+                                {
+                                    fresh.last_queue = lq;
+                                    fresh.original_queue = oq;
+                                    fresh.shuffle_active = shuf_act;
+                                    fresh.last_queue_pos = lq_pos;
+                                    fresh.loaded_queue_prefix_offset = prefix_off;
+                                    fresh.loaded_queue_initial_end_offset = end_off;
+                                } else {
+                                    fresh.last_queue = last_queue_backup;
+                                    fresh.original_queue = original_queue_backup;
+                                    fresh.shuffle_active = shuffle_active_backup;
+                                }
                                 reconnected_fresh = true;
                                 if action == "toggle" {
                                     effective_action = "play";
@@ -1542,6 +1771,39 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             Some(PlistValue::dict([(
                                                 "volume",
                                                 PlistValue::Real(vol),
+                                            )])),
+                                        )
+                                    }
+                                    "shuffle" => {
+                                        if let Some((runs, ep)) = reconnect_shuffle_runs.take() {
+                                            sent_cmd_name = "HotSwitchShuffle";
+                                            sent_cmd_id = fresh.cmds.clear_play_queue_section;
+                                            fresh
+                                                .replace_upcoming_queue_in_agent(runs, ep)
+                                                .map(|()| PlistValue::Null)
+                                        } else {
+                                            sent_cmd_name = "SetShuffleMode";
+                                            sent_cmd_id = fresh.cmds.set_shuffle_mode;
+                                            fresh.exec_playback_cmd(
+                                                sent_cmd_id,
+                                                Some(PlistValue::dict([(
+                                                    "shuffle",
+                                                    PlistValue::String("off".to_string()),
+                                                )])),
+                                            )
+                                        }
+                                    }
+                                    "repeat" => {
+                                        let mode = RepeatMode::from_u8(
+                                            value.unwrap_or(0.0).round().clamp(0.0, 2.0) as u8,
+                                        );
+                                        sent_cmd_name = "SetRepeatMode";
+                                        sent_cmd_id = fresh.cmds.set_repeat_mode;
+                                        fresh.exec_playback_cmd(
+                                            sent_cmd_id,
+                                            Some(PlistValue::dict([(
+                                                "repeat",
+                                                PlistValue::String(mode.amp_str().to_string()),
                                             )])),
                                         )
                                     }
@@ -1810,26 +2072,10 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         ));
                                     }
                                 } else if effective_action == "shuffle" {
-                                    if let Some(sess) = session.as_mut() {
-                                        std::thread::sleep(Duration::from_millis(90));
-                                        if let Ok(Some(live_q)) = sess.sync_queue_state_inner(true) {
-                                            let mut rebuilt: Vec<AgentTrackInput> = Vec::new();
-                                            if let Some(cur) = live_q.current {
-                                                rebuilt.push(cur);
-                                            }
-                                            rebuilt.extend(live_q.up_next);
-                                            if !rebuilt.is_empty() {
-                                                sess.last_queue = rebuilt.clone();
-                                                sess.last_queue_pos = 0;
-                                                if let Ok(mut snap) = SHARED.write() {
-                                                    snap.queue_tracks = rebuilt;
-                                                }
-                                            }
-                                        }
-                                        last_queue_sync = Instant::now();
-                                    }
+                                    last_queue_sync = Instant::now();
                                 } else if matches!(effective_action, "next" | "prev")
-                                    || reconnected_fresh
+                                    || (reconnected_fresh
+                                        && matches!(effective_action, "play" | "seek"))
                                 {
                                     if let Some(sess) = session.as_mut() {
                                         if used_start_or_queue_play {
@@ -1898,6 +2144,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 }
                                 let _ = try_complete_audio_onset_from_meter();
                                 AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+                                if matches!(effective_action, "shuffle" | "repeat") {
+                                    crate::audio_viz::wake_registered_ui_window();
+                                }
                                 let _ = reply.send(Ok(get_playback_state()));
                             }
                             Err(e) => {

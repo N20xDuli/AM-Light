@@ -91,6 +91,9 @@ pub struct PlaybackCommandTable {
     pub set_volume: u32,
     pub get_lyrics: u32,
     pub get_play_queue_state: u32,
+    pub play_play_queue_item: u32,
+    pub delete_play_queue_items: u32,
+    pub clear_play_queue_section: u32,
     pub get_prefs: u32,
     pub set_prefs: u32,
 }
@@ -110,6 +113,9 @@ impl PlaybackCommandTable {
         set_volume: 5013,
         get_lyrics: 5023,
         get_play_queue_state: 5025,
+        play_play_queue_item: 5027,
+        delete_play_queue_items: 5029,
+        clear_play_queue_section: 5030,
         get_prefs: 5031,
         set_prefs: 5032,
     };
@@ -128,6 +134,9 @@ impl PlaybackCommandTable {
         set_volume: 5013,
         get_lyrics: 5028,
         get_play_queue_state: 5030,
+        play_play_queue_item: 5032,
+        delete_play_queue_items: 5034,
+        clear_play_queue_section: 5035,
         get_prefs: 5036,
         set_prefs: 5037,
     };
@@ -192,6 +201,18 @@ impl PlaybackCommandTable {
                     table.get_play_queue_state = id;
                     matched += 1;
                 }
+                "PlayPlayQueueItem" => {
+                    table.play_play_queue_item = id;
+                    matched += 1;
+                }
+                "DeletePlayQueueItems" => {
+                    table.delete_play_queue_items = id;
+                    matched += 1;
+                }
+                "ClearPlayQueueSection" => {
+                    table.clear_play_queue_section = id;
+                    matched += 1;
+                }
                 "GetPrefs" => {
                     table.get_prefs = id;
                     matched += 1;
@@ -207,7 +228,7 @@ impl PlaybackCommandTable {
     }
 
     pub fn diff_against(&self, baseline: &Self, baseline_name: &str) -> Vec<String> {
-        let pairs: [(&str, u32, u32); 15] = [
+        let pairs: [(&str, u32, u32); 18] = [
             (
                 "StartOrQueuePlayback",
                 self.start_or_queue_playback,
@@ -240,6 +261,21 @@ impl PlaybackCommandTable {
                 "GetPlayQueueState",
                 self.get_play_queue_state,
                 baseline.get_play_queue_state,
+            ),
+            (
+                "PlayPlayQueueItem",
+                self.play_play_queue_item,
+                baseline.play_play_queue_item,
+            ),
+            (
+                "DeletePlayQueueItems",
+                self.delete_play_queue_items,
+                baseline.delete_play_queue_items,
+            ),
+            (
+                "ClearPlayQueueSection",
+                self.clear_play_queue_section,
+                baseline.clear_play_queue_section,
             ),
             ("GetPrefs", self.get_prefs, baseline.get_prefs),
             ("SetPrefs", self.set_prefs, baseline.set_prefs),
@@ -1180,7 +1216,7 @@ pub fn resolve_compat_report_from_parts(
                     CommandResolutionSource::VersionRegistry,
                     baseline_table,
                     vec![format!(
-                        "PE 仅匹配到 {matched_core}/15 核心指令，已回退至 {}",
+                        "PE 仅匹配到 {matched_core}/18 核心指令，已回退至 {}",
                         baseline_profile_id.as_str()
                     )],
                 )
@@ -1626,6 +1662,9 @@ mod tests {
                     assert!(!report.is_outdated);
                     assert_eq!(report.cmd_table.get_lyrics, 5028);
                     assert_eq!(report.cmd_table.get_play_queue_state, 5030);
+                    assert_eq!(report.cmd_table.play_play_queue_item, 5032);
+                    assert_eq!(report.cmd_table.delete_play_queue_items, 5034);
+                    assert_eq!(report.cmd_table.clear_play_queue_section, 5035);
                     assert_eq!(report.cmd_table.get_prefs, 5036);
                     assert_eq!(report.cmd_table.set_prefs, 5037);
                 }

@@ -324,9 +324,10 @@ pub use win::{
     disconnect_agent, dispatch_playback_event_plist, ensure_agent_connected,
     ensure_single_ui_instance_or_focus, get_agent_status, get_audio_prefs, get_playback_state,
     get_store_lyrics_via_agent, init_process_com_security, inspect_and_log_command_table,
-    is_agent_active, is_agent_connected, notify_optimistic_pause, play_tracks,
-    playback_event_count, playback_reg_diagnostics, query_playback_delegate_iid, queue_next_track,
-    save_agent_log, set_audio_prefs, set_repeat_mode, set_shuffle_mode, show_fatal_error_dialog,
+    is_agent_active, is_agent_connected, jump_to_queue_index, notify_optimistic_pause,
+    play_tracks, playback_event_count, playback_reg_diagnostics, query_playback_delegate_iid,
+    queue_next_track, save_agent_log, set_audio_prefs, set_repeat_mode, set_shuffle_mode,
+    show_fatal_error_dialog,
 };
 
 pub fn set_track_hls_manifest(adam_id: &str, m3u8_text: String) {
@@ -797,7 +798,12 @@ pub async fn play_container_by_api(
         return Err("未解析到可播放曲目".to_string());
     }
 
-    tokio::task::spawn_blocking(move || play_tracks(tracks, 0))
+    let start_idx = if get_desired_shuffle() && tracks.len() > 1 {
+        crate::backends::random_start_index(tracks.len())
+    } else {
+        0
+    };
+    tokio::task::spawn_blocking(move || play_tracks(tracks, start_idx))
         .await
         .map_err(|e| format!("播放线程异常: {e}"))?
 }

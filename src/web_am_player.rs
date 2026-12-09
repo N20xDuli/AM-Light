@@ -2623,6 +2623,7 @@ pub async fn play_tracks(
         g.queue_index = idx;
     }
     tokio::time::sleep(Duration::from_millis(260)).await;
+    sync_queue_from_musickit(port).await;
     poll_playback_state_core(false).await.map(|(st, _)| st)
 }
 
@@ -2694,6 +2695,184 @@ pub async fn play_container(
         g.queue_index = 0;
     }
     tokio::time::sleep(Duration::from_millis(320)).await;
+    sync_queue_from_musickit(port).await;
+    poll_playback_state_core(false).await.map(|(st, _)| st)
+}
+
+pub(crate) fn parse_musickit_queue_json(parsed: &Value) -> Option<(Vec<AgentTrackInput>, usize)> {
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let items = parsed.get("items").and_then(Value::as_array)?;
+    let mut tracks = Vec::with_capacity(items.len());
+    for it in items {
+        let id = it
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cat_raw = it
+            .get("catalogId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let catalog_id = (!cat_raw.is_empty()).then(|| cat_raw.to_string());
+        let name = it
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if id.is_empty() && name.is_empty() {
+            continue;
+        }
+        let artist_name = it
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let album_name = it
+            .get("albumName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let duration_sec = it
+            .get("durationSec")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let art_raw = it
+            .get("artworkUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let artwork_url = if art_raw.starts_with("http://") || art_raw.starts_with("https://") {
+            Some(format_artwork_template(art_raw, 600))
+        } else {
+            None
+        };
+        tracks.push(AgentTrackInput {
+            id: if !id.is_empty() {
+                id
+            } else {
+                catalog_id.clone().unwrap_or_default()
+            },
+            catalog_id,
+            kind: Some("song".to_string()),
+            name,
+            artist_name,
+            album_name,
+            duration_sec,
+            artwork_url,
+            audio_traits: Vec::new(),
+        });
+    }
+    let pos_raw = parsed.get("position").and_then(Value::as_i64).unwrap_or(0);
+    let pos = if tracks.is_empty() || pos_raw < 0 {
+        0
+    } else {
+        (pos_raw as usize).min(tracks.len() - 1)
+    };
+    Some((tracks, pos))
+}
+
+async fn sync_queue_from_musickit(port: u16) {
+    if port == 0 {
+        return;
+    }
+    let js = r#"(() => {
+        const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
+        if (!mk || !mk.queue) return JSON.stringify({ ok: false });
+        const items = Array.isArray(mk.queue.items) ? mk.queue.items : [];
+        const pos = typeof mk.queue.position === 'number' ? mk.queue.position : 0;
+        const out = items.map((it) => {
+            const attrs = (it && it.attributes) ? it.attributes : {};
+            const pp = attrs.playParams || (it && it.playParams) || {};
+            const rawId = String((it && it.id) || pp.catalogId || pp.id || "");
+            const catId = String(pp.catalogId || (rawId && /^\d+$/.test(rawId) ? rawId : "") || "");
+            const art = (attrs.artwork && attrs.artwork.url) ? attrs.artwork.url : ((it && it.artworkURL) ? it.artworkURL : "");
+            const durMs = Number(attrs.durationInMillis || 0);
+            const durSec = durMs > 0 ? (durMs / 1000) : Number((it && it.playbackDuration) ? (it.playbackDuration / 1000) : 0);
+            return {
+                id: rawId,
+                catalogId: catId,
+                name: String(attrs.name || (it && it.title) || ""),
+                artistName: String(attrs.artistName || (it && it.artistName) || ""),
+                albumName: String(attrs.albumName || (it && it.albumName) || ""),
+                durationSec: Number.isFinite(durSec) && durSec > 0 ? durSec : 0,
+                artworkUrl: String(art || "")
+            };
+        });
+        return JSON.stringify({ ok: true, position: pos, items: out });
+    })()"#;
+    let Ok(val) = cdp_eval_on_port(port, js, false).await else {
+        return;
+    };
+    let raw_str = val.as_str().unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(raw_str).unwrap_or(Value::Null);
+    let Some((tracks, pos)) = parse_musickit_queue_json(&parsed) else {
+        return;
+    };
+    if tracks.is_empty() {
+        return;
+    }
+    let updated = if let Ok(mut g) =
+        RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::sync_queue_from_musickit")
+    {
+        if g.cdp_port == port {
+            g.queue = tracks.clone();
+            g.queue_index = pos;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if updated {
+        update_cached_queue(&tracks);
+        wake_ui();
+    }
+}
+
+/// Jumps directly to `index` inside the live MusicKit JS queue without resetting shuffle order.
+pub async fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
+    let port = {
+        let g = RUNTIME
+            .lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::jump_to_queue_index")
+            .map_err(|e| e.to_string())?;
+        g.cdp_port
+    };
+    if port == 0 {
+        return Err("网页 Apple Music 引擎尚未启动".to_string());
+    }
+    let js = format!(
+        r#"(async () => {{
+            const mk = window.MusicKit && window.MusicKit.getInstance ? window.MusicKit.getInstance() : null;
+            if (!mk || !mk.queue || mk.queue.isEmpty) return "NO_MK";
+            if (typeof mk.changeToMediaAtIndex !== 'function') return "UNSUPPORTED";
+            const items = Array.isArray(mk.queue.items) ? mk.queue.items : [];
+            if (items.length === 0) return "EMPTY";
+            const target = Math.max(0, Math.min({index}, items.length - 1));
+            await mk.changeToMediaAtIndex(target);
+            if (mk.playbackState !== 2) {{
+                try {{ await mk.play(); }} catch (e) {{}}
+            }}
+            return "OK";
+        }})()"#
+    );
+    let res = cdp_eval_on_port(port, &js, true).await?;
+    match res.as_str() {
+        Some("NO_MK") => return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string()),
+        Some("UNSUPPORTED") => return Err("UNSUPPORTED".to_string()),
+        Some("EMPTY") => return Err("网页播放队列为空".to_string()),
+        _ => {}
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    sync_queue_from_musickit(port).await;
     poll_playback_state_core(false).await.map(|(st, _)| st)
 }
 
@@ -2755,6 +2934,9 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<SmtcState, Stri
     let res = cdp_eval_on_port(port, &js, !matches!(act.as_str(), "volume" | "shuffle" | "repeat")).await?;
     if res.as_str() == Some("NO_MK") {
         return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
+    }
+    if act == "shuffle" {
+        sync_queue_from_musickit(port).await;
     }
     poll_playback_state_core(false).await.map(|(st, _)| st)
 }
@@ -4547,5 +4729,72 @@ mod tests {
         assert!(snap_live.state.position_is_calibrated);
         assert_eq!(snap_live.state.sampled_at, Some(ts));
         assert!((snap_live.state.position_sec - 0.08).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_musickit_queue_json_reads_live_shuffled_items_and_clamps_position() {
+        assert!(parse_musickit_queue_json(&serde_json::json!({ "ok": false })).is_none());
+
+        let payload = serde_json::json!({
+            "ok": true,
+            "position": 1,
+            "items": [
+                {
+                    "id": "1001",
+                    "catalogId": "1001",
+                    "name": "Track One",
+                    "artistName": "Artist A",
+                    "albumName": "Album X",
+                    "durationSec": 215.5,
+                    "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/a/{w}x{h}bb.jpg"
+                },
+                {
+                    "id": "",
+                    "catalogId": "",
+                    "name": "",
+                    "artistName": "",
+                    "albumName": "",
+                    "durationSec": 0,
+                    "artworkUrl": ""
+                },
+                {
+                    "id": "i.cloud99",
+                    "catalogId": "2002",
+                    "name": "Track Two",
+                    "artistName": "Artist B",
+                    "albumName": "Album Y",
+                    "durationSec": 180.0,
+                    "artworkUrl": "not-a-url"
+                }
+            ]
+        });
+
+        let (tracks, pos) = parse_musickit_queue_json(&payload).expect("valid queue payload");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(pos, 1);
+        assert_eq!(tracks[0].id, "1001");
+        assert_eq!(tracks[0].catalog_id.as_deref(), Some("1001"));
+        assert_eq!(
+            tracks[0].artwork_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg")
+        );
+        assert_eq!(tracks[1].id, "i.cloud99");
+        assert_eq!(tracks[1].catalog_id.as_deref(), Some("2002"));
+        assert_eq!(tracks[1].artwork_url, None);
+
+        // Out-of-bounds and negative positions clamp cleanly
+        let hi_payload = serde_json::json!({
+            "ok": true,
+            "position": 99,
+            "items": [{ "id": "1001", "name": "Only Track" }]
+        });
+        assert_eq!(parse_musickit_queue_json(&hi_payload).map(|(_, p)| p), Some(0));
+
+        let neg_payload = serde_json::json!({
+            "ok": true,
+            "position": -5,
+            "items": [{ "id": "1001", "name": "Only Track" }]
+        });
+        assert_eq!(parse_musickit_queue_json(&neg_payload).map(|(_, p)| p), Some(0));
     }
 }

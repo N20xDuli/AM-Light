@@ -314,7 +314,12 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let ck = non_empty_opt(&self.settings.netease_cookie);
-            self.apply_shuffle_mode(shuffle && !is_personal_fm);
+            if is_personal_fm {
+                self.apply_shuffle_mode(false);
+            } else if shuffle {
+                self.apply_shuffle_mode(true);
+            }
+            let effective_shuffle = !is_personal_fm && (shuffle || self.shuffle_on);
             self.activate_playing_backend(PlaybackBackend::NetEase);
             let fm_gen = if is_personal_fm {
                 self.netease_personal_fm_seen_ids.clear();
@@ -375,7 +380,7 @@ impl AppUi {
                         let (fm_initial_tracks, start_idx) = if is_personal_fm {
                             (Some(tracks.clone()), 0)
                         } else {
-                            let si = if shuffle && tracks.len() > 1 {
+                            let si = if effective_shuffle && tracks.len() > 1 {
                                 random_start_index(tracks.len())
                             } else {
                                 0
@@ -477,7 +482,10 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let ck = non_empty_opt(&self.settings.qq_cookie);
-            self.apply_shuffle_mode(shuffle);
+            if shuffle {
+                self.apply_shuffle_mode(true);
+            }
+            let effective_shuffle = shuffle || self.shuffle_on;
             self.activate_playing_backend(PlaybackBackend::QQMusic);
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -506,7 +514,7 @@ impl AppUi {
                 }
                 match tracks_res {
                     Ok(tracks) if !tracks.is_empty() => {
-                        let start_idx = if shuffle && tracks.len() > 1 {
+                        let start_idx = if effective_shuffle && tracks.len() > 1 {
                             random_start_index(tracks.len())
                         } else {
                             0
@@ -575,7 +583,10 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let sources = self.settings.local_sources.clone();
-            self.apply_shuffle_mode(shuffle);
+            if shuffle {
+                self.apply_shuffle_mode(true);
+            }
+            let effective_shuffle = shuffle || self.shuffle_on;
             self.activate_playing_backend(PlaybackBackend::Local);
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -605,7 +616,7 @@ impl AppUi {
                 }
                 match tracks_res {
                     Ok(tracks) if !tracks.is_empty() => {
-                        let start_idx = if shuffle && tracks.len() > 1 {
+                        let start_idx = if effective_shuffle && tracks.len() > 1 {
                             random_start_index(tracks.len())
                         } else {
                             0
@@ -672,7 +683,10 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let ck = non_empty_opt(&self.settings.bili_cookie);
-            self.apply_shuffle_mode(shuffle);
+            if shuffle {
+                self.apply_shuffle_mode(true);
+            }
+            let effective_shuffle = shuffle || self.shuffle_on;
             self.activate_playing_backend(PlaybackBackend::Bilibili);
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -698,7 +712,7 @@ impl AppUi {
                 }
                 match tracks_res {
                     Ok(tracks) if !tracks.is_empty() => {
-                        let start_idx = if shuffle && tracks.len() > 1 {
+                        let start_idx = if effective_shuffle && tracks.len() > 1 {
                             random_start_index(tracks.len())
                         } else {
                             0
@@ -771,7 +785,10 @@ impl AppUi {
             }
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
-            self.apply_shuffle_mode(shuffle);
+            if shuffle {
+                self.apply_shuffle_mode(true);
+            }
+            let effective_shuffle = shuffle || self.shuffle_on;
             self.activate_playing_backend(PlaybackBackend::Spotify);
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
             self.rt.spawn(async move {
@@ -801,7 +818,7 @@ impl AppUi {
                 }
                 match tracks_res {
                     Ok(tracks) if !tracks.is_empty() => {
-                        let start_idx = if shuffle && tracks.len() > 1 {
+                        let start_idx = if effective_shuffle && tracks.len() > 1 {
                             random_start_index(tracks.len())
                         } else {
                             0
@@ -861,8 +878,11 @@ impl AppUi {
             let hide_w = self.settings.web_am_hide_window;
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
-            self.apply_shuffle_mode(shuffle);
-            self.activate_playing_backend(PlaybackBackend::AppleMusicWeb);
+            if shuffle {
+                self.apply_shuffle_mode(true);
+            } else if self.shuffle_on {
+                web_am_player::set_desired_shuffle(true);
+            }
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
             self.rt.spawn(async move {
                 let res = tokio::time::timeout(
@@ -944,7 +964,11 @@ impl AppUi {
         let utok = non_empty_opt(&self.settings.user_token);
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
-        self.apply_shuffle_mode(shuffle);
+        if shuffle {
+            self.apply_shuffle_mode(true);
+        } else if self.shuffle_on {
+            am_agent::set_desired_shuffle(true);
+        }
         self.activate_playing_backend(PlaybackBackend::AppleMusicNative);
         self.begin_optimistic_playback_loading(None, Some(id.clone()));
         self.rt.spawn(async move {

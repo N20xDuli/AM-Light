@@ -451,6 +451,156 @@ impl AppUi {
         });
     }
 
+    /// Jumps directly to `base_idx` inside the active backend's live playback queue WITHOUT
+    /// overwriting `original_queue` or double-shuffling when Shuffle is active.
+    pub(in crate::app_ui) fn jump_to_base_queue_index(
+        &mut self,
+        base_idx: usize,
+        base: Vec<AgentTrackInput>,
+        playing_be: PlaybackBackend,
+    ) {
+        if base.is_empty() {
+            return;
+        }
+        let clamped = base_idx.min(base.len() - 1);
+        self.optimistic_pause_until = None;
+        self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+
+        if playing_be.uses_native_stream_player() {
+            self.begin_optimistic_playback_loading(base.get(clamped), None);
+            if self.wake_hwnd == 0 {
+                let _ = native_player::jump_to_queue_index(clamped);
+                return;
+            }
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                match tokio::task::spawn_blocking(move || native_player::jump_to_queue_index(clamped))
+                    .await
+                {
+                    Ok(Ok(st)) => {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
+
+        if playing_be == PlaybackBackend::Spotify {
+            let tok = non_empty_opt(&self.settings.spotify_token);
+            self.begin_optimistic_playback_loading(base.get(clamped), None);
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    spotify_player::jump_to_queue_index(clamped, tok.as_deref()),
+                )
+                .await
+                {
+                    Ok(Ok(st)) => {
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
+                            spotify_player::get_status(),
+                        ));
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(AsyncMsg::BannerError(
+                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        ));
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
+
+        if playing_be == PlaybackBackend::AppleMusicNative && self.settings.use_builtin_service {
+            self.begin_optimistic_playback_loading(base.get(clamped), None);
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    tokio::task::spawn_blocking(move || am_agent::jump_to_queue_index(clamped)),
+                )
+                .await
+                {
+                    Ok(Ok(Ok(st))) => {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                    }
+                    Ok(Ok(Err(e))) => {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(AsyncMsg::BannerError(
+                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        ));
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
+
+        if playing_be == PlaybackBackend::AppleMusicWeb {
+            let sf = self.settings.storefront.clone();
+            let hide_w = self.settings.web_am_hide_window;
+            self.begin_optimistic_playback_loading(base.get(clamped), None);
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    async {
+                        match web_am_player::jump_to_queue_index(clamped).await {
+                            Ok(st) => Ok(st),
+                            Err(e) if e == "UNSUPPORTED" => {
+                                web_am_player::play_tracks(base, clamped, &sf, hide_w).await
+                            }
+                            Err(e) => Err(e),
+                        }
+                    },
+                )
+                .await;
+                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
+                match res {
+                    Ok(Ok(st)) => {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(AsyncMsg::BannerError(
+                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        ));
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
+
+        self.play_tracks_async_for_backend(base, clamped, None, Some(playing_be));
+    }
+
     pub(in crate::app_ui) fn control_player(&mut self, action: &str, seek_sec: Option<f64>) {
         let backend = self.effective_playing_backend();
         // Deterministically resolve `"toggle"` on the UI thread into explicit `"pause"` / `"play"`

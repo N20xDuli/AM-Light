@@ -2269,9 +2269,9 @@ impl AppUi {
                         tr.artwork_url.as_deref(),
                         is_act,
                         false,
-                        UiAction::PlayDetailTracks {
-                            start_index: idx,
-                            shuffle: false,
+                        UiAction::PlayTrackList {
+                            source: TrackListSource::DetailTracks,
+                            index: idx,
                         },
                     );
                 }

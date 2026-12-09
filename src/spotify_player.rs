@@ -2301,6 +2301,7 @@ struct SpotifyRuntime {
     queue: Vec<AgentTrackInput>,
     original_queue: Vec<AgentTrackInput>,
     queue_index: usize,
+    shuffle: bool,
     explicit_cred: Option<String>,
     last_state: SmtcState,
     raw_pos_sec: f64,
@@ -2339,6 +2340,7 @@ impl Default for SpotifyRuntime {
             queue: Vec::new(),
             original_queue: Vec::new(),
             queue_index: 0,
+            shuffle: false,
             explicit_cred: None,
             last_state: SmtcState::default(),
             raw_pos_sec: 0.0,
@@ -2499,7 +2501,9 @@ pub fn set_shuffle(enabled: bool) {
             return;
         };
         let g = &mut *g;
-        if g.queue.len() <= 1 {
+        let was = g.shuffle;
+        g.shuffle = enabled;
+        if g.queue.len() <= 1 || (was == enabled && (!enabled || !g.original_queue.is_empty())) {
             None
         } else {
             let qi = g.queue_index;
@@ -4537,7 +4541,10 @@ fn schedule_next_track_prefetch(expected_gen: u64, explicit_cred: Option<String>
     let Some(tid) = next_track_id.filter(|s| !s.is_empty()) else {
         return;
     };
-    tokio::spawn(async move {
+    let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt_handle.spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let still_valid = RUNTIME
             .lock_timeout(
@@ -4593,7 +4600,8 @@ pub async fn play_tracks(
     let mut queue_to_store = tracks;
     let mut orig_to_store = Vec::new();
     let mut active_idx = clamped_idx;
-    if SHUFFLE_ENABLED.load(Ordering::Acquire) && queue_to_store.len() > 1 {
+    let shuffle_on = SHUFFLE_ENABLED.load(Ordering::Acquire);
+    if shuffle_on && queue_to_store.len() > 1 {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4607,10 +4615,41 @@ pub async fn play_tracks(
         g.queue = queue_to_store;
         g.original_queue = orig_to_store;
         g.queue_index = active_idx;
+        g.shuffle = shuffle_on;
         g.explicit_cred = cred_opt.clone();
     }
 
     load_and_play_single_track(target, 0.0, true, cred_opt.as_deref()).await
+}
+
+/// Jumps directly to `index` inside the live Spotify playback queue WITHOUT overwriting
+/// `original_queue` or double-shuffling when Shuffle is active.
+pub async fn jump_to_queue_index(
+    index: usize,
+    bearer_token: Option<&str>,
+) -> Result<SmtcState, String> {
+    ensure_auth_hook_registered();
+    let (target, eff_cred) = {
+        let mut g = RUNTIME
+            .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::jump_to_queue_index")
+            .map_err(|e| e.to_string())?;
+        if g.queue.is_empty() {
+            return Err("Spotify 播放队列为空".to_string());
+        }
+        let clamped_idx = index.min(g.queue.len() - 1);
+        g.pause_latch.reset();
+        g.queue_index = clamped_idx;
+        let cred = bearer_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| g.explicit_cred.clone());
+        if cred.is_some() {
+            g.explicit_cred = cred.clone();
+        }
+        (g.queue[clamped_idx].clone(), cred)
+    };
+    load_and_play_single_track(target, 0.0, true, eff_cred.as_deref()).await
 }
 
 pub async fn control(
@@ -7597,6 +7636,111 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 .unwrap();
             *g = SpotifyRuntime::default();
         }
+        update_cached_state(&SmtcState::default());
+        update_cached_status(&SpotifyWebStatus::default());
+    }
+
+    #[test]
+    fn set_shuffle_outside_tokio_runtime_does_not_panic_and_is_idempotent() {
+        let mk_track = |id: &str| AgentTrackInput {
+            id: format!("sp:{id}"),
+            catalog_id: Some(id.to_string()),
+            kind: Some("sp-track".to_string()),
+            name: format!("Song {id}"),
+            artist_name: "Artist".to_string(),
+            duration_sec: 180.0,
+            ..Default::default()
+        };
+        let initial_tracks = vec![
+            mk_track("1"),
+            mk_track("2"),
+            mk_track("3"),
+            mk_track("4"),
+            mk_track("5"),
+        ];
+
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::sp_shuffle.setup")
+                .unwrap();
+            *g = SpotifyRuntime::default();
+            g.queue = initial_tracks.clone();
+            g.original_queue.clear();
+            g.queue_index = 2; // "sp:3"
+            g.shuffle = false;
+            g.is_playing_live = true;
+            g.active_gen = 7;
+        }
+        SHUFFLE_ENABLED.store(false, Ordering::Release);
+
+        // SP-1: Calling `set_shuffle(true)` on a bare OS thread OUTSIDE any Tokio runtime
+        // with `is_playing_live == true && active_gen != 0` MUST NOT panic in
+        // `schedule_next_track_prefetch`.
+        let handle = std::thread::spawn(|| {
+            set_shuffle(true);
+        });
+        handle
+            .join()
+            .expect("spotify_player::set_shuffle(true) outside Tokio runtime must NOT panic");
+
+        let (shuffled_once, orig_once, qi_once, flag_once) = {
+            let g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::sp_shuffle.after_on")
+                .unwrap();
+            (
+                g.queue.clone(),
+                g.original_queue.clone(),
+                g.queue_index,
+                g.shuffle,
+            )
+        };
+        assert!(flag_once);
+        assert_eq!(qi_once, 0);
+        assert_eq!(shuffled_once[0].id, "sp:3");
+        assert_eq!(orig_once, initial_tracks);
+
+        // SP-2: Calling `set_shuffle(true)` again is strictly idempotent (no double-shuffle).
+        std::thread::spawn(|| {
+            set_shuffle(true);
+        })
+        .join()
+        .expect("repeated set_shuffle(true) must not panic");
+
+        let (shuffled_twice, orig_twice) = {
+            let g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::sp_shuffle.after_dup")
+                .unwrap();
+            (g.queue.clone(), g.original_queue.clone())
+        };
+        assert_eq!(shuffled_twice, shuffled_once);
+        assert_eq!(orig_twice, initial_tracks);
+
+        // Turning shuffle OFF restores exact `original_queue` and active track's true original index.
+        std::thread::spawn(|| {
+            set_shuffle(false);
+        })
+        .join()
+        .expect("set_shuffle(false) outside Tokio runtime must not panic");
+
+        let (restored, qi_off, flag_off) = {
+            let g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::sp_shuffle.after_off")
+                .unwrap();
+            (g.queue.clone(), g.queue_index, g.shuffle)
+        };
+        assert!(!flag_off);
+        assert_eq!(restored, initial_tracks);
+        assert_eq!(qi_off, 2);
+
+        // Clean up global state
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::sp_shuffle.cleanup")
+                .unwrap();
+            *g = SpotifyRuntime::default();
+        }
+        SHUFFLE_ENABLED.store(false, Ordering::Release);
+        update_cached_queue(&[]);
         update_cached_state(&SmtcState::default());
         update_cached_status(&SpotifyWebStatus::default());
     }

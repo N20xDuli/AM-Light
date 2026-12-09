@@ -311,7 +311,7 @@ impl AppUi {
                 if shuffle {
                     self.apply_shuffle_mode(true);
                 }
-                let idx = if shuffle && list.len() > 1 {
+                let idx = if (shuffle || (self.shuffle_on && start_index == 0)) && list.len() > 1 {
                     random_start_index(list.len())
                 } else {
                     start_index.min(list.len() - 1)
@@ -597,12 +597,7 @@ impl AppUi {
                                         Some(playing_be),
                                     );
                                 } else {
-                                    self.play_tracks_async_for_backend(
-                                        base,
-                                        base_idx,
-                                        None,
-                                        Some(playing_be),
-                                    );
+                                    self.jump_to_base_queue_index(base_idx, base, playing_be);
                                 }
                             }
                         }

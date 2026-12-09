@@ -6,6 +6,10 @@ pub(in crate::am_agent::win) enum WorkerCmd {
         start_index: usize,
         reply: mpsc::SyncSender<Result<SmtcState, String>>,
     },
+    JumpQueueIndex {
+        index: usize,
+        reply: mpsc::SyncSender<Result<SmtcState, String>>,
+    },
     QueueNext {
         track: AgentTrackInput,
         reply: mpsc::SyncSender<Result<SmtcState, String>>,
@@ -83,12 +87,15 @@ pub(in crate::am_agent::win) struct AgentSession {
     pub(in crate::am_agent::win) cloud_lib_id_cache: HashMap<String, String>,
     pub(in crate::am_agent::win) grace_until: Instant,
     pub(in crate::am_agent::win) last_queue: Vec<AgentTrackInput>,
+    pub(in crate::am_agent::win) original_queue: Vec<AgentTrackInput>,
+    pub(in crate::am_agent::win) shuffle_active: bool,
     pub(in crate::am_agent::win) last_queue_pos: usize,
     pub(in crate::am_agent::win) last_up_next_len: usize,
     pub(in crate::am_agent::win) started_via_library_params: bool,
     pub(in crate::am_agent::win) loaded_queue_prefix_offset: usize,
     pub(in crate::am_agent::win) loaded_queue_initial_end_offset: usize,
     pub(in crate::am_agent::win) pending_queue_later: Option<PendingQueueLater>,
+    pub(in crate::am_agent::win) pending_upcoming_queue_replace: Option<PendingUpcomingQueueReplace>,
     pub(in crate::am_agent::win) pending_user_queue_next: Option<PendingUserQueueNext>,
     pub(in crate::am_agent::win) in_flight_store_queue_wait: Option<(Instant, usize)>,
     pub(in crate::am_agent::win) applied_repeat_mode: Option<RepeatMode>,
@@ -324,12 +331,15 @@ impl AgentSession {
             cloud_lib_id_cache: HashMap::new(),
             grace_until: Instant::now(),
             last_queue: Vec::new(),
+            original_queue: Vec::new(),
+            shuffle_active: false,
             last_queue_pos: 0,
             last_up_next_len: 0,
             started_via_library_params: false,
             loaded_queue_prefix_offset: 0,
             loaded_queue_initial_end_offset: 0,
             pending_queue_later: None,
+            pending_upcoming_queue_replace: None,
             pending_user_queue_next: None,
             in_flight_store_queue_wait: None,
             applied_repeat_mode: None,
@@ -469,6 +479,9 @@ impl AgentSession {
                     queue_ok = true;
                     used_fallback = true;
                     report.cmd_table.get_play_queue_state = cand;
+                    report.cmd_table.play_play_queue_item = cand + 2;
+                    report.cmd_table.delete_play_queue_items = cand + 4;
+                    report.cmd_table.clear_play_queue_section = cand + 5;
                     report.profile_diff_notes.push(format!(
                         "LiveProbeFallback: GetPlayQueueState {primary_queue} -> {cand}"
                     ));
@@ -776,6 +789,7 @@ impl AgentSession {
 
     pub(in crate::am_agent::win) fn cancel_pending_queue_later(&mut self) {
         self.pending_queue_later = None;
+        self.pending_upcoming_queue_replace = None;
     }
 
     pub(in crate::am_agent::win) fn cancel_pending_user_queue_next(&mut self) {
@@ -799,6 +813,10 @@ impl AgentSession {
             .is_some_and(|p| !p.runs.is_empty())
     }
 
+    pub(in crate::am_agent::win) fn has_pending_upcoming_queue_replace(&self) -> bool {
+        self.pending_upcoming_queue_replace.is_some()
+    }
+
     pub(in crate::am_agent::win) fn has_pending_user_queue_next(&self) -> bool {
         self.pending_user_queue_next
             .as_ref()
@@ -806,7 +824,9 @@ impl AgentSession {
     }
 
     pub(in crate::am_agent::win) fn has_any_pending_queue_work(&self) -> bool {
-        self.has_pending_queue_later() || self.has_pending_user_queue_next()
+        self.has_pending_queue_later()
+            || self.has_pending_upcoming_queue_replace()
+            || self.has_pending_user_queue_next()
     }
 
     pub(in crate::am_agent::win) unsafe fn check_in_flight_store_queue_wait(
@@ -866,10 +886,28 @@ impl AgentSession {
         });
         let insert_idx = insert_track_after_current_in_queue(
             &mut self.last_queue,
-            track,
+            track.clone(),
             cur_pos,
-            current_fallback,
+            current_fallback.clone(),
         );
+        if !self.original_queue.is_empty() {
+            let orig_cur_pos = find_track_pos_in_queue_with_meta_fallback(
+                &self.original_queue,
+                snap_adam_id,
+                snap_cloud_id,
+                snap_req_id,
+                snap_lib_id,
+                snap_title,
+                snap_artist,
+                &self.cloud_lib_id_cache,
+            );
+            let _ = insert_track_after_current_in_queue(
+                &mut self.original_queue,
+                track,
+                orig_cur_pos,
+                current_fallback,
+            );
+        }
         if insert_idx <= self.loaded_queue_prefix_offset {
             self.loaded_queue_prefix_offset = self.loaded_queue_prefix_offset.saturating_add(1);
         }
@@ -932,6 +970,23 @@ impl AgentSession {
             self.last_queue_pos = last_pos.min(max_idx);
             self.loaded_queue_prefix_offset = prefix_off.min(max_idx);
             self.loaded_queue_initial_end_offset = end_off.min(max_idx);
+        }
+        if !self.original_queue.is_empty() {
+            let orig_cur_pos = find_track_pos_in_queue_with_meta_fallback(
+                &self.original_queue,
+                snap_adam_id,
+                snap_cloud_id,
+                snap_req_id,
+                snap_lib_id,
+                snap_title,
+                snap_artist,
+                &self.cloud_lib_id_cache,
+            );
+            let _ = rollback_undispatched_queue_next_entries(
+                &mut self.original_queue,
+                orig_cur_pos,
+                undispatched,
+            );
         }
         removed
     }
@@ -1266,7 +1321,8 @@ impl AgentSession {
     pub(in crate::am_agent::win) unsafe fn try_flush_pending_user_queue_next(&mut self) -> Vec<(&'static str, i64)> {
         let mut dispatched = Vec::new();
         loop {
-            let has_pending_later = self.has_pending_queue_later();
+            let has_pending_later =
+                self.has_pending_queue_later() || self.has_pending_upcoming_queue_replace();
             let Some(ref pending) = self.pending_user_queue_next else {
                 break;
             };
@@ -1391,7 +1447,151 @@ impl AgentSession {
         }
     }
 
+    /// Replaces ONLY `AMPLibraryAgent`'s upcoming queue sections (`manual`/`main`/`AutoPlay`)
+    /// without interrupting the currently playing item, using binary-verified
+    /// `ClearPlayQueueSection (5035)` with `DeletePlayQueueItems (5034)` fallback, then queues
+    /// the deterministic new `runs` via `PendingQueueLater`.
+    pub(in crate::am_agent::win) unsafe fn replace_upcoming_queue_in_agent(
+        &mut self,
+        runs: Vec<PlannedPlaybackSegment>,
+        cmd_epoch: u64,
+    ) -> Result<(), String> {
+        self.pending_queue_later = None;
+        self.pending_upcoming_queue_replace = None;
+        self.in_flight_store_queue_wait = None;
+
+        let mut all_cleared = true;
+        let resp = self.exec_playback_cmd(self.cmds.get_play_queue_state, None)?;
+        let q_err = resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0);
+        if q_err == 0 {
+            let targets = extract_upcoming_queue_clear_targets(&resp);
+            let mut fallback_delete_ids: Vec<u64> = Vec::new();
+            for target in &targets {
+                let clear_params =
+                    build_clear_play_queue_section_params(&target.kind, target.virtual_index);
+                let cleared = match self
+                    .exec_playback_cmd(self.cmds.clear_play_queue_section, Some(clear_params))
+                {
+                    Ok(c_resp) => {
+                        let c_err = c_resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0);
+                        if c_err != 0 {
+                            crate::logger::warn(
+                                "AMAgent",
+                                &format!(
+                                    "ClearPlayQueueSection({}, kind={}, idx={}) 返回 err={c_err}，将回退至 DeletePlayQueueItems",
+                                    self.cmds.clear_play_queue_section,
+                                    target.kind,
+                                    target.virtual_index
+                                ),
+                            );
+                        }
+                        c_err == 0
+                    }
+                    Err(e) => {
+                        crate::logger::warn(
+                            "AMAgent",
+                            &format!(
+                                "ClearPlayQueueSection({}, kind={}, idx={}) 调用失败: {e}",
+                                self.cmds.clear_play_queue_section,
+                                target.kind,
+                                target.virtual_index
+                            ),
+                        );
+                        false
+                    }
+                };
+                if !cleared {
+                    all_cleared = false;
+                    for &pid in &target.pqi_ids {
+                        if !fallback_delete_ids.contains(&pid) {
+                            fallback_delete_ids.push(pid);
+                        }
+                    }
+                }
+            }
+            if !fallback_delete_ids.is_empty() {
+                let del_params = build_delete_play_queue_items_params(&fallback_delete_ids);
+                match self.exec_playback_cmd(self.cmds.delete_play_queue_items, Some(del_params)) {
+                    Ok(d_resp) => {
+                        let d_err = d_resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0);
+                        if d_err == 0 {
+                            all_cleared = true;
+                        } else {
+                            crate::logger::warn(
+                                "AMAgent",
+                                &format!(
+                                    "DeletePlayQueueItems({}, count={}) 返回 err={d_err}",
+                                    self.cmds.delete_play_queue_items,
+                                    fallback_delete_ids.len()
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        crate::logger::warn(
+                            "AMAgent",
+                            &format!(
+                                "DeletePlayQueueItems({}, count={}) 调用失败: {e}",
+                                self.cmds.delete_play_queue_items,
+                                fallback_delete_ids.len()
+                            ),
+                        );
+                    }
+                }
+            }
+        } else {
+            all_cleared = false;
+        }
+
+        // Keep AMPLibraryAgent's internal shuffle strictly off so it follows our deterministic order.
+        let _ = self.exec_playback_cmd(
+            self.cmds.set_shuffle_mode,
+            Some(PlistValue::dict([(
+                "shuffle",
+                PlistValue::String("off".to_string()),
+            )])),
+        );
+
+        if all_cleared {
+            self.last_up_next_len = 0;
+        }
+        if !runs.is_empty() {
+            let use_queue_next = !all_cleared && self.started_via_library_params;
+            self.pending_queue_later = PendingQueueLater::new_for_live_replace(
+                cmd_epoch,
+                runs,
+                use_queue_next,
+                Instant::now(),
+            );
+            let _ = self.try_flush_pending_queue_later();
+        }
+        Ok(())
+    }
+
+    pub(in crate::am_agent::win) unsafe fn try_flush_pending_upcoming_queue_replace(&mut self) {
+        let Some(ref pending) = self.pending_upcoming_queue_replace else {
+            return;
+        };
+        let action = SHARED
+            .read()
+            .ok()
+            .map(|snap| pending.evaluate(&snap, Instant::now()))
+            .unwrap_or(PendingQueueLaterAction::Discard);
+        match action {
+            PendingQueueLaterAction::Discard => {
+                self.pending_upcoming_queue_replace = None;
+            }
+            PendingQueueLaterAction::Wait => {}
+            PendingQueueLaterAction::DispatchNext => {
+                if let Some(p) = self.pending_upcoming_queue_replace.take() {
+                    let _ = self.replace_upcoming_queue_in_agent(p.runs, p.cmd_epoch);
+                }
+            }
+        }
+    }
+
     pub(in crate::am_agent::win) unsafe fn try_flush_all_pending_queues(&mut self) {
+        self.try_flush_pending_upcoming_queue_replace();
         let _ = self.try_flush_pending_queue_later();
         let _ = self.try_flush_pending_user_queue_next();
     }
@@ -1426,21 +1626,7 @@ impl AgentSession {
                 tracks,
                 selected_index,
             } => {
-                let items_plist: Vec<PlistValue> =
-                    tracks.iter().map(build_store_item_plist).collect();
-                let params = PlistValue::dict([
-                    (
-                        "storeParams",
-                        PlistValue::dict([
-                            ("items", PlistValue::Array(items_plist)),
-                            (
-                                "selectedTrackIndex",
-                                PlistValue::Int(*selected_index as i64),
-                            ),
-                        ]),
-                    ),
-                    ("action", PlistValue::String(start_action.to_string())),
-                ]);
+                let params = build_store_start_params(tracks, *selected_index, start_action);
                 self.grace_until = Instant::now() + Duration::from_secs(6);
                 let resp = self
                     .exec_playback_cmd(self.cmds.start_or_queue_playback, Some(params))

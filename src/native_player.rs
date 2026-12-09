@@ -75,13 +75,51 @@ impl AutoAdvanceDispatch {
     }
 }
 
-fn build_auto_advance_dispatch_locked(
+#[inline]
+fn track_matches_same(a: &AgentTrackInput, b: &AgentTrackInput) -> bool {
+    (!a.id.is_empty() && a.id == b.id)
+        || (!a.name.is_empty() && a.name == b.name && a.artist_name == b.artist_name)
+}
+
+/// Resolves the live queue index when an async `jump_index` stream resolution completes.
+/// If `set_shuffle` or `insert_next_in_queue` reordered `g.queue` (`g.queue_order_rev` changed)
+/// while the URL was resolving, preserves `g.queue_index` when it already points at the resolved
+/// track or re-locates the resolved track by ID/title+artist instead of corrupting `g.queue_index`
+/// with a stale pre-shuffle index.
+fn resolve_live_jump_index_locked(
     g: &PlayerShared,
+    jump_index: usize,
+    expected_gen: Option<u64>,
+) -> usize {
+    if g.queue.is_empty() {
+        return 0;
+    }
+    let max_idx = g.queue.len() - 1;
+    if let Some((jump_gen, saved_order_rev, ref target)) = g.in_flight_jump {
+        if expected_gen.is_none_or(|eg| eg == jump_gen) && saved_order_rev != g.queue_order_rev {
+            if g.queue
+                .get(g.queue_index)
+                .is_some_and(|cur| track_matches_same(cur, target))
+            {
+                return g.queue_index.min(max_idx);
+            }
+            if let Some(found) = g.queue.iter().position(|t| track_matches_same(t, target)) {
+                return found;
+            }
+            return g.queue_index.min(max_idx);
+        }
+    }
+    jump_index.min(max_idx)
+}
+
+fn build_auto_advance_dispatch_locked(
+    g: &mut PlayerShared,
     tag: String,
     idx: usize,
     tr: AgentTrackInput,
     next_gen: u64,
 ) -> Option<AutoAdvanceDispatch> {
+    g.in_flight_jump = Some((next_gen, g.queue_order_rev, tr.clone()));
     if let Some(cb) = g.auto_advance_gen_cb.clone() {
         Some(AutoAdvanceDispatch::WithGen(cb, tag, idx, tr, next_gen))
     } else {
@@ -135,6 +173,8 @@ struct PlayerShared {
     queue: Vec<AgentTrackInput>,
     original_queue: Vec<AgentTrackInput>,
     queue_index: usize,
+    queue_order_rev: u64,
+    in_flight_jump: Option<(u64, u64, AgentTrackInput)>,
     volume: f64,
     position_sec: f64,
     duration_sec: f64,
@@ -168,6 +208,8 @@ impl Default for PlayerShared {
             queue: Vec::new(),
             original_queue: Vec::new(),
             queue_index: 0,
+            queue_order_rev: 0,
+            in_flight_jump: None,
             volume: 0.85,
             position_sec: 0.0,
             duration_sec: 0.0,
@@ -660,6 +702,7 @@ pub fn set_shuffle(enabled: bool) {
                     },
                 );
             }
+            g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
             let (active, tracks, idx) = snapshot_queue_locked(g);
             Some((next_queue_rev(), active, tracks, idx))
         }
@@ -840,6 +883,7 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
                 }
             }
             g.queue.insert(insert_pos, track);
+            g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
             let (active, tracks, idx) = snapshot_queue_locked(&g);
             (true, true, Some((next_queue_rev(), active, tracks, idx)))
         }
@@ -4098,6 +4142,8 @@ fn clear_player_fields_locked(
     g.queue.clear();
     g.original_queue.clear();
     g.queue_index = 0;
+    g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
+    g.in_flight_jump = None;
     g.position_sec = 0.0;
     g.duration_sec = 0.0;
     g.pending_seek_sec = None;
@@ -4182,7 +4228,7 @@ pub fn start_playback_file_for_gen(
         "native_player::start_playback_file_preview_dur",
     ) {
         let idx = jump_index
-            .map(|i| i.min(g.queue.len().saturating_sub(1)))
+            .map(|i| resolve_live_jump_index_locked(&g, i, expected_gen))
             .unwrap_or(g.queue_index);
         g.queue.get(idx).map(|t| t.duration_sec).unwrap_or(0.0)
     } else {
@@ -4251,11 +4297,14 @@ pub fn start_playback_file_for_gen(
                         seed,
                     );
                 }
+                g_ref.queue_order_rev = g_ref.queue_order_rev.wrapping_add(1);
+                g_ref.in_flight_jump = None;
             }
         } else if let Some(idx) = jump_index {
             if !g.queue.is_empty() {
-                g.queue_index = idx.min(g.queue.len() - 1);
+                g.queue_index = resolve_live_jump_index_locked(&g, idx, expected_gen);
             }
+            g.in_flight_jump = None;
         }
         g.backend_tag = tag_owned;
         g.active = true;
@@ -4422,7 +4471,7 @@ fn start_playback_range_stream_inner(
         "native_player::start_playback_range_preview_dur",
     ) {
         let idx = jump_index
-            .map(|i| i.min(g.queue.len().saturating_sub(1)))
+            .map(|i| resolve_live_jump_index_locked(&g, i, expected_gen))
             .unwrap_or(g.queue_index);
         g.queue.get(idx).map(|t| t.duration_sec).unwrap_or(0.0)
     } else {
@@ -4493,11 +4542,14 @@ fn start_playback_range_stream_inner(
                         seed,
                     );
                 }
+                g_ref.queue_order_rev = g_ref.queue_order_rev.wrapping_add(1);
+                g_ref.in_flight_jump = None;
             }
         } else if let Some(idx) = jump_index {
             if !g.queue.is_empty() {
-                g.queue_index = idx.min(g.queue.len() - 1);
+                g.queue_index = resolve_live_jump_index_locked(&g, idx, expected_gen);
             }
+            g.in_flight_jump = None;
         }
         g.backend_tag = tag_owned;
         g.active = true;
@@ -4813,6 +4865,65 @@ fn respawn_worker_from_spec(
     Ok(snap)
 }
 
+/// Jumps directly to `index` inside the live native playback queue WITHOUT overwriting
+/// `original_queue` or double-shuffling when Shuffle is active.
+pub fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
+    let (next_req, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap): (
+        Option<AutoAdvanceDispatch>,
+        Option<JoinHandle<()>>,
+        Option<JoinHandle<()>>,
+        u64,
+        SmtcState,
+        u64,
+        (bool, Vec<AgentTrackInput>, usize),
+    ) = {
+        let mut g = PLAYER
+            .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::jump_to_queue_index")
+            .map_err(|e| e.to_string())?;
+        if g.queue.is_empty() {
+            drop(g);
+            return Ok(SmtcState::default());
+        }
+        let next_idx = index.min(g.queue.len() - 1);
+        let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        cancel_downloads_older_than_inner(next_gen);
+        if let Some(flag) = g.worker_stop.take() {
+            flag.store(true, Ordering::Release);
+        }
+        let wj = g.worker_join.take();
+        let pj = stop_range_proxy_locked(&mut g);
+        let tr = g.queue[next_idx].clone();
+        g.active = true;
+        g.queue_index = next_idx;
+        g.position_sec = 0.0;
+        g.duration_sec = tr.duration_sec;
+        set_paused_locked(&mut g, true);
+        g.switching_track = true;
+        g.worker_alive = false;
+        g.active_source = None;
+        g.pending_seek_sec = None;
+        g.last_updated = Instant::now();
+        NATIVE_ACTIVE.store(true, Ordering::Release);
+        let tag = g.backend_tag.clone();
+        let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
+        let sr = next_snapshot_rev();
+        let st = snapshot_locked(&g);
+        let qr = next_queue_rev();
+        let qs = snapshot_queue_locked(&g);
+        (req, wj, pj, sr, st, qr, qs)
+    };
+    publish_ui_snapshot(snap_rev, &snap);
+    publish_ui_queue(q_rev, q_snap.0, q_snap.1, q_snap.2);
+    retire_worker_join_async(prev_join);
+    retire_worker_join_async(prev_proxy);
+    notify_player_worker();
+    wake_ui();
+    if let Some(req) = next_req {
+        req.invoke();
+    }
+    Ok(snap)
+}
+
 pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
     let act = action.trim().to_ascii_lowercase();
     match act.as_str() {
@@ -5089,7 +5200,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.pending_seek_sec = None;
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
-                let req = build_auto_advance_dispatch_locked(&g, tag, next_idx, tr, next_gen);
+                let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
                 let sr = next_snapshot_rev();
                 let st = snapshot_locked(&g);
                 let qr = next_queue_rev();
@@ -8869,5 +8980,139 @@ mod tests {
                 actual_start_sec: 60.0
             }
         );
+    }
+
+    #[test]
+    fn shuffle_toggle_during_in_flight_jump_and_jump_to_queue_index_preserve_order_and_index() {
+        let mk_track = |id: &str| AgentTrackInput {
+            id: format!("local:{id}"),
+            name: format!("Song {id}"),
+            artist_name: "Artist".to_string(),
+            duration_sec: 195.0,
+            ..Default::default()
+        };
+        let orig = vec![
+            mk_track("0"),
+            mk_track("1"),
+            mk_track("2"),
+            mk_track("3"),
+            mk_track("4"),
+            mk_track("5"),
+        ];
+
+        // Install a mock auto-advance callback that records dispatched `(idx, track_id, gen)`
+        let dispatched = Arc::new(Mutex::new(Vec::<(usize, String, u64)>::new()));
+        let dispatched_c = Arc::clone(&dispatched);
+        set_auto_advance_gen_callback(Arc::new(move |_tag, idx, tr, gen| {
+            dispatched_c.lock().unwrap().push((idx, tr.id, gen));
+        }));
+
+        // Seed active player at index 1 ("local:1") with shuffle OFF
+        SHUFFLE_ENABLED_ATOMIC.store(false, Ordering::Release);
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::np_shuffle.seed")
+                .unwrap();
+            let _ = clear_player_fields_locked(&mut g);
+            g.active = true;
+            g.backend_tag = "local".to_string();
+            g.queue = orig.clone();
+            g.original_queue.clear();
+            g.queue_index = 1;
+            g.shuffle = false;
+            g.queue_order_rev = 10;
+            g.in_flight_jump = None;
+        }
+        NATIVE_ACTIVE.store(true, Ordering::Release);
+
+        // 1. Trigger `control("next")` -> advances to index 2 ("local:2") with async resolution in flight
+        let _ = control("next", None).expect("control next");
+        let (stale_jump_idx, target_id, inflight_gen) = dispatched
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("auto-advance fired");
+        assert_eq!(stale_jump_idx, 2);
+        assert_eq!(target_id, "local:2");
+
+        // 2. While "local:2" URL resolution is STILL in flight, user toggles Shuffle ON!
+        //    `set_shuffle(true)` moves "local:2" to index 0 and bumps `queue_order_rev`.
+        set_shuffle(true);
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::np_shuffle.inflight_check")
+                .unwrap();
+            assert_eq!(g.queue_index, 0);
+            assert_eq!(g.queue[0].id, "local:2");
+            assert_eq!(g.original_queue, orig);
+            // Resolving the stale pre-shuffle `jump_index = 2` MUST return 0 ("local:2"), NOT 2!
+            let resolved = resolve_live_jump_index_locked(&g, stale_jump_idx, Some(inflight_gen));
+            assert_eq!(
+                resolved, 0,
+                "stale pre-shuffle jump_index={stale_jump_idx} must resolve to post-shuffle index 0"
+            );
+            assert_eq!(g.queue[resolved].id, "local:2");
+        }
+
+        // 3. If user toggles Shuffle OFF while STILL in flight, `resolve_live_jump_index_locked`
+        //    re-locates "local:2" at its restored index 2 cleanly!
+        set_shuffle(false);
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::np_shuffle.inflight_off_check")
+                .unwrap();
+            assert_eq!(g.queue, orig);
+            let resolved_off =
+                resolve_live_jump_index_locked(&g, 0, Some(inflight_gen));
+            assert_eq!(resolved_off, 2);
+            assert_eq!(g.queue[resolved_off].id, "local:2");
+        }
+
+        // 4. Enable shuffle again, then jump directly inside the live shuffled queue via
+        //    `jump_to_queue_index(4)`: MUST preserve `original_queue`, MUST NOT double-shuffle,
+        //    and turning shuffle OFF afterwards MUST restore `orig` at the jumped track's true index!
+        set_shuffle(true);
+        let (shuffled_before_jump, jumped_track_id) = {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::np_shuffle.before_jump")
+                .unwrap();
+            assert_eq!(g.original_queue, orig);
+            (g.queue.clone(), g.queue[4].id.clone())
+        };
+        let _ = jump_to_queue_index(4).expect("jump_to_queue_index(4)");
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::np_shuffle.after_jump")
+                .unwrap();
+            assert_eq!(
+                g.queue, shuffled_before_jump,
+                "jump_to_queue_index must not re-shuffle or overwrite live queue"
+            );
+            assert_eq!(
+                g.original_queue, orig,
+                "jump_to_queue_index must preserve unshuffled original_queue"
+            );
+            assert_eq!(g.queue_index, 4);
+            assert_eq!(g.queue[g.queue_index].id, jumped_track_id);
+        }
+
+        let expected_restored_idx = orig
+            .iter()
+            .position(|t| t.id == jumped_track_id)
+            .expect("jumped track in orig");
+        set_shuffle(false);
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::np_shuffle.restored")
+                .unwrap();
+            assert_eq!(g.queue, orig);
+            assert_eq!(g.queue_index, expected_restored_idx);
+        }
+
+        // Clean up global state for sibling tests
+        set_auto_advance_gen_callback(Arc::new(|_, _, _, _| {}));
+        SHUFFLE_ENABLED_ATOMIC.store(false, Ordering::Release);
+        let _ = stop_and_clear_timed(Duration::from_millis(400));
     }
 }

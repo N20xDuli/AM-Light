@@ -631,18 +631,18 @@ pub(in crate::am_agent) fn build_library_item_descriptor(library_item_id: &str, 
 /// `"action"` / `"queueAfterID"`), `StartLibraryPlayback` ONLY receives the nested
 /// `"libraryParams"` dict (`rdx`) and reads `"action"`, `"items"`, `"shuffle"`,
 /// `"queueAfterID"`, `"startItem"`, `"metrics"`, and `"sortParams"` from INSIDE `"libraryParams"`.
+///
+/// Always sends `"shuffle": "off"` because AM Light manages shuffle deterministically in Rust:
+/// `AMPLibraryAgent::HandleQueue` inserts `libraryParams` / `queueLater` / `queueNext` items into
+/// the `"manual"` section which `SetShuffleMode(5008)` skips without shuffling, and injecting
+/// `"shuffle": "tracks"` on `queueNext`/`queueLater` causes inconsistent agent-side state.
 pub(in crate::am_agent) fn build_library_playback_params(items: Vec<PlistValue>, action: &str) -> PlistValue {
-    let shuf_str = if DESIRED_SHUFFLE.load(Ordering::Acquire) {
-        "tracks"
-    } else {
-        "off"
-    };
     PlistValue::dict([(
         "libraryParams",
         PlistValue::dict([
             ("action", PlistValue::String(action.to_string())),
             ("items", PlistValue::Array(items)),
-            ("shuffle", PlistValue::String(shuf_str.to_string())),
+            ("shuffle", PlistValue::String("off".to_string())),
             ("queueAfterID", PlistValue::UInt(0)),
         ]),
     )])
@@ -736,6 +736,29 @@ pub(in crate::am_agent) fn build_store_item_plist(t: &AgentTrackInput) -> PlistV
     PlistValue::Dict(item_map)
 }
 
+/// Builds the exact `StartOrQueuePlayback(5000)` plist payload for starting store playback.
+/// Always sends `storeParams["shuffle"] = false` because AM Light controls shuffle order
+/// deterministically in Rust and omitting `"shuffle"` causes `AMPLibraryAgent`'s async
+/// `mPreflightHandler` to call `SetShuffleBehavior(ForceOff)` 100–500ms later.
+pub(in crate::am_agent) fn build_store_start_params(
+    tracks: &[AgentTrackInput],
+    selected_index: usize,
+    start_action: &str,
+) -> PlistValue {
+    let items_plist: Vec<PlistValue> = tracks.iter().map(build_store_item_plist).collect();
+    PlistValue::dict([
+        (
+            "storeParams",
+            PlistValue::dict([
+                ("items", PlistValue::Array(items_plist)),
+                ("selectedTrackIndex", PlistValue::Int(selected_index as i64)),
+                ("shuffle", PlistValue::Bool(false)),
+            ]),
+        ),
+        ("action", PlistValue::String(start_action.to_string())),
+    ])
+}
+
 pub(in crate::am_agent) fn build_store_queue_params(tracks: &[AgentTrackInput], queue_action: &str) -> PlistValue {
     let items_plist: Vec<PlistValue> = tracks.iter().map(build_store_item_plist).collect();
     PlistValue::dict([
@@ -745,6 +768,274 @@ pub(in crate::am_agent) fn build_store_queue_params(tracks: &[AgentTrackInput], 
         ),
         ("action", PlistValue::String(queue_action.to_string())),
     ])
+}
+
+/// Builds the binary-verified `DeletePlayQueueItems` (`5034` modern / `5029` legacy) command plist:
+/// `{ "[pqiID]": [CFNumber(pqiID), ...] }`.
+/// (`AMPLibraryAgent.exe!0x1409d5428` reads `"[pqiID]"` as an array of `CFNumber` SInt64 IDs.)
+pub(in crate::am_agent) fn build_delete_play_queue_items_params(pqi_ids: &[u64]) -> PlistValue {
+    let items: Vec<PlistValue> = pqi_ids
+        .iter()
+        .copied()
+        .filter(|&id| id > 0)
+        .map(|id| PlistValue::Int(id as i64))
+        .collect();
+    PlistValue::dict([("[pqiID]", PlistValue::Array(items))])
+}
+
+/// Builds the binary-verified `ClearPlayQueueSection` (`5035` modern / `5030` legacy) command plist:
+/// `{ "kind": <sectionKind>, "virtualIndex": <i32> }`.
+/// (`AMPLibraryAgent.exe!0x1409d4d00` matches `"history" | "current" | "manual" | "main" | "AutoPlay"`
+/// and `virtualIndex`, calling `MusicPlayQueue::ClearSection` without touching `"current"`.)
+pub(in crate::am_agent) fn build_clear_play_queue_section_params(
+    kind: &str,
+    virtual_index: i64,
+) -> PlistValue {
+    PlistValue::dict([
+        ("kind", PlistValue::String(kind.to_string())),
+        ("virtualIndex", PlistValue::Int(virtual_index)),
+    ])
+}
+
+/// Builds the binary-verified `PlayPlayQueueItem` (`5032` modern / `5027` legacy) command plist:
+/// `{ "pqiID": <i64> }`. (`AMPLibraryAgent.exe!0x1409d6bdc` asserts `pqiID != 0`.)
+#[allow(dead_code)]
+pub(in crate::am_agent) fn build_play_play_queue_item_params(pqi_id: u64) -> PlistValue {
+    PlistValue::dict([("pqiID", PlistValue::Int(pqi_id as i64))])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::am_agent) struct UpcomingQueueClearTarget {
+    pub(in crate::am_agent) kind: String,
+    pub(in crate::am_agent) virtual_index: i64,
+    pub(in crate::am_agent) pqi_ids: Vec<u64>,
+}
+
+/// Extracts all upcoming (`!matches!(kind, "history" | "current")`) queue sections and their
+/// non-current item `pqiID`s from a `GetPlayQueueState (5030)` response plist so live shuffle
+/// hot-switching can replace ONLY Up Next without ever touching the currently playing item.
+pub(in crate::am_agent) fn extract_upcoming_queue_clear_targets(
+    resp: &PlistValue,
+) -> Vec<UpcomingQueueClearTarget> {
+    let Some(sections) = resp
+        .get("responseDict")
+        .and_then(|d| d.get("Sections"))
+        .and_then(PlistValue::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let current_pqi_id = sections
+        .iter()
+        .find(|s| s.get("kind").and_then(PlistValue::as_str) == Some("current"))
+        .and_then(|s| s.get("items"))
+        .and_then(PlistValue::as_array)
+        .and_then(|items| items.first())
+        .and_then(|it| it.get("pqiID"))
+        .and_then(PlistValue::as_u64)
+        .filter(|&id| id > 0);
+
+    let mut targets = Vec::new();
+    for sec in sections {
+        let kind = sec
+            .get("kind")
+            .and_then(PlistValue::as_str)
+            .unwrap_or("")
+            .trim();
+        if kind.is_empty() || matches!(kind, "history" | "current") {
+            continue;
+        }
+        let items = sec
+            .get("items")
+            .and_then(PlistValue::as_array)
+            .unwrap_or(&[]);
+        if items.is_empty() {
+            continue;
+        }
+        let virtual_index = sec
+            .get("virtualIndex")
+            .and_then(PlistValue::as_i64)
+            .unwrap_or(0);
+        let mut pqi_ids = Vec::with_capacity(items.len());
+        for it in items {
+            if let Some(pid) = it.get("pqiID").and_then(PlistValue::as_u64) {
+                if pid > 0 && Some(pid) != current_pqi_id && !pqi_ids.contains(&pid) {
+                    pqi_ids.push(pid);
+                }
+            }
+        }
+        targets.push(UpcomingQueueClearTarget {
+            kind: kind.to_string(),
+            virtual_index,
+            pqi_ids,
+        });
+    }
+    targets
+}
+
+/// Prepares `(active_queue, original_queue, active_start_idx, shuffle_active)` for `play_tracks`:
+/// - Always preserves the full unshuffled `original_queue`.
+/// - When `shuffle_enabled && tracks.len() > 1`, places the chosen track at index `0` and shuffles
+///   ALL other tracks (`tracks[..safe_idx] + tracks[safe_idx+1..]`) into `1..`, so even clicking
+///   the last track populates Up Next with every other track while keeping `selectedTrackIndex = 0`.
+pub(in crate::am_agent) fn prepare_play_tracks_queue(
+    tracks: Vec<AgentTrackInput>,
+    start_index: usize,
+    shuffle_enabled: bool,
+    seed: u64,
+) -> (Vec<AgentTrackInput>, Vec<AgentTrackInput>, usize, bool) {
+    if tracks.is_empty() {
+        return (Vec::new(), Vec::new(), 0, false);
+    }
+    let safe_idx = start_index.min(tracks.len() - 1);
+    if shuffle_enabled && tracks.len() > 1 {
+        let mut active = tracks;
+        let mut orig = Vec::new();
+        let active_idx = crate::backends::hot_enable_shuffle(&mut active, &mut orig, safe_idx, seed);
+        (active, orig, active_idx, true)
+    } else {
+        let orig = tracks.clone();
+        (tracks, orig, safe_idx, false)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::am_agent) struct LiveShuffleTransition {
+    pub(in crate::am_agent) changed: bool,
+    pub(in crate::am_agent) new_full_pos: usize,
+    pub(in crate::am_agent) window: Vec<AgentTrackInput>,
+    pub(in crate::am_agent) rel_pos: usize,
+    pub(in crate::am_agent) loaded_prefix_offset: usize,
+    pub(in crate::am_agent) loaded_initial_end_offset: usize,
+    pub(in crate::am_agent) upcoming_runs: Vec<PlannedPlaybackSegment>,
+}
+
+/// Applies live shuffle hot-switching in Rust on `full_queue` + `original_queue` without
+/// interrupting the currently playing track at `cur_pos`.
+/// - Turning ON saves `original_queue`, moves the current track to index `0`, shuffles all other
+///   tracks into `1..`, and resets `loaded_prefix_offset = 0`.
+/// - Turning OFF restores `original_queue`, locates the current track's true original index
+///   `new_full_pos`, and resets `loaded_prefix_offset = rel_pos` so seamless Prev works across
+///   the restored prefix.
+pub(in crate::am_agent) fn apply_live_shuffle_toggle(
+    enabled: bool,
+    shuffle_active: &mut bool,
+    full_queue: &mut Vec<AgentTrackInput>,
+    original_queue: &mut Vec<AgentTrackInput>,
+    cur_pos: usize,
+    seed: u64,
+    repeat_mode: RepeatMode,
+) -> LiveShuffleTransition {
+    if full_queue.is_empty() {
+        *shuffle_active = enabled;
+        return LiveShuffleTransition {
+            changed: false,
+            new_full_pos: 0,
+            window: Vec::new(),
+            rel_pos: 0,
+            loaded_prefix_offset: 0,
+            loaded_initial_end_offset: 0,
+            upcoming_runs: Vec::new(),
+        };
+    }
+
+    let clamped_cur = cur_pos.min(full_queue.len() - 1);
+    let was = *shuffle_active;
+    if full_queue.len() <= 1 || (was == enabled && (!enabled || !original_queue.is_empty())) {
+        *shuffle_active = enabled;
+        if !enabled && original_queue.is_empty() {
+            *original_queue = full_queue.clone();
+        }
+        let (win, rel) = slice_playback_window(full_queue, clamped_cur);
+        return LiveShuffleTransition {
+            changed: false,
+            new_full_pos: clamped_cur,
+            window: win.to_vec(),
+            rel_pos: rel,
+            loaded_prefix_offset: rel,
+            loaded_initial_end_offset: rel,
+            upcoming_runs: Vec::new(),
+        };
+    }
+
+    let new_full_pos = if enabled {
+        if !was || original_queue.is_empty() {
+            *original_queue = full_queue.clone();
+        }
+        let pos = crate::backends::hot_enable_shuffle(full_queue, original_queue, clamped_cur, seed);
+        *shuffle_active = true;
+        pos
+    } else {
+        let pos = crate::backends::hot_disable_shuffle(
+            full_queue,
+            original_queue,
+            clamped_cur,
+            queue_track_matches_entry,
+        );
+        *original_queue = full_queue.clone();
+        *shuffle_active = false;
+        pos
+    };
+
+    let (win_slice, rel_pos) = slice_playback_window(full_queue, new_full_pos);
+    let tail = &win_slice[rel_pos + 1..];
+    let wrap_prefix = if repeat_mode == RepeatMode::All && rel_pos > 0 {
+        &win_slice[..rel_pos]
+    } else {
+        &[]
+    };
+    let upcoming_runs = if tail.is_empty() && wrap_prefix.is_empty() {
+        Vec::new()
+    } else if wrap_prefix.is_empty() {
+        split_contiguous_playback_runs(tail)
+    } else if tail.is_empty() {
+        split_contiguous_playback_runs(wrap_prefix)
+    } else {
+        let mut combined = Vec::with_capacity(tail.len() + wrap_prefix.len());
+        combined.extend_from_slice(tail);
+        combined.extend_from_slice(wrap_prefix);
+        split_contiguous_playback_runs(&combined)
+    };
+
+    LiveShuffleTransition {
+        changed: true,
+        new_full_pos,
+        window: win_slice.to_vec(),
+        rel_pos,
+        loaded_prefix_offset: rel_pos,
+        loaded_initial_end_offset: rel_pos,
+        upcoming_runs,
+    }
+}
+
+/// Deferred upcoming-queue replacement armed when live shuffle is toggled while the primary track
+/// for `cmd_epoch` is still preflighting (`!is_primary_play_settled_for_epoch`), so we never
+/// preempt `AMPLibraryAgent`'s single `mPreflightHandler` slot.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::am_agent) struct PendingUpcomingQueueReplace {
+    pub(in crate::am_agent) cmd_epoch: u64,
+    pub(in crate::am_agent) runs: Vec<PlannedPlaybackSegment>,
+    pub(in crate::am_agent) armed_at: Instant,
+}
+
+impl PendingUpcomingQueueReplace {
+    pub(in crate::am_agent) fn evaluate(
+        &self,
+        snap: &SharedSnapshot,
+        now: Instant,
+    ) -> PendingQueueLaterAction {
+        if !snap.active
+            || snap.status == "Stopped"
+            || snap.cmd_epoch != self.cmd_epoch
+            || now.saturating_duration_since(self.armed_at) >= PENDING_QUEUE_LATER_MAX_AGE
+        {
+            return PendingQueueLaterAction::Discard;
+        }
+        if !snap.is_playback_settled_for_queue_next() {
+            return PendingQueueLaterAction::Wait;
+        }
+        PendingQueueLaterAction::DispatchNext
+    }
 }
 
 #[inline]
@@ -950,6 +1241,8 @@ pub(in crate::am_agent) struct PendingQueueLater {
     /// behind it, record `(sent_at, prev_up_next_len)` so we don't cancel its in-flight
     /// `mPreflightHandler` inside `AMPLibraryAgent` (`PlaybackManager::StartPlayback`) before it commits.
     pub(in crate::am_agent) awaiting_store_run_since: Option<(Instant, usize)>,
+    /// True only when replacing Up Next live on an externally-started session (`cmd_epoch == 0`).
+    pub(in crate::am_agent) allow_external_epoch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -983,6 +1276,32 @@ impl PendingQueueLater {
             runs: VecDeque::from(runs),
             armed_at: now,
             awaiting_store_run_since: None,
+            allow_external_epoch: false,
+        })
+    }
+
+    pub(in crate::am_agent) fn new_for_live_replace(
+        cmd_epoch: u64,
+        mut runs: Vec<PlannedPlaybackSegment>,
+        started_via_library_params: bool,
+        now: Instant,
+    ) -> Option<Self> {
+        if runs.is_empty() {
+            return None;
+        }
+        let queue_action = if started_via_library_params {
+            runs.reverse();
+            "queueNext"
+        } else {
+            "queueLater"
+        };
+        Some(Self {
+            cmd_epoch,
+            queue_action,
+            runs: VecDeque::from(runs),
+            armed_at: now,
+            awaiting_store_run_since: None,
+            allow_external_epoch: cmd_epoch == 0,
         })
     }
 
@@ -1002,7 +1321,12 @@ impl PendingQueueLater {
         {
             return PendingQueueLaterAction::Discard;
         }
-        if !snap.is_primary_play_settled_for_epoch(self.cmd_epoch) {
+        let settled = if self.allow_external_epoch && self.cmd_epoch == 0 {
+            snap.is_playback_settled_for_queue_next()
+        } else {
+            snap.is_primary_play_settled_for_epoch(self.cmd_epoch)
+        };
+        if !settled {
             return PendingQueueLaterAction::Wait;
         }
         if let Some((sent_at, prev_up_next_len)) = self.awaiting_store_run_since {

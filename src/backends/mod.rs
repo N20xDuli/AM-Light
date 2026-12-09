@@ -103,6 +103,24 @@ impl RepeatMode {
     }
 }
 
+/// Picks a pseudo-random starting index in `0..len` for container/playlist shuffle playback.
+pub fn random_start_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let state = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64)
+        .wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
+        ^ ((len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    ((state >> 32) % (len as u64)) as usize
+}
+
 /// Live-shuffles `queue` in place without interrupting the currently playing track at `cur_idx`:
 /// saves the original unshuffled order into `original_queue` (if empty), moves the current track
 /// to index `0`, and Fisher-Yates shuffles all remaining tracks into `1..`, returning the new

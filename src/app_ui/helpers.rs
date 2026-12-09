@@ -204,17 +204,7 @@ pub(in crate::app_ui) fn smtc_meta_key(title: &str, artist: &str) -> String {
 }
 
 pub(in crate::app_ui) fn random_start_index(len: usize) -> usize {
-    if len <= 1 {
-        return 0;
-    }
-    let state = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64)
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407)
-        ^ ((len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    ((state >> 32) % (len as u64)) as usize
+    crate::backends::random_start_index(len)
 }
 
 pub(in crate::app_ui) fn intersect_rect(a: RectF, b: RectF) -> Option<RectF> {

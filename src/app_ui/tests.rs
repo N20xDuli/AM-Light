@@ -6683,3 +6683,158 @@ fn offscreen_d2d_window_transitions_visual_proof() {
         }
     }
 }
+
+#[test]
+fn play_container_preserves_shuffle_on_and_jump_queue_index_preserves_original_queue() {
+    let prev_shuf = native_player::get_shuffle();
+    let prev_am_shuf = am_agent::get_desired_shuffle();
+
+    let mut ui = AppUi::new(0);
+    ui.apply_shuffle_mode(true);
+    assert!(ui.shuffle_on);
+
+    // 1. UI-2: Normal Play (`shuffle: false`) on a container MUST preserve `ui.shuffle_on == true`
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.settings.local_sources.clear();
+    ui.execute_action(UiAction::PlayContainer {
+        kind: "local-album".to_string(),
+        id: "local:nonexistent-test-album".to_string(),
+        shuffle: false,
+    });
+    assert!(
+        ui.shuffle_on,
+        "handle_action_play_container(..., shuffle=false) must preserve existing shuffle_on == true"
+    );
+
+    // 2. UI-2: PlayDetailTracks with `shuffle: false` preserves `ui.shuffle_on == true`,
+    //    and `shuffle: true` turns `ui.shuffle_on` ON.
+    ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+    ui.playing_backend = Some(PlaybackBackend::ExternalSmtc);
+    ui.detail_data = Some(ContainerDetailData {
+        id: "det.shuffle-test".to_string(),
+        kind: "playlists".to_string(),
+        title: "Shuffle Test".to_string(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks: (0..6)
+            .map(|i| AgentTrackInput {
+                id: format!("ext:{i}"),
+                name: format!("Track {i}"),
+                artist_name: "Artist".to_string(),
+                duration_sec: 180.0,
+                ..Default::default()
+            })
+            .collect(),
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    });
+    ui.execute_action(UiAction::PlayDetailTracks {
+        start_index: 0,
+        shuffle: false,
+    });
+    assert!(ui.shuffle_on);
+    ui.apply_shuffle_mode(false);
+    assert!(!ui.shuffle_on);
+    ui.execute_action(UiAction::PlayDetailTracks {
+        start_index: 0,
+        shuffle: true,
+    });
+    assert!(ui.shuffle_on);
+
+    // 3. UI-2: NetEase Personal FM (`ne-station` / `fm`) MUST still force `shuffle_on == false`
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.settings.netease_cookie.clear();
+    ui.execute_action(UiAction::PlayContainer {
+        kind: "ne-station".to_string(),
+        id: "fm".to_string(),
+        shuffle: false,
+    });
+    assert!(
+        !ui.shuffle_on,
+        "NetEase Personal FM must force shuffle_on == false"
+    );
+
+    // 4. UI-1: `UiAction::JumpQueueIndex` on a shuffled `native_player` queue MUST jump directly
+    //    inside the live shuffled queue WITHOUT overwriting `original_queue` or double-shuffling,
+    //    so toggling shuffle OFF afterwards restores the exact unshuffled order at the jumped track!
+    let orig_tracks: Vec<AgentTrackInput> = (0..6)
+        .map(|i| AgentTrackInput {
+            id: format!("local:jump-{i}"),
+            name: format!("Local Track {i}"),
+            artist_name: "Artist".to_string(),
+            duration_sec: 180.0,
+            ..Default::default()
+        })
+        .collect();
+    let orig_ids: Vec<String> = orig_tracks.iter().map(|t| t.id.clone()).collect();
+
+    native_player::set_auto_advance_gen_callback(std::sync::Arc::new(|_, _, _, _| {}));
+    let _ = native_player::stop_and_clear_timed(std::time::Duration::from_millis(400));
+    native_player::set_shuffle(false);
+
+    let tmp_wav = std::env::temp_dir().join(format!(
+        "am_light_shuffle_jump_test_{}.wav",
+        std::process::id()
+    ));
+    let _ = std::fs::write(
+        &tmp_wav,
+        b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xac\x00\x00\x10\xb1\x02\x00\x04\x00\x10\x00data\x00\x00\x00\x00",
+    );
+    let _ = native_player::start_playback_file(
+        "local",
+        Some((orig_tracks.clone(), 0)),
+        None,
+        crate::backends::ResolvedAudioStream::default(),
+        tmp_wav.clone(),
+    );
+    let _ = native_player::control("pause", None);
+
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.hybrid_queue_active = false;
+    ui.play_next_queue.clear();
+    ui.test_base_queue = None;
+
+    // Hot-enable shuffle while playing track 0
+    ui.apply_shuffle_mode(false);
+    ui.apply_shuffle_mode(true);
+    let shuffled_queue = native_player::get_queue_tracks();
+    assert_eq!(shuffled_queue.len(), 6);
+    assert_eq!(shuffled_queue[0].id, "local:jump-0");
+    let jumped_expected_id = shuffled_queue[3].id.clone();
+
+    // Click index 3 in the Queue Popover / Lyrics Queue Drawer (`UiAction::JumpQueueIndex(3)`)
+    ui.execute_action(UiAction::JumpQueueIndex(3));
+    let after_jump_queue = native_player::get_queue_tracks();
+    assert_eq!(
+        after_jump_queue, shuffled_queue,
+        "UiAction::JumpQueueIndex must NOT overwrite or double-shuffle the live queue"
+    );
+    assert_eq!(native_player::get_queue_index(), 3);
+
+    // Turn shuffle OFF -> MUST restore exact `orig_ids` AND point at the jumped track's true original index!
+    ui.apply_shuffle_mode(false);
+    let restored_ids: Vec<String> = native_player::get_queue_tracks()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        restored_ids, orig_ids,
+        "turning shuffle OFF after JumpQueueIndex must restore the full unshuffled original_queue"
+    );
+    let expected_orig_pos = orig_ids
+        .iter()
+        .position(|id| id == &jumped_expected_id)
+        .expect("jumped track in orig_ids");
+    assert_eq!(native_player::get_queue_index(), expected_orig_pos);
+
+    // Clean up global state & temp wav
+    let _ = native_player::stop_and_clear_timed(std::time::Duration::from_millis(400));
+    let _ = std::fs::remove_file(&tmp_wav);
+    native_player::set_shuffle(prev_shuf);
+    spotify_player::set_shuffle(prev_shuf);
+    am_agent::set_desired_shuffle(prev_am_shuf);
+    web_am_player::set_desired_shuffle(prev_am_shuf);
+}
