@@ -468,6 +468,9 @@ pub struct AppSettings {
     /// Neural chorus detector sensitivity preset (`Aggressive` vs `Conservative`).
     #[serde(default)]
     pub kiai_sensitivity: crate::audio_viz::ChorusSensitivity,
+    /// Enable AudioLink derivative reactivity on OsuCircle full-stage rising triangles.
+    #[serde(default = "default_true")]
+    pub osu_tri_audiolink: bool,
 }
 
 impl Default for AppSettings {
@@ -568,6 +571,7 @@ impl Default for AppSettings {
             custom_bg_blur: default_custom_bg_blur(),
             kiai_detector_mode: crate::audio_viz::KiaiDetectorMode::Neural,
             kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
+            osu_tri_audiolink: true,
         }
     }
 }

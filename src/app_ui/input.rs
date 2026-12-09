@@ -1707,6 +1707,12 @@ impl AppUi {
                 self.last_mouse_move_at = Instant::now();
                 self.save_settings();
             }
+            VizHitAction::ToggleOsuTriAudioLink => {
+                self.settings.osu_tri_audiolink = self.viz_state.osu_tri_audiolink();
+                self.immersive_viz_hud_alpha = 1.0;
+                self.last_mouse_move_at = Instant::now();
+                self.save_settings();
+            }
             VizHitAction::InspectorReset => {
                 audio_viz::trigger_inspector_reset();
             }
@@ -1737,7 +1743,7 @@ impl AppUi {
                     self.execute_action(UiAction::SelectOutputDevice(next_id));
                 }
             }
-            VizHitAction::CycleWmpBarsPreset
+            VizHitAction::CycleCurvedStageBg
             | VizHitAction::CycleWmpAlchemyPreset
             | VizHitAction::CycleCloudyBackdropPreset
             | VizHitAction::CycleAudioLinkDemo

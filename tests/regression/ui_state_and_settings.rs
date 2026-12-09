@@ -101,7 +101,7 @@ fn test_edge_cases_empty_inputs_silence_fps_caps_and_hidden_spatial() {
     assert_eq!(tier_96k, "hires_lossless", "expected hires_lossless, cut={cut_96k}");
     assert!(cut_96k >= 35_500.0);
 
-    // 4. Visualizer FPS cap options (>= 60 Hz up to VSync) & all 7 styles
+    // 4. Visualizer FPS cap options (>= 60 Hz up to VSync) & all 4 streamlined styles
     for cap in FpsCap::ALL {
         if let Some(ns) = cap.target_interval_ns() {
             assert!(
@@ -112,7 +112,7 @@ fn test_edge_cases_empty_inputs_silence_fps_caps_and_hidden_spatial() {
         }
     }
     assert_eq!(FpsCap::VSync.target_interval_ns(), None);
-    assert_eq!(VizStyle::ALL.len(), 7);
+    assert_eq!(VizStyle::ALL.len(), 4);
     assert_eq!(VizStyle::AudioInspector.label(), "音质鉴真");
 
     // 5. Verify spatial audio flavors are hidden by default (`show_advanced_spatial == false`)
@@ -167,7 +167,9 @@ fn test_frameless_corner_radius_reactor_matrix_soundstage_and_loading() {
         "Reactor Core must default to 3D Luminescent Cuboid Matrix Core (style 0)"
     );
     ui.hit_regions.clear();
-    ui.viz_state.style = VizStyle::ChernobylRods;
+    ui.viz_state.style = VizStyle::AudioLink;
+    ui.viz_state
+        .set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
     assert_eq!(ui.viz_state.reactor_sub_style, 0);
     ui.viz_state.hit_zones.push(VizHitZone {
         rect: RectF::new(20.0, 100.0, 800.0, 500.0),
@@ -1078,7 +1080,9 @@ fn test_performance_investigation_optimizations() {
         0.0,
         "step_active on AudioInspector must NOT burn CPU stepping inactive 37x37 Matrix Core"
     );
-    viz_active.style = am_light_lib::visualizers::VizStyle::ChernobylRods;
+    viz_active.style = am_light_lib::visualizers::VizStyle::AudioLink;
+    viz_active
+        .set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
     viz_active.reactor_sub_style = 0;
     for _ in 0..15 {
         viz_active.step_active(&loud_snap, 1.0 / 60.0, false);

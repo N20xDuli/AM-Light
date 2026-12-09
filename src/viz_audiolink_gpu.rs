@@ -6,12 +6,12 @@
 //! Streams a live `128 x 16` `RGBA32F` dynamic texture (`_AudioTexture`) containing
 //! 4-band derivative/fluctuation 128-frame delay histories, 128-bin logarithmic DFT, triggered
 //! stereo waveform, Chronotensity phase clocks, Theme Colors, and a ColorChord harmonic strip
-//! into seven distinct HLSL pixel shaders executing inside an isolated `ID3DDeviceContextState`.
+//! into eight distinct HLSL pixel shaders executing inside an isolated `ID3DDeviceContextState`.
 
 use crate::theme::Color;
-use std::ffi::c_void;
-use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use crate::viz_shader_cache::{get_or_compile_hlsl, PrewarmShaderJob};
+use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
 };
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
@@ -35,15 +35,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 // ============================================================================
-// Public Demo Enum
+// Public Demo & Curved Stage Screen Background Enums
 // ============================================================================
 
 /// Selectable AudioLink visualizer demo driven by `_AudioTexture` / `AudioLinkBus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AudioLinkDemo {
+    /// 3D concert arena stage with curved fine-square-pixel LED wall, ambient LED strips, glossy floor, and moving spotlights.
+    CurvedStage,
     /// 3D octagonal portal tunnel where depth indexes 128-frame AudioLink delay rows + ChronoTime twist.
     PulseTunnel,
     /// 3D perspective horizon ridge terrain sampling delayed 4-band & DFT history + radiant ColorChord sun.
@@ -62,6 +63,8 @@ pub enum AudioLinkDemo {
     StageLights,
     /// Clockwork orbital timepiece rendered in `visualizers.rs` driven by `AudioLinkBus` Chronotensity.
     ClockworkOrbit,
+    /// Reactor core visualizer rendered in `visualizers.rs` ("反应堆芯").
+    ReactorCore,
     /// Silk wave backdrop rendered in `visualizers.rs` ("丝绸波纹").
     SilkBackdrop,
     /// Classic WMP Alchemy plasma ribbons rendered in `visualizers.rs` ("XP 炼金").
@@ -69,7 +72,8 @@ pub enum AudioLinkDemo {
 }
 
 impl AudioLinkDemo {
-    pub const ALL: [AudioLinkDemo; 11] = [
+    pub const ALL: [AudioLinkDemo; 13] = [
+        Self::CurvedStage,
         Self::PulseTunnel,
         Self::ChronoTerrain,
         Self::ColorChordMatrix,
@@ -79,12 +83,14 @@ impl AudioLinkDemo {
         Self::AmbientLights,
         Self::StageLights,
         Self::ClockworkOrbit,
+        Self::ReactorCore,
         Self::SilkBackdrop,
         Self::WmpAlchemy,
     ];
 
     pub fn next(self) -> Self {
         match self {
+            Self::CurvedStage => Self::PulseTunnel,
             Self::PulseTunnel => Self::ChronoTerrain,
             Self::ChronoTerrain => Self::ColorChordMatrix,
             Self::ColorChordMatrix => Self::MinimalLines,
@@ -93,15 +99,17 @@ impl AudioLinkDemo {
             Self::ConcentricRings => Self::AmbientLights,
             Self::AmbientLights => Self::StageLights,
             Self::StageLights => Self::ClockworkOrbit,
-            Self::ClockworkOrbit => Self::SilkBackdrop,
+            Self::ClockworkOrbit => Self::ReactorCore,
+            Self::ReactorCore => Self::SilkBackdrop,
             Self::SilkBackdrop => Self::WmpAlchemy,
-            Self::WmpAlchemy => Self::PulseTunnel,
+            Self::WmpAlchemy => Self::CurvedStage,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::PulseTunnel => Self::WmpAlchemy,
+            Self::CurvedStage => Self::WmpAlchemy,
+            Self::PulseTunnel => Self::CurvedStage,
             Self::ChronoTerrain => Self::PulseTunnel,
             Self::ColorChordMatrix => Self::ChronoTerrain,
             Self::MinimalLines => Self::ColorChordMatrix,
@@ -110,13 +118,15 @@ impl AudioLinkDemo {
             Self::AmbientLights => Self::ConcentricRings,
             Self::StageLights => Self::AmbientLights,
             Self::ClockworkOrbit => Self::StageLights,
-            Self::SilkBackdrop => Self::ClockworkOrbit,
+            Self::ReactorCore => Self::ClockworkOrbit,
+            Self::SilkBackdrop => Self::ReactorCore,
             Self::WmpAlchemy => Self::SilkBackdrop,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::CurvedStage => "曲面舞台",
             Self::PulseTunnel => "脉冲隧道",
             Self::ChronoTerrain => "声链地形",
             Self::ColorChordMatrix => "色弦矩阵",
@@ -126,16 +136,70 @@ impl AudioLinkDemo {
             Self::AmbientLights => "氛围灯影",
             Self::StageLights => "绘光舞台",
             Self::ClockworkOrbit => "时计星轨",
+            Self::ReactorCore => "反应堆芯",
             Self::SilkBackdrop => "丝绸波纹",
             Self::WmpAlchemy => "XP 炼金",
         }
     }
 
     pub const fn is_gpu_shader(self) -> bool {
-        !matches!(
-            self,
-            Self::StageLights | Self::ClockworkOrbit | Self::SilkBackdrop | Self::WmpAlchemy
-        )
+        self.gpu_slot().is_some()
+    }
+
+    const fn gpu_slot(self) -> Option<usize> {
+        match self {
+            Self::CurvedStage => Some(0),
+            Self::PulseTunnel => Some(1),
+            Self::ChronoTerrain => Some(2),
+            Self::ColorChordMatrix => Some(3),
+            Self::MinimalLines => Some(4),
+            Self::ContourLines => Some(5),
+            Self::ConcentricRings => Some(6),
+            Self::AmbientLights => Some(7),
+            Self::StageLights
+            | Self::ClockworkOrbit
+            | Self::ReactorCore
+            | Self::SilkBackdrop
+            | Self::WmpAlchemy => None,
+        }
+    }
+}
+
+/// Switchable LED video-wall visual program for [`AudioLinkDemo::CurvedStage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum CurvedStageBg {
+    #[default]
+    ColorChordWave = 0,
+    SpectrumGrid = 1,
+    PulseMatrix = 2,
+    ContourNebula = 3,
+}
+
+impl CurvedStageBg {
+    pub const ALL: [CurvedStageBg; 4] = [
+        Self::ColorChordWave,
+        Self::SpectrumGrid,
+        Self::PulseMatrix,
+        Self::ContourNebula,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::ColorChordWave => Self::SpectrumGrid,
+            Self::SpectrumGrid => Self::PulseMatrix,
+            Self::PulseMatrix => Self::ContourNebula,
+            Self::ContourNebula => Self::ColorChordWave,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ColorChordWave => "大屏 · 色弦波浪",
+            Self::SpectrumGrid => "大屏 · 频谱柱阵",
+            Self::PulseMatrix => "大屏 · 脉冲矩阵",
+            Self::ContourNebula => "大屏 · 星云等高",
+        }
     }
 }
 
@@ -329,6 +393,7 @@ pub struct AudioLinkBus {
     theme_initialized: bool,
     pending_head: [[f32; 4]; 4],
     pending_has_sample: bool,
+    curved_stage_bg: CurvedStageBg,
 }
 
 impl Default for AudioLinkBus {
@@ -360,6 +425,7 @@ impl AudioLinkBus {
             theme_initialized: false,
             pending_head: [[0.0; 4]; 4],
             pending_has_sample: false,
+            curved_stage_bg: CurvedStageBg::ColorChordWave,
         };
         bus.write_theme_row();
         bus
@@ -800,6 +866,18 @@ impl AudioLinkBus {
         }
     }
 
+    /// Returns the active [`CurvedStageBg`] LED wall visual program for [`AudioLinkDemo::CurvedStage`].
+    #[inline]
+    pub fn curved_stage_bg(&self) -> CurvedStageBg {
+        self.curved_stage_bg
+    }
+
+    /// Selects the [`CurvedStageBg`] LED wall visual program forwarded by [`AudioLinkGpu::render`].
+    #[inline]
+    pub fn set_curved_stage_bg(&mut self, bg: CurvedStageBg) {
+        self.curved_stage_bg = bg;
+    }
+
     /// Returns the full `128 x 16` (`2048` float4 texels) backing slice for `_AudioTexture`.
     pub fn texels_rgba32f(&self) -> &[[f32; 4]] {
         &self.texels
@@ -861,7 +939,7 @@ impl AudioLinkBus {
 }
 
 // ============================================================================
-// HLSL Shaders (SM 4.0: Fullscreen VS + Shared AudioLink Bus + 7 GPU Demos)
+// HLSL Shaders (SM 4.0: Fullscreen VS + Shared AudioLink Bus + 8 GPU Demos)
 // ============================================================================
 
 const HLSL_VS_FULLSCREEN: &str = r#"
@@ -882,7 +960,7 @@ VSOut main(uint vid : SV_VertexID) {
 const HLSL_AUDIOLINK_COMMON: &str = r#"
 cbuffer AudioLinkFrameCB : register(b0) {
     float4 uViewport; // x = width, y = height, z = aspect, w = 1.0 / height
-    float4 uFrame;    // x = time_sec, y = demo_id, z = 0, w = 0
+    float4 uFrame;    // x = time_sec, y = demo_id, z = stage_bg (0..3), w = 0
 };
 
 Texture2D<float4> _AudioTexture : register(t0);
@@ -969,6 +1047,684 @@ float3 alTonemap(float3 x) {
     float scale = (luma > 1e-5) ? (mapped / luma) : 1.0;
     float3 c = x * scale;
     return saturate(c / (1.0 + max(c - 0.88, 0.0) * 0.65));
+}
+"#;
+
+/// Demo 0: CurvedStage ("曲面舞台")
+/// Real 3D concert arena stage featuring a giant concave cylindrical LED video wall
+/// (`96 x 42` fine square pixel tiles with 4 switchable AudioLink visual programs in `uFrame.z`),
+/// curved top/bottom & vertical architectural ambient LED light strips with derivative chases,
+/// a glossy ray-reflected stage deck with curved front neon lip, and 6 overhead volumetric
+/// moving-head stage spotlights anchored on an arena lighting truss.
+const HLSL_PS_AUDIOLINK_CURVED_STAGE: &str = r#"
+static const float2 STG_CYL_C    = float2(0.0, -0.35);
+static const float  STG_CYL_R    = 3.25;
+static const float  STG_PHI_MAX  = 0.94;
+static const float  STG_Y_MIN    = -0.62;
+static const float  STG_Y_MAX    = 1.36;
+static const float  STG_Y_FLOOR  = -0.78;
+static const float2 STG_LED_GRID = float2(96.0, 42.0);
+static const float  STG_FOCAL    = 2.38;
+
+// Analytical concave inner-wall ray-cylinder intersection (always selects the far inner wall t > 0).
+float intersectConcaveCyl(float3 ro, float3 rd, out bool hitOk) {
+    float2 oc = ro.xz - STG_CYL_C;
+    float2 d = rd.xz;
+    float a = dot(d, d);
+    float b = dot(oc, d);
+    float c = dot(oc, oc) - STG_CYL_R * STG_CYL_R;
+    float disc = b * b - a * c;
+    if (a > 1e-6 && disc >= 0.0) {
+        float t = (-b + sqrt(max(disc, 0.0))) / a;
+        if (t > 0.001) {
+            hitOk = true;
+            return t;
+        }
+    }
+    hitOk = false;
+    return 1e5;
+}
+
+float3 stageVividCC(float4 cc, float3 fallbackCol, float ccWeight) {
+    float mx = max(cc.r, max(cc.g, cc.b));
+    if (mx > 0.05) {
+        float3 normC = pow(max(saturate(cc.rgb / mx), 1e-4), 1.20);
+        return lerp(fallbackCol, normC, saturate(cc.a * ccWeight));
+    }
+    return fallbackCol;
+}
+
+// Evaluates one of the 4 switchable AudioLink LED screen programs at cell/reflection UV in [0..1]^2.
+// `softAmt` = 0.0 on the crisp primary LED wall, 1.0 on the brushed glossy stage floor reflection.
+// Returns float4(saturated_rgb, tile_energy).
+float4 evalCurvedScreenProgram(
+    float2 cellUv,
+    int bgMode,
+    float softAmt,
+    float4 ch0, float4 ch1, float4 ch2, float4 ch3,
+    float3 t0, float3 t1, float3 t2, float3 t3
+) {
+    float u = saturate(cellUv.x);
+    float v = saturate(cellUv.y);
+    float cx = (u - 0.5) * 2.0;
+    float cy = (v - 0.5) * 2.0;
+    float4 outVal = float4(0.0, 0.0, 0.0, 0.0);
+
+    if (bgMode == 1) {
+        // Mode 1: SpectrumGrid ("大屏 · 频谱柱阵")
+        // Mirrored panoramic AudioLink DFT equalizer + crisp 1-row white peak-hold + horizon flash strip.
+        float symX = abs(cx);
+        float dftU = saturate(pow(max(symX, 1e-4), 0.86) * 0.96);
+        float4 dft = AudioLinkDFT(dftU);
+
+        uint bandIdx = (symX < 0.26) ? 0u : ((symX < 0.52) ? 1u : ((symX < 0.78) ? 2u : 3u));
+        float4 bBand = AudioLinkBandSmooth(bandIdx, saturate(symX * 0.14), 0.9);
+        float4 bBass = AudioLinkBandSmooth(0u, saturate(symX * 0.85), 1.0);
+        float4 bHigh = AudioLinkBandSmooth(2u, saturate(symX * 0.72), 1.0);
+
+        float barH = saturate(0.06 + dft.g * 0.78 + dft.r * 0.10 + bBand.r * 0.16);
+        float peakH = saturate(max(barH + 0.032, 0.08 + dft.b * 0.85));
+
+        float cellStepY = 1.0 / STG_LED_GRID.y;
+        float barEdgeW = lerp(cellStepY * 0.45, cellStepY * 2.4, softAmt);
+        float inBar = 1.0 - smoothstep(barH - barEdgeW, barH + barEdgeW, v);
+        float peakHalf = lerp(cellStepY * 0.48, cellStepY * 1.85, softAmt);
+        float isPeak = (1.0 - smoothstep(peakHalf * 0.35, peakHalf, abs(v - peakH))) * lerp(1.0, 0.55, softAmt);
+
+        // Vertical concert EQ ramp: Theme0 crimson/coral base -> Theme1 cyan mid -> Theme3 gold crest
+        float4 cc = AudioLinkCCStrip(frac(symX * 0.72 + ch2.x * 0.02));
+        float3 eqCol = lerp(t0, t1, smoothstep(0.06, 0.52, v));
+        eqCol = lerp(eqCol, t3, smoothstep(0.48, 0.90, v));
+        eqCol = stageVividCC(cc, eqCol, 0.34);
+
+        float colIdx = floor(u * STG_LED_GRID.x);
+        float colDim = lerp((fmod(colIdx, 2.0) < 0.5) ? 1.0 : 0.86, 1.0, softAmt);
+        float barEnergy = inBar * (0.30 + 0.76 * saturate(v / max(barH, 0.08)) + 0.34 * bBand.r) * colDim;
+
+        // Bass/HighMid derivative horizon flash strip along bottom LED rows
+        float horizonRow = 1.0 - smoothstep(0.035, 0.11 + softAmt * 0.04, v);
+        float horizonPulse = saturate(bBass.r * 0.90 + bHigh.r * 0.65 + bBass.g * 0.45);
+        float3 horizonCol = lerp(t0, float3(1.0, 0.95, 0.88), 0.48);
+
+        // Faint resting spectrum scale ticks in upper unlit zone (hidden in blurred reflection)
+        float gridTick = (1.0 - inBar) * (1.0 - softAmt)
+            * (1.0 - smoothstep(0.0, cellStepY * 0.85, abs(frac(v * 4.0) - 0.5))) * 0.055;
+
+        float3 rgb = eqCol * barEnergy
+            + float3(1.0, 0.98, 0.96) * isPeak * (0.95 + 0.45 * dft.r)
+            + horizonCol * horizonRow * (0.14 + 1.05 * horizonPulse)
+            + t1 * gridTick;
+        float energy = saturate(barEnergy * 0.92 + isPeak * 1.15 + horizonRow * horizonPulse * 0.95 + gridTick);
+        outVal = float4(rgb, energy);
+    } else if (bgMode == 2) {
+        // Mode 2: PulseMatrix ("大屏 · 脉冲矩阵")
+        // Architectural stage pixel blocks, horizontal 4-band derivative tracks, and racing strobe packets.
+        float symX = abs(cx);
+        float trackF = v * 6.0;
+        float trackIdx = floor(trackF);
+        float trackLocal = frac(trackF);
+        // Clean dark gutter between the 6 architectural tracks (softened on glossy floor reflection)
+        float gutterEdge = lerp(0.01, 0.16, softAmt);
+        float trackMask = smoothstep(0.14 - gutterEdge, 0.14 + gutterEdge, trackLocal)
+            * (1.0 - smoothstep(0.86 - gutterEdge, 0.86 + gutterEdge, trackLocal));
+
+        uint band = (uint)trackIdx & 3u;
+        float laneShift = fmod(trackIdx, 2.0) * 0.06;
+        float hDelay = saturate(symX * 0.86 + laneShift) * (114.0 / 127.0);
+        float4 bd = AudioLinkBandSmooth(band, hDelay, lerp(0.85, 2.0, softAmt));
+        float4 bCenter = AudioLinkBandSmooth(0u, saturate(symX * 0.55), lerp(0.9, 2.0, softAmt));
+
+        // Quantized architectural macro-packets racing outward along each lane
+        float packetFrac = frac(symX * 14.0 - ch0.x * (1.15 + 0.18 * (float)band) + trackIdx * 1.37);
+        float packetCell = smoothstep(0.36 - softAmt * 0.18, 0.36 + softAmt * 0.18, packetFrac);
+        float strobeFrac = frac(symX * 7.0 + ch2.x * 0.85 + trackIdx * 0.41);
+        float strobeBlock = smoothstep(0.55 - softAmt * 0.18, 0.55 + softAmt * 0.18, strobeFrac);
+
+        float3 bandCol = (band == 0u) ? t0 : ((band == 1u) ? t1 : ((band == 2u) ? t2 : t3));
+        float pulse = saturate(bd.r * 1.18 + bd.b * 0.35);
+        float edge = saturate(bd.g * 1.35);
+
+        float packetLit = trackMask * (pulse * (0.30 + 0.70 * packetCell) + edge * 0.55);
+        float colStrobe = strobeBlock * saturate(bd.g * 0.95 + bCenter.r * 0.45) * trackMask;
+
+        // Central vertical architectural symmetry spine flashing white-hot on Bass transients
+        float centerSpine = (1.0 - smoothstep(0.015, 0.055 + softAmt * 0.03, symX))
+            * (0.18 + 1.15 * bCenter.r + 0.55 * bCenter.g);
+
+        float3 packetCol = lerp(bandCol, float3(1.0, 0.98, 0.96), saturate(edge * 0.75 + colStrobe * 0.65));
+        float3 rgb = packetCol * (packetLit * 1.15 + colStrobe * 0.85)
+            + lerp(t3, float3(1.0, 0.99, 0.97), 0.72) * centerSpine
+            + bandCol * trackMask * 0.028;
+
+        float energy = saturate(packetLit * 1.05 + colStrobe * 0.80 + centerSpine);
+        outVal = float4(rgb, energy);
+    } else if (bgMode == 3) {
+        // Mode 3: ContourNebula ("大屏 · 星云等高")
+        // Flowing topographic contour isolines + cosmic violet/teal/rose aurora nebula on fine square LED tiles.
+        float2 sp = float2(cx * 1.35, cy * 0.78);
+        float2 c0 = float2(-0.62, -0.14) + float2(cos(ch0.y * 0.24) * 0.18, sin(ch0.y * 0.19) * 0.12);
+        float2 c1 = float2( 0.02,  0.22) + float2(sin(ch1.y * 0.21) * 0.20, cos(ch1.y * 0.23) * 0.12);
+        float2 c2 = float2( 0.64, -0.10) + float2(cos(ch2.y * 0.22 + 1.4) * 0.18, sin(ch2.y * 0.20) * 0.14);
+        float2 c3 = float2(-0.18, -0.32) + float2(sin(ch3.y * 0.25 + 2.3) * 0.22, cos(ch3.y * 0.18) * 0.10);
+
+        float r0 = length(sp - c0);
+        float r1 = length(sp - c1);
+        float r2 = length(sp - c2);
+        float r3 = length(sp - c3);
+
+        float4 b0 = AudioLinkBandSmooth(0u, saturate(r0 * 0.38) * (96.0 / 127.0), 3.0);
+        float4 b1 = AudioLinkBandSmooth(1u, saturate(r1 * 0.38) * (96.0 / 127.0), 3.0);
+        float4 b2 = AudioLinkBandSmooth(2u, saturate(r2 * 0.38) * (96.0 / 127.0), 3.0);
+        float4 b3 = AudioLinkBandSmooth(3u, saturate(r3 * 0.38) * (96.0 / 127.0), 3.0);
+
+        float g0 = exp(-r0 * r0 * 2.1);
+        float g1 = exp(-r1 * r1 * 2.5);
+        float g2 = exp(-r2 * r2 * 2.2);
+        float g3 = exp(-r3 * r3 * 2.8);
+
+        float fold = 0.22 * sin(sp.x * 2.1 + sp.y * 1.7 + ch0.y * 0.18) * cos(sp.y * 2.4 - sp.x * 1.2 + ch1.y * 0.14);
+        float lift = g0 * (0.55 * b0.r + 0.45 * b0.b)
+            + g1 * (0.52 * b1.r + 0.42 * b1.b)
+            + g2 * (0.50 * b2.r + 0.40 * b2.b)
+            + g3 * (0.48 * b3.r + 0.38 * b3.b);
+        float h = (g0 * 0.62 + g1 * 0.56 + g2 * 0.58 + g3 * 0.48 + fold) + lift * 1.15;
+
+        // Topographic elevation isolines (crisp on wall, naturally widened & silky in floor reflection)
+        float isoExp = lerp(4.6, 1.9, softAmt);
+        float majExp = lerp(6.0, 2.4, softAmt);
+        float isoPhase = abs(frac(h * 4.4) - 0.5) * 2.0;
+        float isoLine = pow(max(1.0 - isoPhase, 1e-4), isoExp) * lerp(1.0, 0.58, softAmt);
+        float majorPhase = abs(frac(h * 1.4667) - 0.5) * 2.0;
+        float majorLine = pow(max(1.0 - majorPhase, 1e-4), majExp) * lerp(1.0, 0.65, softAmt);
+
+        // Cosmic indigo / violet / cyan / warm rose aurora nebula wash
+        float4 cc = AudioLinkCCStrip(frac(h * 0.38 + u * 0.45 + ch2.y * 0.03));
+        float3 coolAurora = lerp(float3(0.18, 0.10, 0.48), t1, saturate(0.35 + 0.55 * g1));
+        float3 warmAurora = lerp(t2, t0, saturate(0.35 + 0.55 * g0));
+        float3 auroraBase = lerp(coolAurora, warmAurora, saturate(0.5 + 0.5 * sin(sp.x * 1.5 - sp.y * 0.9 + ch1.y * 0.22)));
+        auroraBase = stageVividCC(cc, auroraBase, 0.24);
+
+        float nebulaDensity = saturate((g0 + g1 + g2 + g3) * 0.45 + lift * 0.78);
+        float3 isoCol = lerp(lerp(t1, t3, 0.58), float3(1.0, 0.95, 0.88), saturate(majorLine * 0.72 + lift * 0.35));
+
+        float3 rgb = auroraBase * (0.16 + 0.56 * nebulaDensity)
+            + isoCol * (isoLine * (0.44 + 0.82 * saturate(lift * 1.4)) + majorLine * 0.74);
+        float energy = saturate(nebulaDensity * 0.52 + isoLine * 0.85 + majorLine * 0.95);
+        outVal = float4(rgb, energy);
+    } else {
+        // Default Mode 0: ColorChordWave ("大屏 · 色弦波浪")
+        // Panoramic ColorChord Matrix radial + sweeping AudioLink derivative waves on fine square LED tiles.
+        float rRad = length(float2(cx * 1.05, cy * 0.92));
+        float delayRad = saturate(rRad * 0.58) * (114.0 / 127.0);
+        float delayLat = saturate(abs(cx) * 0.84) * (114.0 / 127.0);
+
+        float4 b0 = AudioLinkBandSmooth(0u, delayRad, 1.1);
+        float4 b1 = AudioLinkBandSmooth(1u, delayLat, 1.1);
+        float4 b2 = AudioLinkBandSmooth(2u, saturate(delayRad * 0.85 + 0.05), 1.1);
+        float4 b3 = AudioLinkBandSmooth(3u, saturate(delayLat * 0.75), 1.0);
+
+        float waveRibbon = 0.28 * sin(cx * 3.4 - ch1.x * 0.95) * cos(cx * 1.3 + ch0.y * 0.35);
+        float ribbonDist = abs(cy - waveRibbon);
+        float ribbonEnv = exp(-ribbonDist * ribbonDist * 4.8);
+        float radialWave = pow(max(0.5 + 0.5 * cos(rRad * 13.5 - ch0.x * 1.85), 1e-4), 2.0);
+        float wingWave = pow(max(0.5 + 0.5 * cos(abs(cx) * 9.5 - ch1.x * 1.40 + cy * 2.2), 1e-4), 1.8);
+
+        float bassWave = (0.72 * b0.r + 0.28 * b0.b) * (0.28 + 0.72 * radialWave) + b0.g * 0.50;
+        float lowMidWave = (0.68 * b1.r + 0.32 * b1.b) * (0.25 + 0.75 * ribbonEnv);
+        float highMidWave = (0.68 * b2.r + 0.32 * b2.b) * (0.22 + 0.78 * wingWave);
+        float trebleSpark = (0.72 * b3.r + 0.28 * b3.g) * pow(max(0.5 + 0.5 * sin(u * 42.0 + v * 28.0 + ch3.x * 2.4), 1e-4), 3.0);
+
+        float rawE = bassWave * 0.72 + lowMidWave * 0.58 + highMidWave * 0.44 + trebleSpark * 0.42;
+        float energy = pow(max(saturate(rawE * 1.20), 1e-4), 1.24);
+
+        // Rich multi-hue stadium ColorChord + Theme harmony (crimson center -> cyan wave ribbon -> violet wings)
+        float4 cc = AudioLinkCCStrip(frac(rRad * 0.52 + abs(cx) * 0.34 + ch2.x * 0.03));
+        float3 themeMix = lerp(t0, t1, saturate(ribbonEnv * 0.82 + lowMidWave * 0.32));
+        themeMix = lerp(themeMix, t2, smoothstep(0.28, 1.05, rRad) * 0.64);
+        themeMix = lerp(themeMix, t3, saturate(trebleSpark * 0.88 + b0.g * 0.42));
+        float3 vividCol = stageVividCC(cc, themeMix, 0.38);
+
+        float3 rgb = vividCol * (0.04 + 1.34 * energy)
+            + lerp(vividCol, float3(1.0, 0.97, 0.94), 0.44) * pow(max(energy, 1e-4), 2.15) * 0.56;
+        outVal = float4(rgb, energy);
+    }
+
+    return outVal;
+}
+
+// Shades one pixel of the fine square-pixel LED wall (96 cols x 42 rows) from pre-evaluated program output.
+float3 shadeFineSquareLedTile(float2 cellF, float2 dSuv, float phi, float4 prog) {
+    float3 ledCol = prog.rgb;
+    float ledE = prog.a;
+
+    // Rounded fine-square LED tile SDF inside each 96x42 cell with crisp matte bezel gap
+    // Half-size (0.34, 0.39) compensates the 3.09:1 physical cylinder aspect vs 2.29:1 grid so tiles read square.
+    float2 tileHalf = float2(0.34, 0.39);
+    float cornerR = 0.055;
+    float2 q = abs(cellF) - (tileHalf - float2(cornerR, cornerR));
+    float sdTile = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cornerR;
+
+    // fwidth-aware anti-aliasing + analytical moire suppression at grazing curved wing angles
+    float cellPx = max(max(dSuv.x * STG_LED_GRID.x, dSuv.y * STG_LED_GRID.y), 0.02);
+    float aa = clamp(cellPx * 0.72, 0.025, 0.32);
+    float tileMask = 1.0 - smoothstep(-aa, aa, sdTile);
+    float moireBlend = smoothstep(0.32, 0.88, cellPx);
+    tileMask = lerp(tileMask, 0.58, moireBlend);
+
+    // Subtle diode dome highlight & micro-bevel on each small square LED module
+    float2 normF = cellF / tileHalf;
+    float r2 = dot(normF, normF);
+    float diodeBody = exp(-r2 * 0.85);
+    float diodeHot = exp(-r2 * 4.8);
+    float topBevel = smoothstep(0.45, -0.45, normF.y) * (1.0 - smoothstep(0.0, 0.22, abs(sdTile + 0.05)));
+
+    // Dark matte LED cabinet bezel substrate + smoked resting square glass diode face
+    float3 groutCol = float3(0.008, 0.010, 0.018);
+    float3 unlitTile = float3(0.022, 0.028, 0.044) + float3(0.020, 0.026, 0.040) * topBevel * 0.55;
+
+    float3 litTile = unlitTile
+        + ledCol * (0.48 + 0.78 * diodeBody)
+        + lerp(ledCol, float3(1.0, 0.98, 0.96), 0.42) * diodeHot * (0.12 + 0.58 * ledE);
+
+    // Subtle luminous bleed from bright diodes into adjacent dark grout gaps
+    float groutBleed = exp(-max(sdTile, 0.0) * 9.5) * (1.0 - tileMask) * ledE * 0.24;
+    float3 surface = lerp(groutCol, litTile, tileMask) + ledCol * groutBleed;
+
+    // Realistic gentle cylindrical perspective wrap shading across the 108-degree concave arc
+    float cylShade = 0.84 + 0.16 * cos(phi * 0.85);
+    return surface * cylShade;
+}
+
+// Evaluates architectural curved cornice strips (top/bottom) and left/right vertical LED pillar tubes on the cylinder.
+float3 evalCylinderAmbientStrips(
+    float phi,
+    float y,
+    float blurScale,
+    float3 t0, float3 t1, float3 t2, float3 t3
+) {
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float absPhi = abs(phi);
+    float horizSpan = 1.0 - smoothstep(STG_PHI_MAX + 0.015, STG_PHI_MAX + 0.045, absPhi);
+    float hDelay = saturate(absPhi / (STG_PHI_MAX + 0.02) * 0.86) * (114.0 / 127.0);
+
+    // 1. Upper curved cornice LED bar (y = +1.41, height = 0.055)
+    float dyTop = abs(y - 1.41);
+    float4 bTop0 = AudioLinkBandSmooth(0u, hDelay, 1.0);
+    float4 bTop2 = AudioLinkBandSmooth(2u, saturate(hDelay * 0.82), 1.0);
+    float topPulse = saturate(bTop0.r * 0.95 + bTop2.r * 0.65 + bTop0.b * 0.35);
+    float topEdge = saturate(bTop0.g * 0.85 + bTop2.g * 0.55);
+    float topW = 0.0275 * blurScale;
+    float topCore = (1.0 - smoothstep(topW * 0.55, topW * 1.45, dyTop)) * horizSpan;
+    float topHalo = exp(-dyTop / (0.095 * blurScale)) * horizSpan;
+    float3 topCol = lerp(t0, t3, saturate(0.25 + 0.55 * bTop2.r));
+    acc += (lerp(topCol, float3(1.0, 0.98, 0.96), 0.68) * topCore * (0.62 + 1.45 * topPulse + 0.55 * topEdge)
+        + topCol * topHalo * (0.16 + 0.62 * topPulse));
+
+    // 2. Lower curved stage-lip LED strip hugging bottom of curved screen (y = -0.68, height = 0.045)
+    float dyBot = abs(y - (-0.68));
+    float4 bBot1 = AudioLinkBandSmooth(1u, hDelay, 1.0);
+    float botPulse = saturate(bBot1.r * 0.92 + bTop0.r * 0.62 + bBot1.b * 0.35);
+    float botW = 0.0225 * blurScale;
+    float botCore = (1.0 - smoothstep(botW * 0.55, botW * 1.45, dyBot)) * horizSpan;
+    float botHalo = exp(-dyBot / (0.085 * blurScale)) * horizSpan;
+    float3 botCol = lerp(t1, t0, saturate(0.25 + 0.50 * bTop0.r));
+    acc += (lerp(botCol, float3(1.0, 0.98, 0.96), 0.66) * botCore * (0.58 + 1.38 * botPulse)
+        + botCol * botHalo * (0.15 + 0.56 * botPulse));
+
+    // 3. Left & Right vertical LED pillar tubes framing outer screen edges (phi = +-0.965)
+    float dPillar = abs(absPhi - 0.965);
+    float vSpan = smoothstep(STG_Y_FLOOR - 0.02, STG_Y_FLOOR + 0.04, y) * smoothstep(1.48, 1.42, y);
+    float vDelay = saturate((y - STG_Y_FLOOR) / (1.44 - STG_Y_FLOOR) * 0.86) * (114.0 / 127.0);
+    float4 bPil2 = AudioLinkBandSmooth(2u, vDelay, 1.0);
+    float4 bPil3 = AudioLinkBandSmooth(3u, saturate(vDelay * 0.85), 1.0);
+    float pilPulse = saturate(bPil2.r * 0.95 + bPil3.r * 0.72 + bPil2.b * 0.35);
+    float pilW = 0.0125 * blurScale;
+    float pilCore = (1.0 - smoothstep(pilW * 0.55, pilW * 1.55, dPillar)) * vSpan;
+    float pilHalo = exp(-dPillar / (0.042 * blurScale)) * vSpan;
+    float3 pilCol = (phi < 0.0) ? lerp(t1, t3, 0.28 * bPil3.r) : lerp(t2, t0, 0.28 * bPil3.r);
+    acc += (lerp(pilCol, float3(1.0, 0.98, 0.97), 0.70) * pilCore * (0.65 + 1.50 * pilPulse)
+        + pilCol * pilHalo * (0.18 + 0.64 * pilPulse));
+
+    return acc;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 size = max(uViewport.xy, float2(1.0, 1.0));
+    float2 pos = i.pos.xy;
+    float2 uv = pos / size;
+    float aspect = uViewport.z;
+
+    int bgMode = clamp((int)floor(uFrame.z + 0.5), 0, 3);
+
+    float4 ch0 = AudioLinkChrono(0u);
+    float4 ch1 = AudioLinkChrono(1u);
+    float4 ch2 = AudioLinkChrono(2u);
+    float4 ch3 = AudioLinkChrono(3u);
+    float4 meta = AudioLinkBusMeta();
+    float active = saturate(meta.w);
+
+    float3 t0 = AudioLinkTheme(0u);
+    float3 t1 = AudioLinkTheme(1u);
+    float3 t2 = AudioLinkTheme(2u);
+    float3 t3 = AudioLinkTheme(3u);
+
+    // ------------------------------------------------------------------------
+    // 1. 3D Perspective Camera with Subtle Chronotensity Lateral Breath
+    // ------------------------------------------------------------------------
+    float swayX = sin(ch1.y * 0.22) * 0.048 * (0.25 + 0.75 * active);
+    float swayY = cos(ch2.y * 0.17) * 0.012 * (0.25 + 0.75 * active);
+    float3 ro = float3(swayX, 0.22 + swayY, -3.55);
+    float3 lookAt = float3(0.0, 0.16, 1.0);
+    float3 camFwd = normalize(lookAt - ro);
+    float3 camRight = normalize(cross(float3(0.0, 1.0, 0.0), camFwd));
+    float3 camUp = cross(camFwd, camRight);
+
+    float2 ndc = float2((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0);
+    float3 rd = normalize(camRight * ndc.x + camUp * ndc.y + camFwd * STG_FOCAL);
+
+    // ------------------------------------------------------------------------
+    // 2. Uniform-Flow Ray-Cylinder Intersection & Screen-Space Derivatives
+    //    (Computed before dynamic branches so fwidth emits zero HLSL warnings.)
+    // ------------------------------------------------------------------------
+    bool hitCyl = false;
+    float tCyl = intersectConcaveCyl(ro, rd, hitCyl);
+    float3 hpCyl = ro + rd * tCyl;
+    float2 relCyl = hpCyl.xz - STG_CYL_C;
+    float phiCyl = atan2(relCyl.x, relCyl.y);
+    float su = (phiCyl + STG_PHI_MAX) / (2.0 * STG_PHI_MAX);
+    float sv = (hpCyl.y - STG_Y_MIN) / (STG_Y_MAX - STG_Y_MIN);
+
+    float2 dSuv = float2(max(fwidth(su), 1e-4), max(fwidth(sv), 1e-4));
+    float fwPhi = max(fwidth(phiCyl), 1e-4);
+    float fwY = max(fwidth(hpCyl.y), 1e-4);
+
+    // Floor ray-plane intersection (y = STG_Y_FLOOR = -0.78)
+    bool hitFloor = (rd.y < -1e-4);
+    float tFloor = hitFloor ? ((STG_Y_FLOOR - ro.y) / rd.y) : 1e5;
+    if (tFloor <= 0.001 || tFloor > 24.0) {
+        hitFloor = false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Deep Concert Arena Backdrop, Far Truss Silhouette & Side Cyclorama Wash
+    // ------------------------------------------------------------------------
+    float3 col = float3(0.020, 0.024, 0.043); // #05060B deep arena obsidian
+    // Soft upper arena haze & backstage atmospheric depth
+    float hazeY = (uv.y - 0.16) * 4.2;
+    float hazeX = (uv.x - 0.5) * 1.45;
+    float upperHaze = exp(-(hazeY * hazeY)) * exp(-(hazeX * hazeX));
+    col += lerp(t2, t1, 0.45) * upperHaze * (0.045 + 0.055 * saturate(ch0.z + ch2.z));
+
+    // Subtle warm left & cool right side cyclorama arena wing washes
+    float wy = (uv.y - 0.46) * 3.0;
+    float wingY = exp(-(wy * wy));
+    float lx = uv.x * 2.4;
+    float rx = (1.0 - uv.x) * 2.4;
+    float leftWash = exp(-(lx * lx)) * wingY;
+    float rightWash = exp(-(rx * rx)) * wingY;
+    col += t0 * leftWash * (0.050 + 0.075 * ch0.z) + t1 * rightWash * (0.050 + 0.075 * ch1.z);
+
+    // Subtle overhead steel stage lighting truss silhouette spanning the upper arena
+    float trussCurveY = 0.155 + 0.018 * cos((uv.x - 0.5) * 3.8);
+    float dTruss = abs(uv.y - trussCurveY);
+    float trussSpan = smoothstep(0.10, 0.17, uv.x) * smoothstep(0.90, 0.83, uv.x);
+    float trussBar = (1.0 - smoothstep(0.010, 0.018, dTruss)) * trussSpan;
+    float trussLattice = (1.0 - smoothstep(0.002, 0.006, abs(abs(frac(uv.x * 38.0) - 0.5) * 0.032 - dTruss)))
+        * (1.0 - smoothstep(0.014, 0.020, dTruss)) * trussSpan;
+    float trussRim = (1.0 - smoothstep(0.002, 0.006, abs(dTruss - 0.013))) * trussSpan;
+    col = lerp(col, float3(0.012, 0.015, 0.025), saturate(trussBar * 0.85));
+    col += float3(0.055, 0.068, 0.095) * (trussLattice * 0.45 + trussRim * 0.65);
+
+    // ------------------------------------------------------------------------
+    // 4. Precompute 6 Overhead Moving-Head Stage Spotlight Rigs (3D World Positions)
+    // ------------------------------------------------------------------------
+    float3 spotOrig[6];
+    float3 spotTarget[6];
+    float3 spotCol[6];
+    float  spotPow[6];
+
+    [unroll]
+    for (int k = 0; k < 6; k++) {
+        float fk = (float)k;
+        float normK = (fk - 2.5) / 2.5; // -1.0 .. +1.0
+        float x0 = normK * 2.20;
+        float z0 = 1.62 + 0.48 * cos(normK * 1.10);
+        spotOrig[k] = float3(x0, 1.72, z0);
+
+        // Synchronized symmetric concert moving-head choreography driven by Chronotensity
+        float pairIdx = abs(fk - 2.5);
+        float sideSign = (fk < 2.5) ? -1.0 : 1.0;
+        float sweepPhase = ch1.y * 0.48 + pairIdx * 1.15;
+        float targetX = x0 * 0.48 + sin(sweepPhase) * 1.18 * sideSign;
+        float targetZ = 0.55 + 0.85 * cos(ch0.y * 0.36 + pairIdx * 0.85);
+        spotTarget[k] = float3(targetX, STG_Y_FLOOR, targetZ);
+
+        uint band = (uint)k & 3u;
+        float4 bSpot = AudioLinkBandSmooth(band, 0.015 + fk * 0.014, 0.9);
+        float4 chSpot = (band == 0u) ? ch0 : ((band == 1u) ? ch1 : ((band == 2u) ? ch2 : ch3));
+        float3 baseCol = (band == 0u) ? t0 : ((band == 1u) ? t1 : ((band == 2u) ? t2 : t3));
+        spotCol[k] = lerp(baseCol, float3(0.95, 0.97, 1.0), 0.24);
+        spotPow[k] = 0.36 + 0.82 * saturate(bSpot.r * 1.05 + bSpot.b * 0.38 + chSpot.w * 0.45);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Unified Surface Resolution (Primary Curved Wall vs. Glossy Reflected Deck)
+    //    Primary wall and floor reflection are mutually exclusive per pixel, so
+    //    evalCurvedScreenProgram & evalCylinderAmbientStrips execute at ONE call site!
+    // ------------------------------------------------------------------------
+    bool cylInFront = hitCyl && (!hitFloor || tCyl < tFloor);
+    bool floorVisible = hitFloor && !cylInFront;
+
+    bool needProg = false;
+    float2 progUv = float2(0.5, 0.5);
+    float progSoft = 0.0;
+    float2 primaryCellF = float2(0.0, 0.0);
+    float primaryScreenMask = 0.0;
+
+    bool needStrips = false;
+    float stripPhi = 0.0;
+    float stripY = 0.0;
+    float stripBlur = 1.0;
+
+    // Floor reflection state carried into the single post-evaluation composite
+    float3 floorCol = float3(0.027, 0.031, 0.055);
+    float floorDeckFade = 1.0;
+    float floorRefWallWeight = 0.0;
+    float floorRefStripWeight = 0.0;
+    float floorRefPhi = 0.0;
+
+    if (cylInFront) {
+        // Metallic cabinet bezel just outside the active 96x42 square-pixel LED panel
+        float cabMaskX = smoothstep(-0.012 - dSuv.x, -0.012 + dSuv.x, su)
+            * (1.0 - smoothstep(1.012 - dSuv.x, 1.012 + dSuv.x, su));
+        float cabMaskY = smoothstep(-0.026 - dSuv.y, -0.026 + dSuv.y, sv)
+            * (1.0 - smoothstep(1.026 - dSuv.y, 1.026 + dSuv.y, sv));
+        float cabMask = cabMaskX * cabMaskY;
+
+        float screenMaskX = smoothstep(-dSuv.x, dSuv.x, su) * (1.0 - smoothstep(1.0 - dSuv.x, 1.0 + dSuv.x, su));
+        float screenMaskY = smoothstep(-dSuv.y, dSuv.y, sv) * (1.0 - smoothstep(1.0 - dSuv.y, 1.0 + dSuv.y, sv));
+        primaryScreenMask = screenMaskX * screenMaskY;
+
+        if (cabMask > 0.001) {
+            float3 cabCol = float3(0.018, 0.022, 0.034) * (0.75 + 0.25 * cos(phiCyl * 1.1));
+            float bezelHighlight = (1.0 - smoothstep(0.0, 0.006 + dSuv.y, abs(sv - 1.012))) * cabMaskX;
+            cabCol += float3(0.08, 0.10, 0.14) * bezelHighlight;
+            col = lerp(col, cabCol, cabMask);
+        }
+
+        if (primaryScreenMask > 0.001) {
+            float2 gPos = saturate(float2(su, sv)) * STG_LED_GRID;
+            float2 cellId = floor(gPos);
+            progUv = (cellId + 0.5) / STG_LED_GRID;
+            primaryCellF = frac(gPos) - 0.5;
+            progSoft = 0.0;
+            needProg = true;
+        }
+
+        needStrips = true;
+        stripPhi = phiCyl;
+        stripY = hpCyl.y;
+        stripBlur = min(max(1.0, (fwPhi + fwY) * 12.0), 1.6);
+    } else if (floorVisible) {
+        float3 fp = ro + rd * tFloor;
+        float2 fRel = fp.xz - STG_CYL_C;
+        float fR = length(fRel);
+        float fPhi = atan2(fRel.x, fRel.y);
+        floorDeckFade = exp(-max(tFloor - 2.8, 0.0) * 0.14);
+
+        // Dark brushed concert stage deck (#07080E) with subtle radial & concentric panel seams
+        float seamFade = smoothstep(10.5, 3.2, tFloor);
+        float seamR = 1.0 - smoothstep(0.012, 0.032, abs(frac(fR * 1.15) - 0.5));
+        float seamA = 1.0 - smoothstep(0.008, 0.022, abs(frac(fPhi * 3.82) - 0.5));
+        floorCol += float3(0.018, 0.022, 0.036) * max(seamR, seamA * 0.75) * seamFade * 0.65;
+
+        // Subtle brushed horizontal floor sheen modulation
+        float grain = 0.95 + 0.05 * sin(fp.x * 46.0 + fp.z * 9.0);
+        floorCol *= grain;
+
+        // Real 3D reflected ray intersecting the curved LED wall + ambient LED strips
+        float3 refRo = fp + float3(0.0, 0.002, 0.0);
+        float3 refRd = float3(rd.x, -rd.y, rd.z);
+        bool hitRef = false;
+        float tRef = intersectConcaveCyl(refRo, refRd, hitRef);
+
+        float ndv = saturate(-rd.y);
+        float fresnel = lerp(0.52, 0.18, pow(max(ndv, 1e-4), 0.72));
+
+        if (hitRef) {
+            float3 rhp = refRo + refRd * tRef;
+            float2 rRel = rhp.xz - STG_CYL_C;
+            float rPhi = atan2(rRel.x, rRel.y);
+            float rSu = (rPhi + STG_PHI_MAX) / (2.0 * STG_PHI_MAX);
+            float rSv = (rhp.y - STG_Y_MIN) / (STG_Y_MAX - STG_Y_MIN);
+
+            float refAtten = exp(-tRef * 0.13) * floorDeckFade;
+            float rInX = smoothstep(-0.02, 0.02, rSu) * smoothstep(1.02, 0.98, rSu);
+            float rInY = smoothstep(-0.03, 0.03, rSv) * smoothstep(1.03, 0.97, rSv);
+            float rMask = rInX * rInY;
+
+            if (rMask > 0.001) {
+                progUv = saturate(float2(rSu, rSv));
+                progSoft = 1.0;
+                needProg = true;
+                floorRefPhi = rPhi;
+                floorRefWallWeight = rMask * fresnel * refAtten * 0.88;
+            }
+
+            needStrips = true;
+            stripPhi = rPhi;
+            stripY = rhp.y;
+            stripBlur = 1.65;
+            floorRefStripWeight = fresnel * refAtten * 0.72;
+        }
+
+        // Curved front stage-edge neon ribbon on the floor at r = 2.65
+        float frontSpan = 1.0 - smoothstep(0.98, 1.12, abs(fPhi));
+        float dRibbon = abs(fR - 2.65);
+        float ribDelay = saturate(abs(fPhi) / 1.08 * 0.86) * (114.0 / 127.0);
+        float4 bRib1 = AudioLinkBandSmooth(1u, ribDelay, 1.0);
+        float4 bRib0 = AudioLinkBandSmooth(0u, saturate(ribDelay * 0.85), 1.0);
+        float ribPulse = saturate(bRib1.r * 0.95 + bRib0.r * 0.65 + bRib1.b * 0.35);
+        float ribCore = (1.0 - smoothstep(0.014, 0.036, dRibbon)) * frontSpan;
+        float ribHalo = exp(-dRibbon * 9.5) * frontSpan;
+        float3 ribCol = lerp(t1, t0, saturate(0.28 + 0.55 * bRib0.r));
+        floorCol += (lerp(ribCol, float3(1.0, 0.99, 0.98), 0.72) * ribCore * (0.65 + 1.45 * ribPulse)
+            + ribCol * ribHalo * (0.16 + 0.55 * ribPulse)) * floorDeckFade;
+
+        // Subtle stepped riser accent right behind the curved screen base (r = 3.22)
+        float backCove = exp(-abs(fR - 3.22) * 7.5) * (1.0 - smoothstep(STG_PHI_MAX, STG_PHI_MAX + 0.12, abs(fPhi)));
+        floorCol += lerp(t0, t1, 0.5) * backCove * (0.12 + 0.34 * saturate(ch0.z + ch1.z)) * floorDeckFade;
+
+        // Glowing spotlight impact pools where the 6 overhead volumetric beams strike the stage floor
+        [unroll]
+        for (int s = 0; s < 6; s++) {
+            float2 dp = (fp.xz - spotTarget[s].xz) / float2(0.56, 0.38);
+            float d2 = dot(dp, dp);
+            float poolCore = exp(-d2 * 3.4);
+            float poolSoft = exp(-d2 * 0.95);
+            floorCol += spotCol[s] * (poolSoft * 0.26 + poolCore * 0.44) * spotPow[s] * floorDeckFade;
+        }
+    }
+
+    // Single-site evaluation of the curved LED program and architectural cylinder LED strips
+    float4 evalProg = float4(0.0, 0.0, 0.0, 0.0);
+    if (needProg) {
+        evalProg = evalCurvedScreenProgram(progUv, bgMode, progSoft, ch0, ch1, ch2, ch3, t0, t1, t2, t3);
+    }
+    float3 evalStrips = float3(0.0, 0.0, 0.0);
+    if (needStrips) {
+        evalStrips = evalCylinderAmbientStrips(stripPhi, stripY, stripBlur, t0, t1, t2, t3);
+    }
+
+    if (cylInFront) {
+        if (primaryScreenMask > 0.001) {
+            float3 wallCol = shadeFineSquareLedTile(primaryCellF, dSuv, phiCyl, evalProg);
+            col = lerp(col, wallCol, primaryScreenMask);
+        }
+        col += evalStrips;
+    } else if (floorVisible) {
+        if (floorRefWallWeight > 0.0005) {
+            float3 refWall = evalProg.rgb * (0.82 + 0.18 * cos(floorRefPhi * 0.85));
+            floorCol += refWall * floorRefWallWeight;
+        }
+        floorCol += evalStrips * floorRefStripWeight;
+        col = lerp(float3(0.016, 0.019, 0.034), floorCol, saturate(floorDeckFade + 0.22));
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. 6 Overhead Volumetric Moving-Head Stage Beams & Fixture Lens Flares
+    // ------------------------------------------------------------------------
+    float3 beamsAdd = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int bIdx = 0; bIdx < 6; bIdx++) {
+        // Project 3D fixture origin L0 and 3D floor impact L1 into camera NDC space
+        float3 v0 = spotOrig[bIdx] - ro;
+        float3 v1 = spotTarget[bIdx] - ro;
+        float z0 = max(dot(v0, camFwd), 0.2);
+        float z1 = max(dot(v1, camFwd), 0.2);
+        float2 s0 = float2(dot(v0, camRight), dot(v0, camUp)) * (STG_FOCAL / z0);
+        float2 s1 = float2(dot(v1, camRight), dot(v1, camUp)) * (STG_FOCAL / z1);
+
+        float2 beamVec = s1 - s0;
+        float beamLen = max(length(beamVec), 0.05);
+        float2 beamDir = beamVec / beamLen;
+        float2 beamNrm = float2(-beamDir.y, beamDir.x);
+
+        float2 relP = ndc - s0;
+        float along = dot(relP, beamDir) / beamLen;
+        float perp = abs(dot(relP, beamNrm));
+
+        // Expanding translucent volumetric cone + crisp narrow inner shaft
+        float coneW = lerp(0.014, 0.195, saturate(along));
+        float lenMask = smoothstep(-0.025, 0.045, along) * smoothstep(1.16, 0.78, along) * exp(-max(along, 0.0) * 0.52);
+        float pCone = perp / max(coneW, 1e-4);
+        float pShaft = perp / max(coneW * 0.23, 1e-4);
+        float outerCone = exp(-(pCone * pCone) * 2.0);
+        float innerShaft = exp(-(pShaft * pShaft) * 2.5);
+        float hazeNoise = 0.90 + 0.10 * sin(along * 18.0 - ch0.y * 1.4 + (float)bIdx * 1.7);
+
+        // Bright white moving-head fixture lens + horizontal anamorphic glint at overhead truss
+        float dLens = length(relP);
+        float lensCore = exp(-dLens * 54.0);
+        float lensHalo = exp(-dLens * 13.5);
+        float anamorphic = exp(-abs(relP.y) * 90.0) * exp(-abs(relP.x) * 13.5);
+
+        float pwr = spotPow[bIdx];
+        float3 bCol = spotCol[bIdx];
+        beamsAdd += bCol * (outerCone * 0.28 + innerShaft * 0.34) * lenMask * hazeNoise * pwr
+            + float3(1.0, 0.99, 0.97) * (lensCore * 1.50 + anamorphic * 0.60) * (0.45 + 0.75 * pwr)
+            + bCol * lensHalo * (0.30 + 0.44 * pwr);
+    }
+    col += beamsAdd;
+
+    // Gentle concert vignette + studio tonemap + triangular-PDF anti-banding dither
+    float2 vc = uv - 0.5;
+    col *= 1.0 - 0.24 * dot(vc, vc);
+    col = alTonemap(col * 1.06);
+    float n1 = alHash(pos + float2(0.73, 2.91));
+    float n2 = alHash(pos + float2(5.17, 1.43));
+    col += (n1 + n2 - 1.0) * (1.2 / 255.0);
+    return float4(saturate(col), 1.0);
 }
 "#;
 
@@ -2108,6 +2864,82 @@ float4 main(PSIn i) : SV_Target {
 "#;
 
 // ============================================================================
+// Shader Registry & Background Prewarm Export
+// ============================================================================
+
+const GPU_SHADER_COUNT: usize = 8;
+
+struct GpuPixelShaderSpec {
+    cache_key: &'static str,
+    body: &'static str,
+    name_nul: &'static [u8],
+}
+
+const GPU_PS_SPECS: [GpuPixelShaderSpec; GPU_SHADER_COUNT] = [
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_curved_stage",
+        body: HLSL_PS_AUDIOLINK_CURVED_STAGE,
+        name_nul: b"audiolink_curved_stage.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_tunnel",
+        body: HLSL_PS_AUDIOLINK_TUNNEL,
+        name_nul: b"audiolink_tunnel.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_terrain",
+        body: HLSL_PS_AUDIOLINK_TERRAIN,
+        name_nul: b"audiolink_terrain.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_matrix",
+        body: HLSL_PS_AUDIOLINK_MATRIX,
+        name_nul: b"audiolink_matrix.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_minimal_lines",
+        body: HLSL_PS_MINIMAL_LINES,
+        name_nul: b"audiolink_minimal_lines.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_contour_lines",
+        body: HLSL_PS_CONTOUR_LINES,
+        name_nul: b"audiolink_contour_lines.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_concentric_rings",
+        body: HLSL_PS_CONCENTRIC_RINGS,
+        name_nul: b"audiolink_concentric_rings.hlsl\0",
+    },
+    GpuPixelShaderSpec {
+        cache_key: "audiolink_ambient_lights",
+        body: HLSL_PS_AMBIENT_LIGHTS,
+        name_nul: b"audiolink_ambient_lights.hlsl\0",
+    },
+];
+
+/// Returns all AudioLink HLSL shader prewarm jobs (1 fullscreen vertex shader + 8 GPU pixel
+/// shaders) for asynchronous off-UI compilation via [`crate::viz_shader_cache::spawn_background_prewarm`].
+pub fn prewarm_jobs() -> Vec<PrewarmShaderJob> {
+    let mut jobs = Vec::with_capacity(1 + GPU_PS_SPECS.len());
+    jobs.push((
+        "audiolink_vs",
+        HLSL_VS_FULLSCREEN.to_string(),
+        b"audiolink_vs.hlsl\0" as &'static [u8],
+        b"vs_4_0\0" as &'static [u8],
+    ));
+    for spec in &GPU_PS_SPECS {
+        jobs.push((
+            spec.cache_key,
+            format!("{HLSL_AUDIOLINK_COMMON}\n{}", spec.body),
+            spec.name_nul,
+            b"ps_4_0\0",
+        ));
+    }
+    jobs
+}
+
+// ============================================================================
 // Constant Buffer (16-byte aligned, 32 bytes)
 // ============================================================================
 
@@ -2116,116 +2948,6 @@ float4 main(PSIn i) : SV_Target {
 struct AudioLinkFrameCB {
     viewport: [f32; 4],
     frame: [f32; 4],
-}
-
-// ============================================================================
-// D3D11 Runtime Shader Compiler (d3dcompiler_47.dll)
-// ============================================================================
-
-type D3DCompileFn = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: *const u8,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: *const u8,
-    p_target: *const u8,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut *mut c_void,
-    pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
-
-fn load_d3d_compile() -> Option<(HMODULE, D3DCompileFn)> {
-    const CANDIDATES: &[&[u16]] = &[
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'7' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'6' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-    ];
-    unsafe {
-        for &wide in CANDIDATES {
-            if let Ok(hmod) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
-                if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr())) {
-                    let func: D3DCompileFn = std::mem::transmute(proc_ptr);
-                    return Some((hmod, func));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn compile_hlsl_with_warnings(
-    compile_fn: D3DCompileFn,
-    source: &str,
-    name_nul: &[u8],
-    target_nul: &[u8],
-) -> Result<(Vec<u8>, String), String> {
-    unsafe {
-        let mut code_raw: *mut c_void = std::ptr::null_mut();
-        let mut err_raw: *mut c_void = std::ptr::null_mut();
-        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-        let hr = compile_fn(
-            source.as_ptr() as *const c_void,
-            source.len(),
-            name_nul.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            b"main\0".as_ptr(),
-            target_nul.as_ptr(),
-            1 << 15,
-            0,
-            &mut code_raw,
-            &mut err_raw,
-        );
-        let err_msg = if !err_raw.is_null() {
-            let err_blob = ID3DBlob::from_raw(err_raw);
-            let ptr = err_blob.GetBufferPointer() as *const u8;
-            let len = err_blob.GetBufferSize();
-            if !ptr.is_null() && len > 0 {
-                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        if hr.is_err() || code_raw.is_null() {
-            return Err(format!(
-                "D3DCompile failed (hr={:#x}): {}",
-                hr.0 as u32,
-                err_msg.trim()
-            ));
-        }
-        let code_blob = ID3DBlob::from_raw(code_raw);
-        let ptr = code_blob.GetBufferPointer() as *const u8;
-        let len = code_blob.GetBufferSize();
-        if ptr.is_null() || len == 0 {
-            return Err("D3DCompile returned empty bytecode".to_string());
-        }
-        Ok((std::slice::from_raw_parts(ptr, len).to_vec(), err_msg))
-    }
-}
-
-fn compile_hlsl(
-    compile_fn: D3DCompileFn,
-    source: &str,
-    name_nul: &[u8],
-    target_nul: &[u8],
-) -> Result<Vec<u8>, String> {
-    compile_hlsl_with_warnings(compile_fn, source, name_nul, target_nul).map(|(bc, _)| bc)
 }
 
 // ============================================================================
@@ -2350,23 +3072,17 @@ fn resolve_target_size(width_px: u32, height_px: u32) -> (u32, u32) {
 // AudioLinkGpu Engine
 // ============================================================================
 
-/// Native Direct3D 11 HLSL renderer driving all 7 AudioLink GPU demos from the live
-/// `128 x 16` `RGBA32F` `_AudioTexture` SRV.
+/// Native Direct3D 11 HLSL renderer driving all 8 AudioLink GPU demos from the live
+/// `128 x 16` `RGBA32F` `_AudioTexture` SRV with per-demo lazy shader compilation backed by
+/// [`crate::viz_shader_cache`].
 pub struct AudioLinkGpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     ctx1: ID3D11DeviceContext1,
     ctx_state: ID3DDeviceContextState,
-    _compiler_mod: HMODULE,
 
     vs_quad: ID3D11VertexShader,
-    ps_tunnel: ID3D11PixelShader,
-    ps_terrain: ID3D11PixelShader,
-    ps_matrix: ID3D11PixelShader,
-    ps_minimal_lines: ID3D11PixelShader,
-    ps_contour_lines: ID3D11PixelShader,
-    ps_concentric_rings: ID3D11PixelShader,
-    ps_ambient_lights: ID3D11PixelShader,
+    ps_slots: [Option<ID3D11PixelShader>; GPU_SHADER_COUNT],
 
     cb_frame: ID3D11Buffer,
     audio_tex: ID3D11Texture2D,
@@ -2378,37 +3094,16 @@ pub struct AudioLinkGpu {
 }
 
 impl AudioLinkGpu {
-    /// Compiles the fullscreen VS and all 7 AudioLink HLSL pixel shaders via `d3dcompiler_47.dll`,
+    /// Compiles/loads only the tiny fullscreen VS via [`crate::viz_shader_cache::get_or_compile_hlsl`],
     /// allocates the dynamic `128 x 16` `RGBA32F` `_AudioTexture` + SRV, and sets up an isolated
-    /// `ID3DDeviceContextState` on `device`.
+    /// `ID3DDeviceContextState` on `device`. Pixel shaders are compiled lazily on first render.
     pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
-        let (compiler_mod, compile_fn) =
-            load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
-
-        let compile_ps_src = |body: &str, name_nul: &[u8]| -> Result<Vec<u8>, String> {
-            let full = format!("{HLSL_AUDIOLINK_COMMON}\n{body}");
-            compile_hlsl(compile_fn, &full, name_nul, b"ps_4_0\0")
-        };
-
-        let vs_bc = compile_hlsl(
-            compile_fn,
+        let vs_bc = get_or_compile_hlsl(
+            "audiolink_vs",
             HLSL_VS_FULLSCREEN,
             b"audiolink_vs.hlsl\0",
             b"vs_4_0\0",
         )?;
-        let ps_tunnel_bc = compile_ps_src(HLSL_PS_AUDIOLINK_TUNNEL, b"audiolink_tunnel.hlsl\0")?;
-        let ps_terrain_bc = compile_ps_src(HLSL_PS_AUDIOLINK_TERRAIN, b"audiolink_terrain.hlsl\0")?;
-        let ps_matrix_bc = compile_ps_src(HLSL_PS_AUDIOLINK_MATRIX, b"audiolink_matrix.hlsl\0")?;
-        let ps_minimal_lines_bc =
-            compile_ps_src(HLSL_PS_MINIMAL_LINES, b"audiolink_minimal_lines.hlsl\0")?;
-        let ps_contour_lines_bc =
-            compile_ps_src(HLSL_PS_CONTOUR_LINES, b"audiolink_contour_lines.hlsl\0")?;
-        let ps_concentric_rings_bc = compile_ps_src(
-            HLSL_PS_CONCENTRIC_RINGS,
-            b"audiolink_concentric_rings.hlsl\0",
-        )?;
-        let ps_ambient_lights_bc =
-            compile_ps_src(HLSL_PS_AMBIENT_LIGHTS, b"audiolink_ambient_lights.hlsl\0")?;
 
         unsafe {
             let device1: ID3D11Device1 = device
@@ -2442,22 +3137,6 @@ impl AudioLinkGpu {
                 .CreateVertexShader(&vs_bc, None, Some(&mut vs_opt))
                 .map_err(|e| format!("CreateVertexShader failed: {e}"))?;
             let vs_quad = vs_opt.ok_or_else(|| "vs_quad null".to_string())?;
-
-            let create_ps = |bc: &[u8], label: &str| -> Result<ID3D11PixelShader, String> {
-                let mut ps_opt: Option<ID3D11PixelShader> = None;
-                device
-                    .CreatePixelShader(bc, None, Some(&mut ps_opt))
-                    .map_err(|e| format!("CreatePixelShader {label} failed: {e}"))?;
-                ps_opt.ok_or_else(|| format!("{label} null"))
-            };
-            let ps_tunnel = create_ps(&ps_tunnel_bc, "ps_tunnel")?;
-            let ps_terrain = create_ps(&ps_terrain_bc, "ps_terrain")?;
-            let ps_matrix = create_ps(&ps_matrix_bc, "ps_matrix")?;
-            let ps_minimal_lines = create_ps(&ps_minimal_lines_bc, "ps_minimal_lines")?;
-            let ps_contour_lines = create_ps(&ps_contour_lines_bc, "ps_contour_lines")?;
-            let ps_concentric_rings =
-                create_ps(&ps_concentric_rings_bc, "ps_concentric_rings")?;
-            let ps_ambient_lights = create_ps(&ps_ambient_lights_bc, "ps_ambient_lights")?;
 
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: ((std::mem::size_of::<AudioLinkFrameCB>() as u32) + 15) & !15,
@@ -2545,15 +3224,8 @@ impl AudioLinkGpu {
                 ctx,
                 ctx1,
                 ctx_state,
-                _compiler_mod: compiler_mod,
                 vs_quad,
-                ps_tunnel,
-                ps_terrain,
-                ps_matrix,
-                ps_minimal_lines,
-                ps_contour_lines,
-                ps_concentric_rings,
-                ps_ambient_lights,
+                ps_slots: std::array::from_fn(|_| None),
                 cb_frame,
                 audio_tex,
                 audio_srv,
@@ -2562,6 +3234,36 @@ impl AudioLinkGpu {
                 surface: None,
             })
         }
+    }
+
+    fn ensure_pixel_shader(&mut self, slot: usize) -> Option<ID3D11PixelShader> {
+        if let Some(ref ps) = self.ps_slots[slot] {
+            return Some(ps.clone());
+        }
+        let spec = &GPU_PS_SPECS[slot];
+        let full = format!("{HLSL_AUDIOLINK_COMMON}\n{}", spec.body);
+        let bc = match get_or_compile_hlsl(spec.cache_key, &full, spec.name_nul, b"ps_4_0\0") {
+            Ok(bc) => bc,
+            Err(err) => {
+                crate::logger::warn(
+                    "viz_audiolink_gpu",
+                    &format!("lazy compile '{}' failed: {err}", spec.cache_key),
+                );
+                return None;
+            }
+        };
+        let mut ps_opt: Option<ID3D11PixelShader> = None;
+        let create_res = unsafe { self.device.CreatePixelShader(&bc, None, Some(&mut ps_opt)) };
+        if let Err(err) = create_res {
+            crate::logger::warn(
+                "viz_audiolink_gpu",
+                &format!("CreatePixelShader '{}' failed: {err}", spec.cache_key),
+            );
+            return None;
+        }
+        let ps = ps_opt?;
+        self.ps_slots[slot] = Some(ps.clone());
+        Some(ps)
     }
 
     /// Releases the cached DXGI/D2D render surface on resize or memory trim.
@@ -2627,9 +3329,9 @@ impl AudioLinkGpu {
     }
 
     /// Uploads `bus` to the dynamic `128 x 16` `RGBA32F` `_AudioTexture` SRV, renders one frame
-    /// of a GPU shader `demo`, and returns the shared DXGI/D2D bitmap for immediate `DrawBitmap`
-    /// composition. Returns `None` cleanly for non-GPU demos (`StageLights`, `ClockworkOrbit`,
-    /// `SilkBackdrop`, `WmpAlchemy`).
+    /// of a GPU shader `demo` using `bus.curved_stage_bg()`, and returns the shared
+    /// DXGI/D2D bitmap for immediate `DrawBitmap` composition. Returns `None` cleanly for non-GPU
+    /// demos (`StageLights`, `ClockworkOrbit`, `ReactorCore`, `SilkBackdrop`, `WmpAlchemy`).
     pub fn render(
         &mut self,
         dc: &ID2D1DeviceContext,
@@ -2639,23 +3341,37 @@ impl AudioLinkGpu {
         bus: &AudioLinkBus,
         time_sec: f32,
     ) -> Option<&ID2D1Bitmap1> {
-        if width_px == 0 || height_px == 0 || !demo.is_gpu_shader() {
+        self.render_with_stage_bg(
+            dc,
+            width_px,
+            height_px,
+            demo,
+            bus,
+            time_sec,
+            bus.curved_stage_bg(),
+        )
+    }
+
+    /// Uploads `bus` to the dynamic `128 x 16` `RGBA32F` `_AudioTexture` SRV, lazily compiles
+    /// the requested GPU shader on first use, renders one frame (packing `stage_bg` into
+    /// `uFrame.z` for [`AudioLinkDemo::CurvedStage`]), and returns the shared DXGI/D2D bitmap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_stage_bg(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        demo: AudioLinkDemo,
+        bus: &AudioLinkBus,
+        time_sec: f32,
+        stage_bg: CurvedStageBg,
+    ) -> Option<&ID2D1Bitmap1> {
+        if width_px == 0 || height_px == 0 {
             return None;
         }
-
-        let (demo_id, ps) = match demo {
-            AudioLinkDemo::PulseTunnel => (0.0f32, &self.ps_tunnel),
-            AudioLinkDemo::ChronoTerrain => (1.0f32, &self.ps_terrain),
-            AudioLinkDemo::ColorChordMatrix => (2.0f32, &self.ps_matrix),
-            AudioLinkDemo::MinimalLines => (3.0f32, &self.ps_minimal_lines),
-            AudioLinkDemo::ContourLines => (4.0f32, &self.ps_contour_lines),
-            AudioLinkDemo::ConcentricRings => (5.0f32, &self.ps_concentric_rings),
-            AudioLinkDemo::AmbientLights => (6.0f32, &self.ps_ambient_lights),
-            AudioLinkDemo::StageLights
-            | AudioLinkDemo::ClockworkOrbit
-            | AudioLinkDemo::SilkBackdrop
-            | AudioLinkDemo::WmpAlchemy => return None,
-        };
+        let slot = demo.gpu_slot()?;
+        let ps = self.ensure_pixel_shader(slot)?;
+        let demo_id = slot as f32;
 
         let (tw, th) = resolve_target_size(width_px, height_px);
         let need_alloc = match &self.surface {
@@ -2675,7 +3391,12 @@ impl AudioLinkGpu {
                 (tw as f32) / (th as f32),
                 1.0 / (th as f32),
             ],
-            frame: [clean_f32(time_sec, 0.0), demo_id, 0.0, 0.0],
+            frame: [
+                clean_f32(time_sec, 0.0),
+                demo_id,
+                (stage_bg as u8) as f32,
+                0.0,
+            ],
         };
 
         unsafe {
@@ -2687,7 +3408,7 @@ impl AudioLinkGpu {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(ps, None);
+            self.ctx.PSSetShader(&ps, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
 
@@ -2730,7 +3451,9 @@ mod tests {
     use super::*;
     use crate::d2d_renderer::D2DRenderer;
     use crate::theme::RectF;
+    use crate::viz_shader_cache::compile_hlsl_with_warnings;
     use std::f32::consts::TAU;
+    use std::time::Instant;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -3032,7 +3755,7 @@ mod tests {
 
     #[test]
     fn audiolink_bus_delay_line_propagates_and_chrono_advances() {
-        assert_eq!(AudioLinkDemo::ALL.len(), 11);
+        assert_eq!(AudioLinkDemo::ALL.len(), 13);
         for i in 0..AudioLinkDemo::ALL.len() {
             let cur = AudioLinkDemo::ALL[i];
             let next = AudioLinkDemo::ALL[(i + 1) % AudioLinkDemo::ALL.len()];
@@ -3041,6 +3764,7 @@ mod tests {
             assert_eq!(cur.next(), next);
             assert_eq!(cur.prev(), prev);
         }
+        assert_eq!(AudioLinkDemo::CurvedStage.label(), "曲面舞台");
         assert_eq!(AudioLinkDemo::PulseTunnel.label(), "脉冲隧道");
         assert_eq!(AudioLinkDemo::ChronoTerrain.label(), "声链地形");
         assert_eq!(AudioLinkDemo::ColorChordMatrix.label(), "色弦矩阵");
@@ -3050,6 +3774,7 @@ mod tests {
         assert_eq!(AudioLinkDemo::AmbientLights.label(), "氛围灯影");
         assert_eq!(AudioLinkDemo::StageLights.label(), "绘光舞台");
         assert_eq!(AudioLinkDemo::ClockworkOrbit.label(), "时计星轨");
+        assert_eq!(AudioLinkDemo::ReactorCore.label(), "反应堆芯");
         assert_eq!(AudioLinkDemo::SilkBackdrop.label(), "丝绸波纹");
         assert_eq!(AudioLinkDemo::WmpAlchemy.label(), "XP 炼金");
 
@@ -3058,19 +3783,52 @@ mod tests {
                 .iter()
                 .filter(|d| d.is_gpu_shader())
                 .count(),
-            7
+            8
         );
         assert_eq!(
             AudioLinkDemo::ALL
                 .iter()
                 .filter(|d| !d.is_gpu_shader())
                 .count(),
-            4
+            5
         );
+        assert!(AudioLinkDemo::CurvedStage.is_gpu_shader());
         assert!(!AudioLinkDemo::StageLights.is_gpu_shader());
         assert!(!AudioLinkDemo::ClockworkOrbit.is_gpu_shader());
+        assert!(!AudioLinkDemo::ReactorCore.is_gpu_shader());
         assert!(!AudioLinkDemo::SilkBackdrop.is_gpu_shader());
         assert!(!AudioLinkDemo::WmpAlchemy.is_gpu_shader());
+
+        // Verify CurvedStageBg enum cycling, labels, and discriminants
+        assert_eq!(CurvedStageBg::ALL.len(), 4);
+        assert_eq!(CurvedStageBg::default(), CurvedStageBg::ColorChordWave);
+        for i in 0..CurvedStageBg::ALL.len() {
+            let cur = CurvedStageBg::ALL[i];
+            let next = CurvedStageBg::ALL[(i + 1) % CurvedStageBg::ALL.len()];
+            assert_eq!(cur as u8, i as u8);
+            assert_eq!(cur.next(), next);
+        }
+        assert_eq!(CurvedStageBg::ColorChordWave.label(), "大屏 · 色弦波浪");
+        assert_eq!(CurvedStageBg::SpectrumGrid.label(), "大屏 · 频谱柱阵");
+        assert_eq!(CurvedStageBg::PulseMatrix.label(), "大屏 · 脉冲矩阵");
+        assert_eq!(CurvedStageBg::ContourNebula.label(), "大屏 · 星云等高");
+
+        // Verify prewarm_jobs exposes 1 fullscreen VS + 8 GPU PS = 9 unique shader jobs
+        let jobs = prewarm_jobs();
+        assert_eq!(jobs.len(), 9);
+        assert_eq!(jobs[0].0, "audiolink_vs");
+        assert_eq!(jobs[0].3, b"vs_4_0\0");
+        let mut keys = std::collections::HashSet::new();
+        for (idx, (key, src, name, target)) in jobs.iter().enumerate() {
+            assert!(keys.insert(*key), "duplicate prewarm cache_key '{key}'");
+            assert!(!src.is_empty());
+            assert_eq!(name.last(), Some(&0));
+            if idx == 0 {
+                assert_eq!(*target, b"vs_4_0\0");
+            } else {
+                assert_eq!(*target, b"ps_4_0\0");
+            }
+        }
 
         assert_eq!(std::mem::size_of::<AudioLinkFrameCB>() % 16, 0);
 
@@ -3256,69 +4014,11 @@ mod tests {
 
     #[test]
     fn all_audiolink_hlsl_shaders_compile_zero_warnings() {
-        let (_hmod, compile_fn) =
-            load_d3d_compile().expect("d3dcompiler_47.dll must be available on Windows");
-        let tunnel_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_TUNNEL}");
-        let terrain_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_TERRAIN}");
-        let matrix_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AUDIOLINK_MATRIX}");
-        let minimal_lines_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_MINIMAL_LINES}");
-        let contour_lines_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_CONTOUR_LINES}");
-        let concentric_rings_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_CONCENTRIC_RINGS}");
-        let ambient_lights_src = format!("{HLSL_AUDIOLINK_COMMON}\n{HLSL_PS_AMBIENT_LIGHTS}");
+        let jobs = prewarm_jobs();
+        assert_eq!(jobs.len(), 9, "expected 1 VS + 8 GPU PS shaders");
 
-        let cases: &[(&str, &str, &[u8], &[u8])] = &[
-            (
-                "vs_fullscreen",
-                HLSL_VS_FULLSCREEN,
-                b"audiolink_vs.hlsl\0",
-                b"vs_4_0\0",
-            ),
-            (
-                "ps_tunnel",
-                &tunnel_src,
-                b"audiolink_tunnel.hlsl\0",
-                b"ps_4_0\0",
-            ),
-            (
-                "ps_terrain",
-                &terrain_src,
-                b"audiolink_terrain.hlsl\0",
-                b"ps_4_0\0",
-            ),
-            (
-                "ps_matrix",
-                &matrix_src,
-                b"audiolink_matrix.hlsl\0",
-                b"ps_4_0\0",
-            ),
-            (
-                "ps_minimal_lines",
-                &minimal_lines_src,
-                b"audiolink_minimal_lines.hlsl\0",
-                b"ps_4_0\0",
-            ),
-            (
-                "ps_contour_lines",
-                &contour_lines_src,
-                b"audiolink_contour_lines.hlsl\0",
-                b"ps_4_0\0",
-            ),
-            (
-                "ps_concentric_rings",
-                &concentric_rings_src,
-                b"audiolink_concentric_rings.hlsl\0",
-                b"ps_4_0\0",
-            ),
-            (
-                "ps_ambient_lights",
-                &ambient_lights_src,
-                b"audiolink_ambient_lights.hlsl\0",
-                b"ps_4_0\0",
-            ),
-        ];
-
-        for &(label, src, name, target) in cases {
-            let (bc, warnings) = compile_hlsl_with_warnings(compile_fn, src, name, target)
+        for (label, src, name, target) in jobs {
+            let (bc, warnings) = compile_hlsl_with_warnings(&src, name, target)
                 .unwrap_or_else(|e| panic!("{label} compile failed: {e}"));
             assert!(bc.len() > 64, "{label} produced unexpectedly small bytecode");
             assert!(
@@ -3329,7 +4029,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_seven_audiolink_gpu_demos_and_saves_previews() {
+    fn renders_all_eight_audiolink_gpu_demos_and_saves_previews() {
         let dump_dir = std::env::var("AM_LIGHT_AUDIOLINK_PREVIEW_DIR").ok();
         let (width, height): (u32, u32) = if dump_dir.is_some() {
             (1280, 720)
@@ -3341,7 +4041,12 @@ mod tests {
             D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new offscreen host");
         let d3d = renderer.d3d_device().expect("D3D11 device must be available");
         let mut gpu = AudioLinkGpu::new(&d3d, renderer.d2d_dc())
-            .expect("AudioLinkGpu::new must compile all 7 HLSL demos and allocate _AudioTexture");
+            .expect("AudioLinkGpu::new must initialize VS and _AudioTexture lazily");
+        assert_eq!(
+            gpu.ps_slots.iter().filter(|s| s.is_some()).count(),
+            0,
+            "AudioLinkGpu::new() must compile ZERO pixel shaders eagerly"
+        );
 
         // Step AudioLinkBus 136 frames with realistic rhythmic music (steady floors + sharp beats)
         // so all 128 delay slots show crisp rhythmic peaks separated by dark valleys on every band.
@@ -3379,10 +4084,11 @@ mod tests {
             );
         }
 
-        // Non-GPU demos must cleanly return None without touching D2D/D3D state
+        // Non-GPU demos must cleanly return None without compiling any PS or touching D2D/D3D state
         for non_gpu in [
             AudioLinkDemo::StageLights,
             AudioLinkDemo::ClockworkOrbit,
+            AudioLinkDemo::ReactorCore,
             AudioLinkDemo::SilkBackdrop,
             AudioLinkDemo::WmpAlchemy,
         ] {
@@ -3399,21 +4105,31 @@ mod tests {
                 "Non-GPU variant {non_gpu:?} must return None from AudioLinkGpu::render"
             );
         }
+        assert_eq!(
+            gpu.ps_slots.iter().filter(|s| s.is_some()).count(),
+            0,
+            "Non-GPU demos must not trigger lazy PS compilation"
+        );
 
         let gpu_demos: Vec<AudioLinkDemo> = AudioLinkDemo::ALL
             .into_iter()
             .filter(|d| d.is_gpu_shader())
             .collect();
-        assert_eq!(gpu_demos.len(), 7);
+        assert_eq!(gpu_demos.len(), 8);
 
-        let mut frames: Vec<(AudioLinkDemo, Vec<u8>)> = Vec::with_capacity(7);
+        let mut frames: Vec<(AudioLinkDemo, Vec<u8>)> = Vec::with_capacity(8);
 
-        for demo in gpu_demos {
+        for (idx, demo) in gpu_demos.into_iter().enumerate() {
             renderer.begin_draw(Color::rgb(0, 0, 0));
             let bmp = gpu
                 .render(renderer.d2d_dc(), width, height, demo, &bus, 136.0 / 60.0)
                 .expect("AudioLinkGpu::render must return a valid D2D bitmap")
                 .clone();
+            assert_eq!(
+                gpu.ps_slots.iter().filter(|s| s.is_some()).count(),
+                idx + 1,
+                "Rendering {demo:?} must lazily compile only its own PS slot"
+            );
             renderer.draw_d2d_bitmap(
                 &bmp,
                 RectF::new(0.0, 0.0, width as f32, height as f32),
@@ -3430,6 +4146,7 @@ mod tests {
             if let Some(ref dir) = dump_dir {
                 let _ = std::fs::create_dir_all(dir);
                 let fname = match demo {
+                    AudioLinkDemo::CurvedStage => "audiolink_curved_stage.png",
                     AudioLinkDemo::PulseTunnel => "audiolink_pulse_tunnel.png",
                     AudioLinkDemo::ChronoTerrain => "audiolink_chrono_terrain.png",
                     AudioLinkDemo::ColorChordMatrix => "audiolink_colorchord_matrix.png",
@@ -3439,6 +4156,7 @@ mod tests {
                     AudioLinkDemo::AmbientLights => "audiolink_ambient_lights.png",
                     AudioLinkDemo::StageLights
                     | AudioLinkDemo::ClockworkOrbit
+                    | AudioLinkDemo::ReactorCore
                     | AudioLinkDemo::SilkBackdrop
                     | AudioLinkDemo::WmpAlchemy => unreachable!(),
                 };
@@ -3489,7 +4207,7 @@ mod tests {
             frames.push((demo, bgra));
         }
 
-        // Verify all 7 GPU demos render visually distinct frames from each other
+        // Verify all 8 GPU demos render visually distinct frames from each other
         let total_px = (width * height) as usize;
         for i in 0..frames.len() {
             for j in (i + 1)..frames.len() {
@@ -3530,7 +4248,8 @@ mod tests {
 
         // Verify live GPU _AudioTexture responsiveness (active bus vs silent bus produces visible diff)
         let silent_bus = AudioLinkBus::new();
-        for &(demo_idx, min_changed_div) in &[(0usize, 8usize), (3usize, 35usize), (6usize, 8usize)]
+        for &(demo_idx, min_changed_div) in
+            &[(0usize, 8usize), (1usize, 8usize), (4usize, 35usize), (7usize, 8usize)]
         {
             let demo = frames[demo_idx].0;
             renderer.begin_draw(Color::rgb(0, 0, 0));
@@ -3592,6 +4311,226 @@ mod tests {
         );
         renderer.end_draw_and_present(false);
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+        drop(gpu);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn curved_stage_renders_all_four_backgrounds_and_measures_lazy_cache_timings() {
+        let width: u32 = 1280;
+        let height: u32 = 720;
+        let dump_dir = std::env::var("AM_LIGHT_CURVED_STAGE_PREVIEW_DIR")
+            .ok()
+            .or_else(|| std::env::var("AM_LIGHT_AUDIOLINK_PREVIEW_DIR").ok());
+        let hwnd = create_hidden_test_window(width as i32, height as i32);
+        let mut renderer =
+            D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new 1280x720 host");
+        let d3d = renderer.d3d_device().expect("D3D11 device must be available");
+
+        // Build realistic rhythmic AudioLink bus state (136 frames @ 60 Hz, 128 BPM)
+        let accent = Color::rgb(250, 45, 72);
+        let mut bus = AudioLinkBus::new();
+        for frame_idx in 0..136 {
+            let (spec_l, spec_r, wave_l, wave_r, beat_pulse, beat_phase) =
+                synth_music_frame(frame_idx);
+            bus.step(
+                1.0 / 60.0,
+                true,
+                &spec_l,
+                &spec_r,
+                &wave_l,
+                &wave_r,
+                beat_pulse,
+                beat_phase,
+                128.0,
+                accent,
+            );
+        }
+
+        // 1. Measure initial AudioLinkGpu::new() (lazy: 0 PS compiled) + first CurvedStage render
+        let t_new_cold = Instant::now();
+        let mut gpu = AudioLinkGpu::new(&d3d, renderer.d2d_dc())
+            .expect("AudioLinkGpu::new must succeed");
+        let new_cold_ms = t_new_cold.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(gpu.ps_slots.iter().filter(|s| s.is_some()).count(), 0);
+
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let t_render_cold = Instant::now();
+        let bmp0 = gpu
+            .render_with_stage_bg(
+                renderer.d2d_dc(),
+                width,
+                height,
+                AudioLinkDemo::CurvedStage,
+                &bus,
+                136.0 / 60.0,
+                CurvedStageBg::ColorChordWave,
+            )
+            .expect("cold CurvedStage render must succeed")
+            .clone();
+        let render_cold_ms = t_render_cold.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(gpu.ps_slots.iter().filter(|s| s.is_some()).count(), 1);
+        renderer.draw_d2d_bitmap(
+            &bmp0,
+            RectF::new(0.0, 0.0, width as f32, height as f32),
+            0.0,
+            1.0,
+        );
+        renderer.end_draw_and_present(false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+        // 2. Measure warm cached AudioLinkGpu::new() + cached first CurvedStage render across 5 runs
+        const WARM_RUNS: usize = 5;
+        let mut warm_new_ms = [0.0f64; WARM_RUNS];
+        let mut warm_first_render_ms = [0.0f64; WARM_RUNS];
+        for run in 0..WARM_RUNS {
+            let tn = Instant::now();
+            let mut gpu_warm = AudioLinkGpu::new(&d3d, renderer.d2d_dc())
+                .expect("warm cached AudioLinkGpu::new must succeed");
+            warm_new_ms[run] = tn.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(gpu_warm.ps_slots.iter().filter(|s| s.is_some()).count(), 0);
+
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let tr = Instant::now();
+            let bmp_w = gpu_warm
+                .render_with_stage_bg(
+                    renderer.d2d_dc(),
+                    width,
+                    height,
+                    AudioLinkDemo::CurvedStage,
+                    &bus,
+                    136.0 / 60.0,
+                    CurvedStageBg::ColorChordWave,
+                )
+                .expect("warm cached CurvedStage render must succeed")
+                .clone();
+            warm_first_render_ms[run] = tr.elapsed().as_secs_f64() * 1000.0;
+            renderer.draw_d2d_bitmap(
+                &bmp_w,
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                0.0,
+                1.0,
+            );
+            renderer.end_draw_and_present(false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        }
+        warm_new_ms.sort_by(|a, b| a.total_cmp(b));
+        warm_first_render_ms.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "[viz_audiolink_gpu] lazy+cache timings: initial_new={new_cold_ms:.3} ms, first_curved_stage_render={render_cold_ms:.3} ms | warm 5-run median (min..max): new={:.3} ms ({:.3}..{:.3} ms), cached_first_render={:.3} ms ({:.3}..{:.3} ms)",
+            warm_new_ms[WARM_RUNS / 2],
+            warm_new_ms[0],
+            warm_new_ms[WARM_RUNS - 1],
+            warm_first_render_ms[WARM_RUNS / 2],
+            warm_first_render_ms[0],
+            warm_first_render_ms[WARM_RUNS - 1],
+        );
+
+        // 3. Render all 4 CurvedStageBg modes at 1280x720, dump PNGs if requested, and assert distinctiveness
+        let bg_files: [(CurvedStageBg, &str); 4] = [
+            (CurvedStageBg::ColorChordWave, "curved_stage_bg0_wave.png"),
+            (CurvedStageBg::SpectrumGrid, "curved_stage_bg1_spectrum.png"),
+            (CurvedStageBg::PulseMatrix, "curved_stage_bg2_matrix.png"),
+            (CurvedStageBg::ContourNebula, "curved_stage_bg3_contour.png"),
+        ];
+
+        let mut bg_frames: Vec<(CurvedStageBg, Vec<u8>)> = Vec::with_capacity(4);
+        for (bg, fname) in bg_files {
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let bmp = gpu
+                .render_with_stage_bg(
+                    renderer.d2d_dc(),
+                    width,
+                    height,
+                    AudioLinkDemo::CurvedStage,
+                    &bus,
+                    136.0 / 60.0,
+                    bg,
+                )
+                .expect("CurvedStage render_with_stage_bg must succeed")
+                .clone();
+            renderer.draw_d2d_bitmap(
+                &bmp,
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                0.0,
+                1.0,
+            );
+            renderer.end_draw_and_present(false);
+            assert_eq!(
+                renderer.total_d2d_end_draw_errors(),
+                0,
+                "D2D EndDraw must have zero errors for CurvedStage {bg:?}"
+            );
+
+            if let Some(ref dir) = dump_dir {
+                let _ = std::fs::create_dir_all(dir);
+                renderer
+                    .save_backbuffer_to_png(&std::path::Path::new(dir).join(fname))
+                    .expect("save CurvedStage PNG must succeed");
+            }
+
+            let (rw, rh, bgra) = renderer
+                .readback_backbuffer_bgra()
+                .expect("readback CurvedStage backbuffer must succeed");
+            assert_eq!((rw, rh), (width, height));
+
+            let mut sum_luma = 0.0f64;
+            let mut min_luma = 255u8;
+            let mut max_luma = 0u8;
+            let mut bright_px = 0usize;
+            for px in bgra.chunks_exact(4) {
+                let b = px[0] as u32;
+                let g = px[1] as u32;
+                let r = px[2] as u32;
+                let luma = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+                sum_luma += luma as f64;
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                if luma >= 40 {
+                    bright_px += 1;
+                }
+            }
+            let total_px = (width * height) as usize;
+            let mean_luma = sum_luma / (total_px as f64);
+            assert!(
+                mean_luma > 12.0 && bright_px > total_px / 15,
+                "CurvedStage {bg:?} rendered too dark (mean_luma={mean_luma:.1}, bright_px={bright_px}/{total_px})"
+            );
+            assert!(
+                max_luma.saturating_sub(min_luma) >= 120,
+                "CurvedStage {bg:?} lacked dynamic range (min={min_luma}, max={max_luma})"
+            );
+
+            bg_frames.push((bg, bgra));
+        }
+
+        // Verify every pair of the 4 CurvedStageBg visual programs renders clearly distinct pixels
+        let total_px = (width * height) as usize;
+        for i in 0..bg_frames.len() {
+            for j in (i + 1)..bg_frames.len() {
+                let (ba, ref fa) = bg_frames[i];
+                let (bb, ref fb) = bg_frames[j];
+                let diff_px = fa
+                    .chunks_exact(4)
+                    .zip(fb.chunks_exact(4))
+                    .filter(|(a, b)| {
+                        (a[0] as i32 - b[0] as i32).abs()
+                            + (a[1] as i32 - b[1] as i32).abs()
+                            + (a[2] as i32 - b[2] as i32).abs()
+                            > 18
+                    })
+                    .count();
+                assert!(
+                    diff_px > total_px / 12,
+                    "CurvedStage {ba:?} and {bb:?} must be visually distinct across the curved LED wall & reflection (diff={diff_px}/{total_px})"
+                );
+            }
+        }
 
         drop(gpu);
         drop(renderer);

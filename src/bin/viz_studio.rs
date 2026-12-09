@@ -19,7 +19,7 @@ mod studio {
         D2DRenderer, GlassBtnVariant, SfIcon, TextAlign, BACKDROP_DIRTY_ALL,
     };
     use am_light_lib::theme::{RectF, Theme};
-    use am_light_lib::viz_audiolink_gpu::AudioLinkDemo;
+    use am_light_lib::viz_audiolink_gpu::{AudioLinkDemo, CurvedStageBg};
     use am_light_lib::viz_support::{AudioPrefs, VizTrackMeta};
     use am_light_lib::visualizers::{VisualizerState, VizHitAction, VizStyle};
 
@@ -51,7 +51,7 @@ mod studio {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-        VK_ESCAPE, VK_LEFT, VK_NUMPAD1, VK_NUMPAD7, VK_OEM_4, VK_OEM_6, VK_RIGHT, VK_SPACE,
+        VK_ESCAPE, VK_LEFT, VK_NUMPAD1, VK_NUMPAD4, VK_OEM_4, VK_OEM_6, VK_RIGHT, VK_SPACE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -1322,14 +1322,13 @@ mod studio {
                     Some(VizHitAction::ToggleSoundstageColorMode)
                 }
                 VizStyle::AudioLink => match self.viz.audiolink_demo() {
+                    AudioLinkDemo::CurvedStage => Some(VizHitAction::CycleCurvedStageBg),
+                    AudioLinkDemo::ReactorCore => Some(VizHitAction::ToggleReactorSubStyle),
                     AudioLinkDemo::SilkBackdrop => Some(VizHitAction::CycleCloudyBackdropPreset),
                     AudioLinkDemo::WmpAlchemy => Some(VizHitAction::CycleWmpAlchemyPreset),
                     _ => Some(VizHitAction::CycleAudioLinkDemo),
                 },
-                VizStyle::ChernobylRods => Some(VizHitAction::ToggleReactorSubStyle),
                 VizStyle::OsuCircle => Some(VizHitAction::ToggleKiaiDetectorMode),
-                VizStyle::WmpBarsWaves => Some(VizHitAction::CycleWmpBarsPreset),
-                _ => None,
             };
             if let Some(a) = act {
                 self.viz.apply_local_action(&a);
@@ -1441,14 +1440,14 @@ mod studio {
         }
 
         fn handle_keydown(&mut self, hwnd: HWND, vk: u16, renderer: &mut D2DRenderer) -> bool {
-            if (0x31..=0x37).contains(&vk) {
+            if (0x31..=0x34).contains(&vk) {
                 let idx = (vk - 0x31) as usize;
                 if let Some(&st) = VizStyle::ALL.get(idx) {
                     self.viz.style = st;
                 }
                 return true;
             }
-            if vk >= VK_NUMPAD1.0 && vk <= VK_NUMPAD7.0 {
+            if vk >= VK_NUMPAD1.0 && vk <= VK_NUMPAD4.0 {
                 let idx = (vk - VK_NUMPAD1.0) as usize;
                 if let Some(&st) = VizStyle::ALL.get(idx) {
                     self.viz.style = st;
@@ -1476,6 +1475,12 @@ mod studio {
                 }
                 v if v == VK_SPACE.0 => {
                     self.cycle_active_sub_preset();
+                    true
+                }
+                0x54 if self.viz.style == VizStyle::OsuCircle => {
+                    // 'T': toggle OsuCircle background triangle AudioLink reactivity
+                    self.viz
+                        .apply_local_action(&VizHitAction::ToggleOsuTriAudioLink);
                     true
                 }
                 0x53 => {
@@ -2361,7 +2366,7 @@ mod studio {
         app.fps_ema = 60.0;
         app.force_hud_alpha = Some(1.0);
 
-        // 01. AudioInspector Hi-Res 96 kHz 100% vol (white centroid line under blue dots, exact rad, zero endpoint dots, 7-style bar)
+        // 01. AudioInspector 4-tab top bar (1280x800, Hi-Res 96 kHz 100% vol)
         app.viz.style = VizStyle::AudioInspector;
         app.viz.soundstage_multicolor = false;
         app.source = AudioSourceMode::SynthMusic;
@@ -2378,124 +2383,30 @@ mod studio {
             120,
             dt,
             Some(0.75),
-            &out_dir.join("01_audio_inspector_hires.png"),
+            &out_dir.join("01_audio_inspector_4tabs.png"),
             true,
         )?;
+        let scene01_tabs = app
+            .viz
+            .hit_zones
+            .iter()
+            .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
+            .count();
+        if scene01_tabs != 4 {
+            return Err(format!(
+                "Scene 01 expected 4 style tabs, got {scene01_tabs}"
+            ));
+        }
         println!(
-            "SCENE_01_HIRES: tier={} cutoff={:.1}kHz adaptive_max={:.0}kHz agc={:.2}x centroid_pan={:.2}",
+            "SCENE_01_INSPECTOR_4TABS: tabs={} tier={} cutoff={:.1}kHz adaptive_max={:.0}kHz agc={:.2}x",
+            scene01_tabs,
             app.snap.tier_code,
             app.snap.cutoff_hz / 1000.0,
             app.viz.adaptive_display_max_hz() / 1000.0,
-            app.snap.agc_gain,
-            app.viz.soundstage_centroid_pan()
+            app.snap.agc_gain
         );
 
-        // 02. OsuCircle Immersive — 5.0s sparse calm Verse (-24 dBFS) in default Neural mode ("副歌 · 神经模型")
-        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
-        app.viz.style = VizStyle::OsuCircle;
-        app.force_hud_alpha = Some(1.0);
-        app.source = AudioSourceMode::SynthChorus;
-        app.sim_sr = SimSampleRate::Hz48000;
-        app.sim_volume = SimVolume::Pct100;
-        app.custom_expected_specs = None;
-        app.synth.reset();
-        app.synth.chorus_override = ChorusPhaseOverride::ForceVerse;
-        app.synth_reset_pending = true;
-        let mut osu_prev_audible = false;
-        let mut osu_prev_phase = 0.0f32;
-        let mut osu_wraps = 0u32;
-        for _ in 0..300 {
-            app.step_audio_and_viz(dt, Some(1.0));
-            let ph = app.snap.beat_phase.rem_euclid(1.0);
-            if app.snap.active_signal && osu_prev_audible && osu_prev_phase > 0.75 && ph < 0.25 {
-                osu_wraps = osu_wraps.wrapping_add(1);
-            }
-            osu_prev_audible = app.snap.active_signal;
-            osu_prev_phase = ph;
-        }
-        app.render_frame(&mut renderer, dt, 0.0, false, 0);
-        renderer.save_backbuffer_to_png(&out_dir.join("02_osu_lazer_verse.png"))?;
-        println!(
-            "SCENE_02_OSU_VERSE: mode={:?} chorus_active={} intensity={:.3} kiai_blend={:.3} disc_r_norm={:.3} rms={:.1}dB",
-            audio_viz::get_kiai_detector_mode(),
-            app.snap.chorus_active,
-            app.snap.chorus_intensity,
-            app.viz.osu_kiai_blend(),
-            app.viz.osu_disc_radius_norm(),
-            app.snap.rms_db
-        );
-
-        // 03. OsuCircle Immersive — continue into dense rhythmic Chorus (-16 dBFS) with both detectors
-        // warming in parallel, then switch live via ToggleKiaiDetectorMode to Heuristic ("副歌 · 启发式")
-        // with zero re-feed so the warm Heuristic engine triggers authentic Kiai immediately.
-        app.synth.chorus_override = ChorusPhaseOverride::ForceChorus;
-        for _ in 0..270 {
-            app.step_audio_and_viz(dt, Some(1.0));
-            let ph = app.snap.beat_phase.rem_euclid(1.0);
-            if app.snap.active_signal && osu_prev_audible && osu_prev_phase > 0.75 && ph < 0.25 {
-                osu_wraps = osu_wraps.wrapping_add(1);
-            }
-            osu_prev_audible = app.snap.active_signal;
-            osu_prev_phase = ph;
-        }
-        app.apply_viz_action(VizHitAction::ToggleKiaiDetectorMode, &mut renderer);
-        let instant_heur = audio_viz::sample_live_visualizer(dt);
-        if !instant_heur.chorus_active {
-            return Err(format!(
-                "Scene 03 zero-refeed Heuristic switch expected chorus_active=true, got intensity={:.3}",
-                instant_heur.chorus_intensity
-            ));
-        }
-        // Let visual kiai_blend ramp cleanly (tau = 0.22s -> ~99% after 60 frames) on real Heuristic output.
-        for _ in 0..60 {
-            app.step_audio_and_viz(dt, Some(1.0));
-            let ph = app.snap.beat_phase.rem_euclid(1.0);
-            if app.snap.active_signal && osu_prev_audible && osu_prev_phase > 0.75 && ph < 0.25 {
-                osu_wraps = osu_wraps.wrapping_add(1);
-            }
-            osu_prev_audible = app.snap.active_signal;
-            osu_prev_phase = ph;
-        }
-        let mut hit_chorus_impact_wrap = false;
-        for _ in 0..90 {
-            app.step_audio_and_viz(dt, Some(1.0));
-            let ph = app.snap.beat_phase.rem_euclid(1.0);
-            let wrapped =
-                app.snap.active_signal && osu_prev_audible && osu_prev_phase > 0.75 && ph < 0.25;
-            if wrapped {
-                osu_wraps = osu_wraps.wrapping_add(1);
-                if osu_wraps % 2 == 0 {
-                    hit_chorus_impact_wrap = true;
-                    break;
-                }
-            }
-            osu_prev_audible = app.snap.active_signal;
-            osu_prev_phase = ph;
-        }
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            4,
-            dt,
-            Some(1.0),
-            &out_dir.join("03_osu_lazer_chorus_kiai.png"),
-            false,
-        )?;
-        println!(
-            "SCENE_03_OSU_CHORUS: mode={:?} instant_active={} instant_intensity={:.3} chorus_active={} intensity={:.3} kiai_blend={:.3} impact_wrap={} bpm={:.1} rms={:.1}dB",
-            audio_viz::get_kiai_detector_mode(),
-            instant_heur.chorus_active,
-            instant_heur.chorus_intensity,
-            app.snap.chorus_active,
-            app.snap.chorus_intensity,
-            app.viz.osu_kiai_blend(),
-            hit_chorus_impact_wrap,
-            app.snap.estimated_bpm,
-            app.snap.rms_db
-        );
-        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
-
-        // Switch to rhythmic pulsed 48 kHz SynthMusic @ 100% volume for AudioLink Wave 4 scenes
+        // Switch to rhythmic pulsed 48 kHz SynthMusic @ 100% volume for AudioLink CurvedStage & ReactorCore
         app.viz.style = VizStyle::AudioLink;
         app.force_hud_alpha = Some(1.0);
         app.source = AudioSourceMode::SynthMusic;
@@ -2506,65 +2417,238 @@ mod studio {
         app.synth.pan = PanOverride::Stereo;
         app.synth_reset_pending = true;
 
-        // 04. AudioLink — MinimalLines ("纯线波纹"): 30px rigid straight conduits + traveling luminous segments + 11-mode bar
-        app.viz.set_audiolink_demo(AudioLinkDemo::MinimalLines);
+        // 02. AudioLink CurvedStage Mode 0 (ColorChordWave) + visible HUD
+        app.viz.set_audiolink_demo(AudioLinkDemo::CurvedStage);
+        app.viz.set_curved_stage_bg(CurvedStageBg::ColorChordWave);
+        for _ in 0..132 {
+            app.step_audio_and_viz(dt, None);
+        }
+        // Land on an active AudioLink pulse peak for crisp LED wall + spotlight contrast
+        for _ in 0..36 {
+            app.step_audio_and_viz(dt, None);
+            let b = app.viz.audiolink_bus().current_bands();
+            if b[0] >= 0.45 && (b[1] + b[2]) >= 0.65 {
+                break;
+            }
+        }
         step_and_render_capture(
             &mut app,
             &mut renderer,
-            132,
+            1,
             dt,
             None,
-            &out_dir.join("04_audiolink_30px_lines.png"),
-            false,
-        )?;
-        println!("SCENE_04_AUDIOLINK_LINES: demo={}", app.viz.audiolink_demo().label());
-
-        // 05. AudioLink — SilkBackdrop ("丝绸波纹") migrated inside AudioLink + top-right sub-preset pill
-        app.viz.set_audiolink_demo(AudioLinkDemo::SilkBackdrop);
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            48,
-            dt,
-            None,
-            &out_dir.join("05_audiolink_silk_backdrop.png"),
-            false,
-        )?;
-        println!(
-            "SCENE_05_AUDIOLINK_SILK: demo={} sub_preset={}",
-            app.viz.audiolink_demo().label(),
-            app.viz.cloudy_backdrop_preset().label()
-        );
-
-        // 06. AudioLink — WmpAlchemy ("XP 炼金") migrated inside AudioLink + top-right sub-preset pill
-        app.viz.set_audiolink_demo(AudioLinkDemo::WmpAlchemy);
-        step_and_render_capture(
-            &mut app,
-            &mut renderer,
-            72,
-            dt,
-            None,
-            &out_dir.join("06_audiolink_wmp_alchemy.png"),
+            &out_dir.join("02_audiolink_curved_stage_bg0.png"),
             false,
         )?;
         println!(
-            "SCENE_06_AUDIOLINK_ALCHEMY: demo={} sub_preset={}",
+            "SCENE_02_CURVED_STAGE_BG0: demo={} bg={} bands={:?}",
             app.viz.audiolink_demo().label(),
-            app.viz.wmp_alchemy_preset().label()
+            app.viz.curved_stage_bg().label(),
+            app.viz.audiolink_bus().current_bands()
         );
 
-        // 08. AudioLink — ColorChordMatrix + derivative flux HUD + 11-mode bar + dock spacing (1280x800)
-        app.viz.set_audiolink_demo(AudioLinkDemo::ColorChordMatrix);
+        // 03. AudioLink CurvedStage Mode 1 (SpectrumGrid) + visible HUD
+        app.viz.set_curved_stage_bg(CurvedStageBg::SpectrumGrid);
+        for _ in 0..24 {
+            app.step_audio_and_viz(dt, None);
+        }
+        for _ in 0..36 {
+            app.step_audio_and_viz(dt, None);
+            let b = app.viz.audiolink_bus().current_bands();
+            if b[0] >= 0.45 && (b[1] + b[2]) >= 0.60 {
+                break;
+            }
+        }
         step_and_render_capture(
             &mut app,
             &mut renderer,
-            48,
+            1,
             dt,
             None,
-            &out_dir.join("08_audiolink_colorchord_hud.png"),
+            &out_dir.join("03_audiolink_curved_stage_bg1.png"),
             false,
         )?;
-        println!("SCENE_08_AUDIOLINK_COLORCHORD: demo={}", app.viz.audiolink_demo().label());
+        println!(
+            "SCENE_03_CURVED_STAGE_BG1: demo={} bg={} bands={:?}",
+            app.viz.audiolink_demo().label(),
+            app.viz.curved_stage_bg().label(),
+            app.viz.audiolink_bus().current_bands()
+        );
+
+        // 04. AudioLink CurvedStage Mode 2 (PulseMatrix) + visible HUD
+        app.viz.set_curved_stage_bg(CurvedStageBg::PulseMatrix);
+        for _ in 0..24 {
+            app.step_audio_and_viz(dt, None);
+        }
+        for _ in 0..36 {
+            app.step_audio_and_viz(dt, None);
+            let b = app.viz.audiolink_bus().current_bands();
+            if b[0] >= 0.45 && (b[1] + b[2]) >= 0.60 {
+                break;
+            }
+        }
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            1,
+            dt,
+            None,
+            &out_dir.join("04_audiolink_curved_stage_bg2.png"),
+            false,
+        )?;
+        println!(
+            "SCENE_04_CURVED_STAGE_BG2: demo={} bg={} bands={:?}",
+            app.viz.audiolink_demo().label(),
+            app.viz.curved_stage_bg().label(),
+            app.viz.audiolink_bus().current_bands()
+        );
+
+        // 05. AudioLink CurvedStage Mode 3 (ContourNebula) + visible HUD
+        app.viz.set_curved_stage_bg(CurvedStageBg::ContourNebula);
+        for _ in 0..24 {
+            app.step_audio_and_viz(dt, None);
+        }
+        for _ in 0..36 {
+            app.step_audio_and_viz(dt, None);
+            let b = app.viz.audiolink_bus().current_bands();
+            if b[0] >= 0.45 && (b[1] + b[2]) >= 0.60 {
+                break;
+            }
+        }
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            1,
+            dt,
+            None,
+            &out_dir.join("05_audiolink_curved_stage_bg3.png"),
+            false,
+        )?;
+        println!(
+            "SCENE_05_CURVED_STAGE_BG3: demo={} bg={} bands={:?}",
+            app.viz.audiolink_demo().label(),
+            app.viz.curved_stage_bg().label(),
+            app.viz.audiolink_bus().current_bands()
+        );
+
+        // 06. AudioLink ReactorCore + visible HUD
+        app.viz.set_audiolink_demo(AudioLinkDemo::ReactorCore);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer,
+            64,
+            dt,
+            None,
+            &out_dir.join("06_audiolink_reactor_core.png"),
+            false,
+        )?;
+        println!(
+            "SCENE_06_AUDIOLINK_REACTOR: demo={} active_pillars={}",
+            app.viz.audiolink_demo().label(),
+            app.viz.matrix_render_active_count()
+        );
+
+        // 07 & 08. OsuCircle with osu_tri_audiolink = true vs false during active 4-band AudioLink pulses
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
+        app.viz.style = VizStyle::OsuCircle;
+        app.viz.set_osu_tri_audiolink(true);
+        app.force_hud_alpha = Some(1.0);
+        app.source = AudioSourceMode::SynthMusic;
+        app.sim_sr = SimSampleRate::Hz48000;
+        app.sim_volume = SimVolume::Pct100;
+        app.synth.reset();
+        app.synth.pan = PanOverride::Stereo;
+        app.synth_reset_pending = true;
+        for _ in 0..120 {
+            app.step_audio_and_viz(dt, None);
+        }
+        for _ in 0..48 {
+            app.step_audio_and_viz(dt, None);
+            let b = app.viz.audiolink_bus().current_bands();
+            let active_bands = b.iter().filter(|&&v| v >= 0.35).count();
+            if active_bands >= 3 && (b[0] + b[1] + b[2] + b[3]) >= 1.55 {
+                break;
+            }
+        }
+        let tri_on_bands = app.viz.audiolink_bus().current_bands();
+        app.render_frame(&mut renderer, dt, 0.0, false, 0);
+        renderer.save_backbuffer_to_png(&out_dir.join("07_osu_tri_audiolink_on.png"))?;
+        println!(
+            "SCENE_07_OSU_TRI_ON: tri_al={} bands={:?}",
+            app.viz.osu_tri_audiolink(),
+            tri_on_bands
+        );
+
+        app.viz.set_osu_tri_audiolink(false);
+        app.render_frame(&mut renderer, dt, 0.0, false, 0);
+        renderer.save_backbuffer_to_png(&out_dir.join("08_osu_tri_audiolink_off.png"))?;
+        println!(
+            "SCENE_08_OSU_TRI_OFF: tri_al={} bands={:?}",
+            app.viz.osu_tri_audiolink(),
+            app.viz.audiolink_bus().current_bands()
+        );
+
+        // 09. OsuCircle — REAL Verse -> Chorus entry + simultaneous 3-band AudioLink drop surge (~0.35s into burst)
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Heuristic);
+        app.viz.style = VizStyle::OsuCircle;
+        app.viz.set_osu_tri_audiolink(true);
+        app.force_hud_alpha = Some(1.0);
+        app.viz.apply_local_action(&VizHitAction::InspectorReset);
+        app.source = AudioSourceMode::SynthChorus;
+        app.sim_sr = SimSampleRate::Hz48000;
+        app.sim_volume = SimVolume::Pct100;
+        app.synth.reset();
+        app.synth.chorus_override = ChorusPhaseOverride::ForceVerse;
+        app.synth_reset_pending = true;
+        for _ in 0..270 {
+            app.step_audio_and_viz(dt, Some(1.0));
+        }
+        let verse_chorus_active = app.snap.chorus_active;
+        let bursts_before = app.viz.osu_stage_burst_count();
+
+        // Transition into Chorus; wait for REAL Chorus entry + 3-band AudioLink drop surge to trigger burst
+        app.synth.chorus_override = ChorusPhaseOverride::ForceChorus;
+        let mut chorus_entered_frame: Option<usize> = None;
+        let mut burst_fired_frame: Option<usize> = None;
+        let mut peak_bands_in_chorus = [0.0f32; 4];
+        for f in 0..360 {
+            app.step_audio_and_viz(dt, Some(1.0));
+            let b = app.viz.audiolink_bus().current_bands();
+            for k in 0..4 {
+                peak_bands_in_chorus[k] = peak_bands_in_chorus[k].max(b[k]);
+            }
+            if app.snap.chorus_active && chorus_entered_frame.is_none() {
+                chorus_entered_frame = Some(f);
+            }
+            if app.viz.osu_stage_burst_count() > bursts_before {
+                burst_fired_frame = Some(f);
+                break;
+            }
+        }
+        // Advance ~0.35s (21 frames at 60 fps) so corner fountain jets soar prominently across the stage
+        for _ in 0..21 {
+            app.step_audio_and_viz(dt, Some(1.0));
+        }
+        app.render_frame(&mut renderer, dt, 0.0, false, 0);
+        let burst_count = app.viz.osu_stage_burst_count();
+        let active_burst_particles = app.viz.osu_active_stage_burst_particles();
+        println!(
+            "SCENE_09_OSU_BURST: verse_active={} chorus_frame={:?} burst_frame={:?} burst_count={} active_particles={} kiai_blend={:.3} peak_bands={:?}",
+            verse_chorus_active,
+            chorus_entered_frame,
+            burst_fired_frame,
+            burst_count,
+            active_burst_particles,
+            app.viz.osu_kiai_blend(),
+            peak_bands_in_chorus
+        );
+        if burst_count < 1 || active_burst_particles < 40 {
+            return Err(format!(
+                "Scene 09 expected genuine stage burst (burst_count >= 1, active_particles >= 40), got burst_count={burst_count}, active_particles={active_burst_particles}, chorus_frame={chorus_entered_frame:?}, peak_bands={peak_bands_in_chorus:?}"
+            ));
+        }
+        renderer.save_backbuffer_to_png(&out_dir.join("09_osu_chorus_entry_burst.png"))?;
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
 
         let mut d2d_errors = renderer.total_d2d_end_draw_errors();
         drop(renderer);
@@ -2572,22 +2656,29 @@ mod studio {
             let _ = DestroyWindow(hwnd);
         }
 
-        // 07. Narrow 860x640 — 7-style single-row top bar + 11-mode 6+5 two-row AudioLink bar (zero clipping!)
+        // 10. Narrow 860x640 — 4-tab single-row top bar + 13-mode 7+6 AudioLink bar + CurvedStage top-right pill
         let narrow_w = 860u32;
         let narrow_h = 640u32;
         let hwnd_narrow = create_offscreen_hwnd(narrow_w as i32, narrow_h as i32)?;
         let mut renderer_narrow = D2DRenderer::new(hwnd_narrow, narrow_w, narrow_h, 1.0)
             .map_err(|e| format!("narrow offscreen D2DRenderer::new failed: {e}"))?;
         app.viz.style = VizStyle::AudioLink;
-        app.viz.set_audiolink_demo(AudioLinkDemo::MinimalLines);
+        app.viz.set_audiolink_demo(AudioLinkDemo::CurvedStage);
+        app.viz.set_curved_stage_bg(CurvedStageBg::ColorChordWave);
+        app.source = AudioSourceMode::SynthMusic;
+        app.sim_sr = SimSampleRate::Hz48000;
+        app.sim_volume = SimVolume::Pct100;
+        app.synth.reset();
+        app.synth.pan = PanOverride::Stereo;
+        app.synth_reset_pending = true;
         app.force_hud_alpha = Some(1.0);
         step_and_render_capture(
             &mut app,
             &mut renderer_narrow,
-            32,
+            48,
             dt,
             None,
-            &out_dir.join("07_audiolink_narrow_11modes.png"),
+            &out_dir.join("10_narrow_13modes_860x640.png"),
             false,
         )?;
         let narrow_style_pills = app
@@ -2602,10 +2693,61 @@ mod studio {
             .iter()
             .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
             .count();
+        if narrow_style_pills != 4 || narrow_demo_pills != 13 {
+            return Err(format!(
+                "Scene 10 narrow AudioLink expected 4 style pills and 13 demo pills, got {narrow_style_pills} and {narrow_demo_pills}"
+            ));
+        }
         println!(
-            "SCENE_07_NARROW_860X640: style_pills={} demo_pills={}",
+            "SCENE_10_NARROW_13MODES: style_pills={} demo_pills={}",
             narrow_style_pills, narrow_demo_pills
         );
+
+        // 11. Narrow 860x640 — OsuCircle with 4-tab top bar + all top-right Osu HUD pills (clean state)
+        audio_viz::set_kiai_detector_mode(audio_viz::KiaiDetectorMode::Neural);
+        app.viz.style = VizStyle::OsuCircle;
+        app.viz.set_osu_tri_audiolink(true);
+        app.viz.apply_local_action(&VizHitAction::InspectorReset);
+        app.synth_reset_pending = true;
+        app.force_hud_alpha = Some(1.0);
+        step_and_render_capture(
+            &mut app,
+            &mut renderer_narrow,
+            48,
+            dt,
+            None,
+            &out_dir.join("11_osu_narrow_860x640.png"),
+            false,
+        )?;
+        let osu_narrow_style_pills = app
+            .viz
+            .hit_zones
+            .iter()
+            .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
+            .count();
+        let osu_hud_pills = app
+            .viz
+            .hit_zones
+            .iter()
+            .filter(|hz| {
+                matches!(
+                    hz.action,
+                    VizHitAction::ToggleKiaiDetectorMode
+                        | VizHitAction::ToggleKiaiSensitivity
+                        | VizHitAction::ToggleOsuTriAudioLink
+                )
+            })
+            .count();
+        if osu_narrow_style_pills != 4 || osu_hud_pills != 3 {
+            return Err(format!(
+                "Scene 11 narrow OsuCircle expected 4 style pills and 3 Osu HUD pills, got {osu_narrow_style_pills} and {osu_hud_pills}"
+            ));
+        }
+        println!(
+            "SCENE_11_OSU_NARROW: style_pills={} osu_hud_pills={}",
+            osu_narrow_style_pills, osu_hud_pills
+        );
+
         d2d_errors += renderer_narrow.total_d2d_end_draw_errors();
         drop(renderer_narrow);
         unsafe {
@@ -2620,7 +2762,7 @@ mod studio {
         if d2d_errors != 0 {
             return Err(format!("non-zero D2D EndDraw errors: {d2d_errors}"));
         }
-        println!("CAPTURE_ALL_OK count=8 d2d_errors={d2d_errors}");
+        println!("CAPTURE_ALL_OK count=11 d2d_errors={d2d_errors}");
         Ok(())
     }
 

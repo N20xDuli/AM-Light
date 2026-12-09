@@ -507,7 +507,8 @@ fn test_chernobyl_reactor_rods_moderate_vocal_dynamics_and_silence() {
     use am_light_lib::visualizers::VisualizerState;
 
     let mut viz = VisualizerState::default();
-    viz.style = VizStyle::ChernobylRods;
+    viz.style = VizStyle::AudioLink;
+    viz.set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
 
     // 1. Silence: rods must stay calmly at 0.0 px
     let silent_snap = LiveVisualizerSnapshot::default();
@@ -702,7 +703,8 @@ fn live_verify_amp_agent_callbacks_forensic_and_rods() {
     );
 
     let mut viz = VisualizerState::default();
-    viz.style = VizStyle::ChernobylRods;
+    viz.style = VizStyle::AudioLink;
+    viz.set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
     let mut max_rod_seen = 0.0f32;
     let mut mean_rod_seen = 0.0f32;
 

@@ -65,6 +65,8 @@ pub mod d2d_renderer;
 #[cfg(target_os = "windows")]
 pub mod liquid_glass_gpu;
 #[cfg(target_os = "windows")]
+pub mod viz_shader_cache;
+#[cfg(target_os = "windows")]
 pub mod viz_shaders_gpu;
 #[cfg(target_os = "windows")]
 pub mod viz_audiolink_gpu;

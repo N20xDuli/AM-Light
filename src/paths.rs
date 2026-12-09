@@ -231,6 +231,18 @@ pub fn motion_art_cache_dir() -> Option<PathBuf> {
     fallback_local_appdata_base().map(|b| b.join("AM-Light").join("cache").join("motion_art"))
 }
 
+pub fn shader_cache_dir() -> Option<PathBuf> {
+    if let Some(ov) = active_test_override() {
+        return Some(ov.join("local").join("AM-Light").join("shader_cache"));
+    }
+    if is_test_sandbox() {
+        return None;
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|b| PathBuf::from(b).join("AM-Light").join("shader_cache"))
+}
+
 pub fn dev_token_disk_path() -> Option<PathBuf> {
     let dir = roaming_root_strict()?;
     let _ = std::fs::create_dir_all(&dir);
@@ -328,6 +340,7 @@ mod tests {
         assert!(logs_dir().unwrap().starts_with(&root));
         assert!(art_cache_dir().unwrap().starts_with(&root));
         assert!(motion_art_cache_dir().unwrap().starts_with(&root));
+        assert!(shader_cache_dir().unwrap().starts_with(&root));
         assert!(custom_fonts_dir().starts_with(&root));
         assert!(stream_cache_dir().starts_with(&root));
         assert!(updates_dir().unwrap().starts_with(&root));

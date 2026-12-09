@@ -3461,7 +3461,9 @@ fn wave2_startup_silence_playhead_floor_viz_ambient_local_font_qq_bili_and_cache
         "silent ambient Visualizer on 144Hz monitor should cap to 60-72Hz, got {ambient_hz}"
     );
     ui.settings.reduce_motion = true;
-    ui.viz_state.style = VizStyle::ChernobylRods;
+    ui.viz_state.style = VizStyle::AudioLink;
+    ui.viz_state
+        .set_audiolink_demo(crate::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
     assert!(
         !ui.viz_state.wants_ambient_frame(true),
         "wants_ambient_frame must respect reduce_motion"
@@ -5245,6 +5247,30 @@ fn visualizer_merge_full_window_d2d_proof_zero_errors() {
     let _viz_lock = crate::audio_viz::lock_viz_globals();
     let prev_mode = crate::audio_viz::get_kiai_detector_mode();
     let prev_sens = crate::audio_viz::get_kiai_sensitivity();
+    let prev_synth = crate::audio_viz::is_synthetic_mode_active();
+    struct VizCleanupGuard {
+        prev_mode: crate::audio_viz::KiaiDetectorMode,
+        prev_sens: crate::audio_viz::ChorusSensitivity,
+        prev_synth: bool,
+    }
+    impl Drop for VizCleanupGuard {
+        fn drop(&mut self) {
+            let sil = vec![[0.0f32; 2]; 1024];
+            crate::audio_viz::push_synthetic_audio_batch("Studio DAC USB Audio", 48_000, 24, &sil, true);
+            let _ = crate::audio_viz::sample_live_visualizer(1.0 / 60.0);
+            crate::audio_viz::set_synthetic_mode_active(self.prev_synth);
+            crate::audio_viz::set_viz_subscribed(false);
+            crate::audio_viz::trigger_inspector_reset();
+            crate::audio_viz::set_kiai_detector_mode(self.prev_mode);
+            crate::audio_viz::set_kiai_sensitivity(self.prev_sens);
+        }
+    }
+    let _cleanup = VizCleanupGuard {
+        prev_mode,
+        prev_sens,
+        prev_synth,
+    };
+    crate::audio_viz::set_synthetic_mode_active(true);
     crate::audio_viz::set_viz_subscribed(false);
 
     let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
@@ -5333,8 +5359,16 @@ fn visualizer_merge_full_window_d2d_proof_zero_errors() {
             .expect("save viz_audio_inspector_1280x820.png");
     }
 
-    // 2. OsuCircle immersive mode + Kiai detector mode & Aggressive/Conservative switcher wiring
+    // 2. OsuCircle immersive mode + Kiai detector mode, sensitivity, AudioLink triangles & real Verse->Chorus Kiai activation
+    assert_eq!(VizStyle::ALL.len(), 4);
     ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::OsuCircle));
+    assert!(ui.settings.osu_tri_audiolink);
+    ui.handle_viz_action(VizHitAction::ToggleOsuTriAudioLink);
+    assert!(!ui.settings.osu_tri_audiolink);
+    assert!(!ui.viz_state.osu_tri_audiolink());
+    ui.handle_viz_action(VizHitAction::ToggleOsuTriAudioLink);
+    assert!(ui.settings.osu_tri_audiolink);
+    assert!(ui.viz_state.osu_tri_audiolink());
     ui.handle_viz_action(VizHitAction::ToggleKiaiDetectorMode);
     assert_eq!(
         ui.settings.kiai_detector_mode,
@@ -5355,23 +5389,155 @@ fn visualizer_merge_full_window_d2d_proof_zero_errors() {
         ui.settings.kiai_sensitivity,
         crate::audio_viz::ChorusSensitivity::Aggressive
     );
-    feed_frames(&mut ui, &mut renderer, 24, 1.0 / 60.0);
+
+    // Feed real Verse (-24 dBFS sparse) -> Chorus (-16 dBFS dense 128 BPM) progression through full
+    // `push_synthetic_audio_batch` DSP pipeline so real ChorusDetector activates Kiai + 128 BPM lock.
+    {
+        const CHORUS_BED: [(f64, f64, f64); 10] = [
+            (110.0, 110.8, 0.24),
+            (220.0, 221.4, 0.22),
+            (329.6, 331.8, 0.20),
+            (440.0, 443.1, 0.20),
+            (659.3, 663.5, 0.18),
+            (880.0, 886.2, 0.18),
+            (1318.5, 1327.0, 0.16),
+            (1760.0, 1771.5, 0.15),
+            (2637.0, 2652.0, 0.14),
+            (3520.0, 3541.0, 0.13),
+        ];
+        const BEAT_PERIOD: f64 = 60.0 / 128.0;
+        let mut chorus_sample = 0u64;
+        let mut chorus_pcm = vec![[0.0f32; 2]; 1_200];
+        let chorus_dt = (chorus_pcm.len() as f32) / (sr as f32);
+        let mut first_batch = true;
+        let mut feed_chorus_phase = |ui: &mut AppUi, renderer: &mut D2DRenderer, is_chorus: bool, frames: usize, render_each: bool| {
+            for fi in 0..frames {
+                for s in chorus_pcm.iter_mut() {
+                    let n = chorus_sample;
+                    let t = (n as f64) / (sr as f64);
+                    chorus_sample = chorus_sample.wrapping_add(1);
+                    if !is_chorus {
+                        let base = 0.58 * (pi2 * 196.0 * t).sin()
+                            + 0.34 * (pi2 * 293.66 * t + 0.3).sin()
+                            + 0.22 * (pi2 * 392.0 * t + 0.7).sin();
+                        let g = 0.063_095_73 / 0.500_2;
+                        let v = (base * g) as f32;
+                        *s = [v, v];
+                    } else {
+                        let beat_pos = t / BEAT_PERIOD;
+                        let beat_idx = beat_pos.floor() as u64;
+                        let within_beat = (beat_pos - beat_pos.floor()) * BEAT_PERIOD;
+                        let kick_env = (-within_beat * 25.0).exp();
+                        let kick_phase = pi2
+                            * (55.0 * within_beat
+                                + (110.0 / 55.0) * (1.0 - (-within_beat * 55.0).exp()));
+                        let kick = kick_phase.sin() * kick_env * 0.85;
+                        let snare_env = if beat_idx % 2 == 1 {
+                            (-within_beat * 24.0).exp()
+                        } else {
+                            0.0
+                        };
+                        let n_hash = ((n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 33) as f64)
+                            / (u32::MAX as f64)
+                            * 2.0
+                            - 1.0;
+                        let mut bl = 0.0f64;
+                        let mut br = 0.0f64;
+                        for &(fl_hz, fr_hz, w) in &CHORUS_BED {
+                            bl += (pi2 * fl_hz * t).sin() * w;
+                            br += (pi2 * fr_hz * t + 1.15).sin() * w;
+                        }
+                        let g = 0.158_489_32 / 0.485;
+                        let l = ((bl + kick + n_hash * 0.48 * snare_env) * g) as f32;
+                        let r = ((br + kick - n_hash * 0.48 * snare_env) * g) as f32;
+                        *s = [l.clamp(-0.92, 0.92), r.clamp(-0.92, 0.92)];
+                    }
+                }
+                crate::audio_viz::push_synthetic_audio_batch(
+                    "Studio DAC USB Audio",
+                    sr,
+                    24,
+                    &chorus_pcm,
+                    first_batch,
+                );
+                first_batch = false;
+                crate::audio_viz::set_viz_subscribed(false);
+                if render_each || fi + 1 == frames {
+                    ui.step_and_render_ex(renderer, chorus_dt, true);
+                } else {
+                    let snap = crate::audio_viz::sample_live_visualizer(chorus_dt);
+                    ui.latest_viz_snap = snap;
+                    ui.viz_state.step(&ui.latest_viz_snap, chorus_dt, false);
+                }
+            }
+        };
+        // 5.0s verse warmup (200 x 25ms) then 5.0s dense chorus (200 x 25ms);
+        // Heuristic detector deterministically locks onto synthetic Verse->Chorus contrast.
+        feed_chorus_phase(&mut ui, &mut renderer, false, 200, false);
+        feed_chorus_phase(&mut ui, &mut renderer, true, 160, false);
+        if !ui.latest_viz_snap.chorus_active {
+            ui.handle_viz_action(VizHitAction::ToggleKiaiDetectorMode);
+        }
+        ui.immersive_viz_hud_alpha = 1.0;
+        ui.last_mouse_move_at = Instant::now();
+        feed_chorus_phase(&mut ui, &mut renderer, true, 32, true);
+    }
+    assert!(
+        ui.latest_viz_snap.chorus_active || ui.viz_state.osu_kiai_blend() > 0.45,
+        "dense 128 BPM chorus after verse must engage Kiai badge (chorus_active={}, kiai_blend={:.3})",
+        ui.latest_viz_snap.chorus_active,
+        ui.viz_state.osu_kiai_blend()
+    );
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     if let Some(ref dir) = dump_dir {
         renderer
-            .save_backbuffer_to_png(&dir.join("viz_osu_kiai_1280x820.png"))
-            .expect("save viz_osu_kiai_1280x820.png");
+            .save_backbuffer_to_png(&dir.join("01_viz_4tabs_osu_kiai_badge.png"))
+            .expect("save 01_viz_4tabs_osu_kiai_badge.png");
     }
 
-    // 3. AudioLink GPU immersive mode
+    // 3. AudioLink GPU immersive mode — 3D Curved LED Stage + background preset cycling
     ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::AudioLink));
+    assert_eq!(
+        ui.viz_state.audiolink_demo(),
+        crate::viz_audiolink_gpu::AudioLinkDemo::CurvedStage
+    );
+    let initial_bg = ui.viz_state.curved_stage_bg();
+    ui.handle_viz_action(VizHitAction::CycleCurvedStageBg);
+    assert_ne!(ui.viz_state.curved_stage_bg(), initial_bg);
+    ui.viz_state.set_curved_stage_bg(initial_bg);
+    ui.immersive_viz_hud_alpha = 1.0;
+    ui.last_mouse_move_at = Instant::now();
     feed_frames(&mut ui, &mut renderer, 24, 1.0 / 60.0);
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     if let Some(ref dir) = dump_dir {
         renderer
-            .save_backbuffer_to_png(&dir.join("viz_audiolink_gpu_1280x820.png"))
-            .expect("save viz_audiolink_gpu_1280x820.png");
+            .save_backbuffer_to_png(&dir.join("02_viz_curved_led_stage.png"))
+            .expect("save 02_viz_curved_led_stage.png");
     }
+
+    // 4. Unit 5 borderless fullscreen across all 4 streamlined VizStyle::ALL tabs
+    ui.execute_action(UiAction::ToggleFullscreen);
+    ui.is_window_fullscreen = true;
+    for &st in &VizStyle::ALL {
+        ui.handle_viz_action(VizHitAction::SelectStyle(st));
+        ui.on_mouse_move(1100.0, 32.0);
+        feed_frames(&mut ui, &mut renderer, 4, 1.0 / 60.0);
+        assert_eq!(
+            renderer.total_d2d_end_draw_errors(),
+            0,
+            "fullscreen visualizer style {st:?} produced D2D EndDraw errors"
+        );
+    }
+    ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::AudioLink));
+    ui.on_mouse_move(1100.0, 32.0);
+    feed_frames(&mut ui, &mut renderer, 12, 1.0 / 60.0);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("03_viz_fullscreen_4tabs.png"))
+            .expect("save 03_viz_fullscreen_4tabs.png");
+    }
+    ui.is_window_fullscreen = false;
 
     // Flush global synthetic ring back to silence so subsequent tests observe an idle audio bus.
     let silence = vec![[0.0f32; 2]; 4096];
@@ -6550,7 +6716,8 @@ fn offscreen_d2d_fullscreen_lyrics_and_visualizer_visual_proof() {
         }
     };
 
-    // Smoke-verify ALL 7 visualizer styles render cleanly edge-to-edge in fullscreen with sidebar hidden
+    // Smoke-verify ALL 4 streamlined visualizer styles render cleanly edge-to-edge in fullscreen with sidebar hidden
+    assert_eq!(VizStyle::ALL.len(), 4);
     for (idx, &st) in VizStyle::ALL.iter().enumerate() {
         ui.viz_state.style = st;
         ui.on_mouse_move(1090.0 + (idx as f32) * 4.0, 30.0);

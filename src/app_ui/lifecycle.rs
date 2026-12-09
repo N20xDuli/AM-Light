@@ -30,6 +30,7 @@ impl AppUi {
 
         let mut viz_state = VisualizerState::default();
         viz_state.style = settings.viz_default_style;
+        viz_state.set_osu_tri_audiolink(settings.osu_tri_audiolink);
         crate::audio_viz::set_kiai_detector_mode(settings.kiai_detector_mode);
         crate::audio_viz::set_kiai_sensitivity(settings.kiai_sensitivity);
 
