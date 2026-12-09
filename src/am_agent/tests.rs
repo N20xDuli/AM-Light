@@ -4739,3 +4739,76 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
         other => panic!("expected ExplicitStart wrapping 149 -> 0, got {other:?}"),
     }
 }
+
+#[test]
+fn tlc_finding_4_failed_explicit_skip_preserves_preflight_guards_and_blocks_late_outgoing_t1() {
+    let mut preflight_snap = SharedSnapshot::default();
+    preflight_snap.active = true;
+    preflight_snap.status = "Paused".to_string();
+    preflight_snap.adam_id = Some("2002".to_string());
+    preflight_snap.requested_track_id = Some("2002".to_string());
+    preflight_snap.title = "Track 2".to_string();
+    preflight_snap.artist = "Artist".to_string();
+    preflight_snap.pqi_id = Some(1);
+    preflight_snap.cmd_epoch = 2;
+    preflight_snap.resolved_epoch = 2;
+    preflight_snap.settled_play_epoch = 0;
+    preflight_snap.pending_play_tracks = true;
+    preflight_snap.transition_from_pqi = Some(1);
+    preflight_snap.pending_expectation = Some(PendingPlaybackExpectation::PlayTrack {
+        cmd_epoch: 2,
+        command_id: 5000,
+        expected_adam_id: "2002".to_string(),
+        expected_requested_id: "2002".to_string(),
+        expected_library_item_id: None,
+        expected_title: "Track 2".to_string(),
+        expected_artist: "Artist".to_string(),
+        sent_params_summary: "mode=store, selectedTrackIndex=0".to_string(),
+        sent_at: Instant::now(),
+    });
+    let saved = preflight_snap.clone();
+
+    let mut snap = preflight_snap;
+    snap.cmd_epoch = 3;
+    snap.cmd_in_flight = true;
+    snap.requested_track_id = Some("2003".to_string());
+    snap.title = "Track 3".to_string();
+    snap.transition_from_pqi = snap.transition_from_pqi.or(snap.pqi_id);
+
+    snap.restore_from_prev_backup(saved);
+
+    assert_eq!(snap.cmd_epoch, 2);
+    assert_eq!(snap.resolved_epoch, 2);
+    assert_eq!(snap.settled_play_epoch, 0);
+    assert!(!snap.cmd_in_flight);
+    assert!(snap.pending_play_tracks);
+    assert_eq!(snap.transition_from_pqi, Some(1));
+    assert!(snap.pending_expectation.is_some());
+    assert!(!snap.is_playback_settled_for_queue_next());
+
+    let mut settled_snap = SharedSnapshot::default();
+    settled_snap.active = true;
+    settled_snap.status = "Playing".to_string();
+    settled_snap.title = "Track 1".to_string();
+    settled_snap.pqi_id = Some(1);
+    settled_snap.cmd_epoch = 1;
+    settled_snap.resolved_epoch = 0;
+    settled_snap.settled_play_epoch = 1;
+    settled_snap.pending_play_tracks = false;
+    settled_snap.transition_from_pqi = None;
+    let saved_settled = settled_snap.clone();
+
+    let mut snap2 = settled_snap;
+    snap2.cmd_epoch = 2;
+    snap2.cmd_in_flight = true;
+    snap2.pending_play_tracks = true;
+    snap2.transition_from_pqi = Some(1);
+    snap2.restore_from_prev_backup(saved_settled);
+
+    assert_eq!(snap2.cmd_epoch, 1);
+    assert_eq!(snap2.resolved_epoch, 1);
+    assert_eq!(snap2.settled_play_epoch, 1);
+    assert!(!snap2.pending_play_tracks);
+    assert_eq!(snap2.transition_from_pqi, None);
+    assert!(snap2.is_playback_settled_for_queue_next());
+}

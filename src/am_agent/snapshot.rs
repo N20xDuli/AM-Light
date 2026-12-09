@@ -1025,11 +1025,17 @@ impl SharedSnapshot {
         self.audio_onset_watch_epoch = saved.audio_onset_watch_epoch;
         self.stream_specs = saved.stream_specs;
         self.cmd_epoch = saved.cmd_epoch;
-        self.resolved_epoch = saved.resolved_epoch.max(saved.cmd_epoch);
+        let saved_preflight_in_progress =
+            saved.pending_play_tracks || saved.transition_from_pqi.is_some();
+        self.resolved_epoch = if saved_preflight_in_progress {
+            saved.resolved_epoch
+        } else {
+            saved.resolved_epoch.max(saved.cmd_epoch)
+        };
         self.settled_play_epoch = saved.settled_play_epoch;
         self.cmd_in_flight = false;
-        self.pending_play_tracks = false;
-        self.transition_from_pqi = None;
-        self.pending_expectation = None;
+        self.pending_play_tracks = saved.pending_play_tracks;
+        self.transition_from_pqi = saved.transition_from_pqi;
+        self.pending_expectation = saved.pending_expectation;
     }
 }
