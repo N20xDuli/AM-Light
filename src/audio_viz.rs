@@ -3183,20 +3183,96 @@ impl ChorusDetector {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SharedTempoSnapshot {
-    bpm: f32,
-    beat_phase: f32,
-    beat_seq: u64,
+    neural_bpm: f32,
+    neural_beat_phase: f32,
+    neural_beat_seq: u64,
+    heuristic_bpm: f32,
+    heuristic_beat_phase: f32,
+    heuristic_beat_seq: u64,
 }
 
-static SHARED_TEMPO: Lazy<RwLock<SharedTempoSnapshot>> = Lazy::new(|| {
-    RwLock::new(SharedTempoSnapshot {
-        bpm: 120.0,
-        beat_phase: 0.0,
-        beat_seq: 0,
-    })
-});
+impl Default for SharedTempoSnapshot {
+    fn default() -> Self {
+        Self {
+            neural_bpm: 120.0,
+            neural_beat_phase: 0.0,
+            neural_beat_seq: 0,
+            heuristic_bpm: 120.0,
+            heuristic_beat_phase: 0.0,
+            heuristic_beat_seq: 0,
+        }
+    }
+}
+
+impl SharedTempoSnapshot {
+    #[inline]
+    fn active_for(self, mode: BpmDetectorMode) -> (f32, f32, u64) {
+        match mode {
+            BpmDetectorMode::Neural => {
+                (self.neural_bpm, self.neural_beat_phase, self.neural_beat_seq)
+            }
+            BpmDetectorMode::Heuristic => (
+                self.heuristic_bpm,
+                self.heuristic_beat_phase,
+                self.heuristic_beat_seq,
+            ),
+        }
+    }
+}
+
+static SHARED_TEMPO: Lazy<RwLock<SharedTempoSnapshot>> =
+    Lazy::new(|| RwLock::new(SharedTempoSnapshot::default()));
+
+fn clear_shared_tempo() {
+    let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+    *ts = SharedTempoSnapshot::default();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BpmDetectorMode {
+    #[default]
+    Neural = 0,
+    Heuristic = 1,
+}
+
+impl BpmDetectorMode {
+    #[inline]
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Neural => Self::Heuristic,
+            Self::Heuristic => Self::Neural,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neural => "神经模型",
+            Self::Heuristic => "启发式",
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Heuristic,
+            _ => Self::Neural,
+        }
+    }
+}
+
+static BPM_DETECTOR_MODE: AtomicU8 = AtomicU8::new(BpmDetectorMode::Neural as u8);
+
+pub fn set_bpm_detector_mode(mode: BpmDetectorMode) {
+    BPM_DETECTOR_MODE.store(mode as u8, Ordering::Release);
+}
+
+pub fn get_bpm_detector_mode() -> BpmDetectorMode {
+    BpmDetectorMode::from_u8(BPM_DETECTOR_MODE.load(Ordering::Acquire))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
@@ -3628,6 +3704,7 @@ struct RenderTimeSmoother {
     radial_120: [f32; 120],
     beat_pulse: f32,
     last_seen_beat_seq: u64,
+    last_bpm_mode: BpmDetectorMode,
     estimated_bpm: f32,
     beat_phase: f32,
     beat_clock_synced: bool,
@@ -3651,6 +3728,7 @@ impl RenderTimeSmoother {
         self.radial_120 = [0.0; 120];
         self.beat_pulse = 0.0;
         self.last_seen_beat_seq = 0;
+        self.last_bpm_mode = get_bpm_detector_mode();
         self.estimated_bpm = 120.0;
         self.beat_phase = 0.0;
         self.beat_clock_synced = false;
@@ -3678,6 +3756,7 @@ impl Default for RenderTimeSmoother {
             radial_120: [0.0; 120],
             beat_pulse: 0.0,
             last_seen_beat_seq: 0,
+            last_bpm_mode: BpmDetectorMode::Neural,
             estimated_bpm: 120.0,
             beat_phase: 0.0,
             beat_clock_synced: false,
@@ -3942,6 +4021,7 @@ pub fn trigger_inspector_reset() {
     INSPECTOR_RESET.store(true, Ordering::Release);
     TEMPO_RESET.store(true, Ordering::Release);
     clear_forensic_summary();
+    clear_shared_tempo();
     clear_shared_chorus();
     notify_worker_wake();
 }
@@ -3950,6 +4030,7 @@ pub fn trigger_inspector_reset() {
 /// whenever the active track changes so previous songs never bleed into a new song's BPM!
 pub fn trigger_tempo_reset() {
     TEMPO_RESET.store(true, Ordering::Release);
+    clear_shared_tempo();
     clear_shared_chorus();
     notify_worker_wake();
 }
@@ -4094,8 +4175,18 @@ pub fn sample_rhythm_levels_fast(dt_sec: f32) -> (bool, f32, f32, f32, f32, [f32
             sm.spec_32[i] += (raw - sm.spec_32[i]) * k;
         }
         if let Ok(ts) = SHARED_TEMPO.read() {
-            if ts.beat_seq != sm.last_seen_beat_seq {
-                sm.last_seen_beat_seq = ts.beat_seq;
+            let mode = get_bpm_detector_mode();
+            let (_, _, active_seq) = ts.active_for(mode);
+            if mode != sm.last_bpm_mode {
+                sm.last_bpm_mode = mode;
+                sm.last_seen_beat_seq = active_seq;
+                sm.beat_clock_synced = false;
+                sm.beat_pulse *= (-8.5 * dt).exp();
+            } else if active_seq == 0 {
+                sm.last_seen_beat_seq = 0;
+                sm.beat_pulse *= (-8.5 * dt).exp();
+            } else if active_seq != sm.last_seen_beat_seq {
+                sm.last_seen_beat_seq = active_seq;
                 sm.beat_pulse = 1.0;
             } else {
                 sm.beat_pulse *= (-8.5 * dt).exp();
@@ -4297,16 +4388,24 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
             sm.radial_120[i] += (raw - sm.radial_120[i]) * k;
         }
 
-        // Read sample-clocked Autocorrelation + Comb-Filter TempoTracker state and run a smooth,
-        // strictly monotonic render-rate BPM clock with gentle PLL correction toward SHARED_TEMPO.
+        // Read active BPM/beat engine state (default: causal neural AMB1; optional Heuristic TempoTracker)
+        // and run a smooth, strictly monotonic render-rate BPM clock with gentle PLL correction toward SHARED_TEMPO.
         if let Ok(ts) = SHARED_TEMPO.read() {
-            if ts.bpm.is_finite() {
-                sm.estimated_bpm = ts.bpm.clamp(50.0, 210.0);
+            let mode = get_bpm_detector_mode();
+            let (active_bpm, active_phase, active_seq) = ts.active_for(mode);
+            let mode_switched = mode != sm.last_bpm_mode;
+            if mode_switched {
+                sm.last_bpm_mode = mode;
+                sm.last_seen_beat_seq = active_seq;
+                sm.beat_clock_synced = false;
             }
-            let bpm = sm.estimated_bpm.clamp(50.0, 210.0);
+            if active_bpm.is_finite() {
+                sm.estimated_bpm = active_bpm.clamp(50.0, 220.0);
+            }
+            let bpm = sm.estimated_bpm.clamp(50.0, 220.0);
             let base_step = dt * (bpm / 60.0);
-            let target_phase = if ts.beat_phase.is_finite() {
-                ts.beat_phase.rem_euclid(1.0)
+            let target_phase = if active_phase.is_finite() {
+                active_phase.rem_euclid(1.0)
             } else {
                 sm.beat_phase
             };
@@ -4324,15 +4423,18 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
                 let phase_step = (base_step + pll_pull).clamp(base_step * 0.65, base_step * 1.45);
                 sm.beat_phase = (sm.beat_phase + phase_step).rem_euclid(1.0);
             }
-            if ts.beat_seq != sm.last_seen_beat_seq {
-                sm.last_seen_beat_seq = ts.beat_seq;
+            if mode_switched || active_seq == 0 {
+                sm.last_seen_beat_seq = active_seq;
+                sm.beat_pulse *= (-8.5 * dt).exp();
+            } else if active_seq != sm.last_seen_beat_seq {
+                sm.last_seen_beat_seq = active_seq;
                 beat_triggered = true;
                 sm.beat_pulse = 1.0;
             } else {
                 sm.beat_pulse *= (-8.5 * dt).exp();
             }
         } else {
-            let bpm = sm.estimated_bpm.clamp(50.0, 210.0);
+            let bpm = sm.estimated_bpm.clamp(50.0, 220.0);
             sm.beat_phase = (sm.beat_phase + dt * (bpm / 60.0)).rem_euclid(1.0);
             sm.beat_pulse *= (-8.5 * dt).exp();
         }
@@ -5621,6 +5723,7 @@ mod win {
                 let _ = refresh_default_endpoint_spatial_ready_cache();
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
+                let mut bpm_neural = crate::bpm_detector::BpmEngine::new_embedded();
                 let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
                 let mut chorus_neural = crate::chorus_detector::ChorusEngine::new_embedded();
                 let mut chorus_heuristic = ChorusDetector::new();
@@ -5693,9 +5796,12 @@ mod win {
                             old.close();
                         }
                         if !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                            bpm_neural.reset();
+                            tempo.reset();
                             chorus_neural.reset();
                             chorus_heuristic.reset();
                             last_spec_64 = [0.0; 64];
+                            clear_shared_tempo();
                             clear_shared_chorus();
                             {
                                 let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -5802,10 +5908,12 @@ mod win {
                         cap = LoopbackCapture::open_target(ovr.as_deref());
                         if let Some(ref c) = cap {
                             accum = ForensicAccumulator::new(c.sample_rate);
+                            bpm_neural.reset();
                             tempo.reset();
                             chorus_neural.reset();
                             chorus_heuristic.reset();
                             last_spec_64 = [0.0; 64];
+                            clear_shared_tempo();
                             clear_shared_chorus();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
                             {
@@ -5838,18 +5946,22 @@ mod win {
 
                     if INSPECTOR_RESET.swap(false, Ordering::AcqRel) {
                         accum.reset();
+                        bpm_neural.reset();
                         tempo.reset();
                         chorus_neural.reset();
                         chorus_heuristic.reset();
                         last_spec_64 = [0.0; 64];
                         clear_forensic_summary();
+                        clear_shared_tempo();
                         clear_shared_chorus();
                     }
                     if TEMPO_RESET.swap(false, Ordering::AcqRel) {
+                        bpm_neural.reset();
                         tempo.reset();
                         chorus_neural.reset();
                         chorus_heuristic.reset();
                         last_spec_64 = [0.0; 64];
+                        clear_shared_tempo();
                         clear_shared_chorus();
                     }
 
@@ -6075,36 +6187,56 @@ mod win {
                         if is_live {
                             if was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
+                                bpm_neural.reset();
                                 tempo.reset();
                                 chorus_neural.reset();
                                 chorus_heuristic.reset();
                                 last_spec_64 = [0.0; 64];
                                 clear_forensic_summary();
+                                clear_shared_tempo();
                                 clear_shared_chorus();
                             }
                             was_silent_long = false;
                             last_packet_at = Instant::now();
-                            // Run ForensicAccumulator ONLY in AudioInspector mode; TempoTracker on canonical 48 kHz AGC stream
+                            // Run ForensicAccumulator ONLY in AudioInspector mode;
+                            // feed raw pre-AGC PCM to neural BpmEngine and canonical 48 kHz AGC stream to heuristic TempoTracker
                             if full_viz {
                                 if inspector_active && !pcm_scratch.is_empty() {
                                     accum.observe_pcm_samples(&pcm_scratch);
                                 }
-                                if !canonical_scratch.is_empty() {
+                                let neural_bpm_snap = if !pcm_scratch.is_empty() {
+                                    bpm_neural.push_pcm(&pcm_scratch, c.sample_rate)
+                                } else {
+                                    None
+                                };
+                                let heuristic_updated = !canonical_scratch.is_empty();
+                                if heuristic_updated {
                                     tempo.observe_stereo_pcm(&canonical_scratch);
+                                }
+                                if neural_bpm_snap.is_some() || heuristic_updated {
                                     let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
-                                    ts.bpm = tempo.locked_bpm;
-                                    ts.beat_phase = tempo.beat_phase;
-                                    ts.beat_seq = tempo.beat_seq;
+                                    if let Some(nb) = neural_bpm_snap {
+                                        ts.neural_bpm = nb.bpm;
+                                        ts.neural_beat_phase = nb.beat_phase;
+                                        ts.neural_beat_seq = nb.beat_seq;
+                                    }
+                                    if heuristic_updated {
+                                        ts.heuristic_bpm = tempo.locked_bpm;
+                                        ts.heuristic_beat_phase = tempo.beat_phase;
+                                        ts.heuristic_beat_seq = tempo.beat_seq;
+                                    }
                                 }
                             }
                         } else if last_packet_at.elapsed() >= Duration::from_millis(2200) {
                             if !was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
+                                bpm_neural.reset();
                                 tempo.reset();
                                 chorus_neural.reset();
                                 chorus_heuristic.reset();
                                 last_spec_64 = [0.0; 64];
                                 clear_forensic_summary();
+                                clear_shared_tempo();
                                 clear_shared_chorus();
                             }
                             was_silent_long = true;
@@ -6171,9 +6303,12 @@ mod win {
                                 }
                             }
                         } else if !full_viz && was_full_viz {
+                            bpm_neural.reset();
+                            tempo.reset();
                             chorus_neural.reset();
                             chorus_heuristic.reset();
                             last_spec_64 = [0.0; 64];
+                            clear_shared_tempo();
                             clear_shared_chorus();
                         }
                         was_full_viz = full_viz;
@@ -6364,6 +6499,7 @@ pub use win::{
 
 struct SyntheticDspState {
     accum: ForensicAccumulator,
+    bpm_neural: crate::bpm_detector::BpmEngine,
     tempo: TempoTracker,
     chorus_neural: crate::chorus_detector::ChorusEngine,
     chorus_heuristic: ChorusDetector,
@@ -6380,6 +6516,7 @@ impl Default for SyntheticDspState {
         let flen = accum.fft_len();
         Self {
             accum,
+            bpm_neural: crate::bpm_detector::BpmEngine::new_embedded(),
             tempo: TempoTracker::new(CANONICAL_VIZ_SR),
             chorus_neural: crate::chorus_detector::ChorusEngine::new_embedded(),
             chorus_heuristic: ChorusDetector::new(),
@@ -6412,6 +6549,7 @@ pub fn push_synthetic_audio_batch(
         synth.accum = ForensicAccumulator::new(sr);
         let new_flen = synth.accum.fft_len();
         synth.forensic_mono_buf.resize(new_flen, 0.0);
+        synth.bpm_neural.reset();
         synth.tempo.reset();
         synth.chorus_neural.reset();
         synth.chorus_heuristic.reset();
@@ -6433,12 +6571,7 @@ pub fn push_synthetic_audio_batch(
             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
             *sp = SharedSpectrumState::default();
         }
-        {
-            let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
-            ts.bpm = 120.0;
-            ts.beat_phase = 0.0;
-            ts.beat_seq = 0;
-        }
+        clear_shared_tempo();
         clear_forensic_summary();
         clear_shared_chorus();
         if reset_state {
@@ -6540,6 +6673,7 @@ pub fn push_synthetic_audio_batch(
         synth.silent_sec = 0.0;
         let SyntheticDspState {
             ref mut accum,
+            ref mut bpm_neural,
             ref mut tempo,
             ref mut chorus_neural,
             ref mut chorus_heuristic,
@@ -6561,12 +6695,27 @@ pub fn push_synthetic_audio_batch(
             sp.raw_120 = bands.raw_120;
         }
 
-        if !canonical_scratch.is_empty() {
+        let neural_bpm_snap = if !pcm_lr.is_empty() {
+            bpm_neural.push_pcm(pcm_lr, sr)
+        } else {
+            None
+        };
+        let heuristic_updated = !canonical_scratch.is_empty();
+        if heuristic_updated {
             tempo.observe_stereo_pcm(canonical_scratch);
+        }
+        if neural_bpm_snap.is_some() || heuristic_updated {
             let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
-            ts.bpm = tempo.locked_bpm;
-            ts.beat_phase = tempo.beat_phase;
-            ts.beat_seq = tempo.beat_seq;
+            if let Some(nb) = neural_bpm_snap {
+                ts.neural_bpm = nb.bpm;
+                ts.neural_beat_phase = nb.beat_phase;
+                ts.neural_beat_seq = nb.beat_seq;
+            }
+            if heuristic_updated {
+                ts.heuristic_bpm = tempo.locked_bpm;
+                ts.heuristic_beat_phase = tempo.beat_phase;
+                ts.heuristic_beat_seq = tempo.beat_seq;
+            }
         }
 
         let neural_dual = if !pcm_lr.is_empty() {
@@ -6633,8 +6782,11 @@ pub fn push_synthetic_audio_batch(
     } else {
         synth.silent_sec += (pcm_lr.len() as f32) / (sr as f32);
         if synth.silent_sec >= 2.2 {
+            synth.bpm_neural.reset();
+            synth.tempo.reset();
             synth.chorus_neural.reset();
             synth.chorus_heuristic.reset();
+            clear_shared_tempo();
         }
         clear_shared_chorus();
         let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
@@ -6800,6 +6952,7 @@ mod tests {
     struct SynthStyleGuard {
         prev_inspector: bool,
         prev_soundfield: bool,
+        prev_bpm_mode: BpmDetectorMode,
         prev_kiai_mode: KiaiDetectorMode,
         prev_kiai_sensitivity: ChorusSensitivity,
     }
@@ -6809,6 +6962,7 @@ mod tests {
             Self {
                 prev_inspector: is_active_viz_style_inspector(),
                 prev_soundfield: is_active_viz_style_soundfield(),
+                prev_bpm_mode: get_bpm_detector_mode(),
                 prev_kiai_mode: get_kiai_detector_mode(),
                 prev_kiai_sensitivity: get_kiai_sensitivity(),
             }
@@ -6819,6 +6973,7 @@ mod tests {
         fn drop(&mut self) {
             set_active_viz_style_inspector(self.prev_inspector);
             set_active_viz_style_soundfield(self.prev_soundfield);
+            set_bpm_detector_mode(self.prev_bpm_mode);
             set_kiai_detector_mode(self.prev_kiai_mode);
             set_kiai_sensitivity(self.prev_kiai_sensitivity);
             set_synthetic_mode_active(false);
@@ -7862,5 +8017,141 @@ mod tests {
             (total_advance - expected_beats).abs() < 0.45,
             "unwrapped beat_phase advance ({total_advance:.3}) must track BPM clock ({expected_beats:.3} beats @ {last_bpm:.1} BPM)"
         );
+    }
+
+    #[test]
+    fn bpm_detector_mode_defaults_to_neural_switches_instantly_and_is_volume_invariant() {
+        let _lock = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        set_synthetic_mode_active(true);
+
+        assert_eq!(BpmDetectorMode::default(), BpmDetectorMode::Neural);
+        assert_eq!(get_bpm_detector_mode(), BpmDetectorMode::Neural);
+        assert_eq!(BpmDetectorMode::Neural.toggle(), BpmDetectorMode::Heuristic);
+        assert_eq!(BpmDetectorMode::Heuristic.toggle(), BpmDetectorMode::Neural);
+        assert_eq!(BpmDetectorMode::Neural.label(), "神经模型");
+        assert_eq!(BpmDetectorMode::Heuristic.label(), "启发式");
+        assert_eq!(BpmDetectorMode::from_u8(0), BpmDetectorMode::Neural);
+        assert_eq!(BpmDetectorMode::from_u8(1), BpmDetectorMode::Heuristic);
+        assert_eq!(BpmDetectorMode::from_u8(99), BpmDetectorMode::Neural);
+
+        let sr = 48_000u32;
+        let block_len = 960usize; // 20 ms (exact 50 Hz)
+        let block_dt = (block_len as f32) / (sr as f32);
+        let target_bpm = 136.0f64;
+        let beat_period = 60.0 / target_bpm;
+        let eighth_period = beat_period * 0.5;
+        let tau = std::f64::consts::TAU;
+
+        let synth_run = |gain: f32| -> (LiveVisualizerSnapshot, u32) {
+            let mut lcg: u64 = 0x517C_C1B7_2722_0A95;
+            let mut batch = vec![[0.0f32; 2]; block_len];
+            let mut triggers = 0u32;
+            let mut last = LiveVisualizerSnapshot::default();
+            // 9.0 s = 450 blocks
+            for b in 0..450usize {
+                for (k, slot) in batch.iter_mut().enumerate() {
+                    let n = b * block_len + k;
+                    let t = (n as f64) / (sr as f64);
+                    let beat_pos = t / beat_period;
+                    let beat_idx = beat_pos.floor() as u64;
+                    let within_beat = (beat_pos - beat_pos.floor()) * beat_period;
+                    let eighth_pos = t / eighth_period;
+                    let within_eighth = (eighth_pos - eighth_pos.floor()) * eighth_period;
+
+                    lcg = lcg
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let noise = (((lcg >> 33) as f64) / ((1u64 << 31) as f64)) * 2.0 - 1.0;
+
+                    let kick_env = (-within_beat * 22.0).exp();
+                    let kick_phase = tau
+                        * (54.0 * within_beat
+                            + (110.0 / 50.0) * (1.0 - (-within_beat * 50.0).exp()));
+                    let kick = kick_phase.sin() * kick_env * 0.62;
+                    let snare = if beat_idx % 2 == 1 {
+                        let s_env = (-within_beat * 26.0).exp();
+                        let body = (tau * 195.0 * within_beat).sin()
+                            * (-within_beat * 34.0).exp()
+                            * 0.24;
+                        body + noise * s_env * 0.34
+                    } else {
+                        0.0
+                    };
+                    let hat = noise * (-within_eighth * 68.0).exp() * 0.12;
+                    let bass = (tau * 110.0 * t).sin() * 0.14
+                        + (tau * 220.0 * t).sin() * 0.08
+                        + (tau * 440.0 * t).sin() * 0.05;
+                    let v = ((kick + snare + hat + bass + 0.002 * noise) as f32) * gain;
+                    *slot = [v, v];
+                }
+                push_synthetic_audio_batch("Synthetic Neural BPM DAC", sr, 24, &batch, b == 0);
+                last = sample_live_visualizer(block_dt);
+                if last.beat_triggered {
+                    triggers += 1;
+                }
+            }
+            (last, triggers)
+        };
+
+        // 1. Default Neural mode locks onto 136 BPM accurately and is +20 dB volume-invariant.
+        let (snap_loud, triggers_loud) = synth_run(0.70);
+        let (snap_quiet, triggers_quiet) = synth_run(0.07);
+        assert!(snap_loud.active_signal && snap_quiet.active_signal);
+        assert!(
+            (snap_loud.estimated_bpm - target_bpm as f32).abs() <= 2.0,
+            "Default Neural mode must lock onto {target_bpm} BPM, got {:.2}",
+            snap_loud.estimated_bpm
+        );
+        assert!(
+            triggers_loud >= 6,
+            "Default Neural mode must fire beat triggers (got {triggers_loud})"
+        );
+        assert!(
+            (snap_loud.estimated_bpm - snap_quiet.estimated_bpm).abs() < 1e-3,
+            "Pre-AGC neural BPM must be +20 dB volume-invariant: loud={:.4}, quiet={:.4}",
+            snap_loud.estimated_bpm,
+            snap_quiet.estimated_bpm
+        );
+        assert_eq!(
+            triggers_loud, triggers_quiet,
+            "Pre-AGC neural beat trigger count must match across +20 dB gain shift"
+        );
+
+        // 2. Instant zero-warmup switching between Neural and Heuristic via SHARED_TEMPO.
+        {
+            let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+            ts.neural_bpm = 174.5;
+            ts.neural_beat_phase = 0.20;
+            ts.neural_beat_seq = 100;
+            ts.heuristic_bpm = 92.5;
+            ts.heuristic_beat_phase = 0.65;
+            ts.heuristic_beat_seq = 50;
+        }
+        let snap_neural = sample_live_visualizer(block_dt);
+        assert!((snap_neural.estimated_bpm - 174.5).abs() < 1e-3);
+
+        set_bpm_detector_mode(BpmDetectorMode::Heuristic);
+        let snap_heur = sample_live_visualizer(block_dt);
+        assert!(
+            (snap_heur.estimated_bpm - 92.5).abs() < 1e-3,
+            "Switching to Heuristic must immediately reflect warm TempoTracker BPM, got {:.2}",
+            snap_heur.estimated_bpm
+        );
+        assert!(
+            !snap_heur.beat_triggered,
+            "Switching BPM mode must not emit a spurious beat_triggered edge"
+        );
+
+        set_bpm_detector_mode(BpmDetectorMode::Neural);
+        let snap_neural_back = sample_live_visualizer(block_dt);
+        assert!((snap_neural_back.estimated_bpm - 174.5).abs() < 1e-3);
+        assert!(!snap_neural_back.beat_triggered);
+
+        // 3. trigger_tempo_reset clears SHARED_TEMPO cleanly without firing a false beat pulse.
+        trigger_tempo_reset();
+        let snap_after_reset = sample_live_visualizer(block_dt);
+        assert!((snap_after_reset.estimated_bpm - 120.0).abs() < 1e-3);
+        assert!(!snap_after_reset.beat_triggered);
     }
 }

@@ -7,6 +7,7 @@ pub mod am_import;
 #[cfg(feature = "full-app")]
 pub mod amp_compat;
 pub mod audio_viz;
+pub mod bpm_detector;
 pub mod chorus_detector;
 #[cfg(feature = "full-app")]
 pub mod backends;
