@@ -2012,6 +2012,7 @@ impl AppUi {
                     if backend == self.settings.playback_backend || is_local_detail {
                         if self.show_lyrics_overlay {
                             self.show_lyrics_overlay = false;
+                            self.sync_fullscreen_eligibility();
                             self.update_viz_subscription();
                         }
                         self.context_menu = None;
@@ -2040,6 +2041,7 @@ impl AppUi {
                     if backend == self.settings.playback_backend || is_local_detail {
                         if self.show_lyrics_overlay {
                             self.show_lyrics_overlay = false;
+                            self.sync_fullscreen_eligibility();
                             self.update_viz_subscription();
                         }
                         self.context_menu = None;

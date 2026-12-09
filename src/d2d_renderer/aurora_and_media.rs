@@ -2605,6 +2605,20 @@ impl D2DRenderer {
                         false,
                     );
                 }
+                IconGeomKind::FullscreenEnter => {
+                    // Opposing outward diagonal arrows (Apple SF Symbol `arrow.down.left.and.arrow.up.right`)
+                    add_poly(&[(0.14, -0.56), (0.56, -0.56), (0.56, -0.14)], false, false);
+                    add_poly(&[(0.12, -0.12), (0.54, -0.54)], false, false);
+                    add_poly(&[(-0.14, 0.56), (-0.56, 0.56), (-0.56, 0.14)], false, false);
+                    add_poly(&[(-0.12, 0.12), (-0.54, 0.54)], false, false);
+                }
+                IconGeomKind::FullscreenExit => {
+                    // Opposing inward diagonal arrows (Apple SF Symbol `arrow.up.right.and.arrow.down.left`)
+                    add_poly(&[(0.52, -0.14), (0.14, -0.14), (0.14, -0.52)], false, false);
+                    add_poly(&[(0.60, -0.60), (0.16, -0.16)], false, false);
+                    add_poly(&[(-0.52, 0.14), (-0.14, 0.14), (-0.14, 0.52)], false, false);
+                    add_poly(&[(-0.60, 0.60), (-0.16, 0.16)], false, false);
+                }
             }
 
             sink.Close().ok()?;
@@ -2954,6 +2968,28 @@ impl D2DRenderer {
                     cy + s * 0.50,
                     color,
                     1.40,
+                );
+            }
+            SfIcon::FullscreenEnter => {
+                let sw_fs = (s * 0.165).clamp(1.25, 1.85);
+                self.stroke_cached_icon_geom(
+                    IconGeomKind::FullscreenEnter,
+                    cx,
+                    cy,
+                    s,
+                    color,
+                    sw_fs,
+                );
+            }
+            SfIcon::FullscreenExit => {
+                let sw_fs = (s * 0.165).clamp(1.25, 1.85);
+                self.stroke_cached_icon_geom(
+                    IconGeomKind::FullscreenExit,
+                    cx,
+                    cy,
+                    s,
+                    color,
+                    sw_fs,
                 );
             }
             SfIcon::MinimalMode => {

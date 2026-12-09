@@ -1451,6 +1451,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::WindowMinimize => "WindowMinimize",
         UiAction::WindowToggleMaximize => "WindowToggleMaximize",
         UiAction::WindowClose => "WindowClose",
+        UiAction::ToggleFullscreen => "ToggleFullscreen",
         UiAction::ToggleMinimalMode => "ToggleMinimalMode",
         UiAction::ExitMinimalModeAndOpenLyrics => "ExitMinimalModeAndOpenLyrics",
         UiAction::Navigate(_) => "Navigate",
@@ -2099,4 +2100,34 @@ pub(in crate::app_ui) fn build_bili_radio_payload(
         });
     }
     (shelves, cards)
+}
+
+/// Evaluates target opacity (`0.0` or `1.0`) for the auto-hiding Visualizer HUD (top chrome,
+/// style switcher bar, bottom mini player, and docked sidebar in windowed non-instrument mode).
+/// - In Visualizer fullscreen (`viz_fullscreen == true`), honors `reduce_motion` by still
+///   auto-hiding on idle (caller snaps alpha cleanly to the returned target instead of animating).
+/// - Mouse movement reveals HUD (`idle_sec < 2.8`), edge proximity holds up to `6.0s`, and
+///   popovers / mouse-down keep HUD pinned (`force_visible == true`).
+pub fn eval_visualizer_hud_target(
+    win_h: f32,
+    mouse_pos: (f32, f32),
+    idle_sec: f32,
+    viz_fullscreen: bool,
+    sidebar_visible: bool,
+    reduce_motion: bool,
+    force_visible: bool,
+) -> f32 {
+    if force_visible || (reduce_motion && !viz_fullscreen) {
+        return 1.0;
+    }
+    let near_edges = mouse_pos.0 >= 0.0
+        && mouse_pos.1 >= 0.0
+        && (mouse_pos.1 < 146.0
+            || mouse_pos.1 > (win_h - 110.0).max(0.0)
+            || (!viz_fullscreen && sidebar_visible && mouse_pos.0 < Theme::SIDEBAR_WIDTH + 16.0));
+    if idle_sec < 2.8 || (near_edges && idle_sec < 6.0) {
+        1.0
+    } else {
+        0.0
+    }
 }

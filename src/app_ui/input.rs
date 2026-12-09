@@ -726,7 +726,7 @@ impl AppUi {
             return true;
         }
         if self.show_lyrics_overlay {
-            if self.settings.lyrics_immersive_mode {
+            if self.settings.lyrics_immersive_mode || self.is_window_fullscreen {
                 return true;
             }
             let was_in_pill = prev.0 >= 0.0
@@ -742,7 +742,7 @@ impl AppUi {
         let now_in_tb = x >= 0.0 && y >= 0.0 && y < TOP_BAR_GUARD_H;
         if self.route == PageRoute::Visualizer
             && !self.show_lyrics_overlay
-            && !self.viz_state.style.is_instrument()
+            && (!self.viz_state.style.is_instrument() || self.is_window_fullscreen)
             && self.immersive_viz_hud_alpha < 0.99
         {
             return true;
@@ -1295,11 +1295,119 @@ impl AppUi {
         }
     }
 
+    /// Handles `F11` and `Alt+Enter` fullscreen shortcuts cleanly.
+    /// - If fullscreen is active -> exits fullscreen.
+    /// - Otherwise, if no blocking modal is open and Lyrics overlay or Visualizer is active -> enters fullscreen.
+    /// - Returns `true` when fullscreen state changed.
+    pub fn toggle_fullscreen_from_shortcut(&mut self) -> bool {
+        if self.is_window_fullscreen {
+            return self.set_fullscreen_mode(false);
+        }
+        if self.close_prompt_open
+            || self.artist_picker_modal.is_some()
+            || self.update_modal.is_some()
+            || self.whats_new_modal.is_some()
+            || self.transfer_modal.is_some()
+            || self.listen_together.modal_open
+        {
+            return false;
+        }
+        self.set_fullscreen_mode(true)
+    }
+
+    /// Unified layered `Esc` dismissal priority:
+    /// 1. Modals, context menu, and floating popovers
+    /// 2. Inline search / filter / NAS text editors
+    /// 3. Borderless fullscreen (exits fullscreen FIRST while leaving Lyrics overlay open!)
+    /// 4. Lyrics overlay (pressing `Esc` again closes Lyrics)
+    /// 5. Minimal Mode subpage back / Albums Cover Flow / Settings docked overview
+    pub fn handle_escape_key(&mut self) -> bool {
+        if self.close_prompt_open {
+            self.execute_action(UiAction::ClosePromptCancel);
+            return true;
+        }
+        if self.artist_picker_modal.is_some() {
+            self.execute_action(UiAction::CloseArtistPicker);
+            return true;
+        }
+        if self.context_menu.is_some() {
+            self.execute_action(UiAction::CloseContextMenu);
+            return true;
+        }
+        if self.show_output_device_popover {
+            self.execute_action(UiAction::CloseOutputDevicePopover);
+            return true;
+        }
+        if self.whats_new_modal.is_some() {
+            self.execute_action(UiAction::DismissWhatsNewModal);
+            return true;
+        }
+        if self.update_modal.is_some() {
+            self.execute_action(UiAction::CloseUpdateModal);
+            return true;
+        }
+        if self.transfer_modal.is_some() {
+            self.execute_action(UiAction::ClosePlaylistTransferModal);
+            return true;
+        }
+        if self.listen_together.modal_open {
+            self.execute_action(UiAction::CloseListenTogetherModal);
+            return true;
+        }
+        if self.show_queue_popover || self.show_more_popover {
+            self.show_queue_popover = false;
+            self.show_more_popover = false;
+            return true;
+        }
+        if self.search_focused {
+            self.search_focused = false;
+            self.search_sel_anchor = None;
+            return true;
+        }
+        if self.route == PageRoute::LocalMusic && self.local_filter_focused {
+            self.local_filter_focused = false;
+            return true;
+        }
+        if self.has_nas_editor_focus() {
+            self.blur_nas_editor();
+            return true;
+        }
+        if self.is_window_fullscreen {
+            let _ = self.set_fullscreen_mode(false);
+            return true;
+        }
+        if self.show_lyrics_overlay {
+            self.show_lyrics_overlay = false;
+            self.sync_fullscreen_eligibility();
+            self.update_viz_subscription();
+            return true;
+        }
+        if self.minimal_mode && self.minimal_nav_stack.len() > 1 {
+            self.execute_action(UiAction::MinimalNavigateBack);
+            return true;
+        }
+        if self.route == PageRoute::LibAlbums && self.albums_cover_flow {
+            self.albums_cover_flow = false;
+            return true;
+        }
+        if self.route == PageRoute::Settings
+            && self.settings_nav.mode == settings_nav::SettingsDockMode::Docked
+        {
+            self.execute_action(UiAction::SettingsExpandOverview);
+            return true;
+        }
+        false
+    }
+
     pub fn handle_lyrics_action(&mut self, act: LyricsHitAction) {
         match act {
             LyricsHitAction::CloseLyrics => {
                 self.show_lyrics_overlay = false;
+                self.sync_fullscreen_eligibility();
                 self.update_viz_subscription();
+            }
+            LyricsHitAction::ToggleFullscreen => {
+                self.execute_action(UiAction::ToggleFullscreen);
             }
             LyricsHitAction::WinMinimize => {
                 self.execute_action(UiAction::WindowMinimize);

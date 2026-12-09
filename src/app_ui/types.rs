@@ -888,6 +888,7 @@ pub enum UiAction {
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
+    ToggleFullscreen,
     ToggleMinimalMode,
     ExitMinimalModeAndOpenLyrics,
     ToggleMinimalSectionDiscover,

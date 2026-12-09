@@ -411,6 +411,7 @@ impl AppUi {
             smtc_pub_thumb_key: String::new(),
             spinner_phase: 0.0,
             is_window_maximized: false,
+            is_window_fullscreen: false,
             is_window_focused: true,
             is_window_minimized: false,
             current_monitor_hz: 60,
@@ -2149,6 +2150,7 @@ impl AppUi {
         r.height_px.hash(&mut h);
         r.dpi_scale.to_bits().hash(&mut h);
         self.is_window_maximized.hash(&mut h);
+        self.is_window_fullscreen.hash(&mut h);
         self.is_window_focused.hash(&mut h);
         self.scroll_y.to_bits().hash(&mut h);
         self.sidebar_scroll_y.to_bits().hash(&mut h);
@@ -4404,7 +4406,7 @@ impl AppUi {
             {
                 return true;
             }
-            if self.settings.lyrics_immersive_mode
+            if (self.settings.lyrics_immersive_mode || self.is_window_fullscreen)
                 && self.last_mouse_move_at.elapsed().as_secs_f32() < 3.0
             {
                 return true;
@@ -4439,12 +4441,13 @@ impl AppUi {
         }
         if self.route == PageRoute::Visualizer
             && !self.show_lyrics_overlay
-            && !self.viz_state.style.is_instrument()
+            && (!self.viz_state.style.is_instrument() || self.is_window_fullscreen)
         {
+            let idle_limit = if self.is_window_fullscreen { 6.4 } else { 3.2 };
             if (self.immersive_viz_hud_alpha > 0.004 && self.immersive_viz_hud_alpha < 0.996)
                 || (self.immersive_viz_hud_alpha > 0.01
-                    && !self.settings.reduce_motion
-                    && self.last_mouse_move_at.elapsed().as_secs_f32() < 3.2)
+                    && (!self.settings.reduce_motion || self.is_window_fullscreen)
+                    && self.last_mouse_move_at.elapsed().as_secs_f32() < idle_limit)
             {
                 return true;
             }

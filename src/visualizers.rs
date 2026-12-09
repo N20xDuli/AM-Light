@@ -3749,6 +3749,7 @@ impl VisualizerState {
 
             // 2. Float translucent Liquid Glass switcher bar + style HUD cleanly ON TOP of the canvas
             if hud_alpha > 0.02 {
+                let hud_hit_start = self.hit_zones.len();
                 let pushed_hud = if hud_alpha < 0.99 {
                     r.push_opacity_layer(full_canvas, hud_alpha)
                 } else {
@@ -3809,6 +3810,11 @@ impl VisualizerState {
                         );
                     }
                     _ => {}
+                }
+
+                // Gate HUD hit regions when faded out / nearly invisible so hidden pills cannot be clicked.
+                if hud_alpha <= 0.20 {
+                    self.hit_zones.truncate(hud_hit_start);
                 }
 
                 if pushed_hud {

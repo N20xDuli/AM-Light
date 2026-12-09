@@ -24,6 +24,7 @@ impl AppUi {
         self.has_settling_toggle = false;
         self.hover_card_seen_this_frame = false;
         self.check_sleep_timer_tick();
+        self.sync_fullscreen_eligibility();
 
         // Part II: Adaptive Performance Policy runtime integration (1 Hz VRAM poll + lock-free telemetry tick)
         if self.last_vram_poll_at.elapsed() >= std::time::Duration::from_secs(1) {
@@ -955,13 +956,16 @@ impl AppUi {
             && r.has_active_custom_bg_animation(&custom_bg_cfg, self.settings.reduce_motion);
 
         // Pre-compute layout geometry needed by R4 Cadence Alignment & Dirty-Rect Plan
+        let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
+        let viz_fullscreen = on_visualizer_page && self.is_window_fullscreen;
+        let flush_window_edges = self.is_window_maximized || self.is_window_fullscreen;
         let sb_open_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
-        let sb_layout_w = if is_narrow {
+        let sb_layout_w = if is_narrow || viz_fullscreen {
             0.0
         } else {
             Theme::SIDEBAR_WIDTH * sb_open_t
         };
-        if sb_open_t <= 0.003 || is_narrow {
+        if sb_open_t <= 0.003 || is_narrow || viz_fullscreen {
             self.last_sidebar_eq_rect = None;
         }
         let content_area = RectF::new(sb_layout_w, 0.0, (win_w - sb_layout_w).max(200.0), win_h);
@@ -1004,7 +1008,6 @@ impl AppUi {
         };
 
         let is_playing_now = self.smtc.status == "Playing";
-        let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
         let has_overlay_popup = self.has_any_visible_overlay_or_closing();
         let eq_in_home_content = self.home_shelves.is_empty() && !self.home_songs.is_empty();
         let eq_decaying = !is_playing_now && self.eq_bars_smooth.iter().any(|&v| v > 0.008);
@@ -1223,12 +1226,19 @@ impl AppUi {
                 self.settings.lyrics_latin_by_word,
             );
             let idle_sec = self.last_mouse_move_at.elapsed().as_secs_f32();
+            let effective_lyrics_immersive =
+                self.settings.lyrics_immersive_mode || self.is_window_fullscreen;
+            let ptr_in_win = self.mouse_pos.0 >= win_rect.x
+                && self.mouse_pos.0 <= win_rect.right()
+                && self.mouse_pos.1 >= win_rect.y
+                && self.mouse_pos.1 <= win_rect.bottom();
+            let reveal_fs_hud = self.is_window_fullscreen && ptr_in_win && idle_sec <= 2.4;
             self.lyrics_view.step_immersive_corners(
                 win_rect,
                 self.mouse_pos,
                 idle_sec,
-                self.settings.lyrics_immersive_mode,
-                self.context_menu.is_some(),
+                effective_lyrics_immersive,
+                self.context_menu.is_some() || reveal_fs_hud,
                 dt,
                 self.settings.reduce_motion,
             );
@@ -1236,6 +1246,7 @@ impl AppUi {
 
         // Hide Listen Together completely on the Lyrics Overlay (matching Minimal Mode icon behavior!)
         self.lyrics_view.listen_together_pill = None;
+        self.lyrics_view.is_fullscreen = self.is_window_fullscreen;
         self.lyrics_view.left_enlarged = self.settings.lyrics_left_enlarged;
         self.lyrics_view.center_axis = self.settings.lyrics_center_axis;
         self.lyrics_view.cjk_wave_shear = self.settings.lyrics_cjk_wave_shear;
@@ -1324,7 +1335,7 @@ impl AppUi {
             if sync_int == 0 {
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
-                    self.is_window_maximized,
+                    flush_window_edges,
                     0,
                 );
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -1336,7 +1347,7 @@ impl AppUi {
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
-                    self.is_window_maximized,
+                    flush_window_edges,
                     sync_int,
                 );
             }
@@ -1456,7 +1467,7 @@ impl AppUi {
             if sync_int == 0 {
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
-                    self.is_window_maximized,
+                    flush_window_edges,
                     0,
                 );
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -1468,7 +1479,7 @@ impl AppUi {
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
-                    self.is_window_maximized,
+                    flush_window_edges,
                     sync_int,
                 );
             }
@@ -1629,29 +1640,27 @@ impl AppUi {
 
         let immersive_viz_active = on_visualizer_page
             && !self.show_lyrics_overlay
-            && !self.viz_state.style.is_instrument();
+            && (!self.viz_state.style.is_instrument() || viz_fullscreen);
         if immersive_viz_active {
             let idle_sec = self
                 .last_mouse_move_at
                 .elapsed()
                 .as_secs_f32()
                 .min(self.last_user_interaction_at.elapsed().as_secs_f32());
-            let near_edges = self.mouse_pos.0 >= 0.0
-                && self.mouse_pos.1 >= 0.0
-                && (self.mouse_pos.1 < 146.0
-                    || self.mouse_pos.1 > (win_h - 110.0).max(0.0)
-                    || (!is_narrow
-                        && sb_open_t > 0.003
-                        && self.mouse_pos.0 < Theme::SIDEBAR_WIDTH + 16.0));
-            let want_hud = self.settings.reduce_motion
-                || self.mouse_down
+            let force_hud = self.mouse_down
                 || self.context_menu.is_some()
                 || self.show_queue_popover
                 || self.show_more_popover
-                || self.show_output_device_popover
-                || idle_sec < 2.8
-                || (near_edges && idle_sec < 6.0);
-            let target_a = if want_hud { 1.0 } else { 0.0 };
+                || self.show_output_device_popover;
+            let target_a = eval_visualizer_hud_target(
+                win_h,
+                self.mouse_pos,
+                idle_sec,
+                viz_fullscreen,
+                !is_narrow && sb_open_t > 0.003,
+                self.settings.reduce_motion,
+                force_hud,
+            );
             if self.settings.reduce_motion {
                 self.immersive_viz_hud_alpha = target_a;
             } else {
@@ -1672,7 +1681,7 @@ impl AppUi {
 
         // Pre-compute docked sidebar geometry & whether its base backdrop can sit at Z=0
         // beneath the full-window expanding/retracting album-color sheet (no vertical wall at `x = sb_w`!).
-        let docked_sb_visible = !is_narrow && sb_open_t > 0.003;
+        let docked_sb_visible = !is_narrow && !viz_fullscreen && sb_open_t > 0.003;
         let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
         let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
         let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
@@ -1923,7 +1932,13 @@ impl AppUi {
         // retracting full-window album backdrop & sidebar edge, below floating Top Bar & MiniPlayer!
         self.draw_cover_return_overlay(r);
 
-        let nav_sb_t = if is_narrow { 0.0 } else { sb_open_t };
+        let nav_sb_t = if viz_fullscreen {
+            1.0
+        } else if is_narrow {
+            0.0
+        } else {
+            sb_open_t
+        };
         let settings_dock_visible =
             self.route == PageRoute::Settings && self.settings_nav.is_dock_bar_visible();
         if settings_dock_visible {
@@ -1959,129 +1974,151 @@ impl AppUi {
             }
         }
         let glass_off_now = self.glass_off();
-        if !glass_off_now {
-            let has_hero_launch = self.cover_launch_anim.is_some()
-                && matches!(self.route, PageRoute::ContainerDetail { .. });
-            let trans_t = self.route_trans.clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - trans_t).powi(4);
-            let trans_dy = if self.settings.reduce_motion || has_hero_launch {
-                0.0
-            } else {
-                (1.0 - ease) * 18.0 * self.route_trans_dir
-            };
-            let grip_overlaps_btn = if tb_guard_a > 0.006 {
-                let reopen_t = if is_narrow {
-                    1.0
+        let chrome_hud_alpha = if viz_fullscreen {
+            self.immersive_viz_hud_alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if chrome_hud_alpha > 0.02 {
+            if !glass_off_now {
+                let has_hero_launch = self.cover_launch_anim.is_some()
+                    && matches!(self.route, PageRoute::ContainerDetail { .. });
+                let trans_t = self.route_trans.clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - trans_t).powi(4);
+                let trans_dy = if self.settings.reduce_motion || has_hero_launch {
+                    0.0
                 } else {
-                    (1.0 - sb_open_t).clamp(0.0, 1.0)
+                    (1.0 - ease) * 18.0 * self.route_trans_dir
                 };
-                let back_btn_right = content_area.x
-                    + 18.0
-                    + Theme::TOP_BAR_H
-                    + if reopen_t > 0.01 {
-                        (Theme::TOP_BAR_H + 8.0) * reopen_t
+                let grip_overlaps_btn = if tb_guard_a > 0.006 {
+                    let reopen_t = if is_narrow {
+                        1.0
                     } else {
-                        0.0
+                        (1.0 - sb_open_t).clamp(0.0, 1.0)
                     };
-                let more_x = content_area.right()
-                    - 18.0
-                    - Theme::TOP_BAR_H
-                    - (8.0 + Theme::TOP_BAR_H) * 2.0
-                    - (14.0 + Theme::TOP_BAR_H);
-                let min_mode_x = more_x - 8.0 - Theme::TOP_BAR_H;
-                let leftmost_right_x = if self.build_listen_together_pill_info().is_some() {
-                    min_mode_x - 8.0 - Theme::TOP_BAR_H
+                    let back_btn_right = content_area.x
+                        + 18.0
+                        + Theme::TOP_BAR_H
+                        + if reopen_t > 0.01 {
+                            (Theme::TOP_BAR_H + 8.0) * reopen_t
+                        } else {
+                            0.0
+                        };
+                    let more_x = content_area.right()
+                        - 18.0
+                        - Theme::TOP_BAR_H
+                        - (8.0 + Theme::TOP_BAR_H) * 2.0
+                        - (14.0 + Theme::TOP_BAR_H);
+                    let min_mode_x = more_x - 8.0 - Theme::TOP_BAR_H;
+                    let leftmost_right_x = if self.build_listen_together_pill_info().is_some() {
+                        min_mode_x - 8.0 - Theme::TOP_BAR_H
+                    } else {
+                        min_mode_x
+                    };
+                    let grip_x0 = content_area.center_x() - 28.0;
+                    let grip_x1 = content_area.center_x() + 28.0;
+                    let blur_pad = 20.0;
+                    back_btn_right + blur_pad >= grip_x0 || leftmost_right_x - blur_pad <= grip_x1
                 } else {
-                    min_mode_x
+                    false
                 };
-                let grip_x0 = content_area.center_x() - 28.0;
-                let grip_x1 = content_area.center_x() + 28.0;
-                let blur_pad = 20.0;
-                back_btn_right + blur_pad >= grip_x0 || leftmost_right_x - blur_pad <= grip_x1
+                let top_bar_solid_bg = if !self.show_lyrics_overlay
+                    && !is_narrow
+                    && !grip_overlaps_btn
+                    && !custom_bg_active_now
+                    && self.album_bg_expand.is_none()
+                    && self.route != PageRoute::Visualizer
+                    && self.route != PageRoute::Settings
+                    && self.scroll_y <= 2.0
+                    && trans_dy.abs() < 0.5
+                    && !max_trans_active
+                    && self.cover_launch_anim.is_none()
+                    && self.cover_return_anim.is_none()
+                    && self.sidebar_open_spring.is_settled_norm()
+                {
+                    if tb_guard_a > 0.006 {
+                        Some(Theme::BG_PRIMARY.lerp(
+                            Color::rgb(16, 16, 21),
+                            (0.72 * tb_guard_a).clamp(0.0, 1.0),
+                        ))
+                    } else {
+                        Some(Theme::BG_PRIMARY)
+                    }
+                } else {
+                    None
+                };
+                let dirty_mask = self.compute_backdrop_dirty_mask(
+                    r,
+                    sb_layout_w,
+                    tb_guard_a,
+                    trans_dy,
+                    max_trans_active,
+                    lyr_open_t,
+                    top_bar_solid_bg.is_some(),
+                );
+                if max_trans_active {
+                    r.set_glass_snapshot_x_rois([(0.0, 0.0); 2], 0, None);
+                } else {
+                    let pill_w = (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
+                    let pill_x = content_area.center_x() - pill_w * 0.5;
+                    let (top_spans, top_span_count) = if settings_dock_visible {
+                        (
+                            [(content_area.x + 14.0, content_area.right() - 14.0), (0.0, 0.0)],
+                            1u8,
+                        )
+                    } else {
+                        (
+                            [
+                                (content_area.x + 14.0, content_area.x + 98.0),
+                                (content_area.right() - 372.0, content_area.right() - 14.0),
+                            ],
+                            2u8,
+                        )
+                    };
+                    r.set_glass_snapshot_x_rois(
+                        top_spans,
+                        top_span_count,
+                        Some((pill_x - 4.0, pill_x + pill_w + 4.0)),
+                    );
+                }
+                let top_strip_dip = if settings_dock_visible { 104.0 } else { 54.0 };
+                r.begin_glass_backdrop_snapshot_strips_ex(
+                    false,
+                    top_strip_dip,
+                    82.0,
+                    top_bar_solid_bg,
+                    dirty_mask,
+                );
+            } else {
+                self.backdrop_fp.valid = false;
+            }
+            let pushed_chrome_hud = if chrome_hud_alpha < 0.995 {
+                r.push_opacity_layer(content_area, chrome_hud_alpha)
             } else {
                 false
             };
-            let top_bar_solid_bg = if !self.show_lyrics_overlay
-                && !is_narrow
-                && !grip_overlaps_btn
-                && !custom_bg_active_now
-                && self.album_bg_expand.is_none()
-                && self.route != PageRoute::Visualizer
-                && self.route != PageRoute::Settings
-                && self.scroll_y <= 2.0
-                && trans_dy.abs() < 0.5
-                && !max_trans_active
-                && self.cover_launch_anim.is_none()
-                && self.cover_return_anim.is_none()
-                && self.sidebar_open_spring.is_settled_norm()
-            {
-                if tb_guard_a > 0.006 {
-                    Some(Theme::BG_PRIMARY.lerp(
-                        Color::rgb(16, 16, 21),
-                        (0.72 * tb_guard_a).clamp(0.0, 1.0),
-                    ))
-                } else {
-                    Some(Theme::BG_PRIMARY)
-                }
-            } else {
-                None
-            };
-            let dirty_mask = self.compute_backdrop_dirty_mask(
-                r,
-                sb_layout_w,
-                tb_guard_a,
-                trans_dy,
-                max_trans_active,
-                lyr_open_t,
-                top_bar_solid_bg.is_some(),
-            );
-            if max_trans_active {
-                r.set_glass_snapshot_x_rois([(0.0, 0.0); 2], 0, None);
-            } else {
-                let pill_w = (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
-                let pill_x = content_area.center_x() - pill_w * 0.5;
-                let (top_spans, top_span_count) = if settings_dock_visible {
-                    (
-                        [(content_area.x + 14.0, content_area.right() - 14.0), (0.0, 0.0)],
-                        1u8,
-                    )
-                } else {
-                    (
-                        [
-                            (content_area.x + 14.0, content_area.x + 98.0),
-                            (content_area.right() - 372.0, content_area.right() - 14.0),
-                        ],
-                        2u8,
-                    )
-                };
-                r.set_glass_snapshot_x_rois(
-                    top_spans,
-                    top_span_count,
-                    Some((pill_x - 4.0, pill_x + pill_w + 4.0)),
-                );
+            let hit_len_before_chrome = self.hit_regions.len();
+            self.draw_top_floating_nav(r, content_area, nav_sb_t);
+            if settings_dock_visible {
+                self.draw_settings_dock_overlay(r, content_area);
             }
-            let top_strip_dip = if settings_dock_visible { 104.0 } else { 54.0 };
-            r.begin_glass_backdrop_snapshot_strips_ex(
-                false,
-                top_strip_dip,
-                82.0,
-                top_bar_solid_bg,
-                dirty_mask,
-            );
+            self.draw_floating_mini_player(r, content_area);
+            // Gate invisible/nearly-hidden floating chrome hit regions in fullscreen Visualizer!
+            if chrome_hud_alpha <= 0.20 {
+                self.hit_regions.truncate(hit_len_before_chrome);
+            }
+            if pushed_chrome_hud {
+                r.pop_layer();
+            }
+            if !glass_off_now {
+                r.end_glass_backdrop_snapshot();
+            }
         } else {
             self.backdrop_fp.valid = false;
         }
-        self.draw_top_floating_nav(r, content_area, nav_sb_t);
-        if settings_dock_visible {
-            self.draw_settings_dock_overlay(r, content_area);
-        }
-        self.draw_floating_mini_player(r, content_area);
-        if !glass_off_now {
-            r.end_glass_backdrop_snapshot();
-        }
 
         // Narrow-window floating sidebar drawer + click-to-dismiss scrim
-        if is_narrow && sb_open_t > 0.003 {
+        if is_narrow && !viz_fullscreen && sb_open_t > 0.003 {
             r.fill_rect(win_rect, Color::rgba(0, 0, 0, 0.45 * sb_open_t));
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -2231,7 +2268,7 @@ impl AppUi {
                     slide_y,
                     trans_scale,
                     self.settings.window_corner_radius,
-                    self.is_window_maximized,
+                    flush_window_edges,
                 );
             } else {
                 let lyr_rect = RectF::new(0.0, slide_y, win_w, win_h);
@@ -2290,7 +2327,7 @@ impl AppUi {
         if sync_int == 0 {
             r.end_window_draw_and_present(
                 self.settings.window_corner_radius,
-                self.is_window_maximized,
+                flush_window_edges,
                 0,
             );
             let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -2302,7 +2339,7 @@ impl AppUi {
             perf_policy::report_frame_render_ratio(render_ms, budget_ms);
             r.end_window_draw_and_present(
                 self.settings.window_corner_radius,
-                self.is_window_maximized,
+                flush_window_edges,
                 sync_int,
             );
         }

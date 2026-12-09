@@ -450,13 +450,131 @@ pub fn is_alt_left_back_shortcut(
     vk == vk_left && alt_down && !ctrl_down && !shift_down
 }
 
+/// Returns `true` for the bare `F11` fullscreen toggle shortcut (excluding modifier chords).
+#[cfg(feature = "full-app")]
+#[inline]
+pub fn is_f11_fullscreen_shortcut(
+    vk: u16,
+    alt_down: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    let vk_f11 = windows::Win32::UI::Input::KeyboardAndMouse::VK_F11.0;
+    #[cfg(not(target_os = "windows"))]
+    let vk_f11: u16 = 0x7A;
+    vk == vk_f11 && !alt_down && !ctrl_down && !shift_down
+}
+
+/// Returns `true` for the bare `Alt+Enter` fullscreen toggle shortcut (excluding `Ctrl`/`Shift` chords).
+#[cfg(feature = "full-app")]
+#[inline]
+pub fn is_alt_enter_fullscreen_shortcut(
+    vk: u16,
+    alt_down: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    let vk_ret = windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0;
+    #[cfg(not(target_os = "windows"))]
+    let vk_ret: u16 = 0x0D;
+    vk == vk_ret && alt_down && !ctrl_down && !shift_down
+}
+
+/// Saved desktop window style & normal placement captured right before entering borderless fullscreen.
+#[cfg(feature = "full-app")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedFullscreenWindow {
+    pub style: isize,
+    pub ex_style: isize,
+    pub was_maximized: bool,
+    pub normal_left: i32,
+    pub normal_top: i32,
+    pub normal_width: i32,
+    pub normal_height: i32,
+}
+
+/// Resolved window style & placement plan executed when exiting borderless fullscreen.
+#[cfg(feature = "full-app")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FullscreenRestorePlan {
+    pub style: Option<isize>,
+    pub ex_style: Option<isize>,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub show_maximized: bool,
+}
+
+/// Strips sizing frame & maximize box flags (`WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MAXIMIZE`)
+/// so DWM recognizes our `WS_POPUP` monitor-sized window as borderless fullscreen and auto-hides
+/// the Windows taskbar without requiring `HWND_TOPMOST`.
+#[cfg(feature = "full-app")]
+#[inline]
+pub fn fullscreen_borderless_style(saved_style: isize) -> isize {
+    const WS_THICKFRAME_BITS: isize = 0x0004_0000;
+    const WS_MAXIMIZEBOX_BITS: isize = 0x0001_0000;
+    const WS_MAXIMIZE_BITS: isize = 0x0100_0000;
+    saved_style & !(WS_THICKFRAME_BITS | WS_MAXIMIZEBOX_BITS | WS_MAXIMIZE_BITS)
+}
+
+/// Computes the exact window style, normal desktop rect, and maximize-restore flag when exiting fullscreen.
+#[cfg(feature = "full-app")]
+pub fn compute_fullscreen_restore_plan(
+    saved: Option<SavedFullscreenWindow>,
+    monitor_work: Option<(i32, i32, i32, i32)>,
+    dpi_scale: f32,
+) -> FullscreenRestorePlan {
+    const WS_MAXIMIZE_BITS: isize = 0x0100_0000;
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.25 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let min_w = (780.0 * scale).round() as i32;
+    let min_h = (540.0 * scale).round() as i32;
+    if let Some(s) = saved {
+        FullscreenRestorePlan {
+            style: Some(s.style & !WS_MAXIMIZE_BITS),
+            ex_style: Some(s.ex_style),
+            left: s.normal_left,
+            top: s.normal_top,
+            width: s.normal_width.max(min_w),
+            height: s.normal_height.max(min_h),
+            show_maximized: s.was_maximized,
+        }
+    } else {
+        let dw = (1240.0 * scale).round() as i32;
+        let dh = (800.0 * scale).round() as i32;
+        let (x, y) = if let Some((wl, wt, wr, wb)) = monitor_work {
+            (
+                wl + ((wr - wl - dw) / 2).max(20),
+                wt + ((wb - wt - dh) / 2).max(20),
+            )
+        } else {
+            (80, 60)
+        };
+        FullscreenRestorePlan {
+            style: None,
+            ex_style: None,
+            left: x,
+            top: y,
+            width: dw.max(min_w),
+            height: dh.max(min_h),
+            show_maximized: false,
+        }
+    }
+}
+
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 mod win_app {
     use crate::am_agent;
     use crate::app_ui::{
-        AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_MINIMAL_WINDOW,
-        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
-        WM_APP_TRAY_UPDATE_TOOLTIP,
+        AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_FULLSCREEN_WINDOW,
+        WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW,
+        WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
     };
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
     use crate::binaural_dsp;
@@ -490,7 +608,7 @@ mod win_app {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
-        TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_OEM_COMMA, VK_SHIFT,
+        TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_OEM_COMMA, VK_RETURN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
@@ -503,23 +621,23 @@ mod win_app {
         IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW,
         MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
         RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HTBOTTOM,
-        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-        HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
-        LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
-        PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE,
-        WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
-        WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
-        WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING,
-        WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
-        WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-        WS_THICKFRAME,
+        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, GWL_STYLE, HICON,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
+        IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN,
+        SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
+        WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+        WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
+        WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_TRAYICON: u32 = WM_APP + 42;
@@ -548,6 +666,8 @@ mod win_app {
         force_mon_refresh: bool,
         /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
+        /// Saved pre-fullscreen window style & desktop placement before entering borderless fullscreen.
+        saved_fullscreen_window: Option<crate::SavedFullscreenWindow>,
         /// Set true when exiting via Tray menu "退出 AM Light" or confirmed close exit.
         force_exit: bool,
         tray_added: bool,
@@ -560,6 +680,15 @@ mod win_app {
 
     thread_local! {
         static WIN_CTX: RefCell<Option<WindowContext>> = const { RefCell::new(None) };
+    }
+
+    fn is_ctx_fullscreen() -> bool {
+        WIN_CTX.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|ctx| ctx.ui.is_window_fullscreen))
+                .unwrap_or(false)
+        })
     }
 
     fn encode_wide_nul(text: &str) -> Vec<u16> {
@@ -1038,7 +1167,7 @@ mod win_app {
             || max_changed;
         if changed {
             ctx.ui.is_window_maximized = maximized;
-            if max_changed {
+            if max_changed && !ctx.ui.is_window_fullscreen {
                 ctx.ui.on_window_maximize_toggled(maximized);
             }
             ctx.renderer.resize(w_px, h_px, scale);
@@ -1060,7 +1189,7 @@ mod win_app {
             // Remove OS titlebar & non-client frame completely for custom rounded Liquid Glass window!
             WM_NCCALCSIZE => {
                 if wparam.0 != 0 {
-                    if IsZoomed(hwnd).as_bool() {
+                    if IsZoomed(hwnd).as_bool() && !is_ctx_fullscreen() {
                         let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                         let mut mi = MONITORINFO {
@@ -1076,8 +1205,19 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            // Disable OS caption double-click maximize toggle while borderless fullscreen is active.
+            WM_NCLBUTTONDBLCLK => {
+                if is_ctx_fullscreen() {
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             // Custom frameless resize borders + Immersive Top Drag Bar (`HTCAPTION` outside buttons!)
             WM_NCHITTEST => {
+                if is_ctx_fullscreen() {
+                    return LRESULT(HTCLIENT as isize);
+                }
                 let sx = (lparam.0 as i16) as i32;
                 let sy = ((lparam.0 >> 16) as i16) as i32;
                 let mut pt = POINT { x: sx, y: sy };
@@ -1265,10 +1405,21 @@ mod win_app {
                     ..Default::default()
                 };
                 if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
-                    mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
-                    mmi.ptMaxSize.x = (mi.rcWork.right - mi.rcWork.left).max(mmi.ptMinTrackSize.x);
-                    mmi.ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top).max(mmi.ptMinTrackSize.y);
+                    if is_ctx_fullscreen() {
+                        mmi.ptMaxPosition.x = 0;
+                        mmi.ptMaxPosition.y = 0;
+                        mmi.ptMaxSize.x =
+                            (mi.rcMonitor.right - mi.rcMonitor.left).max(mmi.ptMinTrackSize.x);
+                        mmi.ptMaxSize.y =
+                            (mi.rcMonitor.bottom - mi.rcMonitor.top).max(mmi.ptMinTrackSize.y);
+                    } else {
+                        mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                        mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                        mmi.ptMaxSize.x =
+                            (mi.rcWork.right - mi.rcWork.left).max(mmi.ptMinTrackSize.x);
+                        mmi.ptMaxSize.y =
+                            (mi.rcWork.bottom - mi.rcWork.top).max(mmi.ptMinTrackSize.y);
+                    }
                 }
                 LRESULT(0)
             }
@@ -1447,21 +1598,27 @@ mod win_app {
             }
 
             WM_DISPLAYCHANGE => {
-                if IsZoomed(hwnd).as_bool() {
+                let in_fs = is_ctx_fullscreen();
+                if in_fs || IsZoomed(hwnd).as_bool() {
                     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
                     if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let rc = if in_fs { mi.rcMonitor } else { mi.rcWork };
                         let _ = SetWindowPos(
                             hwnd,
-                            None,
-                            mi.rcWork.left,
-                            mi.rcWork.top,
-                            mi.rcWork.right - mi.rcWork.left,
-                            mi.rcWork.bottom - mi.rcWork.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                            if in_fs { Some(HWND_TOP) } else { None },
+                            rc.left,
+                            rc.top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            if in_fs {
+                                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+                            } else {
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                            },
                         );
                     }
                 }
@@ -1508,21 +1665,27 @@ mod win_app {
             }
 
             WM_DPICHANGED => {
-                if IsZoomed(hwnd).as_bool() {
+                let in_fs = is_ctx_fullscreen();
+                if in_fs || IsZoomed(hwnd).as_bool() {
                     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
                     if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let rc = if in_fs { mi.rcMonitor } else { mi.rcWork };
                         let _ = SetWindowPos(
                             hwnd,
-                            None,
-                            mi.rcWork.left,
-                            mi.rcWork.top,
-                            mi.rcWork.right - mi.rcWork.left,
-                            mi.rcWork.bottom - mi.rcWork.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                            if in_fs { Some(HWND_TOP) } else { None },
+                            rc.left,
+                            rc.top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            if in_fs {
+                                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+                            } else {
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                            },
                         );
                     }
                 } else {
@@ -1713,8 +1876,25 @@ mod win_app {
             WM_SYSKEYDOWN => {
                 let vk = wparam.0 as u16;
                 let alt_down = (lparam.0 & (1 << 29)) != 0;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if crate::is_alt_enter_fullscreen_shortcut(vk, alt_down, ctrl, shift) {
+                    if !is_repeat {
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    if ctx.ui.toggle_fullscreen_from_shortcut() {
+                                        ctx.ui.note_user_interaction();
+                                        ctx.dirty = true;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    // Swallow Alt+Enter unconditionally so Windows does NOT beep.
+                    return LRESULT(0);
+                }
                 if crate::is_alt_left_back_shortcut(vk, alt_down, ctrl, shift) {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -1731,8 +1911,19 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            WM_SYSCHAR => {
+                let cu = wparam.0 as u16;
+                let alt_down = (lparam.0 & (1 << 29)) != 0;
+                if cu == VK_RETURN.0 && alt_down {
+                    // Suppress DefWindowProcW's default menu beep on Alt+Enter!
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
@@ -1745,60 +1936,12 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             if vk == VK_ESCAPE.0 {
-                                if ctx.ui.close_prompt_open {
-                                    ctx.ui.execute_action(UiAction::ClosePromptCancel);
-                                    handled = true;
-                                } else if ctx.ui.artist_picker_modal.is_some() {
-                                    ctx.ui.execute_action(UiAction::CloseArtistPicker);
-                                    handled = true;
-                                } else if ctx.ui.context_menu.is_some() {
-                                    ctx.ui.execute_action(UiAction::CloseContextMenu);
-                                    handled = true;
-                                } else if ctx.ui.show_output_device_popover {
-                                    ctx.ui.execute_action(UiAction::CloseOutputDevicePopover);
-                                    handled = true;
-                                } else if ctx.ui.whats_new_modal.is_some() {
-                                    ctx.ui.execute_action(UiAction::DismissWhatsNewModal);
-                                    handled = true;
-                                } else if ctx.ui.update_modal.is_some() {
-                                    ctx.ui.execute_action(UiAction::CloseUpdateModal);
-                                    handled = true;
-                                } else if ctx.ui.transfer_modal.is_some() {
-                                    ctx.ui.execute_action(UiAction::ClosePlaylistTransferModal);
-                                    handled = true;
-                                } else if ctx.ui.listen_together.modal_open {
-                                    ctx.ui.execute_action(UiAction::CloseListenTogetherModal);
-                                    handled = true;
-                                } else if ctx.ui.show_lyrics_overlay {
-                                    ctx.ui.show_lyrics_overlay = false;
-                                    ctx.ui.update_viz_subscription();
-                                    handled = true;
-                                } else if ctx.ui.show_queue_popover || ctx.ui.show_more_popover {
-                                    ctx.ui.show_queue_popover = false;
-                                    ctx.ui.show_more_popover = false;
-                                    handled = true;
-                                } else if ctx.ui.search_focused {
-                                    ctx.ui.search_focused = false;
-                                    ctx.ui.search_sel_anchor = None;
-                                    handled = true;
-                                } else if ctx.ui.has_nas_editor_focus() {
-                                    ctx.ui.blur_nas_editor();
-                                    handled = true;
-                                } else if ctx.ui.minimal_mode
-                                    && ctx.ui.minimal_nav_stack.len() > 1
-                                {
-                                    ctx.ui.execute_action(UiAction::MinimalNavigateBack);
-                                    handled = true;
-                                } else if ctx.ui.route == PageRoute::LibAlbums
-                                    && ctx.ui.albums_cover_flow
-                                {
-                                    ctx.ui.albums_cover_flow = false;
-                                    handled = true;
-                                } else if ctx.ui.route == PageRoute::Settings
-                                    && ctx.ui.settings_nav.mode
-                                        == crate::app_ui::settings_nav::SettingsDockMode::Docked
-                                {
-                                    ctx.ui.execute_action(UiAction::SettingsExpandOverview);
+                                handled = ctx.ui.handle_escape_key();
+                            } else if crate::is_f11_fullscreen_shortcut(vk, alt, ctrl, shift)
+                                || crate::is_alt_enter_fullscreen_shortcut(vk, alt, ctrl, shift)
+                            {
+                                suppress_default = true;
+                                if !is_repeat && ctx.ui.toggle_fullscreen_from_shortcut() {
                                     handled = true;
                                 }
                             } else if crate::is_alt_left_back_shortcut(vk, alt, ctrl, shift) {
@@ -1994,6 +2137,153 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+
+            WM_APP_SYNC_FULLSCREEN_WINDOW => {
+                enum FsSyncAction {
+                    Enter { already_saved: bool },
+                    Exit(Option<crate::SavedFullscreenWindow>),
+                }
+
+                let mut action: Option<FsSyncAction> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ctx.ui.is_window_fullscreen {
+                                action = Some(FsSyncAction::Enter {
+                                    already_saved: ctx.saved_fullscreen_window.is_some(),
+                                });
+                            } else {
+                                action = Some(FsSyncAction::Exit(
+                                    ctx.saved_fullscreen_window.take(),
+                                ));
+                            }
+                        }
+                    }
+                });
+
+                // WIN_CTX borrow is dropped BEFORE any Win32 window-mutation call so synchronous
+                // WM_SIZE / WM_WINDOWPOSCHANGED / WM_NCCALCSIZE callbacks never hit RefCell panic!
+                if let Some(act) = action {
+                    let scale = dpi_scale_for_hwnd(hwnd);
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let has_mon = GetMonitorInfoW(hmon, &mut mi).as_bool();
+
+                    match act {
+                        FsSyncAction::Enter { already_saved } => {
+                            if !already_saved {
+                                let was_maximized = IsZoomed(hwnd).as_bool();
+                                let mut wp = WINDOWPLACEMENT {
+                                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                                    ..Default::default()
+                                };
+                                let has_wp = GetWindowPlacement(hwnd, &mut wp).is_ok();
+                                if was_maximized {
+                                    // Restore BEFORE stripping WS_THICKFRAME so normal placement stays valid
+                                    // and `saved_style` carries the clean non-maximized window style bits.
+                                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                                }
+                                let raw_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                                let saved_style = raw_style & !(WS_MAXIMIZE.0 as isize);
+                                let saved_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                                let mut wr = RECT::default();
+                                let normal_rc = if GetWindowRect(hwnd, &mut wr).is_ok()
+                                    && (wr.right - wr.left) >= 400
+                                    && (wr.bottom - wr.top) >= 300
+                                {
+                                    wr
+                                } else if has_wp {
+                                    wp.rcNormalPosition
+                                } else {
+                                    wr
+                                };
+                                let saved = crate::SavedFullscreenWindow {
+                                    style: saved_style,
+                                    ex_style: saved_ex_style,
+                                    was_maximized,
+                                    normal_left: normal_rc.left,
+                                    normal_top: normal_rc.top,
+                                    normal_width: (normal_rc.right - normal_rc.left).max(780),
+                                    normal_height: (normal_rc.bottom - normal_rc.top).max(540),
+                                };
+                                WIN_CTX.with(|cell| {
+                                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                        if let Some(ctx) = borrow.as_mut() {
+                                            ctx.saved_fullscreen_window = Some(saved);
+                                        }
+                                    }
+                                });
+                                let borderless_style =
+                                    crate::fullscreen_borderless_style(saved_style);
+                                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style);
+                            }
+
+                            if has_mon {
+                                let rc = mi.rcMonitor;
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(HWND_TOP),
+                                    rc.left,
+                                    rc.top,
+                                    rc.right - rc.left,
+                                    rc.bottom - rc.top,
+                                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                                );
+                            }
+                        }
+                        FsSyncAction::Exit(saved_opt) => {
+                            if saved_opt.is_some() {
+                                let mon_work = has_mon.then_some((
+                                    mi.rcWork.left,
+                                    mi.rcWork.top,
+                                    mi.rcWork.right,
+                                    mi.rcWork.bottom,
+                                ));
+                                let plan = crate::compute_fullscreen_restore_plan(
+                                    saved_opt,
+                                    mon_work,
+                                    scale,
+                                );
+                                if let Some(st) = plan.style {
+                                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, st);
+                                }
+                                if let Some(ex) = plan.ex_style {
+                                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                                }
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    None,
+                                    plan.left,
+                                    plan.top,
+                                    plan.width,
+                                    plan.height,
+                                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                                );
+                                if plan.show_maximized {
+                                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                                }
+                            }
+                        }
+                    }
+
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.force_mon_refresh = true;
+                                refresh_window_monitor_metrics(hwnd, ctx, true);
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                ctx.ui.lyrics_view.on_viewport_changed();
                                 ctx.dirty = true;
                             }
                         }
@@ -2523,6 +2813,7 @@ mod win_app {
                     monitor_phys_size: init_mon_phys,
                     force_mon_refresh: false,
                     saved_normal_window: None,
+                    saved_fullscreen_window: None,
                     force_exit: false,
                     tray_added,
                     tray_icon,
@@ -2948,8 +3239,8 @@ mod tray_tests {
     #[test]
     fn wm_app_tray_restore_window_is_unique_among_all_wm_app_messages() {
         use crate::app_ui::{
-            WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW,
-            WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+            WM_APP_SYNC_FULLSCREEN_WINDOW, WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT,
+            WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
         };
         use crate::audio_viz::WM_APP_AUDIO_WAKE;
         use std::collections::HashSet;
@@ -2961,6 +3252,7 @@ mod tray_tests {
             WM_APP_TRAY_FORCE_EXIT,
             WM_APP_TRAY_UPDATE_TOOLTIP,
             WM_APP_TRAY_RESTORE_WINDOW,
+            WM_APP_SYNC_FULLSCREEN_WINDOW,
             WM_APP_AUDIO_WAKE,
             WM_TRAYICON_VAL,
         ];
@@ -2973,6 +3265,7 @@ mod tray_tests {
             );
         }
         assert_eq!(WM_APP_TRAY_RESTORE_WINDOW, 0x801F);
+        assert_eq!(WM_APP_SYNC_FULLSCREEN_WINDOW, 0x8020);
     }
 
     #[test]
@@ -3045,6 +3338,103 @@ mod tray_tests {
         assert!(!is_alt_left_back_shortcut(VK_F4_CODE, true, false, false));
         assert!(!is_alt_left_back_shortcut(VK_SPACE_CODE, true, false, false));
         assert!(!is_alt_left_back_shortcut(VK_TAB_CODE, true, false, false));
+    }
+
+    #[test]
+    fn fullscreen_shortcuts_match_only_bare_f11_and_alt_enter() {
+        use crate::{is_alt_enter_fullscreen_shortcut, is_f11_fullscreen_shortcut};
+
+        const VK_F11_CODE: u16 = 0x7A;
+        const VK_RETURN_CODE: u16 = 0x0D;
+        const VK_F12_CODE: u16 = 0x7B;
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_F11.0,
+                VK_F11_CODE
+            );
+            assert_eq!(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0,
+                VK_RETURN_CODE
+            );
+        }
+
+        // Exact F11 match (no modifiers)
+        assert!(is_f11_fullscreen_shortcut(VK_F11_CODE, false, false, false));
+        assert!(!is_f11_fullscreen_shortcut(VK_F11_CODE, true, false, false));
+        assert!(!is_f11_fullscreen_shortcut(VK_F11_CODE, false, true, false));
+        assert!(!is_f11_fullscreen_shortcut(VK_F11_CODE, false, false, true));
+        assert!(!is_f11_fullscreen_shortcut(VK_F12_CODE, false, false, false));
+
+        // Exact Alt+Enter match (Alt only, no Ctrl/Shift)
+        assert!(is_alt_enter_fullscreen_shortcut(VK_RETURN_CODE, true, false, false));
+        assert!(!is_alt_enter_fullscreen_shortcut(VK_RETURN_CODE, false, false, false));
+        assert!(!is_alt_enter_fullscreen_shortcut(VK_RETURN_CODE, true, true, false));
+        assert!(!is_alt_enter_fullscreen_shortcut(VK_RETURN_CODE, true, false, true));
+        assert!(!is_alt_enter_fullscreen_shortcut(VK_F11_CODE, true, false, false));
+    }
+
+    #[test]
+    fn fullscreen_borderless_style_and_placement_restore_normal_and_maximized() {
+        use crate::{
+            compute_fullscreen_restore_plan, fullscreen_borderless_style, SavedFullscreenWindow,
+        };
+
+        const WS_POPUP_BITS: isize = 0x8000_0000u32 as i32 as isize;
+        const WS_THICKFRAME_BITS: isize = 0x0004_0000;
+        const WS_MINIMIZEBOX_BITS: isize = 0x0002_0000;
+        const WS_MAXIMIZEBOX_BITS: isize = 0x0001_0000;
+        const WS_SYSMENU_BITS: isize = 0x0008_0000;
+        const WS_MAXIMIZE_BITS: isize = 0x0100_0000;
+
+        let base_style =
+            WS_POPUP_BITS | WS_THICKFRAME_BITS | WS_MINIMIZEBOX_BITS | WS_MAXIMIZEBOX_BITS | WS_SYSMENU_BITS;
+        let stripped = fullscreen_borderless_style(base_style | WS_MAXIMIZE_BITS);
+        assert_eq!(stripped & WS_THICKFRAME_BITS, 0, "WS_THICKFRAME must be stripped");
+        assert_eq!(stripped & WS_MAXIMIZEBOX_BITS, 0, "WS_MAXIMIZEBOX must be stripped");
+        assert_eq!(stripped & WS_MAXIMIZE_BITS, 0, "WS_MAXIMIZE must be stripped");
+        assert_ne!(stripped & WS_POPUP_BITS, 0, "WS_POPUP must remain set");
+        assert_ne!(stripped & WS_MINIMIZEBOX_BITS, 0, "WS_MINIMIZEBOX must remain set");
+        assert_ne!(stripped & WS_SYSMENU_BITS, 0, "WS_SYSMENU must remain set");
+
+        // Normal (non-maximized) saved placement restores exact rect & style with show_maximized=false
+        let saved_normal = SavedFullscreenWindow {
+            style: base_style,
+            ex_style: 0x0020_0000,
+            was_maximized: false,
+            normal_left: 140,
+            normal_top: 90,
+            normal_width: 1280,
+            normal_height: 820,
+        };
+        let plan_normal = compute_fullscreen_restore_plan(Some(saved_normal), Some((0, 0, 1920, 1040)), 1.0);
+        assert_eq!(plan_normal.style, Some(base_style));
+        assert_eq!(plan_normal.ex_style, Some(0x0020_0000));
+        assert_eq!((plan_normal.left, plan_normal.top, plan_normal.width, plan_normal.height), (140, 90, 1280, 820));
+        assert!(!plan_normal.show_maximized);
+
+        // Previously-maximized saved placement restores clean non-maximized style + normal rect + show_maximized=true
+        let saved_max = SavedFullscreenWindow {
+            style: base_style | WS_MAXIMIZE_BITS,
+            ex_style: 0x0020_0000,
+            was_maximized: true,
+            normal_left: 200,
+            normal_top: 120,
+            normal_width: 1180,
+            normal_height: 760,
+        };
+        let plan_max = compute_fullscreen_restore_plan(Some(saved_max), Some((0, 0, 2560, 1400)), 1.25);
+        assert_eq!(plan_max.style, Some(base_style), "WS_MAXIMIZE bit must be cleared before SW_MAXIMIZE");
+        assert_eq!((plan_max.left, plan_max.top, plan_max.width, plan_max.height), (200, 120, 1180, 760));
+        assert!(plan_max.show_maximized);
+
+        // Fallback when saved is None centers safely inside monitor work area
+        let fallback = compute_fullscreen_restore_plan(None, Some((0, 0, 1920, 1040)), 1.0);
+        assert_eq!(fallback.style, None);
+        assert!(!fallback.show_maximized);
+        assert_eq!((fallback.width, fallback.height), (1240, 800));
+        assert_eq!((fallback.left, fallback.top), (340, 120));
     }
 
     #[test]

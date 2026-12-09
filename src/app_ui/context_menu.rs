@@ -1477,6 +1477,16 @@ impl AppUi {
                     toggle_state: Some(self.settings.lyrics_immersive_mode),
                 });
                 items.push(CtxMenuItem::Action {
+                    label: if self.is_window_fullscreen {
+                        "退出全屏".to_string()
+                    } else {
+                        "进入全屏".to_string()
+                    },
+                    action: UiAction::ToggleFullscreen,
+                    accent: false,
+                    toggle_state: Some(self.is_window_fullscreen),
+                });
+                items.push(CtxMenuItem::Action {
                     label: "导入本地歌词 (.lrc / .ttml)...".to_string(),
                     action: UiAction::ImportLocalLyricsFromMenu,
                     accent: false,

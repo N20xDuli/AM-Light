@@ -1216,6 +1216,21 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("左侧放大显示", ["左側放大顯示", "Enlarged Left Player", "左側プレイヤー拡大", "왼쪽 플레이어 확대"]),
         ("歌词中轴居中", ["歌詞中軸置中", "Center-Axis Lyrics", "歌詞を中央軸に配置", "가사 중앙축 정렬"]),
         ("歌词沉浸模式", ["歌詞沉浸模式", "Immersive Lyrics", "歌詞没入モード", "가사 몰입 모드"]),
+        ("进入全屏", ["進入全螢幕", "Enter Full Screen", "フルスクリーンにする", "전체 화면으로 보기"]),
+        ("退出全屏", ["退出全螢幕", "Exit Full Screen", "フルスクリーンを解除", "전체 화면 종료"]),
+        ("全屏显示", ["全螢幕顯示", "Full Screen", "フルスクリーン", "전체 화면"]),
+        ("全屏显示 (F11 / Alt+Enter)", [
+            "全螢幕顯示 (F11 / Alt+Enter)",
+            "Full Screen (F11 / Alt+Enter)",
+            "フルスクリーン (F11 / Alt+Enter)",
+            "전체 화면 (F11 / Alt+Enter)"
+        ]),
+        ("退出全屏 (Esc / F11)", [
+            "退出全螢幕 (Esc / F11)",
+            "Exit Full Screen (Esc / F11)",
+            "フルスクリーン解除 (Esc / F11)",
+            "전체 화면 종료 (Esc / F11)"
+        ]),
         ("歌词偏移", ["歌詞偏移", "Lyrics Offset", "歌詞オフセット", "가사 오프셋"]),
         ("背景风格", ["背景風格", "Backdrop Style", "背景スタイル", "배경 스타일"]),
         ("背景风格：流光", ["背景風格：流光", "Backdrop: Aurora", "背景スタイル：オーロラ", "배경 스타일: 오로라"]),

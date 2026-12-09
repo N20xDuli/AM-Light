@@ -2501,6 +2501,7 @@ impl AppUi {
         self.show_output_device_popover = false;
         self.context_menu = None;
         self.artist_picker_modal = None;
+        self.sync_fullscreen_eligibility();
         if self.transfer_modal.as_ref().is_some_and(|m| !m.running) {
             self.transfer_modal = None;
         }
@@ -2685,6 +2686,7 @@ impl AppUi {
             self.show_more_popover = false;
             self.show_output_device_popover = false;
             self.context_menu = None;
+            self.sync_fullscreen_eligibility();
             self.update_viz_subscription();
             return true;
         }

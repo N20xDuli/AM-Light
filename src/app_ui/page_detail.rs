@@ -39,7 +39,7 @@ impl AppUi {
             (0.20 + 0.80 * ease).clamp(0.0, 1.0)
         };
         let trans_layer_bounds = if self.route == PageRoute::Visualizer
-            && !self.viz_state.style.is_instrument()
+            && (!self.viz_state.style.is_instrument() || self.is_window_fullscreen)
         {
             win_rect
         } else {
@@ -64,7 +64,7 @@ impl AppUi {
             let mdown = self.mouse_down;
             let red_tr = self.glass_off();
             let viz_track = crate::viz_support::VizTrackMeta::from(&self.smtc);
-            if !self.viz_state.style.is_instrument() {
+            if !self.viz_state.style.is_instrument() || self.is_window_fullscreen {
                 self.viz_state
                     .set_immersive_viewport(win_rect, self.immersive_viz_hud_alpha);
             }

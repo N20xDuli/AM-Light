@@ -26,6 +26,10 @@ impl AppUi {
                 }
             }
             UiAction::WindowToggleMaximize => {
+                if self.is_window_fullscreen {
+                    let _ = self.set_fullscreen_mode(false);
+                    return;
+                }
                 if self.wake_hwnd != 0 {
                     unsafe {
                         let hw = windows::Win32::Foundation::HWND(
@@ -49,6 +53,9 @@ impl AppUi {
             }
             UiAction::WindowClose => {
                 let _ = self.request_close_window();
+            }
+            UiAction::ToggleFullscreen => {
+                let _ = self.toggle_fullscreen();
             }
             UiAction::ToggleMinimalMode => {
                 self.set_minimal_mode(!self.minimal_mode);
@@ -503,6 +510,7 @@ impl AppUi {
                 self.show_queue_popover = false;
                 self.show_more_popover = false;
                 self.show_output_device_popover = false;
+                self.sync_fullscreen_eligibility();
                 self.update_viz_subscription();
             }
             UiAction::ToggleQueuePopover => {

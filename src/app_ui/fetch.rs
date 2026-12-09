@@ -1091,6 +1091,7 @@ impl AppUi {
             || !Self::is_route_compatible_with_backend(&self.route, next)
         {
             self.route = PageRoute::Home;
+            self.sync_fullscreen_eligibility();
             self.scroll_y = 0.0;
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;

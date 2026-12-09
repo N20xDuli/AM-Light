@@ -815,6 +815,7 @@ pub fn eval_restrained_cjk_wave_motion(
 #[derive(Clone, Debug)]
 pub enum LyricsHitAction {
     CloseLyrics,
+    ToggleFullscreen,
     WinMinimize,
     WinToggleMaximize,
     WinClose,
@@ -1113,7 +1114,7 @@ pub fn eval_immersive_corner_targets(
         && mx <= win_rect.x + 170.0
         && my >= win_rect.y - 4.0
         && my <= win_rect.y + 104.0;
-    let in_tr = mx >= win_rect.right() - 224.0
+    let in_tr = mx >= win_rect.right() - 320.0
         && mx <= win_rect.right() + 4.0
         && my >= win_rect.y - 4.0
         && my <= win_rect.y + 104.0;
@@ -1397,6 +1398,8 @@ struct LyricsGlassBgSig {
     glass_write_gen: u64,
     in_transition_sheet: bool,
     free_blur: bool,
+    is_fullscreen: bool,
+    tr_left_q: i32,
     win_x_q: i32,
     win_y_q: i32,
     win_w_q: i32,
@@ -1511,6 +1514,7 @@ pub struct LyricsViewState {
     pub progress_bar_rect: RectF,
     pub volume_bar_rect: RectF,
     pub immersive_mode: bool,
+    pub is_fullscreen: bool,
     pub immersive_corner_alphas: [f32; 4],
     pub immersive_corner_targets: [f32; 4],
     /// Permanently auto-hiding iPadOS-style bottom-center home-indicator pill opacity (`0.0..=1.0`),
@@ -1629,6 +1633,7 @@ impl Default for LyricsViewState {
             progress_bar_rect: RectF::default(),
             volume_bar_rect: RectF::default(),
             immersive_mode: false,
+            is_fullscreen: false,
             immersive_corner_alphas: [1.0, 1.0, 1.0, 1.0],
             immersive_corner_targets: [1.0, 1.0, 1.0, 1.0],
             bottom_pill_alpha: 0.0,
@@ -2881,17 +2886,28 @@ impl LyricsViewState {
         // only refresh strips when the 30 Hz aurora/background or layout/visibility actually changed!).
         let close_btn = RectF::new(win_rect.x + 20.0, top_y, btn_h, btn_h);
         let close_x = win_rect.right() - 18.0 - btn_h;
-        let max_x = close_x - 8.0 - btn_h;
-        let min_x = max_x - 8.0 - btn_h;
+        let (max_x, min_x, fs_btn, fs_exit_txt_w) = if self.is_fullscreen {
+            let min_x = close_x - 8.0 - btn_h;
+            let exit_lbl = crate::i18n::translate_ui_text("退出全屏");
+            let txt_w = r.measure_single_line_text_width(exit_lbl.as_ref(), 12.2, 600);
+            let fs_pill_w = (txt_w + 16.0 + 6.0 + 26.0).clamp(96.0, 214.0);
+            let fs_btn = RectF::new(min_x - 14.0 - fs_pill_w, top_y, fs_pill_w, btn_h);
+            (min_x, min_x, fs_btn, txt_w)
+        } else {
+            let max_x = close_x - 8.0 - btn_h;
+            let min_x = max_x - 8.0 - btn_h;
+            let fs_btn = RectF::new(min_x - 14.0 - btn_h, top_y, btn_h, btn_h);
+            (max_x, min_x, fs_btn, 0.0)
+        };
         let lt_pill_w = match self.listen_together_pill {
             Some((true, _)) => 126.0f32,
             Some((false, _)) => 78.0f32,
             None => 0.0f32,
         };
         let tr_left = if lt_pill_w > 0.0 {
-            min_x - 12.0 - lt_pill_w
+            fs_btn.x - 12.0 - lt_pill_w
         } else {
-            min_x
+            fs_btn.x
         };
         const BR_PILL_W: f32 = 5.0 * 2.0 + 32.0 * 3.0 + 6.0 * 2.0; // 118.0 DIP
         const BR_PILL_H: f32 = 32.0 + 5.0 * 2.0; // 42.0 DIP
@@ -2950,6 +2966,8 @@ impl LyricsViewState {
                 glass_write_gen: r.glass_snapshot_write_gen(),
                 in_transition_sheet: r.is_in_lyrics_transition_sheet(),
                 free_blur: self.music_free_blur,
+                is_fullscreen: self.is_fullscreen,
+                tr_left_q: (tr_left * 2.0).round() as i32,
                 win_x_q: (win_rect.x * 2.0).round() as i32,
                 win_y_q: (win_rect.y * 2.0).round() as i32,
                 win_w_q: (win_rect.w * 2.0).round() as i32,
@@ -2982,12 +3000,12 @@ impl LyricsViewState {
 
         // Collect top-bar control hit zones and append them at the very END of `draw()` so
         // top-bar controls ALWAYS take priority over lyric rows in `hit_test_click` (`.iter().rev()`).
-        let mut top_bar_hit_zones: Vec<LyricsHitZone> = Vec::with_capacity(5);
+        let mut top_bar_hit_zones: Vec<LyricsHitZone> = Vec::with_capacity(6);
         // Airy micro-elevation for floating glass controls over Lyrics aurora (calibrated to iPadOS 26: ~0.26)
         let prev_glass_sh_scale = r.glass_shadow_scale();
         r.set_glass_shadow_scale(0.26);
 
-        // Top-Left Close Chevron Circle (hidden cleanly in Immersive Mode until mouse nears top-left)
+        // Top-Left Close Chevron Circle (hidden cleanly in Immersive/Fullscreen Mode until revealed)
         if a_tl > 0.02 {
             let pushed_tl = if a_tl < 0.995 {
                 r.push_opacity_layer(close_btn.inset(-14.0, -14.0), a_tl)
@@ -3017,7 +3035,7 @@ impl LyricsViewState {
             }
         }
 
-        // Top-Right Unified Window Controls (`─`, `□`, `×`) + permanent NetEase `一起听` pill
+        // Top-Right Unified Controls (Fullscreen toggle + Window Controls + optional NetEase `一起听`)
         if a_tr > 0.02 {
             let tr_bounds = RectF::new(
                 tr_left - 14.0,
@@ -3031,7 +3049,7 @@ impl LyricsViewState {
                 false
             };
             if let Some((lt_active, ref lt_lbl)) = self.listen_together_pill.clone() {
-                let lt_r = RectF::new(min_x - 12.0 - lt_pill_w, top_y, lt_pill_w, btn_h);
+                let lt_r = RectF::new(fs_btn.x - 12.0 - lt_pill_w, top_y, lt_pill_w, btn_h);
                 let lt_hov = lt_r.contains(hovered_pt.0, hovered_pt.1);
                 r.draw_liquid_glass_floating_button(
                     lt_r,
@@ -3078,7 +3096,54 @@ impl LyricsViewState {
                     });
                 }
             }
-            for (wx, wic, wact, is_cls) in [
+            {
+                let fs_hov = fs_btn.contains(hovered_pt.0, hovered_pt.1);
+                r.draw_liquid_glass_floating_button(
+                    fs_btn,
+                    btn_r,
+                    GlassBtnVariant::Regular,
+                    fs_hov,
+                    mouse_down,
+                    hovered_pt,
+                    glass_off,
+                );
+                let fg = if fs_hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Color::rgba(255, 255, 255, 0.90)
+                };
+                if self.is_fullscreen {
+                    let content_w = (16.0 + 6.0 + fs_exit_txt_w).min(fs_btn.w - 16.0);
+                    let start_x = fs_btn.center_x() - content_w * 0.5;
+                    let ic_r = RectF::new(start_x, fs_btn.center_y() - 8.0, 16.0, 16.0);
+                    r.draw_icon(SfIcon::FullscreenExit, ic_r, fg);
+                    r.draw_text(
+                        "退出全屏",
+                        RectF::new(
+                            ic_r.right() + 6.0,
+                            fs_btn.y,
+                            (fs_btn.right() - ic_r.right() - 10.0).max(20.0),
+                            fs_btn.h,
+                        ),
+                        12.2,
+                        600,
+                        fg,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                } else {
+                    r.draw_icon(SfIcon::FullscreenEnter, fs_btn.inset(9.5, 9.5), fg);
+                }
+                if a_tr > 0.20 {
+                    top_bar_hit_zones.push(LyricsHitZone {
+                        rect: fs_btn,
+                        action: LyricsHitAction::ToggleFullscreen,
+                        line_idx: None,
+                    });
+                }
+            }
+            let win_btns: [(f32, SfIcon, LyricsHitAction, bool); 3] = [
                 (min_x, SfIcon::WinMinimize, LyricsHitAction::WinMinimize, false),
                 (
                     max_x,
@@ -3091,7 +3156,11 @@ impl LyricsViewState {
                     false,
                 ),
                 (close_x, SfIcon::WinClose, LyricsHitAction::WinClose, true),
-            ] {
+            ];
+            for (idx, (wx, wic, wact, is_cls)) in win_btns.into_iter().enumerate() {
+                if self.is_fullscreen && idx == 1 {
+                    continue;
+                }
                 let wb = RectF::new(wx, top_y, btn_h, btn_h);
                 let whov = wb.contains(hovered_pt.0, hovered_pt.1);
                 r.draw_liquid_glass_floating_button(

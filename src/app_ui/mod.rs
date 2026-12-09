@@ -65,6 +65,8 @@ pub const WM_APP_TRAY_FORCE_EXIT: u32 = 0x801D;
 pub const WM_APP_TRAY_UPDATE_TOOLTIP: u32 = 0x801E;
 /// Custom Win32 message posted by single-instance handoff so `wnd_proc` restores & focuses a tray-hidden window cleanly.
 pub const WM_APP_TRAY_RESTORE_WINDOW: u32 = 0x801F;
+/// Custom Win32 message posted when toggling borderless fullscreen mode on Lyrics or Visualizer.
+pub const WM_APP_SYNC_FULLSCREEN_WINDOW: u32 = 0x8020;
 
 static SMTC_POLL_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
@@ -462,6 +464,7 @@ pub struct AppUi {
     smtc_pub_thumb_key: String,
     pub spinner_phase: f32,
     pub is_window_maximized: bool,
+    pub is_window_fullscreen: bool,
     pub is_window_focused: bool,
     pub is_window_minimized: bool,
     pub current_monitor_hz: u32,

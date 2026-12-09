@@ -1083,12 +1083,100 @@ impl AppUi {
     }
 
     // ========================================================================
+    // Borderless Fullscreen Mode (Lyrics Overlay & Visualizer Page)
+    // ========================================================================
+
+    /// Fullscreen is eligible ONLY when the Lyrics overlay OR the Visualizer page is active.
+    #[inline]
+    pub fn can_enter_fullscreen(&self) -> bool {
+        self.show_lyrics_overlay || self.route == PageRoute::Visualizer
+    }
+
+    /// Enters or exits borderless fullscreen mode cleanly.
+    /// - Refuses entering fullscreen on ineligible routes (`!can_enter_fullscreen()`).
+    /// - Mutually exclusive with Minimal Mode: entering fullscreen exits Minimal Mode first.
+    /// - Posts `WM_APP_SYNC_FULLSCREEN_WINDOW` so `wnd_proc` applies Win32 placement safely outside `WIN_CTX`.
+    pub fn set_fullscreen_mode(&mut self, enable: bool) -> bool {
+        if enable {
+            if !self.can_enter_fullscreen() {
+                return false;
+            }
+            if self.is_window_fullscreen {
+                return true;
+            }
+            if self.minimal_mode {
+                self.set_minimal_mode(false);
+            }
+            self.is_window_fullscreen = true;
+            self.show_queue_popover = false;
+            self.show_more_popover = false;
+            self.show_output_device_popover = false;
+            self.context_menu = None;
+            self.narrow_sidebar_overlay_open = false;
+            self.search_focused = false;
+            self.backdrop_fp.valid = false;
+            let now = Instant::now();
+            self.last_mouse_move_at = now;
+            self.last_user_interaction_at = now;
+            self.immersive_viz_hud_alpha = 1.0;
+            self.lyrics_view.is_fullscreen = true;
+            self.lyrics_view.on_viewport_changed();
+        } else {
+            if !self.is_window_fullscreen {
+                return false;
+            }
+            self.is_window_fullscreen = false;
+            self.backdrop_fp.valid = false;
+            let now = Instant::now();
+            self.last_mouse_move_at = now;
+            self.last_user_interaction_at = now;
+            self.immersive_viz_hud_alpha = 1.0;
+            self.lyrics_view.is_fullscreen = false;
+            self.lyrics_view.on_viewport_changed();
+        }
+        if self.wake_hwnd != 0 {
+            unsafe {
+                let hw = windows::Win32::Foundation::HWND(
+                    self.wake_hwnd as *mut std::ffi::c_void,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hw),
+                    WM_APP_SYNC_FULLSCREEN_WINDOW,
+                    windows::Win32::Foundation::WPARAM(usize::from(enable)),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+        true
+    }
+
+    /// Toggles borderless fullscreen mode. Always allows exiting; only enters on Lyrics or Visualizer.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        if self.is_window_fullscreen {
+            self.set_fullscreen_mode(false)
+        } else {
+            self.set_fullscreen_mode(true)
+        }
+    }
+
+    /// Automatically exits fullscreen if the user navigated away from BOTH Lyrics overlay and Visualizer.
+    #[inline]
+    pub fn sync_fullscreen_eligibility(&mut self) {
+        if self.is_window_fullscreen && !self.can_enter_fullscreen() {
+            let _ = self.set_fullscreen_mode(false);
+        }
+    }
+
+    // ========================================================================
     // Minimal Mode (Compact Sidebar-Width Square Window: Sidebar/List + Bottom Now Playing Bar)
     // ========================================================================
 
     pub fn set_minimal_mode(&mut self, enable: bool) {
         if self.minimal_mode == enable {
             return;
+        }
+        if enable && self.is_window_fullscreen {
+            let _ = self.set_fullscreen_mode(false);
         }
         self.minimal_mode = enable;
         if enable {
@@ -2690,7 +2778,11 @@ impl AppUi {
         let bh = Theme::TOP_BAR_H;
         let br = Theme::TOP_BAR_RADIUS;
 
-        let reopen_t = (1.0 - sb_open_t).clamp(0.0, 1.0);
+        let reopen_t = if self.is_window_fullscreen {
+            0.0
+        } else {
+            (1.0 - sb_open_t).clamp(0.0, 1.0)
+        };
         if reopen_t > 0.01 {
             let sb_btn = RectF::new(lx, ty, bh, bh);
             let sb_hov = reopen_t > 0.45 && sb_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -2767,8 +2859,89 @@ impl AppUi {
             },
         });
 
-        // Top-right Unified Liquid Glass Window Controls (`─`, `□`, `×`) — identical geometry & material
+        // Top-right Unified Liquid Glass Window Controls
         let cls_r = RectF::new(area.right() - 18.0 - bh, ty, bh, bh);
+        if self.is_window_fullscreen {
+            let min_r = RectF::new(cls_r.x - 8.0 - bh, ty, bh, bh);
+            for (wr, ic, is_close, act) in [
+                (min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
+                (cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
+            ] {
+                let hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                r.draw_liquid_glass_floating_button(
+                    wr,
+                    br,
+                    if is_close && hov {
+                        GlassBtnVariant::Tinted(Theme::ACCENT_RED)
+                    } else {
+                        GlassBtnVariant::Regular
+                    },
+                    hov,
+                    self.mouse_down,
+                    self.mouse_pos,
+                    self.glass_off(),
+                );
+                r.draw_icon(
+                    ic,
+                    wr.inset(9.5, 9.5),
+                    if hov {
+                        Theme::TEXT_PRIMARY
+                    } else {
+                        Theme::TEXT_SECONDARY
+                    },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: wr,
+                    action: act,
+                });
+            }
+
+            // One-click Exit Full Screen Liquid Glass pill (`[FullscreenExit] 退出全屏`)
+            let exit_lbl = crate::i18n::translate_ui_text("退出全屏");
+            let txt_w = r.measure_single_line_text_width(exit_lbl.as_ref(), 12.2, 600);
+            let pill_w = (txt_w + 16.0 + 6.0 + 26.0).clamp(96.0, 214.0);
+            let fs_pill = RectF::new(min_r.x - 14.0 - pill_w, ty, pill_w, bh);
+            let fs_hov = fs_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.draw_liquid_glass_floating_button(
+                fs_pill,
+                br,
+                GlassBtnVariant::Regular,
+                fs_hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+            let fg = if fs_hov {
+                Theme::TEXT_PRIMARY
+            } else {
+                Color::rgba(255, 255, 255, 0.90)
+            };
+            let content_w = (16.0 + 6.0 + txt_w).min(fs_pill.w - 16.0);
+            let start_x = fs_pill.center_x() - content_w * 0.5;
+            let ic_r = RectF::new(start_x, fs_pill.center_y() - 8.0, 16.0, 16.0);
+            r.draw_icon(SfIcon::FullscreenExit, ic_r, fg);
+            r.draw_text(
+                "退出全屏",
+                RectF::new(
+                    ic_r.right() + 6.0,
+                    fs_pill.y,
+                    (fs_pill.right() - ic_r.right() - 10.0).max(20.0),
+                    fs_pill.h,
+                ),
+                12.2,
+                600,
+                fg,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: fs_pill,
+                action: UiAction::ToggleFullscreen,
+            });
+            return;
+        }
+
         let max_r = RectF::new(cls_r.x - 8.0 - bh, ty, bh, bh);
         let min_r = RectF::new(max_r.x - 8.0 - bh, ty, bh, bh);
 
@@ -2815,11 +2988,39 @@ impl AppUi {
             });
         }
 
-        // Top-right Unified Liquid Glass Functional Buttons (Listen Together icon [NetEase], Minimal Mode, Settings •••) — same 34px centerline!
+        // Top-right Unified Liquid Glass Functional Buttons (Listen Together [NetEase], Fullscreen [Visualizer], Minimal Mode, Settings •••)
         let more_r = RectF::new(min_r.x - 14.0 - bh, ty, bh, bh);
         let min_mode_r = RectF::new(more_r.x - 8.0 - bh, ty, bh, bh);
+        let mut next_left_anchor = min_mode_r.x;
+        if self.route == PageRoute::Visualizer {
+            let fs_r = RectF::new(next_left_anchor - 8.0 - bh, ty, bh, bh);
+            next_left_anchor = fs_r.x;
+            let hov = fs_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.draw_liquid_glass_floating_button(
+                fs_r,
+                br,
+                GlassBtnVariant::Regular,
+                hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+            r.draw_icon(
+                SfIcon::FullscreenEnter,
+                fs_r.inset(9.5, 9.5),
+                if hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: fs_r,
+                action: UiAction::ToggleFullscreen,
+            });
+        }
         if let Some((lt_active, _)) = self.build_listen_together_pill_info() {
-            let lt_r = RectF::new(min_mode_r.x - 8.0 - bh, ty, bh, bh);
+            let lt_r = RectF::new(next_left_anchor - 8.0 - bh, ty, bh, bh);
             self.lt_btn_anchor = lt_r;
             let lt_hov = lt_r.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_floating_button(

@@ -6122,3 +6122,562 @@ fn album_transitions_real_d2d_switch_and_offscreen_close_zero_errors() {
         }
     }
 }
+
+#[test]
+fn fullscreen_eligibility_auto_exit_and_minimal_mode_mutual_exclusion() {
+    let mut ui = AppUi::new(0);
+
+    // 1. Disallowed on non-Lyrics / non-Visualizer routes
+    for route in [
+        PageRoute::Home,
+        PageRoute::Browse,
+        PageRoute::Radio,
+        PageRoute::Search,
+        PageRoute::LibSongs,
+        PageRoute::LibAlbums,
+        PageRoute::LocalMusic,
+        PageRoute::Settings,
+    ] {
+        ui.route = route.clone();
+        ui.show_lyrics_overlay = false;
+        assert!(!ui.can_enter_fullscreen(), "route {route:?} must not allow fullscreen");
+        assert!(!ui.set_fullscreen_mode(true));
+        assert!(!ui.is_window_fullscreen);
+    }
+
+    // 2. Allowed on Lyrics overlay over Home; closing Lyrics auto-exits fullscreen
+    ui.route = PageRoute::Home;
+    ui.execute_action(UiAction::ToggleLyricsOverlay);
+    assert!(ui.show_lyrics_overlay);
+    assert!(ui.can_enter_fullscreen());
+    assert!(ui.set_fullscreen_mode(true));
+    assert!(ui.is_window_fullscreen);
+    assert!(ui.lyrics_view.is_fullscreen);
+
+    ui.handle_lyrics_action(LyricsHitAction::CloseLyrics);
+    assert!(!ui.show_lyrics_overlay);
+    assert!(!ui.is_window_fullscreen, "closing Lyrics over Home must auto-exit fullscreen");
+    assert!(!ui.lyrics_view.is_fullscreen);
+
+    // 3. Allowed on Visualizer; opening + closing Lyrics over Visualizer KEEPS fullscreen
+    ui.navigate_to(PageRoute::Visualizer);
+    assert!(ui.can_enter_fullscreen());
+    ui.execute_action(UiAction::ToggleFullscreen);
+    assert!(ui.is_window_fullscreen);
+
+    ui.execute_action(UiAction::ToggleLyricsOverlay);
+    assert!(ui.show_lyrics_overlay);
+    assert!(ui.is_window_fullscreen);
+
+    ui.execute_action(UiAction::ToggleLyricsOverlay);
+    assert!(!ui.show_lyrics_overlay);
+    assert!(ui.is_window_fullscreen, "closing Lyrics while underlying route is Visualizer keeps fullscreen");
+
+    // 4. Navigating away from Visualizer (to Settings, Home, or Back) auto-exits fullscreen
+    ui.navigate_to(PageRoute::Settings);
+    assert!(!ui.is_window_fullscreen, "navigating from Visualizer to Settings must auto-exit fullscreen");
+
+    ui.navigate_to(PageRoute::Visualizer);
+    assert!(ui.set_fullscreen_mode(true));
+    ui.execute_action(UiAction::NavigateBack);
+    assert_eq!(ui.route, PageRoute::Settings);
+    assert!(!ui.is_window_fullscreen, "NavigateBack away from Visualizer must auto-exit fullscreen");
+
+    // 5. Mutual exclusion with Minimal Mode in BOTH directions
+    ui.navigate_to(PageRoute::Visualizer);
+    assert!(ui.set_fullscreen_mode(true));
+    assert!(ui.is_window_fullscreen);
+    ui.set_minimal_mode(true);
+    assert!(ui.minimal_mode);
+    assert!(!ui.is_window_fullscreen, "entering Minimal Mode while fullscreen must exit fullscreen first");
+
+    // Entering fullscreen while in Minimal Mode (on Visualizer) must exit Minimal Mode first
+    assert!(ui.set_fullscreen_mode(true));
+    assert!(ui.is_window_fullscreen);
+    assert!(!ui.minimal_mode, "entering fullscreen while in Minimal Mode must exit Minimal Mode first");
+
+    // WindowToggleMaximize while fullscreen cleanly exits fullscreen
+    ui.execute_action(UiAction::WindowToggleMaximize);
+    assert!(!ui.is_window_fullscreen);
+}
+
+#[test]
+fn fullscreen_escape_layered_priority_and_shortcut_toggle() {
+    let mut ui = AppUi::new(0);
+    ui.route = PageRoute::Home;
+
+    // Shortcut on ineligible route is a no-op
+    assert!(!ui.toggle_fullscreen_from_shortcut());
+    assert!(!ui.is_window_fullscreen);
+
+    // Open Lyrics overlay -> shortcut enters fullscreen
+    ui.show_lyrics_overlay = true;
+    assert!(ui.toggle_fullscreen_from_shortcut());
+    assert!(ui.is_window_fullscreen);
+
+    // Stack modal -> context menu -> popover -> inline search over fullscreen Lyrics
+    ui.close_prompt_open = true;
+    ui.context_menu = Some(ContextMenuState {
+        anchor: RectF::new(100.0, 100.0, 32.0, 32.0),
+        target: ContextMenuTarget::NowPlaying,
+        show_playlist_submenu: false,
+        show_artist_submenu: false,
+        from_lyrics: true,
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+        menu_rect: RectF::default(),
+    });
+    ui.show_queue_popover = true;
+    ui.search_focused = true;
+
+    // 1st Esc: closes close_prompt modal only
+    assert!(ui.handle_escape_key());
+    assert!(!ui.close_prompt_open);
+    assert!(ui.context_menu.is_some());
+    assert!(ui.is_window_fullscreen);
+    assert!(ui.show_lyrics_overlay);
+
+    // 2nd Esc: closes context menu only
+    assert!(ui.handle_escape_key());
+    assert!(ui.context_menu.is_none());
+    assert!(ui.show_queue_popover);
+    assert!(ui.is_window_fullscreen);
+
+    // 3rd Esc: closes queue popover only
+    assert!(ui.handle_escape_key());
+    assert!(!ui.show_queue_popover);
+    assert!(ui.search_focused);
+    assert!(ui.is_window_fullscreen);
+
+    // 4th Esc: unfocuses inline search only
+    assert!(ui.handle_escape_key());
+    assert!(!ui.search_focused);
+    assert!(ui.is_window_fullscreen);
+    assert!(ui.show_lyrics_overlay);
+
+    // 5th Esc: exits fullscreen FIRST while leaving Lyrics overlay OPEN!
+    assert!(ui.handle_escape_key());
+    assert!(!ui.is_window_fullscreen, "Esc must exit fullscreen before closing Lyrics");
+    assert!(ui.show_lyrics_overlay, "Lyrics overlay must stay open after exiting fullscreen via Esc");
+
+    // 6th Esc: closes Lyrics overlay
+    assert!(ui.handle_escape_key());
+    assert!(!ui.show_lyrics_overlay);
+
+    // Blocking modal prevents entering fullscreen via shortcut
+    ui.route = PageRoute::Visualizer;
+    ui.close_prompt_open = true;
+    assert!(!ui.toggle_fullscreen_from_shortcut());
+    assert!(!ui.is_window_fullscreen);
+
+    ui.close_prompt_open = false;
+    assert!(ui.toggle_fullscreen_from_shortcut());
+    assert!(ui.is_window_fullscreen);
+    assert!(ui.toggle_fullscreen_from_shortcut());
+    assert!(!ui.is_window_fullscreen);
+}
+
+#[test]
+fn fullscreen_hud_autohide_and_reduce_motion_snap() {
+    // 1. Visualizer HUD target policy
+    // Fullscreen: mouse move reveals (1.0), idle fades (0.0), edge hover holds until 6.0s
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 410.0), 0.2, true, false, false, false), 1.0);
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 410.0), 3.1, true, false, false, false), 0.0);
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 40.0), 4.0, true, false, false, false), 1.0);
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 40.0), 6.2, true, false, false, false), 0.0);
+    // In fullscreen, left-edge sidebar region does NOT hold HUD because sidebar is hidden
+    assert_eq!(eval_visualizer_hud_target(820.0, (40.0, 410.0), 3.5, true, true, false, false), 0.0);
+    // reduce_motion in fullscreen STILL auto-hides on idle (snaps cleanly instead of locking visible)
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 410.0), 0.2, true, false, true, false), 1.0);
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 410.0), 3.2, true, false, true, false), 0.0);
+    // Windowed non-instrument reduce_motion preserves always-visible HUD
+    assert_eq!(eval_visualizer_hud_target(820.0, (640.0, 410.0), 5.0, false, true, true, false), 1.0);
+
+    // 2. Lyrics corner hotzone covers widened top-right fullscreen pill & fades cleanly on idle
+    let win = RectF::new(0.0, 0.0, 1280.0, 820.0);
+    let tr_hover = crate::lyrics_view::eval_immersive_corner_targets(win, (1010.0, 30.0), 0.1, true, false);
+    assert_eq!(tr_hover[1], 1.0, "widened top-right corner hotzone must reveal Exit Full Screen pill");
+    let idle = crate::lyrics_view::eval_immersive_corner_targets(win, (1010.0, 30.0), 3.0, true, false);
+    assert_eq!(idle, [0.0, 0.0, 0.0, 0.0], "idle past 2.4s must hide all four corners");
+}
+
+#[test]
+fn offscreen_d2d_fullscreen_lyrics_and_visualizer_visual_proof() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    crate::audio_viz::set_viz_subscribed(false);
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightFullscreenProofTest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_FULLSCREEN_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // Build synthetic rich midnight-indigo/rose album cover so Lyrics aurora & Visualizer look authentic
+    let art_url = "https://proof.amlight.local/covers/fullscreen_aurora.jpg";
+    let pal = [
+        Color::rgb(212, 52, 96),
+        Color::rgb(52, 134, 224),
+        Color::rgb(24, 38, 108),
+        Color::rgb(242, 146, 86),
+    ];
+    let make_cover = |size: u32| -> crate::d2d_renderer::DecodedArtworkCpu {
+        let mut pixels = vec![0u8; (size * size * 4) as usize];
+        let s = size as f32;
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        for y in 0..size {
+            let v = (y as f32) / (s - 1.0).max(1.0);
+            for x in 0..size {
+                let u = (x as f32) / (s - 1.0).max(1.0);
+                let mut r = (24.0 * (1.0 - u) + 56.0 * u) * (1.0 - v)
+                    + (186.0 * (1.0 - u) + 232.0 * u) * v;
+                let mut g = (42.0 * (1.0 - u) + 128.0 * u) * (1.0 - v)
+                    + (44.0 * (1.0 - u) + 124.0 * u) * v;
+                let mut b = (118.0 * (1.0 - u) + 216.0 * u) * (1.0 - v)
+                    + (92.0 * (1.0 - u) + 88.0 * u) * v;
+                let dist = ((x as f32 - cx).hypot(y as f32 - cy)) / (s * 0.5);
+                if (dist - 0.52).abs() < 0.055 {
+                    let k = 1.0 - ((dist - 0.52).abs() / 0.055);
+                    r += (255.0 - r) * (0.72 * k);
+                    g += (224.0 - g) * (0.72 * k);
+                    b += (196.0 - b) * (0.72 * k);
+                } else if dist < 0.22 {
+                    let k = (1.0 - dist / 0.22) * 0.42;
+                    r += (255.0 - r) * k;
+                    g += (246.0 - g) * k;
+                    b += (232.0 - b) * k;
+                }
+                let off = ((y * size + x) * 4) as usize;
+                pixels[off] = b.clamp(0.0, 255.0) as u8;
+                pixels[off + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[off + 2] = r.clamp(0.0, 255.0) as u8;
+                pixels[off + 3] = 255;
+            }
+        }
+        crate::d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: size,
+            height: size,
+            palette: pal,
+        }
+    };
+    assert!(renderer.upload_decoded_artwork(art_url.to_string(), make_cover(256), true));
+    assert!(renderer.upload_decoded_artwork(art_url.to_string(), make_cover(256), false));
+
+    let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <body>
+    <div>
+      <p begin="00:08.000" end="00:13.000">
+        <span begin="00:08.000" end="00:09.600">Midnight </span>
+        <span begin="00:09.600" end="00:11.200">waves </span>
+        <span begin="00:11.200" end="00:13.000">drift across the bay</span>
+      </p>
+      <p begin="00:13.200" end="00:19.000">
+        <span begin="00:13.200" end="00:14.700">Silver </span>
+        <span begin="00:14.700" end="00:16.400">lights </span>
+        <span begin="00:16.400" end="00:19.000">linger in the velvet sky</span>
+      </p>
+      <p begin="00:19.200" end="00:25.000">
+        <span begin="00:19.200" end="00:21.000">Hold the </span>
+        <span begin="00:21.000" end="00:22.800">echoes </span>
+        <span begin="00:22.800" end="00:25.000">until morning wakes</span>
+      </p>
+      <p begin="00:25.200" end="00:31.000">
+        <span begin="00:25.200" end="00:27.500">Every heartbeat </span>
+        <span begin="00:27.500" end="00:31.000">paints the horizon warm</span>
+      </p>
+    </div>
+  </body>
+</tt>"#;
+    let parsed_lyrics = lyrics::parse_any_lyrics_file(ttml).expect("parse sample TTML");
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = false;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.window_corner_radius = 18.0;
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title = "Velvet Horizon".to_string();
+    ui.smtc.artist = "Aurora Synth Ensemble".to_string();
+    ui.smtc.album = "Midnight Resonance".to_string();
+    ui.smtc.artwork_url = Some(art_url.to_string());
+    ui.smtc.duration_sec = 218.0;
+    ui.smtc.position_sec = 15.8;
+    ui.playhead_anchor_sec = 15.8;
+    ui.playhead_anchor_inst = Instant::now();
+    ui.smtc.audio_quality = Some("Hi-Res 无损 ALAC · 24-bit / 96 kHz".to_string());
+    ui.current_lyrics_key = "proof:velvet_horizon".to_string();
+    ui.attach_current_lyrics(Some(parsed_lyrics));
+    ui.lyrics_loading = false;
+
+    // 1. Lyrics Fullscreen — HUD visible (mouse recently moved near top-right)
+    ui.route = PageRoute::Home;
+    ui.execute_action(UiAction::ToggleLyricsOverlay);
+    ui.lyrics_open_spring.snap(1.0);
+    ui.lyrics_view.center_layout_spring.snap(0.0);
+    ui.lyrics_view.lyrics_reveal_progress = 1.0;
+    assert!(ui.set_fullscreen_mode(true));
+    ui.on_mouse_move(1110.0, 30.0);
+    for _ in 0..24 {
+        ui.smtc.position_sec = 15.8;
+        ui.playhead_anchor_sec = 15.8;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    assert!(
+        ui.lyrics_view.immersive_corner_alphas[1] > 0.95,
+        "top-right HUD must be revealed in Lyrics fullscreen on mouse movement"
+    );
+    assert!(
+        ui.lyrics_view
+            .hit_zones
+            .iter()
+            .any(|z| matches!(z.action, LyricsHitAction::ToggleFullscreen)),
+        "Lyrics fullscreen visible HUD must register ToggleFullscreen hit zone"
+    );
+    assert!(
+        !ui.lyrics_view
+            .hit_zones
+            .iter()
+            .any(|z| matches!(z.action, LyricsHitAction::WinToggleMaximize)),
+        "Lyrics fullscreen must omit redundant WinToggleMaximize button"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("01_lyrics_fullscreen_hud_visible.png"))
+            .expect("save 01_lyrics_fullscreen_hud_visible.png");
+    }
+
+    // 2. Lyrics Fullscreen — HUD auto-hidden on idle (all corner hit regions gated!)
+    ui.mouse_pos = (160.0, 410.0);
+    ui.last_mouse_move_at = Instant::now() - std::time::Duration::from_secs(6);
+    ui.last_user_interaction_at = Instant::now() - std::time::Duration::from_secs(6);
+    for _ in 0..45 {
+        ui.smtc.position_sec = 15.8;
+        ui.playhead_anchor_sec = 15.8;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.step_and_render_ex(&mut renderer, 0.032, true);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    assert!(
+        ui.lyrics_view.immersive_corner_alphas.iter().all(|&a| a < 0.02),
+        "idle Lyrics fullscreen must auto-hide all four corners, got {:?}",
+        ui.lyrics_view.immersive_corner_alphas
+    );
+    assert!(
+        !ui.lyrics_view.hit_zones.iter().any(|z| matches!(
+            z.action,
+            LyricsHitAction::ToggleFullscreen
+                | LyricsHitAction::CloseLyrics
+                | LyricsHitAction::WinMinimize
+                | LyricsHitAction::WinClose
+        )),
+        "hidden Lyrics fullscreen HUD must gate all top-corner hit zones"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("02_lyrics_fullscreen_hud_hidden.png"))
+            .expect("save 02_lyrics_fullscreen_hud_hidden.png");
+    }
+
+    // 3. Visualizer Fullscreen — HUD visible + sidebar hidden across ALL 7 styles
+    ui.navigate_to(PageRoute::Visualizer);
+    ui.route_trans = 1.0;
+    ui.settings.sidebar_collapsed = false;
+    ui.sidebar_open_spring.snap(1.0);
+    assert!(ui.set_fullscreen_mode(true));
+
+    let sr = 48_000u32;
+    let mut accum = crate::audio_viz::ForensicAccumulator::new(sr);
+    let block_len = 960usize;
+    let mut pcm = vec![[0.0f32; 2]; block_len];
+    let mut phase = 0.0f64;
+    let pi2 = std::f64::consts::TAU;
+    let mut feed_viz_frames = |ui: &mut AppUi, renderer: &mut D2DRenderer, count: usize, dt: f32| {
+        for fi in 0..count {
+            let beat = ((fi as f32) * 0.30).sin().max(0.0).powf(2.0);
+            for s in pcm.iter_mut() {
+                let t = phase / (sr as f64);
+                let l = ((pi2 * 65.4 * t).sin() as f32) * (0.30 + 0.28 * beat)
+                    + ((pi2 * 261.6 * t).sin() as f32) * 0.18
+                    + ((pi2 * 1046.5 * t).sin() as f32) * 0.12
+                    + ((pi2 * 4800.0 * t).sin() as f32) * 0.07;
+                let r = ((pi2 * 65.4 * t).sin() as f32) * (0.30 + 0.28 * beat)
+                    + ((pi2 * 329.6 * t + 0.6).sin() as f32) * 0.18
+                    + ((pi2 * 1318.5 * t + 0.4).sin() as f32) * 0.12
+                    + ((pi2 * 6400.0 * t + 1.0).sin() as f32) * 0.07;
+                *s = [l.clamp(-0.92, 0.92), r.clamp(-0.92, 0.92)];
+                phase += 1.0;
+            }
+            crate::audio_viz::feed_synthetic_stereo_for_capture(
+                "Studio DAC USB Audio",
+                sr,
+                24,
+                &pcm,
+                &mut accum,
+            );
+            crate::audio_viz::set_viz_subscribed(false);
+            ui.step_and_render_ex(renderer, dt, true);
+        }
+    };
+
+    // Smoke-verify ALL 7 visualizer styles render cleanly edge-to-edge in fullscreen with sidebar hidden
+    for (idx, &st) in VizStyle::ALL.iter().enumerate() {
+        ui.viz_state.style = st;
+        ui.on_mouse_move(1090.0 + (idx as f32) * 4.0, 30.0);
+        feed_viz_frames(&mut ui, &mut renderer, 2, 1.0 / 60.0);
+        assert_eq!(
+            renderer.total_d2d_end_draw_errors(),
+            0,
+            "fullscreen visualizer style {st:?} produced D2D EndDraw errors"
+        );
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ToggleSidebar)),
+            "fullscreen visualizer style {st:?} must hide sidebar & sidebar reopen button"
+        );
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ToggleFullscreen)),
+            "fullscreen visualizer style {st:?} must expose exit-fullscreen pill when HUD is revealed"
+        );
+    }
+
+    // Capture 03_viz_fullscreen_hud_visible.png on OsuCircle (vibrant full-window edge-to-edge canvas + revealed HUD)
+    ui.viz_state.style = VizStyle::OsuCircle;
+    for step in 0..16 {
+        ui.on_mouse_move(1104.0 + (step as f32) * 0.75, 30.0);
+        feed_viz_frames(&mut ui, &mut renderer, 1, 1.0 / 60.0);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    assert!(
+        ui.immersive_viz_hud_alpha > 0.95,
+        "expected visible HUD alpha > 0.95, got {}",
+        ui.immersive_viz_hud_alpha
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ToggleFullscreen)),
+        "visible Visualizer fullscreen HUD must register ToggleFullscreen pill"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::TogglePlayPause)),
+        "visible Visualizer fullscreen HUD must register MiniPlayer playback controls"
+    );
+    assert!(
+        ui.viz_state
+            .hit_zones
+            .iter()
+            .any(|z| matches!(z.action, VizHitAction::SelectStyle(_))),
+        "visible Visualizer fullscreen HUD must register style switcher pills"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("03_viz_fullscreen_hud_visible.png"))
+            .expect("save 03_viz_fullscreen_hud_visible.png");
+    }
+
+    // 4. Visualizer Fullscreen — HUD auto-hidden on idle (all chrome & style HUD hit regions gated!)
+    ui.mouse_pos = (640.0, 410.0);
+    ui.last_mouse_move_at = Instant::now() - std::time::Duration::from_secs(10);
+    ui.last_user_interaction_at = Instant::now() - std::time::Duration::from_secs(10);
+    feed_viz_frames(&mut ui, &mut renderer, 60, 0.032);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    assert!(
+        ui.immersive_viz_hud_alpha <= 0.01,
+        "idle Visualizer fullscreen HUD must auto-hide to 0.0, got {}",
+        ui.immersive_viz_hud_alpha
+    );
+    assert!(
+        !ui.hit_regions.iter().any(|h| matches!(
+            h.action,
+            UiAction::ToggleFullscreen
+                | UiAction::TogglePlayPause
+                | UiAction::WindowClose
+                | UiAction::WindowMinimize
+                | UiAction::NavigateBack
+        )),
+        "hidden Visualizer fullscreen chrome must gate ALL top/bottom hit regions"
+    );
+    assert!(
+        !ui.viz_state
+            .hit_zones
+            .iter()
+            .any(|z| matches!(z.action, VizHitAction::SelectStyle(_))),
+        "hidden Visualizer fullscreen HUD must gate style switcher hit zones"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("04_viz_fullscreen_hud_hidden.png"))
+            .expect("save 04_viz_fullscreen_hud_hidden.png");
+    }
+
+    // 5. Verify reduce_motion snaps Visualizer fullscreen HUD immediately on move & idle
+    ui.settings.reduce_motion = true;
+    ui.on_mouse_move(644.0, 410.0);
+    feed_viz_frames(&mut ui, &mut renderer, 1, 1.0 / 60.0);
+    assert_eq!(ui.immersive_viz_hud_alpha, 1.0);
+    ui.last_mouse_move_at = Instant::now() - std::time::Duration::from_secs(10);
+    ui.last_user_interaction_at = Instant::now() - std::time::Duration::from_secs(10);
+    feed_viz_frames(&mut ui, &mut renderer, 1, 1.0 / 60.0);
+    assert_eq!(ui.immersive_viz_hud_alpha, 0.0);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // Flush global synthetic audio ring back to silence for subsequent tests
+    let silence = vec![[0.0f32; 2]; 4096];
+    for _ in 0..16 {
+        crate::audio_viz::feed_synthetic_stereo_for_capture(
+            "Studio DAC USB Audio",
+            sr,
+            24,
+            &silence,
+            &mut accum,
+        );
+        if !crate::audio_viz::is_audio_currently_active() {
+            break;
+        }
+    }
+
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}
