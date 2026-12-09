@@ -6838,3 +6838,261 @@ fn play_container_preserves_shuffle_on_and_jump_queue_index_preserves_original_q
     am_agent::set_desired_shuffle(prev_am_shuf);
     web_am_player::set_desired_shuffle(prev_am_shuf);
 }
+
+#[test]
+fn settings_slider_row_layouts_align_flush_with_18dip_card_right_margin() {
+    let cx = 240.0f32;
+    let py = 300.0f32;
+    for cw in [760.0f32, 680.0, 520.0, 420.0, 340.0] {
+        let card_right = cx + cw;
+        let expected_right = card_right - 18.0;
+
+        let perf = page_settings::compute_perf_threshold_slider_row_layout(cx, py, cw);
+        assert!(
+            (perf.val_r.right() - expected_right).abs() < 0.01,
+            "perf val_r.right()={} must align with card_right-18={} for cw={cw}",
+            perf.val_r.right(),
+            expected_right
+        );
+        assert!(perf.val_r.right() <= card_right - 18.0 + 0.01);
+        assert!(perf.label_r.x >= cx + 18.0);
+        assert!(
+            perf.label_r.right() <= perf.dec_r.x - 8.0 + 0.01,
+            "perf label overlaps dec button for cw={cw}"
+        );
+        assert!(
+            perf.dec_r.right() + 8.0 <= perf.bar_r.x + 0.01,
+            "perf dec button overlaps track for cw={cw}"
+        );
+        assert!(
+            perf.bar_r.w >= 60.0 - 0.01,
+            "perf track width {} too narrow for cw={cw}",
+            perf.bar_r.w
+        );
+        assert!(
+            perf.bar_r.right() + 8.0 <= perf.inc_r.x + 0.01,
+            "perf track overlaps inc button for cw={cw}"
+        );
+        assert!(
+            perf.inc_r.right() + 6.0 <= perf.val_r.x + 0.01,
+            "perf inc button overlaps percentage text for cw={cw}"
+        );
+
+        let fps = page_settings::compute_custom_fps_slider_row_layout(cx, py, cw);
+        assert!(
+            (fps.val_r.right() - expected_right).abs() < 0.01,
+            "fps val_r.right()={} must align with card_right-18={} for cw={cw}",
+            fps.val_r.right(),
+            expected_right
+        );
+        assert!(fps.dec_r.x >= cx + 18.0 - 0.01);
+        assert!(fps.dec_r.right() + 8.0 <= fps.bar_r.x + 0.01);
+        assert!(fps.bar_r.w >= 60.0 - 0.01);
+        assert!(fps.bar_r.right() + 8.0 <= fps.inc_r.x + 0.01);
+        assert!(fps.inc_r.right() + 6.0 <= fps.val_r.x + 0.01);
+    }
+}
+
+#[test]
+fn settings_perf_sliders_and_close_window_tray_real_d2d_zero_errors() {
+    use settings_nav::SettingsSectionId;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let prev_viz_mode = audio_viz::viz_sub_mode();
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightPerfSliderAndTrayTest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_TEST_PERF_SLIDERS_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    ui.settings.close_window_action = CloseWindowAction::Exit;
+    ui.settings.perf_policy.mem_pressure_guard_enabled = true;
+    ui.settings.perf_policy.mem_pressure_threshold_pct = 80;
+    ui.settings.perf_policy.cpu_ample_ceiling_pct = 60;
+    ui.perf_policy_expanded = true;
+    ui.route = PageRoute::Settings;
+    ui.route_trans = 1.0;
+
+    // 1. Render Settings -> Performance with policy expanded, then scroll so threshold sliders sit mid-screen
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Performance));
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let mem_bar_initial = ui
+        .hit_regions
+        .iter()
+        .find_map(|hr| match hr.action {
+            UiAction::ScrubPerfMemPressureThreshold(bar) => Some(bar),
+            _ => None,
+        })
+        .expect("ScrubPerfMemPressureThreshold hit region must exist when perf policy expanded");
+    if mem_bar_initial.y > 540.0 || mem_bar_initial.y < 180.0 {
+        let delta = mem_bar_initial.y - 420.0;
+        ui.scroll_target_y = (ui.scroll_y + delta).clamp(0.0, ui.max_scroll_y);
+        ui.scroll_y = ui.scroll_target_y;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // Verify rendered performance slider controls remain strictly within the card content column
+    let content_x = Theme::SIDEBAR_WIDTH;
+    let content_w = 1280.0 - content_x;
+    let cw = (content_w - 64.0).min(780.0).max(460.0);
+    let cx = content_x + ((content_w - cw) * 0.5).max(20.0);
+    let card_right = cx + cw;
+
+    let mem_bar = ui
+        .hit_regions
+        .iter()
+        .find_map(|hr| match hr.action {
+            UiAction::ScrubPerfMemPressureThreshold(bar) => Some(bar),
+            _ => None,
+        })
+        .expect("ScrubPerfMemPressureThreshold hit region");
+    let cpu_bar = ui
+        .hit_regions
+        .iter()
+        .find_map(|hr| match hr.action {
+            UiAction::ScrubPerfCpuAmpleCeiling(bar) => Some(bar),
+            _ => None,
+        })
+        .expect("ScrubPerfCpuAmpleCeiling hit region");
+    let mem_inc = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::SetPerfMemPressureThresholdPct(81)))
+        .expect("mem + button hit region")
+        .rect;
+    let cpu_inc = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::SetPerfCpuAmpleCeilingPct(61)))
+        .expect("cpu + button hit region")
+        .rect;
+    assert!(
+        mem_bar.right() < mem_inc.x && mem_inc.right() + 8.0 + 38.0 <= card_right - 18.0 + 0.5,
+        "mem slider + percentage must stay inside card right margin (mem_inc.right={}, card_right={card_right})",
+        mem_inc.right()
+    );
+    assert!(
+        cpu_bar.right() < cpu_inc.x && cpu_inc.right() + 8.0 + 38.0 <= card_right - 18.0 + 0.5,
+        "cpu slider + percentage must stay inside card right margin (cpu_inc.right={}, card_right={card_right})",
+        cpu_inc.right()
+    );
+
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("settings_perf_sliders_fixed_1280x820.png"))
+            .expect("save settings_perf_sliders_fixed_1280x820.png");
+    }
+
+    // 2. Narrow viewport check (960x760) to verify responsive width with zero overflow or D2D errors
+    renderer.resize(960, 760, 1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("settings_perf_sliders_fixed_960x760.png"))
+            .expect("save settings_perf_sliders_fixed_960x760.png");
+    }
+    renderer.resize(1280, 820, 1.0);
+
+    // 3. Click real rendered "最小化到托盘" segment in Settings -> Appearance and verify close routing
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let tray_seg = ui
+        .hit_regions
+        .iter()
+        .find(|hr| {
+            matches!(
+                hr.action,
+                UiAction::SetCloseWindowAction(CloseWindowAction::MinimizeToTray)
+            )
+        })
+        .expect("MinimizeToTray segmented button must be rendered in Appearance section")
+        .rect;
+    ui.on_mouse_down(tray_seg.center_x(), tray_seg.center_y());
+    ui.on_mouse_up(tray_seg.center_x(), tray_seg.center_y());
+    assert_eq!(
+        ui.settings.close_window_action,
+        CloseWindowAction::MinimizeToTray,
+        "clicking rendered 最小化到托盘 segment must update settings.close_window_action"
+    );
+    assert_eq!(
+        ui.request_close_window_from_wm_close(),
+        CloseWindowAction::MinimizeToTray
+    );
+
+    // 4. Minimize/tray-hide must pause WASAPI loopback subscription cleanly and resume on restore
+    ui.route = PageRoute::Visualizer;
+    ui.show_lyrics_overlay = false;
+    ui.smtc.status = "Playing".to_string();
+    ui.settings.live_eq_icon_spectrum = true;
+    ui.settings.reduce_motion = false;
+    ui.update_viz_subscription();
+    assert_eq!(audio_viz::viz_sub_mode(), audio_viz::VizSubMode::FullVisualizer);
+
+    ui.pause_motion_art_for_minimize();
+    assert!(ui.is_window_minimized);
+    assert_eq!(
+        audio_viz::viz_sub_mode(),
+        audio_viz::VizSubMode::Off,
+        "tray hide / minimize must drop WASAPI loopback subscription to Off"
+    );
+
+    ui.resume_from_minimize();
+    assert!(!ui.is_window_minimized);
+    assert_eq!(audio_viz::viz_sub_mode(), audio_viz::VizSubMode::FullVisualizer);
+
+    ui.route = PageRoute::Home;
+    ui.update_viz_subscription();
+    assert_eq!(audio_viz::viz_sub_mode(), audio_viz::VizSubMode::MiniBars5);
+    ui.pause_motion_art_for_minimize();
+    assert_eq!(audio_viz::viz_sub_mode(), audio_viz::VizSubMode::Off);
+    ui.resume_from_minimize();
+    assert_eq!(audio_viz::viz_sub_mode(), audio_viz::VizSubMode::MiniBars5);
+
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    audio_viz::set_viz_sub_mode(prev_viz_mode);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

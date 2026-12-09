@@ -1747,8 +1747,11 @@ impl AppUi {
         // - FullVisualizer (2): on Visualizer page (full forensic FFT + TempoTracker + audio sessions).
         // - MiniBars5 (1): playing on browsing pages with 5-bar spectrum icon enabled (ring buffer only, 90x-135x lighter!).
         // - Off (0): paused or Lyrics overlay open (0% CPU Condvar sleep).
-        let on_viz = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
-        let want_icon_fft = self.settings.live_eq_icon_spectrum
+        let on_viz = !self.is_window_minimized
+            && self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay;
+        let want_icon_fft = !self.is_window_minimized
+            && self.settings.live_eq_icon_spectrum
             && !self.settings.reduce_motion
             && self.smtc.status == "Playing"
             && !self.show_lyrics_overlay;
@@ -4110,6 +4113,7 @@ impl AppUi {
     pub fn pause_motion_art_for_minimize(&mut self) {
         self.is_window_minimized = true;
         self.motion_art.set_global_enabled(false);
+        self.update_viz_subscription();
     }
 
     pub fn resume_from_minimize(&mut self) {
@@ -4117,6 +4121,7 @@ impl AppUi {
         self.motion_art.set_global_enabled(
             self.effective_home_motion_enabled() || self.effective_lyrics_motion_enabled(),
         );
+        self.update_viz_subscription();
     }
 
     pub fn needs_continuous_animation(&self) -> bool {

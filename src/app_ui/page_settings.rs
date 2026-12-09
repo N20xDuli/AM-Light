@@ -3230,9 +3230,14 @@ impl AppUi {
                     py += 44.0;
 
                     // Monitored metrics (GPU / CPU / VRAM / RAM)
+                    let pill_gap = 8.0f32;
+                    let pill_w = ((cw - 216.0 - pill_gap * 3.0) / 4.0).clamp(44.0, 64.0);
+                    let pills_total_w = pill_w * 4.0 + pill_gap * 3.0;
+                    let mut px = cx + cw - 18.0 - pills_total_w;
+                    let metrics_lbl_w = (px - (cx + 28.0) - 10.0).max(96.0);
                     r.draw_text(
                         "参与判定指标",
-                        RectF::new(cx + 28.0, py, 160.0, 44.0),
+                        RectF::new(cx + 28.0, py, metrics_lbl_w, 44.0),
                         13.2,
                         400,
                         Color::rgba(255, 255, 255, 0.78),
@@ -3240,10 +3245,6 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let pill_w = 64.0f32;
-                    let pill_gap = 8.0f32;
-                    let pills_total_w = pill_w * 4.0 + pill_gap * 3.0;
-                    let mut px = cx + cw - 18.0 - pills_total_w;
                     for (lbl, active, act) in [
                         ("GPU", pp.watch_gpu, UiAction::TogglePerfWatchGpu),
                         ("CPU", pp.watch_cpu, UiAction::TogglePerfWatchCpu),
@@ -3309,9 +3310,11 @@ impl AppUi {
                     py += 54.0;
 
                     // Memory pressure threshold (65-92%)
+                    let mem_cur = pp.mem_pressure_threshold_pct;
+                    let mem_row = compute_perf_threshold_slider_row_layout(cx, py, cw);
                     r.draw_text(
                         "内存高压阈值",
-                        RectF::new(cx + 28.0, py, 146.0, 44.0),
+                        mem_row.label_r,
                         13.2,
                         400,
                         Color::rgba(255, 255, 255, 0.78),
@@ -3319,11 +3322,9 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let mem_cur = pp.mem_pressure_threshold_pct;
-                    let dec_mem_r = RectF::new(cx + 186.0, py + 10.0, 26.0, 24.0);
                     self.draw_ipad_pill_btn(
                         r,
-                        dec_mem_r,
+                        mem_row.dec_r,
                         "-",
                         None,
                         false,
@@ -3331,25 +3332,20 @@ impl AppUi {
                             mem_cur.saturating_sub(1).max(MEM_PRESSURE_THRESHOLD_MIN_PCT),
                         )),
                     );
-                    let mem_bar_x = dec_mem_r.right() + 10.0;
-                    let mem_bar_w = (cw - 294.0).max(110.0);
-                    let mem_bar = RectF::new(mem_bar_x, py + 20.0, mem_bar_w, 4.0);
-                    let mem_hit = RectF::new(mem_bar_x - 6.0, py + 6.0, mem_bar_w + 12.0, 32.0);
                     let mem_norm = ((mem_cur as f32) - (MEM_PRESSURE_THRESHOLD_MIN_PCT as f32))
                         / ((MEM_PRESSURE_THRESHOLD_MAX_PCT - MEM_PRESSURE_THRESHOLD_MIN_PCT)
                             as f32);
                     self.draw_ipad_slider(
                         r,
-                        mem_bar,
-                        mem_hit,
+                        mem_row.bar_r,
+                        mem_row.hit_r,
                         mem_norm,
                         matches!(self.active_drag, Some(ActiveDrag::PerfMemPressureThreshold(_))),
-                        UiAction::ScrubPerfMemPressureThreshold(mem_bar),
+                        UiAction::ScrubPerfMemPressureThreshold(mem_row.bar_r),
                     );
-                    let inc_mem_r = RectF::new(mem_bar_x + mem_bar_w + 10.0, py + 10.0, 26.0, 24.0);
                     self.draw_ipad_pill_btn(
                         r,
-                        inc_mem_r,
+                        mem_row.inc_r,
                         "+",
                         None,
                         false,
@@ -3359,7 +3355,7 @@ impl AppUi {
                     );
                     r.draw_mono_text(
                         &format!("{}%", mem_cur),
-                        RectF::new(inc_mem_r.right() + 6.0, py + 10.0, 42.0, 24.0),
+                        mem_row.val_r,
                         12.0,
                         500,
                         Color::rgba(255, 255, 255, 0.72),
@@ -3369,9 +3365,11 @@ impl AppUi {
                     py += 44.0;
 
                     // CPU ample ceiling (40-80%)
+                    let cpu_cur = pp.cpu_ample_ceiling_pct;
+                    let cpu_row = compute_perf_threshold_slider_row_layout(cx, py, cw);
                     r.draw_text(
                         "CPU 充裕上限",
-                        RectF::new(cx + 28.0, py, 146.0, 44.0),
+                        cpu_row.label_r,
                         13.2,
                         400,
                         Color::rgba(255, 255, 255, 0.78),
@@ -3379,11 +3377,9 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let cpu_cur = pp.cpu_ample_ceiling_pct;
-                    let dec_cpu_r = RectF::new(cx + 186.0, py + 10.0, 26.0, 24.0);
                     self.draw_ipad_pill_btn(
                         r,
-                        dec_cpu_r,
+                        cpu_row.dec_r,
                         "-",
                         None,
                         false,
@@ -3391,24 +3387,19 @@ impl AppUi {
                             cpu_cur.saturating_sub(1).max(CPU_AMPLE_CEILING_MIN_PCT),
                         )),
                     );
-                    let cpu_bar_x = dec_cpu_r.right() + 10.0;
-                    let cpu_bar_w = (cw - 294.0).max(110.0);
-                    let cpu_bar = RectF::new(cpu_bar_x, py + 20.0, cpu_bar_w, 4.0);
-                    let cpu_hit = RectF::new(cpu_bar_x - 6.0, py + 6.0, cpu_bar_w + 12.0, 32.0);
                     let cpu_norm = ((cpu_cur as f32) - (CPU_AMPLE_CEILING_MIN_PCT as f32))
                         / ((CPU_AMPLE_CEILING_MAX_PCT - CPU_AMPLE_CEILING_MIN_PCT) as f32);
                     self.draw_ipad_slider(
                         r,
-                        cpu_bar,
-                        cpu_hit,
+                        cpu_row.bar_r,
+                        cpu_row.hit_r,
                         cpu_norm,
                         matches!(self.active_drag, Some(ActiveDrag::PerfCpuAmpleCeiling(_))),
-                        UiAction::ScrubPerfCpuAmpleCeiling(cpu_bar),
+                        UiAction::ScrubPerfCpuAmpleCeiling(cpu_row.bar_r),
                     );
-                    let inc_cpu_r = RectF::new(cpu_bar_x + cpu_bar_w + 10.0, py + 10.0, 26.0, 24.0);
                     self.draw_ipad_pill_btn(
                         r,
-                        inc_cpu_r,
+                        cpu_row.inc_r,
                         "+",
                         None,
                         false,
@@ -3418,7 +3409,7 @@ impl AppUi {
                     );
                     r.draw_mono_text(
                         &format!("{}%", cpu_cur),
-                        RectF::new(inc_cpu_r.right() + 6.0, py + 10.0, 42.0, 24.0),
+                        cpu_row.val_r,
                         12.0,
                         500,
                         Color::rgba(255, 255, 255, 0.72),
@@ -4018,10 +4009,10 @@ impl AppUi {
 
                     if lyr_custom_open {
                         let cur_fps = self.settings.lyrics_custom_fps.clamp(30, 360);
-                        let dec_r = RectF::new(cx + 18.0, ry + 4.0, 28.0, 26.0);
+                        let fps_row = compute_custom_fps_slider_row_layout(cx, ry, cw);
                         self.draw_ipad_pill_btn(
                             r,
-                            dec_r,
+                            fps_row.dec_r,
                             "-",
                             None,
                             false,
@@ -4029,22 +4020,17 @@ impl AppUi {
                                 cur_fps.saturating_sub(1).max(30),
                             )),
                         );
-                        let bar_x = cx + 56.0;
-                        let bar_w = (cw - 178.0).max(120.0);
-                        let fps_bar = RectF::new(bar_x, ry + 15.0, bar_w, 4.0);
-                        let fps_hit = RectF::new(bar_x - 6.0, ry + 1.0, bar_w + 12.0, 32.0);
                         self.draw_ipad_slider(
                             r,
-                            fps_bar,
-                            fps_hit,
+                            fps_row.bar_r,
+                            fps_row.hit_r,
                             (cur_fps as f32 - 30.0) / 330.0,
                             matches!(self.active_drag, Some(ActiveDrag::LyricsCustomFps(_))),
-                            UiAction::ScrubLyricsCustomFps(fps_bar),
+                            UiAction::ScrubLyricsCustomFps(fps_row.bar_r),
                         );
-                        let inc_r = RectF::new(bar_x + bar_w + 10.0, ry + 4.0, 28.0, 26.0);
                         self.draw_ipad_pill_btn(
                             r,
-                            inc_r,
+                            fps_row.inc_r,
                             "+",
                             None,
                             false,
@@ -4052,7 +4038,7 @@ impl AppUi {
                         );
                         r.draw_mono_text(
                             &format!("{} Hz", cur_fps),
-                            RectF::new(inc_r.right() + 8.0, ry + 4.0, 62.0, 26.0),
+                            fps_row.val_r,
                             12.4,
                             500,
                             Color::rgba(255, 255, 255, 0.65),
@@ -4320,31 +4306,26 @@ impl AppUi {
 
                 if viz_custom_open {
                     let cur_fps = self.settings.viz_custom_fps.clamp(30, 360);
-                    let dec_r = RectF::new(cx + 18.0, vy + 4.0, 28.0, 26.0);
+                    let fps_row = compute_custom_fps_slider_row_layout(cx, vy, cw);
                     self.draw_ipad_pill_btn(
                         r,
-                        dec_r,
+                        fps_row.dec_r,
                         "-",
                         None,
                         false,
                         Some(UiAction::SetVizCustomFps(cur_fps.saturating_sub(1).max(30))),
                     );
-                    let bar_x = cx + 56.0;
-                    let bar_w = (cw - 178.0).max(120.0);
-                    let fps_bar = RectF::new(bar_x, vy + 15.0, bar_w, 4.0);
-                    let fps_hit = RectF::new(bar_x - 6.0, vy + 1.0, bar_w + 12.0, 32.0);
                     self.draw_ipad_slider(
                         r,
-                        fps_bar,
-                        fps_hit,
+                        fps_row.bar_r,
+                        fps_row.hit_r,
                         (cur_fps as f32 - 30.0) / 330.0,
                         matches!(self.active_drag, Some(ActiveDrag::VizCustomFps(_))),
-                        UiAction::ScrubVizCustomFps(fps_bar),
+                        UiAction::ScrubVizCustomFps(fps_row.bar_r),
                     );
-                    let inc_r = RectF::new(bar_x + bar_w + 10.0, vy + 4.0, 28.0, 26.0);
                     self.draw_ipad_pill_btn(
                         r,
-                        inc_r,
+                        fps_row.inc_r,
                         "+",
                         None,
                         false,
@@ -4352,7 +4333,7 @@ impl AppUi {
                     );
                     r.draw_mono_text(
                         &format!("{} Hz", cur_fps),
-                        RectF::new(inc_r.right() + 8.0, vy + 4.0, 62.0, 26.0),
+                        fps_row.val_r,
                         12.4,
                         500,
                         Color::rgba(255, 255, 255, 0.65),
@@ -5591,6 +5572,83 @@ impl AppUi {
                 });
             }
         }
+    }
+}
+
+/// Geometry for an inset-grouped settings slider row (`label | [-] | track | [+] | value`).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app_ui) struct SettingsSliderRowLayout {
+    pub label_r: RectF,
+    pub dec_r: RectF,
+    pub bar_r: RectF,
+    pub hit_r: RectF,
+    pub inc_r: RectF,
+    pub val_r: RectF,
+}
+
+/// Computes a right-anchored performance threshold slider row (`内存高压阈值` / `CPU 充裕上限`)
+/// whose trailing percentage label aligns flush with the standard `18.0 DIP` right card inset.
+pub(in crate::app_ui) fn compute_perf_threshold_slider_row_layout(
+    cx: f32,
+    py: f32,
+    cw: f32,
+) -> SettingsSliderRowLayout {
+    const RIGHT_PAD: f32 = 18.0;
+    const LABEL_X_INSET: f32 = 28.0;
+    const BTN_W: f32 = 26.0;
+    const BTN_H: f32 = 24.0;
+    const VAL_W: f32 = 38.0;
+    const VAL_GAP: f32 = 8.0;
+    const BAR_GAP: f32 = 10.0;
+    const MIN_BAR_W: f32 = 60.0;
+
+    let val_x = cx + cw - RIGHT_PAD - VAL_W;
+    let inc_x = val_x - VAL_GAP - BTN_W;
+    let max_dec_x = inc_x - BAR_GAP - MIN_BAR_W - BAR_GAP - BTN_W;
+    let dec_x = (cx + 186.0).min(max_dec_x).max(cx + 132.0);
+    let bar_x = dec_x + BTN_W + BAR_GAP;
+    let bar_w = (inc_x - BAR_GAP - bar_x).max(MIN_BAR_W);
+    let label_x = cx + LABEL_X_INSET;
+    let label_w = (dec_x - label_x - 10.0).max(96.0);
+
+    SettingsSliderRowLayout {
+        label_r: RectF::new(label_x, py, label_w, 44.0),
+        dec_r: RectF::new(dec_x, py + 10.0, BTN_W, BTN_H),
+        bar_r: RectF::new(bar_x, py + 20.0, bar_w, 4.0),
+        hit_r: RectF::new(bar_x - 6.0, py + 6.0, bar_w + 12.0, 32.0),
+        inc_r: RectF::new(inc_x, py + 10.0, BTN_W, BTN_H),
+        val_r: RectF::new(val_x, py + 10.0, VAL_W, BTN_H),
+    }
+}
+
+/// Computes a right-anchored custom FPS slider row (`[-] | track | [+] | {} Hz`) whose trailing
+/// Hz readout aligns flush with the standard `18.0 DIP` right card inset.
+pub(in crate::app_ui) fn compute_custom_fps_slider_row_layout(
+    cx: f32,
+    ry: f32,
+    cw: f32,
+) -> SettingsSliderRowLayout {
+    const EDGE_PAD: f32 = 18.0;
+    const BTN_W: f32 = 28.0;
+    const BTN_H: f32 = 26.0;
+    const VAL_W: f32 = 62.0;
+    const VAL_GAP: f32 = 8.0;
+    const BAR_GAP: f32 = 10.0;
+    const MIN_BAR_W: f32 = 60.0;
+
+    let dec_x = cx + EDGE_PAD;
+    let val_x = cx + cw - EDGE_PAD - VAL_W;
+    let inc_x = val_x - VAL_GAP - BTN_W;
+    let bar_x = dec_x + BTN_W + BAR_GAP;
+    let bar_w = (inc_x - BAR_GAP - bar_x).max(MIN_BAR_W);
+
+    SettingsSliderRowLayout {
+        label_r: RectF::new(dec_x, ry + 4.0, 0.0, BTN_H),
+        dec_r: RectF::new(dec_x, ry + 4.0, BTN_W, BTN_H),
+        bar_r: RectF::new(bar_x, ry + 15.0, bar_w, 4.0),
+        hit_r: RectF::new(bar_x - 6.0, ry + 1.0, bar_w + 12.0, 32.0),
+        inc_r: RectF::new(inc_x, ry + 4.0, BTN_W, BTN_H),
+        val_r: RectF::new(val_x, ry + 4.0, VAL_W, BTN_H),
     }
 }
 

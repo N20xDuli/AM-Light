@@ -1969,6 +1969,7 @@ impl AppUi {
                 }
                 match choice {
                     CloseWindowAction::MinimizeToTray => {
+                        self.close_prompt_open_spring.snap(0.0);
                         Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_HIDE_WINDOW);
                     }
                     CloseWindowAction::Exit => {

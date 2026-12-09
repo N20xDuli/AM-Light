@@ -326,6 +326,59 @@ impl TrayTooltipGate {
     }
 }
 
+/// Result of ensuring the Windows system tray icon is registered with `explorer.exe`.
+#[cfg(feature = "full-app")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayRegistrationOutcome {
+    /// Existing tray icon was updated cleanly via `NIM_MODIFY`.
+    Refreshed,
+    /// Stale entry was cleared (`NIM_DELETE`) and primary icon re-registered (`NIM_ADD`).
+    ReaddedPrimary,
+    /// Primary icon registered after a short backoff retry (transient Explorer RPC hiccup).
+    ReaddedPrimaryAfterRetry,
+    /// Primary icon handle was rejected, so the system fallback icon (`IDI_APPLICATION`) was added.
+    ReaddedFallbackIcon,
+    /// All registration attempts failed; caller must fall back to taskbar minimize (`SW_MINIMIZE`).
+    Failed,
+}
+
+#[cfg(feature = "full-app")]
+impl TrayRegistrationOutcome {
+    #[inline]
+    pub const fn is_ready(self) -> bool {
+        !matches!(self, Self::Failed)
+    }
+}
+
+/// Deterministic recovery sequence for ensuring a Windows tray icon exists before hiding the
+/// main window (`SW_HIDE`) or after receiving `TaskbarCreated`.
+#[cfg(feature = "full-app")]
+pub fn recover_tray_icon_registration(
+    mut try_refresh_primary: impl FnMut() -> bool,
+    mut delete_stale: impl FnMut(),
+    mut try_add_primary: impl FnMut() -> bool,
+    mut try_add_fallback: impl FnMut() -> bool,
+    mut on_before_retry: impl FnMut(),
+) -> TrayRegistrationOutcome {
+    if try_refresh_primary() {
+        return TrayRegistrationOutcome::Refreshed;
+    }
+    delete_stale();
+    if try_add_primary() {
+        return TrayRegistrationOutcome::ReaddedPrimary;
+    }
+    on_before_retry();
+    delete_stale();
+    if try_add_primary() {
+        return TrayRegistrationOutcome::ReaddedPrimaryAfterRetry;
+    }
+    delete_stale();
+    if try_add_fallback() {
+        return TrayRegistrationOutcome::ReaddedFallbackIcon;
+    }
+    TrayRegistrationOutcome::Failed
+}
+
 /// Maximum number of dropped items processed in a single `WM_DROPFILES` event.
 #[cfg(feature = "full-app")]
 pub const MAX_DROPPED_FILES_PER_EVENT: usize = 256;
@@ -590,7 +643,7 @@ mod win_app {
     use std::time::{Duration, Instant};
 
     use windows::core::{PCWSTR, w};
-    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -619,25 +672,25 @@ mod win_app {
         NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
-        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW,
-        MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, GWL_STYLE, HICON,
-        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-        HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-        IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
-        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SIZE_MINIMIZED,
-        SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
-        WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
-        WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
+        GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
+        LoadImageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE,
+        GWL_STYLE, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_SEPARATOR, MF_STRING,
+        MINMAXINFO, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT,
+        QS_POSTMESSAGE, SIZE_MINIMIZED, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE,
+        WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
+        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
         WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
         WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
         WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
@@ -729,12 +782,14 @@ mod win_app {
                 ),
             );
         } else {
+            let err = GetLastError().0;
             crate::logger::warn(
                 "tray",
                 &format!(
-                    "NIM_ADD failed (hicon_valid={}, uid={})",
+                    "NIM_ADD failed (hicon_valid={}, uid={}, gle=0x{:08X})",
                     !hicon.is_invalid(),
-                    TRAY_ICON_UID
+                    TRAY_ICON_UID,
+                    err
                 ),
             );
         }
@@ -752,7 +807,51 @@ mod win_app {
             szTip: crate::encode_tray_tip_utf16(tooltip),
             ..Default::default()
         };
-        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+        let ok = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        if !ok {
+            let err = GetLastError().0;
+            crate::logger::warn(
+                "tray",
+                &format!(
+                    "NIM_MODIFY refresh failed (hicon_valid={}, uid={}, gle=0x{:08X})",
+                    !hicon.is_invalid(),
+                    TRAY_ICON_UID,
+                    err
+                ),
+            );
+        }
+        ok
+    }
+
+    unsafe fn ensure_tray_icon_registered(
+        hwnd: HWND,
+        primary_icon: HICON,
+        tooltip: &str,
+    ) -> (crate::TrayRegistrationOutcome, HICON) {
+        let mut fallback_icon = HICON::default();
+        let outcome = crate::recover_tray_icon_registration(
+            || refresh_tray_icon(hwnd, primary_icon, tooltip),
+            || remove_tray_icon(hwnd),
+            || add_tray_icon(hwnd, primary_icon, tooltip),
+            || {
+                fallback_icon = LoadIconW(None, IDI_APPLICATION)
+                    .ok()
+                    .filter(|h| !h.is_invalid())
+                    .unwrap_or_default();
+                !fallback_icon.is_invalid() && add_tray_icon(hwnd, fallback_icon, tooltip)
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+            },
+        );
+        let active_icon = if outcome == crate::TrayRegistrationOutcome::ReaddedFallbackIcon
+            && !fallback_icon.is_invalid()
+        {
+            fallback_icon
+        } else {
+            primary_icon
+        };
+        (outcome, active_icon)
     }
 
     unsafe fn update_tray_tooltip(hwnd: HWND, tooltip: &str) -> bool {
@@ -980,6 +1079,8 @@ mod win_app {
                     let _ = ctx.ui.cancel_window_transition();
                     let _ = ctx.ui.window_transition.take_needs_dcomp_reset();
                     ctx.renderer.clear_window_transition_dcomp();
+                    ctx.ui.close_prompt_open = false;
+                    ctx.ui.close_prompt_open_spring.snap(0.0);
                     let tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
                     let cancel_timer = ctx.tray_tooltip_timer_armed;
                     ctx.tray_tooltip_timer_armed = false;
@@ -1002,22 +1103,23 @@ mod win_app {
             let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
         }
 
-        let refreshed = refresh_tray_icon(hwnd, hicon, &tooltip);
-        let tray_ok = if refreshed {
-            true
-        } else {
+        let (outcome, active_icon) = ensure_tray_icon_registered(hwnd, hicon, &tooltip);
+        let tray_ok = outcome.is_ready();
+        if outcome != crate::TrayRegistrationOutcome::Refreshed {
             crate::logger::info(
                 "tray",
-                &format!("Tray icon absent or stale (was_added={was_added}); re-adding before hide"),
+                &format!(
+                    "Tray recovery before hide finished (was_added={was_added}, outcome={outcome:?})"
+                ),
             );
-            add_tray_icon(hwnd, hicon, &tooltip)
-        };
+        }
         let applied_at = Instant::now();
         WIN_CTX.with(|cell| {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
                     ctx.tray_added = tray_ok;
-                    if refreshed {
+                    ctx.tray_icon = active_icon;
+                    if tray_ok {
                         ctx.tray_tooltip_gate.record_applied(tooltip, applied_at);
                     } else {
                         ctx.tray_tooltip_gate.reset();
@@ -1622,7 +1724,10 @@ mod win_app {
                         }
                     });
                     apply_tray_tooltip_update(hwnd);
-                } else if wparam.0 == SIZEMOVE_TIMER_ID && !IsIconic(hwnd).as_bool() {
+                } else if wparam.0 == SIZEMOVE_TIMER_ID
+                    && !IsIconic(hwnd).as_bool()
+                    && IsWindowVisible(hwnd).as_bool()
+                {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -1809,7 +1914,7 @@ mod win_app {
 
             WM_WINDOWPOSCHANGED => {
                 let res = DefWindowProcW(hwnd, msg, wparam, lparam);
-                if !IsIconic(hwnd).as_bool() {
+                if !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -1948,7 +2053,7 @@ mod win_app {
 
             WM_PAINT => {
                 let _ = ValidateRect(Some(hwnd), None);
-                if !IsIconic(hwnd).as_bool() {
+                if !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -2757,13 +2862,24 @@ mod win_app {
                             let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
                         }
                         crate::logger::info("tray", "TaskbarCreated received; verifying/re-adding tray icon");
-                        let ok = refresh_tray_icon(hwnd, hicon, &tip)
-                            || add_tray_icon(hwnd, hicon, &tip);
+                        let (outcome, active_icon) =
+                            ensure_tray_icon_registered(hwnd, hicon, &tip);
+                        let ok = outcome.is_ready();
+                        crate::logger::info(
+                            "tray",
+                            &format!("TaskbarCreated tray recovery finished (outcome={outcome:?})"),
+                        );
+                        let applied_at = Instant::now();
                         WIN_CTX.with(|cell| {
                             if let Ok(mut borrow) = cell.try_borrow_mut() {
                                 if let Some(ctx) = borrow.as_mut() {
                                     ctx.tray_added = ok;
-                                    ctx.tray_tooltip_gate.reset();
+                                    ctx.tray_icon = active_icon;
+                                    if ok {
+                                        ctx.tray_tooltip_gate.record_applied(tip, applied_at);
+                                    } else {
+                                        ctx.tray_tooltip_gate.reset();
+                                    }
                                 }
                             }
                         });
@@ -3062,6 +3178,13 @@ mod win_app {
             ui.start_startup_tasks();
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if taskbar_created_msg != 0 {
+                // Allow TaskbarCreated across UIPI boundaries (e.g. app launched from elevated installer).
+                let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created_msg, MSGFLT_ALLOW, None);
+            }
+            // Allow single-instance activation from a non-elevated shortcut to restore a tray-hidden window.
+            let _ =
+                ChangeWindowMessageFilterEx(hwnd, WM_APP_TRAY_RESTORE_WINDOW, MSGFLT_ALLOW, None);
             let init_tray_tip = crate::format_tray_tooltip("");
             let tray_added = add_tray_icon(hwnd, tray_icon, &init_tray_tip);
             let tray_tooltip_gate = if tray_added {
@@ -3180,6 +3303,10 @@ mod win_app {
                     }
                     if !running {
                         break;
+                    }
+                    if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                        next_sw_deadline = None;
+                        continue;
                     }
 
                     let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
@@ -3316,6 +3443,9 @@ mod win_app {
                             if !running {
                                 break;
                             }
+                        }
+                        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                            continue;
                         }
                         let dt = last_frame.elapsed().as_secs_f32().clamp(0.004, 0.05);
                         last_frame = Instant::now();
@@ -3823,5 +3953,120 @@ mod tray_tests {
         assert_eq!(capped.len(), MAX_DROPPED_FILES_PER_EVENT);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn recover_tray_icon_registration_covers_refresh_readd_retry_fallback_and_failure() {
+        use crate::{recover_tray_icon_registration, TrayRegistrationOutcome};
+
+        // 1. Direct NIM_MODIFY refresh succeeds without deleting or re-adding
+        let mut deleted = 0usize;
+        let mut added_primary = 0usize;
+        let mut added_fallback = 0usize;
+        let mut retries = 0usize;
+        let out = recover_tray_icon_registration(
+            || true,
+            || deleted += 1,
+            || {
+                added_primary += 1;
+                true
+            },
+            || {
+                added_fallback += 1;
+                true
+            },
+            || retries += 1,
+        );
+        assert_eq!(out, TrayRegistrationOutcome::Refreshed);
+        assert!(out.is_ready());
+        assert_eq!((deleted, added_primary, added_fallback, retries), (0, 0, 0, 0));
+
+        // 2. Refresh fails -> deletes stale icon and re-adds primary icon immediately
+        let ops = std::cell::RefCell::new(Vec::new());
+        let out = recover_tray_icon_registration(
+            || {
+                ops.borrow_mut().push("refresh");
+                false
+            },
+            || ops.borrow_mut().push("delete"),
+            || {
+                ops.borrow_mut().push("add_primary");
+                true
+            },
+            || {
+                ops.borrow_mut().push("add_fallback");
+                true
+            },
+            || ops.borrow_mut().push("retry_wait"),
+        );
+        assert_eq!(out, TrayRegistrationOutcome::ReaddedPrimary);
+        assert!(out.is_ready());
+        assert_eq!(*ops.borrow(), vec!["refresh", "delete", "add_primary"]);
+
+        // 3. First primary add fails transiently -> waits, deletes stale, succeeds on retry
+        let mut primary_attempts = 0usize;
+        let ops = std::cell::RefCell::new(Vec::new());
+        let out = recover_tray_icon_registration(
+            || {
+                ops.borrow_mut().push("refresh");
+                false
+            },
+            || ops.borrow_mut().push("delete"),
+            || {
+                ops.borrow_mut().push("add_primary");
+                primary_attempts += 1;
+                primary_attempts == 2
+            },
+            || {
+                ops.borrow_mut().push("add_fallback");
+                true
+            },
+            || ops.borrow_mut().push("retry_wait"),
+        );
+        assert_eq!(out, TrayRegistrationOutcome::ReaddedPrimaryAfterRetry);
+        assert!(out.is_ready());
+        assert_eq!(
+            *ops.borrow(),
+            vec!["refresh", "delete", "add_primary", "retry_wait", "delete", "add_primary"]
+        );
+
+        // 4. Primary icon rejected -> falls back to system icon handle
+        let ops = std::cell::RefCell::new(Vec::new());
+        let out = recover_tray_icon_registration(
+            || {
+                ops.borrow_mut().push("refresh");
+                false
+            },
+            || ops.borrow_mut().push("delete"),
+            || {
+                ops.borrow_mut().push("add_primary");
+                false
+            },
+            || {
+                ops.borrow_mut().push("add_fallback");
+                true
+            },
+            || ops.borrow_mut().push("retry_wait"),
+        );
+        assert_eq!(out, TrayRegistrationOutcome::ReaddedFallbackIcon);
+        assert!(out.is_ready());
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                "refresh",
+                "delete",
+                "add_primary",
+                "retry_wait",
+                "delete",
+                "add_primary",
+                "delete",
+                "add_fallback"
+            ]
+        );
+
+        // 5. All registration attempts fail -> returns Failed so caller falls back to SW_MINIMIZE
+        let out = recover_tray_icon_registration(|| false, || {}, || false, || false, || {});
+        assert_eq!(out, TrayRegistrationOutcome::Failed);
+        assert!(!out.is_ready());
     }
 }
