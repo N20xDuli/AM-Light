@@ -1,17 +1,4 @@
 use super::*;
-use windows::core::{HRESULT, PCSTR};
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Buffer, ID3D11Device1, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11VertexShader, ID3DDeviceContextState, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// Cache key for the 30 Hz composited (upscaled + dithered) aurora output bitmap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,355 +8,32 @@ pub(in crate::d2d_renderer) struct AuroraCacheKey {
     dst_w_px: u32,
     dst_h_px: u32,
     pipeline: LyricsAuroraPipeline,
-    tier: VisualRenderTier,
     /// `crop_src` quantized to 1/16 px.
     crop_q: [i32; 4],
 }
 
-/// Physical-pixel `B8G8R8A8_UNORM` cache surface. When D3D11-backed, `rtv` lets the single-pass
-/// HLSL upscale + IGN TPDF dither shader write into it directly (zero-copy D2D bitmap view).
+/// Physical-pixel `B8G8R8A8_UNORM` cache surface holding the exact D2D FP16 upscaled + TPDF
+/// dithered aurora frame between 30 Hz bakes.
 struct AuroraOutputCache {
     bmp: ID2D1Bitmap1,
-    rtv: Option<ID3D11RenderTargetView>,
     w: u32,
     h: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct AuroraUpscaleCB {
-    /// `(u0, v0, du, dv)` normalized source crop.
-    uv_rect: [f32; 4],
-    /// `(dst_w_px, dst_h_px, dither_amp_lsb, 0)`.
-    dst_info: [f32; 4],
-}
-
-const HLSL_VS_AURORA_FULLSCREEN: &str = r#"
-float4 main(uint vid : SV_VertexID) : SV_Position {
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-}
-"#;
-
-/// Single pass: linear sample of the FP16 aurora mesh inside `crop_src` + zero-mean
-/// Interleaved Gradient Noise TPDF dither (`ign(p) - ign(p + o)`, amplitude in 8-bit LSBs).
-const HLSL_PS_AURORA_UPSCALE_DITHER: &str = r#"
-Texture2D<float4> g_src : register(t0);
-SamplerState g_samp : register(s0);
-cbuffer AuroraCB : register(b0) {
-    float4 uv_rect;
-    float4 dst_info;
-};
-float ign(float2 p) {
-    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
-}
-float4 main(float4 pos : SV_Position) : SV_Target {
-    float2 t = pos.xy / dst_info.xy;
-    float2 uv = uv_rect.xy + t * uv_rect.zw;
-    float4 c = g_src.SampleLevel(g_samp, uv, 0.0);
-    float2 p = floor(pos.xy);
-    float3 n = float3(
-        ign(p) - ign(p + float2(37.0, 17.0)),
-        ign(p + float2(11.0, 53.0)) - ign(p + float2(71.0, 29.0)),
-        ign(p + float2(23.0, 89.0)) - ign(p + float2(59.0, 7.0)));
-    float a = saturate(c.a);
-    float3 rgb = saturate(c.rgb + n * (dst_info.z / 255.0));
-    return float4(min(rgb, a.xxx), a);
-}
-"#;
-
-type AuroraD3DCompileFn = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: *const u8,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: *const u8,
-    p_target: *const u8,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut *mut c_void,
-    pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
-
-fn aurora_load_d3d_compile() -> Option<AuroraD3DCompileFn> {
-    for name in ["d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll"] {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            if let Ok(hmod) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
-                if let Some(p) = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr())) {
-                    return Some(std::mem::transmute::<
-                        unsafe extern "system" fn() -> isize,
-                        AuroraD3DCompileFn,
-                    >(p));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn aurora_compile_hlsl(
-    compile_fn: AuroraD3DCompileFn,
-    source: &str,
-    name_nul: &[u8],
-    target_nul: &[u8],
-) -> Option<Vec<u8>> {
-    unsafe {
-        let mut code_raw: *mut c_void = std::ptr::null_mut();
-        let mut err_raw: *mut c_void = std::ptr::null_mut();
-        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-        let hr = compile_fn(
-            source.as_ptr() as *const c_void,
-            source.len(),
-            name_nul.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            b"main\0".as_ptr(),
-            target_nul.as_ptr(),
-            1 << 15,
-            0,
-            &mut code_raw,
-            &mut err_raw,
-        );
-        if !err_raw.is_null() {
-            drop(ID3DBlob::from_raw(err_raw));
-        }
-        if hr.is_err() || code_raw.is_null() {
-            return None;
-        }
-        let blob = ID3DBlob::from_raw(code_raw);
-        let ptr = blob.GetBufferPointer() as *const u8;
-        let len = blob.GetBufferSize();
-        if ptr.is_null() || len == 0 {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(ptr, len).to_vec())
-    }
-}
-
-/// Lazily-created D3D11 single-pass aurora upscale + IGN TPDF dither pipeline. All commands run
-/// inside a private `ID3DDeviceContextState` so Direct2D's cached D3D11 state is never clobbered.
-struct AuroraHlslPipeline {
-    ctx: ID3D11DeviceContext,
-    ctx1: ID3D11DeviceContext1,
-    state: ID3DDeviceContextState,
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    cb: ID3D11Buffer,
-    sampler: ID3D11SamplerState,
-    raster: ID3D11RasterizerState,
-    /// `(raw ID3D11Texture2D ptr, SRV)` of the bound `lyrics_mesh_out_bmp` surface. The SRV holds
-    /// a reference to the texture, so the raw pointer can never be recycled while cached.
-    src_srv: Option<(usize, ID3D11ShaderResourceView)>,
-}
-
-impl AuroraHlslPipeline {
-    fn new(device: &ID3D11Device) -> Option<Self> {
-        let compile_fn = aurora_load_d3d_compile()?;
-        let vs_bc = aurora_compile_hlsl(
-            compile_fn,
-            HLSL_VS_AURORA_FULLSCREEN,
-            b"aurora_vs.hlsl\0",
-            b"vs_4_0\0",
-        )?;
-        let ps_bc = aurora_compile_hlsl(
-            compile_fn,
-            HLSL_PS_AURORA_UPSCALE_DITHER,
-            b"aurora_upscale_dither.hlsl\0",
-            b"ps_4_0\0",
-        )?;
-        unsafe {
-            let device1: ID3D11Device1 = device.cast().ok()?;
-            let ctx = device.GetImmediateContext().ok()?;
-            let ctx1: ID3D11DeviceContext1 = ctx.cast().ok()?;
-            let fls = [device.GetFeatureLevel()];
-            let mut chosen = fls[0];
-            let mut state_opt: Option<ID3DDeviceContextState> = None;
-            device1
-                .CreateDeviceContextState(
-                    0,
-                    &fls,
-                    D3D11_SDK_VERSION,
-                    &ID3D11Device::IID,
-                    Some(&mut chosen),
-                    Some(&mut state_opt),
-                )
-                .ok()?;
-            let state = state_opt?;
-
-            let mut vs_opt: Option<ID3D11VertexShader> = None;
-            device.CreateVertexShader(&vs_bc, None, Some(&mut vs_opt)).ok()?;
-            let mut ps_opt: Option<ID3D11PixelShader> = None;
-            device.CreatePixelShader(&ps_bc, None, Some(&mut ps_opt)).ok()?;
-
-            let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: ((std::mem::size_of::<AuroraUpscaleCB>() as u32) + 15) & !15,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                MiscFlags: 0,
-                StructureByteStride: 0,
-            };
-            let mut cb_opt: Option<ID3D11Buffer> = None;
-            device.CreateBuffer(&cb_desc, None, Some(&mut cb_opt)).ok()?;
-
-            let samp_desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_NEVER,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: f32::MAX,
-            };
-            let mut samp_opt: Option<ID3D11SamplerState> = None;
-            device.CreateSamplerState(&samp_desc, Some(&mut samp_opt)).ok()?;
-
-            let rast_desc = D3D11_RASTERIZER_DESC {
-                FillMode: D3D11_FILL_SOLID,
-                CullMode: D3D11_CULL_NONE,
-                FrontCounterClockwise: false.into(),
-                DepthBias: 0,
-                DepthBiasClamp: 0.0,
-                SlopeScaledDepthBias: 0.0,
-                DepthClipEnable: false.into(),
-                ScissorEnable: false.into(),
-                MultisampleEnable: false.into(),
-                AntialiasedLineEnable: false.into(),
-            };
-            let mut rast_opt: Option<ID3D11RasterizerState> = None;
-            device.CreateRasterizerState(&rast_desc, Some(&mut rast_opt)).ok()?;
-
-            Some(Self {
-                ctx,
-                ctx1,
-                state,
-                vs: vs_opt?,
-                ps: ps_opt?,
-                cb: cb_opt?,
-                sampler: samp_opt?,
-                raster: rast_opt?,
-                src_srv: None,
-            })
-        }
-    }
-
-    /// Returns a cached SRV over `out_bmp`'s backing DXGI texture, or `None` when the surface is
-    /// not directly sampleable (no `BIND_SHADER_RESOURCE`, MSAA, or size mismatch).
-    unsafe fn src_srv_for(
-        &mut self,
-        device: &ID3D11Device,
-        out_bmp: &ID2D1Bitmap1,
-    ) -> Option<ID3D11ShaderResourceView> {
-        let surface: IDXGISurface = out_bmp.GetSurface().ok()?;
-        let tex: ID3D11Texture2D = surface.cast().ok()?;
-        let raw = tex.as_raw() as usize;
-        if let Some((cached_raw, ref srv)) = self.src_srv {
-            if cached_raw == raw {
-                return Some(srv.clone());
-            }
-        }
-        self.src_srv = None;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        tex.GetDesc(&mut desc);
-        let px = out_bmp.GetPixelSize();
-        if desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32) == 0
-            || desc.SampleDesc.Count != 1
-            || desc.Width != px.width
-            || desc.Height != px.height
-        {
-            return None;
-        }
-        let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
-        device
-            .CreateShaderResourceView(&tex, None, Some(&mut srv_opt))
-            .ok()?;
-        let srv = srv_opt?;
-        self.src_srv = Some((raw, srv.clone()));
-        Some(srv)
-    }
-
-    /// Records the single upscale + dither draw into `rtv`. Caller must have flushed D2D first.
-    unsafe fn run(
-        &self,
-        src_srv: &ID3D11ShaderResourceView,
-        rtv: &ID3D11RenderTargetView,
-        cb: &AuroraUpscaleCB,
-        w: u32,
-        h: u32,
-    ) -> bool {
-        let mut prev: Option<ID3DDeviceContextState> = None;
-        self.ctx1.SwapDeviceContextState(&self.state, Some(&mut prev));
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        let ok = self
-            .ctx
-            .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-            .is_ok()
-            && !mapped.pData.is_null();
-        if ok {
-            std::ptr::copy_nonoverlapping(
-                cb as *const AuroraUpscaleCB,
-                mapped.pData as *mut AuroraUpscaleCB,
-                1,
-            );
-            self.ctx.Unmap(&self.cb, 0);
-
-            self.ctx
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.ctx.IASetInputLayout(None);
-            self.ctx.VSSetShader(&self.vs, None);
-            self.ctx.PSSetShader(&self.ps, None);
-            self.ctx.RSSetState(&self.raster);
-            self.ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
-            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: w as f32,
-                Height: h as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
-            self.ctx.PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
-            self.ctx.Draw(3, 0);
-        }
-        // Unbind so the cache texture / mesh texture are never left bound as RTV/SRV.
-        let empty_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
-        let empty_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
-        self.ctx.OMSetRenderTargets(Some(&empty_rtvs), None);
-        self.ctx.PSSetShaderResources(0, Some(&empty_srvs));
-        if let Some(ref p) = prev {
-            self.ctx1.SwapDeviceContextState(p, None);
-        }
-        ok
-    }
-}
-
-/// Encapsulated GPU optimization state owned by the aurora/lyrics rendering subsystem
-/// (cached 30 Hz composited aurora output, single-pass HLSL upscale+IGN dither pipeline, etc.).
+/// Encapsulated lossless 30 Hz output cache owned by the aurora/lyrics rendering subsystem.
+/// Decoupled from `VisualRenderTier` so lyrics aurora and active glow always render at full v0.3.0
+/// fidelity regardless of the Liquid Glass visual render tier.
 pub(in crate::d2d_renderer) struct AuroraOptState {
     pub(in crate::d2d_renderer) cache_valid: bool,
     cache: Option<AuroraOutputCache>,
     cache_key: Option<AuroraCacheKey>,
     /// Bumped whenever `lyrics_mesh_out_bmp` content changes (never reset, so stale keys never match).
     content_gen: u64,
-    /// Visual tier of the last artwork mesh bake (forces a rebake on live tier switches).
-    last_bake_tier: Option<VisualRenderTier>,
-    hlsl: Option<AuroraHlslPipeline>,
-    hlsl_init_failed: bool,
-    /// Per active-glow-slot emission scale (`1.0` Lossless/Balanced, `0.5` Eco). Intentionally NOT
-    /// cleared by `reset()`, so an already-baked slot always composites at the scale it was baked.
+    /// Per active-glow-slot emission scale (always `1.0`).
     glow_slot_scale: [f32; 2],
-    /// Diagnostics (cumulative): cache blits, D2D-graph cache renders, HLSL cache renders.
+    /// Diagnostics (cumulative): cache blits and D2D-graph cache renders.
     pub(in crate::d2d_renderer) stat_cache_blits: u64,
     pub(in crate::d2d_renderer) stat_cache_renders_d2d: u64,
-    pub(in crate::d2d_renderer) stat_cache_renders_hlsl: u64,
 }
 
 impl Default for AuroraOptState {
@@ -379,27 +43,20 @@ impl Default for AuroraOptState {
             cache: None,
             cache_key: None,
             content_gen: 0,
-            last_bake_tier: None,
-            hlsl: None,
-            hlsl_init_failed: false,
             glow_slot_scale: [1.0; 2],
             stat_cache_blits: 0,
             stat_cache_renders_d2d: 0,
-            stat_cache_renders_hlsl: 0,
         }
     }
 }
 
 impl AuroraOptState {
-    /// Drops the cached composited aurora bitmap (and the SRV pinning the mesh texture).
+    /// Drops the cached composited aurora bitmap.
     pub(in crate::d2d_renderer) fn reset(&mut self) {
         self.cache_valid = false;
         self.cache = None;
         self.cache_key = None;
         self.content_gen = self.content_gen.wrapping_add(1);
-        if let Some(ref mut h) = self.hlsl {
-            h.src_srv = None;
-        }
     }
 
     /// Marks `lyrics_mesh_out_bmp` content as changed (new 30 Hz bake).
@@ -428,11 +85,10 @@ impl AuroraOptState {
 }
 
 impl D2DRenderer {
-    /// Composites the aurora mesh (`out_bmp` cropped by `crop_src`) through the 30 Hz output cache:
-    /// on frames between bakes (or while paused) the already upscaled + dithered physical-pixel
-    /// bitmap is blitted with `D2D1_PRIMITIVE_BLEND_COPY` (zero backbuffer read, zero effect graph).
-    /// On cache misses it re-renders the cache via the HLSL single pass (`Balanced`/`Eco`) or the
-    /// original FP16 D2D upscale + TPDF dither graph (`Lossless`, or when HLSL is unavailable).
+    /// Composites the aurora mesh (`out_bmp` cropped by `crop_src`) through the lossless 30 Hz
+    /// output cache: on frames between 30 Hz bakes the already D2D FP16-upscaled + TPDF-dithered
+    /// physical-pixel bitmap is blitted 1:1 with `D2D1_PRIMITIVE_BLEND_COPY` (zero effect graph,
+    /// pixel-identical to v0.3.0 across all `VisualRenderTier` values).
     pub(in crate::d2d_renderer) unsafe fn composite_lyrics_mesh_cached(
         &mut self,
         out_bmp: &ID2D1Bitmap1,
@@ -462,7 +118,6 @@ impl D2DRenderer {
             dst_w_px: w,
             dst_h_px: h,
             pipeline: self.lyrics_aurora_pipeline,
-            tier: self.visual_render_tier,
             crop_q: [
                 q(crop_src.left),
                 q(crop_src.top),
@@ -509,9 +164,7 @@ impl D2DRenderer {
         self.aurora_opt.stat_cache_blits = self.aurora_opt.stat_cache_blits.wrapping_add(1);
     }
 
-    /// (Re)allocates the physical-pixel cache surface. Prefers a D3D11-backed `BGRA8` texture
-    /// (`RENDER_TARGET | SHADER_RESOURCE`) wrapped via `CreateBitmapFromDxgiSurface` so the HLSL
-    /// pass can write into it directly; falls back to a plain D2D target bitmap.
+    /// (Re)allocates the physical-pixel `BGRA8` cache surface for the 30 Hz D2D aurora output.
     unsafe fn ensure_aurora_output_cache(&mut self, w: u32, h: u32) -> bool {
         if self
             .aurora_opt
@@ -534,61 +187,17 @@ impl D2DRenderer {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             colorContext: std::mem::ManuallyDrop::new(None),
         };
-        let d3d_backed = (|| -> Option<AuroraOutputCache> {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut tex_opt: Option<ID3D11Texture2D> = None;
-            self.d3d_device
-                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
-                .ok()?;
-            let tex = tex_opt?;
-            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
-            self.d3d_device
-                .CreateRenderTargetView(&tex, None, Some(&mut rtv_opt))
-                .ok()?;
-            let surface: IDXGISurface = tex.cast().ok()?;
-            let bmp = self
-                .dc
-                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
-                .ok()?;
-            Some(AuroraOutputCache {
-                bmp,
-                rtv: rtv_opt,
-                w,
-                h,
-            })
-        })();
-        let cache = d3d_backed.or_else(|| {
-            self.dc
-                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
-                .ok()
-                .map(|bmp| AuroraOutputCache {
-                    bmp,
-                    rtv: None,
-                    w,
-                    h,
-                })
-        });
-        self.aurora_opt.cache = cache;
+        self.aurora_opt.cache = self
+            .dc
+            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
+            .ok()
+            .map(|bmp| AuroraOutputCache { bmp, w, h });
         self.gpu_staging_dirty = true;
         self.aurora_opt.cache.is_some()
     }
 
-    /// Re-renders the composited aurora cache for `key`. Returns `false` if no cache surface
-    /// could be allocated (caller then falls back to the direct per-frame D2D composite).
+    /// Re-renders the composited aurora cache for `key` via the original v0.3.0 FP16 D2D
+    /// upscale + 1:1 physical-pixel TPDF dither graph.
     unsafe fn render_aurora_output_cache(
         &mut self,
         out_bmp: &ID2D1Bitmap1,
@@ -599,62 +208,10 @@ impl D2DRenderer {
         if !self.ensure_aurora_output_cache(w, h) {
             return false;
         }
-        let Some((cache_bmp, cache_rtv)) = self
-            .aurora_opt
-            .cache
-            .as_ref()
-            .map(|c| (c.bmp.clone(), c.rtv.clone()))
-        else {
+        let Some(cache_bmp) = self.aurora_opt.cache.as_ref().map(|c| c.bmp.clone()) else {
             return false;
         };
 
-        // Tier 2 (`Balanced` / `Eco`): single-pass D3D11 HLSL upscale + analytical IGN TPDF dither.
-        if self.visual_render_tier != VisualRenderTier::Lossless {
-            if let Some(rtv) = cache_rtv {
-                if self.aurora_opt.hlsl.is_none() && !self.aurora_opt.hlsl_init_failed {
-                    self.aurora_opt.hlsl = AuroraHlslPipeline::new(&self.d3d_device);
-                    self.aurora_opt.hlsl_init_failed = self.aurora_opt.hlsl.is_none();
-                }
-                let device = self.d3d_device.clone();
-                let srv = self
-                    .aurora_opt
-                    .hlsl
-                    .as_mut()
-                    .and_then(|p| p.src_srv_for(&device, out_bmp));
-                if let Some(srv) = srv {
-                    let px = out_bmp.GetPixelSize();
-                    let tw = (px.width.max(1)) as f32;
-                    let th = (px.height.max(1)) as f32;
-                    let cb = AuroraUpscaleCB {
-                        uv_rect: [
-                            crop_src.left / tw,
-                            crop_src.top / th,
-                            (crop_src.right - crop_src.left).max(1.0) / tw,
-                            (crop_src.bottom - crop_src.top).max(1.0) / th,
-                        ],
-                        dst_info: [w as f32, h as f32, 1.0, 0.0],
-                    };
-                    // Submit pending D2D work (mesh bake into `out_bmp` + any earlier reads of the
-                    // cache bitmap) BEFORE D3D11 reads/writes them. Only happens on cache misses.
-                    self.flush_dc();
-                    let ran = self
-                        .aurora_opt
-                        .hlsl
-                        .as_ref()
-                        .is_some_and(|p| p.run(&srv, &rtv, &cb, w, h));
-                    if ran {
-                        self.aurora_opt.cache_key = Some(key);
-                        self.aurora_opt.cache_valid = true;
-                        self.aurora_opt.stat_cache_renders_hlsl =
-                            self.aurora_opt.stat_cache_renders_hlsl.wrapping_add(1);
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // `Lossless` (or HLSL unavailable): the original FP16 D2D 3-node upscale + TPDF dither graph,
-        // rendered once into the cache instead of onto the backbuffer every frame.
         let mut dpi_x = 96.0f32;
         let mut dpi_y = 96.0f32;
         self.dc.GetDpi(&mut dpi_x, &mut dpi_y);
@@ -727,18 +284,11 @@ impl D2DRenderer {
             .unwrap_or_default();
 
         let use_fp16 = self.use_fp16_aurora();
-        let tier = self.visual_render_tier;
-        // `Eco` + FP16: 128x128 mesh (9x fewer pixels than 384x384); Lossless/Balanced keep 384.
+        // Always render full 384x384 FP16 (or 320x320 Legacy) mesh regardless of `VisualRenderTier`.
         let mesh_f: f32 = self.lyrics_aurora_mesh_dim() as f32;
         let half_f: f32 = mesh_f * 0.5;
         let scale_f: f32 = mesh_f / 320.0;
-        let crop_inset: f32 = if !use_fp16 {
-            16.0
-        } else if mesh_f < 200.0 {
-            7.0
-        } else {
-            20.0
-        };
+        let crop_inset: f32 = if use_fp16 { 20.0 } else { 16.0 };
         let veil_alpha = if free_blur { 0.24f32 } else { 0.34f32 };
 
         unsafe {
@@ -747,18 +297,16 @@ impl D2DRenderer {
                 return false;
             }
 
-            // Paused / reduce-motion: freeze the 30 Hz animation timer entirely (the last bake stays
-            // on screen) while still honoring every content change (art, mode, pipeline, tier).
-            let paused = self.lyrics_aurora_paused;
+            // Always run the 30 Hz aurora timer (matching v0.3.0: paused / reduce-motion never
+            // freeze the flowing lyrics aurora).
             let timer_due = self
                 .mesh_last_bake_at
-                .map(|t| !paused && t.elapsed() >= std::time::Duration::from_millis(33))
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
                 .unwrap_or(true);
             let need_rebake = need_alloc
                 || self.mesh_last_art_stem != stem
                 || self.mesh_last_free_blur != free_blur
                 || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                || self.aurora_opt.last_bake_tier != Some(tier)
                 || timer_due;
 
             let (Some(src_bmp), Some(out_bmp), Some(blur)) = (
@@ -1063,7 +611,6 @@ impl D2DRenderer {
                 self.mesh_last_free_blur = free_blur;
                 self.mesh_last_pipeline = self.lyrics_aurora_pipeline;
                 self.mesh_aurora_bake_seq = self.mesh_aurora_bake_seq.wrapping_add(1);
-                self.aurora_opt.last_bake_tier = Some(tier);
                 self.aurora_opt.note_mesh_written();
             }
 
@@ -1144,19 +691,18 @@ impl D2DRenderer {
         ];
 
         if self.use_fp16_aurora() && self.target_bitmap.is_some() {
-            // Matches `ensure_lyrics_mesh_surfaces` (128 in `Eco`, 384 otherwise).
+            // Matches `ensure_lyrics_mesh_surfaces` (always 384x384 in FP16).
             let mesh_f: f32 = self.lyrics_aurora_mesh_dim() as f32;
             unsafe {
                 let (ready, need_alloc) = self.ensure_lyrics_mesh_surfaces();
                 if ready {
-                    let paused = self.lyrics_aurora_paused;
                     let need_fb_bake = need_alloc
                         || !self.mesh_last_art_stem.is_empty()
                         || self.mesh_last_free_blur != free_blur
                         || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
                         || self
                             .mesh_last_fallback_bake_at
-                            .map(|t| !paused && t.elapsed() >= std::time::Duration::from_millis(33))
+                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
                             .unwrap_or(true);
                     if let Some(out_bmp) = self.lyrics_mesh_out_bmp.clone() {
                         let out_bmp = &out_bmp;
@@ -3738,32 +3284,24 @@ mod aurora_opt_tests {
     }
 
     #[test]
-    fn lyrics_aurora_three_tiers_cache_pause_freeze_and_eco_mesh() {
+    fn lyrics_aurora_is_decoupled_from_visual_render_tier_and_keeps_v030_fidelity() {
         let hwnd = make_host_window();
         let mut renderer = D2DRenderer::new(hwnd, 480, 360, 1.5).expect("D2DRenderer::new");
         upload_art(&mut renderer);
         let fp16 = renderer.use_fp16_aurora();
+        let expect_dim = if fp16 { 384 } else { 320 };
         let mut lossless_mean: Option<[f64; 3]> = None;
 
         for tier in VisualRenderTier::all() {
             renderer.set_visual_render_tier(tier);
-            renderer.set_lyrics_aurora_paused(false);
+            // Force a fresh 30 Hz timer window so each tier renders the exact same phase cleanly.
+            renderer.mesh_last_bake_at = None;
             assert!(renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
 
-            // 1. Bake frame: allocates tier-sized mesh, bumps bake_seq, renders the output cache.
             let seq0 = renderer.lyrics_aurora_bake_seq();
-            let renders0 = renderer.aurora_opt.stat_cache_renders_d2d
-                + renderer.aurora_opt.stat_cache_renders_hlsl;
-            let hlsl0 = renderer.aurora_opt.stat_cache_renders_hlsl;
+            let renders0 = renderer.aurora_opt.stat_cache_renders_d2d;
             let mean = draw_art_frame(&mut renderer, 0.8);
             assert_eq!(renderer.lyrics_aurora_bake_seq(), seq0 + 1, "{tier:?}");
-            let expect_dim = if !fp16 {
-                320
-            } else if tier == VisualRenderTier::Eco {
-                128
-            } else {
-                384
-            };
             unsafe {
                 let mesh = renderer.lyrics_mesh_bmp.as_ref().expect("mesh allocated");
                 let out = renderer.lyrics_mesh_out_bmp.as_ref().expect("out allocated");
@@ -3776,100 +3314,53 @@ mod aurora_opt_tests {
                     Some((480, 360)),
                     "{tier:?} cache must be physical-pixel sized"
                 );
-                let renders1 = renderer.aurora_opt.stat_cache_renders_d2d
-                    + renderer.aurora_opt.stat_cache_renders_hlsl;
-                assert_eq!(renders1, renders0 + 1, "{tier:?}");
-                let used_hlsl = renderer.aurora_opt.stat_cache_renders_hlsl > hlsl0;
-                if tier == VisualRenderTier::Lossless {
-                    assert!(!used_hlsl, "Lossless must keep the original D2D FP16 graph");
-                } else if !renderer.aurora_opt.hlsl_init_failed {
-                    assert!(used_hlsl, "{tier:?} must use the single-pass HLSL path");
-                }
+                assert_eq!(renderer.aurora_opt.stat_cache_renders_d2d, renders0 + 1, "{tier:?}");
             }
             assert!(mean[0] + mean[1] + mean[2] > 30.0, "{tier:?} aurora must not be black");
             match tier {
                 VisualRenderTier::Lossless => lossless_mean = Some(mean),
                 _ => {
                     let reference = lossless_mean.expect("lossless reference");
-                    let tol = if tier == VisualRenderTier::Balanced { 3.0 } else { 14.0 };
                     for c in 0..3 {
                         assert!(
-                            (mean[c] - reference[c]).abs() < tol,
-                            "{tier:?} mean {mean:?} deviates from Lossless {reference:?}"
+                            (mean[c] - reference[c]).abs() < 0.01,
+                            "{tier:?} mean {mean:?} diverged from Lossless {reference:?}"
                         );
                     }
                 }
             }
 
-            // 2. Paused: never rebakes (even after the 33 ms timer elapsed) and blits the cache.
-            renderer.set_lyrics_aurora_paused(true);
-            std::thread::sleep(std::time::Duration::from_millis(45));
+            // Switching visual render tier live must NOT drop or force-rebake lyrics aurora surfaces.
+            let next_tier = match tier {
+                VisualRenderTier::Lossless => VisualRenderTier::Eco,
+                VisualRenderTier::Balanced => VisualRenderTier::Lossless,
+                VisualRenderTier::Eco => VisualRenderTier::Balanced,
+            };
+            let seq_before_switch = renderer.lyrics_aurora_bake_seq();
+            let blits_before = renderer.aurora_opt.stat_cache_blits;
+            let renders_before = renderer.aurora_opt.stat_cache_renders_d2d;
+            renderer.set_visual_render_tier(next_tier);
             assert!(!renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
-            let seq1 = renderer.lyrics_aurora_bake_seq();
-            let blits1 = renderer.aurora_opt.stat_cache_blits;
-            let renders1 = renderer.aurora_opt.stat_cache_renders_d2d
-                + renderer.aurora_opt.stat_cache_renders_hlsl;
-            let paused_mean = draw_art_frame(&mut renderer, 1.6);
-            let _ = draw_art_frame(&mut renderer, 2.4);
-            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq1, "{tier:?} paused must freeze");
+            let cached_mean = draw_art_frame(&mut renderer, 0.8);
+            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq_before_switch);
             if fp16 {
-                assert_eq!(renderer.aurora_opt.stat_cache_blits, blits1 + 2, "{tier:?}");
-                assert_eq!(
-                    renderer.aurora_opt.stat_cache_renders_d2d
-                        + renderer.aurora_opt.stat_cache_renders_hlsl,
-                    renders1,
-                    "{tier:?} cached frames must skip the upscale/dither pipeline"
-                );
+                assert_eq!(renderer.aurora_opt.stat_cache_blits, blits_before + 1);
+                assert_eq!(renderer.aurora_opt.stat_cache_renders_d2d, renders_before);
                 for c in 0..3 {
-                    assert!(
-                        (paused_mean[c] - mean[c]).abs() < 0.01,
-                        "{tier:?} cached blit must reproduce the baked frame exactly"
-                    );
+                    assert!((cached_mean[c] - mean[c]).abs() < 0.01);
                 }
             }
+            renderer.set_visual_render_tier(tier);
 
-            // 3. Unpaused after the timer elapsed: rebakes again.
-            renderer.set_lyrics_aurora_paused(false);
+            // After >= 33 ms elapses, aurora always rebakes smoothly (no pause freeze).
             std::thread::sleep(std::time::Duration::from_millis(40));
-            let _ = draw_art_frame(&mut renderer, 3.2);
-            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq1 + 1, "{tier:?}");
-
-            // 4. Fallback aurora (no artwork) freezes while paused too.
-            let pal = palette();
-            renderer.begin_draw(Color::rgb(10, 10, 14));
-            renderer.draw_lyrics_fallback_aurora_bg(
-                RectF::new(0.0, 0.0, 320.0, 240.0),
-                0.4,
-                0.2,
-                &pal,
-                true,
-            );
-            unsafe {
-                assert!(renderer.dc.EndDraw(None, None).is_ok());
-            }
-            let fb_at = renderer.mesh_last_fallback_bake_at;
-            renderer.set_lyrics_aurora_paused(true);
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            renderer.begin_draw(Color::rgb(10, 10, 14));
-            renderer.draw_lyrics_fallback_aurora_bg(
-                RectF::new(0.0, 0.0, 320.0, 240.0),
-                0.9,
-                0.2,
-                &pal,
-                true,
-            );
-            unsafe {
-                assert!(renderer.dc.EndDraw(None, None).is_ok());
-            }
-            if fp16 {
-                assert!(fb_at.is_some());
-                assert_eq!(renderer.mesh_last_fallback_bake_at, fb_at, "{tier:?}");
-            }
-            renderer.set_lyrics_aurora_paused(false);
+            assert!(renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
+            let _ = draw_art_frame(&mut renderer, 1.6);
+            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq_before_switch + 1, "{tier:?}");
         }
 
-        // 5. Full frame + partial dirty-rect frame through real present path, then release cache.
-        renderer.set_visual_render_tier(VisualRenderTier::Balanced);
+        // Full frame + partial dirty-rect frame through real present path, then release cache.
+        renderer.set_visual_render_tier(VisualRenderTier::Eco);
         let pal = palette();
         renderer.begin_draw(Color::rgb(10, 10, 14));
         assert!(renderer.draw_lyrics_artwork_mesh_bg(
@@ -3881,8 +3372,6 @@ mod aurora_opt_tests {
             false,
         ));
         renderer.end_draw_and_present(false);
-        // Dirty-clipped frame (cached blit + Lossless D2D cache render) must preserve clip cleanly.
-        renderer.set_visual_render_tier(VisualRenderTier::Lossless);
         let dirty_plan = DirtyFramePlan {
             dirty_rects_dip: vec![RectF::new(40.0, 40.0, 160.0, 120.0)],
             force_full: false,
@@ -3905,26 +3394,5 @@ mod aurora_opt_tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
-    }
-
-    #[test]
-    fn hlsl_aurora_upscale_dither_shaders_compile() {
-        let Some(compile_fn) = aurora_load_d3d_compile() else {
-            return;
-        };
-        assert!(aurora_compile_hlsl(
-            compile_fn,
-            HLSL_VS_AURORA_FULLSCREEN,
-            b"aurora_vs.hlsl\0",
-            b"vs_4_0\0"
-        )
-        .is_some());
-        assert!(aurora_compile_hlsl(
-            compile_fn,
-            HLSL_PS_AURORA_UPSCALE_DITHER,
-            b"aurora_upscale_dither.hlsl\0",
-            b"ps_4_0\0"
-        )
-        .is_some());
     }
 }

@@ -2311,23 +2311,23 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("无损画质", ["無損畫質", "Lossless", "ロスレス画質", "무손실 화질"]),
         ("均衡优化", ["均衡最佳化", "Balanced", "バランス", "균형 최적화"]),
         ("极致省电", ["極致省電", "Power Saver", "最大省電力", "최대 절전"]),
-        ("高：完整液态玻璃折射与高精度极光渲染，保留原始画质", [
-            "高：完整液態玻璃折射與高精度極光渲染，保留原始畫質",
-            "High: Full Liquid Glass refraction and high-precision aurora with original fidelity",
-            "高：液体ガラス屈折と高精度オーロラを完全に維持",
-            "높음: 전체 리퀴드 글래스 굴절 및 고정밀 오로라 원본 화질 유지"
+        ("高：完整液态玻璃折射与色散采样，保留原始画质（不影响歌词）", [
+            "高：完整液態玻璃折射與色散取樣，保留原始畫質（不影響歌詞）",
+            "High: Full Liquid Glass refraction and dispersion with original fidelity (lyrics unaffected)",
+            "高：液体ガラスの屈折・分散を完全維持（歌詞には影響しません）",
+            "높음: 전체 리퀴드 글래스 굴절 및 분산 원본 화질 유지(가사 미영향)"
         ]),
-        ("中：视觉接近无损，适度降低液态玻璃与极光 GPU 占用", [
-            "中：視覺接近無損，適度降低液態玻璃與極光 GPU 佔用",
-            "Medium: Near-lossless visuals with reduced Liquid Glass and aurora GPU load",
-            "中：見た目をほぼ維持しつつ、液体ガラスとオーロラの GPU 負荷を軽減",
-            "중간: 거의 무손실 화질로 리퀴드 글래스 및 오로라 GPU 부하 절감"
+        ("中：视觉接近无损，适度降低液态玻璃 GPU 占用（不影响歌词）", [
+            "中：視覺接近無損，適度降低液態玻璃 GPU 佔用（不影響歌詞）",
+            "Medium: Near-lossless Liquid Glass with reduced GPU load (lyrics unaffected)",
+            "中：見た目をほぼ維持しつつ液体ガラスの GPU 負荷を軽減（歌詞には影響しません）",
+            "중간: 거의 무손실 화질로 리퀴드 글래스 GPU 부하 절감(가사 미영향)"
         ]),
-        ("低（默认）：轻量玻璃采样、低分辨率极光与节能发光，更省电流畅", [
-            "低（預設）：輕量玻璃取樣、低解析度極光與節能發光，更省電流暢",
-            "Low (Default): Lightweight glass sampling, lower-res aurora, and power-saving glow",
-            "低（既定）：軽量ガラスサンプリング・低解像度オーロラ・省電力グロー",
-            "낮음(기본): 경량 글래스 샘플링, 저해상도 오로라 및 절전 발광으로 더 부드럽게"
+        ("低（默认）：轻量液态玻璃采样，更省电流畅（不影响歌词）", [
+            "低（預設）：輕量液態玻璃取樣，更省電流暢（不影響歌詞）",
+            "Low (Default): Lightweight Liquid Glass sampling for better battery and smoothness (lyrics unaffected)",
+            "低（既定）：軽量液体ガラスサンプリングで省電力・滑らかに（歌詞には影響しません）",
+            "낮음(기본): 경량 리퀴드 글래스 샘플링으로 절전 및 부드러운 동작(가사 미영향)"
         ]),
         // --- Split Lyrics Emphasis Effects (Tagged vs. Auto-Detected) ---
         ("歌词标注强调效果", [
@@ -5322,9 +5322,9 @@ mod tests {
     fn visual_render_tier_strings_translate_in_all_five_locales() {
         let keys = [
             "视觉渲染档位",
-            "高：完整液态玻璃折射与高精度极光渲染，保留原始画质",
-            "中：视觉接近无损，适度降低液态玻璃与极光 GPU 占用",
-            "低（默认）：轻量玻璃采样、低分辨率极光与节能发光，更省电流畅",
+            "高：完整液态玻璃折射与色散采样，保留原始画质（不影响歌词）",
+            "中：视觉接近无损，适度降低液态玻璃 GPU 占用（不影响歌词）",
+            "低（默认）：轻量液态玻璃采样，更省电流畅（不影响歌词）",
             "歌词标注强调效果",
             "自动检测强调效果",
             "发光",

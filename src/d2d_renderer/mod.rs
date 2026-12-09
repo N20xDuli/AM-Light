@@ -370,7 +370,6 @@ pub struct D2DRenderer {
     supports_fp16_effects: bool,
     lyrics_aurora_pipeline: LyricsAuroraPipeline,
     visual_render_tier: VisualRenderTier,
-    lyrics_aurora_paused: bool,
     aurora_opt: aurora_and_media::AuroraOptState,
     mesh_feather_brush: Option<ID2D1RadialGradientBrush>,
     mesh_feather_brush_legacy: Option<ID2D1RadialGradientBrush>,

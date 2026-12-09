@@ -1782,17 +1782,14 @@ impl LyricsViewState {
         (start, end)
     }
 
-    /// Active-line glow bake reuse window `(max bake age, max |Δ line_t_sweep|)` per render tier.
+    /// Active-line glow bake reuse window `(max bake age, max |Δ line_t_sweep|)`.
+    /// Always matches v0.3.0 `(16 ms, 0.018 s)` regardless of `VisualRenderTier` so 60 Hz frames
+    /// rebake every frame and high-Hz displays track active lyrics smoothly.
     #[inline]
     pub(crate) fn glow_reuse_window(
-        tier: crate::d2d_renderer::VisualRenderTier,
+        _tier: crate::d2d_renderer::VisualRenderTier,
     ) -> (std::time::Duration, f64) {
-        use crate::d2d_renderer::VisualRenderTier;
-        match tier {
-            VisualRenderTier::Lossless => (std::time::Duration::from_millis(18), 0.004),
-            VisualRenderTier::Balanced => (std::time::Duration::from_millis(18), 0.018),
-            VisualRenderTier::Eco => (std::time::Duration::from_millis(33), 0.025),
-        }
+        (std::time::Duration::from_millis(16), 0.018)
     }
 
     /// O(1) cached `(content_hash, is_effectively_instrumental_or_empty)` avoiding per-frame
@@ -4244,7 +4241,6 @@ impl LyricsViewState {
                     let slot = next_glow_slot;
                     let vis_mul = active_w * col_alpha * edge_fade;
                     let active_w_q = (vis_mul * 255.0).round().clamp(0.0, 255.0) as u16;
-                    let visual_tier = r.visual_render_tier();
                     let fx_flags: u16 = ((non_emph_fx.glow() as u16) << 0)
                         | ((non_emph_fx.scale() as u16) << 1)
                         | ((auto_emphasis as u16) << 2)
@@ -4252,14 +4248,12 @@ impl LyricsViewState {
                         | ((end_hold_glow as u16) << 4)
                         | ((by_word as u16) << 5)
                         | ((latin_float_on as u16) << 6)
-                        | (((visual_tier == crate::d2d_renderer::VisualRenderTier::Eco) as u16)
-                            << 7)
                         | (((tagged_fx.to_bits() as u16) & 0x7) << 8)
                         | (((auto_fx.to_bits() as u16) & 0x7) << 11);
                     let gc = self.glow_slot_cache[slot];
-                    // Tiered glow bake TTL: 18 ms keeps 60 Hz (16.67 ms) frames reusing held
-                    // lines; Eco re-bakes glow at ~30 fps.
-                    let (glow_ttl, glow_sweep_eps) = Self::glow_reuse_window(visual_tier);
+                    // v0.3.0 glow reuse window (16 ms, 0.018 s), decoupled from `VisualRenderTier`.
+                    let (glow_ttl, glow_sweep_eps) =
+                        Self::glow_reuse_window(r.visual_render_tier());
                     let can_reuse_baked_glow = gc.valid
                         && gc.line_idx == i
                         && gc.content_hash == lyr_content_hash
@@ -7291,22 +7285,15 @@ mod glow_tier_ttl_tests {
     use std::time::Duration;
 
     #[test]
-    fn lyrics_glow_reuse_window_per_tier_covers_60hz_frames() {
+    fn lyrics_glow_reuse_window_matches_v030_across_all_tiers() {
         let frame_60hz = Duration::from_micros(16_667);
-        let (ttl_l, eps_l) = LyricsViewState::glow_reuse_window(VisualRenderTier::Lossless);
-        let (ttl_b, eps_b) = LyricsViewState::glow_reuse_window(VisualRenderTier::Balanced);
-        let (ttl_e, eps_e) = LyricsViewState::glow_reuse_window(VisualRenderTier::Eco);
-        assert_eq!(ttl_l, Duration::from_millis(18));
-        assert_eq!(ttl_b, Duration::from_millis(18));
-        assert_eq!(ttl_e, Duration::from_millis(33));
-        // A 60 Hz frame (16.67 ms) must fall inside every tier's TTL (old 16 ms TTL always missed).
-        assert!(frame_60hz < ttl_l && frame_60hz < ttl_b && frame_60hz < ttl_e);
-        // Eco re-bakes at ~30 fps: every 2nd 60 Hz frame (33.33 ms > 33 ms) refreshes the glow.
-        assert!(frame_60hz < ttl_e && frame_60hz * 2 > ttl_e);
-        assert!((eps_l - 0.004).abs() < 1e-12);
-        assert!((eps_b - 0.018).abs() < 1e-12);
-        assert!((eps_e - 0.025).abs() < 1e-12);
-        assert!(eps_l < eps_b && eps_b < eps_e);
+        for tier in VisualRenderTier::all() {
+            let (ttl, eps) = LyricsViewState::glow_reuse_window(tier);
+            assert_eq!(ttl, Duration::from_millis(16), "{tier:?}");
+            assert!((eps - 0.018).abs() < 1e-12, "{tier:?}");
+            // 60 Hz frame (16.67 ms) exceeds 16 ms TTL so active-line glow rebakes every frame.
+            assert!(frame_60hz >= ttl, "{tier:?} must rebake on every 60 Hz frame");
+        }
     }
 
     #[test]

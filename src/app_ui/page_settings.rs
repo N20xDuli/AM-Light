@@ -5598,8 +5598,8 @@ impl AppUi {
 /// translated at draw time via `i18n::translate_ui_text`).
 pub(in crate::app_ui) const fn visual_render_tier_description(tier: VisualRenderTier) -> &'static str {
     match tier {
-        VisualRenderTier::Lossless => "高：完整液态玻璃折射与高精度极光渲染，保留原始画质",
-        VisualRenderTier::Balanced => "中：视觉接近无损，适度降低液态玻璃与极光 GPU 占用",
-        VisualRenderTier::Eco => "低（默认）：轻量玻璃采样、低分辨率极光与节能发光，更省电流畅",
+        VisualRenderTier::Lossless => "高：完整液态玻璃折射与色散采样，保留原始画质（不影响歌词）",
+        VisualRenderTier::Balanced => "中：视觉接近无损，适度降低液态玻璃 GPU 占用（不影响歌词）",
+        VisualRenderTier::Eco => "低（默认）：轻量液态玻璃采样，更省电流畅（不影响歌词）",
     }
 }

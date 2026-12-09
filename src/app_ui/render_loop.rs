@@ -128,7 +128,6 @@ impl AppUi {
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
         r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
         r.set_visual_render_tier(self.settings.visual_render_tier);
-        r.set_lyrics_aurora_paused(self.smtc.status != "Playing" || self.settings.reduce_motion);
         self.lyrics_view.repeat_mode = self.repeat_mode;
 
         r.step_glass_animations(if self.settings.reduce_motion { 1.0 } else { dt });

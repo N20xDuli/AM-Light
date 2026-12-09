@@ -745,19 +745,18 @@ impl LyricsAuroraPipeline {
 }
 
 /// Three-tier visual rendering optimization profile controlling optical approximations in
-/// Liquid Glass shaders, Lyrics Aurora upscaling/resolution, and active lyrics glyph bloom.
+/// Liquid Glass shaders (lyrics aurora and active lyrics glow are decoupled from this tier and
+/// always render at full v0.3.0 optical fidelity).
 ///
 /// All Tier 1 (100% pixel-equivalent) optimizations (hardware sRGB views, X-ROI backdrop strips,
-/// exterior shadow early-out, dedicated dither slots, 30 Hz aurora caching, zero-flush bloom)
+/// exterior shadow early-out, dedicated dither slots, lossless 30 Hz aurora output cache)
 /// remain unconditionally active in every tier.
-/// - `Lossless` (`高`): Tier 1 only — 100% original optical fidelity (13-tap pyramid, 5-tap glass
-///   pre-blur, full RGB dispersion, 384x384 FP16 aurora, 1.0x balanced bloom).
-/// - `Balanced` (`中`): Tier 1 + Tier 2 — near-lossless optical shortcuts (1-tap rim/interface
-///   probes, interior dispersion gate keeping full rim chroma, single-pass HLSL IGN aurora
-///   upscale, 13-tap anti-shimmer pyramid preserved).
-/// - `Eco` (`低`, default): Tier 1 + Tier 2 + Tier 3 — maximum GPU savings for laptops / iGPUs
-///   (5-tap Dual-Kawase pyramid, 1-tap glass transmission, 128x128 aurora bake, 0.5x SPEED 30 fps
-///   active glow).
+/// - `Lossless` (`高`): Tier 1 only — 100% original Liquid Glass optical fidelity (13-tap pyramid,
+///   5-tap glass pre-blur, full RGB dispersion).
+/// - `Balanced` (`中`): Tier 1 + Tier 2 — near-lossless Liquid Glass shortcuts (1-tap rim/interface
+///   probes, interior dispersion gate keeping full rim chroma, 13-tap anti-shimmer pyramid preserved).
+/// - `Eco` (`低`, default): Tier 1 + Tier 2 + Tier 3 — maximum Liquid Glass GPU savings for laptops /
+///   iGPUs (5-tap Dual-Kawase pyramid, 1-tap glass transmission).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]

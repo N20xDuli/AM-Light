@@ -1,8 +1,4 @@
 use super::*;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT,
-};
 
 impl D2DRenderer {
     /// Renders the user's configured custom background (SolidColor with zero-banding GPU dither,
@@ -2328,11 +2324,11 @@ impl D2DRenderer {
         let pad_dip = 56.0f32;
         let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2600.0);
         let dip_h = (total_h + pad_dip * 2.0).clamp(48.0, 860.0);
-        // `Eco`: half-resolution glyph emission + half-sigma SPEED blur (4x fewer blur pixels);
-        // the soft bloom is upsampled back to the full destination rect on composite.
+        // Always render active-line glyph glow at full 1.0x native DIP resolution (unaffected by
+        // `VisualRenderTier`, matching v0.3.0 optical bloom fidelity).
         let scale = Self::active_glow_scale_for_tier(self.visual_render_tier);
-        let req_px_w = ((dip_w * scale).ceil() as u32).clamp(32, 2560);
-        let req_px_h = ((dip_h * scale).ceil() as u32).clamp(24, 896);
+        let req_px_w = ((dip_w * scale).ceil() as u32).clamp(64, 2560);
+        let req_px_h = ((dip_h * scale).ceil() as u32).clamp(48, 896);
 
         unsafe {
             let need_alloc = {
@@ -2416,13 +2412,10 @@ impl D2DRenderer {
         Some(pad_dip)
     }
 
-    /// Active-line glow emission resolution scale per visual tier (`0.5x` in `Eco`).
+    /// Active-line glow emission resolution scale (always `1.0x`, decoupled from `VisualRenderTier`).
     #[inline]
-    pub(in crate::d2d_renderer) fn active_glow_scale_for_tier(tier: VisualRenderTier) -> f32 {
-        match tier {
-            VisualRenderTier::Eco => 0.5,
-            VisualRenderTier::Lossless | VisualRenderTier::Balanced => 1.0,
-        }
+    pub(in crate::d2d_renderer) fn active_glow_scale_for_tier(_tier: VisualRenderTier) -> f32 {
+        1.0
     }
 
     pub fn end_active_lyrics_glow_slot(&mut self) {
@@ -2534,11 +2527,7 @@ impl D2DRenderer {
                 a: 0.0,
             }));
 
-            let opt = if scale < 0.99 {
-                D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32
-            } else {
-                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32
-            };
+            let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32;
             let border = D2D1_BORDER_MODE_SOFT.0 as u32;
 
             // Pass A: Soft wide atmospheric bloom (per-slot `outer_blur_effect` + exact `oa` attenuation)
@@ -3379,23 +3368,20 @@ impl D2DRenderer {
 
     pub(in crate::d2d_renderer) const LYRICS_AURORA_MESH_DIM_FP16: u32 = 384;
     pub(in crate::d2d_renderer) const LYRICS_AURORA_MESH_DIM_LEGACY: u32 = 320;
-    /// `Eco` tier FP16 aurora mesh (9x fewer pixels than 384x384; content is heavily blurred).
-    pub(in crate::d2d_renderer) const LYRICS_AURORA_MESH_DIM_ECO: u32 = 128;
 
-    /// Active aurora offscreen mesh dimension for the current pipeline + visual tier.
+    /// Active aurora offscreen mesh dimension for the active pipeline (always full `384x384` in
+    /// FP16 / `320x320` in Legacy, decoupled from `VisualRenderTier`).
     #[inline]
     pub(in crate::d2d_renderer) fn lyrics_aurora_mesh_dim(&self) -> u32 {
-        if !self.use_fp16_aurora() {
-            Self::LYRICS_AURORA_MESH_DIM_LEGACY
-        } else if self.visual_render_tier == VisualRenderTier::Eco {
-            Self::LYRICS_AURORA_MESH_DIM_ECO
-        } else {
+        if self.use_fp16_aurora() {
             Self::LYRICS_AURORA_MESH_DIM_FP16
+        } else {
+            Self::LYRICS_AURORA_MESH_DIM_LEGACY
         }
     }
 
     /// Ensures the offscreen Lyrics aurora surfaces match the active pipeline:
-    /// - `HighPrecision`: `384x384` (`128x128` in `Eco`) `DXGI_FORMAT_R16G16B16A16_FLOAT` (fallback BGRA8)
+    /// - `HighPrecision`: `384x384` `DXGI_FORMAT_R16G16B16A16_FLOAT` (fallback BGRA8)
     /// - `Legacy`: `320x320` `DXGI_FORMAT_B8G8R8A8_UNORM`
     /// Returns `(ready, newly_allocated)`.
     pub(in crate::d2d_renderer) unsafe fn ensure_lyrics_mesh_surfaces(&mut self) -> (bool, bool) {
@@ -3421,31 +3407,6 @@ impl D2DRenderer {
                 width: dim,
                 height: dim,
             };
-            let create_dxgi_target = |fmt, props: &D2D1_BITMAP_PROPERTIES1| -> Option<ID2D1Bitmap1> {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: dim,
-                    Height: dim,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: fmt,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut tex_opt: Option<ID3D11Texture2D> = None;
-                self.d3d_device
-                    .CreateTexture2D(&desc, None, Some(&mut tex_opt))
-                    .ok()?;
-                let surface: IDXGISurface = tex_opt?.cast().ok()?;
-                self.dc
-                    .CreateBitmapFromDxgiSurface(&surface, Some(props))
-                    .ok()
-            };
             let create_pair = |fmt| {
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -3457,11 +3418,10 @@ impl D2DRenderer {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
                     colorContext: std::mem::ManuallyDrop::new(None),
                 };
-                // Back `lyrics_mesh_out_bmp` with an explicit D3D11 RT+SRV texture so the Tier 2
-                // HLSL upscale+dither pass always gets a guaranteed zero-copy exact-size SRV.
-                let out_bmp = create_dxgi_target(fmt, &props)
-                    .or_else(|| self.dc.CreateBitmap(sz, None, 0, &props).ok());
-                match (self.dc.CreateBitmap(sz, None, 0, &props).ok(), out_bmp) {
+                match (
+                    self.dc.CreateBitmap(sz, None, 0, &props).ok(),
+                    self.dc.CreateBitmap(sz, None, 0, &props).ok(),
+                ) {
                     (Some(a), Some(b)) => Some((a, b)),
                     _ => None,
                 }
@@ -3655,14 +3615,14 @@ mod active_glow_tier_tests {
         let mut glow_lumas = Vec::new();
         for tier in VisualRenderTier::all() {
             renderer.set_visual_render_tier(tier);
-            let expect_scale = if tier == VisualRenderTier::Eco { 0.5 } else { 1.0 };
+            let expect_scale = 1.0f32;
             for frame in 0..3 {
                 renderer.begin_draw(Color::rgb(0, 0, 0));
                 let pad = renderer
                     .begin_active_lyrics_glow_slot(0, 300.0, 60.0)
                     .expect("begin glow slot");
                 assert_eq!(renderer.aurora_opt.glow_slot_scale(0), expect_scale);
-                // Pass 1 emission in DIP space (scaled by `offscreen_base_scale` internally).
+                // Pass 1 emission in DIP space (always full 1.0x across all visual render tiers).
                 renderer.fill_rect(RectF::new(pad + 40.0, pad + 10.0, 220.0, 40.0), Color::rgb(255, 255, 255));
                 assert!(renderer.finish_and_bake_active_lyrics_glow_slot(0, 5.0, 0.30, 14.0, 0.40));
                 assert!(renderer.has_active_lyrics_glow_slot_baked(0));
@@ -3700,9 +3660,14 @@ mod active_glow_tier_tests {
             assert!(far < 2.0, "{tier:?} glow leaked far away: {far}");
             glow_lumas.push(center);
         }
-        // Eco half-res bloom stays visually close to the full-res bloom.
-        let (l, e) = (glow_lumas[0], glow_lumas[2]);
-        assert!((l - e).abs() < l * 0.35 + 6.0, "Eco glow {e} vs Lossless {l}");
+        // All 3 visual render tiers must render active lyrics glow identically (1.0x BALANCED).
+        let lossless_luma = glow_lumas[0];
+        for (idx, &luma) in glow_lumas.iter().enumerate() {
+            assert!(
+                (lossless_luma - luma).abs() < 0.01,
+                "tier[{idx}] glow luma {luma} diverged from Lossless {lossless_luma}"
+            );
+        }
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
 
         drop(renderer);

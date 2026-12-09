@@ -1059,7 +1059,6 @@ impl D2DRenderer {
                 supports_fp16_effects,
                 lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
                 visual_render_tier: VisualRenderTier::default(),
-                lyrics_aurora_paused: false,
                 aurora_opt: aurora_and_media::AuroraOptState::default(),
                 mesh_feather_brush,
                 mesh_feather_brush_legacy,
@@ -1419,7 +1418,8 @@ impl D2DRenderer {
         self.visual_render_tier
     }
 
-    /// Live zero-restart switch between `Lossless`, `Balanced`, and `Eco` visual render tiers.
+    /// Live zero-restart switch between `Lossless`, `Balanced`, and `Eco` Liquid Glass render tiers.
+    /// Lyrics aurora and active lyrics glow are decoupled from `VisualRenderTier` and remain unchanged.
     pub fn set_visual_render_tier(&mut self, tier: VisualRenderTier) {
         if self.visual_render_tier == tier {
             return;
@@ -1428,24 +1428,6 @@ impl D2DRenderer {
         if let Some(ref mut gpu) = self.liquid_glass_gpu {
             gpu.set_visual_tier(tier.as_u8());
         }
-        self.lyrics_mesh_bmp = None;
-        self.lyrics_mesh_out_bmp = None;
-        self.aurora_opt.reset();
-        self.mesh_last_bake_at = None;
-        self.mesh_last_fallback_bake_at = None;
-        self.gpu_staging_dirty = true;
-    }
-
-    /// Freezes periodic 30 Hz lyrics aurora rebakes when playback is paused or `reduce_motion` is enabled.
-    #[inline]
-    pub fn set_lyrics_aurora_paused(&mut self, paused: bool) {
-        self.lyrics_aurora_paused = paused;
-    }
-
-    /// Returns whether periodic 30 Hz lyrics aurora animation rebakes are currently paused.
-    #[inline]
-    pub fn lyrics_aurora_paused(&self) -> bool {
-        self.lyrics_aurora_paused
     }
 
     /// Pre-frame check matching `draw_lyrics_artwork_mesh_bg` so callers deciding `Present1`
@@ -1469,9 +1451,6 @@ impl D2DRenderer {
             || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
         {
             return true;
-        }
-        if self.lyrics_aurora_paused {
-            return false;
         }
         self.mesh_last_bake_at
             .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))

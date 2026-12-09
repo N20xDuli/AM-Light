@@ -272,7 +272,7 @@ pub fn should_disable_lyrics_cover_compression(
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct AppSettings {
     pub storefront: String,
     pub storefront_customized: bool,
@@ -374,7 +374,10 @@ pub struct AppSettings {
     /// Independent visual effects for explicitly tagged lyrics emphasis (default: glow + scale + float).
     #[serde(default = "default_tagged_emphasis_fx")]
     pub lyrics_tagged_emphasis_fx: LyricsEmphasisEffectConfig,
-    /// Independent visual effects for auto-detected sustained emphasis (default: glow only).
+    /// Independent visual effects for auto-detected sustained emphasis.
+    /// Defaults to glow-only for fresh configs / `lyrics_auto_emphasis == false`; legacy
+    /// `settings_v2.json` files with `lyrics_auto_emphasis == true` and no `lyrics_auto_emphasis_fx`
+    /// key migrate to `all_on()` to preserve pre-split behavior.
     #[serde(default = "default_auto_emphasis_fx")]
     pub lyrics_auto_emphasis_fx: LyricsEmphasisEffectConfig,
     #[serde(default = "default_true")]
@@ -471,6 +474,28 @@ pub struct AppSettings {
     /// Enable AudioLink derivative reactivity on OsuCircle full-stage rising triangles.
     #[serde(default = "default_true")]
     pub osu_tri_audiolink: bool,
+}
+
+impl serde::Serialize for AppSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        AppSettings::serialize(self, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AppSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let has_explicit_auto_fx = val
+            .as_object()
+            .is_some_and(|obj| obj.get("lyrics_auto_emphasis_fx").is_some_and(|v| !v.is_null()));
+        let mut s = AppSettings::deserialize(val).map_err(serde::de::Error::custom)?;
+        if !has_explicit_auto_fx && s.lyrics_auto_emphasis {
+            // Preserve legacy v0.3.0 behavior for existing users who already enabled
+            // `lyrics_auto_emphasis: true` before the effect chips were split.
+            s.lyrics_auto_emphasis_fx = LyricsEmphasisEffectConfig::all_on();
+        }
+        Ok(s)
+    }
 }
 
 impl Default for AppSettings {
@@ -889,6 +914,55 @@ mod visual_render_tier_settings_tests {
         );
         assert_eq!(
             AppSettings::default().lyrics_auto_emphasis_fx,
+            LyricsEmphasisEffectConfig::glow_only()
+        );
+    }
+
+    #[test]
+    fn legacy_settings_with_auto_emphasis_enabled_preserves_full_effects() {
+        // Legacy v0.3.0 config had `lyrics_auto_emphasis: true` without `lyrics_auto_emphasis_fx`:
+        // must migrate to `all_on()` (glow + scale + float_lift) so existing users keep prior motion.
+        let legacy_enabled = r#"{
+            "storefront": "cn",
+            "lyrics_auto_emphasis": true
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_enabled).expect("legacy enabled auto_emphasis must parse");
+        assert!(parsed.lyrics_auto_emphasis);
+        assert_eq!(
+            parsed.lyrics_auto_emphasis_fx,
+            LyricsEmphasisEffectConfig::all_on()
+        );
+        assert_eq!(
+            parsed.lyrics_tagged_emphasis_fx,
+            LyricsEmphasisEffectConfig::all_on()
+        );
+
+        // Explicit user choice in new schema (`glow_only()` even with `lyrics_auto_emphasis: true`)
+        // must NEVER be overwritten by legacy migration.
+        let explicit_glow_only = r#"{
+            "storefront": "cn",
+            "lyrics_auto_emphasis": true,
+            "lyrics_auto_emphasis_fx": { "glow": true, "scale": false, "float_lift": false }
+        }"#;
+        let parsed_explicit: AppSettings = serde_json::from_str(explicit_glow_only)
+            .expect("explicit auto_emphasis_fx must parse");
+        assert!(parsed_explicit.lyrics_auto_emphasis);
+        assert_eq!(
+            parsed_explicit.lyrics_auto_emphasis_fx,
+            LyricsEmphasisEffectConfig::glow_only()
+        );
+
+        // Legacy config with `lyrics_auto_emphasis: false` keeps default `glow_only()` for new opt-in.
+        let legacy_disabled = r#"{
+            "storefront": "cn",
+            "lyrics_auto_emphasis": false
+        }"#;
+        let parsed_off: AppSettings =
+            serde_json::from_str(legacy_disabled).expect("legacy disabled must parse");
+        assert!(!parsed_off.lyrics_auto_emphasis);
+        assert_eq!(
+            parsed_off.lyrics_auto_emphasis_fx,
             LyricsEmphasisEffectConfig::glow_only()
         );
     }
