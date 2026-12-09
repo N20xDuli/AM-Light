@@ -1766,6 +1766,7 @@ impl D2DRenderer {
         if !keep_lyrics_caches {
             self.release_lyrics_gpu_surfaces();
             self.release_lyrics_transition_surfaces();
+            self.release_album_transition_surfaces();
             self.release_row_fx_surfaces();
         } else if self.aggressive_memory_release {
             self.lyrics_bmp_cache.trim_to(18);
@@ -2732,6 +2733,13 @@ impl D2DRenderer {
 
     #[inline]
     pub(in crate::d2d_renderer) fn active_draw_target(&self) -> Option<&ID2D1Bitmap1> {
+        if let Some(slot) = self.album_trans_active_slot {
+            let bmp = match slot {
+                AlbumTransSlot::Out => self.album_trans_out_bmp.as_ref(),
+                AlbumTransSlot::In => self.album_trans_in_bmp.as_ref(),
+            };
+            return bmp.or(self.target_bitmap.as_ref());
+        }
         if self.in_lyrics_transition_sheet {
             self.lyrics_trans_fg_bmp
                 .as_ref()
@@ -3186,6 +3194,422 @@ impl D2DRenderer {
             let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
             self.dc.SetDpi(main_dpi, main_dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
+        }
+    }
+
+    /// Releases offscreen album transition bitmaps when idle so zero VRAM stays pinned.
+    /// Unbinds `trans_bg_blur_effect` / `trans_fg_blur_effect` inputs BEFORE dropping surfaces.
+    pub fn release_album_transition_surfaces(&mut self) {
+        self.album_trans_active_slot = None;
+        self.album_trans_out_valid = false;
+        if self.album_trans_out_bmp.is_none()
+            && self.album_trans_in_bmp.is_none()
+            && self.album_trans_half_out.is_none()
+            && self.album_trans_half_in.is_none()
+        {
+            return;
+        }
+        unsafe {
+            if let Some(ref eff) = self.trans_bg_blur_effect {
+                eff.SetInput(0, None::<&ID2D1Image>, true);
+            }
+            if let Some(ref eff) = self.trans_fg_blur_effect {
+                eff.SetInput(0, None::<&ID2D1Image>, true);
+            }
+        }
+        self.album_trans_out_bmp = None;
+        self.album_trans_in_bmp = None;
+        self.album_trans_half_out = None;
+        self.album_trans_half_in = None;
+        self.album_trans_w = 0;
+        self.album_trans_h = 0;
+        self.album_trans_half_w = 0;
+        self.album_trans_half_h = 0;
+        self.gpu_staging_dirty = true;
+    }
+
+    pub fn invalidate_album_out_snapshot(&mut self) {
+        self.album_trans_out_valid = false;
+    }
+
+    pub fn is_album_out_baked(&self) -> bool {
+        let w = self.width_px.max(64);
+        let h = self.height_px.max(64);
+        self.album_trans_out_valid
+            && self.album_trans_w == w
+            && self.album_trans_h == h
+            && self.album_trans_out_bmp.is_some()
+            && self.album_trans_half_out.is_some()
+    }
+
+    pub(in crate::d2d_renderer) fn ensure_album_transition_surfaces(&mut self) -> bool {
+        let w = self.width_px.max(64);
+        let h = self.height_px.max(64);
+        let half_w = (w / 2).max(32);
+        let half_h = (h / 2).max(32);
+        if self.album_trans_w == w
+            && self.album_trans_h == h
+            && self.album_trans_half_w == half_w
+            && self.album_trans_half_h == half_h
+            && self.album_trans_out_bmp.is_some()
+            && self.album_trans_in_bmp.is_some()
+            && self.album_trans_half_out.is_some()
+            && self.album_trans_half_in.is_some()
+        {
+            return true;
+        }
+        self.album_trans_out_valid = false;
+        let main_dpi = 96.0 * self.dpi_scale.max(1.0);
+        unsafe {
+            if let Some(ref eff) = self.trans_bg_blur_effect {
+                eff.SetInput(0, None::<&ID2D1Image>, true);
+            }
+            if let Some(ref eff) = self.trans_fg_blur_effect {
+                eff.SetInput(0, None::<&ID2D1Image>, true);
+            }
+            let props_full = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: main_dpi,
+                dpiY: main_dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let props_half = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let sz = D2D_SIZE_U { width: w, height: h };
+            let hsz = D2D_SIZE_U {
+                width: half_w,
+                height: half_h,
+            };
+            let (Ok(out_b), Ok(in_b), Ok(hout), Ok(hin)) = (
+                self.dc.CreateBitmap(sz, None, 0, &props_full),
+                self.dc.CreateBitmap(sz, None, 0, &props_full),
+                self.dc.CreateBitmap(hsz, None, 0, &props_half),
+                self.dc.CreateBitmap(hsz, None, 0, &props_half),
+            ) else {
+                return false;
+            };
+            self.album_trans_out_bmp = Some(out_b);
+            self.album_trans_in_bmp = Some(in_b);
+            self.album_trans_half_out = Some(hout);
+            self.album_trans_half_in = Some(hin);
+            self.album_trans_w = w;
+            self.album_trans_h = h;
+            self.album_trans_half_w = half_w;
+            self.album_trans_half_h = half_h;
+            self.gpu_staging_dirty = true;
+            true
+        }
+    }
+
+    /// Redirects Direct2D drawing into a transparent offscreen album transition surface.
+    /// **CRITICAL**: Must ONLY be called at Direct2D clip & layer depth 0!
+    pub fn begin_album_transition_capture(&mut self, slot: AlbumTransSlot) -> bool {
+        if self.target_bitmap.is_none() || !self.ensure_album_transition_surfaces() {
+            return false;
+        }
+        let target_bmp = match slot {
+            AlbumTransSlot::Out => self.album_trans_out_bmp.as_ref(),
+            AlbumTransSlot::In => self.album_trans_in_bmp.as_ref(),
+        };
+        let Some(bmp) = target_bmp else {
+            return false;
+        };
+        let main_dpi = 96.0 * self.dpi_scale.max(1.0);
+        unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            self.album_trans_saved_xf = saved_xf;
+            self.suspend_dirty_clip();
+            if slot == AlbumTransSlot::Out {
+                if let Some(ref eff) = self.trans_bg_blur_effect {
+                    eff.SetInput(0, None::<&ID2D1Image>, true);
+                }
+            } else if let Some(ref eff) = self.trans_fg_blur_effect {
+                eff.SetInput(0, None::<&ID2D1Image>, true);
+            }
+            self.dc.SetTarget(bmp);
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        self.album_trans_active_slot = Some(slot);
+        true
+    }
+
+    /// Finishes capturing an offscreen album transition surface and restores the main backbuffer
+    /// at clip/layer depth 0. For `AlbumTransSlot::Out`, also pre-downsamples into `half_out`
+    /// once and flushes so subsequent animation frames composite with zero extra `SetTarget` swaps.
+    pub fn end_album_transition_capture(&mut self, slot: AlbumTransSlot) {
+        self.album_trans_active_slot = None;
+        let main_dpi = 96.0 * self.dpi_scale.max(1.0);
+        let saved_xf = self.album_trans_saved_xf;
+        unsafe {
+            if slot == AlbumTransSlot::Out {
+                if let (Some(ref out_bmp), Some(ref half_out)) =
+                    (&self.album_trans_out_bmp, &self.album_trans_half_out)
+                {
+                    if let Some(ref eff) = self.trans_bg_blur_effect {
+                        eff.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+                    let half_rc = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: self.album_trans_half_w.max(1) as f32,
+                        bottom: self.album_trans_half_h.max(1) as f32,
+                    };
+                    self.dc.SetTarget(half_out);
+                    self.dc.SetDpi(96.0, 96.0);
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    self.dc.DrawBitmap(
+                        out_bmp,
+                        Some(&half_rc),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    self.flush_dc();
+                    self.album_trans_out_valid = true;
+                }
+            }
+            if let Some(ref main_tgt) = self.target_bitmap {
+                self.dc.SetTarget(main_tgt);
+            }
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+            self.resume_dirty_clip();
+        }
+    }
+
+    /// Composites a captured offscreen album surface onto `target_bitmap` at clip/layer depth 0
+    /// using 0.5x GPU Gaussian blur (4x fewer blur pixels, zero per-frame allocation, clipped
+    /// strictly to `clip_dip` so blur never bleeds across the sidebar hairline).
+    /// Uses `trans_bg_blur_effect` for `Out` and `trans_fg_blur_effect` for `In` so both layers
+    /// can composite cleanly in the same frame without effect-property collision.
+    pub fn composite_album_transition_surface(
+        &mut self,
+        slot: AlbumTransSlot,
+        clip_dip: RectF,
+        alpha: f32,
+        blur_sigma_dip: f32,
+    ) {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if a <= 0.004
+            || clip_dip.w <= 1.0
+            || clip_dip.h <= 1.0
+            || self.target_bitmap.is_none()
+            || (slot == AlbumTransSlot::Out && !self.album_trans_out_valid)
+        {
+            return;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let main_dpi = 96.0 * s;
+        let w_px = self.width_px as f32;
+        let h_px = self.height_px as f32;
+        let half_w = self.album_trans_half_w.max(1) as f32;
+        let half_h = self.album_trans_half_h.max(1) as f32;
+        let half_rc = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: half_w,
+            bottom: half_h,
+        };
+        let full_px = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: w_px,
+            bottom: h_px,
+        };
+        let clip_l = (clip_dip.x * s).floor().clamp(0.0, w_px);
+        let clip_t = (clip_dip.y * s).floor().clamp(0.0, h_px);
+        let clip_r = (clip_dip.right() * s).ceil().clamp(clip_l, w_px);
+        let clip_b = (clip_dip.bottom() * s).ceil().clamp(clip_t, h_px);
+        if clip_r <= clip_l + 0.5 || clip_b <= clip_t + 0.5 {
+            return;
+        }
+        let clip_px = D2D_RECT_F {
+            left: clip_l,
+            top: clip_t,
+            right: clip_r,
+            bottom: clip_b,
+        };
+
+        let sigma = if blur_sigma_dip.is_finite() {
+            blur_sigma_dip.max(0.0)
+        } else {
+            0.0
+        };
+
+        unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            self.suspend_dirty_clip();
+
+            let Some(ref main_tgt) = self.target_bitmap else {
+                return;
+            };
+            let full_bmp_opt = match slot {
+                AlbumTransSlot::Out => self.album_trans_out_bmp.as_ref(),
+                AlbumTransSlot::In => self.album_trans_in_bmp.as_ref(),
+            };
+            let half_bmp_opt = match slot {
+                AlbumTransSlot::Out => self.album_trans_half_out.as_ref(),
+                AlbumTransSlot::In => self.album_trans_half_in.as_ref(),
+            };
+            let blur_eff_opt = match slot {
+                AlbumTransSlot::Out => self
+                    .trans_bg_blur_effect
+                    .as_ref()
+                    .or(self.blur_effect.as_ref()),
+                AlbumTransSlot::In => self
+                    .trans_fg_blur_effect
+                    .as_ref()
+                    .or(self.blur_effect.as_ref()),
+            };
+            let Some(full_bmp) = full_bmp_opt else {
+                self.dc.SetTarget(main_tgt);
+                self.dc.SetDpi(main_dpi, main_dpi);
+                self.dc.SetTransform(&saved_xf);
+                self.resume_dirty_clip();
+                return;
+            };
+
+            let want_half_blur = sigma > 0.25 && half_bmp_opt.is_some() && blur_eff_opt.is_some();
+            if want_half_blur && slot == AlbumTransSlot::In {
+                if let (Some(half_bmp), Some(blur)) = (half_bmp_opt, blur_eff_opt) {
+                    blur.SetInput(0, None::<&ID2D1Image>, true);
+                    self.dc.SetTarget(half_bmp);
+                    self.dc.SetDpi(96.0, 96.0);
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    self.dc.DrawBitmap(
+                        full_bmp,
+                        Some(&half_rc),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    self.flush_dc();
+                }
+            }
+
+            let saved_xf_px = Matrix3x2 {
+                M11: saved_xf.M11,
+                M12: saved_xf.M12,
+                M21: saved_xf.M21,
+                M22: saved_xf.M22,
+                M31: saved_xf.M31 * s,
+                M32: saved_xf.M32 * s,
+            };
+
+            self.dc.SetTarget(main_tgt);
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&saved_xf_px);
+
+            let lp = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: clip_px,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: a,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&lp, None);
+
+            let mut drew_blurred = false;
+            if want_half_blur {
+                if let (Some(half_bmp), Some(blur)) = (half_bmp_opt, blur_eff_opt) {
+                    let ups_xf = Matrix3x2 {
+                        M11: w_px / half_w,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: h_px / half_h,
+                        M31: 0.0,
+                        M32: 0.0,
+                    };
+                    let comp_xf = mat3x2_mul(&ups_xf, &saved_xf_px);
+                    self.dc.SetTransform(&comp_xf);
+                    let sigma_half = (sigma * s * 0.5).clamp(0.3, 18.0);
+                    blur.SetInput(0, half_bmp, true);
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_FLOAT,
+                        &sigma_half.to_le_bytes(),
+                    );
+                    let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_UINT32,
+                        &opt.to_le_bytes(),
+                    );
+                    let border = D2D1_BORDER_MODE_SOFT.0 as u32;
+                    let _ = blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                        D2D1_PROPERTY_TYPE_UINT32,
+                        &border.to_le_bytes(),
+                    );
+                    if let Ok(out_img) = blur.GetOutput() {
+                        self.dc.DrawImage(
+                            &out_img,
+                            Some(&pt2(0.0, 0.0)),
+                            Some(&half_rc),
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                        );
+                        drew_blurred = true;
+                    }
+                }
+            }
+            if !drew_blurred {
+                self.dc.SetTransform(&saved_xf_px);
+                self.dc.DrawBitmap(
+                    full_bmp,
+                    Some(&full_px),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+
+            self.dc.PopLayer();
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
             self.resume_dirty_clip();
         }
     }

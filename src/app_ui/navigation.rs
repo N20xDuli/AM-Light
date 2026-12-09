@@ -2322,18 +2322,33 @@ impl AppUi {
         }
         self.cache_current_detail_for_history();
         self.abort_hover_detail_prefetch();
+        let leaving_detail_id = match &self.route {
+            PageRoute::ContainerDetail { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        let mut suppress_route_trans = false;
         if !matches!(&next, PageRoute::ContainerDetail { .. }) {
             self.abort_pending_detail_fetch();
             self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
             self.cover_launch_anim = None;
             self.cover_return_anim = None;
+            self.album_content_trans = None;
             self.artist_release_tab = 0;
-            if let Some(ref mut ab) = self.album_bg_expand {
+            if leaving_detail_id.is_some() {
+                let outgoing_snap = self.capture_outgoing_album_snapshot();
+                self.arm_album_close_fullscreen_fade(outgoing_snap);
+                if self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing) {
+                    suppress_route_trans = true;
+                }
+            } else if let Some(ref mut ab) = self.album_bg_expand {
                 if !self.settings.reduce_motion && self.album_bg_expand_spring.value > 0.02 {
                     ab.is_closing = true;
+                    ab.palette_animating = false;
+                    ab.close_mode = CloseMode::FadeOutFullScreen;
+                    ab.close_mode_verified = true;
                     self.album_bg_expand_spring.mass = 1.0;
-                    self.album_bg_expand_spring.stiffness = 380.0;
-                    self.album_bg_expand_spring.damping = 39.0;
+                    self.album_bg_expand_spring.stiffness = 300.0;
+                    self.album_bg_expand_spring.damping = 34.6;
                     self.album_bg_expand_spring.target = 0.0;
                 } else {
                     self.album_bg_expand = None;
@@ -2350,38 +2365,54 @@ impl AppUi {
             {
                 self.cover_launch_anim = None;
             }
-            if self
-                .album_bg_expand
-                .as_ref()
-                .is_none_or(|a| &a.target_id != id || a.is_closing)
-            {
-                let sb_w = if self.settings.sidebar_collapsed
-                    || self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
+            let next_art_hint = if self.pending_detail_id == *id {
+                self.pending_detail_artwork.clone()
+            } else {
+                self.sidebar_playlists
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .and_then(|p| p.artwork_url.clone())
+            };
+            if let Some(leaving_id) = leaving_detail_id {
+                let outgoing_snap = self.capture_outgoing_album_snapshot();
+                self.arm_album_to_album_switch(leaving_id, id, next_art_hint, outgoing_snap);
+                suppress_route_trans = true;
+            } else {
+                self.album_content_trans = None;
+                if self
+                    .album_bg_expand
+                    .as_ref()
+                    .is_none_or(|a| &a.target_id != id || a.is_closing)
                 {
-                    0.0
-                } else {
-                    Theme::SIDEBAR_WIDTH
-                };
-                self.album_bg_expand = Some(AlbumBgExpandState {
-                    target_id: id.clone(),
-                    artwork_url: self.pending_detail_artwork.clone(),
-                    origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
-                    origin_radius: 14.0,
-                    origin_from_card: false,
-                    palette: [
-                        Color::rgb(44, 34, 54),
-                        Color::rgb(64, 44, 78),
-                        Color::rgb(30, 26, 40),
-                        Color::rgb(82, 54, 96),
-                    ],
-                    palette_resolved: false,
-                    is_closing: false,
-                });
-                if self.settings.reduce_motion {
-                    self.album_bg_expand_spring.snap(1.0);
-                } else {
-                    self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
-                    self.album_bg_expand_spring.target = 1.0;
+                    let sb_w = if self.settings.sidebar_collapsed
+                        || self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
+                    {
+                        0.0
+                    } else {
+                        Theme::SIDEBAR_WIDTH
+                    };
+                    self.album_bg_expand = Some(AlbumBgExpandState {
+                        target_id: id.clone(),
+                        artwork_url: next_art_hint,
+                        origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
+                        origin_radius: 14.0,
+                        origin_from_card: false,
+                        palette: DEFAULT_ALBUM_EXPAND_PALETTE,
+                        palette_resolved: false,
+                        palette_animating: false,
+                        is_closing: false,
+                        close_mode: CloseMode::FadeOutFullScreen,
+                        close_mode_verified: false,
+                        close_snapshot: None,
+                        close_snapshot_baked: false,
+                    });
+                    if self.settings.reduce_motion {
+                        self.album_bg_expand_spring.snap(1.0);
+                    } else {
+                        self.album_bg_expand_spring =
+                            lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
+                        self.album_bg_expand_spring.target = 1.0;
+                    }
                 }
             }
         }
@@ -2458,7 +2489,11 @@ impl AppUi {
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;
         }
-        self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+        self.route_trans = if self.settings.reduce_motion || suppress_route_trans {
+            1.0
+        } else {
+            0.0
+        };
         self.route_trans_dir = 1.0;
         self.show_lyrics_overlay = false;
         self.show_queue_popover = false;

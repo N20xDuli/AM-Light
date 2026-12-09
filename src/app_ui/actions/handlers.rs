@@ -33,7 +33,12 @@ impl AppUi {
             };
             let active_launch = self.cover_launch_anim.take();
             self.cover_return_anim = None;
+            let mut suppress_route_trans = false;
             if !matches!(&entry.route, PageRoute::ContainerDetail { .. }) {
+                let outgoing_snap = leaving_detail
+                    .as_ref()
+                    .map(|_| self.capture_outgoing_album_snapshot());
+                self.album_content_trans = None;
                 let start_expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
                 let mut linked_retract = false;
                 let return_target_meta = self.album_bg_expand.as_ref().and_then(|ab| {
@@ -57,11 +62,26 @@ impl AppUi {
                 if let Some(ref mut ab) = self.album_bg_expand {
                     if !self.settings.reduce_motion && start_expand_t > 0.02 {
                         ab.is_closing = true;
-                        self.album_bg_expand_spring.mass = 1.0;
-                        self.album_bg_expand_spring.stiffness = 380.0;
-                        self.album_bg_expand_spring.damping = 39.0;
-                        self.album_bg_expand_spring.target = 0.0;
-                        linked_retract = true;
+                        ab.palette_animating = false;
+                        ab.close_snapshot = outgoing_snap;
+                        ab.close_snapshot_baked = false;
+                        if return_target_meta.is_some() {
+                            ab.close_mode = CloseMode::ReturnToCard;
+                            ab.close_mode_verified = false;
+                            self.album_bg_expand_spring.mass = 1.0;
+                            self.album_bg_expand_spring.stiffness = 380.0;
+                            self.album_bg_expand_spring.damping = 39.0;
+                            self.album_bg_expand_spring.target = 0.0;
+                            linked_retract = true;
+                        } else {
+                            ab.close_mode = CloseMode::FadeOutFullScreen;
+                            ab.close_mode_verified = true;
+                            self.album_bg_expand_spring.mass = 1.0;
+                            self.album_bg_expand_spring.stiffness = 300.0;
+                            self.album_bg_expand_spring.damping = 34.6;
+                            self.album_bg_expand_spring.target = 0.0;
+                        }
+                        suppress_route_trans = true;
                     } else {
                         self.album_bg_expand = None;
                         self.album_bg_expand_spring.snap(0.0);
@@ -176,22 +196,38 @@ impl AppUi {
                 let art_hint = restored_detail
                     .as_ref()
                     .and_then(|(d, _)| d.artwork_url.clone());
-                self.album_bg_expand = Some(AlbumBgExpandState {
-                    target_id: id.clone(),
-                    artwork_url: art_hint,
-                    origin_rect: RectF::new(Theme::SIDEBAR_WIDTH + 32.0, 62.0, 228.0, 228.0),
-                    origin_radius: 14.0,
-                    origin_from_card: false,
-                    palette: [
-                        Color::rgb(44, 34, 54),
-                        Color::rgb(64, 44, 78),
-                        Color::rgb(30, 26, 40),
-                        Color::rgb(82, 54, 96),
-                    ],
-                    palette_resolved: false,
-                    is_closing: false,
-                });
-                self.album_bg_expand_spring.snap(1.0);
+                if let Some((leaving_id, _)) = leaving_detail {
+                    // NavigateBack from Album B -> Album A: keep backdrop open at 1.0,
+                    // preserve outgoing palette for smooth crossfade, and blur-crossfade content!
+                    let outgoing_snap = self.capture_outgoing_album_snapshot();
+                    self.arm_album_to_album_switch(leaving_id, id, art_hint, outgoing_snap);
+                    suppress_route_trans = true;
+                } else {
+                    self.album_content_trans = None;
+                    let sb_w = if self.settings.sidebar_collapsed
+                        || self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
+                    {
+                        0.0
+                    } else {
+                        Theme::SIDEBAR_WIDTH
+                    };
+                    self.album_bg_expand = Some(AlbumBgExpandState {
+                        target_id: id.clone(),
+                        artwork_url: art_hint,
+                        origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
+                        origin_radius: 14.0,
+                        origin_from_card: false,
+                        palette: DEFAULT_ALBUM_EXPAND_PALETTE,
+                        palette_resolved: false,
+                        palette_animating: false,
+                        is_closing: false,
+                        close_mode: CloseMode::FadeOutFullScreen,
+                        close_mode_verified: false,
+                        close_snapshot: None,
+                        close_snapshot_baked: false,
+                    });
+                    self.album_bg_expand_spring.snap(1.0);
+                }
             }
             self.artist_release_tab = 0;
             if entry.route != PageRoute::LibAlbums {
@@ -218,7 +254,11 @@ impl AppUi {
             self.last_detail_hero_rect = None;
             let restored_scroll = entry.scroll_y.max(0.0);
             self.route = entry.route.clone();
-            self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+            self.route_trans = if self.settings.reduce_motion || suppress_route_trans {
+                1.0
+            } else {
+                0.0
+            };
             self.route_trans_dir = -1.0;
             self.scroll_y = restored_scroll;
             self.scroll_target_y = restored_scroll;

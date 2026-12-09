@@ -593,6 +593,7 @@ impl AppUi {
             closing_banner_toast: None,
             album_bg_expand: None,
             album_bg_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0),
+            album_content_trans: None,
             in_window_max_transform: false,
             backdrop_fp: BackdropFingerprint::default(),
             am_native_guide_expanded: false,
@@ -2571,13 +2572,16 @@ impl AppUi {
         if let Some(ref ab) = self.album_bg_expand {
             ab.target_id.hash(&mut ch);
             ab.palette_resolved.hash(&mut ch);
+            ab.palette_animating.hash(&mut ch);
             ab.is_closing.hash(&mut ch);
+            ab.close_mode.hash(&mut ch);
             for c in ab.palette {
                 c.r.to_bits().hash(&mut ch);
                 c.g.to_bits().hash(&mut ch);
                 c.b.to_bits().hash(&mut ch);
             }
         }
+        self.album_content_trans.is_some().hash(&mut ch);
         self.smtc.status.hash(&mut ch);
         self.smtc.title.hash(&mut ch);
         self.smtc.adam_id.hash(&mut ch);
@@ -2965,11 +2969,257 @@ impl AppUi {
         if self.settings.reduce_motion {
             return false;
         }
+        if self.album_content_trans.is_some() {
+            return true;
+        }
         if let Some(ref st) = self.album_bg_expand {
-            Self::overlay_spring_is_animating(&self.album_bg_expand_spring, !st.is_closing, true, false)
+            st.palette_animating
+                || Self::overlay_spring_is_animating(
+                    &self.album_bg_expand_spring,
+                    !st.is_closing,
+                    true,
+                    false,
+                )
         } else {
             false
         }
+    }
+
+    /// Captures a read-only visual snapshot of the currently visible `ContainerDetail` page
+    /// before its route/detail data are replaced by a switch or close transition.
+    pub(in crate::app_ui) fn capture_outgoing_album_snapshot(&self) -> OutgoingAlbumSnapshot {
+        let mut detail_clone = self.detail_data.clone();
+        if let Some(ref mut d) = detail_clone {
+            // Static artwork is always warm in GPU cache; suppress live video frame lookup on snapshot.
+            d.motion_video_url = None;
+        }
+        OutgoingAlbumSnapshot {
+            route: self.route.clone(),
+            detail_data: detail_clone,
+            detail_loading: self.detail_loading,
+            pending_detail_id: self.pending_detail_id.clone(),
+            pending_detail_title: self.pending_detail_title.clone(),
+            pending_detail_artwork: self.pending_detail_artwork.clone(),
+            detail_creator: self.detail_creator.clone(),
+            detail_extra_tags: self.detail_extra_tags.clone(),
+            artist_release_tab: self.artist_release_tab,
+            scroll_y: self.scroll_y,
+        }
+    }
+
+    /// Transitions directly from `ContainerDetail` (Album A) to another `ContainerDetail` (Album B)
+    /// WITHOUT replaying the full-window backdrop expand or flashing default purple:
+    /// - Keeps `album_bg_expand` open at `expand_t = 1.0`.
+    /// - Seeds `palette` from outgoing Album A (`palette_resolved = true`) so backdrop smoothly crossfades.
+    /// - Arms restrained 300ms Gaussian-blur content crossfade (or snaps instantly when `reduce_motion`).
+    pub(in crate::app_ui) fn arm_album_to_album_switch(
+        &mut self,
+        leaving_id: String,
+        next_id: &str,
+        next_art_hint: Option<String>,
+        outgoing_snap: OutgoingAlbumSnapshot,
+    ) {
+        let sb_w = if self.settings.sidebar_collapsed
+            || self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
+        {
+            0.0
+        } else {
+            Theme::SIDEBAR_WIDTH
+        };
+        let (seed_palette, seed_resolved) = match self.album_bg_expand.as_ref() {
+            Some(prev) => (prev.palette, true),
+            None => (DEFAULT_ALBUM_EXPAND_PALETTE, false),
+        };
+        self.cover_launch_anim = None;
+        self.cover_return_anim = None;
+        self.album_bg_expand = Some(AlbumBgExpandState {
+            target_id: next_id.to_string(),
+            artwork_url: next_art_hint,
+            origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
+            origin_radius: 14.0,
+            origin_from_card: false,
+            palette: seed_palette,
+            palette_resolved: seed_resolved,
+            palette_animating: false,
+            is_closing: false,
+            close_mode: CloseMode::FadeOutFullScreen,
+            close_mode_verified: false,
+            close_snapshot: None,
+            close_snapshot_baked: false,
+        });
+        self.album_bg_expand_spring.snap(1.0);
+        if self.settings.reduce_motion {
+            self.album_content_trans = None;
+        } else {
+            self.album_content_trans = Some(AlbumContentTransitionState {
+                from_id: leaving_id,
+                to_id: next_id.to_string(),
+                elapsed_sec: 0.0,
+                duration_sec: ALBUM_CONTENT_CROSSFADE_SEC,
+                outgoing_snapshot: Some(outgoing_snap),
+                outgoing_baked: false,
+            });
+        }
+    }
+
+    /// Arms a restrained full-window Gaussian blur + opacity dissolve when closing an album
+    /// whose origin card is absent (e.g. sidebar/search navigation or after an A -> B switch).
+    pub(in crate::app_ui) fn arm_album_close_fullscreen_fade(
+        &mut self,
+        outgoing_snap: OutgoingAlbumSnapshot,
+    ) {
+        self.album_content_trans = None;
+        self.cover_launch_anim = None;
+        self.cover_return_anim = None;
+        if let Some(ref mut ab) = self.album_bg_expand {
+            if !self.settings.reduce_motion && self.album_bg_expand_spring.value > 0.02 {
+                ab.is_closing = true;
+                ab.palette_animating = false;
+                ab.close_mode = CloseMode::FadeOutFullScreen;
+                ab.close_mode_verified = true;
+                ab.close_snapshot = Some(outgoing_snap);
+                ab.close_snapshot_baked = false;
+                self.album_bg_expand_spring.mass = 1.0;
+                self.album_bg_expand_spring.stiffness = 300.0;
+                self.album_bg_expand_spring.damping = 34.6;
+                self.album_bg_expand_spring.target = 0.0;
+            } else {
+                self.album_bg_expand = None;
+                self.album_bg_expand_spring.snap(0.0);
+            }
+        }
+    }
+
+    /// Reads `CoverReturnAnimState::seen_target_card_this_frame` and verifies whether `to_rect`
+    /// meaningfully intersects the visible `content_area` right after `draw_main_content_layer`.
+    /// Whenever the origin card is absent or scrolled offscreen, switches cleanly to
+    /// `CloseMode::FadeOutFullScreen` and clears `cover_return_anim` so no phantom fly-back occurs.
+    pub(in crate::app_ui) fn verify_album_close_target_visibility(&mut self, content_area: RectF) {
+        let Some(ref mut ab) = self.album_bg_expand else {
+            return;
+        };
+        if !ab.is_closing {
+            return;
+        }
+        if ab.close_mode == CloseMode::ReturnToCard {
+            let card_visible = ab.origin_from_card
+                && self.cover_return_anim.as_ref().is_some_and(|cra| {
+                    cra.target_id == ab.target_id
+                        && cra.seen_target_card_this_frame
+                        && rect_meaningfully_intersects(cra.to_rect, content_area)
+                });
+            ab.close_mode_verified = true;
+            if !card_visible {
+                ab.close_mode = CloseMode::FadeOutFullScreen;
+                self.cover_return_anim = None;
+                self.album_bg_expand_spring.mass = 1.0;
+                self.album_bg_expand_spring.stiffness = 300.0;
+                self.album_bg_expand_spring.damping = 34.6;
+                self.album_bg_expand_spring.target = 0.0;
+            }
+        } else {
+            ab.close_mode_verified = true;
+            self.cover_return_anim = None;
+        }
+    }
+
+    /// Renders `snap` ONCE onto `AlbumTransSlot::Out` (transparent background, strictly at clip/layer
+    /// depth 0) without mutating live `AppUi` hit regions, hover maps, or detail state.
+    pub(in crate::app_ui) fn bake_outgoing_album_snapshot(
+        &mut self,
+        r: &mut D2DRenderer,
+        content_area: RectF,
+        snap: &OutgoingAlbumSnapshot,
+    ) -> bool {
+        if !r.begin_album_transition_capture(AlbumTransSlot::Out) {
+            return false;
+        }
+        let mut tmp_route = snap.route.clone();
+        let mut tmp_detail = snap.detail_data.clone();
+        let mut tmp_loading = snap.detail_loading;
+        let mut tmp_pid = snap.pending_detail_id.clone();
+        let mut tmp_ptitle = snap.pending_detail_title.clone();
+        let mut tmp_part = snap.pending_detail_artwork.clone();
+        let mut tmp_creator = snap.detail_creator.clone();
+        let mut tmp_tags = snap.detail_extra_tags.clone();
+        let mut tmp_tab = snap.artist_release_tab;
+        let mut tmp_scroll = snap.scroll_y;
+        let mut tmp_hits: Vec<HitRegion> = Vec::new();
+        let mut tmp_launch: Option<CoverLaunchAnimState> = None;
+        let mut tmp_diff = None;
+        let mut tmp_hovers: HashMap<u64, f32> = HashMap::new();
+        let mut tmp_visited: HashSet<u64> = HashSet::new();
+
+        let saved_mouse = self.mouse_pos;
+        let saved_route_trans = self.route_trans;
+        let saved_hero_rect = self.last_detail_hero_rect;
+        let saved_hero_id = std::mem::take(&mut self.last_detail_hero_id);
+        let saved_hero_kind = std::mem::take(&mut self.last_detail_hero_kind);
+        let saved_hero_rad = self.last_detail_hero_radius;
+        let saved_hero_artist = self.last_detail_hero_is_artist;
+        let saved_hero_art = self.last_detail_hero_artwork.take();
+        let saved_hero_fb = self.last_detail_hero_fallback_artwork.take();
+        let saved_dots_rect = self.last_detail_dots_btn_rect.take();
+        let saved_playing_row = self.last_visible_playing_row_rect.take();
+        let saved_pmotion = self.pending_detail_motion_url.take();
+
+        std::mem::swap(&mut self.route, &mut tmp_route);
+        std::mem::swap(&mut self.detail_data, &mut tmp_detail);
+        std::mem::swap(&mut self.detail_loading, &mut tmp_loading);
+        std::mem::swap(&mut self.pending_detail_id, &mut tmp_pid);
+        std::mem::swap(&mut self.pending_detail_title, &mut tmp_ptitle);
+        std::mem::swap(&mut self.pending_detail_artwork, &mut tmp_part);
+        std::mem::swap(&mut self.detail_creator, &mut tmp_creator);
+        std::mem::swap(&mut self.detail_extra_tags, &mut tmp_tags);
+        std::mem::swap(&mut self.artist_release_tab, &mut tmp_tab);
+        std::mem::swap(&mut self.scroll_y, &mut tmp_scroll);
+        std::mem::swap(&mut self.hit_regions, &mut tmp_hits);
+        std::mem::swap(&mut self.cover_launch_anim, &mut tmp_launch);
+        std::mem::swap(&mut self.playlist_diff_anim, &mut tmp_diff);
+        std::mem::swap(&mut self.hover_alphas, &mut tmp_hovers);
+        std::mem::swap(&mut self.visited_hover_keys, &mut tmp_visited);
+        self.mouse_pos = (-10000.0, -10000.0);
+        self.route_trans = 1.0;
+
+        let pad_x = 32.0;
+        let start_y = MAIN_CONTENT_TOP_Y - self.scroll_y;
+        let inner_w = (content_area.w - pad_x * 2.0).max(200.0);
+        let x0 = content_area.x + pad_x;
+        r.push_clip(content_area);
+        let _ = self.draw_container_detail_page(r, x0, start_y, inner_w);
+        r.pop_clip();
+
+        // Restore all live UI state cleanly before ending capture
+        std::mem::swap(&mut self.route, &mut tmp_route);
+        std::mem::swap(&mut self.detail_data, &mut tmp_detail);
+        std::mem::swap(&mut self.detail_loading, &mut tmp_loading);
+        std::mem::swap(&mut self.pending_detail_id, &mut tmp_pid);
+        std::mem::swap(&mut self.pending_detail_title, &mut tmp_ptitle);
+        std::mem::swap(&mut self.pending_detail_artwork, &mut tmp_part);
+        std::mem::swap(&mut self.detail_creator, &mut tmp_creator);
+        std::mem::swap(&mut self.detail_extra_tags, &mut tmp_tags);
+        std::mem::swap(&mut self.artist_release_tab, &mut tmp_tab);
+        std::mem::swap(&mut self.scroll_y, &mut tmp_scroll);
+        std::mem::swap(&mut self.hit_regions, &mut tmp_hits);
+        std::mem::swap(&mut self.cover_launch_anim, &mut tmp_launch);
+        std::mem::swap(&mut self.playlist_diff_anim, &mut tmp_diff);
+        std::mem::swap(&mut self.hover_alphas, &mut tmp_hovers);
+        std::mem::swap(&mut self.visited_hover_keys, &mut tmp_visited);
+        self.mouse_pos = saved_mouse;
+        self.route_trans = saved_route_trans;
+        self.last_detail_hero_rect = saved_hero_rect;
+        self.last_detail_hero_id = saved_hero_id;
+        self.last_detail_hero_kind = saved_hero_kind;
+        self.last_detail_hero_radius = saved_hero_rad;
+        self.last_detail_hero_is_artist = saved_hero_artist;
+        self.last_detail_hero_artwork = saved_hero_art;
+        self.last_detail_hero_fallback_artwork = saved_hero_fb;
+        self.last_detail_dots_btn_rect = saved_dots_rect;
+        self.last_visible_playing_row_rect = saved_playing_row;
+        self.pending_detail_motion_url = saved_pmotion;
+
+        r.end_album_transition_capture(AlbumTransSlot::Out);
+        r.is_album_out_baked()
     }
 
     pub(in crate::app_ui) fn has_any_visible_overlay_or_closing(&self) -> bool {

@@ -508,17 +508,23 @@ impl AppUi {
         ) {
             self.closing_banner_toast = None;
         }
-        // Step Album Click -> Expanding Album-Color Background spring (320/34 open, 380/39 close)
+        // Step Album Click -> Expanding Album-Color Background spring
+        // (320/34 open, 380/39 card-return close, 300/34.6 fullscreen blur-dissolve close)
         if let Some(ref ab) = self.album_bg_expand {
             let want_ab = !ab.is_closing;
             let ab_id = ab.target_id.clone();
+            let (close_k, close_c) = if ab.close_mode == CloseMode::FadeOutFullScreen {
+                (300.0, 34.6)
+            } else {
+                (380.0, 39.0)
+            };
             let keep = Self::step_overlay_spring(
                 &mut self.album_bg_expand_spring,
                 want_ab,
                 320.0,
                 34.0,
-                380.0,
-                39.0,
+                close_k,
+                close_c,
                 dt,
                 rm,
             );
@@ -552,13 +558,34 @@ impl AppUi {
             }
         }
         if self.settings.reduce_motion {
+            self.cover_launch_anim = None;
             self.cover_return_anim = None;
-        } else if let Some(ref mut cra) = self.cover_return_anim {
-            cra.seen_target_card_this_frame = false;
-            if !cra.linked_album_expand
-                && cra.started_at.elapsed().as_secs_f32() >= cra.duration_sec
-            {
-                self.cover_return_anim = None;
+            self.album_content_trans = None;
+            if let Some(ref mut ab) = self.album_bg_expand {
+                ab.palette_animating = false;
+                if ab.is_closing {
+                    self.album_bg_expand = None;
+                    self.album_bg_expand_spring.snap(0.0);
+                }
+            }
+        } else {
+            if let Some(ref mut cra) = self.cover_return_anim {
+                cra.seen_target_card_this_frame = false;
+                if !cra.linked_album_expand
+                    && cra.started_at.elapsed().as_secs_f32() >= cra.duration_sec
+                {
+                    self.cover_return_anim = None;
+                }
+            }
+            if let Some(ref mut ct) = self.album_content_trans {
+                if !matches!(self.route, PageRoute::ContainerDetail { .. }) {
+                    self.album_content_trans = None;
+                } else {
+                    ct.elapsed_sec += dt;
+                    if ct.elapsed_sec >= ct.duration_sec {
+                        self.album_content_trans = None;
+                    }
+                }
             }
         }
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
@@ -1221,6 +1248,7 @@ impl AppUi {
         if self.minimal_mode {
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
+            r.release_album_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
             self.hit_regions.clear();
             self.live_ctx_anchor_this_frame = None;
@@ -1332,6 +1360,7 @@ impl AppUi {
         if lyr_open_t >= 0.996 {
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
+            r.release_album_transition_surfaces();
             self.hover_alphas.clear();
             self.hit_regions.clear();
             let art_key = self.smtc.artwork_url.clone();
@@ -1449,6 +1478,15 @@ impl AppUi {
         if !self.show_lyrics_overlay && lyr_open_t <= 0.004 {
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
+        }
+        let need_album_trans_surfaces = !self.settings.reduce_motion
+            && (self.album_content_trans.is_some()
+                || self
+                    .album_bg_expand
+                    .as_ref()
+                    .is_some_and(|ab| ab.is_closing));
+        if !need_album_trans_surfaces {
+            r.release_album_transition_surfaces();
         }
         let dirty_plan = if was_settled_home_candidate {
             DirtyFramePlan {
@@ -1677,7 +1715,52 @@ impl AppUi {
             }
         }
 
-        self.draw_main_content_layer(r, content_area, win_rect, pre_drew_custom_bg);
+        // Render main content layer — OR, during an active Album A -> Album B switch,
+        // execute restrained 0.5x offscreen Gaussian-blur content crossfade strictly at depth 0
+        // over the continuously crossfading full-window album-color backdrop!
+        let album_content_trans_active = !self.settings.reduce_motion
+            && self.album_content_trans.is_some()
+            && matches!(self.route, PageRoute::ContainerDetail { .. });
+        if album_content_trans_active {
+            if let Some(mut ct) = self.album_content_trans.take() {
+                if !ct.outgoing_baked || !r.is_album_out_baked() {
+                    if let Some(ref snap) = ct.outgoing_snapshot {
+                        r.invalidate_album_out_snapshot();
+                        ct.outgoing_baked =
+                            self.bake_outgoing_album_snapshot(r, content_area, snap);
+                    }
+                }
+                let (out_alpha, out_sigma, in_alpha, in_sigma) =
+                    eval_album_content_crossfade(ct.progress());
+                let captured_in = r.begin_album_transition_capture(AlbumTransSlot::In);
+                if captured_in {
+                    self.album_content_trans = Some(ct);
+                    self.draw_main_content_layer(r, content_area, win_rect, true);
+                    r.end_album_transition_capture(AlbumTransSlot::In);
+                    if out_alpha > 0.004 && r.is_album_out_baked() {
+                        r.composite_album_transition_surface(
+                            AlbumTransSlot::Out,
+                            content_area,
+                            out_alpha,
+                            out_sigma,
+                        );
+                    }
+                    if in_alpha > 0.004 {
+                        r.composite_album_transition_surface(
+                            AlbumTransSlot::In,
+                            content_area,
+                            in_alpha,
+                            in_sigma,
+                        );
+                    }
+                } else {
+                    self.album_content_trans = Some(ct);
+                    self.draw_main_content_layer(r, content_area, win_rect, pre_drew_custom_bg);
+                }
+            }
+        } else {
+            self.draw_main_content_layer(r, content_area, win_rect, pre_drew_custom_bg);
+        }
         let top_clip = if self.route == PageRoute::Settings {
             self.settings_nav.top_guard_bottom()
         } else {
@@ -1685,22 +1768,61 @@ impl AppUi {
         };
         clip_hit_regions_below_topbar(&mut self.hit_regions, top_clip);
 
-        // Full-window Retracting Album-Color Velvet Sheet on NavigateBack (shrinks from 0..win_w
-        // seamlessly across the sidebar boundary back into the origin card while sidebar UI stays on top!)
-        if let Some(ref ab) = self.album_bg_expand {
+        // Verify origin card visibility right after `draw_main_content_layer`: if the card is
+        // absent or scrolled offscreen, switch immediately to `CloseMode::FadeOutFullScreen`!
+        self.verify_album_close_target_visibility(content_area);
+
+        // Closing Album-Color Velvet Sheet on NavigateBack / sidebar exit:
+        // - `CloseMode::ReturnToCard`: smooth sheet retraction into live visible origin card
+        // - `CloseMode::FadeOutFullScreen`: restrained full-window Gaussian blur + opacity dissolve
+        //   (fades both velvet backdrop and outgoing album content cleanly without phantom fly-back!)
+        if let Some(mut ab) = self.album_bg_expand.take() {
             if ab.is_closing {
                 let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
                 if expand_t > 0.008 {
-                    let retract_alpha = smoothstep(0.0, 0.35, expand_t) * 0.92;
-                    r.draw_album_expand_color_backdrop(
-                        win_rect,
-                        ab.origin_rect,
-                        expand_t,
-                        ab.palette,
-                        retract_alpha,
-                    );
+                    match ab.close_mode {
+                        CloseMode::ReturnToCard => {
+                            let retract_alpha = smoothstep(0.0, 0.35, expand_t) * 0.92;
+                            r.draw_album_expand_color_backdrop(
+                                win_rect,
+                                ab.origin_rect,
+                                expand_t,
+                                ab.palette,
+                                retract_alpha,
+                            );
+                        }
+                        CloseMode::FadeOutFullScreen => {
+                            if !ab.close_snapshot_baked || !r.is_album_out_baked() {
+                                if let Some(ref snap) = ab.close_snapshot {
+                                    r.invalidate_album_out_snapshot();
+                                    ab.close_snapshot_baked =
+                                        self.bake_outgoing_album_snapshot(r, content_area, snap);
+                                }
+                            }
+                            let (backdrop_alpha, content_alpha, blur_sigma) =
+                                eval_album_fullscreen_close(expand_t);
+                            if backdrop_alpha > 0.004 {
+                                r.draw_album_expand_color_backdrop(
+                                    win_rect,
+                                    win_rect,
+                                    1.0,
+                                    ab.palette,
+                                    backdrop_alpha,
+                                );
+                            }
+                            if content_alpha > 0.004 && r.is_album_out_baked() {
+                                r.composite_album_transition_surface(
+                                    AlbumTransSlot::Out,
+                                    content_area,
+                                    content_alpha,
+                                    blur_sigma,
+                                );
+                            }
+                        }
+                    }
                 }
             }
+            self.album_bg_expand = Some(ab);
         }
 
         // Immediately sync URL-keyed viewport motion slots & scroll-active prefetch window right after drawing Home!
@@ -2243,27 +2365,52 @@ impl AppUi {
             let candidate_url = self
                 .detail_data
                 .as_ref()
+                .filter(|d| d.id == ab.target_id)
                 .and_then(|d| d.artwork_url.clone())
                 .or_else(|| ab.artwork_url.clone())
-                .or_else(|| self.pending_detail_artwork.clone());
+                .or_else(|| {
+                    (self.pending_detail_id == ab.target_id)
+                        .then(|| self.pending_detail_artwork.clone())
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!self.detail_loading)
+                        .then(|| self.detail_data.as_ref().and_then(|d| d.artwork_url.clone()))
+                        .flatten()
+                });
+            let mut still_animating = false;
             if let Some(ref u) = candidate_url {
                 if !u.is_empty() {
                     if !r.has_artwork(u, true) && !r.has_artwork(u, false) {
                         self.request_artwork(r, u, true);
                     }
                     if let Some(pal) = r.get_artwork_palette(u) {
-                        if !ab.palette_resolved {
+                        if self.settings.reduce_motion || !ab.palette_resolved {
                             ab.palette = pal;
                             ab.palette_resolved = true;
                         } else {
-                            let k = (1.0 - (-10.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-                            for i in 0..4 {
-                                ab.palette[i] = ab.palette[i].lerp(pal[i], k);
+                            let max_before = palette_max_rgb_delta(&ab.palette, &pal);
+                            if max_before <= 0.003 {
+                                ab.palette = pal;
+                            } else {
+                                let k = (1.0 - (-8.0 * self.frame_dt).exp()).clamp(0.06, 1.0);
+                                for i in 0..4 {
+                                    ab.palette[i] = ab.palette[i].lerp(pal[i], k);
+                                }
+                                let max_after = palette_max_rgb_delta(&ab.palette, &pal);
+                                if max_after <= 0.003 {
+                                    ab.palette = pal;
+                                } else {
+                                    still_animating = true;
+                                }
                             }
                         }
                     }
                 }
             }
+            ab.palette_animating = still_animating;
+        } else {
+            ab.palette_animating = false;
         }
         self.album_bg_expand = Some(ab);
     }

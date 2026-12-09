@@ -881,6 +881,11 @@ impl AppUi {
 
         let saved_vol = self.settings.playback_volume.clamp(0.0, 1.0);
         self.cover_return_anim = None;
+        self.album_content_trans = None;
+        if self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing) {
+            self.album_bg_expand = None;
+            self.album_bg_expand_spring.snap(0.0);
+        }
         self.settings.playback_backend = next;
         sync_backend_runtime_globals(&self.settings);
         if keep_playing {
