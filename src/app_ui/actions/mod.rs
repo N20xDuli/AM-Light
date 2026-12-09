@@ -127,62 +127,45 @@ impl AppUi {
                     });
                     return;
                 }
-                if matches!(
-                    &self.route,
-                    PageRoute::ContainerDetail { kind: rk, id: rid, .. } if rk == &kind && rid == &id
-                ) {
-                    return;
-                }
-                let switching_from_detail = matches!(&self.route, PageRoute::ContainerDetail { .. });
                 self.pending_detail_id = id.clone();
                 self.pending_detail_title = title_hint.clone();
                 self.pending_detail_artwork = artwork_url.clone();
                 self.pending_detail_motion_url = motion_video_url;
                 self.cover_return_anim = None;
-                if switching_from_detail {
-                    // Album A -> Album B switch (e.g. clicking a related album / artist release
-                    // card inside `ContainerDetail`): keep full-window backdrop open at 1.0,
-                    // preserve outgoing palette for smooth crossfade, and run restrained content
-                    // blur crossfade inside `navigate_to_internal` instead of replaying zoom-expand.
-                    self.cover_launch_anim = None;
+                if !self.settings.reduce_motion && card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    self.cover_launch_anim = Some(CoverLaunchAnimState {
+                        target_id: id.clone(),
+                        artwork_url: artwork_url.clone(),
+                        from_rect: card_rect,
+                        from_radius: card_radius,
+                        started_at: Instant::now(),
+                        duration_sec: 0.38,
+                        shown_loading_skeleton: false,
+                    });
                 } else {
-                    self.album_content_trans = None;
-                    if !self.settings.reduce_motion && card_rect.w > 10.0 && card_rect.h > 10.0 {
-                        self.cover_launch_anim = Some(CoverLaunchAnimState {
-                            target_id: id.clone(),
-                            artwork_url: artwork_url.clone(),
-                            from_rect: card_rect,
-                            from_radius: card_radius,
-                            started_at: Instant::now(),
-                            duration_sec: 0.38,
-                            shown_loading_skeleton: false,
-                        });
+                    self.cover_launch_anim = None;
+                }
+                if card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    self.album_bg_expand = Some(AlbumBgExpandState {
+                        target_id: id.clone(),
+                        artwork_url,
+                        origin_rect: card_rect,
+                        origin_radius: card_radius,
+                        origin_from_card: true,
+                        palette: [
+                            Color::rgb(44, 34, 54),
+                            Color::rgb(64, 44, 78),
+                            Color::rgb(30, 26, 40),
+                            Color::rgb(82, 54, 96),
+                        ],
+                        palette_resolved: false,
+                        is_closing: false,
+                    });
+                    if self.settings.reduce_motion {
+                        self.album_bg_expand_spring.snap(1.0);
                     } else {
-                        self.cover_launch_anim = None;
-                    }
-                    if card_rect.w > 10.0 && card_rect.h > 10.0 {
-                        self.album_bg_expand = Some(AlbumBgExpandState {
-                            target_id: id.clone(),
-                            artwork_url,
-                            origin_rect: card_rect,
-                            origin_radius: card_radius,
-                            origin_from_card: true,
-                            palette: DEFAULT_ALBUM_EXPAND_PALETTE,
-                            palette_resolved: false,
-                            palette_animating: false,
-                            is_closing: false,
-                            close_mode: CloseMode::ReturnToCard,
-                            close_mode_verified: false,
-                            close_snapshot: None,
-                            close_snapshot_baked: false,
-                        });
-                        if self.settings.reduce_motion {
-                            self.album_bg_expand_spring.snap(1.0);
-                        } else {
-                            self.album_bg_expand_spring =
-                                lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
-                            self.album_bg_expand_spring.target = 1.0;
-                        }
+                        self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
+                        self.album_bg_expand_spring.target = 1.0;
                     }
                 }
                 self.navigate_to(PageRoute::ContainerDetail {

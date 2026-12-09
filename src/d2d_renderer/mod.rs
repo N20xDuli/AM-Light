@@ -534,17 +534,6 @@ pub struct D2DRenderer {
     lyrics_trans_half_w: u32,
     lyrics_trans_half_h: u32,
     in_lyrics_transition_sheet: bool,
-    album_trans_out_bmp: Option<ID2D1Bitmap1>,
-    album_trans_in_bmp: Option<ID2D1Bitmap1>,
-    album_trans_half_out: Option<ID2D1Bitmap1>,
-    album_trans_half_in: Option<ID2D1Bitmap1>,
-    album_trans_w: u32,
-    album_trans_h: u32,
-    album_trans_half_w: u32,
-    album_trans_half_h: u32,
-    album_trans_out_valid: bool,
-    album_trans_active_slot: Option<AlbumTransSlot>,
-    album_trans_saved_xf: Matrix3x2,
     pub pending_capture_path: Option<std::path::PathBuf>,
     backbuffer_rotated_after_present: std::cell::Cell<bool>,
     dirty_state: std::cell::RefCell<DirtyPresentationState>,
@@ -789,7 +778,6 @@ impl Drop for D2DRenderer {
         self.dcomp_scale_xform = None;
         self.dcomp_translate_xform = None;
         self.dcomp_effect_group = None;
-        self.release_album_transition_surfaces();
         self.release_lyrics_transition_surfaces();
         self.motion_textures.clear();
         self.viz_surfaces.clear();

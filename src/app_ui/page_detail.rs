@@ -16,24 +16,18 @@ impl AppUi {
         self.last_detail_dots_btn_rect = None;
         self.local_filter_rect = RectF::default();
         // Nonlinear quintic ease-out page transition (`1 - (1 - t)^4`) across ALL routes!
-        // Keep `art_rect` / destination cards rock-steady during Hero Cover Launch, Cover Return,
-        // Album A -> B Gaussian-blur crossfade, or Album Fullscreen Close dissolve!
+        // Keep `art_rect` / destination cards rock-steady during Hero Cover Launch or Cover Return flights!
         let has_hero_launch = self.cover_launch_anim.is_some()
             && matches!(self.route, PageRoute::ContainerDetail { .. });
         let has_hero_return = self.cover_return_anim.is_some();
-        let has_album_close_fade = self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing);
-        let has_album_content_trans = self.album_content_trans.is_some()
-            && matches!(self.route, PageRoute::ContainerDetail { .. });
-        let steady_layout =
-            has_hero_launch || has_hero_return || has_album_close_fade || has_album_content_trans;
         let trans_t = self.route_trans.clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - trans_t).powi(4);
-        let trans_dy = if self.settings.reduce_motion || steady_layout {
+        let trans_dy = if self.settings.reduce_motion || has_hero_launch || has_hero_return {
             0.0
         } else {
             (1.0 - ease) * 18.0 * self.route_trans_dir
         };
-        let trans_alpha = if steady_layout {
+        let trans_alpha = if has_hero_launch || has_hero_return {
             1.0
         } else {
             (0.20 + 0.80 * ease).clamp(0.0, 1.0)
@@ -45,7 +39,7 @@ impl AppUi {
         } else {
             area
         };
-        let pushed_trans = if trans_alpha < 0.996 && !self.settings.reduce_motion {
+        let pushed_trans = if trans_alpha < 0.996 && !self.settings.reduce_motion && r.width_px < 1920 {
             r.push_opacity_layer(trans_layer_bounds, trans_alpha)
         } else {
             false

@@ -1695,12 +1695,3 @@ pub(crate) struct GlassAnimState {
     pub(crate) caustic_target_y: f32,
     pub(crate) last_frame: u64,
 }
-
-/// Offscreen surface slot for album-to-album blur crossfade and offscreen close fade-out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AlbumTransSlot {
-    /// Outgoing album content (captured once per transition and pre-downsampled to 0.5x).
-    Out,
-    /// Incoming album content (captured per frame during the ~300ms A -> B crossfade).
-    In,
-}

@@ -1540,64 +1540,6 @@ pub struct CoverReturnAnimState {
     pub seen_target_card_this_frame: bool,
 }
 
-/// Closing animation mode when leaving `PageRoute::ContainerDetail` for a non-detail page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CloseMode {
-    /// Retract the album-color sheet into the live visible origin card + reverse hero cover flight.
-    ReturnToCard,
-    /// Origin card is absent or offscreen/invisible (e.g. scrolled away, opened from sidebar/search,
-    /// or after an Album A -> B switch): dissolve full-window album backdrop + outgoing content
-    /// via restrained Gaussian blur and opacity fade.
-    FadeOutFullScreen,
-}
-
-/// Neutral fallback velvet palette used only when opening a brand-new `ContainerDetail`
-/// from a non-detail route before artwork extraction completes.
-pub const DEFAULT_ALBUM_EXPAND_PALETTE: [Color; 4] = [
-    Color::rgb(44, 34, 54),
-    Color::rgb(64, 44, 78),
-    Color::rgb(30, 26, 40),
-    Color::rgb(82, 54, 96),
-];
-
-/// Restrained Apple HIG duration (300ms) for Album A -> Album B Gaussian-blur content crossfade.
-pub const ALBUM_CONTENT_CROSSFADE_SEC: f32 = 0.30;
-
-/// Read-only visual snapshot of an outgoing `ContainerDetail` page captured at switch/close time
-/// so it can be baked ONCE into `AlbumTransSlot::Out` without mutating live UI state.
-#[derive(Clone, Debug)]
-pub struct OutgoingAlbumSnapshot {
-    pub route: PageRoute,
-    pub detail_data: Option<ContainerDetailData>,
-    pub detail_loading: bool,
-    pub pending_detail_id: String,
-    pub pending_detail_title: String,
-    pub pending_detail_artwork: Option<String>,
-    pub detail_creator: Option<(String, String, String)>,
-    pub detail_extra_tags: Vec<String>,
-    pub artist_release_tab: usize,
-    pub scroll_y: f32,
-}
-
-/// Active Album A -> Album B Gaussian-blur content crossfade state (backdrop stays open at `1.0`).
-#[derive(Clone, Debug)]
-pub struct AlbumContentTransitionState {
-    pub from_id: String,
-    pub to_id: String,
-    pub elapsed_sec: f32,
-    pub duration_sec: f32,
-    pub outgoing_snapshot: Option<OutgoingAlbumSnapshot>,
-    pub outgoing_baked: bool,
-}
-
-impl AlbumContentTransitionState {
-    #[inline]
-    pub fn progress(&self) -> f32 {
-        let dur = self.duration_sec.max(0.05);
-        (self.elapsed_sec / dur).clamp(0.0, 1.0)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct AlbumBgExpandState {
     pub target_id: String,
@@ -1607,76 +1549,7 @@ pub struct AlbumBgExpandState {
     pub origin_from_card: bool,
     pub palette: [Color; 4],
     pub palette_resolved: bool,
-    pub palette_animating: bool,
     pub is_closing: bool,
-    pub close_mode: CloseMode,
-    pub close_mode_verified: bool,
-    pub close_snapshot: Option<OutgoingAlbumSnapshot>,
-    pub close_snapshot_baked: bool,
-}
-
-/// Evaluates restrained Album A -> Album B Gaussian-blur content crossfade parameters:
-/// returns `(out_alpha, out_sigma_dip, in_alpha, in_sigma_dip)` with zero bounce/overshoot.
-#[inline]
-pub fn eval_album_content_crossfade(t: f32) -> (f32, f32, f32, f32) {
-    let tc = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
-    let out_p = smoothstep(0.0, 0.78, tc);
-    let out_alpha = (1.0 - out_p).clamp(0.0, 1.0);
-    let out_sigma = out_p * 12.0;
-
-    let in_p = smoothstep(0.10, 1.0, tc);
-    let in_alpha = in_p.clamp(0.0, 1.0);
-    let in_sigma = (1.0 - in_p).powf(1.2) * 12.0;
-    (out_alpha, out_sigma, in_alpha, in_sigma)
-}
-
-/// Evaluates `CloseMode::FadeOutFullScreen` dissolve parameters from retracting `expand_t` (`1.0 -> 0.0`):
-/// returns `(backdrop_alpha, content_alpha, blur_sigma_dip)`.
-#[inline]
-pub fn eval_album_fullscreen_close(expand_t: f32) -> (f32, f32, f32) {
-    let et = if expand_t.is_finite() {
-        expand_t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let close_p = (1.0 - et).clamp(0.0, 1.0);
-    let backdrop_alpha = smoothstep(0.0, 0.92, et) * 0.96;
-    let content_alpha = smoothstep(0.12, 0.96, et);
-    let blur_sigma = close_p.powf(0.95) * 14.0;
-    (backdrop_alpha, content_alpha, blur_sigma)
-}
-
-/// Returns `true` when `card_rect` meaningfully intersects `viewport` (at least 24x24 DIP and
-/// >= 25% of the card's area is inside the visible content viewport).
-#[inline]
-pub fn rect_meaningfully_intersects(card_rect: RectF, viewport: RectF) -> bool {
-    if card_rect.w <= 10.0 || card_rect.h <= 10.0 || viewport.w <= 10.0 || viewport.h <= 10.0 {
-        return false;
-    }
-    let x0 = card_rect.x.max(viewport.x);
-    let y0 = card_rect.y.max(viewport.y);
-    let x1 = card_rect.right().min(viewport.right());
-    let y1 = card_rect.bottom().min(viewport.bottom());
-    let iw = (x1 - x0).max(0.0);
-    let ih = (y1 - y0).max(0.0);
-    if iw < 24.0 || ih < 24.0 {
-        return false;
-    }
-    let card_area = (card_rect.w * card_rect.h).max(1.0);
-    (iw * ih) / card_area >= 0.25
-}
-
-/// Maximum absolute per-channel RGB difference across two 4-color palettes (`0.0..=1.0`).
-#[inline]
-pub fn palette_max_rgb_delta(a: &[Color; 4], b: &[Color; 4]) -> f32 {
-    let mut max_d = 0.0f32;
-    for i in 0..4 {
-        let dr = (a[i].r - b[i].r).abs();
-        let dg = (a[i].g - b[i].g).abs();
-        let db = (a[i].b - b[i].b).abs();
-        max_d = max_d.max(dr).max(dg).max(db);
-    }
-    max_d
 }
 
 #[derive(Clone, Copy, Debug)]

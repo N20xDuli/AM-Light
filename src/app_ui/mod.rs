@@ -19,7 +19,7 @@ use crate::bilibili_api;
 use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
 use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
-    self, AlbumTransSlot, D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsAuroraPipeline,
+    self, D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsAuroraPipeline,
     LyricsLatinLetterSpacing, SfIcon, TextAlign, BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM,
     BACKDROP_DIRTY_TOP,
 };
@@ -656,7 +656,6 @@ pub struct AppUi {
     closing_banner_toast: Option<(String, bool)>,
     pub album_bg_expand: Option<AlbumBgExpandState>,
     pub album_bg_expand_spring: lyrics::Spring1D,
-    pub album_content_trans: Option<AlbumContentTransitionState>,
     backdrop_fp: BackdropFingerprint,
     // Collapsible Apple Music Native Backend Setup Guide state
     pub am_native_guide_expanded: bool,

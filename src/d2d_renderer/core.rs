@@ -1220,17 +1220,6 @@ impl D2DRenderer {
                 lyrics_trans_half_w: 0,
                 lyrics_trans_half_h: 0,
                 in_lyrics_transition_sheet: false,
-                album_trans_out_bmp: None,
-                album_trans_in_bmp: None,
-                album_trans_half_out: None,
-                album_trans_half_in: None,
-                album_trans_w: 0,
-                album_trans_h: 0,
-                album_trans_half_w: 0,
-                album_trans_half_h: 0,
-                album_trans_out_valid: false,
-                album_trans_active_slot: None,
-                album_trans_saved_xf: Matrix3x2::identity(),
                 pending_capture_path: None,
                 backbuffer_rotated_after_present: std::cell::Cell::new(false),
                 dirty_state: std::cell::RefCell::new(DirtyPresentationState::new()),
@@ -1308,11 +1297,8 @@ impl D2DRenderer {
 
     pub(in crate::d2d_renderer) fn resume_dirty_clip(&self) {
         // Restore dirty clip ONLY when returning to the main window backbuffer (never onto an
-        // offscreen lyrics/album transition sheet or when no backbuffer target is bound).
-        if self.in_lyrics_transition_sheet
-            || self.album_trans_active_slot.is_some()
-            || self.target_bitmap.is_none()
-        {
+        // offscreen lyrics transition sheet or when no backbuffer target is bound).
+        if self.in_lyrics_transition_sheet || self.target_bitmap.is_none() {
             return;
         }
         let mut ds = self.dirty_state.borrow_mut();
@@ -1932,7 +1918,6 @@ impl D2DRenderer {
         self.unbind_glass_effect_inputs();
         self.invalidate_dirty_history_full();
         self.in_lyrics_transition_sheet = false;
-        self.album_trans_active_slot = None;
         self.backbuffer_rotated_after_present.set(false);
         unsafe {
             self.dc.SetTarget(None);
@@ -1998,7 +1983,6 @@ impl D2DRenderer {
             self.glass_local_half_h = 0;
             self.glass_disp_maps.clear();
             self.release_lyrics_transition_surfaces();
-            self.release_album_transition_surfaces();
             for slot in &mut self.active_glow_slots {
                 slot.bitmap = None;
                 slot.baked_bitmap = None;
@@ -2053,7 +2037,6 @@ impl D2DRenderer {
         self.invalidate_glass_snapshot_cache();
         self.unbind_glass_effect_inputs();
         self.release_lyrics_transition_surfaces();
-        self.release_album_transition_surfaces();
         unsafe {
             self.dc.SetTarget(None);
             self.target_bitmap = None;
@@ -2546,7 +2529,6 @@ impl D2DRenderer {
                 self.total_d2d_end_draw_errors
                     .set(self.total_d2d_end_draw_errors.get().saturating_add(1));
                 self.in_lyrics_transition_sheet = false;
-                self.album_trans_active_slot = None;
                 self.invalidate_dirty_history_full();
             } else if let Some(cap_path) = self.pending_capture_path.take() {
                 let _ = self.save_backbuffer_to_png(&cap_path);
