@@ -1800,21 +1800,7 @@ impl D2DRenderer {
                 M32: ty,
             });
 
-            if radius >= rect.w * 0.49 && (rect.w - rect.h).abs() < 2.0 {
-                let el = D2D1_ELLIPSE {
-                    point: pt2(rect.center_x(), rect.center_y()),
-                    radiusX: rect.w * 0.5,
-                    radiusY: rect.h * 0.5,
-                };
-                self.dc.FillEllipse(&el, &art.brush);
-            } else {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: to_d2d_rect(rect),
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.dc.FillRoundedRectangle(&rr, &art.brush);
-            }
+            self.fill_continuous_rounded_rect_with_brush(rect, radius, &art.brush);
         }
     }
 
@@ -2226,16 +2212,7 @@ impl D2DRenderer {
                 M31: tx,
                 M32: ty,
             });
-            if radius <= 0.5 {
-                self.dc.FillRectangle(&to_d2d_rect(rect), brush);
-            } else {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: to_d2d_rect(rect),
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.dc.FillRoundedRectangle(&rr, brush);
-            }
+            self.fill_continuous_rounded_rect_with_brush(rect, radius, brush);
         }
         true
     }

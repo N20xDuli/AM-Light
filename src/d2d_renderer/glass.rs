@@ -196,12 +196,7 @@ impl D2DRenderer {
                         cb.SetRadiusX(rad_glow);
                         cb.SetRadiusY(rad_glow);
                         cb.SetOpacity(caustic_a);
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: to_d2d_rect(r),
-                            radiusX: rad,
-                            radiusY: rad,
-                        };
-                        self.dc.FillRoundedRectangle(&rr, cb);
+                        self.fill_continuous_rounded_rect_with_brush(r, rad, cb);
                     }
                 }
             }
@@ -1547,8 +1542,9 @@ impl D2DRenderer {
         }
     }
 
-    /// Evaluates the C2-continuous quintic Hermite (`6u^5 - 15u^4 + 10u^3`) SDF convex glass lens
-    /// normalized displacement `(dx, dy)` in `[-1.0, 1.0]` at centered coordinates `(px, py)`.
+    /// Evaluates the C2-continuous quintic Hermite (`6u^5 - 15u^4 + 10u^3`) continuous-curvature
+    /// squircle SDF convex glass lens normalized displacement `(dx, dy)` in `[-1.0, 1.0]` at
+    /// centered coordinates `(px, py)`.
     #[inline]
     pub(in crate::d2d_renderer) fn eval_sdf_glass_lens_offset(
         px: f32,
@@ -1559,33 +1555,48 @@ impl D2DRenderer {
         bezel_w: f32,
         inv_bezel: f32,
     ) -> (f32, f32) {
-        let sx = if px < 0.0 { -1.0f32 } else { 1.0f32 };
-        let sy = if py < 0.0 { -1.0f32 } else { 1.0f32 };
-        let qx = px.abs() - bx;
-        let qy = py.abs() - by;
-        let ox = qx.max(0.0);
-        let oy = qy.max(0.0);
-
-        // Exact rounded-rect SDF (<= 0 inside, 0 on outer perimeter)
-        let sdf = ox.hypot(oy) + qx.max(qy).min(0.0) - r;
+        let hx = bx + r;
+        let hy = by + r;
+        let sdf = crate::liquid_glass_gpu::eval_continuous_squircle_sdf(px, py, hx, hy, r);
         let d_edge = (-sdf).max(0.0);
         if d_edge >= bezel_w {
             return (0.0, 0.0);
         }
 
-        let (nx, ny) = if qx > 0.0 && qy > 0.0 {
-            let len = ox.hypot(oy).max(1e-5);
-            ((ox / len) * sx, (oy / len) * sy)
-        } else {
-            // C-infinity normal transition across medial axis (qx == qy) -> zero diagonal crease
-            let diff = (qx - qy).clamp(-16.0, 16.0);
-            let wx = 1.0 / (1.0 + (-diff * 1.4).exp());
-            let wy = 1.0 - wx;
-            let gx = wx * sx;
-            let gy = wy * sy;
-            let len = gx.hypot(gy).max(1e-5);
-            (gx / len, gy / len)
-        };
+        let k_soft = (hx.min(hy) * 0.08).clamp(1.5, 12.0);
+        let eps = 0.5_f32;
+        let gx = crate::liquid_glass_gpu::eval_continuous_squircle_sdf_soft(
+            px + eps,
+            py,
+            hx,
+            hy,
+            r,
+            k_soft,
+        ) - crate::liquid_glass_gpu::eval_continuous_squircle_sdf_soft(
+            px - eps,
+            py,
+            hx,
+            hy,
+            r,
+            k_soft,
+        );
+        let gy = crate::liquid_glass_gpu::eval_continuous_squircle_sdf_soft(
+            px,
+            py + eps,
+            hx,
+            hy,
+            r,
+            k_soft,
+        ) - crate::liquid_glass_gpu::eval_continuous_squircle_sdf_soft(
+            px,
+            py - eps,
+            hx,
+            hy,
+            r,
+            k_soft,
+        );
+        let len = gx.hypot(gy).max(1e-5);
+        let (nx, ny) = (gx / len, gy / len);
 
         let u = (1.0 - d_edge * inv_bezel).clamp(0.0, 1.0);
         // C2 quintic smootherstep (zero 1st & 2nd derivative at core boundary -> zero seam on 4K HiDPI!)
@@ -2384,11 +2395,7 @@ impl D2DRenderer {
                 right: rx_px + rw_px,
                 bottom: ry_px + rh_px,
             };
-            let rr_px = D2D1_ROUNDED_RECT {
-                rect: rect_px,
-                radiusX: rad_px,
-                radiusY: rad_px,
-            };
+            let rect_px_f = RectF::new(rx_px, ry_px, rw_px, rh_px);
             let src_disp_rc = D2D_RECT_F {
                 left: disp_ox_px,
                 top: disp_oy_px,
@@ -2422,7 +2429,7 @@ impl D2DRenderer {
             self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&xf_px);
 
-            if let Some(ref img_brush) = self.glass_image_brush {
+            if let Some(img_brush) = self.glass_image_brush.clone() {
                 img_brush.SetImage(&final_img);
                 img_brush.SetSourceRectangle(&src_disp_rc);
                 img_brush.SetExtendModeX(D2D1_EXTEND_MODE_CLAMP);
@@ -2430,22 +2437,16 @@ impl D2DRenderer {
                 img_brush.SetInterpolationMode(D2D1_INTERPOLATION_MODE_LINEAR);
                 img_brush.SetOpacity(blend);
                 img_brush.SetTransform(&Matrix3x2::translation(rx_px, ry_px));
-                if rad_px >= rw_px.min(rh_px) * 0.49 && (rw_px - rh_px).abs() < 2.0 {
-                    let el_px = D2D1_ELLIPSE {
-                        point: pt2(rx_px + rw_px * 0.5, ry_px + rh_px * 0.5),
-                        radiusX: rw_px * 0.5,
-                        radiusY: rh_px * 0.5,
-                    };
-                    self.dc.FillEllipse(&el_px, img_brush);
-                } else {
-                    self.dc.FillRoundedRectangle(&rr_px, img_brush);
-                }
-            } else if let Ok(outer_geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr_px) {
+                self.fill_continuous_rounded_rect_with_brush(rect_px_f, rad_px, &img_brush);
+            } else if let Some((unit_geom, qw, qh)) =
+                self.get_or_create_unit_squircle_geometry(rw_px, rh_px, rad_px)
+            {
+                let mask_xf = squircle::unit_squircle_to_rect_matrix(rect_px_f, qw, qh);
                 let layer_params = D2D1_LAYER_PARAMETERS1 {
                     contentBounds: rect_px,
-                    geometricMask: std::mem::ManuallyDrop::new(Some(outer_geom.cast().unwrap())),
+                    geometricMask: std::mem::ManuallyDrop::new(Some(unit_geom.into())),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
+                    maskTransform: mask_xf,
                     opacity: blend,
                     opacityBrush: std::mem::ManuallyDrop::new(None),
                     layerOptions: D2D1_LAYER_OPTIONS1_NONE,

@@ -61,7 +61,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE_BLOB, D2D1_PROPERTY_TYPE_BOOL,
     D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2,
     D2D1_PROPERTY_TYPE_UINT32, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -279,12 +279,18 @@ fn is_cjk_lyrics_glyph(c: char) -> bool {
 mod aurora_and_media;
 mod core;
 mod glass;
+mod squircle;
 mod text_and_lyrics;
 mod types;
 
 pub use crate::window_transition::{
     MinimizeCommandDecision, WindowRectDip, WindowTransitionKind, WindowTransitionSample,
     WindowTransitionState,
+};
+pub use squircle::{
+    build_continuous_rounded_rect_path, clamp_continuous_radius, continuous_corner_diagonal_inset,
+    is_exact_circle_rect, quantize_squircle_key, ContinuousRectPath, CubicSeg2D, PathCmd2D,
+    APPLE_CONTINUOUS_ARC_FULLNESS, APPLE_CONTINUOUS_SHOULDER_MULT, APPLE_CONTINUOUS_SMOOTHING,
 };
 pub use types::*;
 
@@ -378,6 +384,8 @@ pub struct D2DRenderer {
     linear_grad_cache: std::cell::RefCell<IndexLru<(u8, u64), ID2D1LinearGradientBrush>>,
     radial_glow_cache: std::cell::RefCell<IndexLru<u64, ID2D1RadialGradientBrush>>,
     glass_shadow_cache: std::cell::RefCell<IndexLru<(u16, u16, u16, u16), CachedShadowPair>>,
+    squircle_geom_cache: std::cell::RefCell<IndexLru<(u16, u16, u16), ID2D1PathGeometry>>,
+    squircle_geom_builds: std::cell::Cell<u64>,
     icon_geom_cache: std::cell::RefCell<HashMap<IconGeomKind, ID2D1PathGeometry>>,
 
     // Cached exterior corner mask geometry for custom rounded window silhouette
@@ -794,6 +802,7 @@ impl Drop for D2DRenderer {
         self.linear_grad_cache.borrow_mut().clear();
         self.radial_glow_cache.borrow_mut().clear();
         self.glass_shadow_cache.borrow_mut().clear();
+        self.squircle_geom_cache.borrow_mut().clear();
         self.icon_geom_cache.borrow_mut().clear();
         #[cfg(feature = "full-app")]
         self.custom_bg_engine.release_all();

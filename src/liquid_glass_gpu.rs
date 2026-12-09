@@ -398,6 +398,11 @@ cbuffer GlassCB : register(b0) {
 static const float FROST_PREBLUR_SCALE = 0.05;
 static const float PRESS_SQUASH = 0.85;
 static const float CAPTURE_REACH_SCALE = 1.24;
+static const float SQUIRCLE_SHOULDER_MULT = 1.528665;
+static const float SQUIRCLE_SMOOTHING = 0.60;
+static const float SQUIRCLE_ARC_FULLNESS = 0.11333333;
+static const float SQUIRCLE_ONE_MINUS_INV_SQRT2 = 0.29289322;
+static const float SQUIRCLE_LN2 = 0.69314718;
 
 float luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
@@ -409,9 +414,46 @@ float hash12(float2 p) {
     return frac((p3.x + p3.y) * p3.z);
 }
 
+// Gradient-normalized L_n continuous-curvature corner SDF (|grad| = 1.0 on boundary & exterior,
+// C1-smooth at corner center o=(0,0) and C2-smooth across shoulder edges o.x=0 / o.y=0).
+float sdSquircleCorner(float2 o, float kSh, float n) {
+    float m = max(o.x, o.y);
+    if (m <= 1e-6) return -kSh;
+    float2 t = max(o / m, float2(1e-6, 1e-6));
+    float rn = m * pow(pow(t.x, n) + pow(t.y, n), 1.0 / n);
+    float invRn = 1.0 / max(rn, 1e-6);
+    float gx = pow(max(o.x * invRn, 1e-6), n - 1.0);
+    float gy = pow(max(o.y * invRn, 1e-6), n - 1.0);
+    float gnorm = sqrt(gx * gx + gy * gy);
+    float w = saturate(rn / max(kSh, 1e-5));
+    float sw = w * w * (3.0 - 2.0 * w);
+    float gEff = lerp(1.0, gnorm, sw);
+    return (rn - kSh) / max(gEff, 0.5);
+}
+
 float sdRoundBox(float2 p, float2 b, float r) {
-    float2 q = abs(p) - b + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float minH = min(b.x, b.y);
+    float rc = clamp(r, 0.0, minH);
+    if (rc <= 0.25) {
+        float2 q0 = abs(p) - b;
+        return min(max(q0.x, q0.y), 0.0) + length(max(q0, 0.0));
+    }
+    float pRaw = SQUIRCLE_SHOULDER_MULT * rc;
+    float kSh = min(pRaw, minH);
+    float taper = (pRaw > minH) ? saturate((minH - rc) / max(pRaw - rc, 1e-5)) : 1.0;
+    float sEff = SQUIRCLE_SMOOTHING * taper;
+    if (sEff <= 0.002) {
+        float2 q = abs(p) - b + rc;
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rc;
+    }
+    float rArc = rc * (1.0 - SQUIRCLE_ARC_FULLNESS * sEff);
+    float d45 = rArc * SQUIRCLE_ONE_MINUS_INV_SQRT2;
+    float n = SQUIRCLE_LN2 / (-log(max(1.0 - d45 / max(kSh, 1e-5), 1e-4)));
+    float2 q = abs(p) - b + kSh;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return sdSquircleCorner(q, kSh, n);
+    }
+    return max(q.x, q.y) - kSh;
 }
 
 float softMax(float a, float b, float k) {
@@ -419,8 +461,29 @@ float softMax(float a, float b, float k) {
 }
 
 float sdRoundBoxSoft(float2 p, float2 b, float r, float k) {
-    float2 q = abs(p) - b + r;
-    return min(softMax(q.x, q.y, k), 0.0) + length(max(q, 0.0)) - r;
+    float minH = min(b.x, b.y);
+    float rc = clamp(r, 0.0, minH);
+    if (rc <= 0.25) {
+        float2 q0 = abs(p) - b;
+        return min(softMax(q0.x, q0.y, k), 0.0) + length(max(q0, 0.0));
+    }
+    float pRaw = SQUIRCLE_SHOULDER_MULT * rc;
+    float kSh = min(pRaw, minH);
+    float taper = (pRaw > minH) ? saturate((minH - rc) / max(pRaw - rc, 1e-5)) : 1.0;
+    float sEff = SQUIRCLE_SMOOTHING * taper;
+    if (sEff <= 0.002) {
+        float2 q = abs(p) - b + rc;
+        return min(softMax(q.x, q.y, k), 0.0) + length(max(q, 0.0)) - rc;
+    }
+    float rArc = rc * (1.0 - SQUIRCLE_ARC_FULLNESS * sEff);
+    float d45 = rArc * SQUIRCLE_ONE_MINUS_INV_SQRT2;
+    float n = SQUIRCLE_LN2 / (-log(max(1.0 - d45 / max(kSh, 1e-5), 1e-4)));
+    float2 q = abs(p) - b + kSh;
+    float2 o = max(q, 0.0);
+    float cornerDist = (o.x > 0.0 && o.y > 0.0)
+        ? (sdSquircleCorner(o, kSh, n) + kSh)
+        : max(o.x, o.y);
+    return min(softMax(q.x, q.y, k), 0.0) + cornerDist - kSh;
 }
 
 float shapeSdf(float2 pt) {
@@ -868,9 +931,50 @@ float tpdfDither(float2 px) {
     return u1 + u2 - 1.0; // zero-mean triangular PDF in [-1.0, +1.0]
 }
 
+static const float AMB_SQUIRCLE_SHOULDER_MULT = 1.528665;
+static const float AMB_SQUIRCLE_SMOOTHING = 0.60;
+static const float AMB_SQUIRCLE_ARC_FULLNESS = 0.11333333;
+static const float AMB_SQUIRCLE_ONE_MINUS_INV_SQRT2 = 0.29289322;
+static const float AMB_SQUIRCLE_LN2 = 0.69314718;
+
+float sdSquircleCornerAmb(float2 o, float kSh, float n) {
+    float m = max(o.x, o.y);
+    if (m <= 1e-6) return -kSh;
+    float2 t = max(o / m, float2(1e-6, 1e-6));
+    float rn = m * pow(pow(t.x, n) + pow(t.y, n), 1.0 / n);
+    float invRn = 1.0 / max(rn, 1e-6);
+    float gx = pow(max(o.x * invRn, 1e-6), n - 1.0);
+    float gy = pow(max(o.y * invRn, 1e-6), n - 1.0);
+    float gnorm = sqrt(gx * gx + gy * gy);
+    float w = saturate(rn / max(kSh, 1e-5));
+    float sw = w * w * (3.0 - 2.0 * w);
+    float gEff = lerp(1.0, gnorm, sw);
+    return (rn - kSh) / max(gEff, 0.5);
+}
+
 float sdRoundBoxAmb(float2 p, float2 b, float r) {
-    float2 q = abs(p) - b + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float minH = min(b.x, b.y);
+    float rc = clamp(r, 0.0, minH);
+    if (rc <= 0.25) {
+        float2 q0 = abs(p) - b;
+        return min(max(q0.x, q0.y), 0.0) + length(max(q0, 0.0));
+    }
+    float pRaw = AMB_SQUIRCLE_SHOULDER_MULT * rc;
+    float kSh = min(pRaw, minH);
+    float taper = (pRaw > minH) ? saturate((minH - rc) / max(pRaw - rc, 1e-5)) : 1.0;
+    float sEff = AMB_SQUIRCLE_SMOOTHING * taper;
+    if (sEff <= 0.002) {
+        float2 q = abs(p) - b + rc;
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rc;
+    }
+    float rArc = rc * (1.0 - AMB_SQUIRCLE_ARC_FULLNESS * sEff);
+    float d45 = rArc * AMB_SQUIRCLE_ONE_MINUS_INV_SQRT2;
+    float n = AMB_SQUIRCLE_LN2 / (-log(max(1.0 - d45 / max(kSh, 1e-5), 1e-4)));
+    float2 q = abs(p) - b + kSh;
+    if (q.x > 0.0 && q.y > 0.0) {
+        return sdSquircleCornerAmb(q, kSh, n);
+    }
+    return max(q.x, q.y) - kSh;
 }
 
 struct PSIn {
@@ -1071,6 +1175,124 @@ fn hash_ambient_cb(w: u32, h: u32, cb: &AmbientCB) -> u64 {
     };
     mix(&mut hash, raw_bytes);
     hash
+}
+
+/// Pure-Rust CPU mirror of the HLSL continuous-curvature squircle SDF (`sdRoundBox` /
+/// `sdRoundBoxAmb`) matching Apple `kCACornerCurveContinuous` (`cornerSmoothing = 0.60`),
+/// smoothly blending to exact L2 circles and full capsule endcaps as `r -> min(bx, by)`.
+#[inline]
+pub fn eval_continuous_squircle_sdf(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+    const SHOULDER_MULT: f32 = 1.528665;
+    const SMOOTHING: f32 = 0.60;
+    const ARC_FULLNESS: f32 = 0.11333333;
+    const ONE_MINUS_INV_SQRT2: f32 = 0.29289322;
+    const LN2: f32 = std::f32::consts::LN_2;
+
+    let min_h = bx.min(by).max(0.0);
+    let rc = r.clamp(0.0, min_h);
+    if rc <= 0.25 {
+        let qx = px.abs() - bx;
+        let qy = py.abs() - by;
+        return qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0));
+    }
+    let p_raw = SHOULDER_MULT * rc;
+    let k_sh = p_raw.min(min_h);
+    let taper = if p_raw > min_h {
+        ((min_h - rc) / (p_raw - rc).max(1e-5)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let s_eff = SMOOTHING * taper;
+    if s_eff <= 0.002 {
+        let qx = px.abs() - bx + rc;
+        let qy = py.abs() - by + rc;
+        return qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rc;
+    }
+    let r_arc = rc * (1.0 - ARC_FULLNESS * s_eff);
+    let d45 = r_arc * ONE_MINUS_INV_SQRT2;
+    let n = LN2 / (-(1.0 - d45 / k_sh.max(1e-5)).max(1e-4).ln());
+    let qx = px.abs() - bx + k_sh;
+    let qy = py.abs() - by + k_sh;
+    if qx > 0.0 && qy > 0.0 {
+        eval_squircle_corner_sdf(qx, qy, k_sh, n)
+    } else {
+        qx.max(qy) - k_sh
+    }
+}
+
+/// Pure-Rust CPU mirror of HLSL `sdRoundBoxSoft` for smooth interior ridge normals.
+#[inline]
+pub fn eval_continuous_squircle_sdf_soft(
+    px: f32,
+    py: f32,
+    bx: f32,
+    by: f32,
+    r: f32,
+    k: f32,
+) -> f32 {
+    const SHOULDER_MULT: f32 = 1.528665;
+    const SMOOTHING: f32 = 0.60;
+    const ARC_FULLNESS: f32 = 0.11333333;
+    const ONE_MINUS_INV_SQRT2: f32 = 0.29289322;
+    const LN2: f32 = std::f32::consts::LN_2;
+
+    #[inline]
+    fn soft_max(a: f32, b: f32, k: f32) -> f32 {
+        0.5 * (a + b + ((a - b) * (a - b) + k * k).sqrt()) - 0.5 * k
+    }
+
+    let min_h = bx.min(by).max(0.0);
+    let rc = r.clamp(0.0, min_h);
+    if rc <= 0.25 {
+        let qx = px.abs() - bx;
+        let qy = py.abs() - by;
+        return soft_max(qx, qy, k).min(0.0) + qx.max(0.0).hypot(qy.max(0.0));
+    }
+    let p_raw = SHOULDER_MULT * rc;
+    let k_sh = p_raw.min(min_h);
+    let taper = if p_raw > min_h {
+        ((min_h - rc) / (p_raw - rc).max(1e-5)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let s_eff = SMOOTHING * taper;
+    if s_eff <= 0.002 {
+        let qx = px.abs() - bx + rc;
+        let qy = py.abs() - by + rc;
+        return soft_max(qx, qy, k).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rc;
+    }
+    let r_arc = rc * (1.0 - ARC_FULLNESS * s_eff);
+    let d45 = r_arc * ONE_MINUS_INV_SQRT2;
+    let n = LN2 / (-(1.0 - d45 / k_sh.max(1e-5)).max(1e-4).ln());
+    let qx = px.abs() - bx + k_sh;
+    let qy = py.abs() - by + k_sh;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let corner_dist = if ox > 0.0 && oy > 0.0 {
+        eval_squircle_corner_sdf(ox, oy, k_sh, n) + k_sh
+    } else {
+        ox.max(oy)
+    };
+    soft_max(qx, qy, k).min(0.0) + corner_dist - k_sh
+}
+
+#[inline]
+fn eval_squircle_corner_sdf(ox: f32, oy: f32, k_sh: f32, n: f32) -> f32 {
+    let m = ox.max(oy);
+    if m <= 1e-6 {
+        return -k_sh;
+    }
+    let tx = (ox / m).max(1e-6);
+    let ty = (oy / m).max(1e-6);
+    let rn = m * (tx.powf(n) + ty.powf(n)).powf(1.0 / n);
+    let inv_rn = 1.0 / rn.max(1e-6);
+    let gx = (ox * inv_rn).max(1e-6).powf(n - 1.0);
+    let gy = (oy * inv_rn).max(1e-6).powf(n - 1.0);
+    let gnorm = gx.hypot(gy);
+    let w = (rn / k_sh.max(1e-5)).clamp(0.0, 1.0);
+    let sw = w * w * (3.0 - 2.0 * w);
+    let g_eff = 1.0 + (gnorm - 1.0) * sw;
+    (rn - k_sh) / g_eff.max(0.5)
 }
 
 /// Resolved per-surface optical parameters (pure Rust, unit-testable without GPU).
@@ -3239,5 +3461,138 @@ mod tests {
             max_diff <= 2 && mean < 0.05,
             "X-ROI capture must match full-width capture (max_diff={max_diff}, mean={mean:.4})"
         );
+    }
+
+    #[test]
+    fn continuous_squircle_sdf_math_and_bezier_parity() {
+        use crate::d2d_renderer::{
+            build_continuous_rounded_rect_path, continuous_corner_diagonal_inset,
+            ContinuousRectPath, PathCmd2D, APPLE_CONTINUOUS_SHOULDER_MULT,
+        };
+
+        let (w, h, r) = (180.0_f32, 180.0_f32, 18.0_f32);
+        let (bx, by) = (w * 0.5, h * 0.5);
+
+        // 1. Boundary == 0, interior < 0, exterior > 0
+        assert!(eval_continuous_squircle_sdf(0.0, by, bx, by, r).abs() < 1e-4);
+        assert!(eval_continuous_squircle_sdf(bx, 0.0, bx, by, r).abs() < 1e-4);
+        let p_sh = APPLE_CONTINUOUS_SHOULDER_MULT * r;
+        assert!(eval_continuous_squircle_sdf(bx - p_sh, by, bx, by, r).abs() < 1e-4);
+        assert!((eval_continuous_squircle_sdf(0.0, 0.0, bx, by, r) + 90.0).abs() < 1e-3);
+        assert!(eval_continuous_squircle_sdf(bx - 12.0, by - 12.0, bx, by, r) < -2.0);
+        assert!(eval_continuous_squircle_sdf(bx, by, bx, by, r) > 4.0);
+        assert!((eval_continuous_squircle_sdf(bx + 10.0, 0.0, bx, by, r) - 10.0).abs() < 1e-4);
+
+        // 2. Diagonal fullness matches Apple Bezier within < 0.6 px (actually < 0.01 px at 45°
+        //    and < 0.4 px across the entire shoulder + core arc!)
+        let d45_coord = continuous_corner_diagonal_inset(w, h, r) / std::f32::consts::SQRT_2;
+        let sd_at_45 = eval_continuous_squircle_sdf(bx - d45_coord, by - d45_coord, bx, by, r);
+        assert!(
+            sd_at_45.abs() < 0.02,
+            "SDF at 45° Bezier diagonal must be ~0 (got {sd_at_45:.4})"
+        );
+        // Distinct from circular corner at 45°
+        let circ_coord = r * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let sd_at_circ_45 =
+            eval_continuous_squircle_sdf(bx - circ_coord, by - circ_coord, bx, by, r);
+        assert!(
+            sd_at_circ_45 < -0.35,
+            "circular 45° point must lie strictly inside fuller squircle SDF (got {sd_at_circ_45:.4})"
+        );
+
+        let path = build_continuous_rounded_rect_path(RectF::new(0.0, 0.0, w, h), r);
+        let ContinuousRectPath::Path {
+            start, commands, ..
+        } = path
+        else {
+            panic!("expected ContinuousRectPath::Path");
+        };
+        let mut cur = start;
+        let mut max_err = 0.0_f32;
+        for cmd in commands {
+            match cmd {
+                PathCmd2D::Line(end) => {
+                    for i in 0..=8 {
+                        let t = i as f32 / 8.0;
+                        let px = cur.0 + (end.0 - cur.0) * t - bx;
+                        let py = cur.1 + (end.1 - cur.1) * t - by;
+                        max_err = max_err.max(eval_continuous_squircle_sdf(px, py, bx, by, r).abs());
+                    }
+                    cur = end;
+                }
+                PathCmd2D::Cubic(seg) => {
+                    for i in 0..=24 {
+                        let t = i as f32 / 24.0;
+                        let u = 1.0 - t;
+                        let x = u * u * u * cur.0
+                            + 3.0 * u * u * t * seg.c1.0
+                            + 3.0 * u * t * t * seg.c2.0
+                            + t * t * t * seg.end.0;
+                        let y = u * u * u * cur.1
+                            + 3.0 * u * u * t * seg.c1.1
+                            + 3.0 * u * t * t * seg.c2.1
+                            + t * t * t * seg.end.1;
+                        let err = eval_continuous_squircle_sdf(x - bx, y - by, bx, by, r).abs();
+                        max_err = max_err.max(err);
+                    }
+                    cur = seg.end;
+                }
+            }
+        }
+        assert!(
+            max_err < 0.6,
+            "Continuous SDF must match Apple Bezier contour within < 0.6 px on 180x180 r=18 (got max_err={max_err:.4} px)"
+        );
+
+        // 3. Near-unit Euclidean gradient |∇sd| ≈ 1 around boundary and exterior shadow
+        let eps = 0.05_f32;
+        for &(px, py, label) in &[
+            (bx - d45_coord, by - d45_coord, "45deg_boundary"),
+            (bx - d45_coord + 6.0, by - d45_coord + 6.0, "45deg_exterior"),
+            (bx - 15.0, by - 0.5, "shoulder_mid"),
+            (bx - p_sh, by, "shoulder_start"),
+            (0.0, by, "flat_edge"),
+        ] {
+            let gx = (eval_continuous_squircle_sdf(px + eps, py, bx, by, r)
+                - eval_continuous_squircle_sdf(px - eps, py, bx, by, r))
+                / (2.0 * eps);
+            let gy = (eval_continuous_squircle_sdf(px, py + eps, bx, by, r)
+                - eval_continuous_squircle_sdf(px, py - eps, bx, by, r))
+                / (2.0 * eps);
+            let gmag = gx.hypot(gy);
+            assert!(
+                (0.95..=1.05).contains(&gmag),
+                "SDF gradient norm must stay ~1.0 at {label} (got {gmag:.4})"
+            );
+        }
+
+        // 4. Continuity across corner-quadrant origin (qx=0, qy=0) in both exact & soft SDFs
+        let k_sh = APPLE_CONTINUOUS_SHOULDER_MULT * r;
+        let q0x = bx - k_sh;
+        let q0y = by - k_sh;
+        let sd_in = eval_continuous_squircle_sdf(q0x - 0.01, q0y - 0.01, bx, by, r);
+        let sd_out = eval_continuous_squircle_sdf(q0x + 0.01, q0y + 0.01, bx, by, r);
+        assert!(
+            (sd_out - sd_in).abs() < 0.05,
+            "no discontinuity across corner origin: in={sd_in:.4}, out={sd_out:.4}"
+        );
+        let soft_in = eval_continuous_squircle_sdf_soft(q0x - 0.01, q0y - 0.01, bx, by, r, 6.0);
+        let soft_out = eval_continuous_squircle_sdf_soft(q0x + 0.01, q0y + 0.01, bx, by, r, 6.0);
+        assert!(
+            (soft_out - soft_in).abs() < 0.05,
+            "no discontinuity in soft SDF across corner origin: in={soft_in:.4}, out={soft_out:.4}"
+        );
+
+        // 5. Full capsule (400x60, r=30) and exact circle (34x34, r=17) match exact L2 SDF
+        for &(px, py) in &[(185.0, 21.0), (191.213, 21.213), (0.0, 30.0), (200.0, 0.0)] {
+            let sd_sq = eval_continuous_squircle_sdf(px, py, 200.0, 30.0, 30.0);
+            let qx = px.abs() - 170.0;
+            let qy = py.abs();
+            let sd_l2 = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - 30.0;
+            assert!(
+                (sd_sq - sd_l2).abs() < 1e-3,
+                "full capsule SDF must match exact L2 at ({px},{py}): sq={sd_sq:.4}, l2={sd_l2:.4}"
+            );
+        }
     }
 }

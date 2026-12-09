@@ -4268,3 +4268,275 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn test_continuous_squircle_corners_offscreen_proof() {
+    use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
+    use am_light_lib::app_ui::{AppUi, PageRoute};
+    use am_light_lib::audio_viz::AudioOutputDevice;
+    use am_light_lib::backends::PlaybackBackend;
+    use am_light_lib::d2d_renderer::D2DRenderer;
+    use am_light_lib::i18n::{set_active_language, AppLanguage};
+    use am_light_lib::lyrics::parse_lrc_lyrics;
+    use am_light_lib::smtc::SmtcState;
+    use std::path::PathBuf;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+        WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+
+    unsafe extern "system" fn proof_wnd_proc(
+        h: HWND,
+        m: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    let make_bmp = |w: u32, h: u32, pixel_fn: &dyn Fn(u32, u32) -> (u8, u8, u8)| -> Vec<u8> {
+        let row_stride = (w * 3).div_ceil(4) * 4;
+        let pix_bytes = row_stride * h;
+        let file_size = 54 + pix_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(h as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pix_bytes.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let pad = (row_stride - w * 3) as usize;
+        for y_rev in 0..h {
+            let y = h - 1 - y_rev;
+            for x in 0..w {
+                let (r, g, b) = pixel_fn(x, y);
+                out.push(b);
+                out.push(g);
+                out.push(r);
+            }
+            for _ in 0..pad {
+                out.push(0);
+            }
+        }
+        out
+    };
+
+    let (w_px, h_px) = (1280u32, 820u32);
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cls = w!("AMLightSquircleProofHost");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(proof_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            PCWSTR(w!("AM Light Squircle Proof").as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            w_px as i32,
+            h_px as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut renderer = D2DRenderer::new(hwnd, w_px, h_px, 1.0).expect("D2DRenderer::new");
+    let proof_dir = std::env::var_os("AMLIGHT_SQUIRCLE_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        std::fs::create_dir_all(dir).expect("create proof dir");
+    }
+
+    // Seed rich high-contrast synthetic album artwork so every continuous corner stands out crisply.
+    let art_defs: [(&str, [u8; 3], [u8; 3]); 6] = [
+        ("sq://art/crimson", [236, 46, 98], [46, 22, 88]),
+        ("sq://art/ocean", [24, 168, 224], [14, 34, 86]),
+        ("sq://art/amber", [248, 166, 38], [134, 42, 26]),
+        ("sq://art/emerald", [32, 198, 142], [14, 62, 68]),
+        ("sq://art/violet", [162, 76, 246], [36, 22, 82]),
+        ("sq://art/champagne", [238, 198, 138], [148, 86, 62]),
+    ];
+    for (idx, (url, c0, c1)) in art_defs.iter().enumerate() {
+        let bmp = make_bmp(320, 320, &|x, y| {
+            let fx = x as f32 / 320.0;
+            let fy = y as f32 / 320.0;
+            let t = (fx * 0.55 + fy * 0.45).clamp(0.0, 1.0);
+            let ring = (((fx - 0.52).hypot(fy - 0.46) * 5.2 + idx as f32).sin() * 0.5 + 0.5) * 0.24;
+            let blend = |a: u8, b: u8| -> u8 {
+                ((a as f32 * (1.0 - t) + b as f32 * t) * (1.0 + ring)).clamp(0.0, 255.0) as u8
+            };
+            (blend(c0[0], c1[0]), blend(c0[1], c1[1]), blend(c0[2], c1[2]))
+        });
+        assert!(renderer.insert_artwork_bytes((*url).to_string(), &bmp, false));
+        assert!(renderer.insert_artwork_bytes((*url).to_string(), &bmp, true));
+    }
+
+    set_active_language(AppLanguage::ZhCn);
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.reduce_motion = false;
+    ui.settings.window_corner_radius = 14.0;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.sidebar_collapsed = false;
+    ui.route = PageRoute::Home;
+    ui.show_lyrics_overlay = false;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.top_bar_guard_spring.snap(0.0);
+    ui.mouse_pos = (-100.0, -100.0);
+    ui.devices = vec![AudioOutputDevice {
+        id: "studio-dac".to_string(),
+        name: "Studio DAC USB Audio".to_string(),
+        is_default: true,
+        sample_rate: 96_000,
+        bit_depth: 24,
+        channels: 2,
+        format_tag: "PCM".to_string(),
+        spatial_audio_active: false,
+    }];
+    ui.home_shelves = vec![
+        EditorialShelf {
+            title: "为你精选".to_string(),
+            subtitle: "连续曲率圆角视觉验证".to_string(),
+            kind: EditorialShelfKind::HomeTopPicks,
+            items: (0..4)
+                .map(|i| EditorialItem {
+                    id: format!("pick_{i}"),
+                    kind: "album".to_string(),
+                    play_kind: "album".to_string(),
+                    title: format!("精选专辑 {}", i + 1),
+                    subtitle: "Apple Music 精选".to_string(),
+                    artwork_url: art_defs[i % art_defs.len()].0.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        },
+        EditorialShelf {
+            title: "最近播放".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: (0..8)
+                .map(|i| EditorialItem {
+                    id: format!("sq_{i}"),
+                    kind: "album".to_string(),
+                    play_kind: "album".to_string(),
+                    title: format!("高解析度母带 {}", i + 1),
+                    subtitle: "Spatial & Lossless".to_string(),
+                    artwork_url: art_defs[(i + 2) % art_defs.len()].0.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    ];
+    ui.smtc = SmtcState {
+        active: true,
+        title: "Midnight Resonance".to_string(),
+        artist: "Studio Ensemble".to_string(),
+        album: "Continuous Curvature".to_string(),
+        status: "Paused".to_string(),
+        position_sec: 42.0,
+        duration_sec: 218.0,
+        artwork_url: Some(art_defs[0].0.to_string()),
+        audio_quality: Some("高解析度无损 · 24-bit / 96kHz".to_string()),
+        volume: Some(0.75),
+        ..Default::default()
+    };
+    ui.current_lyrics_key = "sq_proof_track".to_string();
+    ui.current_lyrics = parse_lrc_lyrics(
+        "[00:10.00]Underneath the velvet evening glow\n\
+         [00:38.00]Every curve flows seamlessly into light\n\
+         [00:46.00]Soft reflections drift across the glass\n\
+         [00:54.00]Quiet resonance fills the room tonight\n",
+        None,
+        "LRC",
+    );
+    ui.lyrics_loading = false;
+
+    let capture_or_verify = |ui: &mut AppUi, renderer: &mut D2DRenderer, filename: &str| {
+        for _ in 0..48 {
+            ui.step_and_render_ex(renderer, 1.0 / 60.0, true);
+            renderer.step_glass_animations(1.0);
+        }
+        // Verify steady-state squircle LRU cache hit reuse (0 new builds on settled frame!)
+        renderer.reset_squircle_geom_build_count();
+        if let Some(ref dir) = proof_dir {
+            renderer.pending_capture_path = Some(dir.join(filename));
+        }
+        ui.step_and_render_ex(renderer, 1.0 / 60.0, true);
+        let steady_builds = renderer.squircle_geom_build_count();
+        assert_eq!(
+            steady_builds, 0,
+            "{filename}: steady-state frame must reuse squircle LRU cache (0 builds, got {steady_builds})"
+        );
+        if let Some(ref dir) = proof_dir {
+            let p = dir.join(filename);
+            let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+            assert!(
+                bytes.len() > 20_000 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{filename}: invalid PNG (len={})",
+                bytes.len()
+            );
+        }
+    };
+
+    // 1. Home page (outer window frame, album cover cards, sidebar pills, Liquid Glass MiniPlayer)
+    ui.route = PageRoute::Home;
+    ui.show_lyrics_overlay = false;
+    capture_or_verify(&mut ui, &mut renderer, "01_home_continuous_corners_1280x820.png");
+
+    // 2. Settings page (Settings Plan E Bento cards, segmented controls, docked glass bar)
+    ui.route = PageRoute::Settings;
+    ui.show_lyrics_overlay = false;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    capture_or_verify(&mut ui, &mut renderer, "02_settings_continuous_corners_1280x820.png");
+
+    // 3. Lyrics overlay (Lyrics hero cover, GPU continuous-corner cover shadow, corner glass buttons)
+    ui.route = PageRoute::Home;
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.mouse_pos = (64.0, 30.0);
+    ui.smtc.artwork_url = Some(art_defs[5].0.to_string());
+    capture_or_verify(&mut ui, &mut renderer, "03_lyrics_cover_continuous_corners_1280x820.png");
+
+    assert_eq!(
+        renderer.total_d2d_end_draw_errors(),
+        0,
+        "ZERO Direct2D EndDraw errors allowed across all 1280x820 continuous-corner proof captures"
+    );
+    assert!(
+        renderer.squircle_geom_cache_len() > 0 && renderer.squircle_geom_cache_len() <= 256,
+        "squircle LRU cache must stay populated and bounded (len={})",
+        renderer.squircle_geom_cache_len()
+    );
+
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}

@@ -1502,3 +1502,394 @@ fn liquid_glass_vertical_rim_dither_expand_and_custom_bg_pixel_qa() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn continuous_squircle_bezier_geometry_symmetry_bounds_shoulder_and_circle_preservation() {
+    fn eval_cubic(p0: (f32, f32), seg: CubicSeg2D, t: f32) -> (f32, f32) {
+        let u = 1.0 - t;
+        let x = u * u * u * p0.0
+            + 3.0 * u * u * t * seg.c1.0
+            + 3.0 * u * t * t * seg.c2.0
+            + t * t * t * seg.end.0;
+        let y = u * u * u * p0.1
+            + 3.0 * u * u * t * seg.c1.1
+            + 3.0 * u * t * t * seg.c2.1
+            + t * t * t * seg.end.1;
+        (x, y)
+    }
+
+    fn eval_cubic_curvature(p0: (f32, f32), seg: CubicSeg2D, t: f32) -> f32 {
+        let u = 1.0 - t;
+        let dx = 3.0 * u * u * (seg.c1.0 - p0.0)
+            + 6.0 * u * t * (seg.c2.0 - seg.c1.0)
+            + 3.0 * t * t * (seg.end.0 - seg.c2.0);
+        let dy = 3.0 * u * u * (seg.c1.1 - p0.1)
+            + 6.0 * u * t * (seg.c2.1 - seg.c1.1)
+            + 3.0 * t * t * (seg.end.1 - seg.c2.1);
+        let ddx = 6.0 * u * (seg.c2.0 - 2.0 * seg.c1.0 + p0.0)
+            + 6.0 * t * (seg.end.0 - 2.0 * seg.c2.0 + seg.c1.0);
+        let ddy = 6.0 * u * (seg.c2.1 - 2.0 * seg.c1.1 + p0.1)
+            + 6.0 * t * (seg.end.1 - 2.0 * seg.c2.1 + seg.c1.1);
+        let sp = dx.hypot(dy).max(1e-6);
+        (dx * ddy - dy * ddx).abs() / (sp * sp * sp)
+    }
+
+    // 1. Sharp rectangle fast path (r <= 0.25)
+    assert!(matches!(
+        build_continuous_rounded_rect_path(RectF::new(0.0, 0.0, 120.0, 80.0), 0.2),
+        ContinuousRectPath::Rect(_)
+    ));
+
+    // 2. Exact circle preservation (w == h == 2r -> zero squircle distortion!)
+    let circle = build_continuous_rounded_rect_path(RectF::new(0.0, 0.0, 68.0, 68.0), 34.0);
+    match circle {
+        ContinuousRectPath::Circle { start, cubics } => {
+            let mut cur = start;
+            for seg in cubics {
+                for step in 0..=16 {
+                    let pt = eval_cubic(cur, seg, step as f32 / 16.0);
+                    let dist = (pt.0 - 34.0).hypot(pt.1 - 34.0);
+                    assert!(
+                        (dist - 34.0).abs() < 0.02,
+                        "exact circle must stay circular (dist={dist:.4} at {pt:?})"
+                    );
+                }
+                cur = seg.end;
+            }
+            assert!((cur.0 - start.0).abs() < 1e-4 && (cur.1 - start.1).abs() < 1e-4);
+        }
+        other => panic!("expected ContinuousRectPath::Circle, got {other:?}"),
+    }
+
+    // 3. Standard 180x180 r=18 card: 4-way symmetry, exact bounds, shoulder > r, G2 curvature, diagonal fullness
+    let (w, h, r) = (180.0_f32, 180.0_f32, 18.0_f32);
+    let path = build_continuous_rounded_rect_path(RectF::new(0.0, 0.0, w, h), r);
+    let ContinuousRectPath::Path {
+        start,
+        commands,
+        shoulder_p,
+        effective_smoothing,
+        arc_radius,
+    } = path
+    else {
+        panic!("expected ContinuousRectPath::Path for 180x180 r=18");
+    };
+
+    assert!(
+        (shoulder_p - APPLE_CONTINUOUS_SHOULDER_MULT * r).abs() < 1e-3 && shoulder_p > r * 1.5,
+        "shoulder must extend smoothly beyond r (p={shoulder_p:.3}, r={r})"
+    );
+    assert!((effective_smoothing - APPLE_CONTINUOUS_SMOOTHING).abs() < 1e-5);
+
+    let mut samples = Vec::new();
+    let mut cur = start;
+    let mut first_corner_cubics: Vec<((f32, f32), CubicSeg2D)> = Vec::new();
+    for cmd in &commands {
+        match *cmd {
+            PathCmd2D::Line(end) => {
+                for i in 0..=4 {
+                    let t = i as f32 / 4.0;
+                    samples.push((cur.0 + (end.0 - cur.0) * t, cur.1 + (end.1 - cur.1) * t));
+                }
+                cur = end;
+            }
+            PathCmd2D::Cubic(seg) => {
+                if first_corner_cubics.len() < 3 {
+                    first_corner_cubics.push((cur, seg));
+                }
+                for i in 0..=20 {
+                    samples.push(eval_cubic(cur, seg, i as f32 / 20.0));
+                }
+                cur = seg.end;
+            }
+        }
+    }
+    assert!(
+        (cur.0 - start.0).abs() < 1e-3 && (cur.1 - start.1).abs() < 1e-3,
+        "continuous path must close cleanly back at start"
+    );
+
+    // Exact [0..w] x [0..h] bounding box
+    let min_x = samples.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let max_x = samples.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = samples.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_y = samples.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    assert!(min_x >= -1e-4 && min_x <= 1e-4, "min_x={min_x}");
+    assert!((max_x - w).abs() <= 1e-3, "max_x={max_x}");
+    assert!(min_y >= -1e-4 && min_y <= 1e-4, "min_y={min_y}");
+    assert!((max_y - h).abs() <= 1e-3, "max_y={max_y}");
+
+    // Exact 4-way reflection symmetry: every sampled point matches its 3 mirrors
+    for &(px, py) in &samples {
+        for &(mx, my) in &[(w - px, py), (px, h - py), (w - px, h - py)] {
+            let best_dist = samples
+                .iter()
+                .map(|&(qx, qy)| (qx - mx).hypot(qy - my))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                best_dist < 0.15,
+                "4-way symmetry mismatch for ({px:.2},{py:.2}) -> mirror ({mx:.2},{my:.2}), min_dist={best_dist:.4}"
+            );
+        }
+    }
+
+    // Exact G2 curvature continuity on first corner (TR):
+    // Cubic 0 (incoming shoulder): kappa(0) == 0, kappa(1) == 1/arc_radius
+    let (sh_p0, sh_seg) = first_corner_cubics[0];
+    let (arc_p0, arc_seg) = first_corner_cubics[1];
+    let k_start = eval_cubic_curvature(sh_p0, sh_seg, 0.0);
+    let k_join_sh = eval_cubic_curvature(sh_p0, sh_seg, 1.0);
+    let k_join_arc = eval_cubic_curvature(arc_p0, arc_seg, 0.0);
+    assert!(k_start < 1e-5, "shoulder must start with zero curvature κ(0)={k_start}");
+    assert!(
+        (k_join_sh - 1.0 / arc_radius).abs() < 1e-3 && (k_join_arc - 1.0 / arc_radius).abs() < 1e-3,
+        "shoulder/arc junction must be G2-continuous: k_sh={k_join_sh:.5}, k_arc={k_join_arc:.5}, target={:.5}",
+        1.0 / arc_radius
+    );
+
+    // Smooth shoulder departure beyond r: at top-right shoulder u = r (x = w - r), y must already curve inward (> 0.05)
+    let mut y_near_r = None;
+    for i in 0..=200 {
+        let pt = eval_cubic(sh_p0, sh_seg, i as f32 / 200.0);
+        if (pt.0 - (w - r)).abs() < 0.25 {
+            y_near_r = Some(pt.1);
+            break;
+        }
+    }
+    assert!(
+        y_near_r.unwrap_or(0.0) > 0.05,
+        "continuous shoulder must already curve smoothly inward at u=r (got y={y_near_r:?})"
+    );
+
+    // Characteristic squircle diagonal fullness distinct from circular arc
+    let arc_mid = eval_cubic(arc_p0, arc_seg, 0.5);
+    let diag_inset = (w - arc_mid.0).hypot(arc_mid.1);
+    let expected_diag = continuous_corner_diagonal_inset(w, h, r);
+    let circular_diag = r * (std::f32::consts::SQRT_2 - 1.0);
+    assert!(
+        (diag_inset - expected_diag).abs() < 0.01,
+        "Bezier diagonal inset ({diag_inset:.4}) must match analytical formula ({expected_diag:.4})"
+    );
+    assert!(
+        circular_diag - diag_inset > 0.35,
+        "squircle corner must be measurably fuller along 45° diagonal than circular arc (circ={circular_diag:.3}, squircle={diag_inset:.3})"
+    );
+
+    // 4. Full capsule/pill (400x60, r=30) smoothly tapers to exact circular endcaps (zero pinch)
+    let pill = build_continuous_rounded_rect_path(RectF::new(0.0, 0.0, 400.0, 60.0), 30.0);
+    match pill {
+        ContinuousRectPath::Path {
+            effective_smoothing,
+            shoulder_p,
+            start,
+            commands,
+            ..
+        } => {
+            assert!(effective_smoothing <= 1e-4, "full pill must taper smoothing to 0");
+            assert!((shoulder_p - 30.0).abs() < 1e-4);
+            // Verify right semicircle center (370, 30) distance == 30.0 everywhere on right endcap
+            let mut cur = start;
+            for cmd in commands {
+                match cmd {
+                    PathCmd2D::Line(e) => cur = e,
+                    PathCmd2D::Cubic(seg) => {
+                        for i in 0..=12 {
+                            let pt = eval_cubic(cur, seg, i as f32 / 12.0);
+                            if pt.0 >= 370.0 {
+                                let d = (pt.0 - 370.0).hypot(pt.1 - 30.0);
+                                assert!(
+                                    (d - 30.0).abs() < 0.02,
+                                    "capsule endcap must stay circular (d={d:.4} at {pt:?})"
+                                );
+                            }
+                        }
+                        cur = seg.end;
+                    }
+                }
+            }
+        }
+        other => panic!("expected ContinuousRectPath::Path for capsule, got {other:?}"),
+    }
+}
+
+#[test]
+fn continuous_squircle_lru_cache_reuse_and_non_identity_transform_accuracy() {
+    unsafe extern "system" fn sq_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cls = w!("AMLightSquircleLruTransformTestHost");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(sq_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            PCWSTR(w!("AM Light Squircle LRU Test").as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            240,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+
+    // 1. Verify LRU cache hit reuse (0 repeat builds across positions, strokes, gradients, clips)
+    renderer.reset_squircle_geom_build_count();
+    renderer.begin_draw(Color::rgb(0, 0, 0));
+    for &(x, y) in &[(10.0, 10.0), (140.0, 10.0), (10.0, 110.0), (140.0, 110.0)] {
+        let r = RectF::new(x, y, 120.0, 80.0);
+        renderer.fill_rounded_rect(r, 16.0, Color::rgb(40, 80, 160));
+        renderer.stroke_rounded_rect(r, 16.0, Color::rgba(255, 255, 255, 0.4), 1.0);
+        renderer.fill_linear_gradient_rect(
+            r,
+            16.0,
+            x,
+            y,
+            x,
+            y + 80.0,
+            Color::rgba(255, 255, 255, 0.2),
+            Color::rgba(0, 0, 0, 0.2),
+        );
+        if renderer.push_rounded_clip(r, 16.0) {
+            renderer.fill_rect(r, Color::rgba(255, 255, 255, 0.05));
+            renderer.pop_layer();
+        }
+    }
+    unsafe {
+        assert!(renderer.dc.EndDraw(None, None).is_ok());
+    }
+    assert_eq!(
+        renderer.squircle_geom_build_count(),
+        1,
+        "16 operations on identical (120x80, r=16) across 4 positions must build unit geometry exactly ONCE"
+    );
+    assert_eq!(renderer.squircle_geom_cache_len(), 1);
+
+    // Steady-state second frame: 0 new geometry builds!
+    renderer.reset_squircle_geom_build_count();
+    renderer.begin_draw(Color::rgb(0, 0, 0));
+    renderer.fill_rounded_rect(RectF::new(24.0, 24.0, 120.0, 80.0), 16.0, Color::rgb(90, 140, 220));
+    renderer.stroke_rounded_rect(RectF::new(24.0, 24.0, 120.0, 80.0), 16.0, Color::rgb(255, 255, 255), 1.5);
+    unsafe {
+        assert!(renderer.dc.EndDraw(None, None).is_ok());
+    }
+    assert_eq!(
+        renderer.squircle_geom_build_count(),
+        0,
+        "steady-state repeated size must incur 0 geometry builds"
+    );
+
+    // 2. Verify non-identity parent DC transform composition (scale + translate) and restoration
+    renderer.begin_draw(Color::rgb(0, 0, 0));
+    let parent_xf = Matrix3x2 {
+        M11: 2.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.5,
+        M31: 40.0,
+        M32: 20.0,
+    };
+    unsafe {
+        renderer.dc.SetTransform(&parent_xf);
+    }
+    // Rect (10, 10, 40, 40) under scale(2.0, 1.5) + translate(40, 20) -> screen [60..140] x [35..95]
+    let local_rect = RectF::new(10.0, 10.0, 40.0, 40.0);
+    renderer.fill_rounded_rect(local_rect, 10.0, Color::rgb(240, 60, 100));
+    renderer.stroke_rounded_rect(local_rect, 10.0, Color::rgb(255, 220, 230), 1.0);
+    let mut after_xf = Matrix3x2::identity();
+    unsafe {
+        renderer.dc.GetTransform(&mut after_xf);
+        renderer.dc.SetTransform(&Matrix3x2::identity());
+        assert!(renderer.dc.EndDraw(None, None).is_ok());
+    }
+    assert_eq!(
+        (
+            after_xf.M11,
+            after_xf.M12,
+            after_xf.M21,
+            after_xf.M22,
+            after_xf.M31,
+            after_xf.M32
+        ),
+        (
+            parent_xf.M11,
+            parent_xf.M12,
+            parent_xf.M21,
+            parent_xf.M22,
+            parent_xf.M31,
+            parent_xf.M32
+        ),
+        "fill_rounded_rect and stroke_rounded_rect must restore the exact active DC transform"
+    );
+
+    let (bw, _bh, px) = renderer.readback_backbuffer_bgra().expect("readback");
+    let red_at = |x: u32, y: u32| -> u8 { px[((y * bw + x) * 4 + 2) as usize] };
+    // Inside transformed bounds [60..140] x [35..95]: center (100, 65) must be bright coral-red
+    assert!(red_at(100, 65) > 200, "transformed interior must be filled (R={})", red_at(100, 65));
+    // Just outside transformed bounds: must remain black
+    assert!(red_at(55, 65) < 10, "left of transformed rect must stay black");
+    assert!(red_at(145, 65) < 10, "right of transformed rect must stay black");
+    assert!(red_at(100, 30) < 10, "above transformed rect must stay black");
+    assert!(red_at(100, 100) < 10, "below transformed rect must stay black");
+    // Top-left sharp corner pixel (61, 36) of transformed squircle must be clipped/transparent
+    assert!(red_at(61, 36) < 20, "top-left corner must be curved, not sharp (R={})", red_at(61, 36));
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn continuous_squircle_source_hygiene_zero_circular_d2d_calls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("d2d_renderer");
+    let forbidden = [
+        "FillRoundedRectangle",
+        "DrawRoundedRectangle",
+        "CreateRoundedRectangleGeometry",
+        "D2D1_ROUNDED_RECT",
+    ];
+    for entry in std::fs::read_dir(&dir).expect("read src/d2d_renderer") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        if path.file_name().and_then(|s| s.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read source");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for pat in forbidden {
+                assert!(
+                    !trimmed.contains(pat),
+                    "Forbidden circular Direct2D rounded-rect API `{pat}` found in {}:{}: {}",
+                    path.display(),
+                    idx + 1,
+                    trimmed
+                );
+            }
+        }
+    }
+}

@@ -1079,6 +1079,10 @@ impl D2DRenderer {
                 glass_shadow_cache: std::cell::RefCell::new(IndexLru::with_capacity(
                     GLASS_SHADOW_CACHE_CAP,
                 )),
+                squircle_geom_cache: std::cell::RefCell::new(IndexLru::with_capacity(
+                    squircle::SQUIRCLE_GEOM_CACHE_CAP,
+                )),
+                squircle_geom_builds: Cell::new(0),
                 icon_geom_cache: std::cell::RefCell::new(HashMap::with_capacity(24)),
                 corner_cutout_key: (0, 0, 0),
                 corner_cutout_geom: None,
@@ -2452,19 +2456,13 @@ impl D2DRenderer {
                             right: lw + 4.0,
                             bottom: lh + 4.0,
                         };
-                        let inner_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: 0.0,
-                                top: 0.0,
-                                right: lw,
-                                bottom: lh,
-                            },
-                            radiusX: rad,
-                            radiusY: rad,
-                        };
-                        if let (Ok(g_out), Ok(g_in), Ok(path)) = (
+                        if let (Ok(g_out), Some(g_in), Ok(path)) = (
                             self.d2d_factory.CreateRectangleGeometry(&outer_rc),
-                            self.d2d_factory.CreateRoundedRectangleGeometry(&inner_rr),
+                            squircle::build_continuous_rounded_rect_geometry_at(
+                                &self.d2d_factory,
+                                RectF::new(0.0, 0.0, lw, lh),
+                                rad,
+                            ),
                             self.d2d_factory.CreatePathGeometry(),
                         ) {
                             if let Ok(sink) = path.Open() {
@@ -2474,7 +2472,7 @@ impl D2DRenderer {
                                         &g_in_base,
                                         D2D1_COMBINE_MODE_EXCLUDE,
                                         None,
-                                        0.20,
+                                        0.15,
                                         &sink,
                                     )
                                     .is_ok()
@@ -2498,23 +2496,12 @@ impl D2DRenderer {
                     }
                 }
 
-                // 2. Crisp diagonal specular window frame border (`0px` sharp OR `rad` rounded — zero COM alloc!)
+                // 2. Crisp diagonal specular window frame border (`0px` sharp OR `rad` continuous squircle!)
                 let frame_r = RectF::new(0.55, 0.55, (lw - 1.1).max(1.0), (lh - 1.1).max(1.0));
                 let rim_rad = (rad - 0.5).max(0.0);
                 if let Some(ref grad) = self.window_rim_brush {
                     grad.SetEndPoint(pt2(lw, lh));
-                    if rim_rad > 0.15 {
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: to_d2d_rect(frame_r),
-                            radiusX: rim_rad,
-                            radiusY: rim_rad,
-                        };
-                        self.dc
-                            .DrawRoundedRectangle(&rr, grad, 1.1, &self.round_stroke);
-                    } else {
-                        self.dc
-                            .DrawRectangle(&to_d2d_rect(frame_r), grad, 1.1, &self.round_stroke);
-                    }
+                    self.stroke_continuous_rounded_rect_with_brush(frame_r, rim_rad, grad, 1.1);
                 }
             }
 
@@ -3127,31 +3114,79 @@ impl D2DRenderer {
     }
 
     pub fn fill_rounded_rect(&self, r: RectF, radius: f32, color: Color) {
-        if r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
+        if !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
             return;
         }
-        let rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(r),
-            radiusX: radius,
-            radiusY: radius,
-        };
+        let rad = squircle::clamp_continuous_radius(r.w, r.h, radius);
         unsafe {
-            self.dc.FillRoundedRectangle(&rr, self.brush(color));
+            if rad <= 0.25 {
+                self.dc.FillRectangle(&to_d2d_rect(r), self.brush(color));
+                return;
+            }
+            if squircle::is_exact_circle_rect(r.w, r.h, rad) {
+                let el = D2D1_ELLIPSE {
+                    point: pt2(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                    radiusX: r.w * 0.5,
+                    radiusY: r.h * 0.5,
+                };
+                self.dc.FillEllipse(&el, self.brush(color));
+                return;
+            }
+            let Some((unit_geom, qw, qh)) =
+                self.get_or_create_unit_squircle_geometry(r.w, r.h, rad)
+            else {
+                return;
+            };
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let local_xf = squircle::unit_squircle_to_rect_matrix(r, qw, qh);
+            let composed = mat3x2_mul(&local_xf, &saved_xf);
+            self.dc.SetTransform(&composed);
+            self.dc.FillGeometry(&unit_geom, self.brush(color), None);
+            self.dc.SetTransform(&saved_xf);
         }
     }
 
     pub fn stroke_rounded_rect(&self, r: RectF, radius: f32, color: Color, width: f32) {
-        if r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
+        if !r.w.is_finite()
+            || !r.h.is_finite()
+            || r.w <= 0.0
+            || r.h <= 0.0
+            || color.a <= 0.001
+            || width <= 0.0
+        {
             return;
         }
-        let rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(r),
-            radiusX: radius,
-            radiusY: radius,
-        };
+        let rad = squircle::clamp_continuous_radius(r.w, r.h, radius);
         unsafe {
+            if rad <= 0.25 {
+                self.dc
+                    .DrawRectangle(&to_d2d_rect(r), self.brush(color), width, &self.round_stroke);
+                return;
+            }
+            if squircle::is_exact_circle_rect(r.w, r.h, rad) {
+                let el = D2D1_ELLIPSE {
+                    point: pt2(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                    radiusX: r.w * 0.5,
+                    radiusY: r.h * 0.5,
+                };
+                self.dc
+                    .DrawEllipse(&el, self.brush(color), width, &self.round_stroke);
+                return;
+            }
+            let Some((unit_geom, qw, qh)) =
+                self.get_or_create_unit_squircle_geometry(r.w, r.h, rad)
+            else {
+                return;
+            };
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let local_xf = squircle::unit_squircle_to_rect_matrix(r, qw, qh);
+            let composed = mat3x2_mul(&local_xf, &saved_xf);
+            self.dc.SetTransform(&composed);
             self.dc
-                .DrawRoundedRectangle(&rr, self.brush(color), width, &self.round_stroke);
+                .DrawGeometry(&unit_geom, self.brush(color), width, &self.round_stroke);
+            self.dc.SetTransform(&saved_xf);
         }
     }
 
@@ -3392,16 +3427,7 @@ impl D2DRenderer {
             return;
         };
         unsafe {
-            if radius > 0.1 {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: to_d2d_rect(r),
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.dc.FillRoundedRectangle(&rr, &grad);
-            } else {
-                self.dc.FillRectangle(&to_d2d_rect(r), &grad);
-            }
+            self.fill_continuous_rounded_rect_with_brush(r, radius, &grad);
         }
     }
 
@@ -3874,19 +3900,13 @@ impl D2DRenderer {
             let cx = r.center_x();
             let top_pt = pt2(cx, r.y);
             let bot_pt = pt2(cx, r.bottom());
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(r),
-                radiusX: rad,
-                radiusY: rad,
-            };
             let stroke_w = 1.02 + ht * 0.14;
             if let Some(ref base_rim) = self.glass_vrim_brush {
                 base_rim.SetStartPoint(top_pt);
                 base_rim.SetEndPoint(bot_pt);
                 base_rim.SetOpacity(((1.0 - ht) * op).clamp(0.0, 1.0));
                 if (1.0 - ht) * op > 0.01 {
-                    self.dc
-                        .DrawRoundedRectangle(&rr, base_rim, stroke_w, &self.round_stroke);
+                    self.stroke_continuous_rounded_rect_with_brush(r, rad, base_rim, stroke_w);
                 }
             }
             if ht > 0.01 {
@@ -3894,8 +3914,7 @@ impl D2DRenderer {
                     hov_rim.SetStartPoint(top_pt);
                     hov_rim.SetEndPoint(bot_pt);
                     hov_rim.SetOpacity((ht * op).clamp(0.0, 1.0));
-                    self.dc
-                        .DrawRoundedRectangle(&rr, hov_rim, stroke_w, &self.round_stroke);
+                    self.stroke_continuous_rounded_rect_with_brush(r, rad, hov_rim, stroke_w);
                 }
             }
             // Razor-thin inner top gleam + subtle bottom internal reflection (zero heavy white bar!)
@@ -3906,13 +3925,7 @@ impl D2DRenderer {
                     gleam.SetEndPoint(pt2(ir.center_x(), ir.bottom()));
                     gleam.SetOpacity(((0.85 + ht * 0.25) * op).clamp(0.0, 1.0));
                     let irad = (rad - 1.0).max(0.0);
-                    let irr = D2D1_ROUNDED_RECT {
-                        rect: to_d2d_rect(ir),
-                        radiusX: irad,
-                        radiusY: irad,
-                    };
-                    self.dc
-                        .DrawRoundedRectangle(&irr, gleam, 0.80, &self.round_stroke);
+                    self.stroke_continuous_rounded_rect_with_brush(ir, irad, gleam, 0.80);
                 }
             }
         }
@@ -3946,31 +3959,22 @@ impl D2DRenderer {
                 let qh = (h_q as f32) * 0.5;
                 let qrad = ((rad_q as f32) * 0.25).min(qw * 0.5).min(qh * 0.5).max(0.0);
                 let qdy = (dy_q as f32) * 0.25;
-                let inner_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: qw,
-                        bottom: qh,
-                    },
-                    radiusX: qrad,
-                    radiusY: qrad,
-                };
-                let Ok(inner_geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&inner_rr) else {
+                let Some(inner_geom) = squircle::build_continuous_rounded_rect_geometry_at(
+                    &self.d2d_factory,
+                    RectF::new(0.0, 0.0, qw, qh),
+                    qrad,
+                ) else {
                     return;
                 };
                 self.bump_stat(|st| st.glass_shadow_geom_allocs += 1);
                 let inner_base: ID2D1Geometry = inner_geom.cast().unwrap();
 
                 let build_ring = |sh_rect: RectF, sh_rad: f32| -> Option<ID2D1PathGeometry> {
-                    let sr = D2D1_ROUNDED_RECT {
-                        rect: to_d2d_rect(sh_rect),
-                        radiusX: sh_rad.min(sh_rect.w * 0.5).min(sh_rect.h * 0.5).max(0.0),
-                        radiusY: sh_rad.min(sh_rect.w * 0.5).min(sh_rect.h * 0.5).max(0.0),
-                    };
-                    let Ok(sh_geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&sr) else {
-                        return None;
-                    };
+                    let sh_geom = squircle::build_continuous_rounded_rect_geometry_at(
+                        &self.d2d_factory,
+                        sh_rect,
+                        sh_rad,
+                    )?;
                     self.bump_stat(|st| st.glass_shadow_geom_allocs += 1);
                     let Ok(path) = self.d2d_factory.CreatePathGeometry() else {
                         return None;
@@ -3982,7 +3986,7 @@ impl D2DRenderer {
                                 &inner_base,
                                 D2D1_COMBINE_MODE_EXCLUDE,
                                 None,
-                                0.30,
+                                0.25,
                                 &sink,
                             )
                             .is_ok();

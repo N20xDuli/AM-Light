@@ -1584,10 +1584,10 @@ impl D2DRenderer {
         }
     }
 
-    /// Pushes an anti-aliased Direct2D rounded-rectangle geometric mask + opacity layer
-    /// (`ID2D1RoundedRectangleGeometry`) so morphing popover / expanding sheet content clips
-    /// cleanly to curved corners with zero text/thumbnail spill. Pair with `pop_layer()` ONLY
-    /// when this returns `true`.
+    /// Pushes an anti-aliased Direct2D continuous-curvature squircle geometric mask + opacity layer
+    /// (`ID2D1PathGeometry`) so morphing popover / expanding sheet content clips cleanly to Apple
+    /// continuous corners with zero text/thumbnail spill. Pair with `pop_layer()` ONLY when this
+    /// returns `true`.
     pub fn push_rounded_opacity_layer(&self, rect: RectF, radius: f32, opacity: f32) -> bool {
         let a = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
@@ -1597,29 +1597,23 @@ impl D2DRenderer {
         if !rect.w.is_finite() || !rect.h.is_finite() || rect.w <= 1.0 || rect.h <= 1.0 {
             return false;
         }
-        let rad = if radius.is_finite() {
-            radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0)
-        } else {
-            0.0
-        };
+        let rad = squircle::clamp_continuous_radius(rect.w, rect.h, radius);
         if rad <= 0.25 {
             return self.push_opacity_layer(rect, a);
         }
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rect),
-                radiusX: rad,
-                radiusY: rad,
-            };
-            let Ok(geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr) else {
+            let Some((unit_geom, qw, qh)) =
+                self.get_or_create_unit_squircle_geometry(rect.w, rect.h, rad)
+            else {
                 return self.push_opacity_layer(rect, a);
             };
-            let mask_geom: ID2D1Geometry = geom.into();
+            let mask_geom: ID2D1Geometry = unit_geom.into();
+            let mask_xf = squircle::unit_squircle_to_rect_matrix(rect, qw, qh);
             let lp = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: to_d2d_rect(rect),
                 geometricMask: std::mem::ManuallyDrop::new(Some(mask_geom)),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
+                maskTransform: mask_xf,
                 opacity: a,
                 opacityBrush: std::mem::ManuallyDrop::new(None),
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
@@ -1806,6 +1800,7 @@ impl D2DRenderer {
             self.linear_grad_cache.borrow_mut().clear();
             self.radial_glow_cache.borrow_mut().clear();
             self.glass_shadow_cache.borrow_mut().clear();
+            self.squircle_geom_cache.borrow_mut().clear();
         }
         self.gpu_staging_dirty = true;
         self.trim_gpu_staging_if_dirty();
@@ -1862,6 +1857,7 @@ impl D2DRenderer {
         self.linear_grad_cache.borrow_mut().trim_to(16);
         self.radial_glow_cache.borrow_mut().trim_to(16);
         self.glass_shadow_cache.borrow_mut().trim_to(16);
+        self.squircle_geom_cache.borrow_mut().trim_to(64);
     }
 
     /// Heavy GPU/DXGI memory trim (reserved ONLY for window minimize, route switch, or sustained
@@ -3097,25 +3093,28 @@ impl D2DRenderer {
                 corner_radius_dip.clamp(0.0, 36.0).max(10.0 * (1.0 - a))
             };
             let sheet_rad_px = sheet_rad_dip * self.dpi_scale;
-            let mask_geom: Option<ID2D1Geometry> = if sheet_rad_px > 0.5 {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: full_px,
-                    radiusX: sheet_rad_px,
-                    radiusY: sheet_rad_px,
-                };
-                self.d2d_factory
-                    .CreateRoundedRectangleGeometry(&rr)
-                    .ok()
-                    .and_then(|g| g.cast().ok())
+            let (mask_geom, mask_xf): (Option<ID2D1Geometry>, Matrix3x2) = if sheet_rad_px > 0.5 {
+                if let Some((unit_geom, qw, qh)) =
+                    self.get_or_create_unit_squircle_geometry(w_px, h_px, sheet_rad_px)
+                {
+                    let local_xf = squircle::unit_squircle_to_rect_matrix(
+                        RectF::new(0.0, 0.0, w_px, h_px),
+                        qw,
+                        qh,
+                    );
+                    (Some(unit_geom.into()), mat3x2_mul(&local_xf, &sheet_xf))
+                } else {
+                    (None, sheet_xf)
+                }
             } else {
-                None
+                (None, sheet_xf)
             };
 
             let params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: full_px,
                 geometricMask: std::mem::ManuallyDrop::new(mask_geom),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: sheet_xf,
+                maskTransform: mask_xf,
                 opacity: a,
                 opacityBrush: std::mem::ManuallyDrop::new(None),
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
