@@ -45,12 +45,9 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
         *session = Some(AgentSession::connect()?);
     }
 
-    // Slice window of up to 120 tracks around start_index for fast IPC
+    // Slice bounded window around start_index for fast IPC while retaining full prefix when len <= 120
     let safe_idx = start_index.min(tracks.len() - 1);
-    let win_start = safe_idx.saturating_sub(25);
-    let win_end = (win_start + 120).min(tracks.len());
-    let rel_selected = safe_idx - win_start;
-    let windowed = &tracks[win_start..win_end];
+    let (windowed, rel_selected) = slice_playback_window(&tracks, safe_idx);
 
     if let Ok(mut snap) = SHARED.write() {
         snap.queue_tracks = tracks.clone();
@@ -75,7 +72,7 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
         "library"
     };
     let mut sent_params_summary = format!(
-        "mode={chosen_mode}, selectedTrackIndex={rel_selected}, window_len={}, req_id={}, adam_id={}, title='{}'",
+        "mode={chosen_mode}, selectedTrackIndex=0, rel_selected={rel_selected}, window_len={}, req_id={}, adam_id={}, title='{}'",
         windowed.len(),
         chosen.id,
         chosen.effective_adam_id(),
@@ -262,14 +259,7 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
                         PlistValue::String(desired_shuf.to_string()),
                     )])),
                 );
-                let desired_rep = RepeatMode::from_u8(DESIRED_REPEAT_MODE.load(Ordering::Acquire));
-                let _ = sess.exec_playback_cmd(
-                    sess.cmds.set_repeat_mode,
-                    Some(PlistValue::dict([(
-                        "repeat",
-                        PlistValue::String(desired_rep.amp_str().to_string()),
-                    )])),
-                );
+                sess.apply_desired_repeat_mode_if_needed();
                 // Sync initial `pqiID` & `descriptor` right away so `GetLyrics`
                 // and gapless queue tracking have the exact item descriptor immediately!
                 let _ = sess.sync_queue_state();
@@ -581,6 +571,122 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_queue_next(
     Ok(state)
 }
 
+unsafe fn seed_live_queue_for_repeat_one_if_empty(
+    sess: &mut AgentSession,
+    last_queue_backup: &mut Vec<AgentTrackInput>,
+    shared_queue_backup: &mut Vec<AgentTrackInput>,
+) {
+    if !sess.last_queue.is_empty() || !shared_queue_backup.is_empty() {
+        return;
+    }
+    if let Ok(Some(live)) = sess.sync_queue_state_inner(true) {
+        let snap_cur = SHARED
+            .read()
+            .ok()
+            .and_then(|s| snapshot_current_track_fallback(&s));
+        let mut seeded = Vec::with_capacity(live.up_next.len() + 1);
+        if let Some(c) = snap_cur.or(live.current) {
+            seeded.push(c);
+        }
+        seeded.extend(live.up_next);
+        if !seeded.is_empty() {
+            sess.last_queue = seeded.clone();
+            sess.last_queue_pos = 0;
+            *last_queue_backup = seeded.clone();
+            *shared_queue_backup = seeded.clone();
+            if let Ok(mut snap) = SHARED.write() {
+                if snap.queue_tracks.is_empty() {
+                    snap.queue_tracks = seeded;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn execute_explicit_skip_start(
+    sess: &mut AgentSession,
+    window: &[AgentTrackInput],
+    rel_selected: usize,
+    cmd_ep: u64,
+    onset_ep: u64,
+    sent_cmd_id: u32,
+    sent_params_summary: &str,
+    prev_snap_backup: &mut Option<SharedSnapshot>,
+) -> Result<PlistValue, String> {
+    let target = window[rel_selected].clone();
+    clear_optimistic_pause_atomic();
+    if let Ok(mut snap) = SHARED.write() {
+        *prev_snap_backup = Some(snap.clone());
+        snap.transition_from_pqi = snap.transition_from_pqi.or(snap.pqi_id);
+        snap.cmd_in_flight = true;
+        snap.pending_play_tracks = true;
+        snap.cmd_epoch = cmd_ep;
+        snap.resolved_epoch = 0;
+        snap.settled_play_epoch = 0;
+        snap.desired_playing = true;
+        snap.audio_onset_watch_epoch = onset_ep;
+        snap.play_btn_shows_pause = false;
+        snap.seeking_in_flight = 0;
+        snap.optimistic_seek_target = None;
+        snap.optimistic_pause_until = None;
+        snap.post_resume_resync_until = None;
+        snap.active = true;
+        snap.status = "Paused".to_string();
+        snap.requested_track_id = Some(target.id.clone());
+        snap.requested_library_item_id = None;
+        snap.adam_id = Some(target.effective_adam_id());
+        snap.current_descriptor = None;
+        snap.title = target.name.clone();
+        snap.artist = target.artist_name.clone();
+        snap.album = target.album_name.clone();
+        snap.duration_sec = target.duration_sec;
+        snap.artwork_url = target.artwork_url.clone();
+        snap.audio_quality = format_audio_traits_badge(&target.audio_traits);
+        snap.live_agent_sample_rate = None;
+        snap.live_agent_bit_depth = None;
+        snap.live_agent_format = None;
+        snap.anchor_pos_sec = 0.0;
+        snap.anchor_instant = None;
+        snap.track_started_at = Some(Instant::now());
+        snap.awaiting_audio_onset = true;
+        snap.onset_playing_confirmed_at = None;
+        snap.scrubber_indeterminate = true;
+        snap.can_be_positioned = false;
+        snap.pending_reload_seek = None;
+        snap.pending_expectation = Some(PendingPlaybackExpectation::PlayTrack {
+            cmd_epoch: cmd_ep,
+            command_id: sent_cmd_id,
+            expected_adam_id: target.effective_adam_id(),
+            expected_requested_id: target.id.clone(),
+            expected_library_item_id: None,
+            expected_title: target.name.clone(),
+            expected_artist: target.artist_name.clone(),
+            sent_params_summary: sent_params_summary.to_string(),
+            sent_at: Instant::now(),
+        });
+        snap.recompute_current_stream_specs();
+    }
+    AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+    sess.start_or_queue_tracks_window(window, rel_selected, "play", cmd_ep, |lib_id| {
+        if let Ok(mut snap) = SHARED.write() {
+            snap.requested_library_item_id = Some(lib_id.to_string());
+            if let Some(PendingPlaybackExpectation::PlayTrack {
+                cmd_epoch,
+                expected_library_item_id,
+                ..
+            }) = snap.pending_expectation.as_mut()
+            {
+                if *cmd_epoch == cmd_ep {
+                    *expected_library_item_id = Some(lib_id.to_string());
+                }
+            }
+        }
+    })
+    .map(|started| started.response)
+    .map_err(LibraryResolveError::into_message)
+}
+
 pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sender<WorkerCmd>), String> {
     let mut guard = WORKER_TX.lock().unwrap_or_else(|poisoned| {
         report_worker_tx_poison_once("get_worker_sender");
@@ -734,10 +840,12 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             prev_active,
                             prev_status,
                             prev_aid,
+                            prev_cloud_id,
                             prev_req_id,
                             prev_lib_id,
                             prev_pqi,
                             prev_title,
+                            prev_artist,
                             prev_pos,
                             mut last_queue_backup,
                             mut shared_queue_backup,
@@ -746,14 +854,19 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 .read()
                                 .ok()
                                 .map(|s| {
+                                    let desc_ids = extract_track_identities_from_desc(
+                                        s.current_descriptor.as_ref(),
+                                    );
                                     (
                                         s.active,
                                         s.status.clone(),
                                         s.adam_id.clone(),
+                                        desc_ids.cloud_universal_id,
                                         s.requested_track_id.clone(),
                                         s.requested_library_item_id.clone(),
                                         s.pqi_id,
                                         s.title.clone(),
+                                        s.artist.clone(),
                                         s.current_position_sec(),
                                         s.queue_tracks.clone(),
                                     )
@@ -766,6 +879,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         None,
                                         None,
                                         None,
+                                        None,
+                                        String::new(),
                                         String::new(),
                                         0.0,
                                         Vec::new(),
@@ -784,8 +899,10 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 snap_ctx.5,
                                 snap_ctx.6,
                                 snap_ctx.7,
-                                q,
                                 snap_ctx.8,
+                                snap_ctx.9,
+                                q,
+                                snap_ctx.10,
                             )
                         };
 
@@ -840,6 +957,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
 
                         let was_paused_before_skip = prev_status != "Playing";
                         let mut used_start_or_queue_play = false;
+                        let mut adopted_shared_queue_on_success: Option<Vec<AgentTrackInput>> = None;
                         let mut sent_cmd_name: &'static str = "Control";
                         let mut sent_cmd_id: u32 = 0;
                         let mut sent_params_summary = format!("action={effective_action}");
@@ -926,6 +1044,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
                                         last_queue_backup = sess.last_queue.clone();
                                     }
+                                    sess.applied_repeat_mode = None;
                                     sent_cmd_name = "Stop";
                                     sent_cmd_id = sess.cmds.stop;
                                     sess.exec_playback_cmd(sent_cmd_id, None)
@@ -938,385 +1057,325 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             shared_queue_backup = snap.queue_tracks.clone();
                                         }
                                     }
+                                    let repeat_mode = get_desired_repeat_mode();
+                                    if repeat_mode == RepeatMode::One && prev_pos <= 3.0 {
+                                        seed_live_queue_for_repeat_one_if_empty(
+                                            sess,
+                                            &mut last_queue_backup,
+                                            &mut shared_queue_backup,
+                                        );
+                                    }
                                     let cmd_ep =
                                         PLAY_CMD_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
                                     let onset_ep =
                                         crate::audio_viz::reset_amp_agent_audio_onset();
-                                    if let Some(live_pos) = find_track_pos_in_queue(
+                                    if let Some(live_pos) = resolve_current_pos_in_queue(
                                         &sess.last_queue,
+                                        Some(sess.last_queue_pos),
                                         prev_aid.as_deref(),
-                                        prev_req_id.as_deref(),
+                                        prev_cloud_id.as_deref(),
                                         prev_req_id.as_deref(),
                                         prev_lib_id.as_deref(),
+                                        &prev_title,
+                                        &prev_artist,
                                         &sess.cloud_lib_id_cache,
                                     ) {
                                         sess.last_queue_pos = live_pos;
                                     }
-                                    let needs_seamless_prev_replay = prev_pos <= 3.0
-                                        && (sess.started_via_library_params
-                                            || sess.last_queue_pos
-                                                <= sess.loaded_queue_prefix_offset
-                                            || sess.last_queue_pos
-                                                > sess.loaded_queue_initial_end_offset)
-                                        && sess.last_queue_pos > 0
-                                        && sess.last_queue_pos <= sess.last_queue.len();
-
-                                    if needs_seamless_prev_replay {
-                                        used_start_or_queue_play = true;
-                                        let prev_idx = sess.last_queue_pos - 1;
-                                        let queue_clone = sess.last_queue.clone();
-                                        let target = queue_clone[prev_idx].clone();
-                                        sent_cmd_name = "StartOrQueuePlayback";
-                                        sent_cmd_id = sess.cmds.start_or_queue_playback;
-                                        sent_params_summary = format!(
-                                            "action=prev_seamless_replay, prev_idx={prev_idx}, req_id={}, adam_id={}, title='{}'",
-                                            target.id,
-                                            target.effective_adam_id(),
-                                            target.name
-                                        );
-                                        clear_optimistic_pause_atomic();
-                                        if let Ok(mut snap) = SHARED.write() {
-                                            prev_snap_backup = Some(snap.clone());
-                                            snap.transition_from_pqi = snap.pqi_id;
-                                            snap.cmd_in_flight = true;
-                                            snap.pending_play_tracks = true;
-                                            snap.cmd_epoch = cmd_ep;
-                                            snap.resolved_epoch = 0;
-                                            snap.settled_play_epoch = 0;
-                                            snap.desired_playing = true;
-                                            snap.audio_onset_watch_epoch = onset_ep;
-                                            snap.play_btn_shows_pause = false;
-                                            snap.seeking_in_flight = 0;
-                                            snap.optimistic_seek_target = None;
-                                            snap.optimistic_pause_until = None;
-                                            snap.post_resume_resync_until = None;
-                                            snap.active = true;
-                                            snap.status = "Paused".to_string();
-                                            snap.requested_track_id = Some(target.id.clone());
-                                            snap.requested_library_item_id = None;
-                                            snap.adam_id = Some(target.effective_adam_id());
-                                            snap.current_descriptor = None;
-                                            snap.title = target.name.clone();
-                                            snap.artist = target.artist_name.clone();
-                                            snap.album = target.album_name.clone();
-                                            snap.duration_sec = target.duration_sec;
-                                            snap.artwork_url = target.artwork_url.clone();
-                                            snap.audio_quality =
-                                                format_audio_traits_badge(&target.audio_traits);
-                                            snap.anchor_pos_sec = 0.0;
-                                            snap.anchor_instant = None;
-                                            snap.track_started_at = Some(Instant::now());
-                                            snap.awaiting_audio_onset = true;
-                                            snap.onset_playing_confirmed_at = None;
-                                            snap.scrubber_indeterminate = true;
-                                            snap.can_be_positioned = false;
-                                            snap.pending_expectation = Some(
-                                                PendingPlaybackExpectation::PlayTrack {
-                                                    cmd_epoch: cmd_ep,
-                                                    command_id: sent_cmd_id,
-                                                    expected_adam_id: target.effective_adam_id(),
-                                                    expected_requested_id: target.id.clone(),
-                                                    expected_library_item_id: None,
-                                                    expected_title: target.name.clone(),
-                                                    expected_artist: target.artist_name.clone(),
-                                                    sent_params_summary: sent_params_summary
-                                                        .clone(),
-                                                    sent_at: Instant::now(),
-                                                },
+                                    match resolve_manual_prev_route(
+                                        repeat_mode,
+                                        prev_pos,
+                                        sess.started_via_library_params,
+                                        sess.loaded_queue_prefix_offset,
+                                        sess.loaded_queue_initial_end_offset,
+                                        &sess.last_queue,
+                                        sess.last_queue_pos,
+                                        &shared_queue_backup,
+                                        prev_aid.as_deref(),
+                                        prev_cloud_id.as_deref(),
+                                        prev_req_id.as_deref(),
+                                        prev_lib_id.as_deref(),
+                                        &prev_title,
+                                        &prev_artist,
+                                        &sess.cloud_lib_id_cache,
+                                    ) {
+                                        ManualSkipRoute::ExplicitStart {
+                                            window,
+                                            rel_selected,
+                                            reason,
+                                            ..
+                                        } => {
+                                            used_start_or_queue_play = true;
+                                            let target = &window[rel_selected];
+                                            sent_cmd_name = "StartOrQueuePlayback";
+                                            sent_cmd_id = sess.cmds.start_or_queue_playback;
+                                            sent_params_summary = format!(
+                                                "action={reason}, selectedTrackIndex=0, rel_selected={rel_selected}, req_id={}, adam_id={}, title='{}'",
+                                                target.id,
+                                                target.effective_adam_id(),
+                                                target.name
                                             );
-                                            snap.recompute_current_stream_specs();
+                                            execute_explicit_skip_start(
+                                                sess,
+                                                &window,
+                                                rel_selected,
+                                                cmd_ep,
+                                                onset_ep,
+                                                sent_cmd_id,
+                                                &sent_params_summary,
+                                                &mut prev_snap_backup,
+                                            )
                                         }
-                                        AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-                                        sess.start_or_queue_tracks_window(
-                                            &queue_clone,
-                                            prev_idx,
-                                            "play",
-                                            cmd_ep,
-                                            |lib_id| {
-                                                if let Ok(mut snap) = SHARED.write() {
-                                                    snap.requested_library_item_id =
-                                                        Some(lib_id.to_string());
-                                                    if let Some(
-                                                        PendingPlaybackExpectation::PlayTrack {
-                                                            cmd_epoch,
-                                                            expected_library_item_id,
-                                                            ..
-                                                        },
-                                                    ) = snap.pending_expectation.as_mut()
-                                                    {
-                                                        if *cmd_epoch == cmd_ep {
-                                                            *expected_library_item_id =
-                                                                Some(lib_id.to_string());
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                        )
-                                        .map(|started| started.response)
-                                        .map_err(LibraryResolveError::into_message)
-                                    } else {
-                                        sent_cmd_name = "SkipPrevious";
-                                        sent_cmd_id = sess.cmds.skip_previous;
-                                        let is_prev_restart = prev_pos > 3.0;
-                                        let active_q = if !sess.last_queue.is_empty() {
-                                            &sess.last_queue
-                                        } else {
-                                            &shared_queue_backup
-                                        };
-                                        let adj = find_adjacent_queue_track(
-                                            active_q,
-                                            prev_aid.as_deref(),
-                                            prev_req_id.as_deref(),
-                                            "prev",
-                                        );
-                                        let (has_adj, exp_next_title, exp_next_aid) = match adj {
-                                            Some((t, a)) => (true, t, a),
-                                            None => (false, String::new(), String::new()),
-                                        };
-                                        sent_params_summary = format!(
-                                            "action=prev, from_pos={prev_pos:.1}s, has_adjacent={has_adj}"
-                                        );
-                                        skip_arm_ctx = Some((
-                                            cmd_ep,
-                                            sent_cmd_id,
-                                            "prev".to_string(),
-                                            prev_pqi,
-                                            prev_aid.clone(),
-                                            prev_title.clone(),
-                                            prev_pos,
-                                            has_adj,
-                                            exp_next_title,
-                                            exp_next_aid,
-                                        ));
-                                        clear_optimistic_pause_atomic();
-                                        if let Ok(mut snap) = SHARED.write() {
-                                            // When restarting the current track (`prev_pos > 3.0s`),
-                                            // `pqi_id` stays the SAME — never arm `transition_from_pqi`
-                                            // or callbacks for the restarted track get dropped for 2.2s!
-                                            snap.transition_from_pqi = if is_prev_restart {
-                                                None
+                                        ManualSkipRoute::NativeSkip => {
+                                            sent_cmd_name = "SkipPrevious";
+                                            sent_cmd_id = sess.cmds.skip_previous;
+                                            let is_prev_restart = prev_pos > 3.0;
+                                            let active_q = if !sess.last_queue.is_empty() {
+                                                &sess.last_queue
                                             } else {
-                                                snap.pqi_id
+                                                &shared_queue_backup
                                             };
-                                            snap.cmd_in_flight = true;
-                                            snap.pending_play_tracks = false;
-                                            snap.pending_expectation = None;
-                                            snap.cmd_epoch = cmd_ep;
-                                            snap.resolved_epoch = 0;
-                                            snap.settled_play_epoch = 0;
-                                            snap.desired_playing = true;
-                                            snap.audio_onset_watch_epoch = onset_ep;
-                                            snap.play_btn_shows_pause = false;
-                                            snap.seeking_in_flight = 0;
-                                            snap.optimistic_seek_target = if is_prev_restart {
-                                                Some((
-                                                    0.0,
-                                                    Instant::now()
-                                                        + Duration::from_millis(1200),
-                                                ))
-                                            } else {
-                                                None
+                                            let adj = find_adjacent_queue_track(
+                                                active_q,
+                                                prev_aid.as_deref(),
+                                                prev_req_id.as_deref(),
+                                                "prev",
+                                            );
+                                            let (has_adj, exp_next_title, exp_next_aid) = match adj
+                                            {
+                                                Some((t, a)) => (true, t, a),
+                                                None => (false, String::new(), String::new()),
                                             };
-                                            snap.optimistic_pause_until = None;
-                                            snap.post_resume_resync_until = None;
-                                            snap.anchor_pos_sec = 0.0;
-                                            snap.anchor_instant = None;
-                                            snap.track_started_at = Some(Instant::now());
-                                            snap.awaiting_audio_onset = true;
-                                            snap.onset_playing_confirmed_at = None;
-                                            snap.scrubber_indeterminate = true;
-                                            snap.can_be_positioned = false;
-                                            snap.status = "Paused".to_string();
+                                            sent_params_summary = format!(
+                                                "action=prev, from_pos={prev_pos:.1}s, has_adjacent={has_adj}"
+                                            );
+                                            skip_arm_ctx = Some((
+                                                cmd_ep,
+                                                sent_cmd_id,
+                                                "prev".to_string(),
+                                                prev_pqi,
+                                                prev_aid.clone(),
+                                                prev_title.clone(),
+                                                prev_pos,
+                                                has_adj,
+                                                exp_next_title,
+                                                exp_next_aid,
+                                            ));
+                                            clear_optimistic_pause_atomic();
+                                            if let Ok(mut snap) = SHARED.write() {
+                                                // When restarting the current track (`prev_pos > 3.0s`),
+                                                // `pqi_id` stays the SAME — never arm `transition_from_pqi`
+                                                // or callbacks for the restarted track get dropped for 2.2s!
+                                                snap.transition_from_pqi = if is_prev_restart {
+                                                    None
+                                                } else {
+                                                    snap.pqi_id
+                                                };
+                                                snap.cmd_in_flight = true;
+                                                snap.pending_play_tracks = false;
+                                                snap.pending_expectation = None;
+                                                snap.cmd_epoch = cmd_ep;
+                                                snap.resolved_epoch = 0;
+                                                snap.settled_play_epoch = 0;
+                                                snap.desired_playing = true;
+                                                snap.audio_onset_watch_epoch = onset_ep;
+                                                snap.play_btn_shows_pause = false;
+                                                snap.seeking_in_flight = 0;
+                                                snap.optimistic_seek_target = if is_prev_restart {
+                                                    Some((
+                                                        0.0,
+                                                        Instant::now()
+                                                            + Duration::from_millis(1200),
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
+                                                snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
+                                                snap.anchor_pos_sec = 0.0;
+                                                snap.anchor_instant = None;
+                                                snap.track_started_at = Some(Instant::now());
+                                                snap.awaiting_audio_onset = true;
+                                                snap.onset_playing_confirmed_at = None;
+                                                snap.scrubber_indeterminate = true;
+                                                snap.can_be_positioned = false;
+                                                snap.status = "Paused".to_string();
+                                            }
+                                            AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+                                            sess.grace_until =
+                                                Instant::now() + Duration::from_secs(5);
+                                            sess.exec_playback_cmd(sent_cmd_id, None)
                                         }
-                                        AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-                                        sess.grace_until =
-                                            Instant::now() + Duration::from_secs(5);
-                                        sess.exec_playback_cmd(sent_cmd_id, None)
                                     }
                                 }
                                 "next" => {
-                                    if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
-                                        last_queue_backup = sess.last_queue.clone();
-                                        if let Ok(snap) = SHARED.read() {
-                                            shared_queue_backup = snap.queue_tracks.clone();
-                                        }
+                                    let repeat_mode = get_desired_repeat_mode();
+                                    if repeat_mode == RepeatMode::One {
+                                        seed_live_queue_for_repeat_one_if_empty(
+                                            sess,
+                                            &mut last_queue_backup,
+                                            &mut shared_queue_backup,
+                                        );
                                     }
-                                    let cmd_ep =
-                                        PLAY_CMD_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-                                    let onset_ep =
-                                        crate::audio_viz::reset_amp_agent_audio_onset();
-                                    let direct_next_from_pending =
-                                        resolve_direct_next_from_pending_queue(
+                                    let route = if repeat_mode == RepeatMode::One {
+                                        let has_pending_user_qn =
+                                            sess.has_pending_user_queue_next();
+                                        let pre_rollback_shared_queue =
+                                            shared_queue_backup.clone();
+                                        let planned = resolve_manual_next_route(
+                                            RepeatMode::One,
                                             sess.pending_queue_later.as_ref(),
+                                            has_pending_user_qn,
                                             &sess.last_queue,
                                             sess.last_queue_pos,
                                             &shared_queue_backup,
                                             prev_aid.as_deref(),
+                                            prev_cloud_id.as_deref(),
                                             prev_req_id.as_deref(),
                                             prev_lib_id.as_deref(),
+                                            &prev_title,
+                                            &prev_artist,
                                             &sess.cloud_lib_id_cache,
                                         );
-                                    if let Some((queue_clone, next_idx)) =
-                                        direct_next_from_pending
-                                    {
-                                        // `pending_queue_later` still holds upcoming tracks that
-                                        // have NOT been flushed into `AMPLibraryAgent` yet: play
-                                        // the next track directly from the known queue instead of
-                                        // cancelling `pending_queue_later` and sending `SkipNext`
-                                        // to an empty agent queue!
-                                        used_start_or_queue_play = true;
-                                        let target = queue_clone[next_idx].clone();
-                                        sent_cmd_name = "StartOrQueuePlayback";
-                                        sent_cmd_id = sess.cmds.start_or_queue_playback;
-                                        sent_params_summary = format!(
-                                            "action=next_from_pending_queue, next_idx={next_idx}, req_id={}, adam_id={}, title='{}'",
-                                            target.id,
-                                            target.effective_adam_id(),
-                                            target.name
-                                        );
-                                        clear_optimistic_pause_atomic();
-                                        if let Ok(mut snap) = SHARED.write() {
-                                            prev_snap_backup = Some(snap.clone());
-                                            snap.transition_from_pqi = snap.pqi_id;
-                                            snap.cmd_in_flight = true;
-                                            snap.pending_play_tracks = true;
-                                            snap.cmd_epoch = cmd_ep;
-                                            snap.resolved_epoch = 0;
-                                            snap.settled_play_epoch = 0;
-                                            snap.desired_playing = true;
-                                            snap.audio_onset_watch_epoch = onset_ep;
-                                            snap.play_btn_shows_pause = false;
-                                            snap.seeking_in_flight = 0;
-                                            snap.optimistic_seek_target = None;
-                                            snap.optimistic_pause_until = None;
-                                            snap.post_resume_resync_until = None;
-                                            snap.active = true;
-                                            snap.status = "Paused".to_string();
-                                            snap.requested_track_id = Some(target.id.clone());
-                                            snap.requested_library_item_id = None;
-                                            snap.adam_id = Some(target.effective_adam_id());
-                                            snap.current_descriptor = None;
-                                            snap.title = target.name.clone();
-                                            snap.artist = target.artist_name.clone();
-                                            snap.album = target.album_name.clone();
-                                            snap.duration_sec = target.duration_sec;
-                                            snap.artwork_url = target.artwork_url.clone();
-                                            snap.audio_quality =
-                                                format_audio_traits_badge(&target.audio_traits);
-                                            snap.anchor_pos_sec = 0.0;
-                                            snap.anchor_instant = None;
-                                            snap.track_started_at = Some(Instant::now());
-                                            snap.awaiting_audio_onset = true;
-                                            snap.onset_playing_confirmed_at = None;
-                                            snap.scrubber_indeterminate = true;
-                                            snap.can_be_positioned = false;
-                                            snap.pending_expectation = Some(
-                                                PendingPlaybackExpectation::PlayTrack {
-                                                    cmd_epoch: cmd_ep,
-                                                    command_id: sent_cmd_id,
-                                                    expected_adam_id: target.effective_adam_id(),
-                                                    expected_requested_id: target.id.clone(),
-                                                    expected_library_item_id: None,
-                                                    expected_title: target.name.clone(),
-                                                    expected_artist: target.artist_name.clone(),
-                                                    sent_params_summary: sent_params_summary
-                                                        .clone(),
-                                                    sent_at: Instant::now(),
-                                                },
-                                            );
-                                            snap.recompute_current_stream_specs();
-                                        }
-                                        AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-                                        sess.start_or_queue_tracks_window(
-                                            &queue_clone,
-                                            next_idx,
-                                            "play",
-                                            cmd_ep,
-                                            |lib_id| {
-                                                if let Ok(mut snap) = SHARED.write() {
-                                                    snap.requested_library_item_id =
-                                                        Some(lib_id.to_string());
-                                                    if let Some(
-                                                        PendingPlaybackExpectation::PlayTrack {
-                                                            cmd_epoch,
-                                                            expected_library_item_id,
-                                                            ..
-                                                        },
-                                                    ) = snap.pending_expectation.as_mut()
-                                                    {
-                                                        if *cmd_epoch == cmd_ep {
-                                                            *expected_library_item_id =
-                                                                Some(lib_id.to_string());
-                                                        }
-                                                    }
+                                        let rolled_back_qn =
+                                            sess.cancel_pending_user_queue_next_with_rollback();
+                                        if rolled_back_qn > 0 {
+                                            last_queue_backup = sess.last_queue.clone();
+                                            if let Ok(snap) = SHARED.read() {
+                                                shared_queue_backup = snap.queue_tracks.clone();
+                                            }
+                                            if matches!(
+                                                planned,
+                                                ManualSkipRoute::ExplicitStart {
+                                                    adopt_pending_user_queue_next: true,
+                                                    ..
                                                 }
-                                            },
-                                        )
-                                        .map(|started| started.response)
-                                        .map_err(LibraryResolveError::into_message)
-                                    } else {
-                                        sess.cancel_pending_queue_later();
-                                        sent_cmd_name = "SkipNext";
-                                        sent_cmd_id = sess.cmds.skip_next;
-                                        let active_q = if !sess.last_queue.is_empty() {
-                                            &sess.last_queue
-                                        } else {
-                                            &shared_queue_backup
-                                        };
-                                        let adj = find_adjacent_queue_track(
-                                            active_q,
-                                            prev_aid.as_deref(),
-                                            prev_req_id.as_deref(),
-                                            "next",
-                                        );
-                                        let (has_adj, exp_next_title, exp_next_aid) = match adj {
-                                            Some((t, a)) => (true, t, a),
-                                            None => (false, String::new(), String::new()),
-                                        };
-                                        sent_params_summary = format!(
-                                            "action=next, from_pos={prev_pos:.1}s, has_adjacent={has_adj}"
-                                        );
-                                        skip_arm_ctx = Some((
-                                            cmd_ep,
-                                            sent_cmd_id,
-                                            "next".to_string(),
-                                            prev_pqi,
-                                            prev_aid.clone(),
-                                            prev_title.clone(),
-                                            prev_pos,
-                                            has_adj,
-                                            exp_next_title,
-                                            exp_next_aid,
-                                        ));
-                                        clear_optimistic_pause_atomic();
-                                        if let Ok(mut snap) = SHARED.write() {
-                                            snap.transition_from_pqi = snap.pqi_id;
-                                            snap.cmd_in_flight = true;
-                                            snap.pending_play_tracks = false;
-                                            snap.pending_expectation = None;
-                                            snap.cmd_epoch = cmd_ep;
-                                            snap.resolved_epoch = 0;
-                                            snap.settled_play_epoch = 0;
-                                            snap.desired_playing = true;
-                                            snap.audio_onset_watch_epoch = onset_ep;
-                                            snap.play_btn_shows_pause = false;
-                                            snap.seeking_in_flight = 0;
-                                            snap.optimistic_seek_target = None;
-                                            snap.optimistic_pause_until = None;
-                                            snap.post_resume_resync_until = None;
-                                            snap.anchor_pos_sec = 0.0;
-                                            snap.anchor_instant = None;
-                                            snap.track_started_at = Some(Instant::now());
-                                            snap.awaiting_audio_onset = true;
-                                            snap.onset_playing_confirmed_at = None;
-                                            snap.scrubber_indeterminate = true;
-                                            snap.can_be_positioned = false;
-                                            snap.status = "Paused".to_string();
+                                            ) {
+                                                adopted_shared_queue_on_success =
+                                                    Some(pre_rollback_shared_queue);
+                                            }
                                         }
-                                        AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-                                        sess.grace_until =
-                                            Instant::now() + Duration::from_secs(5);
-                                        sess.exec_playback_cmd(sent_cmd_id, None)
+                                        planned
+                                    } else {
+                                        if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
+                                            last_queue_backup = sess.last_queue.clone();
+                                            if let Ok(snap) = SHARED.read() {
+                                                shared_queue_backup = snap.queue_tracks.clone();
+                                            }
+                                        }
+                                        resolve_manual_next_route(
+                                            repeat_mode,
+                                            sess.pending_queue_later.as_ref(),
+                                            false,
+                                            &sess.last_queue,
+                                            sess.last_queue_pos,
+                                            &shared_queue_backup,
+                                            prev_aid.as_deref(),
+                                            prev_cloud_id.as_deref(),
+                                            prev_req_id.as_deref(),
+                                            prev_lib_id.as_deref(),
+                                            &prev_title,
+                                            &prev_artist,
+                                            &sess.cloud_lib_id_cache,
+                                        )
+                                    };
+                                    let cmd_ep =
+                                        PLAY_CMD_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+                                    let onset_ep =
+                                        crate::audio_viz::reset_amp_agent_audio_onset();
+                                    match route {
+                                        ManualSkipRoute::ExplicitStart {
+                                            window,
+                                            rel_selected,
+                                            reason,
+                                            ..
+                                        } => {
+                                            used_start_or_queue_play = true;
+                                            let target = &window[rel_selected];
+                                            sent_cmd_name = "StartOrQueuePlayback";
+                                            sent_cmd_id = sess.cmds.start_or_queue_playback;
+                                            sent_params_summary = format!(
+                                                "action={reason}, selectedTrackIndex=0, rel_selected={rel_selected}, req_id={}, adam_id={}, title='{}'",
+                                                target.id,
+                                                target.effective_adam_id(),
+                                                target.name
+                                            );
+                                            execute_explicit_skip_start(
+                                                sess,
+                                                &window,
+                                                rel_selected,
+                                                cmd_ep,
+                                                onset_ep,
+                                                sent_cmd_id,
+                                                &sent_params_summary,
+                                                &mut prev_snap_backup,
+                                            )
+                                        }
+                                        ManualSkipRoute::NativeSkip => {
+                                            sess.cancel_pending_queue_later();
+                                            sent_cmd_name = "SkipNext";
+                                            sent_cmd_id = sess.cmds.skip_next;
+                                            let active_q = if !sess.last_queue.is_empty() {
+                                                &sess.last_queue
+                                            } else {
+                                                &shared_queue_backup
+                                            };
+                                            let adj = find_adjacent_queue_track(
+                                                active_q,
+                                                prev_aid.as_deref(),
+                                                prev_req_id.as_deref(),
+                                                "next",
+                                            );
+                                            let (has_adj, exp_next_title, exp_next_aid) = match adj
+                                            {
+                                                Some((t, a)) => (true, t, a),
+                                                None => (false, String::new(), String::new()),
+                                            };
+                                            sent_params_summary = format!(
+                                                "action=next, from_pos={prev_pos:.1}s, has_adjacent={has_adj}"
+                                            );
+                                            skip_arm_ctx = Some((
+                                                cmd_ep,
+                                                sent_cmd_id,
+                                                "next".to_string(),
+                                                prev_pqi,
+                                                prev_aid.clone(),
+                                                prev_title.clone(),
+                                                prev_pos,
+                                                has_adj,
+                                                exp_next_title,
+                                                exp_next_aid,
+                                            ));
+                                            clear_optimistic_pause_atomic();
+                                            if let Ok(mut snap) = SHARED.write() {
+                                                snap.transition_from_pqi = snap.pqi_id;
+                                                snap.cmd_in_flight = true;
+                                                snap.pending_play_tracks = false;
+                                                snap.pending_expectation = None;
+                                                snap.cmd_epoch = cmd_ep;
+                                                snap.resolved_epoch = 0;
+                                                snap.settled_play_epoch = 0;
+                                                snap.desired_playing = true;
+                                                snap.audio_onset_watch_epoch = onset_ep;
+                                                snap.play_btn_shows_pause = false;
+                                                snap.seeking_in_flight = 0;
+                                                snap.optimistic_seek_target = None;
+                                                snap.optimistic_pause_until = None;
+                                                snap.post_resume_resync_until = None;
+                                                snap.anchor_pos_sec = 0.0;
+                                                snap.anchor_instant = None;
+                                                snap.track_started_at = Some(Instant::now());
+                                                snap.awaiting_audio_onset = true;
+                                                snap.onset_playing_confirmed_at = None;
+                                                snap.scrubber_indeterminate = true;
+                                                snap.can_be_positioned = false;
+                                                snap.status = "Paused".to_string();
+                                            }
+                                            AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
+                                            sess.grace_until =
+                                                Instant::now() + Duration::from_secs(5);
+                                            sess.exec_playback_cmd(sent_cmd_id, None)
+                                        }
                                     }
                                 }
                                 "seek" => {
@@ -1503,6 +1562,11 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 let err_code =
                                     resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0);
                                 if err_code != 0 {
+                                    if effective_action == "repeat" {
+                                        if let Some(sess) = session.as_mut() {
+                                            sess.applied_repeat_mode = None;
+                                        }
+                                    }
                                     let (exp_title, exp_aid) = skip_arm_ctx
                                         .as_ref()
                                         .map(|c| (c.8.clone(), c.9.clone()))
@@ -1690,48 +1754,62 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                                 snap.status = "Playing".to_string();
                                                 snap.anchor_instant = Some(Instant::now());
                                                 snap.pending_expectation = None;
-                                            } else if let Some((
-                                                cmd_ep,
-                                                cmd_id,
-                                                skip_act,
-                                                from_pqi,
-                                                from_aid,
-                                                from_t,
-                                                from_p,
-                                                has_adj,
-                                                exp_next_t,
-                                                exp_next_a,
-                                            )) = skip_arm_ctx.take()
-                                            {
-                                                let still_same_track = (from_pqi.is_none()
-                                                    || snap.pqi_id == from_pqi)
-                                                    && (from_aid.is_none()
-                                                        || snap.adam_id == from_aid);
-                                                if still_same_track && snap.cmd_epoch == cmd_ep
+                                            } else {
+                                                if let Some(adopted_q) =
+                                                    adopted_shared_queue_on_success.take()
                                                 {
-                                                    snap.pending_expectation = Some(
-                                                        PendingPlaybackExpectation::SkipTrack {
-                                                            cmd_epoch: cmd_ep,
-                                                            action: skip_act,
-                                                            command_id: cmd_id,
-                                                            from_pqi,
-                                                            from_adam_id: from_aid,
-                                                            from_title: from_t,
-                                                            from_pos_sec: from_p,
-                                                            has_adjacent_track: has_adj,
-                                                            expected_next_title: exp_next_t,
-                                                            expected_next_adam_id: exp_next_a,
-                                                            saw_backend_restart_pos: false,
-                                                            sent_at: Instant::now(),
-                                                        },
-                                                    );
+                                                    snap.queue_tracks = adopted_q;
+                                                }
+                                                if let Some((
+                                                    cmd_ep,
+                                                    cmd_id,
+                                                    skip_act,
+                                                    from_pqi,
+                                                    from_aid,
+                                                    from_t,
+                                                    from_p,
+                                                    has_adj,
+                                                    exp_next_t,
+                                                    exp_next_a,
+                                                )) = skip_arm_ctx.take()
+                                                {
+                                                    let still_same_track = (from_pqi.is_none()
+                                                        || snap.pqi_id == from_pqi)
+                                                        && (from_aid.is_none()
+                                                            || snap.adam_id == from_aid);
+                                                    if still_same_track
+                                                        && snap.cmd_epoch == cmd_ep
+                                                    {
+                                                        snap.pending_expectation = Some(
+                                                            PendingPlaybackExpectation::SkipTrack {
+                                                                cmd_epoch: cmd_ep,
+                                                                action: skip_act,
+                                                                command_id: cmd_id,
+                                                                from_pqi,
+                                                                from_adam_id: from_aid,
+                                                                from_title: from_t,
+                                                                from_pos_sec: from_p,
+                                                                has_adjacent_track: has_adj,
+                                                                expected_next_title: exp_next_t,
+                                                                expected_next_adam_id: exp_next_a,
+                                                                saw_backend_restart_pos: false,
+                                                                sent_at: Instant::now(),
+                                                            },
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
-                                if effective_action == "shuffle" {
+                                if effective_action == "repeat" {
+                                    if let Some(sess) = session.as_mut() {
+                                        sess.applied_repeat_mode = Some(RepeatMode::from_u8(
+                                            value.unwrap_or(0.0).round().clamp(0.0, 2.0) as u8,
+                                        ));
+                                    }
+                                } else if effective_action == "shuffle" {
                                     if let Some(sess) = session.as_mut() {
                                         std::thread::sleep(Duration::from_millis(90));
                                         if let Ok(Some(live_q)) = sess.sync_queue_state_inner(true) {
@@ -1754,6 +1832,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     || reconnected_fresh
                                 {
                                     if let Some(sess) = session.as_mut() {
+                                        if used_start_or_queue_play {
+                                            sess.apply_desired_repeat_mode_if_needed();
+                                        }
                                         std::thread::sleep(Duration::from_millis(140));
                                         let _ = sess.sync_queue_state();
                                         if matches!(effective_action, "next" | "prev") {
@@ -1820,7 +1901,11 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 let _ = reply.send(Ok(get_playback_state()));
                             }
                             Err(e) => {
-                                if effective_action == "seek" {
+                                if effective_action == "repeat" {
+                                    if let Some(sess) = session.as_mut() {
+                                        sess.applied_repeat_mode = None;
+                                    }
+                                } else if effective_action == "seek" {
                                     if let Ok(mut snap) = SHARED.write() {
                                         snap.seeking_in_flight =
                                             snap.seeking_in_flight.saturating_sub(1);

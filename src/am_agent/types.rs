@@ -832,49 +832,80 @@ pub(in crate::am_agent) fn split_contiguous_playback_runs(slice: &[AgentTrackInp
     runs
 }
 
+pub(in crate::am_agent) const MAX_PLAYBACK_WINDOW: usize = 120;
+pub(in crate::am_agent) const PLAYBACK_WINDOW_PREFIX_LOOKBACK: usize = 25;
+
+/// Slices a bounded playback window of up to `MAX_PLAYBACK_WINDOW` tracks containing
+/// `start_index`, returning `(window_slice, rel_selected)`.
+/// Keeps the full list whenever `tracks.len() <= MAX_PLAYBACK_WINDOW` so `last_queue`
+/// retains every preceding track for seamless Prev and `RepeatAll` wrap-around.
+pub(in crate::am_agent) fn slice_playback_window(
+    tracks: &[AgentTrackInput],
+    start_index: usize,
+) -> (&[AgentTrackInput], usize) {
+    if tracks.is_empty() {
+        return (&[], 0);
+    }
+    let safe_idx = start_index.min(tracks.len() - 1);
+    let win_start = safe_idx
+        .saturating_sub(PLAYBACK_WINDOW_PREFIX_LOOKBACK)
+        .min(tracks.len().saturating_sub(MAX_PLAYBACK_WINDOW));
+    let win_end = (win_start + MAX_PLAYBACK_WINDOW).min(tracks.len());
+    (&tracks[win_start..win_end], safe_idx - win_start)
+}
+
 /// Plans how a track window around `rel_selected` should be dispatched to `AMPLibraryAgent`:
-/// - Pure catalog numeric windows use a single `storeParams` call (fast path, unchanged behavior).
-/// - Uploaded / library-only (`i.*`) selected tracks start with a strict single-item `libraryParams`
-///   `action="play"` call, followed by contiguous `storeParams` / `libraryParams` `action="queueLater"` runs.
-/// - Numeric catalog tracks inside mixed windows start with their contiguous numeric `storeParams` run,
-///   followed by contiguous `queueLater` runs for everything after that run.
+/// - Always begins COM `StartOrQueuePlayback` at `windowed[rel]` (`selected_index = 0`) so
+///   `AMPLibraryAgent` never has a preceding track at `index - 1` that `OnRepeatModeChanged`
+///   can rewind onto under `RepeatOne`.
+/// - Sets `loaded_prefix_offset = rel`, preserving `windowed[..rel]` in `sess.last_queue`
+///   for seamless manual `"prev"` replay.
+/// - When `repeat_mode == RepeatMode::All` and `rel > 0`, appends the wrapped prefix
+///   `windowed[..rel]` into `queue_later` (never duplicating `rel`) so natural loop-around
+///   plays every track in order.
 pub(in crate::am_agent) fn plan_window_playback(
     windowed: &[AgentTrackInput],
     rel_selected: usize,
+    repeat_mode: RepeatMode,
 ) -> Option<PlaybackStartPlan> {
     if windowed.is_empty() {
         return None;
     }
     let rel = rel_selected.min(windowed.len() - 1);
-    if windowed.iter().all(track_uses_store_catalog_id) {
-        return Some(PlaybackStartPlan {
-            initial: PlannedPlaybackSegment::Store {
-                tracks: windowed.to_vec(),
-                selected_index: rel,
-            },
-            queue_later: Vec::new(),
-            started_via_library_params: false,
-            loaded_prefix_offset: 0,
-            loaded_initial_end_offset: windowed.len() - 1,
-        });
-    }
+
+    let build_deferred = |tail: &[AgentTrackInput]| -> Vec<PlannedPlaybackSegment> {
+        let wrap_prefix = if repeat_mode == RepeatMode::All && rel > 0 {
+            &windowed[..rel]
+        } else {
+            &[]
+        };
+        if tail.is_empty() && wrap_prefix.is_empty() {
+            return Vec::new();
+        }
+        if wrap_prefix.is_empty() {
+            return split_contiguous_playback_runs(tail);
+        }
+        if tail.is_empty() {
+            return split_contiguous_playback_runs(wrap_prefix);
+        }
+        let mut combined = Vec::with_capacity(tail.len() + wrap_prefix.len());
+        combined.extend_from_slice(tail);
+        combined.extend_from_slice(wrap_prefix);
+        split_contiguous_playback_runs(&combined)
+    };
 
     if !track_uses_store_catalog_id(&windowed[rel]) {
         return Some(PlaybackStartPlan {
             initial: PlannedPlaybackSegment::Library {
                 tracks: vec![windowed[rel].clone()],
             },
-            queue_later: split_contiguous_playback_runs(&windowed[rel + 1..]),
+            queue_later: build_deferred(&windowed[rel + 1..]),
             started_via_library_params: true,
             loaded_prefix_offset: rel,
             loaded_initial_end_offset: rel,
         });
     }
 
-    let mut run_start = rel;
-    while run_start > 0 && track_uses_store_catalog_id(&windowed[run_start - 1]) {
-        run_start -= 1;
-    }
     let mut run_end = rel;
     while run_end + 1 < windowed.len() && track_uses_store_catalog_id(&windowed[run_end + 1]) {
         run_end += 1;
@@ -882,14 +913,24 @@ pub(in crate::am_agent) fn plan_window_playback(
 
     Some(PlaybackStartPlan {
         initial: PlannedPlaybackSegment::Store {
-            tracks: windowed[run_start..=run_end].to_vec(),
-            selected_index: rel - run_start,
+            tracks: windowed[rel..=run_end].to_vec(),
+            selected_index: 0,
         },
-        queue_later: split_contiguous_playback_runs(&windowed[run_end + 1..]),
+        queue_later: build_deferred(&windowed[run_end + 1..]),
         started_via_library_params: false,
-        loaded_prefix_offset: run_start,
+        loaded_prefix_offset: rel,
         loaded_initial_end_offset: run_end,
     })
+}
+
+/// Returns `true` when `SetRepeatMode` must be sent after `StartOrQueuePlayback`
+/// (fresh/reconnected/stopped session or desired mode changed since last applied).
+#[inline]
+pub(in crate::am_agent) fn should_send_repeat_mode_after_play(
+    applied_repeat_mode: Option<RepeatMode>,
+    desired_repeat_mode: RepeatMode,
+) -> bool {
+    applied_repeat_mode != Some(desired_repeat_mode)
 }
 
 pub(in crate::am_agent) const PENDING_QUEUE_LATER_MAX_AGE: Duration = Duration::from_secs(10);
@@ -1025,6 +1066,13 @@ pub(in crate::am_agent) fn resolve_direct_next_from_pending_queue(
             if idx + 1 < last_queue.len() {
                 return Some((last_queue.to_vec(), idx + 1));
             }
+            let upcoming = pending.chronological_tracks();
+            if upcoming
+                .first()
+                .is_some_and(|u| queue_track_matches_entry(&last_queue[0], u))
+            {
+                return Some((last_queue.to_vec(), 0));
+            }
         }
     }
     if !shared_queue.is_empty() {
@@ -1039,10 +1087,316 @@ pub(in crate::am_agent) fn resolve_direct_next_from_pending_queue(
             if idx + 1 < shared_queue.len() {
                 return Some((shared_queue.to_vec(), idx + 1));
             }
+            let upcoming = pending.chronological_tracks();
+            if upcoming
+                .first()
+                .is_some_and(|u| queue_track_matches_entry(&shared_queue[0], u))
+            {
+                return Some((shared_queue.to_vec(), 0));
+            }
         }
     }
     let upcoming = pending.chronological_tracks();
     (!upcoming.is_empty()).then_some((upcoming, 0))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::am_agent) enum ManualSkipRoute {
+    NativeSkip,
+    ExplicitStart {
+        window: Vec<AgentTrackInput>,
+        rel_selected: usize,
+        reason: &'static str,
+        adopt_pending_user_queue_next: bool,
+    },
+}
+
+pub(in crate::am_agent) fn track_matches_current_identity(
+    track: &AgentTrackInput,
+    adam_id: Option<&str>,
+    cloud_id: Option<&str>,
+    req_id: Option<&str>,
+    lib_item_id: Option<&str>,
+    cloud_lib_cache: &HashMap<String, String>,
+) -> bool {
+    let tid = track.id.trim();
+    let eff = track.effective_adam_id_str();
+    if let Some(c) = cloud_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if tid == c || eff == c {
+            return true;
+        }
+    }
+    if let Some(a) = adam_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if eff == a || tid == a {
+            return true;
+        }
+    }
+    if let Some(l) = lib_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if cloud_lib_cache.get(tid).map(String::as_str) == Some(l) {
+            return true;
+        }
+    }
+    if let Some(r) = req_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if tid == r || eff == r {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::am_agent) fn resolve_current_pos_in_queue(
+    queue: &[AgentTrackInput],
+    hint_pos: Option<usize>,
+    adam_id: Option<&str>,
+    cloud_id: Option<&str>,
+    req_id: Option<&str>,
+    lib_item_id: Option<&str>,
+    title: &str,
+    artist: &str,
+    cloud_lib_cache: &HashMap<String, String>,
+) -> Option<usize> {
+    if queue.is_empty() {
+        return None;
+    }
+    if let Some(hp) = hint_pos.filter(|&p| p < queue.len()) {
+        if track_matches_current_identity(
+            &queue[hp],
+            adam_id,
+            cloud_id,
+            req_id,
+            lib_item_id,
+            cloud_lib_cache,
+        ) {
+            return Some(hp);
+        }
+    }
+    find_track_pos_in_queue_with_meta_fallback(
+        queue,
+        adam_id,
+        cloud_id,
+        req_id,
+        lib_item_id,
+        title,
+        artist,
+        cloud_lib_cache,
+    )
+    .or_else(|| hint_pos.filter(|&p| p < queue.len()))
+}
+
+/// Routes manual `"next"` commands:
+/// - Under `RepeatMode::One`, bypasses bare `SkipNext (5007)` (whose `GetNextTrack_1` returns
+///   `currentTrack` inside `AMPLibraryAgent`) and explicitly starts `(cur_idx + 1) % len`
+///   via `start_or_queue_tracks_window`, preserving `RepeatOne` for natural end-of-track and
+///   honoring any queued-next tracks already inserted into the queue.
+/// - Otherwise preserves direct next from unflushed `pending_queue_later` or native `SkipNext`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::am_agent) fn resolve_manual_next_route(
+    repeat_mode: RepeatMode,
+    pending_queue_later: Option<&PendingQueueLater>,
+    has_pending_user_queue_next: bool,
+    last_queue: &[AgentTrackInput],
+    last_queue_pos: usize,
+    shared_queue: &[AgentTrackInput],
+    cur_aid: Option<&str>,
+    cur_cloud_id: Option<&str>,
+    cur_req_id: Option<&str>,
+    cur_lib_id: Option<&str>,
+    cur_title: &str,
+    cur_artist: &str,
+    cloud_lib_cache: &HashMap<String, String>,
+) -> ManualSkipRoute {
+    if repeat_mode == RepeatMode::One {
+        let (source_queue, hint_pos) = if !shared_queue.is_empty() {
+            (
+                shared_queue,
+                (shared_queue.len() == last_queue.len()).then_some(last_queue_pos),
+            )
+        } else if !last_queue.is_empty() {
+            (last_queue, Some(last_queue_pos))
+        } else {
+            if let Some(upcoming) = pending_queue_later
+                .filter(|p| !p.runs.is_empty())
+                .map(PendingQueueLater::chronological_tracks)
+                .filter(|u| !u.is_empty())
+            {
+                let (win, rel) = slice_playback_window(&upcoming, 0);
+                return ManualSkipRoute::ExplicitStart {
+                    window: win.to_vec(),
+                    rel_selected: rel,
+                    reason: "next_repeat_one_pending",
+                    adopt_pending_user_queue_next: false,
+                };
+            }
+            return ManualSkipRoute::NativeSkip;
+        };
+
+        let cur_idx = resolve_current_pos_in_queue(
+            source_queue,
+            hint_pos,
+            cur_aid,
+            cur_cloud_id,
+            cur_req_id,
+            cur_lib_id,
+            cur_title,
+            cur_artist,
+            cloud_lib_cache,
+        )
+        .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % source_queue.len();
+        let (win, rel) = slice_playback_window(source_queue, next_idx);
+        return ManualSkipRoute::ExplicitStart {
+            window: win.to_vec(),
+            rel_selected: rel,
+            reason: "next_repeat_one",
+            adopt_pending_user_queue_next: has_pending_user_queue_next
+                && cur_idx + 1 < source_queue.len(),
+        };
+    }
+
+    if let Some((queue_clone, next_idx)) = resolve_direct_next_from_pending_queue(
+        pending_queue_later,
+        last_queue,
+        last_queue_pos,
+        shared_queue,
+        cur_aid,
+        cur_req_id,
+        cur_lib_id,
+        cloud_lib_cache,
+    ) {
+        let (win, rel) = slice_playback_window(&queue_clone, next_idx);
+        return ManualSkipRoute::ExplicitStart {
+            window: win.to_vec(),
+            rel_selected: rel,
+            reason: "next_from_pending_queue",
+            adopt_pending_user_queue_next: false,
+        };
+    }
+
+    ManualSkipRoute::NativeSkip
+}
+
+/// Routes manual `"prev"` commands:
+/// - When `prev_pos_sec > 3.0`, always uses `NativeSkip` to restart the current track at 0:00.
+/// - When `prev_pos_sec <= 3.0` under `RepeatMode::One`, bypasses bare `SkipPrevious (5006)`
+///   (whose `GetPreviousTrack` returns `currentTrack`) and explicitly retreats to
+///   `if cur_idx == 0 { len - 1 } else { cur_idx - 1 }` via `start_or_queue_tracks_window`.
+/// - Otherwise uses seamless `ExplicitStart` whenever the previous track lies outside the
+///   active COM feed (`started_via_library_params`, `pos <= loaded_queue_prefix_offset`, or
+///   `pos > loaded_queue_initial_end_offset`), including shifting past the left edge of a
+///   120-track window in larger playlists.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::am_agent) fn resolve_manual_prev_route(
+    repeat_mode: RepeatMode,
+    prev_pos_sec: f64,
+    started_via_library_params: bool,
+    loaded_queue_prefix_offset: usize,
+    loaded_queue_initial_end_offset: usize,
+    last_queue: &[AgentTrackInput],
+    last_queue_pos: usize,
+    shared_queue: &[AgentTrackInput],
+    cur_aid: Option<&str>,
+    cur_cloud_id: Option<&str>,
+    cur_req_id: Option<&str>,
+    cur_lib_id: Option<&str>,
+    cur_title: &str,
+    cur_artist: &str,
+    cloud_lib_cache: &HashMap<String, String>,
+) -> ManualSkipRoute {
+    if prev_pos_sec > 3.0 {
+        return ManualSkipRoute::NativeSkip;
+    }
+
+    if repeat_mode == RepeatMode::One {
+        let (source_queue, hint_pos) = if !shared_queue.is_empty() {
+            (
+                shared_queue,
+                (shared_queue.len() == last_queue.len()).then_some(last_queue_pos),
+            )
+        } else if !last_queue.is_empty() {
+            (last_queue, Some(last_queue_pos))
+        } else {
+            return ManualSkipRoute::NativeSkip;
+        };
+
+        let cur_idx = resolve_current_pos_in_queue(
+            source_queue,
+            hint_pos,
+            cur_aid,
+            cur_cloud_id,
+            cur_req_id,
+            cur_lib_id,
+            cur_title,
+            cur_artist,
+            cloud_lib_cache,
+        )
+        .unwrap_or(0);
+        let prev_idx = if cur_idx == 0 {
+            source_queue.len() - 1
+        } else {
+            cur_idx - 1
+        };
+        let (win, rel) = slice_playback_window(source_queue, prev_idx);
+        return ManualSkipRoute::ExplicitStart {
+            window: win.to_vec(),
+            rel_selected: rel,
+            reason: "prev_repeat_one",
+            adopt_pending_user_queue_next: false,
+        };
+    }
+
+    let pos = resolve_current_pos_in_queue(
+        last_queue,
+        Some(last_queue_pos),
+        cur_aid,
+        cur_cloud_id,
+        cur_req_id,
+        cur_lib_id,
+        cur_title,
+        cur_artist,
+        cloud_lib_cache,
+    )
+    .unwrap_or(last_queue_pos);
+
+    let needs_seamless_prev_replay = (started_via_library_params
+        || pos <= loaded_queue_prefix_offset
+        || pos > loaded_queue_initial_end_offset)
+        && pos > 0
+        && pos <= last_queue.len();
+    if needs_seamless_prev_replay {
+        return ManualSkipRoute::ExplicitStart {
+            window: last_queue.to_vec(),
+            rel_selected: pos - 1,
+            reason: "prev_seamless_replay",
+            adopt_pending_user_queue_next: false,
+        };
+    }
+
+    if pos == 0 && shared_queue.len() > last_queue.len() {
+        if let Some(shared_pos) = resolve_current_pos_in_queue(
+            shared_queue,
+            None,
+            cur_aid,
+            cur_cloud_id,
+            cur_req_id,
+            cur_lib_id,
+            cur_title,
+            cur_artist,
+            cloud_lib_cache,
+        ) {
+            if shared_pos > 0 {
+                let (win, rel) = slice_playback_window(shared_queue, shared_pos - 1);
+                return ManualSkipRoute::ExplicitStart {
+                    window: win.to_vec(),
+                    rel_selected: rel,
+                    reason: "prev_seamless_window_shift",
+                    adopt_pending_user_queue_next: false,
+                };
+            }
+        }
+    }
+
+    ManualSkipRoute::NativeSkip
 }
 
 /// Decides whether `Play (5001)` must be explicitly issued after `SkipNext` / `SkipPrevious`.

@@ -1076,18 +1076,18 @@ fn mixed_queue_run_planner_splits_catalog_and_library_runs_cleanly() {
     let t_lib2 = sample_track("i.4YBN6lNTxl2kX64", None, "my strange addiction", "Billie");
     let t_lib3 = sample_track("i.JL1aExKS86bMzEe", None, "不是总有人陪你到终点", "Upload");
 
-    // 1. Pure catalog fast path -> single Store segment, no queue_later
+    // 1. Pure catalog fast path -> single Store segment starting at selected track (selected_index == 0)
     let pure_cat = vec![t_cat1.clone(), t_cat2.clone(), t_cat3.clone()];
-    let plan_fast = plan_window_playback(&pure_cat, 1).expect("plan");
+    let plan_fast = plan_window_playback(&pure_cat, 1, RepeatMode::Off).expect("plan");
     assert!(!plan_fast.started_via_library_params);
-    assert_eq!(plan_fast.loaded_prefix_offset, 0);
+    assert_eq!(plan_fast.loaded_prefix_offset, 1);
     assert_eq!(plan_fast.loaded_initial_end_offset, 2);
     assert!(plan_fast.queue_later.is_empty());
     assert_eq!(
         plan_fast.initial,
         PlannedPlaybackSegment::Store {
-            tracks: pure_cat,
-            selected_index: 1,
+            tracks: vec![t_cat2.clone(), t_cat3.clone()],
+            selected_index: 0,
         }
     );
 
@@ -1101,7 +1101,7 @@ fn mixed_queue_run_planner_splits_catalog_and_library_runs_cleanly() {
         t_cat4.clone(),
         t_lib3.clone(),
     ];
-    let plan_lib = plan_window_playback(&mixed, 2).expect("plan_lib");
+    let plan_lib = plan_window_playback(&mixed, 2, RepeatMode::Off).expect("plan_lib");
     assert!(plan_lib.started_via_library_params);
     assert_eq!(plan_lib.loaded_prefix_offset, 2);
     assert_eq!(plan_lib.loaded_initial_end_offset, 2);
@@ -1127,7 +1127,7 @@ fn mixed_queue_run_planner_splits_catalog_and_library_runs_cleanly() {
         ]
     );
 
-    // 3. Mixed queue with chosen = numeric catalog inside a middle run -> contiguous Store run + tail runs
+    // 3. Mixed queue with chosen = numeric catalog inside a middle run -> starts at selected track (selected_index == 0)
     let mixed_mid = vec![
         t_lib1.clone(),
         t_cat1.clone(),
@@ -1135,15 +1135,15 @@ fn mixed_queue_run_planner_splits_catalog_and_library_runs_cleanly() {
         t_lib2.clone(),
         t_cat3.clone(),
     ];
-    let plan_mid = plan_window_playback(&mixed_mid, 2).expect("plan_mid");
+    let plan_mid = plan_window_playback(&mixed_mid, 2, RepeatMode::Off).expect("plan_mid");
     assert!(!plan_mid.started_via_library_params);
-    assert_eq!(plan_mid.loaded_prefix_offset, 1);
+    assert_eq!(plan_mid.loaded_prefix_offset, 2);
     assert_eq!(plan_mid.loaded_initial_end_offset, 2);
     assert_eq!(
         plan_mid.initial,
         PlannedPlaybackSegment::Store {
-            tracks: vec![t_cat1.clone(), t_cat2.clone()],
-            selected_index: 1,
+            tracks: vec![t_cat2.clone()],
+            selected_index: 0,
         }
     );
     assert_eq!(
@@ -4135,4 +4135,607 @@ fn tlc_finding_3_pre_epoch_rollback_clears_undispatched_user_queue_next_and_pres
     // Reloading while a prior transition is still unsettled must preserve transition_from_pqi=Some(1001).
     snap.transition_from_pqi = snap.transition_from_pqi.or(snap.pqi_id);
     assert_eq!(snap.transition_from_pqi, Some(1001));
+}
+
+#[test]
+fn issue4_window_builder_always_starts_at_selected_index_zero_and_preserves_prefix() {
+    let tracks: Vec<AgentTrackInput> = (0..10)
+        .map(|i| {
+            let id = format!("{}", 1000 + i);
+            sample_track(&id, Some(&id), &format!("Track {i}"), "Artist")
+        })
+        .collect();
+
+    for mode in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+        for safe_idx in 0..tracks.len() {
+            let (win, rel) = slice_playback_window(&tracks, safe_idx);
+            assert_eq!(win.len(), tracks.len(), "<= 120 tracks keeps full prefix window");
+            assert_eq!(rel, safe_idx);
+            let plan = plan_window_playback(win, rel, mode).expect("plan");
+            assert_eq!(plan.loaded_prefix_offset, rel);
+            assert_eq!(plan.loaded_initial_end_offset, tracks.len() - 1);
+            match &plan.initial {
+                PlannedPlaybackSegment::Store {
+                    tracks: initial_tracks,
+                    selected_index,
+                } => {
+                    assert_eq!(*selected_index, 0, "COM selectedTrackIndex must always be 0");
+                    assert_eq!(initial_tracks[0].id, tracks[safe_idx].id);
+                    assert_eq!(initial_tracks.len(), tracks.len() - safe_idx);
+                }
+                other => panic!("expected Store segment, got {other:?}"),
+            }
+        }
+    }
+
+    // Large playlist (> 120 tracks) bounds window to 120 while preserving selected track at index 0.
+    let big: Vec<AgentTrackInput> = (0..200)
+        .map(|i| {
+            let id = format!("{}", 2000 + i);
+            sample_track(&id, Some(&id), &format!("Big {i}"), "Artist")
+        })
+        .collect();
+    let (win_mid, rel_mid) = slice_playback_window(&big, 100);
+    assert_eq!(win_mid.len(), MAX_PLAYBACK_WINDOW);
+    assert_eq!(rel_mid, PLAYBACK_WINDOW_PREFIX_LOOKBACK);
+    assert_eq!(win_mid[rel_mid].id, big[100].id);
+    let plan_mid = plan_window_playback(win_mid, rel_mid, RepeatMode::One).expect("plan_mid");
+    assert_eq!(plan_mid.loaded_prefix_offset, rel_mid);
+    assert!(matches!(
+        plan_mid.initial,
+        PlannedPlaybackSegment::Store { ref tracks, selected_index: 0 }
+            if tracks[0].id == big[100].id && tracks.len() == MAX_PLAYBACK_WINDOW - rel_mid
+    ));
+
+    let (win_end, rel_end) = slice_playback_window(&big, 195);
+    assert_eq!(win_end.len(), MAX_PLAYBACK_WINDOW);
+    assert_eq!(win_end[rel_end].id, big[195].id);
+    assert_eq!(win_end[0].id, big[80].id);
+}
+
+#[test]
+fn issue4_repeat_all_appends_wrapped_prefix_without_duplicating_selected_track() {
+    let c0 = sample_track("1000", Some("1000"), "C0", "A");
+    let c1 = sample_track("1001", Some("1001"), "C1", "A");
+    let c2 = sample_track("1002", Some("1002"), "C2", "A");
+    let c3 = sample_track("1003", Some("1003"), "C3", "A");
+    let l0 = sample_track("i.lib0", None, "L0", "B");
+    let l1 = sample_track("i.lib1", None, "L1", "B");
+
+    // 1. Pure catalog starting at index 2 -> initial [C2, C3], queue_later [Store([C0, C1])]
+    let pure = vec![c0.clone(), c1.clone(), c2.clone(), c3.clone()];
+    let plan_all = plan_window_playback(&pure, 2, RepeatMode::All).expect("plan_all");
+    assert_eq!(plan_all.loaded_prefix_offset, 2);
+    assert_eq!(plan_all.loaded_initial_end_offset, 3);
+    assert_eq!(
+        plan_all.initial,
+        PlannedPlaybackSegment::Store {
+            tracks: vec![c2.clone(), c3.clone()],
+            selected_index: 0,
+        }
+    );
+    assert_eq!(
+        plan_all.queue_later,
+        vec![PlannedPlaybackSegment::Store {
+            tracks: vec![c0.clone(), c1.clone()],
+            selected_index: 0,
+        }]
+    );
+
+    // RepeatOff / RepeatOne do NOT append wrapped prefix
+    assert!(plan_window_playback(&pure, 2, RepeatMode::Off)
+        .unwrap()
+        .queue_later
+        .is_empty());
+    assert!(plan_window_playback(&pure, 2, RepeatMode::One)
+        .unwrap()
+        .queue_later
+        .is_empty());
+    // rel == 0 under RepeatAll has no prefix to wrap
+    assert!(plan_window_playback(&pure, 0, RepeatMode::All)
+        .unwrap()
+        .queue_later
+        .is_empty());
+
+    // 2. Mixed queue starting on uploaded track merges adjacent Store tail + wrapped Store prefix
+    let mixed_lib = vec![c0.clone(), c1.clone(), l0.clone(), c2.clone()];
+    let plan_mix_lib = plan_window_playback(&mixed_lib, 2, RepeatMode::All).expect("plan_mix_lib");
+    assert!(plan_mix_lib.started_via_library_params);
+    assert_eq!(
+        plan_mix_lib.initial,
+        PlannedPlaybackSegment::Library {
+            tracks: vec![l0.clone()],
+        }
+    );
+    assert_eq!(
+        plan_mix_lib.queue_later,
+        vec![PlannedPlaybackSegment::Store {
+            tracks: vec![c2.clone(), c0.clone(), c1.clone()],
+            selected_index: 0,
+        }]
+    );
+
+    // 3. Mixed queue starting on catalog track inside middle preserves exact order & zero duplication
+    let mixed_cat = vec![l0.clone(), c0.clone(), c1.clone(), l1.clone(), c2.clone()];
+    let plan_mix_cat = plan_window_playback(&mixed_cat, 2, RepeatMode::All).expect("plan_mix_cat");
+    assert!(!plan_mix_cat.started_via_library_params);
+    assert_eq!(plan_mix_cat.loaded_prefix_offset, 2);
+    assert_eq!(plan_mix_cat.loaded_initial_end_offset, 2);
+    let mut all_ids = Vec::new();
+    if let PlannedPlaybackSegment::Store { tracks, selected_index } = &plan_mix_cat.initial {
+        assert_eq!(*selected_index, 0);
+        all_ids.extend(tracks.iter().map(|t| t.id.as_str()));
+    } else {
+        panic!("expected Store initial segment");
+    }
+    for seg in &plan_mix_cat.queue_later {
+        match seg {
+            PlannedPlaybackSegment::Store { tracks, selected_index } => {
+                assert_eq!(*selected_index, 0);
+                all_ids.extend(tracks.iter().map(|t| t.id.as_str()));
+            }
+            PlannedPlaybackSegment::Library { tracks } => {
+                all_ids.extend(tracks.iter().map(|t| t.id.as_str()));
+            }
+        }
+    }
+    assert_eq!(all_ids, vec!["1001", "i.lib1", "1002", "i.lib0", "1000"]);
+
+    // 4. Direct Next while last-track RepeatAll wrapped prefix is still pending preserves full last_queue
+    let plan_last = plan_window_playback(&pure, 3, RepeatMode::All).expect("plan_last");
+    let pending = PendingQueueLater::new(42, plan_last.queue_later, false, Instant::now())
+        .expect("pending wrap");
+    let empty_cache = HashMap::new();
+    let (q_next, idx_next) = resolve_direct_next_from_pending_queue(
+        Some(&pending),
+        &pure,
+        3,
+        &pure,
+        Some("1003"),
+        Some("1003"),
+        None,
+        &empty_cache,
+    )
+    .expect("direct next should wrap to index 0");
+    assert_eq!(idx_next, 0);
+    assert_eq!(q_next.len(), 4, "wrapping direct next must retain full last_queue");
+    assert_eq!(q_next[0].id, "1000");
+}
+
+#[test]
+fn issue4_redundant_post_play_repeat_mode_suppression_and_resync_matrix() {
+    // Fresh / reconnected / post-stop session (`applied == None`) ALWAYS applies desired mode
+    for desired in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+        assert!(
+            should_send_repeat_mode_after_play(None, desired),
+            "fresh session must apply {desired:?}"
+        );
+    }
+
+    // Already applied matching mode -> suppress redundant post-play SetRepeatMode
+    for mode in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+        assert!(
+            !should_send_repeat_mode_after_play(Some(mode), mode),
+            "redundant SetRepeatMode({mode:?}) must be suppressed after play"
+        );
+    }
+
+    // Desired mode changed since last applied -> MUST send SetRepeatMode
+    assert!(should_send_repeat_mode_after_play(
+        Some(RepeatMode::Off),
+        RepeatMode::One
+    ));
+    assert!(should_send_repeat_mode_after_play(
+        Some(RepeatMode::All),
+        RepeatMode::One
+    ));
+    assert!(should_send_repeat_mode_after_play(
+        Some(RepeatMode::One),
+        RepeatMode::Off
+    ));
+    assert!(should_send_repeat_mode_after_play(
+        Some(RepeatMode::One),
+        RepeatMode::All
+    ));
+}
+
+#[test]
+fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantics() {
+    let t0 = sample_track("1000", Some("1000"), "Song 0", "Artist");
+    let t1 = sample_track("1001", Some("1001"), "Song 1", "Artist");
+    let t2 = sample_track("1002", Some("1002"), "Song 2", "Artist");
+    let q_next = sample_track("9001", Some("9001"), "Queued Next", "Artist Q");
+    let queue = vec![t0.clone(), t1.clone(), t2.clone()];
+    let empty_cache = HashMap::new();
+
+    // 1. RepeatOne manual "next" on middle track -> ExplicitStart to t2 (NOT dead bare SkipNext)
+    let r_mid = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        false,
+        &queue,
+        1,
+        &queue,
+        Some("1001"),
+        None,
+        Some("1001"),
+        None,
+        "Song 1",
+        "Artist",
+        &empty_cache,
+    );
+    assert_eq!(
+        r_mid,
+        ManualSkipRoute::ExplicitStart {
+            window: queue.clone(),
+            rel_selected: 2,
+            reason: "next_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+    if let ManualSkipRoute::ExplicitStart { window, rel_selected, .. } = &r_mid {
+        let plan = plan_window_playback(window, *rel_selected, RepeatMode::One).unwrap();
+        assert!(matches!(
+            plan.initial,
+            PlannedPlaybackSegment::Store { ref tracks, selected_index: 0 }
+                if tracks[0].id == "1002"
+        ));
+    }
+
+    // 2. RepeatOne manual "next" on last track wraps cleanly to index 0 (matching native_player.rs)
+    let r_wrap = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        false,
+        &queue,
+        2,
+        &queue,
+        Some("1002"),
+        None,
+        Some("1002"),
+        None,
+        "Song 2",
+        "Artist",
+        &empty_cache,
+    );
+    assert_eq!(
+        r_wrap,
+        ManualSkipRoute::ExplicitStart {
+            window: queue.clone(),
+            rel_selected: 0,
+            reason: "next_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+
+    // 3. RepeatOne manual "next" on single-track queue replays index 0
+    let single = vec![t0.clone()];
+    let r_single = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        false,
+        &single,
+        0,
+        &single,
+        Some("1000"),
+        None,
+        Some("1000"),
+        None,
+        "Song 0",
+        "Artist",
+        &empty_cache,
+    );
+    assert_eq!(
+        r_single,
+        ManualSkipRoute::ExplicitStart {
+            window: single.clone(),
+            rel_selected: 0,
+            reason: "next_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+
+    // 4. RepeatOne manual "next" respects pending_user_queue_next track inserted after current
+    let mut with_qn = queue.clone();
+    insert_track_after_current_in_queue(&mut with_qn, q_next.clone(), Some(0), None);
+    let r_qn = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        true,
+        &with_qn,
+        0,
+        &with_qn,
+        Some("1000"),
+        None,
+        Some("1000"),
+        None,
+        "Song 0",
+        "Artist",
+        &empty_cache,
+    );
+    assert_eq!(
+        r_qn,
+        ManualSkipRoute::ExplicitStart {
+            window: with_qn.clone(),
+            rel_selected: 1,
+            reason: "next_repeat_one",
+            adopt_pending_user_queue_next: true,
+        }
+    );
+    // And verify rollback-before-epoch invariant: if explicit start fails, pre-rollback removes q_next cleanly
+    let mut snap = SharedSnapshot::default();
+    snap.active = true;
+    snap.status = "Playing".to_string();
+    snap.cmd_epoch = 5;
+    snap.resolved_epoch = 5;
+    snap.settled_play_epoch = 5;
+    snap.pqi_id = Some(500);
+    snap.adam_id = Some("1000".to_string());
+    snap.title = "Song 0".to_string();
+    snap.artist = "Artist".to_string();
+    snap.queue_tracks = with_qn;
+    let removed = rollback_queue_next_from_shared_snapshot(
+        &mut snap,
+        5,
+        std::slice::from_ref(&q_next),
+        &empty_cache,
+    );
+    assert_eq!(removed, 1);
+    let saved = snap.clone();
+    snap.cmd_epoch = 6;
+    snap.resolved_epoch = 0;
+    snap.settled_play_epoch = 0;
+    snap.pending_play_tracks = true;
+    snap.transition_from_pqi = Some(500);
+    snap.restore_from_prev_backup(saved);
+    assert_eq!(snap.cmd_epoch, 5);
+    assert_eq!(snap.queue_tracks.len(), 3, "failed RepeatOne next must leave no phantom Play Next");
+    assert!(snap.is_playback_settled_for_queue_next());
+
+    // 5. RepeatOff without pending_queue_later still uses NativeSkip
+    assert_eq!(
+        resolve_manual_next_route(
+            RepeatMode::Off,
+            None,
+            false,
+            &queue,
+            1,
+            &queue,
+            Some("1001"),
+            None,
+            Some("1001"),
+            None,
+            "Song 1",
+            "Artist",
+            &empty_cache,
+        ),
+        ManualSkipRoute::NativeSkip
+    );
+
+    // 6. RepeatOne manual "prev": pos <= 3.0s explicitly retreats (and wraps 0 -> last); pos > 3.0s restarts via NativeSkip
+    assert_eq!(
+        resolve_manual_prev_route(
+            RepeatMode::One,
+            1.2,
+            false,
+            0,
+            2,
+            &queue,
+            2,
+            &queue,
+            Some("1002"),
+            None,
+            Some("1002"),
+            None,
+            "Song 2",
+            "Artist",
+            &empty_cache,
+        ),
+        ManualSkipRoute::ExplicitStart {
+            window: queue.clone(),
+            rel_selected: 1,
+            reason: "prev_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+    assert_eq!(
+        resolve_manual_prev_route(
+            RepeatMode::One,
+            0.5,
+            false,
+            0,
+            2,
+            &queue,
+            0,
+            &queue,
+            Some("1000"),
+            None,
+            Some("1000"),
+            None,
+            "Song 0",
+            "Artist",
+            &empty_cache,
+        ),
+        ManualSkipRoute::ExplicitStart {
+            window: queue.clone(),
+            rel_selected: 2,
+            reason: "prev_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+    assert_eq!(
+        resolve_manual_prev_route(
+            RepeatMode::One,
+            12.0,
+            false,
+            2,
+            2,
+            &queue,
+            2,
+            &queue,
+            Some("1002"),
+            None,
+            Some("1002"),
+            None,
+            "Song 2",
+            "Artist",
+            &empty_cache,
+        ),
+        ManualSkipRoute::NativeSkip,
+        "prev with pos > 3.0s under RepeatOne must restart current track at 0s as usual"
+    );
+
+    // 7. RepeatOff manual "prev": at loaded_queue_prefix_offset replays seamlessly; past prefix uses NativeSkip
+    assert_eq!(
+        resolve_manual_prev_route(
+            RepeatMode::Off,
+            1.0,
+            false,
+            2,
+            2,
+            &queue,
+            2,
+            &queue,
+            Some("1002"),
+            None,
+            Some("1002"),
+            None,
+            "Song 2",
+            "Artist",
+            &empty_cache,
+        ),
+        ManualSkipRoute::ExplicitStart {
+            window: queue.clone(),
+            rel_selected: 1,
+            reason: "prev_seamless_replay",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+    assert_eq!(
+        resolve_manual_prev_route(
+            RepeatMode::Off,
+            1.0,
+            false,
+            1,
+            2,
+            &queue,
+            2,
+            &queue,
+            Some("1002"),
+            None,
+            Some("1002"),
+            None,
+            "Song 2",
+            "Artist",
+            &empty_cache,
+        ),
+        ManualSkipRoute::NativeSkip
+    );
+
+    // 8. Duplicate track in playlist respects hint_pos for both next and prev under RepeatOne
+    let dup_q = vec![t0.clone(), t1.clone(), t0.clone(), t2.clone()];
+    let r_dup_next = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        false,
+        &dup_q,
+        2,
+        &dup_q,
+        Some("1000"),
+        None,
+        Some("1000"),
+        None,
+        "Song 0",
+        "Artist",
+        &empty_cache,
+    );
+    assert_eq!(
+        r_dup_next,
+        ManualSkipRoute::ExplicitStart {
+            window: dup_q.clone(),
+            rel_selected: 3,
+            reason: "next_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+    let r_dup_prev = resolve_manual_prev_route(
+        RepeatMode::One,
+        1.0,
+        false,
+        2,
+        3,
+        &dup_q,
+        2,
+        &dup_q,
+        Some("1000"),
+        None,
+        Some("1000"),
+        None,
+        "Song 0",
+        "Artist",
+        &empty_cache,
+    );
+    assert_eq!(
+        r_dup_prev,
+        ManualSkipRoute::ExplicitStart {
+            window: dup_q,
+            rel_selected: 1,
+            reason: "prev_repeat_one",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+
+    // 9. Large (>120) playlist under RepeatOne advances past window boundary & wraps full queue cleanly
+    let big: Vec<AgentTrackInput> = (0..150)
+        .map(|i| {
+            let id = format!("{}", 3000 + i);
+            sample_track(&id, Some(&id), &format!("Big {i}"), "Artist")
+        })
+        .collect();
+    let (win_start_slice, _) = slice_playback_window(&big, 0);
+    let r_big_cross = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        false,
+        win_start_slice,
+        119,
+        &big,
+        Some("3119"),
+        None,
+        Some("3119"),
+        None,
+        "Big 119",
+        "Artist",
+        &empty_cache,
+    );
+    match r_big_cross {
+        ManualSkipRoute::ExplicitStart { window, rel_selected, .. } => {
+            assert_eq!(window.len(), MAX_PLAYBACK_WINDOW);
+            assert_eq!(window[rel_selected].id, "3120");
+        }
+        other => panic!("expected ExplicitStart crossing 120-track window, got {other:?}"),
+    }
+    let r_big_wrap = resolve_manual_next_route(
+        RepeatMode::One,
+        None,
+        false,
+        &big[30..150],
+        119,
+        &big,
+        Some("3149"),
+        None,
+        Some("3149"),
+        None,
+        "Big 149",
+        "Artist",
+        &empty_cache,
+    );
+    match r_big_wrap {
+        ManualSkipRoute::ExplicitStart { window, rel_selected, .. } => {
+            assert_eq!(window.len(), MAX_PLAYBACK_WINDOW);
+            assert_eq!(rel_selected, 0);
+            assert_eq!(window[0].id, "3000");
+        }
+        other => panic!("expected ExplicitStart wrapping 149 -> 0, got {other:?}"),
+    }
 }

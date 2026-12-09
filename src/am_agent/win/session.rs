@@ -91,6 +91,7 @@ pub(in crate::am_agent::win) struct AgentSession {
     pub(in crate::am_agent::win) pending_queue_later: Option<PendingQueueLater>,
     pub(in crate::am_agent::win) pending_user_queue_next: Option<PendingUserQueueNext>,
     pub(in crate::am_agent::win) in_flight_store_queue_wait: Option<(Instant, usize)>,
+    pub(in crate::am_agent::win) applied_repeat_mode: Option<RepeatMode>,
     pub(in crate::am_agent::win) cmds: crate::amp_compat::PlaybackCommandTable,
     pub(in crate::am_agent::win) compat_report: crate::amp_compat::AmpCompatReport,
 }
@@ -331,6 +332,7 @@ impl AgentSession {
             pending_queue_later: None,
             pending_user_queue_next: None,
             in_flight_store_queue_wait: None,
+            applied_repeat_mode: None,
             cmds: compat_report.cmd_table,
             compat_report: compat_report.clone(),
         };
@@ -1371,6 +1373,24 @@ impl AgentSession {
         dispatched
     }
 
+    pub(in crate::am_agent::win) unsafe fn apply_desired_repeat_mode_if_needed(&mut self) {
+        let desired_rep = get_desired_repeat_mode();
+        if !should_send_repeat_mode_after_play(self.applied_repeat_mode, desired_rep) {
+            return;
+        }
+        if let Ok(resp) = self.exec_playback_cmd(
+            self.cmds.set_repeat_mode,
+            Some(PlistValue::dict([(
+                "repeat",
+                PlistValue::String(desired_rep.amp_str().to_string()),
+            )])),
+        ) {
+            if resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0) == 0 {
+                self.applied_repeat_mode = Some(desired_rep);
+            }
+        }
+    }
+
     pub(in crate::am_agent::win) unsafe fn try_flush_all_pending_queues(&mut self) {
         let _ = self.try_flush_pending_queue_later();
         let _ = self.try_flush_pending_user_queue_next();
@@ -1396,7 +1416,8 @@ impl AgentSession {
         self.cancel_pending_queue_later();
         let _ = self.cancel_pending_user_queue_next_with_rollback();
 
-        let Some(plan) = plan_window_playback(windowed, rel_selected) else {
+        let Some(plan) = plan_window_playback(windowed, rel_selected, get_desired_repeat_mode())
+        else {
             return Err(LibraryResolveError::NotSynced("无可播放曲目".to_string()));
         };
 
@@ -1461,20 +1482,21 @@ impl AgentSession {
             }
         };
 
-        self.last_queue = windowed.to_vec();
-        self.last_queue_pos = rel_selected.min(windowed.len().saturating_sub(1));
-        self.started_via_library_params = plan.started_via_library_params;
-        self.loaded_queue_prefix_offset = plan.loaded_prefix_offset;
-        self.loaded_queue_initial_end_offset = plan.loaded_initial_end_offset;
-
         let initial_err = resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0);
-        if initial_err == 0 && !plan.queue_later.is_empty() {
-            self.pending_queue_later = PendingQueueLater::new(
-                cmd_epoch,
-                plan.queue_later,
-                plan.started_via_library_params,
-                Instant::now(),
-            );
+        if initial_err == 0 {
+            self.last_queue = windowed.to_vec();
+            self.last_queue_pos = rel_selected.min(windowed.len().saturating_sub(1));
+            self.started_via_library_params = plan.started_via_library_params;
+            self.loaded_queue_prefix_offset = plan.loaded_prefix_offset;
+            self.loaded_queue_initial_end_offset = plan.loaded_initial_end_offset;
+            if !plan.queue_later.is_empty() {
+                self.pending_queue_later = PendingQueueLater::new(
+                    cmd_epoch,
+                    plan.queue_later,
+                    plan.started_via_library_params,
+                    Instant::now(),
+                );
+            }
         }
 
         Ok(WindowStartResult {
@@ -1759,6 +1781,7 @@ impl AgentSession {
                 .unwrap_or(0)
                 == 0
             {
+                vol_guard.sess.apply_desired_repeat_mode_if_needed();
                 if target_sec > 0.4 {
                     vol_guard.sess.wait_until_player_seekable(2_800);
                     let _ = vol_guard.sess.exec_playback_cmd(
@@ -2339,9 +2362,8 @@ impl AgentSession {
                         &self.cloud_lib_id_cache,
                     )
                     .unwrap_or(0);
-                    let win_start = anchor.saturating_sub(25);
-                    let win_end = (win_start + 120).min(all.len());
-                    all[win_start..win_end].to_vec()
+                    let (win, _) = slice_playback_window(all, anchor);
+                    win.to_vec()
                 })
                 .unwrap_or_default()
         };
@@ -2369,12 +2391,15 @@ impl AgentSession {
             .start_or_queue_tracks_window(&queue, selected_idx, "play", resume_cmd_ep, |_| {})
             .map_err(LibraryResolveError::into_message)?;
         let resp = started.response;
-        if resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0) == 0 && resume_sec > 1.5 {
-            self.wait_until_player_seekable(2_400);
-            let _ = self.exec_playback_cmd(
-                self.cmds.set_position_with_confirmation,
-                Some(PlistValue::dict([("currentTime", PlistValue::Real(resume_sec))])),
-            );
+        if resp.get("err").and_then(PlistValue::as_i64).unwrap_or(0) == 0 {
+            self.apply_desired_repeat_mode_if_needed();
+            if resume_sec > 1.5 {
+                self.wait_until_player_seekable(2_400);
+                let _ = self.exec_playback_cmd(
+                    self.cmds.set_position_with_confirmation,
+                    Some(PlistValue::dict([("currentTime", PlistValue::Real(resume_sec))])),
+                );
+            }
         }
         Ok(resp)
     }
