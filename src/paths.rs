@@ -80,6 +80,30 @@ fn active_test_override() -> Option<PathBuf> {
         .and_then(|g| g.clone())
 }
 
+pub(crate) fn is_cargo_test_exe_path(exe: &std::path::Path) -> bool {
+    let norm = exe.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let in_cargo_output_dir = norm.contains("\\target\\")
+        || norm.contains("\\debug\\deps\\")
+        || norm.contains("\\release\\deps\\")
+        || norm.contains("\\debug\\build\\")
+        || norm.contains("\\release\\build\\");
+    if !in_cargo_output_dir {
+        return false;
+    }
+    let fname = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        fname.as_str(),
+        "am-light.exe" | "am-light-setup.exe" | "am-light-viz.exe" | "viz_studio.exe"
+    ) {
+        return false;
+    }
+    norm.contains("\\deps\\") || norm.contains("\\build\\") || fname.contains('-')
+}
+
 /// Returns `true` when running inside a test harness or sandboxed verification process.
 pub fn is_test_sandbox() -> bool {
     if cfg!(test) || active_test_override().is_some() {
@@ -91,16 +115,8 @@ pub fn is_test_sandbox() -> bool {
         return true;
     }
     if let Ok(exe) = std::env::current_exe() {
-        let norm = exe.to_string_lossy().to_ascii_lowercase();
-        if norm.contains("\\target\\") && (norm.contains("\\deps\\") || norm.contains("-")) {
-            let fname = exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if fname != "am-light.exe" && fname != "am-light-setup.exe" {
-                return true;
-            }
+        if is_cargo_test_exe_path(&exe) {
+            return true;
         }
     }
     false
@@ -316,5 +332,27 @@ mod tests {
         assert!(stream_cache_dir().starts_with(&root));
         assert!(updates_dir().unwrap().starts_with(&root));
         assert!(web_am_profile_dir().starts_with(&root));
+    }
+
+    #[test]
+    fn cargo_test_exe_detection_covers_custom_target_dir_and_excludes_app_bins() {
+        assert!(is_cargo_test_exe_path(std::path::Path::new(
+            r"E:\amlight-swarm-wt-target-issue4\debug\deps\regression-8f91ab2c.exe"
+        )));
+        assert!(is_cargo_test_exe_path(std::path::Path::new(
+            r"E:\amlight-amlighter-target\debug\build\am-light\033ee7d0\out\am_light_lib-033ee7d0.exe"
+        )));
+        assert!(is_cargo_test_exe_path(std::path::Path::new(
+            r"C:\repo\target\debug\deps\am_light_lib-deadbeef.exe"
+        )));
+        assert!(!is_cargo_test_exe_path(std::path::Path::new(
+            r"C:\Program Files\AM-Light\AM-Light.exe"
+        )));
+        assert!(!is_cargo_test_exe_path(std::path::Path::new(
+            r"E:\amlight-amlighter-target\release\AM-Light.exe"
+        )));
+        assert!(!is_cargo_test_exe_path(std::path::Path::new(
+            r"C:\repo\target\release\AM-Light-Viz.exe"
+        )));
     }
 }

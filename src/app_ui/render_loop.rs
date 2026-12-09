@@ -1040,6 +1040,7 @@ impl AppUi {
             && !pending_home_settle
             && !r.has_active_artwork_fade()
             && !self.window_transition.is_active()
+            && !self.window_transition.is_holding_minimized_visual()
             && self.win_max_trans >= 0.998
             && self.cover_launch_anim.is_none()
             && self.cover_return_anim.is_none()
@@ -1515,9 +1516,7 @@ impl AppUi {
         };
         self.last_dirty_plan = dirty_plan.clone();
         if !r.begin_draw_dirty(Theme::BG_PRIMARY, &dirty_plan) {
-            if self.window_transition.take_needs_dcomp_reset() {
-                r.clear_window_transition_dcomp();
-            }
+            self.sync_window_transition_to_renderer(r);
             self.last_rendered_motion_seq = cur_global_motion_seq;
             return;
         }
@@ -2355,6 +2354,7 @@ impl AppUi {
             self.settled_home_baseline_valid = !self.has_active_ui_motion_excluding_motion_fade()
                 && !r.has_active_artwork_fade()
                 && !self.window_transition.is_active()
+                && !self.window_transition.is_holding_minimized_visual()
                 && self.win_max_trans >= 0.998
                 && self.cover_launch_anim.is_none()
                 && self.cover_return_anim.is_none()
