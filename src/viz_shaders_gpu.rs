@@ -8,9 +8,9 @@
 //! (`SwapDeviceContextState`) so Direct2D 1.1's cached pipeline state is never clobbered.
 
 use crate::theme::Color;
-use std::ffi::c_void;
-use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use crate::viz_shader_cache::{get_or_compile_hlsl, PrewarmShaderJob};
+use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
 };
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
@@ -32,7 +32,6 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// Selectable GPU-rendered Cloudy / Folia living backdrop preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +134,10 @@ pub struct OsuLazerParams {
     pub flash_alpha: f32,      // additive white beat flash inside disc (0.0..0.35)
     pub has_artwork: bool,     // when true, shader draws subtle translucent overlay inside disc so D2D circular album art shines cleanly through; when false, shader draws osu!lazer's iconic `#ff66ab -> #cc5289` vertical gradient + hollow TrianglesV2 inside the disc!
     pub accent_rgb: [f32; 3],  // cover accent (or osu pink `#ff66ab` default)
+    /// Toggle AudioLink derivative reactivity on full-stage rising hollow triangles.
+    pub tri_audiolink_enabled: bool,
+    /// Bass, LowMid, HighMid, Treble AudioLink derivative flux (0.0..1.0).
+    pub audiolink_bands: [f32; 4],
     /// 200 radial visualizer amplitudes (`LogoVisualisation.cs`: `bars_per_visualiser = 200`, `visualiser_rounds = 5`)
     pub bars_200: [f32; 200],
 }
@@ -159,6 +162,8 @@ impl Default for OsuLazerParams {
             flash_alpha: 0.0,
             has_artwork: false,
             accent_rgb: [1.0, 0.4, 171.0 / 255.0],
+            tri_audiolink_enabled: true,
+            audiolink_bands: [0.0; 4],
             bars_200: [0.0; 200],
         }
     }
@@ -831,13 +836,15 @@ float4 main(PSIn i) : SV_Target {
 /// `MenuSideFlashes` + `ripple` + `impactContainer` + `flashLayer`).
 const HLSL_PS_OSU_LAZER: &str = r#"
 cbuffer OsuLazerCB : register(b0) {
-    float4 uViewport;     // xy = size px, z = min(w, h) px, w = aspect
-    float4 uTiming;       // x = time_sec, y = tri_scroll_bg, z = tri_scroll_disc, w = rot_rad
-    float4 uDiscGeom;     // xy = center_uv, z = disc_radius_norm, w = has_artwork (1.0 / 0.0)
-    float4 uAudio;        // x = vis_alpha, y = kiai_blend, z = bass, w = beat_pulse
-    float4 uRings;        // x = ripple_scale, y = ripple_alpha, z = impact_scale, w = impact_alpha
-    float4 uAccentFlash;  // xyz = accent_rgb, w = flash_alpha
-    float4 uBars[50];     // 200 radial visualizer amplitudes packed 4 per float4
+    float4 uViewport;      // xy = size px, z = min(w, h) px, w = aspect
+    float4 uTiming;        // x = time_sec, y = tri_scroll_bg, z = tri_scroll_disc, w = rot_rad
+    float4 uDiscGeom;      // xy = center_uv, z = disc_radius_norm, w = has_artwork (1.0 / 0.0)
+    float4 uAudio;         // x = vis_alpha, y = kiai_blend, z = bass, w = beat_pulse
+    float4 uRings;         // x = ripple_scale, y = ripple_alpha, z = impact_scale, w = impact_alpha
+    float4 uAccentFlash;   // xyz = accent_rgb, w = flash_alpha
+    float4 uTriAudioLink;  // xyzw = Bass, LowMid, HighMid, Treble AudioLink derivative flux (0..1)
+    float4 uTriAlCtrl;     // x = tri_audiolink_enabled (1.0 / 0.0), y = max_band_pulse, zw = unused
+    float4 uBars[50];      // 200 radial visualizer amplitudes packed 4 per float4
 };
 
 struct PSIn {
@@ -949,9 +956,31 @@ float4 evalTriangleLayer(
     return float4(fillSum, fillLightSum, borderDarkSum, borderLightSum);
 }
 
-// Evaluates a full-stage parallax layer of rising hollow TrianglesV2 with an edge rim glow channel
-// for Chorus / Kiai visual lift. Returns float4(fillSum, borderWarmSum, borderCoolSum, rimGlowSum).
-float4 evalStageTriangleLayer(
+struct StageTriSample {
+    float fillSum;
+    float borderWarmSum;
+    float borderCoolSum;
+    float rimGlowSum;
+    float3 alEdgeRgb;
+    float3 alHaloRgb;
+};
+
+float sampleTriBand(int bIdx) {
+    return (bIdx == 0) ? uTriAudioLink.x
+        : ((bIdx == 1) ? uTriAudioLink.y
+            : ((bIdx == 2) ? uTriAudioLink.z : uTriAudioLink.w));
+}
+
+float3 triBandHue(int bIdx) {
+    // Band 0: rose-crimson, Band 1: electric cyan, Band 2: soft violet, Band 3: warm champagne-white.
+    return (bIdx == 0) ? float3(1.0, 0.34, 0.58)
+        : ((bIdx == 1) ? float3(0.22, 0.88, 1.0)
+            : ((bIdx == 2) ? float3(0.70, 0.46, 1.0) : float3(1.0, 0.88, 0.66)));
+}
+
+// Evaluates a full-stage parallax layer of rising hollow TrianglesV2 with optional AudioLink
+// per-band edge flare, luminous edge bloom, micro-scale pulse, and hue shift.
+StageTriSample evalStageTriangleLayer(
     float2 worldPx,
     float cellPx,
     float minRFrac,
@@ -959,14 +988,21 @@ float4 evalStageTriangleLayer(
     float borderFrac,
     float minBorderPx,
     float density,
-    float2 seed
+    float2 seed,
+    float3 baseWarmCol,
+    float3 baseCoolCol
 ) {
     float2 grid = worldPx / cellPx;
     float2 baseCell = floor(grid);
-    float fillSum = 0.0;
-    float borderWarmSum = 0.0;
-    float borderCoolSum = 0.0;
-    float rimGlowSum = 0.0;
+    StageTriSample res;
+    res.fillSum = 0.0;
+    res.borderWarmSum = 0.0;
+    res.borderCoolSum = 0.0;
+    res.rimGlowSum = 0.0;
+    res.alEdgeRgb = float3(0.0, 0.0, 0.0);
+    res.alHaloRgb = float3(0.0, 0.0, 0.0);
+
+    bool alEnabled = uTriAlCtrl.x > 0.5;
 
     [unroll]
     for (int oy = -1; oy <= 1; oy++) {
@@ -981,11 +1017,22 @@ float4 evalStageTriangleLayer(
             float rPol = hash12(cell + seed + float2(71.3, 11.9));
             float2 triCenter = (cell + 0.18 + 0.64 * rnd.yz) * cellPx;
             float halfBase = lerp(minRFrac, maxRFrac, rSize) * cellPx;
+
+            float bandFlux = 0.0;
+            float3 bandCol = float3(1.0, 1.0, 1.0);
+            if (alEnabled) {
+                float3 h = hash32(cell + seed + float2(37.1, 91.7));
+                int bIdx = (int)floor(h.z * 3.999);
+                bandFlux = saturate(sampleTriBand(bIdx));
+                bandCol = triBandHue(bIdx);
+                halfBase *= (1.0 + 0.08 * bandFlux);
+            }
+
             float2 local = worldPx - triCenter;
 
             float d = sdEquilateralTriangle(float2(local.x, -local.y), halfBase);
             float borderW = max(halfBase * borderFrac, minBorderPx);
-            float glowReach = borderW * 3.0 + 4.0;
+            float glowReach = borderW * (alEnabled ? (3.0 + 2.2 * bandFlux) : 3.0) + 4.0;
             if (d > glowReach) {
                 continue;
             }
@@ -1002,17 +1049,29 @@ float4 evalStageTriangleLayer(
                 * (1.0 - smoothstep(borderW * 0.5, glowReach, d))
                 * weight;
 
-            fillSum += outer * weight;
-            rimGlowSum += rimGlow;
-            if (rPol > 0.48) {
-                borderCoolSum += border * weight;
+            res.fillSum += outer * weight;
+            res.rimGlowSum += rimGlow;
+
+            if (alEnabled && bandFlux > 0.001) {
+                float edgeBoost = 1.0 + 2.4 * bandFlux;
+                float haloBoost = bandFlux * 0.42;
+                float hueShift = smoothstep(0.05, 0.85, bandFlux) * 0.88;
+                float3 baseEdgeCol = (rPol > 0.48) ? baseCoolCol : baseWarmCol;
+                float3 triCol = lerp(baseEdgeCol, bandCol, hueShift);
+                float alHalo = exp(-edgeDist / max(borderW * 2.1, 3.2))
+                    * (1.0 - smoothstep(borderW * 0.5, glowReach, d))
+                    * weight;
+                res.alEdgeRgb += triCol * (border * weight * edgeBoost);
+                res.alHaloRgb += bandCol * (alHalo * haloBoost);
+            } else if (rPol > 0.48) {
+                res.borderCoolSum += border * weight;
             } else {
-                borderWarmSum += border * weight;
+                res.borderWarmSum += border * weight;
             }
         }
     }
 
-    return float4(fillSum, borderWarmSum, borderCoolSum, rimGlowSum);
+    return res;
 }
 
 float4 main(PSIn i) : SV_Target {
@@ -1118,7 +1177,7 @@ float4 main(PSIn i) : SV_Target {
 
     // Stage Layer 0 (Far / Large geometric depth + crisp hollow borders).
     float2 stageP0 = float2(pos.x, pos.y + scrollBg * minDim * 0.24);
-    float4 st0 = evalStageTriangleLayer(
+    StageTriSample st0 = evalStageTriangleLayer(
         stageP0,
         minDim * 0.275,
         0.24,
@@ -1126,16 +1185,22 @@ float4 main(PSIn i) : SV_Target {
         0.048,
         1.65,
         0.58,
-        float2(11.3, 27.9)
+        float2(11.3, 27.9),
+        borderWarmCol,
+        borderCoolCol
     );
-    col += stageTriCol * (saturate(st0.x) * lerp(0.024, 0.046, kiai) * stageDepth);
-    col += borderWarmCol * (saturate(st0.y) * 0.088 * stageDepth * borderLift);
-    col += borderCoolCol * (saturate(st0.z) * 0.095 * stageDepth * borderLift);
-    col += kiaiRimTint * (saturate(st0.w) * 0.55 * stageDepth * rimLift);
+    col += stageTriCol * (saturate(st0.fillSum) * lerp(0.024, 0.046, kiai) * stageDepth);
+    col += borderWarmCol * (saturate(st0.borderWarmSum) * 0.088 * stageDepth * borderLift);
+    col += borderCoolCol * (saturate(st0.borderCoolSum) * 0.095 * stageDepth * borderLift);
+    col += min(st0.alEdgeRgb, float3(3.8, 3.8, 3.8)) * (0.092 * stageDepth * borderLift);
+    col += min(st0.alHaloRgb, float3(1.5, 1.5, 1.5)) * (0.34 * stageDepth);
+    col += kiaiRimTint * (saturate(st0.rimGlowSum) * 0.55 * stageDepth * rimLift);
 
     // Stage Layer 1 (Near / Medium-small razor-sharp hollow TriangleBorder).
     float2 stageP1 = float2(pos.x, pos.y + scrollBg * minDim * 0.44);
-    float4 st1 = evalStageTriangleLayer(
+    float3 st1WarmCol = lerp(borderWarmCol, float3(1.0, 0.90, 0.96), 0.24 * kiai);
+    float3 st1CoolCol = lerp(borderCoolCol, float3(0.92, 0.96, 1.0), 0.24 * kiai);
+    StageTriSample st1 = evalStageTriangleLayer(
         stageP1,
         minDim * 0.155,
         0.22,
@@ -1143,12 +1208,16 @@ float4 main(PSIn i) : SV_Target {
         0.062,
         1.45,
         0.56,
-        float2(63.1, 41.7)
+        float2(63.1, 41.7),
+        st1WarmCol,
+        st1CoolCol
     );
-    col += stageTriCol * (saturate(st1.x) * lerp(0.015, 0.030, kiai) * stageDepth);
-    col += lerp(borderWarmCol, float3(1.0, 0.90, 0.96), 0.24 * kiai) * (saturate(st1.y) * 0.125 * stageDepth * borderLift);
-    col += lerp(borderCoolCol, float3(0.92, 0.96, 1.0), 0.24 * kiai) * (saturate(st1.z) * 0.132 * stageDepth * borderLift);
-    col += lerp(kiaiRimTint, float3(1.0, 0.72, 0.92), 0.45) * (saturate(st1.w) * 0.68 * stageDepth * rimLift);
+    col += stageTriCol * (saturate(st1.fillSum) * lerp(0.015, 0.030, kiai) * stageDepth);
+    col += st1WarmCol * (saturate(st1.borderWarmSum) * 0.125 * stageDepth * borderLift);
+    col += st1CoolCol * (saturate(st1.borderCoolSum) * 0.132 * stageDepth * borderLift);
+    col += min(st1.alEdgeRgb, float3(3.8, 3.8, 3.8)) * (0.128 * stageDepth * borderLift);
+    col += min(st1.alHaloRgb, float3(1.5, 1.5, 1.5)) * (0.42 * stageDepth);
+    col += lerp(kiaiRimTint, float3(1.0, 0.72, 0.92), 0.45) * (saturate(st1.rimGlowSum) * 0.68 * stageDepth * rimLift);
 
     // ------------------------------------------------------------------------
     // 3. Expanding Additive `ripple` Ghost Ring (OsuLogo.cs:140, 326)
@@ -1378,7 +1447,7 @@ struct VizBackdropCB {
     leaves: [[f32; 4]; 6],
 }
 
-/// Strictly 16-byte aligned constant buffer for `HLSL_PS_OSU_LAZER` (56 x float4 = 896 bytes).
+/// Strictly 16-byte aligned constant buffer for `HLSL_PS_OSU_LAZER` (58 x float4 = 928 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct OsuLazerCB {
@@ -1388,117 +1457,68 @@ struct OsuLazerCB {
     audio: [f32; 4],
     rings: [f32; 4],
     accent_flash: [f32; 4],
+    u_tri_audiolink: [f32; 4],
+    u_tri_al_ctrl: [f32; 4],
     bars: [[f32; 4]; 50],
 }
 
 // ============================================================================
-// D3D11 Runtime Shader Compiler (d3dcompiler_47.dll — zero extra Cargo deps)
+// Shader Prewarm Descriptors (Backed by crate::viz_shader_cache)
 // ============================================================================
 
-type D3DCompileFn = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: *const u8,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: *const u8,
-    p_target: *const u8,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut *mut c_void,
-    pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
+const VS_CACHE_KEY: &str = "viz_backdrop_vs";
+const PS_SILK_CACHE_KEY: &str = "viz_silk";
+const PS_POOL_CACHE_KEY: &str = "viz_pool";
+const PS_LATENT_CACHE_KEY: &str = "viz_latent";
+const PS_OSU_LAZER_CACHE_KEY: &str = "viz_osu_lazer";
 
-fn load_d3d_compile() -> Option<(HMODULE, D3DCompileFn)> {
-    const CANDIDATES: &[&[u16]] = &[
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'7' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'6' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-    ];
-    unsafe {
-        for &wide in CANDIDATES {
-            if let Ok(hmod) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
-                if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr())) {
-                    let func: D3DCompileFn = std::mem::transmute(proc_ptr);
-                    return Some((hmod, func));
-                }
-            }
-        }
-    }
-    None
+fn silk_ps_source() -> String {
+    format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_SILK_BODY}")
 }
 
-fn compile_hlsl_with_warnings(
-    compile_fn: D3DCompileFn,
-    source: &str,
-    name_nul: &[u8],
-    target_nul: &[u8],
-) -> Result<(Vec<u8>, String), String> {
-    unsafe {
-        let mut code_raw: *mut c_void = std::ptr::null_mut();
-        let mut err_raw: *mut c_void = std::ptr::null_mut();
-        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-        let hr = compile_fn(
-            source.as_ptr() as *const c_void,
-            source.len(),
-            name_nul.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            b"main\0".as_ptr(),
-            target_nul.as_ptr(),
-            1 << 15,
-            0,
-            &mut code_raw,
-            &mut err_raw,
-        );
-        let err_msg = if !err_raw.is_null() {
-            let err_blob = ID3DBlob::from_raw(err_raw);
-            let ptr = err_blob.GetBufferPointer() as *const u8;
-            let len = err_blob.GetBufferSize();
-            if !ptr.is_null() && len > 0 {
-                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        if hr.is_err() || code_raw.is_null() {
-            return Err(format!(
-                "D3DCompile failed (hr={:#x}): {}",
-                hr.0 as u32,
-                err_msg.trim()
-            ));
-        }
-        let code_blob = ID3DBlob::from_raw(code_raw);
-        let ptr = code_blob.GetBufferPointer() as *const u8;
-        let len = code_blob.GetBufferSize();
-        if ptr.is_null() || len == 0 {
-            return Err("D3DCompile returned empty bytecode".to_string());
-        }
-        Ok((std::slice::from_raw_parts(ptr, len).to_vec(), err_msg))
-    }
+fn pool_ps_source() -> String {
+    format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_POOL_BODY}")
 }
 
-fn compile_hlsl(
-    compile_fn: D3DCompileFn,
-    source: &str,
-    name_nul: &[u8],
-    target_nul: &[u8],
-) -> Result<Vec<u8>, String> {
-    compile_hlsl_with_warnings(compile_fn, source, name_nul, target_nul).map(|(bc, _)| bc)
+fn latent_ps_source() -> String {
+    format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_FOLIA_LATENT_BODY}")
+}
+
+/// Returns the fullscreen vertex shader and all four pixel shaders so background prewarm threads
+/// can populate the RAM and disk DXBC cache before the user opens a visualizer mode.
+pub fn prewarm_jobs() -> Vec<PrewarmShaderJob> {
+    vec![
+        (
+            VS_CACHE_KEY,
+            HLSL_VS_FULLSCREEN.to_string(),
+            b"viz_vs.hlsl\0",
+            b"vs_4_0\0",
+        ),
+        (
+            PS_SILK_CACHE_KEY,
+            silk_ps_source(),
+            b"cloudy_silk.hlsl\0",
+            b"ps_4_0\0",
+        ),
+        (
+            PS_POOL_CACHE_KEY,
+            pool_ps_source(),
+            b"cloudy_pool.hlsl\0",
+            b"ps_4_0\0",
+        ),
+        (
+            PS_LATENT_CACHE_KEY,
+            latent_ps_source(),
+            b"folia_latent.hlsl\0",
+            b"ps_4_0\0",
+        ),
+        (
+            PS_OSU_LAZER_CACHE_KEY,
+            HLSL_PS_OSU_LAZER.to_string(),
+            b"osu_lazer.hlsl\0",
+            b"ps_4_0\0",
+        ),
+    ]
 }
 
 // ============================================================================
@@ -1634,19 +1654,19 @@ fn resolve_osu_lazer_target_size(width_px: u32, height_px: u32) -> (u32, u32) {
 // VizShadersGpu Engine
 // ============================================================================
 
-/// Native Direct3D 11 HLSL renderer for Cloudy Silk, Cloudy Summer Pool, and Folia Latent.
+/// Native Direct3D 11 HLSL renderer for Cloudy Silk, Cloudy Summer Pool, Folia Latent, and
+/// osu!lazer visualizers with lazy per-shader DXBC compilation backed by `crate::viz_shader_cache`.
 pub struct VizShadersGpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     ctx1: ID3D11DeviceContext1,
     ctx_state: ID3DDeviceContextState,
-    _compiler_mod: HMODULE,
 
     vs_quad: ID3D11VertexShader,
-    ps_silk: ID3D11PixelShader,
-    ps_pool: ID3D11PixelShader,
-    ps_latent: ID3D11PixelShader,
-    ps_osu_lazer: ID3D11PixelShader,
+    ps_silk: Option<ID3D11PixelShader>,
+    ps_pool: Option<ID3D11PixelShader>,
+    ps_latent: Option<ID3D11PixelShader>,
+    ps_osu_lazer: Option<ID3D11PixelShader>,
     cb_viz: ID3D11Buffer,
     cb_osu_lazer: ID3D11Buffer,
     blend_replace: ID3D11BlendState,
@@ -1656,25 +1676,15 @@ pub struct VizShadersGpu {
 }
 
 impl VizShadersGpu {
-    /// Compiles all 3 HLSL backdrop pixel shaders + fullscreen triangle VS via `d3dcompiler_47.dll`
-    /// and initializes an isolated `ID3DDeviceContextState` on `device`.
+    /// Initializes lightweight D3D11 pipeline state and loads/compiles only the fullscreen
+    /// vertex shader via `crate::viz_shader_cache`. Pixel shaders compile lazily on first use.
     pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
-        let (compiler_mod, compile_fn) =
-            load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
-
-        let silk_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_SILK_BODY}");
-        let pool_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_POOL_BODY}");
-        let latent_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_FOLIA_LATENT_BODY}");
-
-        let vs_bc = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"viz_vs.hlsl\0", b"vs_4_0\0")?;
-        let ps_silk_bc =
-            compile_hlsl(compile_fn, &silk_src, b"cloudy_silk.hlsl\0", b"ps_4_0\0")?;
-        let ps_pool_bc =
-            compile_hlsl(compile_fn, &pool_src, b"cloudy_pool.hlsl\0", b"ps_4_0\0")?;
-        let ps_latent_bc =
-            compile_hlsl(compile_fn, &latent_src, b"folia_latent.hlsl\0", b"ps_4_0\0")?;
-        let ps_osu_lazer_bc =
-            compile_hlsl(compile_fn, HLSL_PS_OSU_LAZER, b"osu_lazer.hlsl\0", b"ps_4_0\0")?;
+        let vs_bc = get_or_compile_hlsl(
+            VS_CACHE_KEY,
+            HLSL_VS_FULLSCREEN,
+            b"viz_vs.hlsl\0",
+            b"vs_4_0\0",
+        )?;
 
         unsafe {
             let device1: ID3D11Device1 = device
@@ -1708,18 +1718,6 @@ impl VizShadersGpu {
                 .CreateVertexShader(&vs_bc, None, Some(&mut vs_opt))
                 .map_err(|e| format!("CreateVertexShader failed: {e}"))?;
             let vs_quad = vs_opt.ok_or_else(|| "vs_quad null".to_string())?;
-
-            let create_ps = |bc: &[u8], label: &str| -> Result<ID3D11PixelShader, String> {
-                let mut ps_opt: Option<ID3D11PixelShader> = None;
-                device
-                    .CreatePixelShader(bc, None, Some(&mut ps_opt))
-                    .map_err(|e| format!("CreatePixelShader {label} failed: {e}"))?;
-                ps_opt.ok_or_else(|| format!("{label} null"))
-            };
-            let ps_silk = create_ps(&ps_silk_bc, "ps_silk")?;
-            let ps_pool = create_ps(&ps_pool_bc, "ps_pool")?;
-            let ps_latent = create_ps(&ps_latent_bc, "ps_latent")?;
-            let ps_osu_lazer = create_ps(&ps_osu_lazer_bc, "ps_osu_lazer")?;
 
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: ((std::mem::size_of::<VizBackdropCB>() as u32) + 15) & !15,
@@ -1793,18 +1791,94 @@ impl VizShadersGpu {
                 ctx,
                 ctx1,
                 ctx_state,
-                _compiler_mod: compiler_mod,
                 vs_quad,
-                ps_silk,
-                ps_pool,
-                ps_latent,
-                ps_osu_lazer,
+                ps_silk: None,
+                ps_pool: None,
+                ps_latent: None,
+                ps_osu_lazer: None,
                 cb_viz,
                 cb_osu_lazer,
                 blend_replace,
                 raster_scissor,
                 surface: None,
             })
+        }
+    }
+
+    fn compile_pixel_shader(
+        device: &ID3D11Device,
+        cache_key: &str,
+        source: &str,
+        name_nul: &[u8],
+    ) -> Result<ID3D11PixelShader, String> {
+        let bc = get_or_compile_hlsl(cache_key, source, name_nul, b"ps_4_0\0")?;
+        unsafe {
+            let mut ps_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&bc, None, Some(&mut ps_opt))
+                .map_err(|e| format!("CreatePixelShader {cache_key} failed: {e}"))?;
+            ps_opt.ok_or_else(|| format!("{cache_key} null"))
+        }
+    }
+
+    fn ensure_backdrop_ps(&mut self, preset: CloudyBackdropPreset) -> Option<ID3D11PixelShader> {
+        let slot = match preset {
+            CloudyBackdropPreset::Silk => &mut self.ps_silk,
+            CloudyBackdropPreset::Pool => &mut self.ps_pool,
+            CloudyBackdropPreset::Latent => &mut self.ps_latent,
+        };
+        if let Some(ref ps) = slot {
+            return Some(ps.clone());
+        }
+        let (cache_key, source, name_nul): (&str, String, &[u8]) = match preset {
+            CloudyBackdropPreset::Silk => {
+                (PS_SILK_CACHE_KEY, silk_ps_source(), b"cloudy_silk.hlsl\0")
+            }
+            CloudyBackdropPreset::Pool => {
+                (PS_POOL_CACHE_KEY, pool_ps_source(), b"cloudy_pool.hlsl\0")
+            }
+            CloudyBackdropPreset::Latent => (
+                PS_LATENT_CACHE_KEY,
+                latent_ps_source(),
+                b"folia_latent.hlsl\0",
+            ),
+        };
+        match Self::compile_pixel_shader(&self.device, cache_key, &source, name_nul) {
+            Ok(ps) => {
+                *slot = Some(ps.clone());
+                Some(ps)
+            }
+            Err(err) => {
+                crate::logger::warn(
+                    "viz_gpu",
+                    &format!("lazy compile '{cache_key}' failed: {err}"),
+                );
+                None
+            }
+        }
+    }
+
+    fn ensure_osu_lazer_ps(&mut self) -> Option<ID3D11PixelShader> {
+        if let Some(ref ps) = self.ps_osu_lazer {
+            return Some(ps.clone());
+        }
+        match Self::compile_pixel_shader(
+            &self.device,
+            PS_OSU_LAZER_CACHE_KEY,
+            HLSL_PS_OSU_LAZER,
+            b"osu_lazer.hlsl\0",
+        ) {
+            Ok(ps) => {
+                self.ps_osu_lazer = Some(ps.clone());
+                Some(ps)
+            }
+            Err(err) => {
+                crate::logger::warn(
+                    "viz_gpu",
+                    &format!("lazy compile '{PS_OSU_LAZER_CACHE_KEY}' failed: {err}"),
+                );
+                None
+            }
         }
     }
 
@@ -1870,6 +1944,8 @@ impl VizShadersGpu {
             return None;
         }
 
+        let ps = self.ensure_backdrop_ps(params.preset)?;
+
         let (tw, th) = resolve_target_size(width_px, height_px, params.preset);
         let need_alloc = match &self.surface {
             Some(s) => s.width != tw || s.height != th,
@@ -1933,12 +2009,6 @@ impl VizShadersGpu {
             leaves: params.leaves,
         };
 
-        let ps = match params.preset {
-            CloudyBackdropPreset::Silk => &self.ps_silk,
-            CloudyBackdropPreset::Pool => &self.ps_pool,
-            CloudyBackdropPreset::Latent => &self.ps_latent,
-        };
-
         unsafe {
             let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
             if !self.write_cb(&cb) {
@@ -1948,7 +2018,7 @@ impl VizShadersGpu {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(ps, None);
+            self.ctx.PSSetShader(&ps, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
             let cbs = [Some(self.cb_viz.clone())];
@@ -1992,6 +2062,8 @@ impl VizShadersGpu {
             return None;
         }
 
+        let ps_osu = self.ensure_osu_lazer_ps()?;
+
         let (tw, th) = resolve_osu_lazer_target_size(width_px, height_px);
         let need_alloc = match &self.surface {
             Some(s) => s.width != tw || s.height != th,
@@ -2011,6 +2083,31 @@ impl VizShadersGpu {
             slot[2] = clean_f32(params.bars_200[base + 2], 0.0).clamp(0.0, 1.5);
             slot[3] = clean_f32(params.bars_200[base + 3], 0.0).clamp(0.0, 1.5);
         }
+
+        let tri_audiolink = if params.tri_audiolink_enabled {
+            [
+                clean_f32(params.audiolink_bands[0], 0.0).clamp(0.0, 1.0),
+                clean_f32(params.audiolink_bands[1], 0.0).clamp(0.0, 1.0),
+                clean_f32(params.audiolink_bands[2], 0.0).clamp(0.0, 1.0),
+                clean_f32(params.audiolink_bands[3], 0.0).clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0; 4]
+        };
+        let max_band_pulse = tri_audiolink[0]
+            .max(tri_audiolink[1])
+            .max(tri_audiolink[2])
+            .max(tri_audiolink[3]);
+        let tri_al_ctrl = [
+            if params.tri_audiolink_enabled {
+                1.0
+            } else {
+                0.0
+            },
+            max_band_pulse,
+            0.0,
+            0.0,
+        ];
 
         let tw_f = tw as f32;
         let th_f = th as f32;
@@ -2046,6 +2143,8 @@ impl VizShadersGpu {
                 clean_f32(params.accent_rgb[2], 171.0 / 255.0).clamp(0.0, 1.0),
                 clean_f32(params.flash_alpha, 0.0).clamp(0.0, 1.0),
             ],
+            u_tri_audiolink: tri_audiolink,
+            u_tri_al_ctrl: tri_al_ctrl,
             bars: packed_bars,
         };
 
@@ -2058,7 +2157,7 @@ impl VizShadersGpu {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(&self.ps_osu_lazer, None);
+            self.ctx.PSSetShader(&ps_osu, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
             let cbs = [Some(self.cb_osu_lazer.clone())];
@@ -2197,26 +2296,163 @@ mod tests {
 
     #[test]
     fn all_hlsl_shaders_compile_with_zero_warnings() {
-        let (_hmod, compile_fn) =
-            load_d3d_compile().expect("d3dcompiler_47.dll must be available on Windows");
-        let silk_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_SILK_BODY}");
-        let pool_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_CLOUDY_POOL_BODY}");
-        let latent_src = format!("{HLSL_CB_DECLARATION}\n{HLSL_PS_FOLIA_LATENT_BODY}");
-        let cases: &[(&str, &str, &[u8], &[u8])] = &[
-            ("vs_fullscreen", HLSL_VS_FULLSCREEN, b"viz_vs.hlsl\0", b"vs_4_0\0"),
-            ("ps_silk", &silk_src, b"cloudy_silk.hlsl\0", b"ps_4_0\0"),
-            ("ps_pool", &pool_src, b"cloudy_pool.hlsl\0", b"ps_4_0\0"),
-            ("ps_latent", &latent_src, b"folia_latent.hlsl\0", b"ps_4_0\0"),
-            ("ps_osu_lazer", HLSL_PS_OSU_LAZER, b"osu_lazer.hlsl\0", b"ps_4_0\0"),
-        ];
-        for &(label, src, name, target) in cases {
-            let (bc, warnings) = compile_hlsl_with_warnings(compile_fn, src, name, target)
-                .unwrap_or_else(|e| panic!("{label} compile failed: {e}"));
-            assert!(bc.len() > 64, "{label} produced unexpectedly small bytecode");
+        let jobs = prewarm_jobs();
+        assert_eq!(
+            jobs.len(),
+            5,
+            "prewarm_jobs must return 1 VS + 4 PS descriptors"
+        );
+        let keys: Vec<&str> = jobs.iter().map(|(k, _, _, _)| *k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "viz_backdrop_vs",
+                "viz_silk",
+                "viz_pool",
+                "viz_latent",
+                "viz_osu_lazer",
+            ]
+        );
+        for (cache_key, src, name, target) in jobs {
+            let (bc, warnings) =
+                crate::viz_shader_cache::compile_hlsl_with_warnings(&src, name, target)
+                    .unwrap_or_else(|e| panic!("{cache_key} compile failed: {e}"));
+            assert!(
+                bc.len() > 64,
+                "{cache_key} produced unexpectedly small bytecode"
+            );
             assert!(
                 warnings.trim().is_empty(),
-                "{label} emitted HLSL compiler warnings:\n{warnings}"
+                "{cache_key} emitted HLSL compiler warnings:\n{warnings}"
             );
+        }
+    }
+
+    #[test]
+    fn lazy_init_prewarm_and_cached_osu_lazer_timings() {
+        use std::time::Instant;
+
+        let jobs = prewarm_jobs();
+        assert_eq!(jobs.len(), 5);
+
+        let width: u32 = 320;
+        let height: u32 = 180;
+        let hwnd = create_hidden_test_window(width as i32, height as i32);
+        let mut renderer =
+            D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new offscreen host");
+        let d3d = renderer.d3d_device().expect("D3D11 device must be available");
+
+        let t_new_cold = Instant::now();
+        let mut gpu = VizShadersGpu::new(&d3d, renderer.d2d_dc())
+            .expect("VizShadersGpu::new must succeed lazily with only VS");
+        let new_cold_ms = t_new_cold.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(
+            gpu.ps_silk.is_none()
+                && gpu.ps_pool.is_none()
+                && gpu.ps_latent.is_none()
+                && gpu.ps_osu_lazer.is_none(),
+            "VizShadersGpu::new must compile zero pixel shaders upfront"
+        );
+
+        let params = OsuLazerParams {
+            time_sec: 1.25,
+            tri_scroll_bg: 0.40,
+            tri_scroll_disc: 0.55,
+            tri_audiolink_enabled: true,
+            audiolink_bands: [0.85, 0.75, 0.65, 0.55],
+            ..OsuLazerParams::default()
+        };
+
+        // First render_osu_lazer lazily compiles/loads only ps_osu_lazer.
+        renderer.begin_draw(Color::rgb(0, 0, 0));
+        let t_first_render = Instant::now();
+        let bmp = gpu
+            .render_osu_lazer(renderer.d2d_dc(), width, height, &params)
+            .expect("first lazy render_osu_lazer must succeed")
+            .clone();
+        let first_render_ms = t_first_render.elapsed().as_secs_f64() * 1000.0;
+        renderer.draw_d2d_bitmap(
+            &bmp,
+            RectF::new(0.0, 0.0, width as f32, height as f32),
+            0.0,
+            1.0,
+        );
+        renderer.end_draw_and_present(false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        assert!(gpu.ps_osu_lazer.is_some());
+        assert!(
+            gpu.ps_silk.is_none() && gpu.ps_pool.is_none() && gpu.ps_latent.is_none(),
+            "rendering osu_lazer must not eagerly compile Cloudy/Folia pixel shaders"
+        );
+
+        // Measure 5 warm VizShadersGpu::new() + 5 warm cached first-render cycles + 5 steady frames.
+        const RUNS: usize = 5;
+        let mut new_warm_ms = [0.0f64; RUNS];
+        let mut cached_first_render_ms = [0.0f64; RUNS];
+        let mut steady_frame_ms = [0.0f64; RUNS];
+        for i in 0..RUNS {
+            let t0 = Instant::now();
+            let mut warm_gpu = VizShadersGpu::new(&d3d, renderer.d2d_dc())
+                .expect("warm VizShadersGpu::new must succeed");
+            new_warm_ms[i] = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(warm_gpu.ps_osu_lazer.is_none());
+
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let t1 = Instant::now();
+            let warm_bmp = warm_gpu
+                .render_osu_lazer(renderer.d2d_dc(), width, height, &params)
+                .expect("warm cached render_osu_lazer must succeed")
+                .clone();
+            cached_first_render_ms[i] = t1.elapsed().as_secs_f64() * 1000.0;
+            renderer.draw_d2d_bitmap(
+                &warm_bmp,
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                0.0,
+                1.0,
+            );
+            renderer.end_draw_and_present(false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let t2 = Instant::now();
+            let steady_bmp = warm_gpu
+                .render_osu_lazer(renderer.d2d_dc(), width, height, &params)
+                .expect("steady render_osu_lazer must succeed")
+                .clone();
+            steady_frame_ms[i] = t2.elapsed().as_secs_f64() * 1000.0;
+            renderer.draw_d2d_bitmap(
+                &steady_bmp,
+                RectF::new(0.0, 0.0, width as f32, height as f32),
+                0.0,
+                1.0,
+            );
+            renderer.end_draw_and_present(false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        }
+        new_warm_ms.sort_by(|a, b| a.total_cmp(b));
+        cached_first_render_ms.sort_by(|a, b| a.total_cmp(b));
+        steady_frame_ms.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "[viz_shaders_gpu] init_first={:.3} ms, render_osu_first={:.3} ms | 5-run median (min..max): new_warm={:.3} ms ({:.3}..{:.3} ms), render_osu_ram_cached={:.3} ms ({:.3}..{:.3} ms), render_osu_steady={:.3} ms ({:.3}..{:.3} ms)",
+            new_cold_ms,
+            first_render_ms,
+            new_warm_ms[RUNS / 2],
+            new_warm_ms[0],
+            new_warm_ms[RUNS - 1],
+            cached_first_render_ms[RUNS / 2],
+            cached_first_render_ms[0],
+            cached_first_render_ms[RUNS - 1],
+            steady_frame_ms[RUNS / 2],
+            steady_frame_ms[0],
+            steady_frame_ms[RUNS - 1],
+        );
+
+        drop(gpu);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 
@@ -2426,6 +2662,11 @@ mod tests {
             (OsuLazerParams::default().disc_radius_norm - 0.315).abs() < 1e-6,
             "default disc_radius_norm must be 0.315"
         );
+        assert!(
+            OsuLazerParams::default().tri_audiolink_enabled,
+            "default tri_audiolink_enabled must be true"
+        );
+        assert_eq!(OsuLazerParams::default().audiolink_bands, [0.0; 4]);
 
         let width: u32 = 1280;
         let height: u32 = 800;
@@ -2512,6 +2753,7 @@ mod tests {
             has_artwork: false,
             accent_rgb: [1.0, 0.4, 171.0 / 255.0],
             bars_200: verse_bars,
+            ..OsuLazerParams::default()
         };
 
         let kiai_params = OsuLazerParams {
@@ -2533,6 +2775,7 @@ mod tests {
             has_artwork: false,
             accent_rgb: [1.0, 0.4, 171.0 / 255.0],
             bars_200: kiai_bars,
+            ..OsuLazerParams::default()
         };
 
         let render_frame = |renderer: &mut D2DRenderer,
@@ -2897,6 +3140,153 @@ mod tests {
         assert!(
             tri_diff > 4000,
             "advancing tri_scroll_bg and tri_scroll_disc must visibly animate triangles, got {tri_diff} changed pixels"
+        );
+
+        // Behavioral check 6: toggleable AudioLink reactivity on background rising hollow triangles.
+        let tri_al_off_params = OsuLazerParams {
+            tri_audiolink_enabled: false,
+            audiolink_bands: [0.95, 0.90, 0.85, 0.80],
+            ..verse_params
+        };
+        let tri_al_on_params = OsuLazerParams {
+            tri_audiolink_enabled: true,
+            audiolink_bands: [0.95, 0.90, 0.85, 0.80],
+            ..verse_params
+        };
+        let tri_al_quiet_params = OsuLazerParams {
+            tri_audiolink_enabled: true,
+            audiolink_bands: [0.0; 4],
+            ..verse_params
+        };
+
+        let tri_al_off_bgra = render_frame(
+            &mut renderer,
+            &mut gpu,
+            &tri_al_off_params,
+            Some("preview_osu_tri_al_off.png"),
+        );
+        let tri_al_on_bgra = render_frame(
+            &mut renderer,
+            &mut gpu,
+            &tri_al_on_params,
+            Some("preview_osu_tri_al_on.png"),
+        );
+        let tri_al_quiet_bgra =
+            render_frame(&mut renderer, &mut gpu, &tri_al_quiet_params, None);
+
+        assert_eq!(
+            tri_al_quiet_bgra, tri_al_off_bgra,
+            "AudioLink triangles ON with zero flux must remain pixel-identical to OFF"
+        );
+
+        let mut al_off_stage_luma_sum = 0.0f64;
+        let mut al_on_stage_luma_sum = 0.0f64;
+        let mut al_off_stage_max_luma = 0u8;
+        let mut al_on_stage_max_luma = 0u8;
+        let mut al_stage_px = 0usize;
+        let mut al_brightened_px = 0usize;
+        let mut al_on_hue_rose = 0usize;
+        let mut al_on_hue_cyan = 0usize;
+        let mut al_on_hue_violet = 0usize;
+        let mut al_on_hue_champagne = 0usize;
+        let mut al_off_chroma_px = 0usize;
+        let mut al_on_chroma_px = 0usize;
+        let mut center_cookie_diff_px = 0usize;
+        let mut white_rim_diff_px = 0usize;
+
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let ob = tri_al_off_bgra[idx] as i32;
+                let og = tri_al_off_bgra[idx + 1] as i32;
+                let or = tri_al_off_bgra[idx + 2] as i32;
+                let oluma = ((or * 299 + og * 587 + ob * 114) / 1000) as u8;
+
+                let nb = tri_al_on_bgra[idx] as i32;
+                let ng = tri_al_on_bgra[idx + 1] as i32;
+                let nr = tri_al_on_bgra[idx + 2] as i32;
+                let nluma = ((nr * 299 + ng * 587 + nb * 114) / 1000) as u8;
+
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let dist = dx.hypot(dy);
+
+                if dist < verse_disc_r * 0.88 && (ob != nb || og != ng || or != nr) {
+                    center_cookie_diff_px += 1;
+                }
+                if (dist - verse_ring_mid_r).abs() < verse_disc_r * 0.015
+                    && (ob != nb || og != ng || or != nr)
+                {
+                    white_rim_diff_px += 1;
+                }
+                if dist > verse_disc_r + min_dim * 0.185 {
+                    al_stage_px += 1;
+                    al_off_stage_luma_sum += oluma as f64;
+                    al_on_stage_luma_sum += nluma as f64;
+                    al_off_stage_max_luma = al_off_stage_max_luma.max(oluma);
+                    al_on_stage_max_luma = al_on_stage_max_luma.max(nluma);
+
+                    let o_chroma = or.max(og).max(ob) - or.min(og).min(ob);
+                    let n_chroma = nr.max(ng).max(nb) - nr.min(ng).min(nb);
+                    if o_chroma >= 24 {
+                        al_off_chroma_px += 1;
+                    }
+                    if n_chroma >= 24 {
+                        al_on_chroma_px += 1;
+                    }
+
+                    let dr = nr - or;
+                    let dg = ng - og;
+                    let db = nb - ob;
+                    if nluma >= oluma.saturating_add(16) {
+                        al_brightened_px += 1;
+                        if dr > dg + 12 && dr > db + 4 {
+                            al_on_hue_rose += 1;
+                        } else if db > dr + 12 && dg > dr + 10 {
+                            al_on_hue_cyan += 1;
+                        } else if db > dg + 10 && dr > dg + 4 {
+                            al_on_hue_violet += 1;
+                        } else if dr >= dg && dg > db + 4 {
+                            al_on_hue_champagne += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let al_off_mean = al_off_stage_luma_sum / (al_stage_px.max(1) as f64);
+        let al_on_mean = al_on_stage_luma_sum / (al_stage_px.max(1) as f64);
+        let active_hue_buckets = [
+            al_on_hue_rose,
+            al_on_hue_cyan,
+            al_on_hue_violet,
+            al_on_hue_champagne,
+        ]
+        .into_iter()
+        .filter(|&n| n >= 200)
+        .count();
+
+        println!(
+            "[viz_shaders_gpu] tri_audiolink off vs on: mean_luma={al_off_mean:.2}->{al_on_mean:.2}, max_luma={al_off_stage_max_luma}->{al_on_stage_max_luma}, brightened_px={al_brightened_px}, chroma_px={al_off_chroma_px}->{al_on_chroma_px}, hue_px=(rose={al_on_hue_rose}, cyan={al_on_hue_cyan}, violet={al_on_hue_violet}, champagne={al_on_hue_champagne}), cookie_diff={center_cookie_diff_px}, rim_diff={white_rim_diff_px}"
+        );
+
+        assert_eq!(
+            center_cookie_diff_px, 0,
+            "center pink cookie must remain pixel-identical when toggling AudioLink triangles"
+        );
+        assert_eq!(
+            white_rim_diff_px, 0,
+            "white osu! rim must remain pixel-identical when toggling AudioLink triangles"
+        );
+        assert!(
+            al_on_mean > al_off_mean + 2.5
+                && al_on_stage_max_luma >= al_off_stage_max_luma.saturating_add(30)
+                && al_brightened_px > 5_000,
+            "AudioLink triangles ON must strictly brighten outer stage triangles (mean {al_off_mean:.2}->{al_on_mean:.2}, max {al_off_stage_max_luma}->{al_on_stage_max_luma}, brightened_px={al_brightened_px})"
+        );
+        assert!(
+            al_on_chroma_px > al_off_chroma_px + 5_000 && active_hue_buckets >= 3,
+            "AudioLink triangles ON must produce multi-hue chromatic spread (chroma {al_off_chroma_px}->{al_on_chroma_px}, active_hue_buckets={active_hue_buckets}: rose={al_on_hue_rose}, cyan={al_on_hue_cyan}, violet={al_on_hue_violet}, champagne={al_on_hue_champagne})"
         );
 
         drop(gpu);
