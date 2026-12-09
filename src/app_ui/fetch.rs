@@ -309,6 +309,7 @@ impl AppUi {
         bypass_cache: bool,
     ) {
         self.lyrics_fetched_with_dur = duration_sec;
+        self.lyrics_manual_override_key.clear();
         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
         let req_seq = self.lyrics_req_seq;
         let pref = self.lyrics_view.source_pref;

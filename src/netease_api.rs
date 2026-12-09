@@ -2821,6 +2821,135 @@ pub async fn search_songs_only(
     Ok(songs)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetEaseLyricSearchCandidate {
+    pub id: i64,
+    pub name: String,
+    pub artists: String,
+    pub album: String,
+    pub alias: String,
+    pub duration_sec: f64,
+}
+
+/// Parses NetEase `/api/cloudsearch/pc` (`ar`/`al`/`dt`/`alia`) or legacy `/api/search/get`
+/// (`artists`/`album`/`duration`/`alias`) song arrays into lightweight lyric-matching candidates.
+pub fn parse_netease_search_candidates_json(json: &Value) -> Vec<NetEaseLyricSearchCandidate> {
+    let Some(songs) = json.pointer("/result/songs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(songs.len());
+    for s in songs {
+        let Some(id) = s.get("id").and_then(extract_positive_i64) else {
+            continue;
+        };
+        let name = s
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let artists = s
+            .get("ar")
+            .or_else(|| s.get("artists"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let album = s
+            .get("al")
+            .or_else(|| s.get("album"))
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let alias = s
+            .get("alia")
+            .or_else(|| s.get("alias"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let dur_ms = s
+            .get("dt")
+            .or_else(|| s.get("duration"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let duration_sec = if dur_ms.is_finite() && dur_ms > 0.0 {
+            if dur_ms > 1000.0 {
+                dur_ms / 1000.0
+            } else {
+                dur_ms
+            }
+        } else {
+            0.0
+        };
+        out.push(NetEaseLyricSearchCandidate {
+            id,
+            name,
+            artists,
+            album,
+            alias,
+            duration_sec,
+        });
+    }
+    out
+}
+
+/// Authenticated EAPI `/api/cloudsearch/pc` candidate search for strict lyrics matching
+/// (using active NetEase cookie, with plain `/api/cloudsearch/pc` and `/api/search/get` fallbacks).
+pub async fn search_song_candidates_for_match(
+    query: &str,
+    limit: usize,
+    cookie: Option<&str>,
+) -> Result<Vec<NetEaseLyricSearchCandidate>, String> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lim = limit.clamp(1, 30);
+    let eapi_res = ne_eapi_post_json(
+        "/api/cloudsearch/pc",
+        json!({"s": clean, "type": 1, "limit": lim, "offset": 0, "total": true}),
+        cookie,
+    )
+    .await;
+    if let Ok(j) = eapi_res {
+        let cands = parse_netease_search_candidates_json(&j);
+        if !cands.is_empty() {
+            return Ok(cands);
+        }
+    }
+    let enc: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+    let u_cloud =
+        format!("https://music.163.com/api/cloudsearch/pc?s={enc}&type=1&limit={lim}&offset=0");
+    if let Ok(j) = ne_post_form_json(&u_cloud, &[], cookie).await {
+        let cands = parse_netease_search_candidates_json(&j);
+        if !cands.is_empty() {
+            return Ok(cands);
+        }
+    }
+    let u_legacy =
+        format!("https://music.163.com/api/search/get/?s={enc}&type=1&limit={lim}&offset=0");
+    let j = ne_post_form_json(&u_legacy, &[], cookie).await?;
+    Ok(parse_netease_search_candidates_json(&j))
+}
+
 pub async fn search_catalog(
     query: &str,
     cookie: Option<&str>,
@@ -6657,6 +6786,19 @@ pub async fn fetch_lyrics_by_id(raw_song_id: &str, cookie: Option<&str>) -> Opti
         if let Some(parsed) = parse_netease_lyrics_json(&json) {
             return Some(parsed);
         }
+        let no_lyric = json.get("nolyric").and_then(Value::as_bool).unwrap_or(false);
+        let pure_music = json.get("pureMusic").and_then(Value::as_bool).unwrap_or(false);
+        let has_yrc = json
+            .pointer("/yrc/lyric")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_lrc = json
+            .pointer("/lrc/lyric")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if (no_lyric || pure_music) && !has_yrc && !has_lrc {
+            return None;
+        }
     }
     let url = format!(
         "https://music.163.com/api/song/lyric?os=pc&id={sid}&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1"
@@ -7596,5 +7738,51 @@ mod tests {
         let (is_vip2, _, lbl2) = parse_vip_info_json(&expired_vip, 11);
         assert!(!is_vip2);
         assert!(!lbl2.contains("黑胶 VIP"));
+    }
+
+    #[test]
+    fn parse_netease_search_candidates_handles_eapi_cloudsearch_and_legacy_shapes() {
+        let eapi_json = json!({
+            "code": 200,
+            "result": {
+                "songs": [{
+                    "id": 186016,
+                    "name": "晴天",
+                    "ar": [{"id": 6452, "name": "周杰伦"}],
+                    "al": {"id": 18905, "name": "叶惠美"},
+                    "alia": ["专辑版"],
+                    "dt": 269000
+                }]
+            }
+        });
+        let c1 = parse_netease_search_candidates_json(&eapi_json);
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].id, 186016);
+        assert_eq!(c1[0].name, "晴天");
+        assert_eq!(c1[0].artists, "周杰伦");
+        assert_eq!(c1[0].album, "叶惠美");
+        assert_eq!(c1[0].alias, "专辑版");
+        assert!((c1[0].duration_sec - 269.0).abs() < 1e-6);
+
+        let legacy_json = json!({
+            "code": 200,
+            "result": {
+                "songs": [{
+                    "id": 27591651,
+                    "name": "21 Guns",
+                    "artists": [{"name": "Green Day"}],
+                    "album": {"name": "21st Century Breakdown"},
+                    "alias": ["Studio"],
+                    "duration": 321200
+                }]
+            }
+        });
+        let c2 = parse_netease_search_candidates_json(&legacy_json);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].id, 27591651);
+        assert_eq!(c2[0].name, "21 Guns");
+        assert_eq!(c2[0].artists, "Green Day");
+        assert_eq!(c2[0].album, "21st Century Breakdown");
+        assert!((c2[0].duration_sec - 321.2).abs() < 1e-6);
     }
 }

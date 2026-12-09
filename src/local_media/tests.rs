@@ -1875,3 +1875,118 @@ fn test_online_cover_key_isolation_trad_simp_scoring_and_cache_clearing() {
     set_test_cover_cache_path_override(None);
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_numeric_titles_preserved_and_explicit_track_separators_stripped() {
+    // Legitimate numeric titles MUST NEVER be stripped
+    assert_eq!(
+        parse_filename_fallback("21 Guns"),
+        (None, None, "21 Guns".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("1989"),
+        (None, None, "1989".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("99 Red Balloons"),
+        (None, None, "99 Red Balloons".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("3.14"),
+        (None, None, "3.14".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("9-5"),
+        (None, None, "9-5".to_string())
+    );
+    assert_eq!(clean_cover_query_text("21 Guns"), "21 Guns");
+    assert_eq!(clean_cover_query_text("1989"), "1989");
+    assert_eq!(clean_cover_query_text("21 Guns [FLAC]"), "21 Guns");
+    assert_eq!(clean_cover_query_text("1989 (Hi-Res)"), "1989");
+
+    // Explicit track separators MUST strip ONLY the track number prefix
+    assert_eq!(
+        parse_filename_fallback("01 - 21 Guns"),
+        (Some(1), None, "21 Guns".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("03. Track Name"),
+        (Some(3), None, "Track Name".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("01_21 Guns"),
+        (Some(1), None, "21 Guns".to_string())
+    );
+    assert_eq!(
+        parse_filename_fallback("01、晴天"),
+        (Some(1), None, "晴天".to_string())
+    );
+    assert_eq!(clean_cover_query_text("01 - 21 Guns"), "21 Guns");
+    assert_eq!(clean_cover_query_text("03. Track Name"), "Track Name");
+    assert_eq!(clean_cover_query_text("01_21 Guns"), "21 Guns");
+    assert_eq!(clean_cover_query_text("01、晴天 [24bit]"), "晴天");
+    assert_eq!(
+        clean_cover_query_text("01 - Green Day - 21 Guns"),
+        "Green Day - 21 Guns"
+    );
+}
+
+#[test]
+fn test_sylt_word_level_vs_line_level_and_syllable_frame_priority() {
+    // 1. Word-level SYLT with distinct word timestamps emits enhanced `<mm:ss.xx>` LRC
+    let mut sylt_word = vec![3u8]; // UTF-8
+    sylt_word.extend_from_slice(b"eng");
+    sylt_word.push(2); // ms
+    sylt_word.push(1); // lyrics
+    sylt_word.push(0); // empty descriptor
+    sylt_word.extend_from_slice(b"Hel\0");
+    sylt_word.extend_from_slice(&1_000u32.to_be_bytes());
+    sylt_word.extend_from_slice(b"lo\0");
+    sylt_word.extend_from_slice(&1_500u32.to_be_bytes());
+    sylt_word.extend_from_slice(b"\n\0");
+    sylt_word.extend_from_slice(&2_200u32.to_be_bytes());
+    let parsed_word_raw = parse_id3_sylt_payload(&sylt_word).expect("word sylt");
+    let parsed_word = crate::lyrics::parse_any_lyrics_file(&parsed_word_raw).expect("parse word");
+    assert!(parsed_word.is_syllable_synced);
+    assert_eq!(parsed_word.lines[0].text, "Hello");
+    assert_eq!(parsed_word.lines[0].syllables.len(), 2);
+    assert!((parsed_word.lines[0].syllables[1].end_sec - 2.2).abs() < 0.02);
+
+    // 2. Line-level SYLT with trailing whitespace chunk at same timestamp MUST NOT fake word sync
+    let mut sylt_fake = vec![3u8];
+    sylt_fake.extend_from_slice(b"eng");
+    sylt_fake.push(2);
+    sylt_fake.push(1);
+    sylt_fake.push(0);
+    sylt_fake.extend_from_slice(b"Line one\0");
+    sylt_fake.extend_from_slice(&1_000u32.to_be_bytes());
+    sylt_fake.extend_from_slice(b" \0");
+    sylt_fake.extend_from_slice(&1_000u32.to_be_bytes());
+    sylt_fake.extend_from_slice(b"\nLine two\0");
+    sylt_fake.extend_from_slice(&4_000u32.to_be_bytes());
+    let parsed_line_raw = parse_id3_sylt_payload(&sylt_fake).expect("line sylt");
+    let parsed_line = crate::lyrics::parse_any_lyrics_file(&parsed_line_raw).expect("parse line");
+    assert!(
+        !parsed_line.is_syllable_synced,
+        "line-level SYLT with whitespace/duplicate timestamps must stay line-only"
+    );
+
+    // 3. When ID3v2 has line-only SYLT + syllable-synced USLT (YRC), syllable-synced USLT wins
+    let f_sylt_line = make_id3_frame_v23(b"SYLT", &sylt_fake);
+    let mut uslt_yrc = vec![3u8];
+    uslt_yrc.extend_from_slice(b"zho");
+    uslt_yrc.push(0);
+    uslt_yrc.extend_from_slice("[1000,2000](1000,1000,0)逐(2000,1000,0)字".as_bytes());
+    let f_uslt_yrc = make_id3_frame_v23(b"USLT", &uslt_yrc);
+    let mut body = Vec::new();
+    body.extend_from_slice(&f_sylt_line);
+    body.extend_from_slice(&f_uslt_yrc);
+    let mut id3 = Vec::new();
+    id3.extend_from_slice(b"ID3");
+    id3.extend_from_slice(&[3, 0, 0]);
+    id3.extend_from_slice(&encode_synchsafe(body.len() as u32));
+    id3.extend_from_slice(&body);
+    let extracted = extract_id3v2_lyrics_bytes(&id3).expect("extract id3");
+    assert!(looks_like_syllable_synced_lyrics_text(&extracted));
+    assert!(extracted.contains("逐"));
+}

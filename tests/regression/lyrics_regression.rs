@@ -621,11 +621,11 @@ fn test_lyrics_sync_fixes_end_offset_line_lrc_strict_match_yrc_ttml_and_cache() 
     );
     assert!(anim.line_states[1].blur_spring.target > 0.5);
 
-    // 2. P0-2 & `#7` Section 4:
+    // 2. P0-2 & B4:
     //    Plain line-only LRC must set `has_word_sync = false` (no fake slow-motion karaoke!),
     //    cap `end_sec = min(next_start, start + 4.0)` so >= 7s breaks trigger interlude dots,
-    //    and ignore bogus community `[offset:...]` tags!
-    let plain_lrc = "[offset:+3000]\n[00:02.00]Short vocal phrase\n[00:13.50]After instrumental break\n";
+    //    apply valid `[offset:±ms]` header tags (clamped >= 0.0), and ignore extreme bogus offsets!
+    let plain_lrc = "[00:02.00]Short vocal phrase\n[00:13.50]After instrumental break\n";
     let p_lrc = parse_lrc_lyrics(plain_lrc, None, "LRC").expect("plain lrc");
     assert!(
         !p_lrc.is_syllable_synced && !p_lrc.lines[0].has_word_sync,
@@ -634,12 +634,37 @@ fn test_lyrics_sync_fixes_end_offset_line_lrc_strict_match_yrc_ttml_and_cache() 
     assert!(p_lrc.lines[0].char_units.is_empty());
     assert!(
         (p_lrc.lines[0].start_sec - 2.0).abs() < 1e-6,
-        "community [offset:+3000] must not shift LRC timestamps"
+        "plain LRC without offset preserves timestamps"
     );
     assert!(
         (p_lrc.lines[0].end_sec - 6.0).abs() < 1e-6,
         "plain LRC end_sec must cap at start + 4.0s (got {})",
         p_lrc.lines[0].end_sec
+    );
+    // Valid `[offset:+500]` shifts earlier by 0.5s; `[offset:+3000]` clamps 2.0s to 0.0s; bogus `[offset:99999999]` is ignored
+    let p_lrc_off = parse_lrc_lyrics(
+        "[offset:+3000]\n[00:02.00]Clamped early\n[00:13.50]Shifted earlier\n",
+        None,
+        "LRC",
+    )
+    .expect("offset lrc");
+    assert!(
+        (p_lrc_off.lines[0].start_sec - 0.0).abs() < 1e-6,
+        "[offset:+3000] must shift 2.0s earlier and clamp at 0.0s"
+    );
+    assert!(
+        (p_lrc_off.lines[1].start_sec - 10.5).abs() < 1e-6,
+        "[offset:+3000] must shift 13.5s earlier to 10.5s"
+    );
+    let p_lrc_bogus = parse_lrc_lyrics(
+        "[offset:99999999]\n[00:02.00]Bogus offset ignored\n",
+        None,
+        "LRC",
+    )
+    .expect("bogus offset lrc");
+    assert!(
+        (p_lrc_bogus.lines[0].start_sec - 2.0).abs() < 1e-6,
+        "extreme bogus [offset:99999999] must be ignored"
     );
     let mut lrc_anim = LyricsAnimator::default();
     lrc_anim.bind_lyrics("test:lrc_break", &p_lrc);

@@ -713,14 +713,11 @@ pub(super) fn clean_cover_query_text(raw: &str) -> String {
             break;
         }
     }
-    // Strip leading numeric track index like `01. ` or `02 - `
-    let (_, _, stripped_title) = parse_filename_fallback(&s);
-    if !stripped_title.is_empty()
-        && stripped_title != "未知曲目"
-        && s.bytes().take_while(|b| b.is_ascii_digit()).count() <= 3
-        && s.bytes().next().is_some_and(|b| b.is_ascii_digit())
-    {
-        s = stripped_title;
+    // Strip ONLY explicit leading track-number prefixes (`01. `, `01 - `, `01_`, `01、`, `[01] `)
+    // without eating legitimate numeric titles (`"21 Guns"`, `"1989"`) or discarding `"Artist - "`.
+    let (track_no, stripped_title) = strip_leading_track_number(&s);
+    if track_no.is_some() && !stripped_title.is_empty() && stripped_title != "未知曲目" {
+        s = stripped_title.to_string();
     }
 
     // Strip quality-only bracketed tags without stripping Live/Remix/Acoustic/OST markers

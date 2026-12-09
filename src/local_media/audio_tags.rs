@@ -52,8 +52,83 @@ pub(super) fn parse_year_str(raw: &str) -> Option<String> {
 }
 
 /// Filename fallback parser supporting:
+/// Strips ONLY an explicit leading track-number prefix from a filename stem or metadata title:
+/// - `[01] Title` / `(01) Title` (1–3 digits inside brackets)
+/// - `01. Title` / `01.Title` (without splitting decimals like `3.14`)
+/// - `01 - Title` / `01 – Title` / `01 — Title` / `01 － Title`
+/// - `01-Title` (without splitting numeric ranges like `9-5` or `24-7`)
+/// - `01_Title` / `01、Title` / `01．Title`
+///
+/// Legitimate numeric titles without an explicit separator (e.g. `"21 Guns"`, `"1989"`,
+/// `"99 Red Balloons"`) are ALWAYS preserved intact.
+pub(crate) fn strip_leading_track_number(raw: &str) -> (Option<u32>, &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, trimmed);
+    }
+
+    // Handle leading `[01] ` or `(01) `
+    if (trimmed.starts_with('[') || trimmed.starts_with('(')) && trimmed.len() >= 4 {
+        let close = if trimmed.starts_with('[') { ']' } else { ')' };
+        if let Some(pos) = trimmed.find(close) {
+            let inner = trimmed[1..pos].trim();
+            if !inner.is_empty() && inner.len() <= 3 && inner.bytes().all(|b| b.is_ascii_digit()) {
+                let rest = trimmed[pos + 1..].trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '.' | '-' | '–' | '—' | '－' | '_' | '、' | '．')
+                });
+                if !rest.is_empty() {
+                    let track_no = inner.parse::<u32>().ok().filter(|&n| n > 0);
+                    return (track_no, rest.trim());
+                }
+            }
+        }
+    }
+
+    // Handle leading `01. `, `01 - `, `01_`, `01、`, `01．`, `01.Title`, `01-Title`
+    // Require an explicit separator — NEVER strip bare-space prefixes like `"21 Guns"`!
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits_len) && digits_len < trimmed.len() {
+        let after = &trimmed[digits_len..];
+        let sep_matched = if let Some(rest) = after.strip_prefix(". ") {
+            Some(rest)
+        } else if let Some(rest) = after.strip_prefix(" - ") {
+            Some(rest)
+        } else if let Some(rest) = after.strip_prefix(" – ") {
+            Some(rest)
+        } else if let Some(rest) = after.strip_prefix(" — ") {
+            Some(rest)
+        } else if let Some(rest) = after.strip_prefix(" － ") {
+            Some(rest)
+        } else if let Some(rest) = after.strip_prefix('_') {
+            Some(rest.trim_start())
+        } else if let Some(rest) = after.strip_prefix('、') {
+            Some(rest.trim_start())
+        } else if let Some(rest) = after.strip_prefix('．') {
+            Some(rest.trim_start())
+        } else if let Some(rest) = after.strip_prefix('.') {
+            // Avoid eating decimal titles like `"3.14"`
+            (!rest.starts_with(|c: char| c.is_ascii_digit())).then(|| rest.trim_start())
+        } else if let Some(rest) = after.strip_prefix('-') {
+            // Avoid eating numeric ranges like `"9-5"` or `"24-7"`
+            (!rest.starts_with(|c: char| c.is_ascii_digit())).then(|| rest.trim_start())
+        } else {
+            None
+        };
+        if let Some(rest) = sep_matched {
+            let rest_trimmed = rest.trim();
+            if !rest_trimmed.is_empty() {
+                let track_no = trimmed[..digits_len].parse::<u32>().ok().filter(|&n| n > 0);
+                return (track_no, rest_trimmed);
+            }
+        }
+    }
+
+    (None, trimmed)
+}
+
+/// Parses clean `(track_no, artist, title)` from common filename stems:
 /// - `"Artist - Title"` / `"Artist – Title"`
-/// - `"01. Title"` / `"01 - Title"` / `"01_Title"` / `"[01] Title"`
+/// - `"01. Title"` / `"01 - Title"` / `"01_Title"` / `"01、Title"` / `"[01] Title"`
 /// - `"01. Artist - Title"` / `"01 - Artist - Title"`
 pub(super) fn parse_filename_fallback(stem: &str) -> (Option<u32>, Option<String>, String) {
     let trimmed = stem.trim();
@@ -61,54 +136,7 @@ pub(super) fn parse_filename_fallback(stem: &str) -> (Option<u32>, Option<String
         return (None, None, "未知曲目".to_string());
     }
 
-    let mut work = trimmed;
-    let mut track_no: Option<u32> = None;
-
-    // Handle leading `[01] ` or `(01) `
-    if (work.starts_with('[') || work.starts_with('(')) && work.len() >= 4 {
-        let close = if work.starts_with('[') { ']' } else { ')' };
-        if let Some(pos) = work.find(close) {
-            let inner = work[1..pos].trim();
-            if !inner.is_empty() && inner.len() <= 3 && inner.bytes().all(|b| b.is_ascii_digit()) {
-                track_no = inner.parse::<u32>().ok().filter(|&n| n > 0);
-                work = work[pos + 1..].trim_start_matches(|c: char| {
-                    c.is_whitespace() || c == '.' || c == '-' || c == '_'
-                });
-            }
-        }
-    }
-
-    // Handle leading `01. `, `01 - `, `01-`, `01_`, `01 `
-    if track_no.is_none() {
-        let digits_len = work.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if (1..=3).contains(&digits_len) && digits_len < work.len() {
-            let after = &work[digits_len..];
-            let sep_matched = if let Some(rest) = after.strip_prefix(". ") {
-                Some(rest)
-            } else if let Some(rest) = after.strip_prefix('.') {
-                Some(rest.trim_start())
-            } else if let Some(rest) = after.strip_prefix(" - ") {
-                Some(rest)
-            } else if let Some(rest) = after.strip_prefix(" – ") {
-                Some(rest)
-            } else if let Some(rest) = after.strip_prefix('-') {
-                Some(rest.trim_start())
-            } else if let Some(rest) = after.strip_prefix('_') {
-                Some(rest.trim_start())
-            } else if after.starts_with(' ') && digits_len == 2 {
-                // `01 Song Title` (2-digit track prefix + space, avoid eating years like `2024`)
-                Some(after.trim_start())
-            } else {
-                None
-            };
-            if let Some(rest) = sep_matched {
-                if !rest.is_empty() {
-                    track_no = work[..digits_len].parse::<u32>().ok().filter(|&n| n > 0);
-                    work = rest.trim();
-                }
-            }
-        }
-    }
+    let (mut track_no, work) = strip_leading_track_number(trimmed);
 
     // Split `Artist - Title` (or `Artist – Title`, `Artist — Title`, `Artist － Title`)
     for sep in [" - ", " – ", " — ", " － "] {

@@ -498,6 +498,7 @@ pub struct AppUi {
     smtc_seek_pre_univ: i64,
     native_seek_wait_seq: u64,
     pub lyrics_fetched_with_dur: f64,
+    pub lyrics_manual_override_key: String,
     lyrics_req_seq: u64,
     eq_bars_smooth: [f32; 5],
     hover_alphas: HashMap<u64, f32>,

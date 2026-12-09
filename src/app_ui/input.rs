@@ -623,6 +623,8 @@ impl AppUi {
                     self.current_lyrics_key.clone()
                 };
                 self.current_lyrics_key = key.clone();
+                self.lyrics_manual_override_key = key.clone();
+                self.lyrics_fetched_with_dur = self.smtc.duration_sec.max(2.0);
                 self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
                 lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
                 self.attach_current_lyrics(Some(parsed));

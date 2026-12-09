@@ -1,5 +1,43 @@
 use super::*;
 
+#[inline]
+pub(crate) fn is_local_lyrics_cache_key(key: &str) -> bool {
+    key.starts_with("id:local:")
+        || key.starts_with("id:webdav:")
+        || key.starts_with("id:subsonic:")
+}
+
+/// Decides whether arriving/corrected decoded audio duration should trigger a cache-bypassing
+/// lyrics refetch. Allows local tracks carrying line-only offline fallbacks (`本地 LRC` /
+/// `本地内嵌歌词` / `本地纯文本歌词`) or stale duration-unknown fetches to re-match strictly once
+/// real decoded duration arrives, while preserving ID-verified Apple/AMLL lyrics, local
+/// syllable-synced files (`.yrc`/`.ttml`), and explicit manual user imports.
+pub(crate) fn should_refetch_lyrics_on_duration_update(
+    key: &str,
+    adam_id: Option<&str>,
+    fetched_dur: f64,
+    live_dur: f64,
+    current_lyrics: Option<&lyrics::ParsedLyrics>,
+    is_manual_override: bool,
+) -> bool {
+    if !live_dur.is_finite() || live_dur <= 5.0 || is_manual_override {
+        return false;
+    }
+    let dur_changed_materially = fetched_dur <= 1.0
+        || (is_local_lyrics_cache_key(key) && (live_dur - fetched_dur).abs() > 2.0);
+    if !dur_changed_materially {
+        return false;
+    }
+    let is_id_verified_ttml = key.starts_with("id:")
+        && adam_id.is_some_and(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()))
+        && current_lyrics.is_some_and(|l| {
+            l.source_name.starts_with("Apple Music") || l.source_name.starts_with("AMLL")
+        });
+    let is_local_syllable =
+        current_lyrics.is_some_and(|l| l.source_name.contains("本地") && l.is_syllable_synced);
+    !is_id_verified_ttml && !is_local_syllable
+}
+
 impl AppUi {
     pub fn drain_messages(&mut self, renderer: &mut D2DRenderer) -> bool {
         let mut changed = false;
@@ -1024,6 +1062,8 @@ impl AppUi {
                             self.current_lyrics_key.clone()
                         };
                         self.current_lyrics_key = key.clone();
+                        self.lyrics_manual_override_key = key.clone();
+                        self.lyrics_fetched_with_dur = self.smtc.duration_sec.max(2.0);
                         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
                         lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
                         self.attach_current_lyrics(Some(parsed));
@@ -1898,26 +1938,17 @@ impl AppUi {
                         self.lyrics_loading = false;
                         self.attach_current_lyrics(lyrics);
                         self.lyrics_view.invalidate_layout_cache();
-                        if self.lyrics_fetched_with_dur <= 1.0
-                            && self.smtc.duration_sec > 5.0
-                            && !self.smtc.title.trim().is_empty()
-                        {
-                            let is_id_verified_ttml = key.starts_with("id:")
-                                && self
-                                    .smtc
-                                    .adam_id
-                                    .as_deref()
-                                    .is_some_and(|a| a.chars().all(|c| c.is_ascii_digit()))
-                                && self.current_lyrics.as_ref().is_some_and(|l| {
-                                    l.source_name.starts_with("Apple Music")
-                                        || l.source_name.starts_with("AMLL")
-                                        || l.source_name.contains("本地")
-                                });
-                            let is_manual_local = self
-                                .current_lyrics
-                                .as_ref()
-                                .is_some_and(|l| l.source_name.contains("本地"));
-                            if !is_id_verified_ttml && !is_manual_local {
+                        if !self.smtc.title.trim().is_empty() && self.smtc.duration_sec > 5.0 {
+                            let is_manual = !self.lyrics_manual_override_key.is_empty()
+                                && self.lyrics_manual_override_key == key;
+                            if should_refetch_lyrics_on_duration_update(
+                                &key,
+                                self.smtc.adam_id.as_deref(),
+                                self.lyrics_fetched_with_dur,
+                                self.smtc.duration_sec,
+                                self.current_lyrics.as_ref(),
+                                is_manual,
+                            ) {
                                 self.dispatch_lyrics_fetch(
                                     key,
                                     self.smtc.adam_id.clone(),
@@ -1927,7 +1958,11 @@ impl AppUi {
                                     self.smtc.duration_sec,
                                     true,
                                 );
-                            } else {
+                            } else if self.lyrics_fetched_with_dur <= 1.0
+                                || (is_local_lyrics_cache_key(&key)
+                                    && (self.smtc.duration_sec - self.lyrics_fetched_with_dur).abs()
+                                        > 2.0)
+                            {
                                 self.lyrics_fetched_with_dur = self.smtc.duration_sec;
                             }
                         }
@@ -3616,26 +3651,25 @@ impl AppUi {
         } else if !self.lyrics_loading
             && !st.title.is_empty()
             && new_key == self.current_lyrics_key
-            && self.lyrics_fetched_with_dur <= 1.0
             && st.duration_sec > 5.0
+            && (self.lyrics_fetched_with_dur <= 1.0
+                || (is_local_lyrics_cache_key(&new_key)
+                    && (st.duration_sec - self.lyrics_fetched_with_dur).abs() > 2.0))
         {
-            // P0-4: Initial fetch completed while `duration_sec <= 1.0` (before real track duration arrived);
-            // re-dispatch bypassing cache whenever fallback/empty lyrics could be wrong-edition!
-            let is_id_verified_ttml = new_key.starts_with("id:")
-                && st
-                    .adam_id
-                    .as_deref()
-                    .is_some_and(|a| a.chars().all(|c| c.is_ascii_digit()))
-                && self.current_lyrics.as_ref().is_some_and(|l| {
-                    l.source_name.starts_with("Apple Music")
-                        || l.source_name.starts_with("AMLL")
-                        || l.source_name.contains("本地")
-                });
-            let is_manual_local = self
-                .current_lyrics
-                .as_ref()
-                .is_some_and(|l| l.source_name.contains("本地"));
-            if !is_id_verified_ttml && !is_manual_local {
+            // P0-4 + Local duration update: initial fetch completed before real decoded duration
+            // arrived (or local header estimate drifted > 2.0s from real decoded duration);
+            // re-dispatch bypassing cache unless we already have ID-verified Apple/AMLL lyrics,
+            // local syllable-synced lyrics (`.yrc`/`.ttml`), or a user manual import!
+            let is_manual = !self.lyrics_manual_override_key.is_empty()
+                && self.lyrics_manual_override_key == new_key;
+            if should_refetch_lyrics_on_duration_update(
+                &new_key,
+                st.adam_id.as_deref(),
+                self.lyrics_fetched_with_dur,
+                st.duration_sec,
+                self.current_lyrics.as_ref(),
+                is_manual,
+            ) {
                 self.dispatch_lyrics_fetch(
                     new_key,
                     st.adam_id.clone(),
@@ -4052,5 +4086,75 @@ impl AppUi {
         if self.netease_personal_fm_active {
             self.maybe_refill_netease_personal_fm();
         }
+    }
+}
+
+#[cfg(test)]
+mod lyrics_duration_refetch_tests {
+    use super::*;
+
+    #[test]
+    fn local_line_only_allows_duration_refetch_while_local_syllable_and_manual_skip() {
+        let local_lrc = lyrics::parse_lrc_lyrics("[00:01.00]Line only\n", None, "本地 LRC 歌词")
+            .expect("local lrc");
+        let local_yrc = lyrics::parse_yrc_lyrics(
+            "[1000,1500](1000,700,0)逐(1700,800,0)字\n",
+            None,
+        )
+        .map(|mut p| {
+            p.source_name = "本地 YRC 逐字歌词".to_string();
+            p
+        })
+        .expect("local yrc");
+
+        // 1. Local line-only fetched before duration arrived (`0.0 -> 269.4`) MUST refetch!
+        assert!(should_refetch_lyrics_on_duration_update(
+            "id:local:abc",
+            Some("local:abc"),
+            0.0,
+            269.4,
+            Some(&local_lrc),
+            false,
+        ));
+
+        // 2. Local line-only whose header duration drifted > 2.0s from decoded duration MUST refetch!
+        assert!(should_refetch_lyrics_on_duration_update(
+            "id:local:abc",
+            Some("local:abc"),
+            210.0,
+            269.4,
+            Some(&local_lrc),
+            false,
+        ));
+
+        // 3. Small duration jitter (<= 2.0s) does NOT cause spurious refetch
+        assert!(!should_refetch_lyrics_on_duration_update(
+            "id:local:abc",
+            Some("local:abc"),
+            269.0,
+            269.4,
+            Some(&local_lrc),
+            false,
+        ));
+
+        // 4. Local syllable-synced `.yrc`/`.ttml` skips duration refetch
+        assert!(!should_refetch_lyrics_on_duration_update(
+            "id:local:abc",
+            Some("local:abc"),
+            0.0,
+            269.4,
+            Some(&local_yrc),
+            false,
+        ));
+
+        // 5. Explicit user manual import skips duration refetch
+        assert!(!should_refetch_lyrics_on_duration_update(
+            "id:local:abc",
+            Some("local:abc"),
+            0.0,
+            269.4,
+            Some(&local_lrc),
+            true,
+        ));
     }
 }

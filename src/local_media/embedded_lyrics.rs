@@ -17,6 +17,39 @@ pub(super) fn clean_embedded_lyrics(raw: &str) -> Option<String> {
     }
 }
 
+pub(super) fn looks_like_syllable_synced_lyrics_text(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.contains("<tt") && trimmed.contains("<p") && trimmed.contains("<span") {
+        return true;
+    }
+    for line in trimmed.lines().take(96) {
+        let l = line.trim();
+        let b = l.as_bytes();
+        // YRC line: `[startMs,durMs](wStart,wDur,0)...`
+        if b.len() >= 10 && b[0] == b'[' && b[1].is_ascii_digit() {
+            if let Some(close) = l.find(']') {
+                let inner = &l[1..close];
+                let after = &l[close + 1..];
+                if inner.contains(',') && after.contains('(') && after.contains(',') && after.contains(')') {
+                    return true;
+                }
+                // Enhanced LRC inline word tag: `[mm:ss.xx]<mm:ss.xx>...`
+                if inner.contains(':') {
+                    if let Some(lt) = after.find('<') {
+                        if let Some(rel_gt) = after[lt + 1..].find('>') {
+                            let tag = &after[lt + 1..lt + 1 + rel_gt];
+                            if tag.bytes().next().is_some_and(|c| c.is_ascii_digit()) && tag.contains(':') {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn looks_like_synced_lyrics_text(text: &str) -> bool {
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     if trimmed.contains("<tt") && trimmed.contains("<p") {
@@ -186,26 +219,37 @@ pub(super) fn parse_id3_sylt_payload(payload: &[u8]) -> Option<String> {
         }
     } else {
         let mut cur_line: Vec<(String, u32)> = Vec::new();
-        let flush_line = |buf: &mut Vec<(String, u32)>, dst: &mut Vec<String>| {
+        let flush_line = |buf: &mut Vec<(String, u32)>, end_ms_opt: Option<u32>, dst: &mut Vec<String>| {
             if buf.is_empty() {
                 return;
             }
             let first_ms = buf[0].1;
-            if buf.len() == 1 {
-                let txt = buf[0].0.trim();
+            let non_ws_count = buf.iter().filter(|(p, _)| !p.trim().is_empty()).count();
+            let has_distinct_ts = buf.iter().any(|(_, ms)| *ms != first_ms);
+            if non_ws_count < 2 || !has_distinct_ts {
+                let mut joined = String::new();
+                for (part, _) in buf.iter() {
+                    joined.push_str(part);
+                }
+                let txt = joined.trim();
                 if !txt.is_empty() {
                     dst.push(format!("[{}]{txt}", format_lrc_timestamp(first_ms)));
                 }
             } else {
                 let mut line = format!("[{}]", format_lrc_timestamp(first_ms));
                 let mut any_text = false;
+                let mut last_ms = first_ms;
                 for (part, ms) in buf.iter() {
                     if !part.is_empty() {
                         any_text = true;
+                        last_ms = last_ms.max(*ms);
                         line.push_str(&format!("<{}>{}", format_lrc_timestamp(*ms), part));
                     }
                 }
                 if any_text {
+                    if let Some(end_ms) = end_ms_opt.filter(|&e| e > last_ms) {
+                        line.push_str(&format!("<{}>", format_lrc_timestamp(end_ms)));
+                    }
                     dst.push(line);
                 }
             }
@@ -220,14 +264,20 @@ pub(super) fn parse_id3_sylt_payload(payload: &[u8]) -> Option<String> {
                     cur_line.push((first_part.to_string(), ms));
                 }
             }
-            for next_part in parts {
-                flush_line(&mut cur_line, &mut out_lines);
+            let trailing: Vec<&str> = parts.collect();
+            for (idx, next_part) in trailing.iter().enumerate() {
+                let is_pure_end_marker = idx == 0 && next_part.is_empty();
+                flush_line(
+                    &mut cur_line,
+                    is_pure_end_marker.then_some(ms),
+                    &mut out_lines,
+                );
                 if !next_part.is_empty() {
-                    cur_line.push((next_part.to_string(), ms));
+                    cur_line.push(((*next_part).to_string(), ms));
                 }
             }
         }
-        flush_line(&mut cur_line, &mut out_lines);
+        flush_line(&mut cur_line, None, &mut out_lines);
     }
 
     if out_lines.is_empty() {
@@ -279,6 +329,7 @@ pub(super) fn extract_id3v2_lyrics_bytes(data: &[u8]) -> Option<String> {
         }
     }
 
+    let mut syllable_best: Option<String> = None;
     let mut sylt_best: Option<String> = None;
     let mut uslt_synced: Option<String> = None;
     let mut uslt_plain: Option<String> = None;
@@ -327,15 +378,23 @@ pub(super) fn extract_id3v2_lyrics_bytes(data: &[u8]) -> Option<String> {
 
         match fid {
             b"SYLT" => {
-                if sylt_best.is_none() {
-                    if let Some(lrc) = parse_id3_sylt_payload(payload) {
+                if let Some(lrc) = parse_id3_sylt_payload(payload) {
+                    if looks_like_syllable_synced_lyrics_text(&lrc) {
+                        if syllable_best.is_none() {
+                            syllable_best = Some(lrc);
+                        }
+                    } else if sylt_best.is_none() {
                         sylt_best = Some(lrc);
                     }
                 }
             }
             b"USLT" => {
                 if let Some(txt) = parse_id3_uslt_payload(payload) {
-                    if looks_like_synced_lyrics_text(&txt) {
+                    if looks_like_syllable_synced_lyrics_text(&txt) {
+                        if syllable_best.is_none() {
+                            syllable_best = Some(txt);
+                        }
+                    } else if looks_like_synced_lyrics_text(&txt) {
                         if uslt_synced.is_none() {
                             uslt_synced = Some(txt);
                         }
@@ -348,7 +407,7 @@ pub(super) fn extract_id3v2_lyrics_bytes(data: &[u8]) -> Option<String> {
         }
     }
 
-    sylt_best.or(uslt_synced).or(uslt_plain)
+    syllable_best.or(sylt_best).or(uslt_synced).or(uslt_plain)
 }
 
 pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String> {
@@ -364,6 +423,7 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
         as usize;
     pos += 4;
 
+    let mut syllable_best: Option<String> = None;
     let mut synced_best: Option<String> = None;
     let mut lyrics_primary: Option<String> = None;
     let mut lyrics_unsynced: Option<String> = None;
@@ -388,7 +448,11 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
                 "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS" | "SYNCEDLYRICS"
             ) {
                 if let Some(cleaned) = clean_embedded_lyrics(v) {
-                    if looks_like_synced_lyrics_text(&cleaned) {
+                    if looks_like_syllable_synced_lyrics_text(&cleaned) {
+                        if syllable_best.is_none() {
+                            syllable_best = Some(cleaned);
+                        }
+                    } else if looks_like_synced_lyrics_text(&cleaned) {
                         if synced_best.is_none() {
                             synced_best = Some(cleaned);
                         }
@@ -404,7 +468,7 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
         }
     }
 
-    synced_best.or(lyrics_primary).or(lyrics_unsynced)
+    syllable_best.or(synced_best).or(lyrics_primary).or(lyrics_unsynced)
 }
 
 pub(super) fn extract_mp3_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
