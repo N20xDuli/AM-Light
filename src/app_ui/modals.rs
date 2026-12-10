@@ -3204,7 +3204,7 @@ impl AppUi {
         };
 
         // Backdrop dimming scrim
-        r.fill_rect(win_rect, Color::rgba(0, 0, 0, 0.48));
+        r.fill_rect(win_rect, Theme::scrim(0.48));
         self.hit_regions.push(HitRegion {
             rect: win_rect,
             action: UiAction::CloseLocalFolderPickerModal,
@@ -3228,20 +3228,20 @@ impl AppUi {
             modal,
             18.0,
             22.0,
-            Theme::BG_ELEVATED.with_alpha(0.95),
-            Theme::GLASS_RIM_LIGHT,
+            Theme::modal_surface(),
+            Theme::glass_rim_light(),
             1.0,
             1.0,
             0.0,
             self.glass_off(),
         );
-        r.stroke_rounded_rect(modal, 18.0, Theme::SEPARATOR, 1.0);
+        r.stroke_rounded_rect(modal, 18.0, Theme::separator(), 1.0);
 
         // Top header: centered bold title + top-right close `×`
         let close_r = RectF::new(modal.right() - 42.0, modal.y + 14.0, 28.0, 28.0);
         let close_hov = close_r.contains(self.mouse_pos.0, self.mouse_pos.1);
         if close_hov {
-            r.fill_rounded_rect(close_r, 14.0, Theme::ROW_HOVER);
+            r.fill_rounded_rect(close_r, 14.0, Theme::row_hover());
         }
         r.draw_text(
             "×",
@@ -3249,9 +3249,9 @@ impl AppUi {
             17.5,
             500,
             if close_hov {
-                Theme::TEXT_PRIMARY
+                Theme::text_primary()
             } else {
-                Theme::TEXT_SECONDARY
+                Theme::text_secondary()
             },
             TextAlign::Center,
             true,
@@ -3267,7 +3267,7 @@ impl AppUi {
             RectF::new(modal.x + 48.0, modal.y + 16.0, modal.w - 96.0, 26.0),
             17.5,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
@@ -3279,7 +3279,7 @@ impl AppUi {
             RectF::new(modal.x + 24.0, modal.y + 52.0, modal.w - 48.0, 22.0),
             12.6,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
@@ -3305,7 +3305,7 @@ impl AppUi {
                 RectF::new(list_rect.x + 8.0, list_rect.y + 16.0, list_rect.w - 16.0, 40.0),
                 12.8,
                 400,
-                Theme::TEXT_MUTED,
+                Theme::text_muted(),
                 TextAlign::Center,
                 false,
                 true,
@@ -3321,7 +3321,7 @@ impl AppUi {
                 let row_r = RectF::new(list_rect.x, ry, list_rect.w - 8.0, row_h);
                 let row_hov = in_list && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                 if row_hov {
-                    r.fill_rounded_rect(row_r, 8.0, Theme::ROW_HOVER);
+                    r.fill_rounded_rect(row_r, 8.0, Theme::row_hover());
                 }
 
                 // Rounded checkbox
@@ -3336,14 +3336,14 @@ impl AppUi {
                     r.fill_rounded_rect(cb_r, 5.0, Theme::ACCENT_RED);
                     r.draw_icon(SfIcon::Check, cb_r.inset(3.2, 3.2), white_fg);
                 } else {
-                    r.fill_rounded_rect(cb_r, 5.0, Theme::BG_PRIMARY.with_alpha(0.30));
+                    r.fill_rounded_rect(cb_r, 5.0, Theme::bg_primary().with_alpha(0.30));
                     r.stroke_rounded_rect(
                         cb_r,
                         5.0,
                         if row_hov {
-                            Theme::TEXT_SECONDARY
+                            Theme::text_secondary()
                         } else {
-                            Theme::TEXT_MUTED
+                            Theme::text_muted()
                         },
                         1.3,
                     );
@@ -3361,9 +3361,9 @@ impl AppUi {
                     13.2,
                     if ent.checked { 500 } else { 400 },
                     if ent.checked {
-                        Theme::TEXT_PRIMARY
+                        Theme::text_primary()
                     } else {
-                        Theme::TEXT_SECONDARY
+                        Theme::text_secondary()
                     },
                     TextAlign::Left,
                     true,
@@ -3389,7 +3389,7 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(list_rect.right() - 4.0, thumb_y, 3.0, thumb_h),
                 1.5,
-                Theme::TEXT_MUTED.with_alpha(0.45),
+                Theme::text_muted().with_alpha(0.45),
             );
         }
         r.pop_clip();
@@ -3400,7 +3400,7 @@ impl AppUi {
             modal.bottom() - footer_h + 4.0,
             modal.right() - 20.0,
             modal.bottom() - footer_h + 4.0,
-            Theme::SEPARATOR,
+            Theme::separator(),
             1.0,
         );
         let btn_w = 136.0f32;
@@ -3416,18 +3416,18 @@ impl AppUi {
             add_btn,
             btn_h * 0.5,
             if add_hov {
-                Theme::ROW_HOVER
+                Theme::row_hover()
             } else {
-                Theme::BG_TERTIARY
+                Theme::bg_tertiary()
             },
         );
-        r.stroke_rounded_rect(add_btn, btn_h * 0.5, Theme::SEPARATOR, 1.0);
+        r.stroke_rounded_rect(add_btn, btn_h * 0.5, Theme::separator(), 1.0);
         r.draw_text(
             "添加文件夹",
             add_btn,
             13.2,
             600,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
