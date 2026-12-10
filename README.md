@@ -106,7 +106,7 @@
 
 | 播放后端 | 播放链路 | 核心能力 |
 | :--- | :--- | :--- |
-| **Apple Music 原生** | 本地微软商店版 `AMPLibraryAgent` | Hi-Res 无损 / ALAC 完整曲库、兼容 `1.1792+` 新版服务与自检诊断、内置 DRM 一键修复、个人资料库同步 |
+| **Apple Music 原生** | 本地微软商店版 `AMPLibraryAgent` | Hi-Res 无损 / ALAC 完整曲库、内置 WASAPI 独占输出（绕过 SRC，支持在底部播放栏与歌词页 `...` 菜单一键开关）、兼容 `1.1792+` 新版服务与自检诊断、内置 DRM 一键修复、个人资料库同步 |
 | **Apple Music 网页版（不推荐）** | 本机 Edge 后台零渲染引擎 + MusicKit JS | ⚠️ **不推荐（优先建议 Apple Music 原生无损后端）**：已升级静默后台零渲染引擎、登录后自动隐藏与 Edge 配置锁残留自愈、自动同步 Token；但音质上限仅 AAC 256kbps 且依赖本机浏览器进程 |
 | **网易云音乐** | MediaFoundation + WASAPI 原生直出 | 原生 Direct2D 扫码/Cookie 登录与 VIP 等级、每日推荐/私人雷达、**听歌记录 & 听歌排行**、**心动模式 & 无限私人 FM**、**一起听**、YRC 逐字歌词 |
 | **QQ 音乐** | MediaFoundation + WASAPI 原生直出 | 每日 30 首 / 猜你喜欢 / 巅峰榜 / 新歌 / 电台浏览、5,000 首分页同步、最近播放、Hi-Res/无损 Cookie 解锁与平滑降级 |
@@ -221,6 +221,7 @@ cargo build --release --manifest-path installer\Cargo.toml
 ## 致谢与参考
 
 - 本项目的歌词解析、时间轴校准、逐字动效曲线与双通道模糊流光界面**参考了 LyricsBlossom 的实现及其作者公开分享的技术资料**，在此致以诚挚感谢。
+- Apple Music 原生后端内置的 **WASAPI 独占输出（绕过 Windows SRC）**与无损规格锁定能力集成自 MIT 协议开源项目 [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive)（及其依赖的 [MinHook](https://github.com/TsudaKageyu/minhook) 与 [rigtorp/SPSCQueue](https://github.com/rigtorp/SPSCQueue)），在此致以诚挚感谢。
 - Apple Music Windows 版无法播放 / 点歌秒切诊断与内置 DRM 修复逻辑集成自：[N20xDuli/apple-music-windows-drm-fix](https://github.com/N20xDuli/apple-music-windows-drm-fix)。
 - 网易云音乐推荐与听歌记录接口设计参考了 MIT 协议开源项目 [CirrusMusic](https://github.com/Guang233/CirrusMusic) 与 [NeteaseCloudMusicApiEnhanced/api-enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)。
 - B 站音频推荐、观看历史与 CDN 优选设计参考了 MIT 协议开源项目 [BBPlayer](https://github.com/bbplayer-app/bbplayer)。

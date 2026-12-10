@@ -106,7 +106,7 @@ Switch seamlessly between **8 playback backends** under **Settings → Playback 
 
 | Backend | Playback Engine | Highlights |
 | :--- | :--- | :--- |
-| **Apple Music Native** | Official Store `AMPLibraryAgent` IPC | Hi-Res Lossless / ALAC playback, `1.1792+` compatibility & self-check diagnostics, built-in 1-Click DRM repair, cloud library sync |
+| **Apple Music Native** | Official Store `AMPLibraryAgent` IPC | Hi-Res Lossless / ALAC playback, built-in WASAPI Exclusive output (SRC bypass, toggleable from both the playback bar and Lyrics `...` menus), `1.1792+` compatibility & self-check diagnostics, built-in 1-Click DRM repair, cloud library sync |
 | **Apple Music Web (Not Recommended)** | Isolated Edge Silent Background Engine + MusicKit JS | ⚠️ **Not Recommended (prefer Apple Music Native Lossless)**: upgraded to silent zero-render background engine with post-login auto-hide, stale Edge profile lock self-healing & 1-click Token sync; capped at AAC 256kbps and depends on local browser processes |
 | **NetEase Cloud** | Native MediaFoundation + WASAPI | Built-in Direct2D QR/Cookie login & VIP badge, Daily Recs / Private Radar, **Play History & Play Rankings**, **Heartbeat Mode & Infinite Private FM**, **Listen Together**, YRC word lyrics |
 | **QQ Music** | Native MediaFoundation + WASAPI | Daily 30 / Guess You Like / Top Charts / New Songs / Radio, 5,000-track playlist pagination, Recent Plays, Hi-Res/FLAC Cookie unlock with graceful quality fallback |
@@ -221,6 +221,7 @@ cargo build --release --manifest-path installer\Cargo.toml
 ## Acknowledgements
 
 - Lyric parsing, timeline calibration, word-level motion physics, and the dual-pass blurred aurora lyrics presentation draw inspiration from **LyricsBlossom** and the technical notes shared by its author — sincere thanks for their work.
+- Built-in **WASAPI Exclusive output (Windows SRC bypass)** and lossless quality-lock support for the Apple Music Native backend are integrated from the MIT-licensed project [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive) (alongside its upstream dependencies [MinHook](https://github.com/TsudaKageyu/minhook) and [rigtorp/SPSCQueue](https://github.com/rigtorp/SPSCQueue)) — sincere thanks to its author and contributors.
 - Built-in Apple Music Windows DRM diagnostics and repair flow are integrated from [N20xDuli/apple-music-windows-drm-fix](https://github.com/N20xDuli/apple-music-windows-drm-fix).
 - NetEase Cloud Music recommendations and listening-history endpoint flows reference the MIT-licensed projects [CirrusMusic](https://github.com/Guang233/CirrusMusic) and [NeteaseCloudMusicApiEnhanced/api-enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced).
 - Bilibili audio recommendations, watch-history, and CDN selection patterns reference the MIT-licensed project [BBPlayer](https://github.com/bbplayer-app/bbplayer).
