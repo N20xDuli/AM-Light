@@ -211,6 +211,9 @@ unsafe fn execute_worker_start_tracks_inner(
         }
     };
 
+    crate::am_exclusive::notify_transport(
+        crate::am_exclusive::ExclusiveTransportEvent::SelectionArm,
+    );
     let mut cmd_res = if let Some(sess) = session.as_mut() {
         start_cmd_id = sess.cmds.start_or_queue_playback;
         sess.start_or_queue_tracks_window(
@@ -294,6 +297,9 @@ unsafe fn execute_worker_start_tracks_inner(
                     "AMPLibraryAgent 返回错误码 err={err_code}（请确认桌面版 Apple Music 已登录订阅账号）"
                 ));
             }
+            crate::am_exclusive::notify_transport(
+                crate::am_exclusive::ExclusiveTransportEvent::Skip,
+            );
             let cur_vol = SHARED.read().map(|s| s.volume).unwrap_or(0.75);
             if let Some(sess) = session.as_mut() {
                 if let Some((orig_q, shuf_active)) = replace_orig_and_shuffle {
@@ -1063,6 +1069,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         let mut res = if let Some(sess) = session.as_mut() {
                             match effective_action {
                                 "play" => {
+                                    crate::am_exclusive::notify_transport(
+                                        crate::am_exclusive::ExclusiveTransportEvent::PlayPause,
+                                    );
                                     clear_optimistic_pause_atomic();
                                     if let Ok(mut snap) = SHARED.write() {
                                         snap.optimistic_pause_until = None;
@@ -1089,6 +1098,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     }
                                 }
                                 "pause" => {
+                                    crate::am_exclusive::notify_transport(
+                                        crate::am_exclusive::ExclusiveTransportEvent::PlayPause,
+                                    );
                                     let mut froze_now = false;
                                     if let Ok(mut snap) = SHARED.write() {
                                         if snap.active
@@ -1135,6 +1147,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     sess.exec_playback_cmd(sent_cmd_id, None)
                                 }
                                 "prev" => {
+                                    crate::am_exclusive::notify_transport(
+                                        crate::am_exclusive::ExclusiveTransportEvent::SkipArm,
+                                    );
                                     sess.cancel_pending_queue_later();
                                     if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
                                         last_queue_backup = sess.last_queue.clone();
@@ -1294,6 +1309,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     }
                                 }
                                 "next" => {
+                                    crate::am_exclusive::notify_transport(
+                                        crate::am_exclusive::ExclusiveTransportEvent::SkipArm,
+                                    );
                                     let repeat_mode = get_desired_repeat_mode();
                                     if repeat_mode == RepeatMode::One {
                                         seed_live_queue_for_repeat_one_if_empty(
@@ -1483,6 +1501,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     }
                                 }
                                 "seek" => {
+                                    crate::am_exclusive::notify_transport(
+                                        crate::am_exclusive::ExclusiveTransportEvent::SeekBegin,
+                                    );
                                     let sec = value.unwrap_or(0.0).max(0.0);
                                     sent_params_summary = format!("currentTime={sec:.2}");
                                     clear_optimistic_pause_atomic();
@@ -1813,6 +1834,11 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             }
                         }
 
+                        if effective_action == "seek" {
+                            crate::am_exclusive::notify_transport(
+                                crate::am_exclusive::ExclusiveTransportEvent::SeekCommit,
+                            );
+                        }
                         if matches!(effective_action, "next" | "prev") {
                             if let Ok(mut snap) = SHARED.write() {
                                 snap.cmd_in_flight = false;
@@ -2064,6 +2090,11 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         }
                                         _ => {}
                                     }
+                                }
+                                if matches!(effective_action, "next" | "prev") {
+                                    crate::am_exclusive::notify_transport(
+                                        crate::am_exclusive::ExclusiveTransportEvent::Skip,
+                                    );
                                 }
                                 if effective_action == "repeat" {
                                     if let Some(sess) = session.as_mut() {

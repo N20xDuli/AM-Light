@@ -3,6 +3,8 @@ pub mod am_agent;
 #[cfg(feature = "full-app")]
 pub mod am_api;
 #[cfg(feature = "full-app")]
+pub mod am_exclusive;
+#[cfg(feature = "full-app")]
 pub mod am_import;
 #[cfg(feature = "full-app")]
 pub mod amp_compat;
@@ -2819,6 +2821,7 @@ mod win_app {
                                 &format!("native_player shutdown timed out: {fault}"),
                             );
                         }
+                        crate::am_exclusive::shutdown();
                         crate::web_am_player::shutdown();
                         crate::spotify_player::shutdown();
                         let _ = done_tx.send(());
@@ -3146,6 +3149,7 @@ mod win_app {
 
             let hwnd_usize = hwnd.0 as usize;
             audio_viz::register_wake_hwnd(hwnd_usize);
+            crate::am_exclusive::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
             ui.attach_dxgi_device_manager(

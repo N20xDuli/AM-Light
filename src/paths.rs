@@ -321,6 +321,12 @@ pub fn web_am_profile_dir() -> PathBuf {
         .join("web_am_profile")
 }
 
+pub fn am_exclusive_dir() -> PathBuf {
+    local_root()
+        .unwrap_or_else(|| std::env::temp_dir().join("AMLight"))
+        .join("am_exclusive")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +351,7 @@ mod tests {
         assert!(stream_cache_dir().starts_with(&root));
         assert!(updates_dir().unwrap().starts_with(&root));
         assert!(web_am_profile_dir().starts_with(&root));
+        assert!(am_exclusive_dir().starts_with(&root));
     }
 
     #[test]

@@ -630,6 +630,7 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
     let now_inst = Instant::now();
     let mut changed = false;
     let mut mismatch_to_log: Option<MismatchLogRecord> = None;
+    let mut exclusive_pb_event: Option<(bool, u64)> = None;
     if let Ok(mut snap) = SHARED.write() {
         let was_advancing = snap.status == "Playing"
             && !snap.awaiting_audio_onset
@@ -1417,6 +1418,23 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                 changed = true;
             }
         }
+        exclusive_pb_event = match next_status {
+            Some("Playing") => Some((true, snap.pqi_id.unwrap_or(0))),
+            Some("Paused") if !snap.desired_playing => Some((false, snap.pqi_id.unwrap_or(0))),
+            Some("Stopped") => Some((false, snap.pqi_id.unwrap_or(0))),
+            _ if !was_advancing && snap.status == "Playing" && !snap.awaiting_audio_onset => {
+                Some((true, snap.pqi_id.unwrap_or(0)))
+            }
+            _ => None,
+        };
+    }
+    if let Some((playing, queue_item)) = exclusive_pb_event {
+        crate::am_exclusive::notify_transport(
+            crate::am_exclusive::ExclusiveTransportEvent::PlaybackState {
+                playing,
+                queue_item,
+            },
+        );
     }
     if let Some(rec) = mismatch_to_log {
         log_playback_mismatch(&rec);
