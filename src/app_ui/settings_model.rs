@@ -177,6 +177,10 @@ pub(in crate::app_ui) fn default_auto_emphasis_fx() -> LyricsEmphasisEffectConfi
     LyricsEmphasisEffectConfig::glow_only()
 }
 
+pub(in crate::app_ui) fn default_am_exclusive_hardware_buffer_ms() -> u32 {
+    crate::am_exclusive::DEFAULT_HARDWARE_BUFFER_MS
+}
+
 pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
     ([28, 74, 142], "深海蓝宝"),
     ([76, 48, 136], "星云靛紫"),
@@ -477,6 +481,15 @@ pub struct AppSettings {
     /// Enable AudioLink derivative reactivity on OsuCircle full-stage rising triangles.
     #[serde(default = "default_true")]
     pub osu_tri_audiolink: bool,
+    /// Enable embedded WASAPI Exclusive (SRC bypass) output for the Apple Music Native backend.
+    #[serde(default)]
+    pub am_exclusive_enabled: bool,
+    /// Hardware buffer period in milliseconds (`1..=100`, default `20`) for Apple Music Exclusive output.
+    #[serde(default = "default_am_exclusive_hardware_buffer_ms")]
+    pub am_exclusive_hardware_buffer_ms: u32,
+    /// Allow compatible resampling/format fallback when the hardware device rejects the exact stream format.
+    #[serde(default)]
+    pub am_exclusive_allow_resampling: bool,
 }
 
 impl serde::Serialize for AppSettings {
@@ -601,6 +614,9 @@ impl Default for AppSettings {
             kiai_detector_mode: crate::audio_viz::KiaiDetectorMode::Neural,
             kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
             osu_tri_audiolink: true,
+            am_exclusive_enabled: false,
+            am_exclusive_hardware_buffer_ms: default_am_exclusive_hardware_buffer_ms(),
+            am_exclusive_allow_resampling: false,
         }
     }
 }

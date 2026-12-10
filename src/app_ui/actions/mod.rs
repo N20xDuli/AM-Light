@@ -1955,6 +1955,47 @@ impl AppUi {
                 }
                 self.sync_smtc_publisher(true);
             }
+            UiAction::ToggleAmExclusiveMode => {
+                let next_on = !self.settings.am_exclusive_enabled;
+                self.settings.am_exclusive_enabled = next_on;
+                let mut disabled_binaural = false;
+                if next_on && self.binaural.active {
+                    let mut cfg = self.binaural.config.clone();
+                    cfg.enabled = false;
+                    self.apply_binaural_async(cfg);
+                    disabled_binaural = true;
+                }
+                self.sync_am_exclusive_config();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                if next_on && disabled_binaural {
+                    self.set_banner(
+                        "已开启 WASAPI 独占输出 (绕过 SRC)，并已关闭本地双耳空间渲染".to_string(),
+                        false,
+                    );
+                } else if next_on {
+                    self.set_banner("已开启 WASAPI 独占输出 (绕过 SRC)".to_string(), false);
+                } else {
+                    self.set_banner("已关闭 WASAPI 独占输出".to_string(), false);
+                }
+            }
+            UiAction::SetAmExclusiveHardwareBufferMs(ms) => {
+                let clamped = crate::am_exclusive::clamp_hardware_buffer_ms(ms);
+                self.settings.am_exclusive_hardware_buffer_ms = clamped;
+                self.sync_am_exclusive_config();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleAmExclusiveAllowResampling => {
+                self.settings.am_exclusive_allow_resampling =
+                    !self.settings.am_exclusive_allow_resampling;
+                self.sync_am_exclusive_config();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::SelectOutputDevice(dev_id) => {
                 if audio_viz::is_follow_system_default_device_id(&dev_id) {
                     self.execute_action(UiAction::SelectFollowSystemDefaultOutput);
@@ -3728,6 +3769,17 @@ impl AppUi {
             }
             UiAction::ToggleBinauralEnabled => {
                 let target_on = !self.binaural.active;
+                if target_on && self.settings.am_exclusive_enabled {
+                    self.settings.am_exclusive_enabled = false;
+                    self.sync_am_exclusive_config();
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                    self.set_banner(
+                        "开启本地双耳空间渲染，已自动关闭 WASAPI 独占输出".to_string(),
+                        false,
+                    );
+                }
                 let def_id = self
                     .devices
                     .iter()

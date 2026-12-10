@@ -61,6 +61,16 @@ impl AppUi {
                 changed = true;
             }
         }
+        if self.settings.am_exclusive_enabled
+            || self.am_exclusive_status.phase != crate::am_exclusive::ExclusiveRuntimePhase::Off
+            || self.am_exclusive_status.last_error_code != 0
+        {
+            let next_ex = crate::am_exclusive::status_snapshot();
+            if next_ex != self.am_exclusive_status {
+                self.am_exclusive_status = next_ex;
+                changed = true;
+            }
+        }
 
         // Same-frame (<4ms) direct pull whenever native MF+WASAPI stream player emits updates
         // (works across NetEase, QQ Music, Local/NAS, Bilibili, and AM pending staged playback!)

@@ -364,6 +364,7 @@ pub struct AppUi {
     pub audio_prefs: AudioPrefs,
     pub devices: Vec<AudioOutputDevice>,
     pub binaural: BinauralStatus,
+    pub am_exclusive_status: crate::am_exclusive::ExclusiveStatusSnapshot,
     /// Must stay `false` by default per requirement: "空间音频风味等的开关和设置默认隐藏"
     pub show_advanced_spatial: bool,
     pub shuffle_on: bool,

@@ -315,6 +315,7 @@ impl AppUi {
             audio_prefs: AudioPrefs::default(),
             devices: Vec::new(),
             binaural: BinauralStatus::default(),
+            am_exclusive_status: crate::am_exclusive::status_snapshot(),
             show_advanced_spatial: false, // Strictly hidden by default!
             shuffle_on: false,
             repeat_on: false,
@@ -784,6 +785,7 @@ impl AppUi {
         // Unconditionally initialize standalone local library scan, lyrics library index,
         // and real-time directory watcher regardless of active streaming playback backend!
         sync_backend_runtime_globals(&self.settings);
+        self.sync_am_exclusive_config();
         self.sync_local_library_watcher_and_lyrics_index();
         if !self.settings.local_sources.is_empty() {
             self.scan_local_library(false);
@@ -793,6 +795,93 @@ impl AppUi {
     #[inline]
     pub fn effective_light_theme(&self) -> bool {
         self.settings.theme_mode.resolve_is_light()
+    }
+
+    #[inline]
+    pub fn is_am_exclusive_ui_eligible(&self) -> bool {
+        self.settings.playback_backend == PlaybackBackend::AppleMusicNative
+            || self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+    }
+
+    pub fn sync_am_exclusive_config(&mut self) {
+        let is_am_native = self.is_am_exclusive_ui_eligible();
+        crate::am_exclusive::sync_config(
+            self.settings.am_exclusive_enabled,
+            is_am_native,
+            self.settings.am_exclusive_hardware_buffer_ms,
+            self.settings.am_exclusive_allow_resampling,
+        );
+        self.am_exclusive_status = crate::am_exclusive::status_snapshot();
+    }
+
+    pub fn am_exclusive_status_summary(&self) -> (String, Color) {
+        use crate::am_exclusive::ExclusiveRuntimePhase;
+        let st = &self.am_exclusive_status;
+        if !self.settings.am_exclusive_enabled {
+            return (
+                "绕过 Windows 混音器直出音频硬件".to_string(),
+                Theme::text_muted(),
+            );
+        }
+        match st.phase {
+            ExclusiveRuntimePhase::Active => {
+                let fmt = st.format_text.trim();
+                let txt = if fmt.is_empty() {
+                    if st.external_broker {
+                        "独占生效（外部 AMExclusive）".to_string()
+                    } else {
+                        "独占生效".to_string()
+                    }
+                } else if st.mode_detail.eq_ignore_ascii_case("compatible") {
+                    format!("独占生效（兼容转换）· {fmt}")
+                } else {
+                    format!("独占生效 · {fmt}")
+                };
+                (txt, Theme::signal_green())
+            }
+            ExclusiveRuntimePhase::FailedOff => {
+                let msg = if !st.last_error_text.trim().is_empty() {
+                    st.last_error_text.clone()
+                } else {
+                    "独占初始化失败，已回退共享模式".to_string()
+                };
+                (msg, Theme::ACCENT_RED)
+            }
+            ExclusiveRuntimePhase::DisablePending => {
+                ("正在释放独占音频设备...".to_string(), Theme::text_muted())
+            }
+            ExclusiveRuntimePhase::WaitingForAgent => {
+                if !st.last_error_text.trim().is_empty() {
+                    (st.last_error_text.clone(), Theme::signal_amber())
+                } else {
+                    (
+                        "已开启 · 等待 Apple Music 播放服务连接".to_string(),
+                        Theme::signal_amber(),
+                    )
+                }
+            }
+            ExclusiveRuntimePhase::Connecting
+            | ExclusiveRuntimePhase::WaitingForStream => {
+                if !st.last_error_text.trim().is_empty() {
+                    (st.last_error_text.clone(), Theme::signal_amber())
+                } else {
+                    (
+                        "已就绪 · 播放音频时自动接管独占输出".to_string(),
+                        Theme::signal_amber(),
+                    )
+                }
+            }
+            ExclusiveRuntimePhase::Probing
+            | ExclusiveRuntimePhase::Initializing
+            | ExclusiveRuntimePhase::AlignRetry => (
+                "正在初始化 WASAPI 独占音频流...".to_string(),
+                Theme::signal_amber(),
+            ),
+            ExclusiveRuntimePhase::Off => (
+                "已开启 · 将在原生 Apple Music 播放时生效".to_string(),
+                Theme::text_muted(),
+            ),
+        }
     }
 
     pub fn apply_theme_mode(&mut self, mode: AppThemeMode) {
@@ -2702,6 +2791,12 @@ impl AppUi {
                 (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut ch);
                 self.settings.reduce_transparency.hash(&mut ch);
                 self.settings.window_corner_radius.to_bits().hash(&mut ch);
+                self.settings.am_exclusive_enabled.hash(&mut ch);
+                self.settings.am_exclusive_hardware_buffer_ms.hash(&mut ch);
+                self.settings.am_exclusive_allow_resampling.hash(&mut ch);
+                std::mem::discriminant(&self.am_exclusive_status.phase).hash(&mut ch);
+                self.am_exclusive_status.format_text.hash(&mut ch);
+                self.am_exclusive_status.last_error_code.hash(&mut ch);
                 std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
                 self.am_native_guide_expanded.hash(&mut ch);
                 self.perf_policy_expanded.hash(&mut ch);

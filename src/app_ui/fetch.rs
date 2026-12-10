@@ -748,6 +748,7 @@ impl AppUi {
         }
         self.playing_backend = Some(target);
         set_active_playing_backend(target);
+        self.sync_am_exclusive_config();
         if target == PlaybackBackend::ExternalSmtc {
             smtc::disable_publisher();
             self.smtc_pub_thumb_key.clear();
@@ -905,6 +906,7 @@ impl AppUi {
             };
             set_active_playing_backend(next);
         }
+        self.sync_am_exclusive_config();
         if takeover_external {
             smtc::disable_publisher();
             self.smtc_pub_thumb_key.clear();

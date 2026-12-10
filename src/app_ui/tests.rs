@@ -8724,3 +8724,213 @@ fn local_music_redesign_tabs_and_folder_modal_real_d2d_zero_errors() {
         }
     }
 }
+
+#[test]
+fn am_exclusive_ui_controls_about_credits_and_real_d2d_proof() {
+    use settings_nav::SettingsSectionId;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("am_exclusive_ui");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+
+    // 1. AppSettings default & serde roundtrip
+    let def = AppSettings::default();
+    assert!(!def.am_exclusive_enabled);
+    assert_eq!(def.am_exclusive_hardware_buffer_ms, 20);
+    assert!(!def.am_exclusive_allow_resampling);
+    let mut custom = def.clone();
+    custom.am_exclusive_enabled = true;
+    custom.am_exclusive_hardware_buffer_ms = 30;
+    custom.am_exclusive_allow_resampling = true;
+    let json = serde_json::to_string(&custom).expect("serialize settings");
+    let roundtrip: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+    assert!(roundtrip.am_exclusive_enabled);
+    assert_eq!(roundtrip.am_exclusive_hardware_buffer_ms, 30);
+    assert!(roundtrip.am_exclusive_allow_resampling);
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightAmExclusiveUiProof"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let proof_dir = std::env::var_os("AMLIGHT_AM_EXCLUSIVE_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.smtc = SmtcState {
+        title: "晴天 (Hi-Res)".to_string(),
+        artist: "周杰伦".to_string(),
+        album: "叶惠美".to_string(),
+        adam_id: Some("1440751234".to_string()),
+        status: "Playing".to_string(),
+        position_sec: 42.0,
+        duration_sec: 269.0,
+        ..Default::default()
+    };
+
+    // 2. Playback bar `...` popover renders WASAPI Exclusive toggle for AM Native in Light Mode
+    ui.show_more_popover = true;
+    ui.more_popover_open_spring.snap(1.0);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let pop_toggle = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::ToggleAmExclusiveMode))
+        .expect("playback bar more popover must render ToggleAmExclusiveMode for AppleMusicNative")
+        .rect;
+    ui.on_mouse_down(pop_toggle.center_x(), pop_toggle.center_y());
+    ui.on_mouse_up(pop_toggle.center_x(), pop_toggle.center_y());
+    assert!(ui.settings.am_exclusive_enabled);
+    ui.am_exclusive_status.phase = crate::am_exclusive::ExclusiveRuntimePhase::Active;
+    ui.am_exclusive_status.format_text = "24-bit / 192 kHz".to_string();
+    ui.am_exclusive_status.mode_detail = "native".to_string();
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("01_am_exclusive_more_popover_light_1280x820.png"))
+            .expect("save more popover proof");
+    }
+
+    // Switching to NetEase when idle hides the AM-only toggle in more popover
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = None;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(
+        !ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleAmExclusiveMode)),
+        "NetEase backend must not show Apple Music Native WASAPI Exclusive toggle"
+    );
+
+    // 3. Lyrics page `...` menu (`ContextMenuTarget::NowPlaying`) exposes WASAPI Exclusive toggle
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.show_more_popover = false;
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.context_menu = Some(ContextMenuState {
+        anchor: RectF::new(500.0, 560.0, 32.0, 32.0),
+        target: ContextMenuTarget::NowPlaying,
+        show_playlist_submenu: false,
+        show_artist_submenu: false,
+        from_lyrics: true,
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+        menu_rect: RectF::default(),
+    });
+    ui.context_menu_open_spring.snap(1.0);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleAmExclusiveMode)),
+        "Lyrics NowPlaying `...` menu must render ToggleAmExclusiveMode for AppleMusicNative"
+    );
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("02_am_exclusive_lyrics_menu_1280x820.png"))
+            .expect("save lyrics menu proof");
+    }
+
+    // 4. Settings -> Audio renders Exclusive toggle, Compatible Resampling toggle, and Hardware Buffer presets
+    ui.context_menu = None;
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    ui.route = PageRoute::Settings;
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Audio));
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleAmExclusiveMode)),
+        "Settings Audio must render ToggleAmExclusiveMode"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleAmExclusiveAllowResampling)),
+        "Settings Audio must render ToggleAmExclusiveAllowResampling when enabled"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::SetAmExclusiveHardwareBufferMs(30))),
+        "Settings Audio must render 30ms hardware buffer preset when enabled"
+    );
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("03_am_exclusive_settings_audio_light_1280x820.png"))
+            .expect("save settings audio proof");
+    }
+
+    // 5. Settings -> About renders clickable AMExclusive open-source acknowledgement row
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::About));
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(
+        ui.hit_regions.iter().any(|hr| matches!(
+            &hr.action,
+            UiAction::OpenUrl(url) if url == "https://github.com/AntiOblivionis/AMExclusive"
+        )),
+        "Settings About must render clickable AMExclusive open-source credit row"
+    );
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("04_am_exclusive_settings_about_light_1280x820.png"))
+            .expect("save settings about proof");
+    }
+
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

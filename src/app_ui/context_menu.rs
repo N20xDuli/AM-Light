@@ -236,9 +236,12 @@ impl AppUi {
         if has_track && self.smtc.adam_id.as_deref().is_some_and(|a| !a.is_empty()) {
             extra_rows += 1;
         }
+        let show_am_exclusive = self.is_am_exclusive_ui_eligible();
+        let exclusive_sec_h = if show_am_exclusive { 52.0 } else { 0.0 };
         let pop_w = 306.0;
         let sleep_sec_h = 68.0;
         let pop_h = 136.0
+            + exclusive_sec_h
             + sleep_sec_h
             + (extra_rows as f32) * 34.0
             + if extra_rows > 0 { 8.0 } else { 0.0 };
@@ -316,8 +319,64 @@ impl AppUi {
             action: UiAction::ScrubPopoverVolume(vbar),
         });
 
-        // Sleep Timer (`定时关闭` — essential for ASMR / white noise / bedtime radio)
+        // Optional WASAPI Exclusive (SRC Bypass) toggle for Apple Music Native
         let mut iy = pop.y + 66.0;
+        if show_am_exclusive {
+            r.draw_line(
+                pop.x + 14.0,
+                iy - 4.0,
+                pop.right() - 14.0,
+                iy - 4.0,
+                Theme::separator(),
+                1.0,
+            );
+            let ex_row = RectF::new(pop.x + 10.0, iy, pop.w - 20.0, 44.0);
+            let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
+            if ex_hov {
+                r.fill_rounded_rect(ex_row, 9.0, Theme::row_hover());
+            }
+            let (ex_sub, ex_sub_col) = self.am_exclusive_status_summary();
+            r.draw_text(
+                "WASAPI 独占输出 (绕过 SRC)",
+                RectF::new(ex_row.x + 8.0, ex_row.y + 4.0, ex_row.w - 56.0, 18.0),
+                12.5,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &ex_sub,
+                RectF::new(ex_row.x + 8.0, ex_row.y + 23.0, ex_row.w - 56.0, 16.0),
+                10.8,
+                if self.settings.am_exclusive_enabled { 500 } else { 400 },
+                ex_sub_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let ex_on = self.settings.am_exclusive_enabled;
+            let sw = RectF::new(ex_row.right() - 40.0, ex_row.center_y() - 9.5, 34.0, 19.0);
+            r.fill_rounded_rect(
+                sw,
+                9.5,
+                if ex_on {
+                    Theme::signal_green().with_alpha(0.92)
+                } else {
+                    Theme::ink(0.18)
+                },
+            );
+            let knob_x = if ex_on { sw.right() - 9.5 } else { sw.x + 9.5 };
+            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.hit_regions.push(HitRegion {
+                rect: ex_row,
+                action: UiAction::ToggleAmExclusiveMode,
+            });
+            iy += exclusive_sec_h;
+        }
+
+        // Sleep Timer (`定时关闭` — essential for ASMR / white noise / bedtime radio)
         r.draw_line(pop.x + 14.0, iy - 4.0, pop.right() - 14.0, iy - 4.0, Theme::separator(), 1.0);
         let sleep_status = match self.sleep_timer {
             SleepTimerMode::Off => "未开启".to_string(),
@@ -1474,6 +1533,24 @@ impl AppUi {
                     accent: false,
                     toggle_state: Some(self.settings.lyrics_auto_hide_trad_zh_translation),
                 });
+                if self.is_am_exclusive_ui_eligible() {
+                    items.push(CtxMenuItem::Divider);
+                    items.push(CtxMenuItem::Action {
+                        label: "WASAPI 独占输出 (绕过 SRC)".to_string(),
+                        action: UiAction::ToggleAmExclusiveMode,
+                        accent: false,
+                        toggle_state: Some(self.settings.am_exclusive_enabled),
+                    });
+                    if self.settings.am_exclusive_enabled
+                        || !self.am_exclusive_status.last_error_text.trim().is_empty()
+                    {
+                        let (st_lbl, st_col) = self.am_exclusive_status_summary();
+                        items.push(CtxMenuItem::StatusInfo {
+                            label: st_lbl,
+                            color: st_col,
+                        });
+                    }
+                }
                 items.push(CtxMenuItem::Divider);
                 // 4 Consolidated Bottom-Right Controls
                 items.push(CtxMenuItem::Action {

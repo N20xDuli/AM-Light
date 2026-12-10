@@ -1486,6 +1486,110 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("默认浅色", ["預設淺色", "Default Light", "デフォルトライト", "기본 라이트"]),
         ("外观已切换为深色模式", ["外觀已切換為深色模式", "Switched to Dark Mode", "ダークモードに切り替えました", "다크 모드로 전환되었습니다"]),
         ("外观已切换为浅色模式", ["外觀已切換為淺色模式", "Switched to Light Mode", "ライトモードに切り替えました", "라이트 모드로 전환되었습니다"]),
+        // --- AMExclusive WASAPI Exclusive (SRC Bypass) ---
+        ("WASAPI 独占输出 (绕过 SRC)", [
+            "WASAPI 獨佔輸出 (繞過 SRC)",
+            "WASAPI Exclusive (Bypass SRC)",
+            "WASAPI 排他出力 (SRC バイパス)",
+            "WASAPI 단독 출력 (SRC 우회)"
+        ]),
+        ("绕过 Windows 混音器直出音频硬件", [
+            "繞過 Windows 混音器直出音訊硬體",
+            "Bypass Windows mixer for direct hardware audio output",
+            "Windows ミキサーをバイパスしてオーディオ機器へ直接出力",
+            "Windows 믹서를 우회해 오디오 하드웨어로 직접 출력"
+        ]),
+        ("允许兼容转换", [
+            "允許相容轉換",
+            "Allow Compatible Fallback",
+            "互換フォーマット変換を許可",
+            "호환 포맷 변환 허용"
+        ]),
+        ("设备不支持原始采样率或位深时自动回退至兼容独占格式", [
+            "裝置不支援原始取樣率或位元深度時自動回退至相容獨佔格式",
+            "Fall back to a compatible exclusive format when hardware rejects native rate or bit depth",
+            "機器が元のサンプルレートやビット深度に非対応の場合に互換排他形式へフォールバック",
+            "기기가 원본 샘플레이트나 비트 심도를 지원하지 않으면 호환 단독 형식으로 전환"
+        ]),
+        ("独占硬件缓冲区", [
+            "獨佔硬體緩衝區",
+            "Exclusive Hardware Buffer",
+            "排他ハードウェアバッファ",
+            "단독 하드웨어 버퍼"
+        ]),
+        ("开源致谢 · AMExclusive", [
+            "開源致謝 · AMExclusive",
+            "Open-Source Credit · AMExclusive",
+            "オープンソース謝辞 · AMExclusive",
+            "오픈소스 감사 · AMExclusive"
+        ]),
+        ("已开启 WASAPI 独占输出 (绕过 SRC)", [
+            "已開啟 WASAPI 獨佔輸出 (繞過 SRC)",
+            "Enabled WASAPI Exclusive (Bypass SRC)",
+            "WASAPI 排他出力 (SRC バイパス) を有効にしました",
+            "WASAPI 단독 출력 (SRC 우회)을 켰습니다"
+        ]),
+        ("已开启 WASAPI 独占输出 (绕过 SRC)，并已关闭本地双耳空间渲染", [
+            "已開啟 WASAPI 獨佔輸出 (繞過 SRC)，並已關閉本機雙耳空間渲染",
+            "Enabled WASAPI Exclusive (Bypass SRC) and disabled Binaural Spatial DSP",
+            "WASAPI 排他出力を有効にし、バイノーラル空間処理を一時停止しました",
+            "WASAPI 단독 출력을 켜고 바이노럴 공간 오디오를 껐습니다"
+        ]),
+        ("已关闭 WASAPI 独占输出", [
+            "已關閉 WASAPI 獨佔輸出",
+            "Disabled WASAPI Exclusive",
+            "WASAPI 排他出力を無効にしました",
+            "WASAPI 단독 출력을 껐습니다"
+        ]),
+        ("开启本地双耳空间渲染，已自动关闭 WASAPI 独占输出", [
+            "開啟本機雙耳空間渲染，已自動關閉 WASAPI 獨佔輸出",
+            "Enabled Binaural Spatial DSP and disabled WASAPI Exclusive",
+            "バイノーラル空間処理を有効にし、WASAPI 排他出力を無効にしました",
+            "바이노럴 공간 오디오를 켜고 WASAPI 단독 출력을 껐습니다"
+        ]),
+        ("独占生效", ["獨佔生效", "Exclusive Active", "排他出力中", "단독 출력 활성"]),
+        ("独占生效（外部 AMExclusive）", [
+            "獨佔生效（外部 AMExclusive）",
+            "Exclusive Active (External AMExclusive)",
+            "排他出力中（外部 AMExclusive）",
+            "단독 출력 활성 (외부 AMExclusive)"
+        ]),
+        ("已开启 · 等待 Apple Music 播放服务连接", [
+            "已開啟 · 等待 Apple Music 播放服務連線",
+            "Enabled · Waiting for Apple Music agent",
+            "有効 · Apple Music 再生サービスの接続待機中",
+            "켜짐 · Apple Music 재생 서비스 연결 대기 중"
+        ]),
+        ("已就绪 · 播放音频时自动接管独占输出", [
+            "已就緒 · 播放音訊時自動接管獨佔輸出",
+            "Ready · Engages automatically on audio playback",
+            "準備完了 · 再生開始時に自動で排他出力へ移行",
+            "준비됨 · 오디오 재생 시 자동으로 단독 출력 전환"
+        ]),
+        ("正在初始化 WASAPI 独占音频流...", [
+            "正在初始化 WASAPI 獨佔音訊串流...",
+            "Initializing WASAPI exclusive stream...",
+            "WASAPI 排他ストリームを初期化中...",
+            "WASAPI 단독 오디오 스트림 초기화 중..."
+        ]),
+        ("正在释放独占音频设备...", [
+            "正在釋放獨佔音訊裝置...",
+            "Releasing exclusive audio device...",
+            "排他オーディオ機器を解放中...",
+            "단독 오디오 기기 해제 중..."
+        ]),
+        ("独占初始化失败，已回退共享模式", [
+            "獨佔初始化失敗，已回退共享模式",
+            "Exclusive init failed, fell back to shared mode",
+            "排他初期化に失敗したため共有モードへフォールバックしました",
+            "단독 초기화 실패로 공유 모드로 복귀했습니다"
+        ]),
+        ("已开启 · 将在原生 Apple Music 播放时生效", [
+            "已開啟 · 將在原生 Apple Music 播放時生效",
+            "Enabled · Active during Apple Music Native playback",
+            "有効 · Apple Music ネイティブ再生時に適用",
+            "켜짐 · Apple Music 네이티브 재생 시 적용"
+        ]),
         ("外观已切换为跟随系统", ["外觀已切換為跟隨系統", "Appearance set to Follow System", "外観をシステム設定に合わせました", "화면 모드를 시스템 자동에 맞췄습니다"]),
         ("性能与缓存", ["效能與快取", "Performance & Cache", "パフォーマンスとキャッシュ", "성능 및 캐시"]),
         ("Hi-Res 24/192", ["Hi-Res 24/192", "Hi-Res 24/192", "Hi-Res 24/192", "Hi-Res 24/192"]),
@@ -1600,11 +1704,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "自動ダウンロードして次回起動時にサイレント更新",
             "업데이트 자동 다운로드 및 다음 시작 시 자동 설치"
         ]),
-        ("开启自动静默更新后，检测到新版本将在后台下载并校验安装包，下次启动时自动完成安装；歌词动效参考了 LyricsBlossom。", [
-            "開啟自動靜默更新後，偵測到新版本將在背景下載並校驗安裝包，下次啟動時自動完成安裝；歌詞動效參考了 LyricsBlossom。",
-            "When silent auto-update is enabled, new releases download and verify in the background and install automatically on next launch; lyrics inspired by LyricsBlossom.",
-            "自動サイレント更新を有効にすると新バージョンを裏で検証・取得し次回起動時に自動更新します。歌詞演出は LyricsBlossom を参考にしています。",
-            "자동 무인 업데이트를 켜면 새 버전을 백그라운드에서 다운로드·검증 후 다음 시작 시 자동 설치합니다. 가사 모션은 LyricsBlossom을 참고했습니다."
+        ("开启自动静默更新后，检测到新版本将在后台下载并校验安装包，下次启动时自动完成安装；歌词动效参考了 LyricsBlossom，WASAPI 独占输出集成自开源项目 AMExclusive (MIT)。", [
+            "開啟自動靜默更新後，偵測到新版本將在背景下載並校驗安裝包，下次啟動時自動完成安裝；歌詞動效參考了 LyricsBlossom，WASAPI 獨佔輸出整合自開源專案 AMExclusive (MIT)。",
+            "When silent auto-update is enabled, new releases download and verify in the background and install automatically on next launch; lyrics inspired by LyricsBlossom, WASAPI Exclusive integrated from AMExclusive (MIT).",
+            "自動サイレント更新を有効にすると新バージョンを裏で検証・取得し次回起動時に自動更新します。歌詞演出は LyricsBlossom を参考にし、WASAPI 排他出力は AMExclusive (MIT) を統合しています。",
+            "자동 무인 업데이트를 켜면 새 버전을 백그라운드에서 다운로드·검증 후 다음 시작 시 자동 설치합니다. 가사 모션은 LyricsBlossom을 참고했으며, WASAPI 단독 출력은 AMExclusive (MIT)를 통합했습니다."
         ]),
         ("发现新版本", ["發現新版本", "Update Available", "新しいバージョンが利用可能", "새 업데이트 사용 가능"]),
         ("自动更新", ["自動更新", "Auto Update", "自動アップデート", "자동 업데이트"]),

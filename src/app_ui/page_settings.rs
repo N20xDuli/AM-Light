@@ -2132,7 +2132,17 @@ impl AppUi {
         self.settings_nav
             .record_section_offset(settings_nav::SettingsSectionId::Audio, y - sec1_base_y);
         {
-            let card_h = 52.0 + 48.0 + 54.0 + 48.0 + 48.0 + 48.0;
+            let show_am_exclusive = active_be == PlaybackBackend::AppleMusicNative;
+            let exclusive_rows_h = if show_am_exclusive {
+                54.0 + if self.settings.am_exclusive_enabled {
+                    54.0 + 52.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let card_h = 52.0 + 48.0 + 54.0 + exclusive_rows_h + 48.0 + 48.0 + 48.0;
             let foot_h = 32.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -2269,6 +2279,63 @@ impl AppUi {
                 ry += 54.0;
                 Self::draw_ipad_divider(r, cx, cw, ry);
 
+                // Optional AMExclusive WASAPI Exclusive (SRC Bypass) rows for Apple Music Native
+                if show_am_exclusive {
+                    let (ex_sub, _) = self.am_exclusive_status_summary();
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, ry, cw, 54.0),
+                        104,
+                        "WASAPI 独占输出 (绕过 SRC)",
+                        &ex_sub,
+                        self.settings.am_exclusive_enabled,
+                        UiAction::ToggleAmExclusiveMode,
+                    );
+                    ry += 54.0;
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+
+                    if self.settings.am_exclusive_enabled {
+                        self.draw_ipad_toggle_row(
+                            r,
+                            RectF::new(cx, ry, cw, 54.0),
+                            105,
+                            "允许兼容转换",
+                            "设备不支持原始采样率或位深时自动回退至兼容独占格式",
+                            self.settings.am_exclusive_allow_resampling,
+                            UiAction::ToggleAmExclusiveAllowResampling,
+                        );
+                        ry += 54.0;
+                        Self::draw_ipad_divider(r, cx, cw, ry);
+
+                        r.draw_text(
+                            "独占硬件缓冲区",
+                            RectF::new(cx + 18.0, ry, 148.0, 52.0),
+                            14.2,
+                            400,
+                            Theme::text_primary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let buf_w = (cw - 186.0).clamp(210.0, 310.0);
+                        let cur_buf = self.settings.am_exclusive_hardware_buffer_ms;
+                        self.draw_ipad_segmented(
+                            r,
+                            RectF::new(cx + cw - 18.0 - buf_w, ry + 10.0, buf_w, 32.0),
+                            [
+                                ("10ms", cur_buf == 10, UiAction::SetAmExclusiveHardwareBufferMs(10)),
+                                ("20ms", cur_buf == 20, UiAction::SetAmExclusiveHardwareBufferMs(20)),
+                                ("30ms", cur_buf == 30, UiAction::SetAmExclusiveHardwareBufferMs(30)),
+                                ("50ms", cur_buf == 50, UiAction::SetAmExclusiveHardwareBufferMs(50)),
+                            ],
+                            11.8,
+                            true,
+                        );
+                        ry += 52.0;
+                        Self::draw_ipad_divider(r, cx, cw, ry);
+                    }
+                }
+
                 // Row 4: Sound Check toggle
                 self.draw_ipad_toggle_row(
                     r,
@@ -2305,6 +2372,8 @@ impl AppUi {
                     self.settings.smtc_publish_enabled,
                     UiAction::ToggleSmtcPublish,
                 );
+                ry += 48.0;
+                debug_assert!((ry - (cy + card_h)).abs() < 0.01);
 
                 Self::draw_ipad_section_footer(
                     r,
@@ -4767,9 +4836,9 @@ impl AppUi {
             .record_section_offset(settings_nav::SettingsSectionId::About, y - sec1_base_y);
         {
             let has_dl = self.latest_release_info.is_some() || self.update_latest_url.is_some();
-            let row_count = 6 + usize::from(has_dl);
+            let row_count = 7 + usize::from(has_dl);
             let card_h = 48.0 * (row_count as f32);
-            let foot_h = 34.0f32;
+            let foot_h = 42.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "关于与更新");
@@ -4899,13 +4968,27 @@ impl AppUi {
                         "https://github.com/N20xDuli/AM-Light".to_string(),
                     )),
                 );
+                ay += 48.0;
+
+                Self::draw_ipad_divider(r, cx, cw, ay);
+                self.draw_ipad_action_link_row(
+                    r,
+                    RectF::new(cx, ay, cw, 48.0),
+                    "开源致谢 · AMExclusive",
+                    "AntiOblivionis/AMExclusive · MIT",
+                    ios_blue,
+                    true,
+                    Some(UiAction::OpenUrl(
+                        "https://github.com/AntiOblivionis/AMExclusive".to_string(),
+                    )),
+                );
 
                 Self::draw_ipad_section_footer(
                     r,
                     cx,
                     cy + card_h,
                     cw,
-                    "开启自动静默更新后，检测到新版本将在后台下载并校验安装包，下次启动时自动完成安装；歌词动效参考了 LyricsBlossom。",
+                    "开启自动静默更新后，检测到新版本将在后台下载并校验安装包，下次启动时自动完成安装；歌词动效参考了 LyricsBlossom，WASAPI 独占输出集成自开源项目 AMExclusive (MIT)。",
                     foot_h,
                 );
             }
