@@ -29,9 +29,9 @@ pub const LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP: f32 = 2.2;
 /// Maximum crest peak height (DIP) for emphasized staggered English per-character float.
 pub const LATIN_EMPHASIS_FLOAT_PEAK_MAX_DIP: f32 = 2.8;
 
-/// Restrained maximum vertical shear (`M12`) for localized CJK frontier wave motion (~25% of
-/// legacy `0.14`), preserving crisp unbroken ideograph strokes with zero glyph stretching.
-pub const CJK_LOCALIZED_WAVE_MAX_SHEAR: f32 = 0.055;
+/// Restrained maximum vertical shear (`M12`) for localized CJK frontier wave motion (~31% of
+/// legacy `0.14`, within the `<= 0.045` HIG restraint cap), preserving crisp unbroken ideograph strokes.
+pub const CJK_LOCALIZED_WAVE_MAX_SHEAR: f32 = 0.044;
 
 /// Tight Gaussian frontier kernel sigma (normalized `[0..1]` progress, concentrating CJK wave
 /// motion strictly within ~0.6–0.8 char around the active sweep frontier).
