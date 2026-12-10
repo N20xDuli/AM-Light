@@ -775,6 +775,8 @@ impl AppUi {
             self.seek_antibounce_lock = None;
             self.optimistic_pause_until = None;
             self.post_resume_sync_until = None;
+            self.smtc_anchor_calibrated = false;
+            self.last_smtc_timeline_univ = 0;
             self.last_agent_seq = am_agent::state_seq();
             self.last_native_seq = native_player::state_seq();
         }

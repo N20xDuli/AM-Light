@@ -1621,9 +1621,21 @@ impl AppUi {
                             && !user_pause_active;
                         let stale_old_track =
                             !same_live_track && live.active && !live.title.is_empty();
-                        if cur_seq > self.last_native_seq
+                        let allow_live_promote = !user_pause_active || live.status == "Paused";
+                        let stale_older_epoch = same_live_track
+                            && allow_live_promote
+                            && st.timeline_updated_univ > 0
+                            && live.timeline_updated_univ > st.timeline_updated_univ;
+                        let stale_uncalibrated = same_live_track
+                            && allow_live_promote
+                            && st.status == live.status
+                            && !st.position_is_calibrated
+                            && live.position_is_calibrated;
+                        if (cur_seq > self.last_native_seq && allow_live_promote)
                             || stale_paused_vs_live_playing
                             || stale_old_track
+                            || stale_older_epoch
+                            || stale_uncalibrated
                         {
                             self.last_native_seq = cur_seq;
                             st = live;
@@ -3095,6 +3107,8 @@ impl AppUi {
         self.native_seek_wait_seq = 0;
         self.optimistic_pause_until = None;
         self.post_resume_sync_until = None;
+        self.smtc_anchor_calibrated = false;
+        self.last_smtc_timeline_univ = 0;
         self.reset_playhead_startup_floor(true);
         if let Some(tr) = track {
             let aid = if tr.id.starts_with("ne:")
@@ -3834,12 +3848,20 @@ impl AppUi {
                         self.playhead_anchor_sec = clamped_pos;
                         self.playhead_anchor_inst = now;
                     } else if st.status == "Paused" {
-                        // Backend has settled into authoritative Paused — accept exact paused playhead
-                        // instead of suppressing <= 1.50s deltas (eliminates pause/resume cumulative drift).
-                        self.optimistic_pause_until = None;
-                        st.position_sec = live_pos;
-                        self.playhead_anchor_sec = live_pos;
-                        self.playhead_anchor_inst = now;
+                        let back_drop = self.playhead_anchor_sec - live_pos;
+                        if self.optimistic_pause_until.is_some()
+                            && back_drop > 0.35
+                            && back_drop <= 1.50
+                        {
+                            // Reject sudden post-pause backward lag while still allowing exact
+                            // <= 0.35s hardware settlement so pause/resume never drifts.
+                            st.position_sec = self.playhead_anchor_sec;
+                        } else {
+                            self.optimistic_pause_until = None;
+                            st.position_sec = live_pos;
+                            self.playhead_anchor_sec = live_pos;
+                            self.playhead_anchor_inst = now;
+                        }
                     } else if (live_pos - self.playhead_anchor_sec).abs() <= 1.50 {
                         st.position_sec = self.playhead_anchor_sec;
                     } else {
@@ -3940,10 +3962,18 @@ impl AppUi {
                         } else {
                             pred
                         };
-                        if st.timeline_updated_univ != 0
-                            && st.timeline_updated_univ == self.last_smtc_timeline_univ
+                        let stale_older_univ = st.timeline_updated_univ != 0
+                            && self.last_smtc_timeline_univ != 0
+                            && st.timeline_updated_univ < self.last_smtc_timeline_univ;
+                        let needs_calibration =
+                            st.position_is_calibrated && !self.smtc_anchor_calibrated;
+                        if stale_older_univ
+                            || (!needs_calibration
+                                && st.timeline_updated_univ != 0
+                                && st.timeline_updated_univ == self.last_smtc_timeline_univ)
                         {
-                            // Identical SMTC timeline timestamp across polls -> leave monotonic anchor untouched (zero 420ms sawtooth!)
+                            // Identical or strictly older timeline epoch -> leave monotonic anchor untouched
+                            // (while allowing uncalibrated -> calibrated promotion so playback never stalls at 0:00!).
                             st.position_sec = pred_clamped;
                         } else {
                             let err = st.position_sec - pred;
@@ -4028,14 +4058,31 @@ impl AppUi {
                         self.last_smtc_timeline_univ = st.timeline_updated_univ;
                     }
                 } else if same_song && st.status != "Playing" && self.smtc.status != "Playing" {
-                    if is_managed_backend && st.status == "Paused" {
+                    let stale_older_univ = st.timeline_updated_univ != 0
+                        && self.last_smtc_timeline_univ != 0
+                        && st.timeline_updated_univ < self.last_smtc_timeline_univ;
+                    let same_pre_pause_univ = self.optimistic_pause_until.is_some()
+                        && st.timeline_updated_univ != 0
+                        && st.timeline_updated_univ == self.last_smtc_timeline_univ;
+                    if stale_older_univ || same_pre_pause_univ {
+                        // Ignore strictly older or pre-Stop() same-epoch paused snapshots so
+                        // clicking Pause never rewinds to a stale anchor.
+                        st.position_sec = self.playhead_anchor_sec;
+                    } else if is_managed_backend
+                        && st.status == "Paused"
+                        && st.position_is_calibrated
+                    {
                         // Managed backends (`native_player`, `spotify_player`, `web_am_player`) publish
-                        // authoritative settled paused timestamps (e.g. WASAPI `played_src_frames - cur_padding`,
-                        // Spotify `sync_authoritative_pause`) — accept directly so pause/resume never drifts.
+                        // authoritative calibrated paused timestamps once hardware Stop() settles —
+                        // accept directly so pause/resume never drifts, while uncalibrated pre-Stop()
+                        // or lagging MusicKit snapshots fall through to `pause_back_tol` protection.
                         self.optimistic_pause_until = None;
                         self.playhead_anchor_sec = st.position_sec;
                         self.playhead_anchor_inst = now;
-                        self.smtc_anchor_calibrated = st.position_is_calibrated;
+                        self.smtc_anchor_calibrated = true;
+                        if st.timeline_updated_univ != 0 {
+                            self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                        }
                     } else {
                         let delta = st.position_sec - self.playhead_anchor_sec;
                         let same_smtc_univ = self.last_smtc_timeline_univ != 0
@@ -4055,9 +4102,9 @@ impl AppUi {
                             self.playhead_anchor_inst = now;
                             self.smtc_anchor_calibrated = st.position_is_calibrated;
                         }
-                    }
-                    if st.timeline_updated_univ != 0 {
-                        self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                        if st.timeline_updated_univ != 0 && !same_smtc_univ {
+                            self.last_smtc_timeline_univ = st.timeline_updated_univ;
+                        }
                     }
                 } else {
                     self.playhead_anchor_sec = st.position_sec;

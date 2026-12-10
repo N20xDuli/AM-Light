@@ -1315,8 +1315,20 @@ mod win {
                     if let Some(t0) = tr.cal_anchor_inst {
                         tr.paused_pos_sec = Some(tr.cal_base_sec + t0.elapsed().as_secs_f64());
                     }
-                } else if let Some((raw_sec, _)) = tl_snapshot {
-                    tr.paused_pos_sec = Some(raw_sec);
+                } else if let Some((raw_sec, tl_univ)) = tl_snapshot {
+                    let elapsed = if tl_univ > 0 {
+                        let unix_100ns = (std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                            / 100) as i64;
+                        let now_univ = unix_100ns + 116_444_736_000_000_000i64;
+                        (((now_univ - tl_univ).max(0) as f64) / (TICKS_PER_SEC as f64))
+                            .clamp(0.0, 15.0)
+                    } else {
+                        0.0
+                    };
+                    tr.paused_pos_sec = Some(raw_sec + elapsed);
                 }
                 tr.cal_trusted = false;
                 tr.resume_stale_tl_univ = None;

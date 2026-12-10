@@ -8934,3 +8934,171 @@ fn am_exclusive_ui_controls_about_credits_and_real_d2d_proof() {
         }
     }
 }
+
+#[test]
+fn local_playback_zero_freeze_and_pause_rewind_regression_guards() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+
+    // 1. Same-epoch calibration promotion: uncalibrated `0.0s` startup followed by calibrated
+    //    snapshot with identical `timeline_updated_univ` MUST promote `smtc_anchor_calibrated=true`
+    //    and clear `playback_loading` instead of freezing at `0:00`.
+    let tr = AgentTrackInput {
+        id: "local:99".to_string(),
+        name: "99".to_string(),
+        artist_name: "TizzyT".to_string(),
+        duration_sec: 282.0,
+        ..Default::default()
+    };
+    ui.begin_optimistic_playback_loading(Some(&tr), None);
+    assert!(!ui.smtc_anchor_calibrated);
+    assert_eq!(ui.last_smtc_timeline_univ, 0);
+
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "99".to_string(),
+        artist: "TizzyT".to_string(),
+        adam_id: Some("local:99".to_string()),
+        backend_mode: "local".to_string(),
+        position_sec: 0.0,
+        duration_sec: 282.0,
+        timeline_updated_univ: 7,
+        position_is_calibrated: false,
+        ..Default::default()
+    });
+    assert!(ui.playback_loading);
+    assert!(!ui.smtc_anchor_calibrated);
+    assert_eq!(ui.last_smtc_timeline_univ, 7);
+
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "99".to_string(),
+        artist: "TizzyT".to_string(),
+        adam_id: Some("local:99".to_string()),
+        backend_mode: "local".to_string(),
+        position_sec: 0.015,
+        duration_sec: 282.0,
+        timeline_updated_univ: 7, // same epoch!
+        position_is_calibrated: true,
+        ..Default::default()
+    });
+    assert!(!ui.playback_loading, "calibrated onset must clear loading spinner");
+    assert!(
+        ui.smtc_anchor_calibrated,
+        "same-epoch calibrated snapshot must promote smtc_anchor_calibrated to true"
+    );
+    assert!((ui.playhead_anchor_sec - 0.015).abs() < 1e-6);
+
+    // 2. Clicking Pause at 44.0s must NOT rewind to stale pre-Stop() uncalibrated or older-epoch snapshots
+    ui.smtc = SmtcState {
+        active: true,
+        status: "Paused".to_string(),
+        title: "罗生门 (Follow)".to_string(),
+        artist: "郭顶/Wiz_H张子豪".to_string(),
+        adam_id: Some("local:rashomon".to_string()),
+        backend_mode: "local".to_string(),
+        position_sec: 44.0,
+        duration_sec: 244.0,
+        timeline_updated_univ: 20,
+        position_is_calibrated: true,
+        ..Default::default()
+    };
+    ui.playhead_anchor_sec = 44.0;
+    ui.playhead_anchor_inst = Instant::now();
+    ui.last_smtc_timeline_univ = 20;
+    ui.optimistic_pause_until = Some(Instant::now() + std::time::Duration::from_millis(500));
+
+    // (a) Pre-Stop() uncalibrated pause snapshot at stale 43.1s (<= pause_back_tol) must NOT rewind!
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Paused".to_string(),
+        title: "罗生门 (Follow)".to_string(),
+        artist: "郭顶/Wiz_H张子豪".to_string(),
+        adam_id: Some("local:rashomon".to_string()),
+        backend_mode: "local".to_string(),
+        position_sec: 43.1,
+        duration_sec: 244.0,
+        timeline_updated_univ: 20,
+        position_is_calibrated: false,
+        ..Default::default()
+    });
+    assert!(
+        (ui.smtc.position_sec - 44.0).abs() < 1e-6,
+        "uncalibrated pre-Stop() pause snapshot must not rewind 44.0 -> {}",
+        ui.smtc.position_sec
+    );
+
+    // (b) Strictly older epoch (ep=19 < 20) even with big 8s drop (36.0s) must NOT rewind!
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Paused".to_string(),
+        title: "罗生门 (Follow)".to_string(),
+        artist: "郭顶/Wiz_H张子豪".to_string(),
+        adam_id: Some("local:rashomon".to_string()),
+        backend_mode: "local".to_string(),
+        position_sec: 36.0,
+        duration_sec: 244.0,
+        timeline_updated_univ: 19,
+        position_is_calibrated: true,
+        ..Default::default()
+    });
+    assert!(
+        (ui.smtc.position_sec - 44.0).abs() < 1e-6,
+        "stale older-epoch pause snapshot must never rewind 44.0 -> {}",
+        ui.smtc.position_sec
+    );
+
+    // (c) Calibrated worker-settled pause snapshot with newer epoch (ep=21) IS accepted cleanly!
+    ui.on_playback_state_changed(SmtcState {
+        active: true,
+        status: "Paused".to_string(),
+        title: "罗生门 (Follow)".to_string(),
+        artist: "郭顶/Wiz_H张子豪".to_string(),
+        adam_id: Some("local:rashomon".to_string()),
+        backend_mode: "local".to_string(),
+        position_sec: 43.92,
+        duration_sec: 244.0,
+        timeline_updated_univ: 21,
+        position_is_calibrated: true,
+        ..Default::default()
+    });
+    assert!((ui.smtc.position_sec - 43.92).abs() < 1e-6);
+    assert!(ui.optimistic_pause_until.is_none());
+    assert_eq!(ui.last_smtc_timeline_univ, 21);
+
+    // 3. SpotifyPauseLatch rejects anomalous 0.35s-2.5s browser `<audio>` backward jump on pause
+    //    while accepting exact <= 0.35s settlement.
+    let mut sp_latch = spotify_player::SpotifyPauseLatch::default();
+    let mut st_play = SmtcState {
+        active: true,
+        status: "Playing".to_string(),
+        title: "Spotify Song".to_string(),
+        artist: "Artist".to_string(),
+        adam_id: Some("sp:123".to_string()),
+        position_sec: 60.0,
+        duration_sec: 200.0,
+        ..Default::default()
+    };
+    sp_latch.apply(&mut st_play);
+    let mut st_pause_rewind = SmtcState {
+        status: "Paused".to_string(),
+        position_sec: 58.6, // 1.4s backward jump (> 0.35s, <= 2.5s)
+        ..st_play.clone()
+    };
+    sp_latch.sync_authoritative_pause(&mut st_pause_rewind);
+    assert!(
+        (st_pause_rewind.position_sec - 60.0).abs() < 1e-6,
+        "SpotifyPauseLatch must reject 1.4s backward jump on browser pause, got {}",
+        st_pause_rewind.position_sec
+    );
+    let mut st_pause_exact = SmtcState {
+        status: "Paused".to_string(),
+        position_sec: 59.82, // 0.18s exact settlement (<= 0.35s)
+        ..st_play
+    };
+    sp_latch.sync_authoritative_pause(&mut st_pause_exact);
+    assert!((st_pause_exact.position_sec - 59.82).abs() < 1e-6);
+}

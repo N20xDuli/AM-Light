@@ -238,6 +238,10 @@ impl AppUi {
             self.playback_loading_started = None;
             self.playback_loading_track_id = None;
             self.playback_loading_container_id = None;
+            if self.smtc.status == "Playing" && !self.smtc_anchor_calibrated {
+                self.playhead_anchor_inst = Instant::now();
+                self.smtc_anchor_calibrated = true;
+            }
         }
 
         let win_w = r.logical_width();
@@ -651,8 +655,16 @@ impl AppUi {
                                     live_pos
                                 }
                             } else if agent_status == "Paused" {
-                                self.optimistic_pause_until = None;
-                                live_pos
+                                let back_drop = self.playhead_anchor_sec - live_pos;
+                                if self.optimistic_pause_until.is_some()
+                                    && back_drop > 0.35
+                                    && back_drop <= 1.50
+                                {
+                                    self.playhead_anchor_sec
+                                } else {
+                                    self.optimistic_pause_until = None;
+                                    live_pos
+                                }
                             } else if (live_pos - self.playhead_anchor_sec).abs() <= 1.50 {
                                 self.playhead_anchor_sec
                             } else {

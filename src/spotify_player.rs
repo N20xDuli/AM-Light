@@ -154,14 +154,29 @@ impl SpotifyPauseLatch {
     }
 
     /// Synchronizes the pause latch to the browser's authoritative `"pause"` event position
-    /// so subsequent pause reads and resume transitions stay continuous with `raw_pos_sec`.
+    /// so subsequent pause reads and resume transitions stay continuous with `raw_pos_sec`,
+    /// while rejecting anomalous 1.0s-2.5s browser `<audio>` backward jumps on pause.
     pub(crate) fn sync_authoritative_pause(&mut self, state: &mut SmtcState) {
-        self.track_key = Self::track_identity(state);
-        let pos = if state.duration_sec > 0.0 {
+        let tkey = Self::track_identity(state);
+        let same_track = self.track_key == tkey;
+        self.track_key = tkey;
+        let mut pos = if state.duration_sec > 0.0 {
             state.position_sec.clamp(0.0, state.duration_sec)
         } else {
             state.position_sec.max(0.0)
         };
+        if same_track {
+            if let Some(ref_pos) = self.latched_paused_pos_sec.or(self.last_playing_pos_sec) {
+                let drop = ref_pos - pos;
+                if drop > 1.0 && drop <= 2.5 {
+                    pos = if state.duration_sec > 0.0 {
+                        ref_pos.clamp(0.0, state.duration_sec)
+                    } else {
+                        ref_pos.max(0.0)
+                    };
+                }
+            }
+        }
         state.position_sec = pos;
         self.last_playing_pos_sec = None;
         self.latched_paused_pos_sec = Some(pos);
@@ -3691,6 +3706,7 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                 g.last_state.position_sec = clamped_pos;
                 g.last_state.sampled_at = None;
                 g.sync_authoritative_pause_latch();
+                g.last_state.position_is_calibrated = true;
                 g.raw_pos_sec = g.last_state.position_sec;
                 g.saved_resume_pos_sec = g.last_state.position_sec;
             }

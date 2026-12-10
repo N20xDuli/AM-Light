@@ -751,6 +751,8 @@ impl AppUi {
                 self.smtc.position_sec = 0.0;
                 self.playhead_anchor_sec = 0.0;
                 self.playhead_anchor_inst = Instant::now();
+                self.smtc_anchor_calibrated = false;
+                self.last_smtc_timeline_univ = 0;
                 self.lyrics_view.animator.reset_word_clamps();
                 let will_switch_track =
                     !should_restart_only && (!enforce_native_queue || q_len > 1 || self.repeat_on);

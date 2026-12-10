@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice,
+    eConsole, eMultimedia, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEXTENSIBLE,
 };
@@ -165,6 +165,7 @@ struct PlayerShared {
     paused: bool,
     switching_track: bool,
     resuming_audio_clock: bool,
+    awaiting_pause_settle: bool,
     worker_alive: bool,
     repeat_mode: RepeatMode,
     shuffle: bool,
@@ -200,6 +201,7 @@ impl Default for PlayerShared {
             paused: false,
             switching_track: false,
             resuming_audio_clock: false,
+            awaiting_pause_settle: false,
             worker_alive: false,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -237,6 +239,8 @@ fn set_paused_locked(g: &mut PlayerShared, paused: bool) {
     if paused {
         g.resuming_audio_clock = false;
         g.anchor_instant = None;
+    } else {
+        g.awaiting_pause_settle = false;
     }
 }
 
@@ -334,8 +338,10 @@ fn snapshot_locked(g: &PlayerShared) -> SmtcState {
     } else {
         live_pos.max(0.0)
     };
-    let clock_calibrated =
-        !g.switching_track && !g.resuming_audio_clock && (g.paused || g.anchor_instant.is_some());
+    let clock_calibrated = !g.switching_track
+        && !g.resuming_audio_clock
+        && !(g.paused && g.awaiting_pause_settle)
+        && (g.paused || g.anchor_instant.is_some());
     SmtcState {
         active: true,
         app_id: format!("AMLight.{}", g.backend_tag),
@@ -916,9 +922,11 @@ pub fn begin_track_transition_gen() -> u64 {
             g.switching_track = true;
             g.worker_alive = false;
             g.active_source = None;
+            g.awaiting_pause_settle = false;
             set_paused_locked(&mut g, true);
             g.position_sec = 0.0;
             g.pending_seek_sec = None;
+            g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
             g.last_updated = Instant::now();
             let rev = next_snapshot_rev();
             let st = snapshot_locked(&g);
@@ -978,6 +986,7 @@ fn record_playback_worker_error(gen: u64, err: String) {
         "native_player::record_playback_worker_error",
     ) {
         if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+            g.awaiting_pause_settle = false;
             set_paused_locked(&mut g, true);
             g.worker_alive = false;
             g.switching_track = false;
@@ -1002,6 +1011,10 @@ fn freeze_playhead_on_pause_locked(g: &mut PlayerShared) {
         // Never add a blind wall-clock `dt.clamp(0.0, 0.12)` bump here: the WASAPI render loop
         // syncs the exact audible hardware position (`played_src_frames` minus `cur_padding`) on
         // `IAudioClient::Stop()`, avoiding cumulative pause/resume drift.
+        // Mark `awaiting_pause_settle` while a live render worker or uncalibrated clock still has
+        // to stop & publish the hardware-exact paused timestamp, so this pre-`Stop()` snapshot
+        // emits `position_is_calibrated = false` instead of snapping the UI backwards prematurely.
+        let need_settle = !g.switching_track && (g.worker_alive || g.resuming_audio_clock);
         if !g.switching_track {
             g.position_sec = if g.duration_sec > 0.0 {
                 g.position_sec.clamp(0.0, g.duration_sec)
@@ -1009,6 +1022,7 @@ fn freeze_playhead_on_pause_locked(g: &mut PlayerShared) {
                 g.position_sec.max(0.0)
             };
         }
+        g.awaiting_pause_settle = need_settle;
         set_paused_locked(g, true);
         g.last_updated = Instant::now();
     }
@@ -1037,6 +1051,75 @@ const WASAPI_AUDIBLE_ONSET_MIN_DELTA_SEC: f64 = 0.001;
 #[inline]
 fn has_audible_onset_crossed(pos_sec: f64, onset_base_sec: f64) -> bool {
     pos_sec > onset_base_sec + WASAPI_AUDIBLE_ONSET_MIN_DELTA_SEC
+}
+
+/// Resolves audible onset readiness and monotonic audible position for WASAPI Step 4.
+/// Combines exact `played_src_frames - cur_padding * step_src_per_out` accounting with
+/// `IAudioClock` cross-check and a bounded `buf_frames` drainage fallback so drivers or APOs
+/// with non-standard `GetCurrentPadding()` behavior can never freeze playback at `0:00`.
+#[inline]
+fn resolve_audible_onset_and_pos(
+    awaiting_audible_onset: bool,
+    pos_sec: f64,
+    audible_onset_base_sec: f64,
+    hw_delta_sec: Option<f64>,
+    frames_written_since_start: u64,
+    buf_frames: u32,
+    out_sr: u32,
+    elapsed_since_start: Option<Duration>,
+) -> (bool, f64) {
+    if !awaiting_audible_onset || has_audible_onset_crossed(pos_sec, audible_onset_base_sec) {
+        return (true, pos_sec);
+    }
+    if let (Some(hw_sec), Some(el)) = (hw_delta_sec, elapsed_since_start) {
+        if hw_sec.is_finite()
+            && hw_sec > 0.005
+            && frames_written_since_start > 0
+            && el >= Duration::from_millis(40)
+        {
+            return (true, pos_sec.max(audible_onset_base_sec + hw_sec));
+        }
+    }
+    let buf_dur_ms = ((buf_frames as f64 / out_sr.max(1) as f64) * 1000.0).ceil() as u64;
+    let fallback_ms = buf_dur_ms.saturating_add(120).clamp(150, 800);
+    if frames_written_since_start > buf_frames as u64
+        && elapsed_since_start.is_some_and(|el| el >= Duration::from_millis(fallback_ms))
+    {
+        let drained_sec =
+            ((frames_written_since_start - buf_frames as u64) as f64) / (out_sr.max(1) as f64);
+        return (true, pos_sec.max(audible_onset_base_sec + drained_sec));
+    }
+    (false, pos_sec)
+}
+
+#[inline]
+fn compute_wasapi_refill_target(
+    src_sr: u32,
+    buf_frames: Option<u32>,
+    step_src_per_out: f64,
+) -> usize {
+    let min_wasapi_src = buf_frames
+        .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize + SINC_TAPS * 4)
+        .unwrap_or(0);
+    (src_sr as usize / 4).max(SINC_TAPS * 4).max(min_wasapi_src)
+}
+
+#[inline]
+fn clamp_wasapi_write_avail(
+    raw_avail: u32,
+    pcm_len: usize,
+    step_src_per_out: f64,
+    eof: bool,
+) -> u32 {
+    if eof || raw_avail == 0 {
+        return raw_avail;
+    }
+    let usable_src = pcm_len.saturating_sub(SINC_HALF + 2);
+    if usable_src == 0 {
+        return 0;
+    }
+    let max_out = ((usable_src as f64) / step_src_per_out.max(1e-6)).floor() as u32;
+    raw_avail.min(max_out)
 }
 
 #[inline]
@@ -4134,6 +4217,7 @@ fn clear_player_fields_locked(
     }
     let pj = stop_range_proxy_locked(g);
     g.active = false;
+    g.awaiting_pause_settle = false;
     set_paused_locked(g, false);
     g.switching_track = false;
     g.worker_alive = false;
@@ -4308,6 +4392,7 @@ pub fn start_playback_file_for_gen(
         }
         g.backend_tag = tag_owned;
         g.active = true;
+        g.awaiting_pause_settle = false;
         set_paused_locked(&mut g, false);
         g.switching_track = false;
         g.resuming_audio_clock = true;
@@ -4321,6 +4406,7 @@ pub fn start_playback_file_for_gen(
             .map(|t| t.duration_sec)
             .unwrap_or(0.0);
         g.pending_seek_sec = None;
+        g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         g.audio_quality = Some(stream.quality_label.clone());
         g.stream_specs = Some(initial_specs);
         g.last_updated = Instant::now();
@@ -4553,6 +4639,7 @@ fn start_playback_range_stream_inner(
         }
         g.backend_tag = tag_owned;
         g.active = true;
+        g.awaiting_pause_settle = false;
         set_paused_locked(&mut g, false);
         g.switching_track = false;
         g.resuming_audio_clock = true;
@@ -4566,6 +4653,7 @@ fn start_playback_range_stream_inner(
             .map(|t| t.duration_sec)
             .unwrap_or(0.0);
         g.pending_seek_sec = None;
+        g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         g.audio_quality = Some(stream.quality_label.clone());
         g.stream_specs = Some(initial_specs);
         g.last_updated = Instant::now();
@@ -4761,6 +4849,7 @@ fn respawn_worker_from_spec(
             } else {
                 target_sec
             };
+            g.awaiting_pause_settle = false;
             set_paused_locked(&mut g, start_paused);
             g.switching_track = false;
             g.resuming_audio_clock = !start_paused;
@@ -4768,6 +4857,7 @@ fn respawn_worker_from_spec(
             g.worker_alive = true;
             g.position_sec = clamped_pos;
             g.pending_seek_sec = None;
+            g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
             g.last_updated = Instant::now();
             g.worker_stop = Some(stop_flag);
             *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -5193,11 +5283,13 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.queue_index = next_idx;
                 g.position_sec = 0.0;
                 g.duration_sec = tr.duration_sec;
+                g.awaiting_pause_settle = false;
                 set_paused_locked(&mut g, true);
                 g.switching_track = true;
                 g.worker_alive = false;
                 g.active_source = None;
                 g.pending_seek_sec = None;
+                g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
                 let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
@@ -5329,11 +5421,32 @@ struct WasapiRenderSession {
     active_device_id: String,
     client: IAudioClient,
     render: IAudioRenderClient,
+    clock: Option<(IAudioClock, u64)>,
     out_sr: u32,
     out_ch: usize,
     buf_frames: u32,
     evt_guard: Option<EventHandleGuard>,
     use_event_callback: bool,
+}
+
+unsafe fn query_wasapi_clock_ticks(s: &WasapiRenderSession) -> Option<u64> {
+    let (ref clk, _) = s.clock.as_ref()?;
+    let mut pos = 0u64;
+    clk.GetPosition(&mut pos, None).ok()?;
+    Some(pos)
+}
+
+unsafe fn query_wasapi_clock_delta_sec(
+    s: &WasapiRenderSession,
+    start_ticks: Option<u64>,
+) -> Option<f64> {
+    let (_, freq) = s.clock.as_ref()?;
+    let base = start_ticks?;
+    let cur = query_wasapi_clock_ticks(s)?;
+    if cur < base {
+        return None;
+    }
+    Some(((cur - base) as f64) / (*freq as f64))
 }
 
 unsafe fn read_immdevice_id(dev: &IMMDevice) -> String {
@@ -5446,11 +5559,18 @@ unsafe fn open_wasapi_render_session(
     let render: IAudioRenderClient = client
         .GetService()
         .map_err(|e| format!("IAudioRenderClient: {e}"))?;
+    let clock = client.GetService::<IAudioClock>().ok().and_then(|clk| {
+        clk.GetFrequency()
+            .ok()
+            .filter(|&f| f > 0)
+            .map(|freq| (clk, freq))
+    });
 
     Ok(WasapiRenderSession {
         active_device_id,
         client,
         render,
+        clock,
         out_sr,
         out_ch,
         buf_frames,
@@ -5635,10 +5755,12 @@ fn sync_audible_clock_to_player_ex(
     g.position_sec = clamped_pos;
     if expect_paused {
         g.resuming_audio_clock = false;
+        g.awaiting_pause_settle = false;
         g.anchor_instant = None;
         g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
     } else if arm_extrapolation {
         g.resuming_audio_clock = false;
+        g.awaiting_pause_settle = false;
         g.anchor_instant = Some(now);
         g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
     } else {
@@ -5864,6 +5986,9 @@ fn render_audio_source_loop(
         let mut need_resume_wake = true;
         let mut awaiting_audible_onset = !initial_paused;
         let mut audible_onset_base_sec = seek_base_sec;
+        let mut started_at: Option<Instant> = None;
+        let mut frames_written_since_start: u64 = 0;
+        let mut clock_start_ticks: Option<u64> = None;
         if !initial_paused {
             // Hold `anchor_instant = None` (`resuming_audio_clock = true`) until the first
             // aligned post-decode frames start draining through WASAPI (> 1ms).
@@ -6005,6 +6130,9 @@ fn render_audio_source_loop(
                         // pre-roll trimming & PCM refill so the audio clock never ticks before
                         // aligned post-seek audio is ready in the buffer!
                         client_running = false;
+                        started_at = None;
+                        frames_written_since_start = 0;
+                        clock_start_ticks = None;
                         need_reset_on_resume = false;
                         if wasapi_reset_ok {
                             awaiting_audible_onset = true;
@@ -6078,18 +6206,45 @@ fn render_audio_source_loop(
                             force_rebind = true;
                         }
                         let cur_padding = s.client.GetCurrentPadding().unwrap_or(0);
-                        exact_pause_pos = Some(compute_audible_position_sec(
+                        let mut p = compute_audible_position_sec(
                             seek_base_sec,
                             played_src_frames,
                             cur_padding,
                             step_src_per_out,
                             src_sr,
-                        ));
+                        );
+                        if awaiting_audible_onset {
+                            if let Some(hw_sec) = query_wasapi_clock_delta_sec(s, clock_start_ticks)
+                            {
+                                if hw_sec.is_finite() && hw_sec > 0.005 {
+                                    p = p.max(audible_onset_base_sec + hw_sec);
+                                }
+                            }
+                        }
+                        exact_pause_pos = Some(p);
                     }
                     client_running = false;
                     awaiting_audible_onset = false;
+                    started_at = None;
+                    frames_written_since_start = 0;
+                    clock_start_ticks = None;
                     if let Some(pos) = exact_pause_pos {
                         let _ = sync_audible_clock_to_player(gen, pos, true, true, true);
+                    }
+                } else {
+                    let need_idle_settle = PLAYER
+                        .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_pause_settle")
+                        .map(|pg| pg.paused && pg.awaiting_pause_settle)
+                        .unwrap_or(false);
+                    if need_idle_settle {
+                        let idle_pos = compute_audible_position_sec(
+                            seek_base_sec,
+                            played_src_frames,
+                            0,
+                            step_src_per_out,
+                            src_sr,
+                        );
+                        let _ = sync_audible_clock_to_player(gen, idle_pos, true, true, true);
                     }
                 }
                 let (_, cvar) = &*PLAYER_WAKE;
@@ -6181,6 +6336,9 @@ fn render_audio_source_loop(
                 }
                 wasapi = None;
                 client_running = false;
+                started_at = None;
+                frames_written_since_start = 0;
+                clock_start_ticks = None;
                 need_reset_on_resume = false;
                 cur_preferred_id = audio_viz::get_preferred_output_device_id();
                 match open_wasapi_render_session(&enumerator, cur_preferred_id.as_deref(), gen) {
@@ -6208,7 +6366,11 @@ fn render_audio_source_loop(
             const MAX_SEEK_PREROLL_SAMPLES: usize = 2048;
             let mut empty_reads = 0usize;
             let mut consecutive_stream_ticks = 0usize;
-            let refill_target = (src_sr as usize / 4).max(SINC_TAPS * 4);
+            let refill_target = compute_wasapi_refill_target(
+                src_sr,
+                wasapi.as_ref().map(|s| s.buf_frames),
+                step_src_per_out,
+            );
             while !eof && pcm_stereo.len() < refill_target {
                 if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
                     break;
@@ -6565,9 +6727,14 @@ fn render_audio_source_loop(
             }
 
             // Start WASAPI ONLY after Step 2 has decoded & timestamp-aligned post-seek audio!
+            // Pre-fill the initial buffer before `IAudioClient::Start()` whenever the ring is empty
+            // (matching MSDN's `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` contract so strict USB/Bluetooth/APO
+            // drivers drain and signal the event handle immediately without starving).
             if !client_running {
                 let mut resume_ok = true;
                 let mut resume_pos: Option<f64> = None;
+                let mut prefilled_frames: u64 = 0;
+                let mut start_clock_ticks: Option<u64> = None;
                 if let Some(ref s) = wasapi {
                     if need_reset_on_resume {
                         if let Err(e) = s.client.Reset() {
@@ -6580,8 +6747,55 @@ fn render_audio_source_loop(
                         need_reset_on_resume = false;
                     }
                     if resume_ok {
+                        let init_pad = s.client.GetCurrentPadding().unwrap_or(0);
+                        if init_pad == 0 && !pcm_stereo.is_empty() {
+                            let prefill = clamp_wasapi_write_avail(
+                                s.buf_frames,
+                                pcm_stereo.len(),
+                                step_src_per_out,
+                                eof,
+                            );
+                            if prefill >= 64 {
+                                if let Ok(ptr) = s.render.GetBuffer(prefill) {
+                                    let out_ch = s.out_ch;
+                                    let out_slice = std::slice::from_raw_parts_mut(
+                                        ptr as *mut f32,
+                                        prefill as usize * out_ch,
+                                    );
+                                    let frames_before_buf = played_src_frames;
+                                    let gain = vol.clamp(0.0, 1.0).powf(1.35);
+                                    for f in 0..prefill as usize {
+                                        let lr = resampler
+                                            .next_output(&mut pcm_stereo, &mut played_src_frames);
+                                        let l = lr[0] * gain;
+                                        let r = lr[1] * gain;
+                                        let base = f * out_ch;
+                                        if out_ch == 1 {
+                                            out_slice[base] = (l + r) * 0.5;
+                                        } else {
+                                            out_slice[base] = l;
+                                            out_slice[base + 1] = r;
+                                            for c in 2..out_ch {
+                                                out_slice[base + c] = 0.0;
+                                            }
+                                        }
+                                    }
+                                    if s.render.ReleaseBuffer(prefill, 0).is_ok() {
+                                        prefilled_frames = prefill as u64;
+                                    } else {
+                                        played_src_frames = frames_before_buf;
+                                        resume_ok = false;
+                                    }
+                                } else {
+                                    resume_ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if resume_ok {
                         match s.client.Start() {
                             Ok(()) => {
+                                start_clock_ticks = query_wasapi_clock_ticks(s);
                                 let cur_padding = s.client.GetCurrentPadding().unwrap_or(0);
                                 resume_pos = Some(compute_audible_position_sec(
                                     seek_base_sec,
@@ -6608,6 +6822,9 @@ fn render_audio_source_loop(
                 if resume_ok {
                     client_running = true;
                     need_resume_wake = true;
+                    started_at = Some(Instant::now());
+                    frames_written_since_start = prefilled_frames;
+                    clock_start_ticks = start_clock_ticks;
                     if let Some(pos_sec) = resume_pos {
                         awaiting_audible_onset = true;
                         audible_onset_base_sec = pos_sec;
@@ -6622,6 +6839,9 @@ fn render_audio_source_loop(
                     }
                 } else {
                     client_running = false;
+                    started_at = None;
+                    frames_written_since_start = 0;
+                    clock_start_ticks = None;
                     force_rebind = true;
                     continue;
                 }
@@ -6635,9 +6855,13 @@ fn render_audio_source_loop(
                 let _ = s.client.Stop();
                 wasapi = None;
                 client_running = false;
+                started_at = None;
+                frames_written_since_start = 0;
+                clock_start_ticks = None;
                 continue;
             };
-            let avail = s.buf_frames.saturating_sub(padding);
+            let raw_avail = s.buf_frames.saturating_sub(padding);
+            let avail = clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof);
             if avail < 64 {
                 if s.use_event_callback {
                     if let Some(ref eg) = s.evt_guard {
@@ -6657,6 +6881,9 @@ fn render_audio_source_loop(
                 );
                 wasapi = None;
                 client_running = false;
+                started_at = None;
+                frames_written_since_start = 0;
+                clock_start_ticks = None;
                 continue;
             };
             let out_ch = s.out_ch;
@@ -6690,8 +6917,12 @@ fn render_audio_source_loop(
                 );
                 wasapi = None;
                 client_running = false;
+                started_at = None;
+                frames_written_since_start = 0;
+                clock_start_ticks = None;
                 continue;
             }
+            frames_written_since_start = frames_written_since_start.saturating_add(avail as u64);
             consecutive_rebind_errs = 0;
 
             // 4. Sync exact audible playhead (subtracting WASAPI hardware buffer padding) every ~45ms
@@ -6704,27 +6935,41 @@ fn render_audio_source_loop(
                     .client
                     .GetCurrentPadding()
                     .unwrap_or(padding.saturating_add(avail));
-                let pos_sec = compute_audible_position_sec(
+                let raw_pos_sec = compute_audible_position_sec(
                     seek_base_sec,
                     played_src_frames,
                     cur_padding,
                     step_src_per_out,
                     src_sr,
                 );
-                let onset_ready = !awaiting_audible_onset
-                    || has_audible_onset_crossed(pos_sec, audible_onset_base_sec);
+                let hw_delta_sec = if awaiting_audible_onset {
+                    query_wasapi_clock_delta_sec(s, clock_start_ticks)
+                } else {
+                    None
+                };
+                let (onset_ready, pos_sec) = resolve_audible_onset_and_pos(
+                    awaiting_audible_onset,
+                    raw_pos_sec,
+                    audible_onset_base_sec,
+                    hw_delta_sec,
+                    frames_written_since_start,
+                    s.buf_frames,
+                    s.out_sr,
+                    started_at.map(|t| t.elapsed()),
+                );
                 if onset_ready {
-                    last_state_sync = Instant::now();
+                    let critical_sync = need_resume_wake || awaiting_audible_onset;
                     let synced = sync_audible_clock_and_settle_seek(
                         gen,
                         pos_sec,
                         false,
-                        need_resume_wake || awaiting_audible_onset,
-                        false,
+                        critical_sync,
+                        critical_sync,
                         true,
                         &mut pending_seek_settle_seq,
                     );
                     if synced {
+                        last_state_sync = Instant::now();
                         awaiting_audible_onset = false;
                         need_resume_wake = false;
                     }
@@ -9114,5 +9359,193 @@ mod tests {
         set_auto_advance_gen_callback(Arc::new(|_, _, _, _| {}));
         SHUFFLE_ENABLED_ATOMIC.store(false, Ordering::Release);
         let _ = stop_and_clear_timed(Duration::from_millis(400));
+    }
+
+    #[test]
+    fn wasapi_onset_fallback_refill_target_and_pause_settle_prevent_zero_freeze_and_rewind() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                let _ = stop_and_clear_timed(Duration::from_millis(500));
+            }
+        }
+        let _guard = CleanGuard;
+
+        // 1. Refill target covers large WASAPI buffers (e.g. 500ms Bluetooth/APO + Hi-Res FLAC)
+        //    so `played_src_frames` never suffers a permanent zero-fill underrun deficit.
+        let target_bt = compute_wasapi_refill_target(44_100, Some(24_000), 44_100.0 / 48_000.0);
+        assert!(
+            target_bt >= 22_050 + SINC_TAPS * 4,
+            "refill_target must cover large buf_frames * step, got {target_bt}"
+        );
+        let clamped_avail = clamp_wasapi_write_avail(24_000, 4_000, 44_100.0 / 48_000.0, false);
+        assert!(
+            clamped_avail < 5_000 && clamped_avail > 4_000,
+            "clamp_wasapi_write_avail must prevent zero-fill deficit while !eof, got {clamped_avail}"
+        );
+        assert_eq!(
+            clamp_wasapi_write_avail(24_000, 100, 1.0, true),
+            24_000,
+            "EOF drains cleanly without clamping"
+        );
+
+        // 2. Onset resolver settles cleanly via exact delta, IAudioClock cross-check, or bounded buf drainage
+        let (ok_hold, pos_hold) = resolve_audible_onset_and_pos(
+            true,
+            0.0,
+            0.0,
+            Some(0.0),
+            2_880,
+            2_880,
+            48_000,
+            Some(Duration::from_millis(10)),
+        );
+        assert!(!ok_hold && pos_hold == 0.0);
+
+        let (ok_clk, pos_clk) = resolve_audible_onset_and_pos(
+            true,
+            0.0,
+            0.0,
+            Some(0.025),
+            2_880,
+            2_880,
+            48_000,
+            Some(Duration::from_millis(60)),
+        );
+        assert!(ok_clk && pos_clk >= 0.024);
+
+        let (ok_fb, pos_fb) = resolve_audible_onset_and_pos(
+            true,
+            0.0,
+            0.0,
+            None,
+            5_760,
+            2_880,
+            48_000,
+            Some(Duration::from_millis(260)),
+        );
+        assert!(ok_fb && pos_fb >= 0.055);
+
+        // 3. Pause while `worker_alive` or `resuming_audio_clock` emits `position_is_calibrated=false`
+        //    until the worker calls `sync_audible_clock_to_player(..., expect_paused=true)`.
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_settle_seed")
+                .unwrap();
+            *g = PlayerShared::default();
+            g.active = true;
+            g.backend_tag = "local".to_string();
+            g.worker_alive = true;
+            g.resuming_audio_clock = true;
+            g.position_sec = 36.0;
+            g.duration_sec = 240.0;
+            g.timeline_epoch = 10;
+            g.queue = vec![AgentTrackInput {
+                id: "local:pause_test".to_string(),
+                name: "Pause Test".to_string(),
+                artist_name: "Artist".to_string(),
+                duration_sec: 240.0,
+                ..Default::default()
+            }];
+            NATIVE_ACTIVE.store(true, Ordering::Release);
+        }
+        let pre_stop = control("pause", None).expect("pause ok");
+        assert_eq!(pre_stop.status, "Paused");
+        assert!(
+            !pre_stop.position_is_calibrated,
+            "pre-Stop() control('pause') must emit position_is_calibrated=false so UI never rewinds"
+        );
+        assert_eq!(pre_stop.timeline_updated_univ, 10);
+
+        assert!(sync_audible_clock_to_player(gen, 44.12, true, true, true));
+        let settled = get_playback_state();
+        assert_eq!(settled.status, "Paused");
+        assert!(settled.position_is_calibrated);
+        assert!((settled.position_sec - 44.12).abs() < 1e-4);
+        assert!(settled.timeline_updated_univ > pre_stop.timeline_updated_univ);
+
+        // 4. End-to-end silent local WAV (`volume=0.0`): starts, calibrates past 0:00, seeks,
+        //    and settles pause cleanly without premature calibrated rewind.
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("native_wav_onset_pause");
+        let wav_path = _sandbox.root().join("silent_44k.wav");
+        let _ = std::fs::create_dir_all(wav_path.parent().unwrap());
+        let sr = 44_100u32;
+        let ch = 2u16;
+        let bps = 16u16;
+        let secs = 10u32;
+        let data_bytes = sr * secs * (ch as u32) * ((bps / 8) as u32);
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&ch.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * (ch as u32) * ((bps / 8) as u32)).to_le_bytes());
+        wav.extend_from_slice(&(ch * (bps / 8)).to_le_bytes());
+        wav.extend_from_slice(&bps.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0u8);
+        std::fs::write(&wav_path, &wav).expect("write silent wav");
+
+        let _ = control("volume", Some(0.0));
+        let track = AgentTrackInput {
+            id: "local:silent_verify".to_string(),
+            name: "Silent Verify".to_string(),
+            artist_name: "Test".to_string(),
+            duration_sec: secs as f64,
+            ..Default::default()
+        };
+        let stream = ResolvedAudioStream {
+            file_ext: "wav".to_string(),
+            quality_label: "本地 WAV".to_string(),
+            codec: "WAV".to_string(),
+            local_path: Some(wav_path.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let init = start_playback_file("local", Some((vec![track], 0)), None, stream, wav_path)
+            .expect("start silent local wav");
+        let _ = control("volume", Some(0.0));
+        assert!(init.timeline_updated_univ > settled.timeline_updated_univ);
+
+        let mut calibrated_st = None;
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(40));
+            let st = get_playback_state();
+            if st.position_is_calibrated && st.position_sec > 0.02 {
+                calibrated_st = Some(st);
+                break;
+            }
+            if last_error().is_some() {
+                break;
+            }
+        }
+        // On headless/no-audio CI hosts WASAPI open may return an error; assert strictly whenever audio device exists.
+        if last_error().is_none() {
+            let st = calibrated_st.expect("local WAV must calibrate and advance past 0:00");
+            assert!(st.position_sec > 0.02 && st.timeline_updated_univ > init.timeline_updated_univ);
+            let pause_ret = control("pause", None).expect("pause silent wav");
+            assert!(
+                !pause_ret.position_is_calibrated,
+                "pre-Stop() pause snapshot must stay uncalibrated until worker settles"
+            );
+            let mut settled_pause = None;
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(20));
+                let cur = get_playback_state();
+                if cur.status == "Paused"
+                    && cur.position_is_calibrated
+                    && cur.timeline_updated_univ > pause_ret.timeline_updated_univ
+                {
+                    settled_pause = Some(cur);
+                    break;
+                }
+            }
+            let sp = settled_pause.expect("worker must settle calibrated pause position & bump epoch");
+            assert!(sp.position_sec >= st.position_sec - 0.05);
+        }
     }
 }

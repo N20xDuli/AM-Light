@@ -1215,12 +1215,12 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                 .pending_reload_seek
                 .map(|target| target > 1.0 && t < 1.0)
                 .unwrap_or(false);
-            let stale_pre_seek = snap.status == "Playing"
+            let stale_pre_seek = (snap.status == "Playing" || snap.status == "Paused")
                 && snap.optimistic_seek_target.is_some_and(|(target, until)| {
                     (now_inst < until || snap.seeking_in_flight > 0)
                         && (t - target).abs() > 0.35
                 });
-            if snap.status != "Playing"
+            if (snap.status != "Playing" && snap.status != "Paused")
                 || snap.optimistic_seek_target.is_some_and(|(target, until)| {
                     (now_inst >= until && snap.seeking_in_flight == 0)
                         || (t - target).abs() <= 0.35
