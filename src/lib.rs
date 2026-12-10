@@ -631,10 +631,11 @@ pub fn compute_fullscreen_restore_plan(
 mod win_app {
     use crate::am_agent;
     use crate::app_ui::{
-        AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_FULLSCREEN_WINDOW,
-        WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW,
-        WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+        AppThemeMode, AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_FULLSCREEN_WINDOW,
+        WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_SYNC_WINDOW_THEME, WM_APP_TRAY_FORCE_EXIT,
+        WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
     };
+    use crate::theme::Theme;
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
     use crate::binaural_dsp;
     use crate::d2d_renderer::D2DRenderer;
@@ -694,7 +695,8 @@ mod win_app {
         WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
         WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+        WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
+        WM_SYSCOMMAND, WM_SYSKEYDOWN,
         WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
         WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
@@ -760,6 +762,29 @@ mod win_app {
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.push(0);
         wide
+    }
+
+    unsafe fn apply_dwm_window_theme(hwnd: HWND, is_light: bool) {
+        let dark_on: i32 = if is_light { 0 } else { 1 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_on as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+
+    unsafe fn lparam_is_immersive_color_set(lparam: LPARAM) -> bool {
+        if lparam.0 == 0 {
+            return true;
+        }
+        let ptr = lparam.0 as *const u16;
+        let mut len = 0usize;
+        while len < 64 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        s.eq_ignore_ascii_case("ImmersiveColorSet")
     }
 
     unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
@@ -2670,6 +2695,47 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_APP_SYNC_WINDOW_THEME => {
+                let mut is_light = Theme::is_light();
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            is_light = ctx.ui.effective_light_theme();
+                            Theme::set_light_mode(is_light);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                apply_dwm_window_theme(hwnd, is_light);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+
+            WM_SETTINGCHANGE => {
+                if lparam_is_immersive_color_set(lparam) {
+                    let mut changed_light: Option<bool> = None;
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.settings.theme_mode == AppThemeMode::System {
+                                    let changed = ctx.ui.refresh_system_theme();
+                                    let now_light = Theme::is_light();
+                                    if changed {
+                                        ctx.dirty = true;
+                                        changed_light = Some(now_light);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if let Some(is_light) = changed_light {
+                        apply_dwm_window_theme(hwnd, is_light);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
                 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
                 let hdrop = HDROP(wparam.0 as *mut c_void);
@@ -3152,6 +3218,7 @@ mod win_app {
             crate::am_exclusive::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
+            apply_dwm_window_theme(hwnd, ui.effective_light_theme());
             ui.attach_dxgi_device_manager(
                 renderer.mf_dxgi_device_manager(),
                 renderer.d3d_device(),
@@ -3657,8 +3724,9 @@ mod tray_tests {
     #[test]
     fn wm_app_tray_restore_window_is_unique_among_all_wm_app_messages() {
         use crate::app_ui::{
-            WM_APP_SYNC_FULLSCREEN_WINDOW, WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT,
-            WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+            WM_APP_SYNC_FULLSCREEN_WINDOW, WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_SYNC_WINDOW_THEME,
+            WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
+            WM_APP_TRAY_UPDATE_TOOLTIP,
         };
         use crate::audio_viz::WM_APP_AUDIO_WAKE;
         use std::collections::HashSet;
@@ -3671,6 +3739,7 @@ mod tray_tests {
             WM_APP_TRAY_UPDATE_TOOLTIP,
             WM_APP_TRAY_RESTORE_WINDOW,
             WM_APP_SYNC_FULLSCREEN_WINDOW,
+            WM_APP_SYNC_WINDOW_THEME,
             WM_APP_AUDIO_WAKE,
             WM_TRAYICON_VAL,
         ];

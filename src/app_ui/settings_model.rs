@@ -423,6 +423,9 @@ pub struct AppSettings {
     pub lyrics_font_style: d2d_renderer::LyricsFontStyle,
     #[serde(default)]
     pub language: AppLanguage,
+    /// Application appearance mode (`Dark` / `Light` / `System`). Defaults to `Dark` for legacy compatibility.
+    #[serde(default)]
+    pub theme_mode: AppThemeMode,
     #[serde(default = "default_playback_volume")]
     pub playback_volume: f64,
     pub hidden_sidebar_keys: Vec<String>,
@@ -578,6 +581,7 @@ impl Default for AppSettings {
             lyrics_show_translation: true,
             lyrics_font_style: d2d_renderer::LyricsFontStyle::default(),
             language: AppLanguage::Auto,
+            theme_mode: AppThemeMode::Dark,
             playback_volume: default_playback_volume(),
             hidden_sidebar_keys: Vec::new(),
             auto_check_updates: true,
@@ -778,6 +782,7 @@ impl AppSettings {
         }
         am_agent::set_active_storefront(&s.storefront);
         i18n::set_active_language(s.language);
+        Theme::set_light_mode(s.theme_mode.resolve_is_light());
         sync_backend_runtime_globals(&s);
         if dirty {
             s.save();
@@ -857,6 +862,7 @@ impl AppSettings {
 
         am_agent::set_active_storefront(&s.storefront);
         i18n::set_active_language(s.language);
+        Theme::set_light_mode(s.theme_mode.resolve_is_light());
         sync_backend_runtime_globals(&s);
         if dirty {
             s.save();

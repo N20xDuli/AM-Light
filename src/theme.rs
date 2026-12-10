@@ -1,5 +1,132 @@
-//! Apple Design Skill Token System (`references/hig/color.md`, `liquid-glass.md`,
-//! `typography.md`, `layout.md`, `accessibility.md`, `sidebars.md`, `buttons.md`)
+//! Apple Design Skill Token System (`references/hig/color.md`, `dark-mode.md`,
+//! `liquid-glass.md`, `materials.md`, `typography.md`, `layout.md`, `accessibility.md`,
+//! `sidebars.md`, `buttons.md`)
+
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// User-selectable application appearance mode persisted in `AppSettings`.
+/// Defaults to [`AppThemeMode::Dark`] to preserve backward compatibility with legacy
+/// `settings_v2.json` files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AppThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl AppThemeMode {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+            Self::System => "跟随系统",
+        }
+    }
+
+    #[inline]
+    pub fn resolve_is_light(self) -> bool {
+        match self {
+            Self::Dark => false,
+            Self::Light => true,
+            Self::System => detect_system_light_theme(),
+        }
+    }
+}
+
+/// Reads Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
+/// Returns `true` when Windows apps are configured to use Light Mode (`REG_DWORD == 1`),
+/// safely falling back to `false` (Dark) on any registry error or non-Windows target.
+#[cfg(target_os = "windows")]
+pub fn detect_system_light_theme() -> bool {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *const u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0
+            || hkey == 0
+        {
+            return false;
+        }
+        let mut val_type: u32 = 0;
+        let mut dword_val: u32 = 0;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut val_type,
+            (&mut dword_val as *mut u32).cast::<u8>(),
+            &mut data_len,
+        );
+        let _ = RegCloseKey(hkey);
+        status == 0 && val_type == REG_DWORD && data_len == 4 && dword_val == 1
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detect_system_light_theme() -> bool {
+    false
+}
+
+static ACTIVE_LIGHT_THEME: AtomicBool = AtomicBool::new(false);
+
+/// RAII scope guard that temporarily forces Dark Mode semantics while rendering
+/// intentionally dark artwork-driven surfaces (Lyrics Overlay, Audio Visualizer,
+/// and popovers/menus hosted over them) and restores the previous theme on drop.
+pub struct ScopedDarkTheme {
+    prev_light: bool,
+}
+
+impl ScopedDarkTheme {
+    #[inline]
+    pub fn enter() -> Self {
+        let prev_light = Theme::is_light();
+        if prev_light {
+            Theme::set_light_mode(false);
+        }
+        Self { prev_light }
+    }
+}
+
+impl Drop for ScopedDarkTheme {
+    fn drop(&mut self) {
+        if self.prev_light {
+            Theme::set_light_mode(true);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -184,4 +311,438 @@ impl Theme {
     pub const TOP_BAR_Y: f32 = 14.0;
     pub const TOP_BAR_H: f32 = 34.0;
     pub const TOP_BAR_RADIUS: f32 = 17.0;
+
+    // --- Light Mode Palette Constants (`color.md`, `dark-mode.md`, `materials.md`) ---
+    pub const LIGHT_BG_PRIMARY: Color = Color::rgb(255, 255, 255);
+    pub const LIGHT_BG_ELEVATED: Color = Color::rgb(245, 245, 247);
+    pub const LIGHT_BG_TERTIARY: Color = Color::rgb(235, 235, 240);
+    pub const LIGHT_SETTINGS_CANVAS: Color = Color::rgb(242, 242, 247);
+    pub const DARK_SETTINGS_CANVAS: Color = Color::rgb(8, 8, 10);
+    pub const LIGHT_TEXT_PRIMARY: Color = Color::rgb(29, 29, 31);
+    pub const LIGHT_TEXT_SECONDARY: Color = Color::rgb(94, 94, 102);
+    pub const LIGHT_TEXT_MUTED: Color = Color::rgb(110, 110, 115);
+
+    // --- Global Active Theme State ---
+    #[inline]
+    pub fn set_light_mode(light: bool) {
+        ACTIVE_LIGHT_THEME.store(light, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_light() -> bool {
+        ACTIVE_LIGHT_THEME.load(Ordering::Relaxed)
+    }
+
+    // --- Dynamic Semantic Theme Getters (Apple HIG Light & Dark Mode) ---
+    #[inline]
+    pub fn bg_primary() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_BG_PRIMARY
+        } else {
+            Self::BG_PRIMARY
+        }
+    }
+
+    #[inline]
+    pub fn bg_elevated() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_BG_ELEVATED
+        } else {
+            Self::BG_ELEVATED
+        }
+    }
+
+    #[inline]
+    pub fn bg_tertiary() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_BG_TERTIARY
+        } else {
+            Self::BG_TERTIARY
+        }
+    }
+
+    #[inline]
+    pub fn settings_canvas_bg() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_SETTINGS_CANVAS
+        } else {
+            Self::DARK_SETTINGS_CANVAS
+        }
+    }
+
+    #[inline]
+    pub fn row_hover() -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, 0.045)
+        } else {
+            Self::ROW_HOVER
+        }
+    }
+
+    #[inline]
+    pub fn row_active() -> Color {
+        if Self::is_light() {
+            Color::rgba(250, 45, 72, 0.10)
+        } else {
+            Self::ROW_ACTIVE
+        }
+    }
+
+    #[inline]
+    pub fn sidebar_glass() -> Color {
+        if Self::is_light() {
+            Color::rgba(246, 246, 249, 0.90)
+        } else {
+            Self::SIDEBAR_GLASS
+        }
+    }
+
+    #[inline]
+    pub fn sidebar_opaque() -> Color {
+        if Self::is_light() {
+            Color::rgb(245, 245, 247)
+        } else {
+            Self::SIDEBAR_OPAQUE
+        }
+    }
+
+    #[inline]
+    pub fn sidebar_pill() -> Color {
+        if Self::is_light() {
+            Color::rgba(118, 118, 128, 0.12)
+        } else {
+            Self::SIDEBAR_PILL
+        }
+    }
+
+    #[inline]
+    pub fn sidebar_selected() -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, 0.075)
+        } else {
+            Self::SIDEBAR_SELECTED
+        }
+    }
+
+    #[inline]
+    pub fn glass_regular_fill() -> Color {
+        if Self::is_light() {
+            Color::rgba(255, 255, 255, 0.66)
+        } else {
+            Self::GLASS_REGULAR_FILL
+        }
+    }
+
+    #[inline]
+    pub fn glass_opaque_fallback() -> Color {
+        if Self::is_light() {
+            Color::rgb(248, 248, 251)
+        } else {
+            Self::GLASS_OPAQUE_FALLBACK
+        }
+    }
+
+    #[inline]
+    pub fn glass_rim_light() -> Color {
+        if Self::is_light() {
+            Color::rgba(255, 255, 255, 0.86)
+        } else {
+            Self::GLASS_RIM_LIGHT
+        }
+    }
+
+    #[inline]
+    pub fn glass_rim_subtle() -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, 0.11)
+        } else {
+            Self::GLASS_RIM_SUBTLE
+        }
+    }
+
+    #[inline]
+    pub fn glass_btn_fill() -> Color {
+        if Self::is_light() {
+            Color::rgba(255, 255, 255, 0.70)
+        } else {
+            Self::GLASS_BTN_FILL
+        }
+    }
+
+    #[inline]
+    pub fn glass_btn_hover() -> Color {
+        if Self::is_light() {
+            Color::rgba(255, 255, 255, 0.88)
+        } else {
+            Self::GLASS_BTN_HOVER
+        }
+    }
+
+    #[inline]
+    pub fn text_primary() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_TEXT_PRIMARY
+        } else {
+            Self::TEXT_PRIMARY
+        }
+    }
+
+    #[inline]
+    pub fn text_secondary() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_TEXT_SECONDARY
+        } else {
+            Self::TEXT_SECONDARY
+        }
+    }
+
+    #[inline]
+    pub fn text_muted() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_TEXT_MUTED
+        } else {
+            Self::TEXT_MUTED
+        }
+    }
+
+    #[inline]
+    pub fn separator() -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, 0.09)
+        } else {
+            Self::SEPARATOR
+        }
+    }
+
+    #[inline]
+    pub fn hero_play_bg() -> Color {
+        if Self::is_light() {
+            Color::rgb(29, 29, 31)
+        } else {
+            Self::HERO_PLAY_BG
+        }
+    }
+
+    #[inline]
+    pub fn hero_play_fg() -> Color {
+        if Self::is_light() {
+            Color::rgb(255, 255, 255)
+        } else {
+            Self::HERO_PLAY_FG
+        }
+    }
+
+    #[inline]
+    pub fn card_surface() -> Color {
+        if Self::is_light() {
+            Color::rgba(255, 255, 255, 0.96)
+        } else {
+            Color::rgba(26, 26, 30, 0.90)
+        }
+    }
+
+    #[inline]
+    pub fn card_border() -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, 0.08)
+        } else {
+            Color::rgba(255, 255, 255, 0.09)
+        }
+    }
+
+    #[inline]
+    pub fn control_fill() -> Color {
+        if Self::is_light() {
+            Color::rgba(118, 118, 128, 0.14)
+        } else {
+            Color::rgba(255, 255, 255, 0.09)
+        }
+    }
+
+    #[inline]
+    pub fn control_fill_hover() -> Color {
+        if Self::is_light() {
+            Color::rgba(118, 118, 128, 0.22)
+        } else {
+            Color::rgba(255, 255, 255, 0.16)
+        }
+    }
+
+    #[inline]
+    pub fn control_border() -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, 0.11)
+        } else {
+            Color::rgba(255, 255, 255, 0.13)
+        }
+    }
+
+    #[inline]
+    pub fn popover_surface() -> Color {
+        if Self::is_light() {
+            Color::rgba(252, 252, 255, 0.96)
+        } else {
+            Color::rgba(26, 26, 32, 0.95)
+        }
+    }
+
+    #[inline]
+    pub fn modal_surface() -> Color {
+        if Self::is_light() {
+            Color::rgba(250, 250, 253, 0.98)
+        } else {
+            Color::rgba(22, 22, 27, 0.96)
+        }
+    }
+
+    #[inline]
+    pub fn signal_green() -> Color {
+        if Self::is_light() {
+            Color::rgb(36, 138, 61)
+        } else {
+            Self::SIGNAL_GREEN
+        }
+    }
+
+    #[inline]
+    pub fn signal_cyan() -> Color {
+        if Self::is_light() {
+            Color::rgb(0, 113, 164)
+        } else {
+            Self::SIGNAL_CYAN
+        }
+    }
+
+    #[inline]
+    pub fn signal_amber() -> Color {
+        if Self::is_light() {
+            Color::rgb(178, 80, 0)
+        } else {
+            Self::SIGNAL_AMBER
+        }
+    }
+
+    #[inline]
+    pub fn signal_purple() -> Color {
+        if Self::is_light() {
+            Color::rgb(137, 68, 171)
+        } else {
+            Self::SIGNAL_PURPLE
+        }
+    }
+
+    /// Adaptive foreground ink (`rgba(0,0,0,a)` in Light Mode, `rgba(255,255,255,a)` in Dark Mode).
+    #[inline]
+    pub fn ink(alpha: f32) -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, alpha)
+        } else {
+            Color::rgba(255, 255, 255, alpha)
+        }
+    }
+
+    /// Adaptive backdrop scrim (`rgba(0,0,0,a*0.48)` in Light Mode, `rgba(4,6,12,a)` in Dark Mode).
+    #[inline]
+    pub fn scrim(alpha: f32) -> Color {
+        if Self::is_light() {
+            Color::rgba(0, 0, 0, (alpha * 0.48).clamp(0.0, 1.0))
+        } else {
+            Color::rgba(4, 6, 12, alpha.clamp(0.0, 1.0))
+        }
+    }
+
+    /// Picks the highest-contrast readable label color (white vs `#1D1D1F`) on a solid accent fill.
+    #[inline]
+    pub fn on_accent(accent: Color) -> Color {
+        let white = Color::rgb(255, 255, 255);
+        let dark = Self::LIGHT_TEXT_PRIMARY;
+        if white.contrast_ratio(accent) >= dark.contrast_ratio(accent) {
+            white
+        } else {
+            dark
+        }
+    }
+}
+
+#[cfg(test)]
+mod light_theme_token_tests {
+    use super::*;
+
+    #[test]
+    fn light_theme_wcag_aa_text_contrast_passes_all_surfaces() {
+        let surfaces = [
+            ("bg_primary (#FFFFFF)", Theme::LIGHT_BG_PRIMARY),
+            ("bg_elevated (#F5F5F7)", Theme::LIGHT_BG_ELEVATED),
+            ("settings_canvas (#F2F2F7)", Theme::LIGHT_SETTINGS_CANVAS),
+        ];
+        let labels = [
+            ("text_primary (#1D1D1F)", Theme::LIGHT_TEXT_PRIMARY),
+            ("text_secondary (#5E5E66)", Theme::LIGHT_TEXT_SECONDARY),
+            ("text_muted (#6E6E73)", Theme::LIGHT_TEXT_MUTED),
+        ];
+
+        for (s_name, bg) in surfaces {
+            for (l_name, fg) in labels {
+                let ratio = fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "Light Mode {l_name} on {s_name} contrast ratio {ratio:.2}:1 must be >= 4.5:1 (WCAG AA)"
+                );
+            }
+        }
+
+        // Verify Hero CTA pill contrast in both themes
+        let prev = Theme::is_light();
+        Theme::set_light_mode(true);
+        assert!(
+            Theme::hero_play_fg().contrast_ratio(Theme::hero_play_bg()) >= 12.0,
+            "Light Mode hero play button must have crisp high contrast"
+        );
+        Theme::set_light_mode(false);
+        assert!(
+            Theme::hero_play_fg().contrast_ratio(Theme::hero_play_bg()) >= 12.0,
+            "Dark Mode hero play button must have crisp high contrast"
+        );
+        Theme::set_light_mode(prev);
+    }
+
+    #[test]
+    fn light_theme_atomic_switch_and_scoped_dark_guard() {
+        let prev = Theme::is_light();
+        Theme::set_light_mode(false);
+        assert!(!Theme::is_light());
+        assert_eq!(Theme::bg_primary(), Theme::BG_PRIMARY);
+        assert_eq!(Theme::text_primary(), Theme::TEXT_PRIMARY);
+
+        Theme::set_light_mode(true);
+        assert!(Theme::is_light());
+        assert_eq!(Theme::bg_primary(), Theme::LIGHT_BG_PRIMARY);
+        assert_eq!(Theme::text_primary(), Theme::LIGHT_TEXT_PRIMARY);
+        assert_eq!(Theme::text_secondary(), Theme::LIGHT_TEXT_SECONDARY);
+        assert_eq!(Theme::text_muted(), Theme::LIGHT_TEXT_MUTED);
+        {
+            let _guard = ScopedDarkTheme::enter();
+            assert!(!Theme::is_light());
+            assert_eq!(Theme::text_primary(), Theme::TEXT_PRIMARY);
+        }
+        assert!(Theme::is_light());
+        Theme::set_light_mode(prev);
+    }
+
+    #[test]
+    fn light_theme_app_theme_mode_serde_and_labels() {
+        assert_eq!(AppThemeMode::default(), AppThemeMode::Dark);
+        assert_eq!(AppThemeMode::Dark.label(), "深色");
+        assert_eq!(AppThemeMode::Light.label(), "浅色");
+        assert_eq!(AppThemeMode::System.label(), "跟随系统");
+        assert!(!AppThemeMode::Dark.resolve_is_light());
+        assert!(AppThemeMode::Light.resolve_is_light());
+        // Must never panic on any host
+        let _ = detect_system_light_theme();
+        for mode in AppThemeMode::ALL {
+            let s = serde_json::to_string(&mode).expect("serialize AppThemeMode");
+            let back: AppThemeMode = serde_json::from_str(&s).expect("deserialize AppThemeMode");
+            assert_eq!(back, mode);
+        }
+    }
 }

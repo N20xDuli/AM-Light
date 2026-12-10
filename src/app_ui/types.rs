@@ -964,6 +964,7 @@ pub enum UiAction {
     SettingsExpandOverview,
     ToggleSettingsDisclosure(settings_nav::SettingsDisclosureSection),
     SetAppLanguage(AppLanguage),
+    SetThemeMode(AppThemeMode),
     SetPlaybackBackend(PlaybackBackend),
     StartWebAmLogin,
     ToggleWebAmWindow,

@@ -53,8 +53,8 @@ impl AppUi {
             morph.rect,
             morph.radius,
             20.0,
-            Theme::GLASS_REGULAR_FILL,
-            Theme::GLASS_RIM_LIGHT,
+            Theme::glass_regular_fill(),
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -80,7 +80,7 @@ impl AppUi {
             RectF::new(pop.x + 16.0, pop.y + 12.0, pop.w - 32.0, 22.0),
             14.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -96,7 +96,7 @@ impl AppUi {
                 RectF::new(pop.x + 16.0, pop.center_y() - 14.0, pop.w - 32.0, 28.0),
                 13.0,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -137,9 +137,9 @@ impl AppUi {
                 .as_deref()
                 .is_some_and(|a| a == tr.effective_adam_id_str());
             if is_cur {
-                r.fill_rounded_rect(row, 8.0, Theme::ROW_ACTIVE);
+                r.fill_rounded_rect(row, 8.0, Theme::row_active());
             } else if hit_r.h > 1.0 && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1) {
-                r.fill_rounded_rect(row, 8.0, Theme::ROW_HOVER);
+                r.fill_rounded_rect(row, 8.0, Theme::row_hover());
             }
             r.draw_text(
                 &format!("{}.", idx + 1),
@@ -149,7 +149,7 @@ impl AppUi {
                 if is_cur {
                     Theme::ACCENT_RED
                 } else {
-                    Theme::TEXT_MUTED
+                    Theme::text_muted()
                 },
                 TextAlign::Right,
                 true,
@@ -163,7 +163,7 @@ impl AppUi {
                 if is_cur {
                     Theme::ACCENT_RED
                 } else {
-                    Theme::TEXT_PRIMARY
+                    Theme::text_primary()
                 },
                 TextAlign::Left,
                 true,
@@ -174,7 +174,7 @@ impl AppUi {
                 RectF::new(row.x + 38.0, row.y + 19.0, row.w - 46.0, 15.0),
                 11.2,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -197,12 +197,12 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(pop.right() - 8.0, list_rect.y + 4.0, 3.5, track_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.08),
+                Theme::ink(0.08),
             );
             r.fill_rounded_rect(
                 RectF::new(pop.right() - 8.0, thumb_y, 3.5, thumb_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.36),
+                Theme::ink(0.32),
             );
         }
         Self::end_popover_morph_content(r, morph_guard);
@@ -273,8 +273,8 @@ impl AppUi {
             morph.rect,
             morph.radius,
             20.0,
-            Theme::GLASS_REGULAR_FILL,
-            Theme::GLASS_RIM_LIGHT,
+            Theme::glass_regular_fill(),
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -298,18 +298,18 @@ impl AppUi {
             RectF::new(pop.x + 16.0, pop.y + 14.0, pop.w - 32.0, 20.0),
             12.8,
             600,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
         );
 
         let vbar = RectF::new(pop.x + 16.0, pop.y + 44.0, pop.w - 32.0, 6.0);
-        r.fill_rounded_rect(vbar, 3.0, Color::rgba(255, 255, 255, 0.18));
+        r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
         r.fill_rounded_rect(
             RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
             3.0,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
         );
         self.hit_regions.push(HitRegion {
             rect: RectF::new(vbar.x, pop.y + 34.0, vbar.w, 26.0),
@@ -318,7 +318,7 @@ impl AppUi {
 
         // Sleep Timer (`定时关闭` — essential for ASMR / white noise / bedtime radio)
         let mut iy = pop.y + 66.0;
-        r.draw_line(pop.x + 14.0, iy - 4.0, pop.right() - 14.0, iy - 4.0, Theme::SEPARATOR, 1.0);
+        r.draw_line(pop.x + 14.0, iy - 4.0, pop.right() - 14.0, iy - 4.0, Theme::separator(), 1.0);
         let sleep_status = match self.sleep_timer {
             SleepTimerMode::Off => "未开启".to_string(),
             SleepTimerMode::Minutes { .. } => {
@@ -333,7 +333,7 @@ impl AppUi {
             RectF::new(pop.x + 16.0, iy + 2.0, 90.0, 18.0),
             12.5,
             600,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -346,7 +346,7 @@ impl AppUi {
             if self.sleep_timer.is_active() {
                 sleep_accent
             } else {
-                Theme::TEXT_MUTED
+                Theme::text_muted()
             },
             TextAlign::Right,
             true,
@@ -394,14 +394,14 @@ impl AppUi {
             let phov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let bg = if active {
                 if code == 0 {
-                    Color::rgba(255, 255, 255, 0.22)
+                    Theme::control_fill_hover()
                 } else {
-                    sleep_accent.with_alpha(0.86)
+                    sleep_accent.with_alpha(0.90)
                 }
             } else if phov {
-                Color::rgba(255, 255, 255, 0.16)
+                Theme::control_fill_hover()
             } else {
-                Color::rgba(255, 255, 255, 0.08)
+                Theme::control_fill()
             };
             r.fill_rounded_rect(pr, 8.0, bg);
             r.draw_text(
@@ -409,7 +409,11 @@ impl AppUi {
                 pr.inset(2.0, 0.0),
                 10.8,
                 if active || phov { 600 } else { 500 },
-                Theme::TEXT_PRIMARY,
+                if active && code != 0 {
+                    Theme::on_accent(sleep_accent)
+                } else {
+                    Theme::text_primary()
+                },
                 TextAlign::Center,
                 true,
                 false,
@@ -421,7 +425,7 @@ impl AppUi {
         }
         iy += sleep_sec_h;
         if extra_rows > 0 {
-            r.draw_line(pop.x + 14.0, iy - 4.0, pop.right() - 14.0, iy - 4.0, Theme::SEPARATOR, 1.0);
+            r.draw_line(pop.x + 14.0, iy - 4.0, pop.right() - 14.0, iy - 4.0, Theme::separator(), 1.0);
             let mut items: Vec<(String, UiAction)> = Vec::new();
             if parsed_artists.len() == 1 {
                 let a = parsed_artists[0].clone();
@@ -457,14 +461,14 @@ impl AppUi {
                 let row = RectF::new(pop.x + 10.0, iy, pop.w - 20.0, 30.0);
                 let hov = row.contains(self.mouse_pos.0, self.mouse_pos.1);
                 if hov {
-                    r.fill_rounded_rect(row, 8.0, Color::rgba(255, 255, 255, 0.12));
+                    r.fill_rounded_rect(row, 8.0, Theme::control_fill());
                 }
                 r.draw_text(
                     &lbl,
                     row.inset(10.0, 0.0),
                     12.6,
                     if hov { 600 } else { 500 },
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -490,7 +494,7 @@ impl AppUi {
             set_btn,
             12.5,
             if set_hov { 600 } else { 500 },
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
@@ -592,8 +596,8 @@ impl AppUi {
             morph.rect,
             morph.radius,
             20.0,
-            Theme::GLASS_REGULAR_FILL,
-            Theme::GLASS_RIM_LIGHT,
+            Theme::glass_regular_fill(),
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -612,7 +616,7 @@ impl AppUi {
             RectF::new(pop.x + 16.0, pop.y + 11.0, pop.w - 32.0, 20.0),
             13.2,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -658,7 +662,7 @@ impl AppUi {
             if follow_active {
                 r.fill_rounded_rect(follow_row, 10.0, ios_blue.with_alpha(0.16));
             } else if hov {
-                r.fill_rounded_rect(follow_row, 10.0, Theme::ROW_HOVER);
+                r.fill_rounded_rect(follow_row, 10.0, Theme::row_hover());
             }
             r.draw_text(
                 "跟随系统默认",
@@ -668,7 +672,7 @@ impl AppUi {
                 if follow_active {
                     ios_blue
                 } else {
-                    Theme::TEXT_PRIMARY
+                    Theme::text_primary()
                 },
                 TextAlign::Left,
                 true,
@@ -682,7 +686,7 @@ impl AppUi {
                 RectF::new(follow_row.x + 12.0, follow_row.y + 25.0, follow_row.w - 42.0, 16.0),
                 11.4,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -710,7 +714,7 @@ impl AppUi {
                 div_y,
                 pop.right() - right_pad - 6.0,
                 div_y,
-                Theme::SEPARATOR,
+                Theme::separator(),
                 1.0,
             );
         }
@@ -725,7 +729,7 @@ impl AppUi {
                     empty_r,
                     12.6,
                     400,
-                    Theme::TEXT_SECONDARY,
+                    Theme::text_secondary(),
                     TextAlign::Center,
                     true,
                     false,
@@ -752,7 +756,7 @@ impl AppUi {
                 if is_selected {
                     r.fill_rounded_rect(row, 10.0, ios_blue.with_alpha(0.16));
                 } else if hov {
-                    r.fill_rounded_rect(row, 10.0, Theme::ROW_HOVER);
+                    r.fill_rounded_rect(row, 10.0, Theme::row_hover());
                 }
                 r.draw_text(
                     &dev_name,
@@ -762,7 +766,7 @@ impl AppUi {
                     if is_selected {
                         ios_blue
                     } else {
-                        Theme::TEXT_PRIMARY
+                        Theme::text_primary()
                     },
                     TextAlign::Left,
                     true,
@@ -779,20 +783,20 @@ impl AppUi {
                     RectF::new(row.x + 12.0, row.y + 24.0, spec_w, 16.0),
                     11.2,
                     400,
-                    Theme::TEXT_SECONDARY,
+                    Theme::text_secondary(),
                     TextAlign::Left,
                     true,
                 );
                 if dev_is_default {
                     let badge_w = 56.0;
                     let badge_r = RectF::new(row.right() - 32.0 - badge_w, row.y + 23.0, badge_w, 17.0);
-                    r.fill_rounded_rect(badge_r, 8.5, Color::rgba(255, 255, 255, 0.10));
+                    r.fill_rounded_rect(badge_r, 8.5, Theme::control_fill());
                     r.draw_text(
                         "系统默认",
                         badge_r,
                         10.2,
                         500,
-                        Color::rgba(255, 255, 255, 0.72),
+                        Theme::text_secondary(),
                         TextAlign::Center,
                         true,
                         false,
@@ -823,12 +827,12 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(pop.right() - 8.0, list_rect.y + 4.0, 3.5, track_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.08),
+                Theme::ink(0.08),
             );
             r.fill_rounded_rect(
                 RectF::new(pop.right() - 8.0, thumb_y, 3.5, thumb_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.36),
+                Theme::ink(0.32),
             );
         }
 
@@ -858,6 +862,15 @@ impl AppUi {
             }
             return;
         }
+
+        // Context menus invoked from Lyrics Overlay stay Dark Mode to match the dark artwork backdrop.
+        let prev_r_light = r.is_light_mode();
+        let _cm_dark_guard = if cm.from_lyrics {
+            r.set_light_mode(false);
+            Some(ScopedDarkTheme::enter())
+        } else {
+            None
+        };
 
         enum CtxMenuItem {
             Action {
@@ -920,20 +933,32 @@ impl AppUi {
                                 {
                                     (
                                         format!("{} · {}", ent.status.short_badge(), reason),
-                                        Color::rgba(255, 130, 146, 0.98),
+                                        if Theme::is_light() {
+                                            Color::rgb(199, 24, 52)
+                                        } else {
+                                            Color::rgba(255, 130, 146, 0.98)
+                                        },
                                     )
                                 }
                                 am_import::AmSyncVerifyStatus::Syncing => (
                                     "同步验证中...".to_string(),
-                                    Theme::SIGNAL_AMBER,
+                                    Theme::signal_amber(),
                                 ),
                                 am_import::AmSyncVerifyStatus::LocalIngestedAwaitingCloud => (
                                     "本地已入库 · 等待 iCloud 云端出现".to_string(),
-                                    Color::rgba(148, 212, 255, 0.96),
+                                    if Theme::is_light() {
+                                        Color::rgb(0, 113, 164)
+                                    } else {
+                                        Color::rgba(148, 212, 255, 0.96)
+                                    },
                                 ),
                                 _ => (
                                     "待同步 · 混合歌单曲目".to_string(),
-                                    Color::rgba(255, 148, 162, 0.96),
+                                    if Theme::is_light() {
+                                        Color::rgb(199, 24, 52)
+                                    } else {
+                                        Color::rgba(255, 148, 162, 0.96)
+                                    },
                                 ),
                             };
                             items.push(CtxMenuItem::StatusInfo {
@@ -1004,9 +1029,15 @@ impl AppUi {
                 } else {
                     if is_ne_in_am {
                         let st_col = if ne_acc.play == netease_api::NePlayAccess::Unavailable {
-                            Theme::TEXT_MUTED
+                            Theme::text_muted()
                         } else if ne_acc.requires_vip {
-                            Color::rgba(252, 214, 102, 0.96)
+                            if Theme::is_light() {
+                                Color::rgb(154, 96, 0)
+                            } else {
+                                Color::rgba(252, 214, 102, 0.96)
+                            }
+                        } else if Theme::is_light() {
+                            Color::rgb(199, 24, 52)
                         } else {
                             Color::rgba(248, 128, 128, 0.95)
                         };
@@ -1600,14 +1631,17 @@ impl AppUi {
             morph.rect,
             morph.radius,
             18.0,
-            Theme::GLASS_REGULAR_FILL,
-            Theme::GLASS_RIM_LIGHT,
+            Theme::glass_regular_fill(),
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
             self.glass_off(),
         );
         if morph.content_alpha <= 0.015 {
+            if cm.from_lyrics {
+                r.set_light_mode(prev_r_light);
+            }
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
                 self.closing_context_menu = Some(cm);
@@ -1659,7 +1693,7 @@ impl AppUi {
                         cy + div_h * 0.5,
                         menu_r.right() - 14.0,
                         cy + div_h * 0.5,
-                        Color::rgba(255, 255, 255, 0.11),
+                        Theme::separator(),
                         1.0,
                     );
                     cy += div_h;
@@ -1676,7 +1710,7 @@ impl AppUi {
                         RectF::new(row_r.x + 12.0, row_r.y, 114.0, row_r.h),
                         13.0,
                         500,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -1705,7 +1739,7 @@ impl AppUi {
                         minus_r,
                         14.0,
                         700,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Center,
                         true,
                         false,
@@ -1731,11 +1765,11 @@ impl AppUi {
                         val_r,
                         7.5,
                         if val_hov {
-                            Color::rgba(255, 255, 255, 0.16)
+                            Theme::control_fill_hover()
                         } else if off_nonzero {
-                            Theme::ACCENT_RED.with_alpha(0.22)
+                            Theme::ACCENT_RED.with_alpha(0.20)
                         } else {
-                            Color::rgba(255, 255, 255, 0.08)
+                            Theme::control_fill()
                         },
                     );
                     r.draw_mono_text(
@@ -1744,9 +1778,9 @@ impl AppUi {
                         12.0,
                         600,
                         if off_nonzero {
-                            Theme::ACCENT_RED.lerp(Theme::TEXT_PRIMARY, 0.40)
+                            Theme::ACCENT_RED.lerp(Theme::text_primary(), 0.25)
                         } else {
-                            Theme::TEXT_PRIMARY
+                            Theme::text_primary()
                         },
                         TextAlign::Center,
                         true,
@@ -1775,7 +1809,7 @@ impl AppUi {
                         plus_r,
                         14.0,
                         700,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Center,
                         true,
                         false,
@@ -1806,7 +1840,7 @@ impl AppUi {
                     let rr_hit = clip_hit(rr);
                     let hov = rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                     if hov {
-                        r.fill_rounded_rect(rr, 9.0, Color::rgba(255, 255, 255, 0.14));
+                        r.fill_rounded_rect(rr, 9.0, Theme::control_fill());
                     }
                     let text_r = if toggle_state.is_some() {
                         RectF::new(rr.x + 12.0, rr.y, (rr.w - 58.0).max(60.0), rr.h)
@@ -1819,9 +1853,13 @@ impl AppUi {
                         13.0,
                         if hov || accent { 600 } else { 500 },
                         if accent {
-                            Theme::ACCENT_RED.lerp(Theme::TEXT_PRIMARY, 0.25)
+                            if Theme::is_light() {
+                                Color::rgb(215, 0, 21)
+                            } else {
+                                Theme::ACCENT_RED.lerp(Theme::TEXT_PRIMARY, 0.25)
+                            }
                         } else {
-                            Theme::TEXT_PRIMARY
+                            Theme::text_primary()
                         },
                         TextAlign::Left,
                         true,
@@ -1834,6 +1872,8 @@ impl AppUi {
                             9.0,
                             if is_on {
                                 Theme::SIGNAL_GREEN.with_alpha(0.90)
+                            } else if Theme::is_light() {
+                                Color::rgba(120, 120, 128, 0.24)
                             } else {
                                 Color::rgba(255, 255, 255, 0.16)
                             },
@@ -1843,7 +1883,7 @@ impl AppUi {
                             knob_x,
                             sw.center_y(),
                             6.6,
-                            if is_on {
+                            if is_on || Theme::is_light() {
                                 Color::rgb(255, 255, 255)
                             } else {
                                 Color::rgba(255, 255, 255, 0.78)
@@ -1871,7 +1911,7 @@ impl AppUi {
                                     ),
                                     11.5,
                                     400,
-                                    Theme::TEXT_MUTED,
+                                    Theme::text_muted(),
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1892,7 +1932,7 @@ impl AppUi {
                                         r.fill_rounded_rect(
                                             pr,
                                             7.0,
-                                            Theme::ACCENT_RED.with_alpha(0.26),
+                                            Theme::ACCENT_RED.with_alpha(if Theme::is_light() { 0.14 } else { 0.26 }),
                                         );
                                     }
                                     r.draw_text(
@@ -1900,8 +1940,8 @@ impl AppUi {
                                         pr.inset(8.0, 0.0),
                                         12.0,
                                         if phov { 600 } else { 400 },
-                                        Theme::TEXT_SECONDARY.lerp(
-                                            Theme::TEXT_PRIMARY,
+                                        Theme::text_secondary().lerp(
+                                            Theme::text_primary(),
                                             if phov { 1.0 } else { 0.45 },
                                         ),
                                         TextAlign::Left,
@@ -1940,7 +1980,7 @@ impl AppUi {
                                 r.fill_rounded_rect(
                                     pr,
                                     7.0,
-                                    Theme::ACCENT_RED.with_alpha(0.26),
+                                    Theme::ACCENT_RED.with_alpha(if Theme::is_light() { 0.14 } else { 0.26 }),
                                 );
                             }
                             r.draw_text(
@@ -1948,8 +1988,8 @@ impl AppUi {
                                 pr.inset(8.0, 0.0),
                                 12.0,
                                 if phov { 600 } else { 400 },
-                                Theme::TEXT_SECONDARY.lerp(
-                                    Theme::TEXT_PRIMARY,
+                                Theme::text_secondary().lerp(
+                                    Theme::text_primary(),
                                     if phov { 1.0 } else { 0.45 },
                                 ),
                                 TextAlign::Left,
@@ -1979,15 +2019,18 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(menu_r.right() - 7.5, clip_r.y + 4.0, 3.0, track_h),
                 1.5,
-                Color::rgba(255, 255, 255, 0.08),
+                Theme::ink(0.08),
             );
             r.fill_rounded_rect(
                 RectF::new(menu_r.right() - 7.5, thumb_y, 3.0, thumb_h),
                 1.5,
-                Color::rgba(255, 255, 255, 0.36),
+                Theme::ink(0.32),
             );
         }
         Self::end_popover_morph_content(r, morph_guard);
+        if cm.from_lyrics {
+            r.set_light_mode(prev_r_light);
+        }
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_context_menu = Some(cm);

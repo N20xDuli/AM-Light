@@ -16,6 +16,13 @@ impl AppUi {
         live_resize_no_vsync: bool,
     ) {
         let perf_frame_start = Instant::now();
+        let frame_is_light = match self.settings.theme_mode {
+            AppThemeMode::Dark => false,
+            AppThemeMode::Light => true,
+            AppThemeMode::System => Theme::is_light(),
+        };
+        Theme::set_light_mode(frame_is_light);
+        r.set_light_mode(frame_is_light);
         let _ = r.set_lyrics_font_style(&self.settings.lyrics_font_style);
         let dt = dt_sec.clamp(0.001, 0.08);
         self.frame_dt = dt;
@@ -1243,7 +1250,7 @@ impl AppUi {
             self.sidebar_nav_rect = RectF::default();
             let min_plan = DirtyFramePlan::full();
             self.last_dirty_plan = min_plan.clone();
-            if !r.begin_draw_dirty(Theme::SIDEBAR_OPAQUE, &min_plan) {
+            if !r.begin_draw_dirty(Theme::sidebar_opaque(), &min_plan) {
                 return;
             }
             self.draw_minimal_mode_window(r, win_rect);
@@ -1345,7 +1352,10 @@ impl AppUi {
         }
 
         // Fast path when Lyrics view is fully expanded (`lyr_open_t >= 0.996`)
+        // Lyrics Overlay stays intentionally dark & artwork-driven per Apple HIG `dark-mode.md`.
         if lyr_open_t >= 0.996 {
+            let _lyrics_dark_guard = ScopedDarkTheme::enter();
+            r.set_light_mode(false);
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
             self.hover_alphas.clear();
@@ -1467,6 +1477,20 @@ impl AppUi {
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
         }
+        // Audio Visualizer stays intentionally dark & artwork-driven per Apple HIG `dark-mode.md`.
+        let _viz_dark_guard = if on_visualizer_page {
+            r.set_light_mode(false);
+            Some(ScopedDarkTheme::enter())
+        } else {
+            None
+        };
+        let frame_clear_bg = if on_visualizer_page {
+            Theme::BG_PRIMARY
+        } else if self.route == PageRoute::Settings {
+            Theme::settings_canvas_bg()
+        } else {
+            Theme::bg_primary()
+        };
         let dirty_plan = if was_settled_home_candidate {
             DirtyFramePlan {
                 dirty_rects_dip: dirty_rects,
@@ -1476,7 +1500,7 @@ impl AppUi {
             DirtyFramePlan::full()
         };
         self.last_dirty_plan = dirty_plan.clone();
-        if !r.begin_draw_dirty(Theme::BG_PRIMARY, &dirty_plan) {
+        if !r.begin_draw_dirty(frame_clear_bg, &dirty_plan) {
             self.sync_window_transition_to_renderer(r);
             self.last_rendered_motion_seq = cur_global_motion_seq;
             return;
@@ -1750,17 +1774,23 @@ impl AppUi {
         if tb_guard_a > 0.006 {
             let guard_rect = RectF::new(content_area.x, 0.0, content_area.w, TOP_BAR_GUARD_H);
             let bg_a = if self.glass_off() { 0.90 } else { 0.72 };
-            r.fill_rect(guard_rect, Color::rgba(16, 16, 21, bg_a * tb_guard_a));
+            let guard_base = if Theme::is_light() {
+                Color::rgb(255, 255, 255)
+            } else {
+                Color::rgb(16, 16, 21)
+            };
+            r.fill_rect(guard_rect, guard_base.with_alpha(bg_a * tb_guard_a));
+            let sep = Theme::separator();
             r.draw_line(
                 content_area.x,
                 TOP_BAR_GUARD_H - 0.5,
                 content_area.right(),
                 TOP_BAR_GUARD_H - 0.5,
-                Theme::SEPARATOR.with_alpha(Theme::SEPARATOR.a * tb_guard_a),
+                sep.with_alpha(sep.a * tb_guard_a),
                 1.0,
             );
             let grip = RectF::new(content_area.center_x() - 28.0, 26.0, 56.0, 4.0);
-            r.fill_rounded_rect(grip, 2.0, Color::rgba(255, 255, 255, 0.30 * tb_guard_a));
+            r.fill_rounded_rect(grip, 2.0, Theme::ink(0.28 * tb_guard_a));
         }
 
         // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
@@ -1814,6 +1844,7 @@ impl AppUi {
                 } else {
                     (0.98 * dock_a, 0.90 * dock_a)
                 };
+                let dock_bg = Theme::settings_canvas_bg();
                 let upper = RectF::new(content_area.x, 0.0, content_area.w, 56.0);
                 r.fill_linear_gradient_rect(
                     upper,
@@ -1822,8 +1853,8 @@ impl AppUi {
                     0.0,
                     upper.x,
                     upper.bottom(),
-                    Color::rgba(8, 8, 10, top_a),
-                    Color::rgba(8, 8, 10, mid_a),
+                    dock_bg.with_alpha(top_a),
+                    dock_bg.with_alpha(mid_a),
                 );
                 let lower = RectF::new(content_area.x, 56.0, content_area.w, 56.0);
                 r.fill_linear_gradient_rect(
@@ -1833,8 +1864,8 @@ impl AppUi {
                     lower.y,
                     lower.x,
                     lower.bottom(),
-                    Color::rgba(8, 8, 10, mid_a),
-                    Color::rgba(8, 8, 10, 0.0),
+                    dock_bg.with_alpha(mid_a),
+                    dock_bg.with_alpha(0.0),
                 );
             }
         }
@@ -1901,12 +1932,17 @@ impl AppUi {
                     && self.sidebar_open_spring.is_settled_norm()
                 {
                     if tb_guard_a > 0.006 {
-                        Some(Theme::BG_PRIMARY.lerp(
-                            Color::rgb(16, 16, 21),
+                        let guard_rgb = if Theme::is_light() {
+                            Color::rgb(255, 255, 255)
+                        } else {
+                            Color::rgb(16, 16, 21)
+                        };
+                        Some(Theme::bg_primary().lerp(
+                            guard_rgb,
                             (0.72 * tb_guard_a).clamp(0.0, 1.0),
                         ))
                     } else {
-                        Some(Theme::BG_PRIMARY)
+                        Some(Theme::bg_primary())
                     }
                 } else {
                     None
@@ -1981,7 +2017,7 @@ impl AppUi {
 
         // Narrow-window floating sidebar drawer + click-to-dismiss scrim
         if is_narrow && !viz_fullscreen && sb_open_t > 0.003 {
-            r.fill_rect(win_rect, Color::rgba(0, 0, 0, 0.45 * sb_open_t));
+            r.fill_rect(win_rect, Theme::scrim(0.45 * sb_open_t));
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
                 action: UiAction::CloseNarrowSidebarOverlay,
@@ -2090,75 +2126,81 @@ impl AppUi {
             if bg_blur_sigma > 0.25 {
                 r.blur_current_backbuffer_in_place(bg_blur_sigma);
             }
-            if r.begin_lyrics_transition_sheet() {
-                self.lyrics_view.draw(
-                    r,
-                    win_rect,
-                    &self.smtc,
-                    art_key.as_deref(),
-                    self.current_lyrics.as_ref(),
-                    &lyr_key,
-                    self.lyrics_loading,
-                    self.playback_loading,
-                    self.spinner_phase,
-                    self.latest_viz_snap.bass_energy,
-                    self.shuffle_on,
-                    self.repeat_on,
-                    self.mouse_pos,
-                    self.mouse_down,
-                    self.is_window_maximized,
-                    self.settings.reduce_motion,
-                    self.settings.reduce_transparency,
-                    glass_off,
-                    self.settings.lyrics_latin_by_word,
-                    self.settings.lyrics_non_emphasis_effect,
-                    self.settings.lyrics_auto_emphasis,
-                    self.settings.lyrics_tagged_emphasis_fx,
-                    self.settings.lyrics_auto_emphasis_fx,
-                    self.settings.lyrics_frontier_wave,
-                    self.settings.lyrics_end_hold_glow,
-                    1.0,
-                    lyrics_motion_frame.as_ref(),
-                );
-                r.end_and_composite_lyrics_transition_sheet(
-                    ease_alpha,
-                    fg_blur_sigma,
-                    slide_y,
-                    trans_scale,
-                    self.settings.window_corner_radius,
-                    flush_window_edges,
-                );
-            } else {
-                let lyr_rect = RectF::new(0.0, slide_y, win_w, win_h);
-                self.lyrics_view.draw(
-                    r,
-                    lyr_rect,
-                    &self.smtc,
-                    art_key.as_deref(),
-                    self.current_lyrics.as_ref(),
-                    &lyr_key,
-                    self.lyrics_loading,
-                    self.playback_loading,
-                    self.spinner_phase,
-                    self.latest_viz_snap.bass_energy,
-                    self.shuffle_on,
-                    self.repeat_on,
-                    self.mouse_pos,
-                    self.mouse_down,
-                    self.is_window_maximized,
-                    self.settings.reduce_motion,
-                    self.settings.reduce_transparency,
-                    glass_off,
-                    self.settings.lyrics_latin_by_word,
-                    self.settings.lyrics_non_emphasis_effect,
-                    self.settings.lyrics_auto_emphasis,
-                    self.settings.lyrics_tagged_emphasis_fx,
-                    self.settings.lyrics_auto_emphasis_fx,
-                    self.settings.lyrics_frontier_wave,
-                    self.settings.lyrics_end_hold_glow,
-                    ease_alpha,
-                    lyrics_motion_frame.as_ref(),
-                );
+            {
+                let _lyr_trans_dark = ScopedDarkTheme::enter();
+                let prev_r_light = r.is_light_mode();
+                r.set_light_mode(false);
+                if r.begin_lyrics_transition_sheet() {
+                    self.lyrics_view.draw(
+                        r,
+                        win_rect,
+                        &self.smtc,
+                        art_key.as_deref(),
+                        self.current_lyrics.as_ref(),
+                        &lyr_key,
+                        self.lyrics_loading,
+                        self.playback_loading,
+                        self.spinner_phase,
+                        self.latest_viz_snap.bass_energy,
+                        self.shuffle_on,
+                        self.repeat_on,
+                        self.mouse_pos,
+                        self.mouse_down,
+                        self.is_window_maximized,
+                        self.settings.reduce_motion,
+                        self.settings.reduce_transparency,
+                        glass_off,
+                        self.settings.lyrics_latin_by_word,
+                        self.settings.lyrics_non_emphasis_effect,
+                        self.settings.lyrics_auto_emphasis,
+                        self.settings.lyrics_tagged_emphasis_fx,
+                        self.settings.lyrics_auto_emphasis_fx,
+                        self.settings.lyrics_frontier_wave,
+                        self.settings.lyrics_end_hold_glow,
+                        1.0,
+                        lyrics_motion_frame.as_ref(),
+                    );
+                    r.end_and_composite_lyrics_transition_sheet(
+                        ease_alpha,
+                        fg_blur_sigma,
+                        slide_y,
+                        trans_scale,
+                        self.settings.window_corner_radius,
+                        flush_window_edges,
+                    );
+                } else {
+                    let lyr_rect = RectF::new(0.0, slide_y, win_w, win_h);
+                    self.lyrics_view.draw(
+                        r,
+                        lyr_rect,
+                        &self.smtc,
+                        art_key.as_deref(),
+                        self.current_lyrics.as_ref(),
+                        &lyr_key,
+                        self.lyrics_loading,
+                        self.playback_loading,
+                        self.spinner_phase,
+                        self.latest_viz_snap.bass_energy,
+                        self.shuffle_on,
+                        self.repeat_on,
+                        self.mouse_pos,
+                        self.mouse_down,
+                        self.is_window_maximized,
+                        self.settings.reduce_motion,
+                        self.settings.reduce_transparency,
+                        glass_off,
+                        self.settings.lyrics_latin_by_word,
+                        self.settings.lyrics_non_emphasis_effect,
+                        self.settings.lyrics_auto_emphasis,
+                        self.settings.lyrics_tagged_emphasis_fx,
+                        self.settings.lyrics_auto_emphasis_fx,
+                        self.settings.lyrics_frontier_wave,
+                        self.settings.lyrics_end_hold_glow,
+                        ease_alpha,
+                        lyrics_motion_frame.as_ref(),
+                    );
+                }
+                r.set_light_mode(prev_r_light);
             }
         }
 

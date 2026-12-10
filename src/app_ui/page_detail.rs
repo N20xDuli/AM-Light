@@ -97,8 +97,8 @@ impl AppUi {
             false
         };
         if !drew_custom_bg && self.route == PageRoute::Settings {
-            // Crisp dark iPadOS obsidian canvas (`#08080A`) when custom background is Default
-            r.fill_rect(area, Color::rgb(8, 8, 10));
+            // Crisp iPadOS grouped canvas (`#F2F2F7` in Light Mode, `#08080A` in Dark Mode)
+            r.fill_rect(area, Theme::settings_canvas_bg());
         }
 
         // Compute expanding rounded-sheet clip aligned 1:1 with the full-window `win_rect` velvet backdrop!
@@ -360,7 +360,7 @@ impl AppUi {
             RectF::new(x0, y, 120.0, 38.0),
             28.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -396,7 +396,7 @@ impl AppUi {
             back_btn,
             12.0,
             if back_hov { 600 } else { 500 },
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
@@ -409,8 +409,13 @@ impl AppUi {
 
         let stage_h = (view_h - 210.0).clamp(320.0, 560.0);
         let stage_r = RectF::new(x0, y, w, stage_h);
-        r.fill_rounded_rect(stage_r, 18.0, Color::rgb(14, 14, 18));
-        r.stroke_rounded_rect(stage_r, 18.0, Theme::SEPARATOR, 1.0);
+        let stage_bg = if Theme::is_light() {
+            Theme::bg_elevated()
+        } else {
+            Color::rgb(14, 14, 18)
+        };
+        r.fill_rounded_rect(stage_r, 18.0, stage_bg);
+        r.stroke_rounded_rect(stage_r, 18.0, Theme::separator(), 1.0);
 
         let center_x = stage_r.center_x();
         let hero_sz = (stage_h * 0.56).min(w * 0.34).clamp(176.0, 290.0);
@@ -422,8 +427,12 @@ impl AppUi {
             center_y + hero_sz * 0.25,
             hero_sz * 1.45,
             hero_sz * 0.72,
-            Color::rgba(255, 255, 255, 0.08),
-            Color::rgba(14, 14, 18, 0.0),
+            if Theme::is_light() {
+                Color::rgba(0, 0, 0, 0.05)
+            } else {
+                Color::rgba(255, 255, 255, 0.08)
+            },
+            stage_bg.with_alpha(0.0),
         );
 
         let cur_f = self.cover_flow_index;
@@ -544,7 +553,7 @@ impl AppUi {
             RectF::new(stage_r.x + 80.0, meta_y, (stage_r.w - 160.0).max(120.0), 26.0),
             19.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
@@ -554,7 +563,7 @@ impl AppUi {
             RectF::new(stage_r.x + 80.0, meta_y + 27.0, (stage_r.w - 160.0).max(120.0), 20.0),
             13.5,
             500,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Center,
             true,
             false,
@@ -564,7 +573,7 @@ impl AppUi {
             RectF::new(stage_r.x + 40.0, meta_y + 52.0, (stage_r.w - 80.0).max(120.0), 18.0),
             11.2,
             400,
-            Theme::TEXT_MUTED,
+            Theme::text_muted(),
             TextAlign::Center,
             true,
         );
@@ -583,7 +592,7 @@ impl AppUi {
                 self.mouse_pos,
                 self.glass_off(),
             );
-            r.draw_icon(SfIcon::ChevronLeft, prev_btn.inset(10.0, 10.0), Theme::TEXT_PRIMARY);
+            r.draw_icon(SfIcon::ChevronLeft, prev_btn.inset(10.0, 10.0), Theme::text_primary());
             self.hit_regions.push(HitRegion {
                 rect: prev_btn,
                 action: UiAction::CoverFlowSelect(center_idx - 1),
@@ -601,7 +610,7 @@ impl AppUi {
                 self.mouse_pos,
                 self.glass_off(),
             );
-            r.draw_icon(SfIcon::ChevronRight, next_btn.inset(10.0, 10.0), Theme::TEXT_PRIMARY);
+            r.draw_icon(SfIcon::ChevronRight, next_btn.inset(10.0, 10.0), Theme::text_primary());
             self.hit_regions.push(HitRegion {
                 rect: next_btn,
                 action: UiAction::CoverFlowSelect(center_idx + 1),
@@ -717,7 +726,7 @@ impl AppUi {
             let drew_fly =
                 r.draw_rounded_artwork_with_underlay(primary, fallback, true, cur_r, cur_rad, 1.0);
             if !drew_fly {
-                r.fill_rounded_rect(cur_r, cur_rad, Theme::BG_ELEVATED);
+                r.fill_rounded_rect(cur_r, cur_rad, Theme::bg_elevated());
                 r.draw_icon(
                     if is_route_artist {
                         SfIcon::PersonSquare
@@ -725,10 +734,10 @@ impl AppUi {
                         SfIcon::Albums
                     },
                     cur_r.inset(cur_r.w * 0.32, cur_r.h * 0.32),
-                    Theme::TEXT_MUTED,
+                    Theme::text_muted(),
                 );
             }
-            r.stroke_rounded_rect(cur_r, cur_rad, Color::rgba(255, 255, 255, 0.18), 1.1);
+            r.stroke_rounded_rect(cur_r, cur_rad, Theme::ink(0.16), 1.1);
         };
 
         let motion_on = self.settings.motion_artwork_enabled && !self.settings.reduce_motion;
@@ -783,7 +792,7 @@ impl AppUi {
                     }
                     if smooth_a > 0.005 {
                         let _ = r.draw_motion_artwork(frame, art_rect, pending_rad, smooth_a);
-                        r.stroke_rounded_rect(art_rect, pending_rad, Color::rgba(255, 255, 255, 0.14), 1.0);
+                        r.stroke_rounded_rect(art_rect, pending_rad, Theme::ink(0.14), 1.0);
                     }
                 } else {
                     draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref(), None);
@@ -796,7 +805,7 @@ impl AppUi {
                     RectF::new(rx, y + 24.0, rw, 36.0),
                     26.0,
                     700,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     false,
                     false,
@@ -806,37 +815,37 @@ impl AppUi {
                 r.fill_rounded_rect(
                     RectF::new(rx, y + 28.0, (rw * 0.56).clamp(140.0, 320.0), 24.0),
                     8.0,
-                    Color::rgba(255, 255, 255, a * 1.45),
+                    Theme::ink(a * 1.45),
                 );
             }
-            // Sleek pulsing dark-glass hero metadata & action pills + skeleton tracklist rows!
+            // Sleek pulsing hero metadata & action pills + skeleton tracklist rows!
             let a1 = self.skeleton_pulse_alpha(0.25);
             let a2 = self.skeleton_pulse_alpha(0.50);
             r.fill_rounded_rect(
                 RectF::new(rx, y + 66.0, (rw * 0.34).clamp(110.0, 220.0), 16.0),
                 6.0,
-                Color::rgba(255, 255, 255, a1 * 1.2),
+                Theme::ink(a1 * 1.2),
             );
             r.fill_rounded_rect(
                 RectF::new(rx, y + 96.0, (rw * 0.62).clamp(160.0, 400.0), 12.0),
                 5.0,
-                Color::rgba(255, 255, 255, a2),
+                Theme::ink(a2),
             );
             r.fill_rounded_rect(
                 RectF::new(rx, y + 116.0, (rw * 0.44).clamp(120.0, 300.0), 12.0),
                 5.0,
-                Color::rgba(255, 255, 255, a2 * 0.9),
+                Theme::ink(a2 * 0.9),
             );
             let skel_btn_y = art_rect.bottom() - 42.0;
             r.fill_rounded_rect(
                 RectF::new(rx, skel_btn_y, 42.0, 42.0),
                 21.0,
-                Color::rgba(255, 255, 255, a1 * 1.15),
+                Theme::ink(a1 * 1.15),
             );
             r.fill_rounded_rect(
                 RectF::new(rx + 54.0, skel_btn_y, 138.0, 42.0),
                 21.0,
-                Color::rgba(255, 255, 255, a1 * 1.35),
+                Theme::ink(a1 * 1.35),
             );
             return self.draw_skeleton_track_rows(r, x0, y + art_sz + 28.0, w, 10);
         }
@@ -847,7 +856,7 @@ impl AppUi {
                 RectF::new(x0, y + 60.0, w, 32.0),
                 15.0,
                 500,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -926,14 +935,14 @@ impl AppUi {
                 }
             }
             if !drew_hero {
-                r.fill_rounded_rect(art_rect, hero_rad, Theme::BG_ELEVATED);
+                r.fill_rounded_rect(art_rect, hero_rad, Theme::bg_elevated());
                 r.draw_icon(
                     if is_artist { SfIcon::PersonSquare } else { SfIcon::Albums },
                     art_rect.inset(art_sz * 0.32, art_sz * 0.32),
-                    Theme::TEXT_MUTED,
+                    Theme::text_muted(),
                 );
             }
-            r.stroke_rounded_rect(art_rect, hero_rad, Color::rgba(255, 255, 255, 0.14), 1.0);
+            r.stroke_rounded_rect(art_rect, hero_rad, Theme::ink(0.14), 1.0);
         } else if let Some(ref u) = detail.artwork_url {
             self.request_artwork(r, u, true);
         }
@@ -951,7 +960,7 @@ impl AppUi {
             RectF::new(rx, y + 24.0, rw, 36.0),
             26.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             false,
             false,
@@ -982,7 +991,7 @@ impl AppUi {
             } else if can_click_artist {
                 Theme::ACCENT_RED.with_alpha(0.88)
             } else {
-                Theme::TEXT_PRIMARY.with_alpha(0.90)
+                Theme::text_primary().with_alpha(0.90)
             },
             TextAlign::Left,
             false,
@@ -1023,14 +1032,14 @@ impl AppUi {
                     break;
                 }
                 let cr = RectF::new(tx_chip, y + 90.0, tw, 20.0);
-                r.fill_rounded_rect(cr, 10.0, Color::rgba(255, 255, 255, 0.08));
-                r.stroke_rounded_rect(cr, 10.0, Color::rgba(255, 255, 255, 0.14), 1.0);
+                r.fill_rounded_rect(cr, 10.0, Theme::control_fill());
+                r.stroke_rounded_rect(cr, 10.0, Theme::control_border(), 1.0);
                 r.draw_text(
                     t,
                     cr.inset(6.0, 0.0),
                     10.6,
                     500,
-                    Theme::TEXT_SECONDARY,
+                    Theme::text_secondary(),
                     TextAlign::Center,
                     true,
                     false,
@@ -1047,7 +1056,7 @@ impl AppUi {
                 RectF::new(rx, desc_y, rw.min(560.0), desc_h),
                 13.5,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 false,
                 true,
@@ -1081,7 +1090,7 @@ impl AppUi {
             self.mouse_pos,
             self.glass_off(),
         );
-        r.draw_icon(SfIcon::Shuffle, shuf_btn.inset(11.0, 11.0), Theme::TEXT_PRIMARY);
+        r.draw_icon(SfIcon::Shuffle, shuf_btn.inset(11.0, 11.0), Theme::text_primary());
         self.hit_regions.push(HitRegion {
             rect: shuf_btn,
             action: UiAction::PlayDetailTracks {
@@ -1117,14 +1126,14 @@ impl AppUi {
                 play_pill.center_y(),
                 8.5,
                 self.spinner_phase,
-                Theme::HERO_PLAY_FG,
+                Theme::hero_play_fg(),
             );
             r.draw_text(
                 "加载中",
                 RectF::new(play_pill.x + 52.0, play_pill.y, 72.0, play_pill.h),
                 14.5,
                 700,
-                Theme::HERO_PLAY_FG,
+                Theme::hero_play_fg(),
                 TextAlign::Left,
                 true,
                 false,
@@ -1133,14 +1142,14 @@ impl AppUi {
             r.draw_icon(
                 SfIcon::Play,
                 RectF::new(play_pill.x + 32.0, play_pill.y + 13.0, 16.0, 16.0),
-                Theme::HERO_PLAY_FG,
+                Theme::hero_play_fg(),
             );
             r.draw_text(
                 &play_lbl,
                 RectF::new(play_pill.x + 52.0, play_pill.y, play_pill.w - 60.0, play_pill.h),
                 15.0,
                 700,
-                Theme::HERO_PLAY_FG,
+                Theme::hero_play_fg(),
                 TextAlign::Left,
                 true,
                 false,
@@ -1173,14 +1182,14 @@ impl AppUi {
             r.draw_icon(
                 SfIcon::Heartbeat,
                 RectF::new(hb_btn.x + 15.0, hb_btn.y + 13.0, 16.0, 16.0),
-                Theme::TEXT_PRIMARY,
+                Color::rgb(255, 255, 255),
             );
             r.draw_text(
                 "心动模式",
                 RectF::new(hb_btn.x + 36.0, hb_btn.y, hb_btn.w - 44.0, hb_btn.h),
                 14.0,
                 700,
-                Theme::TEXT_PRIMARY,
+                Color::rgb(255, 255, 255),
                 TextAlign::Left,
                 true,
                 false,
@@ -1211,7 +1220,7 @@ impl AppUi {
                 self.mouse_pos,
                 self.glass_off(),
             );
-            r.draw_icon(SfIcon::Plus, add_btn.inset(11.5, 11.5), Theme::TEXT_PRIMARY);
+            r.draw_icon(SfIcon::Plus, add_btn.inset(11.5, 11.5), Theme::text_primary());
             self.hit_regions.push(HitRegion {
                 rect: add_btn,
                 action: UiAction::AddContainerToLibrary {
@@ -1255,7 +1264,7 @@ impl AppUi {
                 tr_btn,
                 13.2,
                 if tr_hov { 600 } else { 500 },
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -1282,7 +1291,7 @@ impl AppUi {
                 exp_btn,
                 13.2,
                 if exp_hov { 600 } else { 500 },
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -1298,14 +1307,16 @@ impl AppUi {
             let sync_w = if self.am_sync_running { 134.0 } else { 132.0 };
             let sync_btn = place_hero_btn(sync_w, 10.0);
             let sync_hov = allow_page_hov && sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let sync_tint = if self.am_sync_running {
+                Theme::signal_amber()
+            } else {
+                Theme::ACCENT_RED
+            };
+            let sync_fg = Theme::on_accent(sync_tint);
             r.draw_liquid_glass_button(
                 sync_btn,
                 21.0,
-                if self.am_sync_running {
-                    GlassBtnVariant::Tinted(Theme::SIGNAL_AMBER)
-                } else {
-                    GlassBtnVariant::Tinted(Theme::ACCENT_RED)
-                },
+                GlassBtnVariant::Tinted(sync_tint),
                 sync_hov,
                 self.mouse_down,
                 self.mouse_pos,
@@ -1317,13 +1328,13 @@ impl AppUi {
                     sync_btn.center_y(),
                     6.8,
                     self.spinner_phase,
-                    Theme::TEXT_PRIMARY,
+                    sync_fg,
                 );
             } else {
                 r.draw_icon(
                     SfIcon::UploadCloud,
                     RectF::new(sync_btn.x + 12.0, sync_btn.y + 13.0, 16.0, 16.0),
-                    Theme::TEXT_PRIMARY,
+                    sync_fg,
                 );
             }
             let sync_lbl = if self.am_sync_running {
@@ -1336,7 +1347,7 @@ impl AppUi {
                 RectF::new(sync_btn.x + 30.0, sync_btn.y, sync_btn.w - 38.0, sync_btn.h),
                 13.0,
                 600,
-                Theme::TEXT_PRIMARY,
+                sync_fg,
                 TextAlign::Center,
                 true,
                 false,
@@ -1391,7 +1402,7 @@ impl AppUi {
             self.mouse_pos,
             self.glass_off(),
         );
-        r.draw_icon(SfIcon::MoreDots, more_btn.inset(11.0, 11.0), Theme::TEXT_PRIMARY);
+        r.draw_icon(SfIcon::MoreDots, more_btn.inset(11.0, 11.0), Theme::text_primary());
         self.hit_regions.push(HitRegion {
             rect: more_btn,
             action: UiAction::OpenDetailContextMenu { anchor: more_btn },
@@ -1399,7 +1410,7 @@ impl AppUi {
 
         let action_bottom = btn_y + 42.0;
         y = art_rect.bottom().max(action_bottom) + 26.0;
-        r.draw_line(x0, y, x0 + w, y, Theme::SEPARATOR, 1.0);
+        r.draw_line(x0, y, x0 + w, y, Theme::separator(), 1.0);
         y += 2.0;
 
         if is_artist && !hybrid_tracks.is_empty() {
@@ -1409,7 +1420,7 @@ impl AppUi {
                 RectF::new(x0, y, w, 28.0),
                 20.0,
                 700,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -1435,7 +1446,7 @@ impl AppUi {
                 RectF::new(x0, out_y, w, 28.0),
                 20.0,
                 700,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -1478,14 +1489,14 @@ impl AppUi {
                     let bg = if sel {
                         Theme::ACCENT_RED
                     } else {
-                        Color::rgba(255, 255, 255, 0.065 + 0.055 * hov_t)
+                        Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
                     };
                     r.fill_rounded_rect(pill, 15.0, bg);
                     if !sel {
                         r.stroke_rounded_rect(
                             pill,
                             15.0,
-                            Color::rgba(255, 255, 255, 0.08 + 0.08 * hov_t),
+                            Theme::ink(0.08 + 0.08 * hov_t),
                             0.9,
                         );
                     }
@@ -1494,7 +1505,11 @@ impl AppUi {
                         pill,
                         12.8,
                         weight,
-                        Theme::TEXT_PRIMARY,
+                        if sel {
+                            Color::rgb(255, 255, 255)
+                        } else {
+                            Theme::text_primary()
+                        },
                         TextAlign::Center,
                         true,
                         false,
@@ -1540,7 +1555,7 @@ impl AppUi {
                             RectF::new(x0, out_y, (w - more_w - 12.0).max(140.0), 26.0),
                             17.5,
                             700,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -1555,7 +1570,7 @@ impl AppUi {
                                 12.6,
                                 500,
                                 if more_hov {
-                                    Theme::TEXT_PRIMARY
+                                    Theme::text_primary()
                                 } else {
                                     Theme::ACCENT_RED
                                 },
@@ -1638,12 +1653,13 @@ impl AppUi {
         let row = RectF::new(x0 - 8.0, ry, w + 16.0, row_h);
 
         if is_cur || is_row_loading {
-            r.fill_rounded_rect(row, 9.0, Theme::ROW_ACTIVE);
+            r.fill_rounded_rect(row, 9.0, Theme::row_active());
         } else if hov_t > 0.005 {
+            let rh = Theme::row_hover();
             r.fill_rounded_rect(
                 row,
                 9.0,
-                Theme::ROW_HOVER.with_alpha(Theme::ROW_HOVER.a * hov_t),
+                rh.with_alpha(rh.a * hov_t),
             );
         }
 
@@ -1653,13 +1669,13 @@ impl AppUi {
             drew_art = r.draw_rounded_artwork(u, false, thumb, 6.0, 1.0);
         }
         if !drew_art {
-            r.fill_rounded_rect(thumb, 6.0, Theme::BG_ELEVATED);
+            r.fill_rounded_rect(thumb, 6.0, Theme::bg_elevated());
             r.draw_mono_text(
                 &format!("{track_num}"),
                 thumb,
                 12.0,
                 500,
-                Theme::TEXT_MUTED,
+                Theme::text_muted(),
                 TextAlign::Center,
                 true,
             );
@@ -1677,7 +1693,7 @@ impl AppUi {
             r.draw_icon(
                 SfIcon::Play,
                 thumb.inset(11.0, 11.0),
-                Theme::TEXT_PRIMARY.with_alpha(hov_t),
+                Color::rgba(255, 255, 255, hov_t),
             );
         }
 
@@ -1705,7 +1721,17 @@ impl AppUi {
                         badge_w,
                         19.0,
                     );
-                    let (bg_col, fg_col) = if is_pending_sync {
+                    let (bg_col, fg_col) = if Theme::is_light() {
+                        if is_pending_sync {
+                            (Color::rgba(250, 45, 72, 0.12), Color::rgb(199, 24, 52))
+                        } else if ne_acc.play == netease_api::NePlayAccess::Unavailable {
+                            (Color::rgba(0, 0, 0, 0.06), Color::rgb(98, 98, 106))
+                        } else if ne_acc.requires_vip {
+                            (Color::rgba(198, 128, 0, 0.14), Color::rgb(154, 96, 0))
+                        } else {
+                            (Color::rgba(0, 0, 0, 0.06), Theme::text_secondary())
+                        }
+                    } else if is_pending_sync {
                         (
                             Color::rgba(250, 45, 72, 0.18),
                             Color::rgba(255, 132, 148, 0.96),
@@ -1755,8 +1781,14 @@ impl AppUi {
                     badge_w,
                     19.0,
                 );
-                let bg_col = Color::rgba(250, 45, 72, 0.18);
-                let fg_col = Color::rgba(255, 132, 148, 0.96);
+                let (bg_col, fg_col) = if Theme::is_light() {
+                    (Color::rgba(250, 45, 72, 0.12), Color::rgb(199, 24, 52))
+                } else {
+                    (
+                        Color::rgba(250, 45, 72, 0.18),
+                        Color::rgba(255, 132, 148, 0.96),
+                    )
+                };
                 r.fill_rounded_rect(badge_r, 6.0, bg_col);
                 r.stroke_rounded_rect(badge_r, 6.0, fg_col.with_alpha(0.32), 0.75);
                 r.draw_text(
@@ -1783,19 +1815,27 @@ impl AppUi {
                         badge_w,
                         19.0,
                     );
-                    let (bg_col, fg_col) = match badge_lbl {
-                        "Hi-Res" => (
-                            Color::rgba(255, 214, 10, 0.18),
-                            Color::rgb(255, 214, 10),
-                        ),
-                        "FLAC" => (
-                            Color::rgba(48, 209, 192, 0.16),
-                            Color::rgb(64, 224, 208),
-                        ),
-                        _ => (
-                            Color::rgba(148, 178, 255, 0.18),
-                            Color::rgb(176, 198, 255),
-                        ),
+                    let (bg_col, fg_col) = if Theme::is_light() {
+                        match badge_lbl {
+                            "Hi-Res" => (Color::rgba(198, 128, 0, 0.14), Color::rgb(154, 96, 0)),
+                            "FLAC" => (Color::rgba(15, 118, 110, 0.13), Color::rgb(13, 110, 102)),
+                            _ => (Color::rgba(29, 78, 216, 0.12), Color::rgb(29, 78, 216)),
+                        }
+                    } else {
+                        match badge_lbl {
+                            "Hi-Res" => (
+                                Color::rgba(255, 214, 10, 0.18),
+                                Color::rgb(255, 214, 10),
+                            ),
+                            "FLAC" => (
+                                Color::rgba(48, 209, 192, 0.16),
+                                Color::rgb(64, 224, 208),
+                            ),
+                            _ => (
+                                Color::rgba(148, 178, 255, 0.18),
+                                Color::rgb(176, 198, 255),
+                            ),
+                        }
                     };
                     r.fill_rounded_rect(badge_r, 6.0, bg_col);
                     r.stroke_rounded_rect(badge_r, 6.0, fg_col.with_alpha(0.36), 0.75);
@@ -1818,9 +1858,9 @@ impl AppUi {
         let title_color = if is_cur || is_row_loading {
             Theme::ACCENT_RED
         } else if is_ne_inline && ne_acc.play == netease_api::NePlayAccess::Unavailable {
-            Theme::TEXT_MUTED
+            Theme::text_muted()
         } else {
-            Theme::TEXT_PRIMARY
+            Theme::text_primary()
         };
         r.draw_text(
             &tr.name,
@@ -1839,7 +1879,7 @@ impl AppUi {
             RectF::new(artist_col_x, ry, artist_w, row_h),
             13.8,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
@@ -1850,7 +1890,7 @@ impl AppUi {
             RectF::new(dur_col_x, ry, 46.0, row_h),
             13.2,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Right,
             true,
         );
@@ -1872,14 +1912,14 @@ impl AppUi {
                 || ne_acc.download == netease_api::NeDownloadAccess::Restricted
             {
                 if upload_hov {
-                    Color::rgba(245, 195, 66, 0.92)
+                    Theme::signal_amber()
                 } else {
-                    Theme::TEXT_MUTED.with_alpha(0.65)
+                    Theme::text_muted().with_alpha(0.65)
                 }
             } else if upload_hov {
                 Theme::ACCENT_RED
             } else {
-                Theme::TEXT_SECONDARY
+                Theme::text_secondary()
             };
             r.draw_icon(SfIcon::UploadCloud, up_btn.inset(5.5, 5.5), up_color);
         }
@@ -1900,9 +1940,9 @@ impl AppUi {
             SfIcon::MoreDots,
             dots.inset(6.5, 6.5),
             if dots_hov {
-                Theme::TEXT_PRIMARY
+                Theme::text_primary()
             } else {
-                Theme::TEXT_SECONDARY
+                Theme::text_secondary()
             },
         );
 
@@ -1911,7 +1951,7 @@ impl AppUi {
             ry + row_h,
             x0 + w,
             ry + row_h,
-            Theme::SEPARATOR,
+            Theme::separator(),
             1.0,
         );
     }

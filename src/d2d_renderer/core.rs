@@ -1161,6 +1161,7 @@ impl D2DRenderer {
                 glass_gpu_bot_h: 0,
                 glass_tuning: LiquidGlassTuning::default(),
                 glass_shadow_scale: 1.0,
+                light_mode: false,
                 #[cfg(feature = "full-app")]
                 custom_bg_engine: CustomBgEngine::default(),
                 glass_anim_states: std::cell::RefCell::new(HashMap::new()),
@@ -2475,10 +2476,12 @@ impl D2DRenderer {
                     }
                 }
 
-                // 2. Crisp diagonal specular window frame border (`0px` sharp OR `rad` continuous squircle!)
+                // 2. Crisp specular / dark hairline window frame border (`0px` sharp OR `rad` continuous squircle!)
                 let frame_r = RectF::new(0.55, 0.55, (lw - 1.1).max(1.0), (lh - 1.1).max(1.0));
                 let rim_rad = (rad - 0.5).max(0.0);
-                if let Some(ref grad) = self.window_rim_brush {
+                if self.light_mode {
+                    self.stroke_rounded_rect(frame_r, rim_rad, Color::rgba(0, 0, 0, 0.15), 1.05);
+                } else if let Some(ref grad) = self.window_rim_brush {
                     grad.SetEndPoint(pt2(lw, lh));
                     self.stroke_continuous_rounded_rect_with_brush(frame_r, rim_rad, grad, 1.1);
                 }
@@ -3852,6 +3855,16 @@ impl D2DRenderer {
         rects.iter().any(|r| r.contains(px, py))
     }
 
+    #[inline]
+    pub fn set_light_mode(&mut self, light: bool) {
+        self.light_mode = light;
+    }
+
+    #[inline]
+    pub fn is_light_mode(&self) -> bool {
+        self.light_mode
+    }
+
     /// Draws authentic iPadOS 26 strictly VERTICAL top-to-bottom specular rim highlights
     /// (`top 0.44 -> sides 0.06 -> bottom 0.34`, brightening smoothly on hover to `0.58 / 0.46`)
     /// plus a razor-thin inner top gleam & subtle bottom internal bounce with ZERO per-frame COM alloc!
@@ -3865,6 +3878,24 @@ impl D2DRenderer {
     ) {
         let op = opacity_mul.clamp(0.0, 1.5);
         let ht = hover_t.clamp(0.0, 1.0);
+        if self.light_mode {
+            // Light Mode: crisp subtle dark outer hairline + bright luminous white inner bevel
+            let sep_a = (dark_sep_alpha.max(0.11) * op.min(1.0) + ht * 0.05).clamp(0.0, 0.24);
+            if sep_a > 0.005 {
+                self.stroke_rounded_rect(r, rad, Color::rgba(0, 0, 0, sep_a), 1.0);
+            }
+            let ir = r.inset(1.0, 1.0);
+            if ir.w > 6.0 && ir.h > 6.0 {
+                let irad = (rad - 1.0).max(0.0);
+                self.stroke_rounded_rect(
+                    ir,
+                    irad,
+                    Color::rgba(255, 255, 255, ((0.76 + ht * 0.16) * op.min(1.0)).clamp(0.0, 0.94)),
+                    1.0,
+                );
+            }
+            return;
+        }
         // Subtle outer hairline dark separation keeps crystal capsules distinct over white covers
         if dark_sep_alpha > 0.01 {
             self.stroke_rounded_rect(

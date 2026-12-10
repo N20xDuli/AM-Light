@@ -12,22 +12,29 @@ impl AppUi {
         title: &str,
     ) -> f32 {
         let tr = RectF::new(cx + 18.0, y, cw - 36.0, 20.0);
-        r.draw_text(
-            title,
-            RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
-            12.5,
-            600,
-            Color::rgba(0, 0, 0, 0.42),
-            TextAlign::Left,
-            true,
-            false,
-        );
+        let is_light = Theme::is_light();
+        if !is_light {
+            r.draw_text(
+                title,
+                RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
+                12.5,
+                600,
+                Color::rgba(0, 0, 0, 0.42),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
         r.draw_text(
             title,
             tr,
             12.5,
             600,
-            Color::rgba(255, 255, 255, 0.72),
+            if is_light {
+                Theme::text_secondary()
+            } else {
+                Color::rgba(255, 255, 255, 0.72)
+            },
             TextAlign::Left,
             true,
             false,
@@ -44,22 +51,29 @@ impl AppUi {
         box_h: f32,
     ) -> f32 {
         let tr = RectF::new(cx + 18.0, y + 6.0, cw - 36.0, box_h);
-        r.draw_text(
-            text,
-            RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
-            11.8,
-            400,
-            Color::rgba(0, 0, 0, 0.38),
-            TextAlign::Left,
-            false,
-            true,
-        );
+        let is_light = Theme::is_light();
+        if !is_light {
+            r.draw_text(
+                text,
+                RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
+                11.8,
+                400,
+                Color::rgba(0, 0, 0, 0.38),
+                TextAlign::Left,
+                false,
+                true,
+            );
+        }
         r.draw_text(
             text,
             tr,
             11.8,
             400,
-            Color::rgba(255, 255, 255, 0.64),
+            if is_light {
+                Theme::text_muted()
+            } else {
+                Color::rgba(255, 255, 255, 0.64)
+            },
             TextAlign::Left,
             false,
             true,
@@ -69,8 +83,8 @@ impl AppUi {
 
     pub(in crate::app_ui) fn draw_ipad_card_box(r: &mut D2DRenderer, rect: RectF, single_row: bool) {
         let rad = if single_row { 18.0 } else { 16.0 };
-        r.fill_rounded_rect(rect, rad, Color::rgba(26, 26, 30, 0.90));
-        r.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.09), 1.0);
+        r.fill_rounded_rect(rect, rad, Theme::card_surface());
+        r.stroke_rounded_rect(rect, rad, Theme::card_border(), 1.0);
     }
 
     pub(in crate::app_ui) fn draw_ipad_divider(r: &mut D2DRenderer, cx: f32, cw: f32, div_y: f32) {
@@ -79,7 +93,7 @@ impl AppUi {
             div_y,
             cx + cw,
             div_y,
-            Color::rgba(255, 255, 255, 0.085),
+            Theme::ink(0.085),
             1.0,
         );
     }
@@ -123,27 +137,42 @@ impl AppUi {
             (acc.with_alpha(a), fg_col, 600)
         } else if destructive {
             let a = if pressed {
-                0.28
+                0.26
             } else if hov {
-                0.22
-            } else {
-                0.13
-            };
-            (Color::rgba(255, 69, 58, a), Color::rgb(255, 92, 82), 500)
-        } else {
-            let a = if pressed {
                 0.20
-            } else if hov {
-                0.15
             } else {
-                0.09
+                0.12
+            };
+            if Theme::is_light() {
+                (Color::rgba(255, 59, 48, a), Color::rgb(215, 0, 21), 500)
+            } else {
+                (Color::rgba(255, 69, 58, a + 0.01), Color::rgb(255, 92, 82), 500)
+            }
+        } else {
+            let bg_col = if Theme::is_light() {
+                if pressed {
+                    Color::rgba(118, 118, 128, 0.24)
+                } else if hov {
+                    Theme::control_fill_hover()
+                } else {
+                    Theme::control_fill()
+                }
+            } else {
+                let a = if pressed {
+                    0.20
+                } else if hov {
+                    0.15
+                } else {
+                    0.09
+                };
+                Color::rgba(255, 255, 255, a)
             };
             (
-                Color::rgba(255, 255, 255, a),
+                bg_col,
                 if action.is_some() {
-                    Theme::TEXT_PRIMARY
+                    Theme::text_primary()
                 } else {
-                    Theme::TEXT_MUTED
+                    Theme::text_muted()
                 },
                 if hov { 600 } else { 500 },
             )
@@ -172,7 +201,16 @@ impl AppUi {
         font_size: f32,
         mono: bool,
     ) {
-        r.fill_rounded_rect(rect, 9.5, Color::rgba(118, 118, 128, 0.24));
+        let is_light = Theme::is_light();
+        r.fill_rounded_rect(
+            rect,
+            9.5,
+            if is_light {
+                Color::rgba(118, 118, 128, 0.14)
+            } else {
+                Color::rgba(118, 118, 128, 0.24)
+            },
+        );
         if N == 0 {
             return;
         }
@@ -194,7 +232,7 @@ impl AppUi {
                     rect.y + 7.5,
                     sx,
                     rect.bottom() - 7.5,
-                    Color::rgba(255, 255, 255, 0.12),
+                    Theme::ink(0.12),
                     1.0,
                 );
             }
@@ -209,13 +247,25 @@ impl AppUi {
             let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                 && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
             if sel {
-                r.fill_rounded_rect(sr, 7.2, Color::rgb(64, 64, 70));
-                r.stroke_rounded_rect(sr, 7.2, Color::rgba(255, 255, 255, 0.09), 1.0);
+                if is_light {
+                    r.fill_rounded_rect(
+                        RectF::new(sr.x, sr.y + 1.0, sr.w, sr.h),
+                        7.2,
+                        Color::rgba(0, 0, 0, 0.08),
+                    );
+                    r.fill_rounded_rect(sr, 7.2, Color::rgb(255, 255, 255));
+                    r.stroke_rounded_rect(sr, 7.2, Color::rgba(0, 0, 0, 0.08), 0.75);
+                } else {
+                    r.fill_rounded_rect(sr, 7.2, Color::rgb(64, 64, 70));
+                    r.stroke_rounded_rect(sr, 7.2, Color::rgba(255, 255, 255, 0.09), 1.0);
+                }
             } else if hov {
-                r.fill_rounded_rect(sr, 7.2, Color::rgba(255, 255, 255, 0.07));
+                r.fill_rounded_rect(sr, 7.2, Theme::ink(0.06));
             }
             let fg = if sel || hov {
-                Color::rgb(255, 255, 255)
+                Theme::text_primary()
+            } else if is_light {
+                Theme::text_secondary()
             } else {
                 Color::rgba(255, 255, 255, 0.72)
             };
@@ -282,7 +332,16 @@ impl AppUi {
         let hov = is_dragging
             || (self.mouse_pos.1 >= self.settings_top_guard_y()
                 && hit.contains(self.mouse_pos.0, self.mouse_pos.1));
-        r.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 0.16));
+        let is_light = Theme::is_light();
+        r.fill_rounded_rect(
+            bar,
+            bar.h * 0.5,
+            if is_light {
+                Color::rgba(118, 118, 128, 0.20)
+            } else {
+                Color::rgba(255, 255, 255, 0.16)
+            },
+        );
         if n > 0.004 {
             r.fill_rounded_rect(
                 RectF::new(bar.x, bar.y, (bar.w * n).max(bar.h), bar.h),
@@ -293,8 +352,21 @@ impl AppUi {
         let cx = bar.x + bar.w * n;
         let cy = bar.center_y();
         let rad = if hov { 9.2 } else { 8.0 };
-        r.fill_circle(cx, cy + 1.2, rad + 0.8, Color::rgba(0, 0, 0, 0.34));
+        r.fill_circle(
+            cx,
+            cy + 1.2,
+            rad + 0.8,
+            Color::rgba(0, 0, 0, if is_light { 0.18 } else { 0.34 }),
+        );
         r.fill_circle(cx, cy, rad, Color::rgb(255, 255, 255));
+        if is_light {
+            r.stroke_rounded_rect(
+                RectF::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0),
+                rad,
+                Color::rgba(0, 0, 0, 0.12),
+                0.75,
+            );
+        }
         self.hit_regions.push(HitRegion { rect: hit, action });
     }
 
@@ -308,13 +380,14 @@ impl AppUi {
         is_on: bool,
         action: UiAction,
     ) {
+        let is_light = Theme::is_light();
         let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
                 RectF::new(rect.x + 6.0, rect.y + 3.0, rect.w - 12.0, rect.h - 6.0),
                 10.0,
-                Color::rgba(255, 255, 255, 0.045),
+                Theme::row_hover(),
             );
         }
 
@@ -326,7 +399,7 @@ impl AppUi {
                 RectF::new(text_x, rect.y, text_w, rect.h),
                 14.5,
                 400,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -337,7 +410,7 @@ impl AppUi {
                 RectF::new(text_x, rect.y + 7.0, text_w, 20.0),
                 14.2,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -347,7 +420,11 @@ impl AppUi {
                 RectF::new(text_x, rect.y + 27.0, text_w, 18.0),
                 11.6,
                 400,
-                Color::rgba(255, 255, 255, 0.46),
+                if is_light {
+                    Theme::text_secondary()
+                } else {
+                    Color::rgba(255, 255, 255, 0.46)
+                },
                 TextAlign::Left,
                 true,
                 false,
@@ -375,7 +452,13 @@ impl AppUi {
         };
 
         let sw = RectF::new(rect.right() - 18.0 - 48.0, rect.center_y() - 14.0, 48.0, 28.0);
-        let off_col = if hov {
+        let off_col = if is_light {
+            if hov {
+                Color::rgba(120, 120, 128, 0.32)
+            } else {
+                Color::rgba(120, 120, 128, 0.22)
+            }
+        } else if hov {
             Color::rgba(134, 134, 142, 0.44)
         } else {
             Color::rgba(120, 120, 128, 0.36)
@@ -386,7 +469,12 @@ impl AppUi {
 
         let knob_x = sw.x + 14.0 + pos * (sw.w - 28.0);
         let knob_y = sw.center_y();
-        r.fill_circle(knob_x, knob_y + 1.0, 11.8, Color::rgba(0, 0, 0, 0.24));
+        r.fill_circle(
+            knob_x,
+            knob_y + 1.0,
+            11.8,
+            Color::rgba(0, 0, 0, if is_light { 0.16 } else { 0.24 }),
+        );
         r.fill_circle(knob_x, knob_y, 11.5, Color::rgb(255, 255, 255));
 
         self.hit_regions.push(HitRegion { rect, action });
@@ -402,6 +490,7 @@ impl AppUi {
         show_chevron: bool,
         action: Option<UiAction>,
     ) {
+        let is_light = Theme::is_light();
         let hov = action.is_some()
             && self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -409,7 +498,7 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(rect.x + 6.0, rect.y + 3.0, rect.w - 12.0, rect.h - 6.0),
                 10.0,
-                Color::rgba(255, 255, 255, 0.045),
+                Theme::row_hover(),
             );
         }
         let right_pad = if show_chevron { 38.0 } else { 18.0 };
@@ -431,7 +520,7 @@ impl AppUi {
             if action.is_some() {
                 link_color
             } else {
-                Color::rgba(255, 255, 255, 0.42)
+                Theme::ink(0.42)
             },
             TextAlign::Left,
             true,
@@ -448,7 +537,11 @@ impl AppUi {
                 ),
                 13.0,
                 400,
-                Color::rgba(255, 255, 255, 0.46),
+                if is_light {
+                    Theme::text_secondary()
+                } else {
+                    Color::rgba(255, 255, 255, 0.46)
+                },
                 TextAlign::Right,
                 true,
                 false,
@@ -458,7 +551,7 @@ impl AppUi {
             r.draw_icon(
                 SfIcon::ChevronRight,
                 RectF::new(rect.right() - 28.0, rect.center_y() - 6.5, 13.0, 13.0),
-                Color::rgba(255, 255, 255, 0.34),
+                Theme::ink(0.34),
             );
         }
         if let Some(act) = action {
@@ -475,6 +568,7 @@ impl AppUi {
         chevron: Option<SfIcon>,
         action: Option<UiAction>,
     ) {
+        let is_light = Theme::is_light();
         let hov = action.is_some()
             && self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -482,7 +576,7 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(rect.x + 6.0, rect.y + 3.0, rect.w - 12.0, rect.h - 6.0),
                 10.0,
-                Color::rgba(255, 255, 255, 0.045),
+                Theme::row_hover(),
             );
         }
         let has_chev = chevron.is_some();
@@ -493,7 +587,7 @@ impl AppUi {
             RectF::new(rect.x + 18.0, rect.y, title_w, rect.h),
             14.5,
             400,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -506,7 +600,11 @@ impl AppUi {
                 RectF::new(val_x, rect.y, val_w, rect.h),
                 13.2,
                 400,
-                Color::rgba(255, 255, 255, 0.50),
+                if is_light {
+                    Theme::text_secondary()
+                } else {
+                    Color::rgba(255, 255, 255, 0.50)
+                },
                 TextAlign::Right,
                 true,
                 false,
@@ -517,9 +615,9 @@ impl AppUi {
                 ic,
                 RectF::new(rect.right() - 28.0, rect.center_y() - 6.5, 13.0, 13.0),
                 if hov {
-                    Color::rgba(255, 255, 255, 0.65)
+                    Theme::ink(0.65)
                 } else {
-                    Color::rgba(255, 255, 255, 0.34)
+                    Theme::ink(0.34)
                 },
             );
         }
@@ -602,12 +700,13 @@ impl AppUi {
             Self::draw_ipad_card_box(r, card, false);
 
             // Row 1: Library scan + watcher + lyrics library summary
+            let is_light = Theme::is_light();
             r.draw_text(
                 "本地曲库与歌词目录",
                 RectF::new(cx + 18.0, cy + 8.0, 180.0, 22.0),
                 14.5,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -641,9 +740,11 @@ impl AppUi {
                 12.2,
                 400,
                 if self.local_scanning {
-                    Theme::SIGNAL_AMBER
+                    Theme::signal_amber()
                 } else if src_count > 0 || self.local_lyrics_indexed_count > 0 {
-                    Theme::SIGNAL_GREEN
+                    Theme::signal_green()
+                } else if is_light {
+                    Theme::text_secondary()
                 } else {
                     Color::rgba(255, 255, 255, 0.52)
                 },
@@ -739,7 +840,13 @@ impl AppUi {
                     r.fill_rounded_rect(
                         fr,
                         9.0,
-                        if hov || focused {
+                        if is_light {
+                            if hov || focused {
+                                Color::rgb(255, 255, 255)
+                            } else {
+                                Color::rgb(245, 245, 247)
+                            }
+                        } else if hov || focused {
                             Color::rgb(22, 22, 26)
                         } else {
                             Color::rgb(16, 16, 18)
@@ -751,9 +858,9 @@ impl AppUi {
                         if focused {
                             be_accent
                         } else if hov {
-                            Color::rgba(255, 255, 255, 0.24)
+                            Theme::ink(0.24)
                         } else {
-                            Color::rgba(255, 255, 255, 0.10)
+                            Theme::ink(0.11)
                         },
                         if focused || hov { 1.3 } else { 1.0 },
                     );
@@ -777,9 +884,11 @@ impl AppUi {
                         12.0,
                         if val.is_empty() { 400 } else { 500 },
                         if !val.is_empty() {
-                            Theme::TEXT_PRIMARY
+                            Theme::text_primary()
                         } else if focused || hov {
-                            Color::rgba(255, 255, 255, 0.72)
+                            Theme::text_secondary()
+                        } else if is_light {
+                            Theme::text_muted()
                         } else {
                             Color::rgba(255, 255, 255, 0.44)
                         },
@@ -817,7 +926,7 @@ impl AppUi {
                         11.8,
                         500,
                         if ok {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
                             Theme::ACCENT_RED
                         },
@@ -833,19 +942,33 @@ impl AppUi {
             // Configured Local / NAS sources list
             if src_count > 0 {
                 let sources_snap = self.settings.local_sources.clone();
+                let badge_fg = if is_light {
+                    Color::rgb(13, 122, 111)
+                } else {
+                    be_accent
+                };
                 for src in sources_snap {
                     Self::draw_ipad_divider(r, cx, cw, cur_y);
                     let badge = src.kind.label();
                     let badge_w = (badge.chars().count() as f32 * 9.5 + 18.0).clamp(56.0, 112.0);
                     let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, badge_w, 20.0);
-                    r.fill_rounded_rect(badge_r, 6.0, be_accent.with_alpha(0.20));
-                    r.stroke_rounded_rect(badge_r, 6.0, be_accent.with_alpha(0.45), 1.0);
+                    r.fill_rounded_rect(
+                        badge_r,
+                        6.0,
+                        be_accent.with_alpha(if is_light { 0.14 } else { 0.20 }),
+                    );
+                    r.stroke_rounded_rect(
+                        badge_r,
+                        6.0,
+                        be_accent.with_alpha(if is_light { 0.36 } else { 0.45 }),
+                        1.0,
+                    );
                     r.draw_text(
                         badge,
                         badge_r,
                         10.6,
                         600,
-                        be_accent,
+                        badge_fg,
                         TextAlign::Center,
                         true,
                         false,
@@ -859,7 +982,7 @@ impl AppUi {
                         RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
                         13.5,
                         500,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -869,7 +992,11 @@ impl AppUi {
                         RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
                         11.4,
                         400,
-                        Color::rgba(255, 255, 255, 0.48),
+                        if is_light {
+                            Theme::text_secondary()
+                        } else {
+                            Color::rgba(255, 255, 255, 0.48)
+                        },
                         TextAlign::Left,
                         true,
                         false,
@@ -893,14 +1020,27 @@ impl AppUi {
                 for dir in lyr_snap {
                     Self::draw_ipad_divider(r, cx, cw, cur_y);
                     let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, 62.0, 20.0);
-                    r.fill_rounded_rect(badge_r, 6.0, Color::rgba(10, 132, 255, 0.20));
-                    r.stroke_rounded_rect(badge_r, 6.0, Color::rgba(10, 132, 255, 0.45), 1.0);
+                    r.fill_rounded_rect(
+                        badge_r,
+                        6.0,
+                        Color::rgba(10, 132, 255, if is_light { 0.12 } else { 0.20 }),
+                    );
+                    r.stroke_rounded_rect(
+                        badge_r,
+                        6.0,
+                        Color::rgba(10, 132, 255, if is_light { 0.34 } else { 0.45 }),
+                        1.0,
+                    );
                     r.draw_text(
                         "歌词库",
                         badge_r,
                         10.6,
                         600,
-                        Color::rgb(64, 156, 255),
+                        if is_light {
+                            Color::rgb(0, 113, 227)
+                        } else {
+                            Color::rgb(64, 156, 255)
+                        },
                         TextAlign::Center,
                         true,
                         false,
@@ -919,7 +1059,7 @@ impl AppUi {
                         RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
                         13.5,
                         500,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -929,7 +1069,11 @@ impl AppUi {
                         RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
                         11.4,
                         400,
-                        Color::rgba(255, 255, 255, 0.48),
+                        if is_light {
+                            Theme::text_secondary()
+                        } else {
+                            Color::rgba(255, 255, 255, 0.48)
+                        },
                         TextAlign::Left,
                         true,
                         false,

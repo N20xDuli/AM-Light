@@ -5,7 +5,32 @@ impl AppUi {
         let cw = w.min(700.0);
         let cx = x0 + ((w - cw) * 0.5).max(0.0);
         let view_h = r.logical_height();
-        let ios_blue = Color::rgb(10, 132, 255);
+        let is_light = Theme::is_light();
+        let ios_blue = if is_light {
+            Color::rgb(0, 113, 227)
+        } else {
+            Color::rgb(10, 132, 255)
+        };
+        let muted_56 = if is_light {
+            Theme::text_secondary()
+        } else {
+            Color::rgba(255, 255, 255, 0.56)
+        };
+        let muted_50 = if is_light {
+            Theme::text_secondary()
+        } else {
+            Color::rgba(255, 255, 255, 0.50)
+        };
+        let muted_62 = if is_light {
+            Theme::text_secondary()
+        } else {
+            Color::rgba(255, 255, 255, 0.62)
+        };
+        let muted_46 = if is_light {
+            Theme::text_muted()
+        } else {
+            Color::rgba(255, 255, 255, 0.46)
+        };
         let active_be = self.settings.playback_backend;
         let be_accent = active_be.accent_color();
         self.token_box_rect = RectF::default();
@@ -16,12 +41,13 @@ impl AppUi {
             let title_alpha = (1.0 - self.settings_nav.dock_alpha_spring.value.clamp(0.0, 1.0))
                 .clamp(0.0, 1.0);
             if title_alpha > 0.01 && y + 36.0 >= -40.0 && y <= view_h + 40.0 {
+                let title_col = Theme::text_primary();
                 r.draw_text(
                     "设置",
                     RectF::new(cx, y, cw, 34.0),
                     22.0,
                     700,
-                    Theme::TEXT_PRIMARY.with_alpha(Theme::TEXT_PRIMARY.a * title_alpha),
+                    title_col.with_alpha(title_col.a * title_alpha),
                     TextAlign::Center,
                     true,
                     false,
@@ -113,7 +139,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, cy + 92.0, lbl_w, 52.0),
                     14.5,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -168,11 +194,11 @@ impl AppUi {
                     Self::draw_ipad_card_box(r, card, false);
 
                     let st_col = if self.web_am_status.authorized {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else if self.web_am_status.running {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     } else {
-                        Color::rgba(255, 255, 255, 0.56)
+                        muted_56
                     };
                     r.draw_text(
                         &self.web_am_status.status_text,
@@ -230,7 +256,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, cy + 8.0, 120.0, 22.0),
                         14.5,
                         500,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -250,26 +276,47 @@ impl AppUi {
                         let pill_w = (vip_lbl.chars().count() as f32 * 9.6 + 18.0).clamp(62.0, 144.0);
                         let pill = RectF::new(st_x, st_y + 1.0, pill_w, 20.0);
                         if self.netease_account.is_vip {
-                            r.fill_rounded_rect(pill, 10.0, Color::rgba(232, 178, 68, 0.22));
-                            r.stroke_rounded_rect(pill, 10.0, Color::rgba(246, 198, 96, 0.55), 1.0);
+                            r.fill_rounded_rect(
+                                pill,
+                                10.0,
+                                if is_light {
+                                    Color::rgba(217, 146, 0, 0.14)
+                                } else {
+                                    Color::rgba(232, 178, 68, 0.22)
+                                },
+                            );
+                            r.stroke_rounded_rect(
+                                pill,
+                                10.0,
+                                if is_light {
+                                    Color::rgba(184, 118, 0, 0.42)
+                                } else {
+                                    Color::rgba(246, 198, 96, 0.55)
+                                },
+                                1.0,
+                            );
                             r.draw_text(
                                 vip_lbl,
                                 pill,
                                 10.8,
                                 700,
-                                Color::rgb(252, 214, 124),
+                                if is_light {
+                                    Color::rgb(154, 96, 0)
+                                } else {
+                                    Color::rgb(252, 214, 124)
+                                },
                                 TextAlign::Center,
                                 true,
                                 false,
                             );
                         } else {
-                            r.fill_rounded_rect(pill, 10.0, Color::rgba(255, 255, 255, 0.08));
+                            r.fill_rounded_rect(pill, 10.0, Theme::control_fill());
                             r.draw_text(
                                 vip_lbl,
                                 pill,
                                 10.8,
                                 500,
-                                Color::rgba(255, 255, 255, 0.62),
+                                muted_62,
                                 TextAlign::Center,
                                 true,
                                 false,
@@ -283,9 +330,9 @@ impl AppUi {
                         12.2,
                         400,
                         if self.netease_account.logged_in {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
-                            Color::rgba(255, 255, 255, 0.52)
+                            muted_50
                         },
                         TextAlign::Left,
                         true,
@@ -351,7 +398,7 @@ impl AppUi {
                             RectF::new(info_x, q_row_y + 18.0, info_w, 22.0),
                             14.5,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -362,11 +409,11 @@ impl AppUi {
                             12.8,
                             500,
                             if qr.status_code == 802 {
-                                Theme::SIGNAL_GREEN
+                                Theme::signal_green()
                             } else if qr.status_code == 800 {
                                 Theme::ACCENT_RED
                             } else {
-                                Theme::SIGNAL_AMBER
+                                Theme::signal_amber()
                             },
                             TextAlign::Left,
                             true,
@@ -377,7 +424,7 @@ impl AppUi {
                             RectF::new(info_x, q_row_y + 74.0, info_w, 36.0),
                             11.6,
                             400,
-                            Color::rgba(255, 255, 255, 0.50),
+                            muted_50,
                             TextAlign::Left,
                             false,
                             true,
@@ -412,7 +459,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, q_row_y, 120.0, 52.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -471,7 +518,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, cy + 8.0, 120.0, 22.0),
                         14.5,
                         500,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -482,9 +529,9 @@ impl AppUi {
                         12.2,
                         400,
                         if self.qq_account.logged_in {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
-                            Color::rgba(255, 255, 255, 0.52)
+                            muted_50
                         },
                         TextAlign::Left,
                         true,
@@ -543,19 +590,19 @@ impl AppUi {
                             RectF::new(info_x, q_row_y + 18.0, info_w, 22.0),
                             14.5,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
                         );
                         let status_col = match sess.status {
                             qq_api::QQQrStatus::Scanned | qq_api::QQQrStatus::Confirmed => {
-                                Theme::SIGNAL_GREEN
+                                Theme::signal_green()
                             }
                             qq_api::QQQrStatus::Expired | qq_api::QQQrStatus::Error => {
                                 Theme::ACCENT_RED
                             }
-                            qq_api::QQQrStatus::Waiting => Theme::SIGNAL_AMBER,
+                            qq_api::QQQrStatus::Waiting => Theme::signal_amber(),
                         };
                         r.draw_text(
                             &sess.status_text,
@@ -572,7 +619,7 @@ impl AppUi {
                             RectF::new(info_x, q_row_y + 74.0, info_w, 36.0),
                             11.6,
                             400,
-                            Color::rgba(255, 255, 255, 0.50),
+                            muted_50,
                             TextAlign::Left,
                             false,
                             true,
@@ -608,7 +655,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, q_row_y, 120.0, 52.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -660,7 +707,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, cy + 8.0, 160.0, 22.0),
                         14.5,
                         500,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -678,26 +725,39 @@ impl AppUi {
                         let pill_w = (vip_lbl.chars().count() as f32 * 9.6 + 18.0).clamp(62.0, 144.0);
                         let pill = RectF::new(st_x, st_y + 1.0, pill_w, 20.0);
                         if self.bili_account.is_vip {
-                            r.fill_rounded_rect(pill, 10.0, be_accent.with_alpha(0.24));
-                            r.stroke_rounded_rect(pill, 10.0, be_accent.with_alpha(0.60), 1.0);
+                            r.fill_rounded_rect(
+                                pill,
+                                10.0,
+                                be_accent.with_alpha(if is_light { 0.14 } else { 0.24 }),
+                            );
+                            r.stroke_rounded_rect(
+                                pill,
+                                10.0,
+                                be_accent.with_alpha(if is_light { 0.42 } else { 0.60 }),
+                                1.0,
+                            );
                             r.draw_text(
                                 vip_lbl,
                                 pill,
                                 10.8,
                                 700,
-                                Color::rgb(255, 168, 196),
+                                if is_light {
+                                    Color::rgb(208, 42, 102)
+                                } else {
+                                    Color::rgb(255, 168, 196)
+                                },
                                 TextAlign::Center,
                                 true,
                                 false,
                             );
                         } else {
-                            r.fill_rounded_rect(pill, 10.0, Color::rgba(255, 255, 255, 0.08));
+                            r.fill_rounded_rect(pill, 10.0, Theme::control_fill());
                             r.draw_text(
                                 vip_lbl,
                                 pill,
                                 10.8,
                                 500,
-                                Color::rgba(255, 255, 255, 0.62),
+                                muted_62,
                                 TextAlign::Center,
                                 true,
                                 false,
@@ -711,9 +771,9 @@ impl AppUi {
                         12.2,
                         400,
                         if self.bili_account.logged_in {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
-                            Color::rgba(255, 255, 255, 0.52)
+                            muted_50
                         },
                         TextAlign::Left,
                         true,
@@ -769,7 +829,7 @@ impl AppUi {
                             RectF::new(info_x, q_row_y + 18.0, info_w, 22.0),
                             14.5,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -780,11 +840,11 @@ impl AppUi {
                             12.8,
                             500,
                             if qr.status_code == 86090 || qr.status_code == 0 {
-                                Theme::SIGNAL_GREEN
+                                Theme::signal_green()
                             } else if qr.status_code == 86038 {
                                 Theme::ACCENT_RED
                             } else {
-                                Theme::SIGNAL_AMBER
+                                Theme::signal_amber()
                             },
                             TextAlign::Left,
                             true,
@@ -795,7 +855,7 @@ impl AppUi {
                             RectF::new(info_x, q_row_y + 74.0, info_w, 36.0),
                             11.6,
                             400,
-                            Color::rgba(255, 255, 255, 0.50),
+                            muted_50,
                             TextAlign::Left,
                             false,
                             true,
@@ -831,7 +891,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, q_row_y, 120.0, 52.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -861,7 +921,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, cdn_row_y, 120.0, 52.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -952,39 +1012,65 @@ impl AppUi {
                     let badge_w = (badge_lbl.chars().count() as f32 * 9.5 + 20.0).clamp(58.0, 94.0);
                     let badge_r = RectF::new(cx + 18.0, cy + 12.0, badge_w, 20.0);
                     if logged_in && is_premium {
-                        r.fill_rounded_rect(badge_r, 10.0, be_accent.with_alpha(0.24));
-                        r.stroke_rounded_rect(badge_r, 10.0, be_accent.with_alpha(0.62), 1.0);
+                        r.fill_rounded_rect(
+                            badge_r,
+                            10.0,
+                            be_accent.with_alpha(if is_light { 0.14 } else { 0.24 }),
+                        );
+                        r.stroke_rounded_rect(
+                            badge_r,
+                            10.0,
+                            be_accent.with_alpha(if is_light { 0.42 } else { 0.62 }),
+                            1.0,
+                        );
                         r.draw_text(
                             badge_lbl,
                             badge_r,
                             10.8,
                             700,
-                            Color::rgb(134, 239, 172),
+                            if is_light {
+                                Theme::signal_green()
+                            } else {
+                                Color::rgb(134, 239, 172)
+                            },
                             TextAlign::Center,
                             true,
                             false,
                         );
                     } else if logged_in || self.spotify_status.running {
-                        r.fill_rounded_rect(badge_r, 10.0, Theme::SIGNAL_AMBER.with_alpha(0.20));
-                        r.stroke_rounded_rect(badge_r, 10.0, Theme::SIGNAL_AMBER.with_alpha(0.50), 1.0);
+                        r.fill_rounded_rect(
+                            badge_r,
+                            10.0,
+                            Theme::signal_amber().with_alpha(if is_light { 0.14 } else { 0.20 }),
+                        );
+                        r.stroke_rounded_rect(
+                            badge_r,
+                            10.0,
+                            Theme::signal_amber().with_alpha(if is_light { 0.40 } else { 0.50 }),
+                            1.0,
+                        );
                         r.draw_text(
                             badge_lbl,
                             badge_r,
                             10.8,
                             600,
-                            Color::rgb(255, 214, 130),
+                            if is_light {
+                                Theme::signal_amber()
+                            } else {
+                                Color::rgb(255, 214, 130)
+                            },
                             TextAlign::Center,
                             true,
                             false,
                         );
                     } else {
-                        r.fill_rounded_rect(badge_r, 10.0, Color::rgba(255, 255, 255, 0.08));
+                        r.fill_rounded_rect(badge_r, 10.0, Theme::control_fill());
                         r.draw_text(
                             badge_lbl,
                             badge_r,
                             10.8,
                             500,
-                            Color::rgba(255, 255, 255, 0.62),
+                            muted_62,
                             TextAlign::Center,
                             true,
                             false,
@@ -1029,11 +1115,11 @@ impl AppUi {
                         12.6,
                         500,
                         if logged_in {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else if self.spotify_status.running {
-                            Theme::SIGNAL_AMBER
+                            Theme::signal_amber()
                         } else {
-                            Color::rgba(255, 255, 255, 0.62)
+                            muted_62
                         },
                         TextAlign::Left,
                         true,
@@ -1054,9 +1140,9 @@ impl AppUi {
                         "Spotify 音频引擎未启动（点击下方「打开 Spotify 登录窗口」一键启动）".to_string()
                     };
                     let engine_col = if self.spotify_status.last_error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     } else {
-                        Color::rgba(255, 255, 255, 0.56)
+                        muted_56
                     };
                     r.draw_text(
                         &engine_line,
@@ -1107,7 +1193,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, sp_q_y, 120.0, 52.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -1175,9 +1261,9 @@ impl AppUi {
                         13.0,
                         500,
                         if self.smtc.active {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
-                            Color::rgba(255, 255, 255, 0.56)
+                            muted_56
                         },
                         TextAlign::Left,
                         true,
@@ -1215,7 +1301,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, cy + 7.0, cw - 144.0, 20.0),
                     14.2,
                     500,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -1242,9 +1328,9 @@ impl AppUi {
                     11.8,
                     400,
                     if self.official_account.signed_in {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else {
-                        Color::rgba(255, 255, 255, 0.48)
+                        muted_46
                     },
                     TextAlign::Left,
                     true,
@@ -1267,7 +1353,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, cy + 54.0, 108.0, 52.0),
                     14.5,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -1315,7 +1401,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, tok_y, (cw - 320.0).max(160.0), 26.0),
                     13.2,
                     500,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -1340,7 +1426,13 @@ impl AppUi {
                 r.fill_rounded_rect(
                     tbox,
                     9.0,
-                    if tbox_hov {
+                    if is_light {
+                        if tbox_hov || self.token_box_focused {
+                            Color::rgb(255, 255, 255)
+                        } else {
+                            Color::rgb(245, 245, 247)
+                        }
+                    } else if tbox_hov {
                         Color::rgb(22, 22, 26)
                     } else {
                         Color::rgb(16, 16, 18)
@@ -1352,11 +1444,11 @@ impl AppUi {
                     if self.token_box_focused {
                         ios_blue
                     } else if tbox_hov {
-                        Color::rgba(255, 255, 255, 0.24)
+                        Theme::ink(0.24)
                     } else if !self.settings.user_token.is_empty() {
-                        Theme::SIGNAL_GREEN.with_alpha(0.45)
+                        Theme::signal_green().with_alpha(0.45)
                     } else {
-                        Color::rgba(255, 255, 255, 0.10)
+                        Theme::ink(0.11)
                     },
                     if self.token_box_focused || tbox_hov { 1.3 } else { 1.0 },
                 );
@@ -1378,11 +1470,11 @@ impl AppUi {
                     11.8,
                     if self.settings.user_token.is_empty() { 400 } else { 500 },
                     if !self.settings.user_token.is_empty() {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else if self.token_box_focused || tbox_hov {
-                        Theme::TEXT_PRIMARY
+                        Theme::text_primary()
                     } else {
-                        Color::rgba(255, 255, 255, 0.50)
+                        muted_50
                     },
                     TextAlign::Left,
                     true,
@@ -1399,9 +1491,9 @@ impl AppUi {
                         11.6,
                         400,
                         if ar.user_token_ok {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
-                            Color::rgba(255, 255, 255, 0.56)
+                            muted_56
                         },
                         TextAlign::Left,
                         true,
@@ -1462,7 +1554,7 @@ impl AppUi {
             let diag_dot_col = if has_mismatches || drm_unhealthy {
                 Some(Theme::ACCENT_RED)
             } else if drm_redirect || amp_problem {
-                Some(Theme::SIGNAL_AMBER)
+                Some(Theme::signal_amber())
             } else {
                 None
             };
@@ -1518,7 +1610,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, cy, (cw - 280.0).max(150.0), 48.0),
                             14.0,
                             500,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -1550,16 +1642,13 @@ impl AppUi {
                         Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
 
                         let (sum_txt, sum_col) = if !self.drm_diag.checked {
-                            (
-                                "正在检测 Anisette / ADI 设备身份与权限状态...",
-                                Color::rgba(255, 255, 255, 0.56),
-                            )
+                            ("正在检测 Anisette / ADI 设备身份与权限状态...", muted_56)
                         } else if !self.drm_diag.healthy {
                             (self.drm_diag.summary.as_str(), Theme::ACCENT_RED)
                         } else if !self.drm_diag.hklm_redirections.is_empty() {
-                            (self.drm_diag.summary.as_str(), Theme::SIGNAL_AMBER)
+                            (self.drm_diag.summary.as_str(), Theme::signal_amber())
                         } else {
-                            (self.drm_diag.summary.as_str(), Theme::SIGNAL_GREEN)
+                            (self.drm_diag.summary.as_str(), Theme::signal_green())
                         };
                         r.draw_text(
                             sum_txt,
@@ -1581,7 +1670,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, cy + 77.0, cw - 36.0, 18.0),
                             11.4,
                             400,
-                            Color::rgba(255, 255, 255, 0.46),
+                            muted_46,
                             TextAlign::Left,
                             true,
                             false,
@@ -1690,7 +1779,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, cy, title_w, 48.0),
                             14.0,
                             500,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -1705,7 +1794,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
                                     12.2,
                                     500,
-                                    Color::rgba(255, 255, 255, 0.56),
+                                    muted_56,
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1715,7 +1804,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 18.0),
                                     11.4,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.46),
+                                    muted_46,
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1727,7 +1816,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
                                     12.4,
                                     600,
-                                    Theme::SIGNAL_AMBER,
+                                    Theme::signal_amber(),
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1737,7 +1826,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 36.0),
                                     11.5,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.62),
+                                    muted_62,
                                     TextAlign::Left,
                                     false,
                                     true,
@@ -1753,7 +1842,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
                                     12.4,
                                     600,
-                                    Theme::SIGNAL_AMBER,
+                                    Theme::signal_amber(),
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1763,7 +1852,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 36.0),
                                     11.5,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.68),
+                                    muted_62,
                                     TextAlign::Left,
                                     false,
                                     true,
@@ -1778,7 +1867,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 118.0, cw - 36.0, 18.0),
                                     11.2,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.48),
+                                    muted_46,
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1796,7 +1885,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 56.0, cw - 36.0, 20.0),
                                     12.3,
                                     500,
-                                    Theme::SIGNAL_GREEN,
+                                    Theme::signal_green(),
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1811,7 +1900,7 @@ impl AppUi {
                                     RectF::new(cx + 18.0, cy + 78.0, cw - 36.0, 18.0),
                                     11.4,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.50),
+                                    muted_50,
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -1822,7 +1911,7 @@ impl AppUi {
                                         RectF::new(cx + 18.0, cy + 99.0, cw - 36.0, 18.0),
                                         11.2,
                                         500,
-                                        Theme::SIGNAL_AMBER,
+                                        Theme::signal_amber(),
                                         TextAlign::Left,
                                         true,
                                         false,
@@ -1838,7 +1927,7 @@ impl AppUi {
                                             RectF::new(cx + 18.0, cy + 99.0, cw - 36.0, 18.0),
                                             11.2,
                                             400,
-                                            Color::rgba(255, 255, 255, 0.46),
+                                            muted_46,
                                             TextAlign::Left,
                                             true,
                                             false,
@@ -1894,7 +1983,11 @@ impl AppUi {
                                 ),
                                 12.8,
                                 600,
-                                Color::rgb(255, 105, 97),
+                                if is_light {
+                                    Color::rgb(200, 20, 44)
+                                } else {
+                                    Color::rgb(255, 105, 97)
+                                },
                                 TextAlign::Left,
                                 true,
                                 false,
@@ -1929,7 +2022,7 @@ impl AppUi {
                                 RectF::new(ix, iy, iw, 18.0),
                                 11.6,
                                 500,
-                                Theme::TEXT_PRIMARY,
+                                Theme::text_primary(),
                                 TextAlign::Left,
                                 true,
                                 false,
@@ -1948,7 +2041,7 @@ impl AppUi {
                                 RectF::new(ix, iy, iw, 18.0),
                                 11.4,
                                 400,
-                                Color::rgba(255, 255, 255, 0.76),
+                                Theme::ink(0.78),
                                 TextAlign::Left,
                                 true,
                                 false,
@@ -1967,7 +2060,7 @@ impl AppUi {
                                 RectF::new(ix, iy, iw, 18.0),
                                 11.4,
                                 400,
-                                Color::rgba(255, 255, 255, 0.76),
+                                Theme::ink(0.78),
                                 TextAlign::Left,
                                 true,
                                 false,
@@ -1980,7 +2073,11 @@ impl AppUi {
                                     RectF::new(ix, iy, iw, 30.0),
                                     11.8,
                                     500,
-                                    Color::rgb(255, 168, 162),
+                                    if is_light {
+                                        Color::rgb(184, 24, 46)
+                                    } else {
+                                        Color::rgb(255, 168, 162)
+                                    },
                                     TextAlign::Left,
                                     false,
                                     true,
@@ -1994,7 +2091,7 @@ impl AppUi {
                                     RectF::new(ix, iy, iw, 46.0),
                                     11.1,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.58),
+                                    muted_56,
                                     TextAlign::Left,
                                     false,
                                     true,
@@ -2012,7 +2109,7 @@ impl AppUi {
                                     RectF::new(ix, iy, iw, 18.0),
                                     10.8,
                                     400,
-                                    Color::rgba(255, 255, 255, 0.46),
+                                    muted_46,
                                     TextAlign::Left,
                                     true,
                                     false,
@@ -2050,7 +2147,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, ry, 132.0, 52.0),
                     14.5,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -2119,7 +2216,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, ry + 7.0, 120.0, 20.0),
                     14.2,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -2134,7 +2231,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, ry + 28.0, 112.0, 18.0),
                     11.6,
                     400,
-                    Color::rgba(255, 255, 255, 0.46),
+                    muted_46,
                     TextAlign::Left,
                     true,
                     false,
@@ -2248,7 +2345,7 @@ impl AppUi {
             } else {
                 0.0
             };
-            let card_h = 48.0 + custom_bg_h + 52.0 + 48.0 + adv_expanded_h;
+            let card_h = 52.0 + 48.0 + custom_bg_h + 52.0 + 48.0 + adv_expanded_h;
             let foot_h = 34.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -2256,6 +2353,44 @@ impl AppUi {
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
                 let mut py = cy;
+
+                // Row 0: Appearance Mode (`外观模式`: 深色 / 浅色 / 跟随系统)
+                r.draw_text(
+                    "外观模式",
+                    RectF::new(cx + 18.0, py, 148.0, 52.0),
+                    14.2,
+                    400,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let theme_seg_w = (cw - 184.0).clamp(220.0, 326.0);
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + cw - 18.0 - theme_seg_w, py + 10.0, theme_seg_w, 32.0),
+                    [
+                        (
+                            "深色",
+                            self.settings.theme_mode == AppThemeMode::Dark,
+                            UiAction::SetThemeMode(AppThemeMode::Dark),
+                        ),
+                        (
+                            "浅色",
+                            self.settings.theme_mode == AppThemeMode::Light,
+                            UiAction::SetThemeMode(AppThemeMode::Light),
+                        ),
+                        (
+                            "跟随系统",
+                            self.settings.theme_mode == AppThemeMode::System,
+                            UiAction::SetThemeMode(AppThemeMode::System),
+                        ),
+                    ],
+                    12.0,
+                    false,
+                );
+                py += 52.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
 
                 // Row 1: Liquid Glass master toggle (always visible)
                 self.draw_ipad_toggle_row(
@@ -2276,7 +2411,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, py, 148.0, 52.0),
                     14.2,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -2287,7 +2422,7 @@ impl AppUi {
                     RectF::new(cx + cw - 18.0 - bg_seg_w, py + 10.0, bg_seg_w, 32.0),
                     [
                         (
-                            "默认深黑",
+                            if is_light { "默认浅色" } else { "默认深黑" },
                             self.settings.custom_bg_mode == CustomBgMode::Default,
                             UiAction::SetCustomBgMode(CustomBgMode::Default),
                         ),
@@ -2321,20 +2456,20 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 9.0, 210.0, 22.0),
                             13.6,
                             500,
-                            Color::rgba(255, 255, 255, 0.86),
+                            Theme::ink(0.86),
                             TextAlign::Left,
                             true,
                             false,
                         );
                         let pill_w = 104.0f32;
                         let pill_r = RectF::new(cx + cw - 18.0 - pill_w, py + 8.0, pill_w, 24.0);
-                        r.fill_rounded_rect(pill_r, 12.0, Color::rgba(255, 255, 255, 0.08));
-                        r.stroke_rounded_rect(pill_r, 12.0, Color::rgba(255, 255, 255, 0.14), 1.0);
+                        r.fill_rounded_rect(pill_r, 12.0, Theme::control_fill());
+                        r.stroke_rounded_rect(pill_r, 12.0, Theme::control_border(), 1.0);
                         r.fill_circle(pill_r.x + 13.0, pill_r.center_y(), 7.0, preview_col);
                         r.stroke_rounded_rect(
                             RectF::new(pill_r.x + 6.0, pill_r.center_y() - 7.0, 14.0, 14.0),
                             7.0,
-                            Color::rgba(255, 255, 255, 0.40),
+                            Theme::ink(0.36),
                             1.0,
                         );
                         r.draw_mono_text(
@@ -2342,7 +2477,7 @@ impl AppUi {
                             RectF::new(pill_r.x + 24.0, pill_r.y, pill_r.w - 30.0, pill_r.h),
                             11.5,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Center,
                             true,
                         );
@@ -2362,13 +2497,13 @@ impl AppUi {
                                     sr.center_x(),
                                     sr.center_y(),
                                     sw_sz * 0.5 + 2.5,
-                                    Color::rgba(255, 255, 255, 0.92),
+                                    Theme::ink(0.88),
                                 );
                                 r.fill_circle(
                                     sr.center_x(),
                                     sr.center_y(),
                                     sw_sz * 0.5 + 0.5,
-                                    Color::rgb(26, 26, 30),
+                                    Theme::card_surface(),
                                 );
                             }
                             r.fill_circle(
@@ -2381,9 +2516,9 @@ impl AppUi {
                                 sr,
                                 sw_sz * 0.5,
                                 if hov && !selected {
-                                    Color::rgba(255, 255, 255, 0.65)
+                                    Theme::ink(0.65)
                                 } else {
-                                    Color::rgba(255, 255, 255, 0.22)
+                                    Theme::ink(0.22)
                                 },
                                 1.0,
                             );
@@ -2449,7 +2584,7 @@ impl AppUi {
                                 RectF::new(cx + cw - 58.0, ry, 40.0, 40.0),
                                 12.2,
                                 500,
-                                Color::rgba(255, 255, 255, 0.72),
+                                Theme::ink(0.72),
                                 TextAlign::Right,
                                 true,
                             );
@@ -2465,7 +2600,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 8.0, 220.0, 22.0),
                             13.8,
                             400,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2475,7 +2610,7 @@ impl AppUi {
                             RectF::new(cx + cw - 92.0, py + 8.0, 74.0, 22.0),
                             12.6,
                             500,
-                            Color::rgba(255, 255, 255, 0.62),
+                            muted_62,
                             TextAlign::Right,
                             true,
                         );
@@ -2506,11 +2641,11 @@ impl AppUi {
                         };
                         let (kind_lbl, kind_col) = match kind {
                             CustomBgMediaKind::StaticImage => ("位图", ios_blue),
-                            CustomBgMediaKind::AnimatedImage => ("动图", Color::rgb(48, 209, 88)),
-                            CustomBgMediaKind::StaticSvg => ("矢量 SVG", Color::rgb(175, 82, 222)),
-                            CustomBgMediaKind::AnimatedSvg => ("动态 SVG", Color::rgb(255, 159, 10)),
+                            CustomBgMediaKind::AnimatedImage => ("动图", Theme::signal_green()),
+                            CustomBgMediaKind::StaticSvg => ("矢量 SVG", Theme::signal_purple()),
+                            CustomBgMediaKind::AnimatedSvg => ("动态 SVG", Theme::signal_amber()),
                             CustomBgMediaKind::Video => ("视频", Theme::ACCENT_RED),
-                            CustomBgMediaKind::None => ("", Theme::TEXT_MUTED),
+                            CustomBgMediaKind::None => ("", Theme::text_muted()),
                         };
 
                         r.draw_text(
@@ -2518,7 +2653,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 11.0, 110.0, 24.0),
                             14.0,
                             500,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2526,14 +2661,23 @@ impl AppUi {
                         if !kind_lbl.is_empty() {
                             let bw = 72.0f32;
                             let br = RectF::new(cx + 110.0, py + 13.0, bw, 20.0);
-                            r.fill_rounded_rect(br, 10.0, kind_col.with_alpha(0.22));
-                            r.stroke_rounded_rect(br, 10.0, kind_col.with_alpha(0.55), 1.0);
+                            r.fill_rounded_rect(
+                                br,
+                                10.0,
+                                kind_col.with_alpha(if is_light { 0.14 } else { 0.22 }),
+                            );
+                            r.stroke_rounded_rect(
+                                br,
+                                10.0,
+                                kind_col.with_alpha(if is_light { 0.40 } else { 0.55 }),
+                                1.0,
+                            );
                             r.draw_text(
                                 kind_lbl,
                                 br.inset(4.0, 0.0),
                                 10.8,
                                 600,
-                                kind_col.lerp(Theme::TEXT_PRIMARY, 0.35),
+                                kind_col.lerp(Theme::text_primary(), 0.35),
                                 TextAlign::Center,
                                 true,
                                 false,
@@ -2589,9 +2733,9 @@ impl AppUi {
                             11.8,
                             400,
                             if has_file {
-                                Color::rgba(255, 255, 255, 0.72)
+                                Theme::ink(0.74)
                             } else {
-                                Color::rgba(255, 255, 255, 0.50)
+                                muted_50
                             },
                             TextAlign::Left,
                             true,
@@ -2607,7 +2751,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 8.0, 220.0, 22.0),
                             13.8,
                             400,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2617,7 +2761,7 @@ impl AppUi {
                             RectF::new(cx + cw - 92.0, py + 8.0, 74.0, 22.0),
                             12.6,
                             500,
-                            Color::rgba(255, 255, 255, 0.62),
+                            muted_62,
                             TextAlign::Right,
                             true,
                         );
@@ -2641,7 +2785,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 8.0, 220.0, 22.0),
                             13.8,
                             400,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2651,7 +2795,7 @@ impl AppUi {
                             RectF::new(cx + cw - 92.0, py + 8.0, 74.0, 22.0),
                             12.6,
                             500,
-                            Color::rgba(255, 255, 255, 0.62),
+                            muted_62,
                             TextAlign::Right,
                             true,
                         );
@@ -2676,7 +2820,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, py, 148.0, 52.0),
                     14.2,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -2753,7 +2897,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py, 156.0, 52.0),
                             14.2,
                             400,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2792,7 +2936,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
                             14.0,
                             400,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2802,7 +2946,7 @@ impl AppUi {
                             RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
                             12.8,
                             500,
-                            Color::rgba(255, 255, 255, 0.56),
+                            muted_56,
                             TextAlign::Right,
                             true,
                         );
@@ -2827,7 +2971,7 @@ impl AppUi {
                             RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
                             14.0,
                             400,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2837,7 +2981,7 @@ impl AppUi {
                             RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
                             12.8,
                             500,
-                            Color::rgba(255, 255, 255, 0.56),
+                            muted_56,
                             TextAlign::Right,
                             true,
                         );
@@ -2886,7 +3030,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, py + 11.0, 220.0, 22.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -2896,7 +3040,7 @@ impl AppUi {
                         RectF::new(cx + cw - 92.0, py + 11.0, 74.0, 22.0),
                         12.8,
                         500,
-                        Color::rgba(255, 255, 255, 0.52),
+                        muted_50,
                         TextAlign::Right,
                         true,
                     );
@@ -3005,7 +3149,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, py + 10.0, cw - 36.0, 22.0),
                     14.2,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -3024,7 +3168,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, py + 76.0, cw - 36.0, 20.0),
                     11.8,
                     400,
-                    Theme::TEXT_SECONDARY,
+                    Theme::text_secondary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -3085,19 +3229,19 @@ impl AppUi {
                         RectF::new(cx + 18.0, py + 9.0, 180.0, 20.0),
                         13.5,
                         500,
-                        Color::rgba(255, 255, 255, 0.86),
+                        Theme::ink(0.86),
                         TextAlign::Left,
                         true,
                         false,
                     );
                     let (status_lbl, status_col) = match pp.mode {
                         PerfPolicyMode::MaxVisuals => ("常开不降级", ios_blue),
-                        PerfPolicyMode::PowerSaver => ("省电轻量生效", Color::rgb(48, 209, 88)),
+                        PerfPolicyMode::PowerSaver => ("省电轻量生效", Theme::signal_green()),
                         PerfPolicyMode::AutoBalanced => match (pd.rule_a_active, pd.rule_b_active) {
-                            (true, true) => ("高负载 + 内存释放", Color::rgb(255, 159, 10)),
-                            (true, false) => ("高负载降级中", Color::rgb(255, 159, 10)),
-                            (false, true) => ("内存释放中", Color::rgb(255, 159, 10)),
-                            (false, false) => ("运行正常", Color::rgba(48, 209, 88, 0.88)),
+                            (true, true) => ("高负载 + 内存释放", Theme::signal_amber()),
+                            (true, false) => ("高负载降级中", Theme::signal_amber()),
+                            (false, true) => ("内存释放中", Theme::signal_amber()),
+                            (false, false) => ("运行正常", Theme::signal_green()),
                         },
                     };
                     r.draw_text(
@@ -3154,7 +3298,7 @@ impl AppUi {
                         RectF::new(cx + 28.0, py, 160.0, 44.0),
                         13.2,
                         400,
-                        Color::rgba(255, 255, 255, 0.78),
+                        Theme::ink(0.80),
                         TextAlign::Left,
                         true,
                         false,
@@ -3182,7 +3326,7 @@ impl AppUi {
                         RectF::new(cx + 28.0, py, 160.0, 44.0),
                         13.2,
                         400,
-                        Color::rgba(255, 255, 255, 0.78),
+                        Theme::ink(0.80),
                         TextAlign::Left,
                         true,
                         false,
@@ -3240,7 +3384,7 @@ impl AppUi {
                         RectF::new(cx + 28.0, py, metrics_lbl_w, 44.0),
                         13.2,
                         400,
-                        Color::rgba(255, 255, 255, 0.78),
+                        Theme::ink(0.80),
                         TextAlign::Left,
                         true,
                         false,
@@ -3317,7 +3461,7 @@ impl AppUi {
                         mem_row.label_r,
                         13.2,
                         400,
-                        Color::rgba(255, 255, 255, 0.78),
+                        Theme::ink(0.80),
                         TextAlign::Left,
                         true,
                         false,
@@ -3358,7 +3502,7 @@ impl AppUi {
                         mem_row.val_r,
                         12.0,
                         500,
-                        Color::rgba(255, 255, 255, 0.72),
+                        Theme::ink(0.72),
                         TextAlign::Right,
                         true,
                     );
@@ -3372,7 +3516,7 @@ impl AppUi {
                         cpu_row.label_r,
                         13.2,
                         400,
-                        Color::rgba(255, 255, 255, 0.78),
+                        Theme::ink(0.80),
                         TextAlign::Left,
                         true,
                         false,
@@ -3412,7 +3556,7 @@ impl AppUi {
                         cpu_row.val_r,
                         12.0,
                         500,
-                        Color::rgba(255, 255, 255, 0.72),
+                        Theme::ink(0.72),
                         TextAlign::Right,
                         true,
                     );
@@ -3459,7 +3603,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, py, 130.0, 44.0),
                         12.5,
                         500,
-                        Color::rgba(255, 255, 255, 0.56),
+                        muted_56,
                         TextAlign::Left,
                         true,
                         false,
@@ -3472,7 +3616,7 @@ impl AppUi {
                         RectF::new(cx + 150.0, py, cw - 168.0, 44.0),
                         12.0,
                         500,
-                        Color::rgba(255, 255, 255, 0.72),
+                        Theme::ink(0.74),
                         TextAlign::Right,
                         true,
                     );
@@ -3591,9 +3735,9 @@ impl AppUi {
                 ] {
                     Self::draw_ipad_divider(r, cx, cw, ry);
                     let lbl_col = if dimmed {
-                        Color::rgba(255, 255, 255, 0.48)
+                        muted_46
                     } else {
-                        Color::rgba(255, 255, 255, 0.86)
+                        Theme::ink(0.86)
                     };
                     let active_accent = if dimmed {
                         Color::rgb(46, 84, 134)
@@ -3652,7 +3796,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, ry, 140.0, 56.0),
                     14.2,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -3707,7 +3851,7 @@ impl AppUi {
                     RectF::new(scale_inc_r.right() + 8.0, ry + 15.0, scale_val_w, 26.0),
                     12.4,
                     500,
-                    Color::rgba(255, 255, 255, 0.72),
+                    Theme::ink(0.72),
                     TextAlign::Right,
                     true,
                 );
@@ -3770,7 +3914,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry + 9.0, 180.0, 22.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -3780,7 +3924,7 @@ impl AppUi {
                         RectF::new(cx + cw - 78.0, ry + 10.0, 60.0, 20.0),
                         11.8,
                         500,
-                        Color::rgba(255, 255, 255, 0.50),
+                        muted_50,
                         TextAlign::Right,
                         true,
                     );
@@ -3824,7 +3968,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry + 7.0, (cw - btns_total_w - 48.0).max(120.0), 22.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -3842,7 +3986,7 @@ impl AppUi {
                         if has_custom_font {
                             Theme::ACCENT_RED.with_alpha(0.92)
                         } else {
-                            Theme::TEXT_SECONDARY
+                            Theme::text_secondary()
                         },
                         TextAlign::Left,
                         true,
@@ -3876,7 +4020,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry, 180.0, 52.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -3975,7 +4119,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry + 11.0, 220.0, 22.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -3985,7 +4129,7 @@ impl AppUi {
                         RectF::new(cx + 220.0, ry + 12.0, cw - 238.0, 20.0),
                         11.8,
                         400,
-                        Color::rgba(255, 255, 255, 0.48),
+                        muted_46,
                         TextAlign::Right,
                         true,
                         false,
@@ -4041,7 +4185,7 @@ impl AppUi {
                             fps_row.val_r,
                             12.4,
                             500,
-                            Color::rgba(255, 255, 255, 0.65),
+                            muted_62,
                             TextAlign::Right,
                             true,
                         );
@@ -4117,7 +4261,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry, 180.0, 52.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -4154,7 +4298,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry, 210.0, 52.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -4204,7 +4348,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, ry, 210.0, 52.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -4272,7 +4416,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, vy + 11.0, 220.0, 22.0),
                     14.5,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -4282,7 +4426,7 @@ impl AppUi {
                     RectF::new(cx + 220.0, vy + 12.0, cw - 238.0, 20.0),
                     11.8,
                     400,
-                    Color::rgba(255, 255, 255, 0.48),
+                    muted_46,
                     TextAlign::Right,
                     true,
                     false,
@@ -4336,7 +4480,7 @@ impl AppUi {
                         fps_row.val_r,
                         12.4,
                         500,
-                        Color::rgba(255, 255, 255, 0.65),
+                        muted_62,
                         TextAlign::Right,
                         true,
                     );
@@ -4371,7 +4515,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, vy + 10.0, cw - 36.0, 20.0),
                     14.5,
                     400,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -4381,7 +4525,7 @@ impl AppUi {
                     RectF::new(cx + 18.0, vy + 31.0, cw - 36.0, 18.0),
                     11.8,
                     400,
-                    Color::rgba(255, 255, 255, 0.48),
+                    muted_46,
                     TextAlign::Left,
                     true,
                     false,
@@ -4463,7 +4607,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, sy + 8.0, at_text_w, 21.0),
                         14.5,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -4473,7 +4617,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, sy + 29.0, at_text_w, 18.0),
                         11.8,
                         400,
-                        Color::rgba(255, 255, 255, 0.48),
+                        muted_46,
                         TextAlign::Left,
                         true,
                         false,
@@ -4528,7 +4672,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, sy, 128.0, 52.0),
                         14.2,
                         400,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -4573,7 +4717,7 @@ impl AppUi {
                         RectF::new(cx + 18.0, sy + 12.0, half_w, 20.0),
                         12.4,
                         500,
-                        Color::rgba(255, 255, 255, 0.56),
+                        muted_56,
                         TextAlign::Left,
                         true,
                         false,
@@ -4596,7 +4740,7 @@ impl AppUi {
                         RectF::new(rx0, sy + 12.0, half_w, 20.0),
                         12.4,
                         500,
-                        Color::rgba(255, 255, 255, 0.56),
+                        muted_56,
                         TextAlign::Left,
                         true,
                         false,
@@ -4703,7 +4847,7 @@ impl AppUi {
                         RectF::new(cx, ay, cw, 48.0),
                         "立即自动更新",
                         &rel_tag,
-                        Color::rgb(52, 199, 89),
+                        Theme::signal_green(),
                         true,
                         Some(UiAction::OpenUpdateAvailableModal),
                     );
@@ -4715,7 +4859,7 @@ impl AppUi {
                         RectF::new(cx, ay, cw, 48.0),
                         "前往下载新版本",
                         "",
-                        Color::rgb(52, 199, 89),
+                        Theme::signal_green(),
                         true,
                         Some(UiAction::OpenUrl(dl_url)),
                     );
@@ -4734,7 +4878,7 @@ impl AppUi {
                         "打开日志目录"
                     },
                     if has_crash {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     } else {
                         ios_blue
                     },
@@ -4810,6 +4954,12 @@ impl AppUi {
         let sec_h = card_h + 16.0;
 
         if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            let is_light = Theme::is_light();
+            let sub_col = if is_light {
+                Theme::text_secondary()
+            } else {
+                Color::rgba(255, 255, 255, 0.62)
+            };
             let card = RectF::new(cx, y, cw, card_h);
             Self::draw_ipad_card_box(r, card, !self.am_native_guide_expanded);
 
@@ -4826,13 +4976,13 @@ impl AppUi {
                         hdr_rect.h - 6.0,
                     ),
                     10.0,
-                    Color::rgba(255, 255, 255, 0.045),
+                    Theme::row_hover(),
                 );
             }
             let dot_col = if done_count == 3 {
-                Theme::SIGNAL_GREEN
+                Theme::signal_green()
             } else {
-                Theme::SIGNAL_AMBER
+                Theme::signal_amber()
             };
             r.fill_circle(cx + 22.0, y + HEADER_H * 0.5, 4.0, dot_col);
             let title_w = 216.0f32.min(cw * 0.42);
@@ -4841,7 +4991,7 @@ impl AppUi {
                 RectF::new(cx + 34.0, y, title_w, HEADER_H),
                 14.5,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -4860,9 +5010,9 @@ impl AppUi {
                 12.6,
                 400,
                 if done_count == 3 {
-                    Theme::SIGNAL_GREEN
+                    Theme::signal_green()
                 } else {
-                    Color::rgba(255, 255, 255, 0.56)
+                    sub_col
                 },
                 TextAlign::Right,
                 true,
@@ -4876,9 +5026,9 @@ impl AppUi {
                 },
                 RectF::new(cx + cw - 28.0, y + HEADER_H * 0.5 - 6.5, 13.0, 13.0),
                 if hdr_hov {
-                    Color::rgba(255, 255, 255, 0.65)
+                    Theme::ink(0.65)
                 } else {
-                    Color::rgba(255, 255, 255, 0.34)
+                    Theme::ink(0.34)
                 },
             );
             self.hit_regions.push(HitRegion {
@@ -4896,9 +5046,9 @@ impl AppUi {
                     sy + 18.0,
                     3.8,
                     if step1_done {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     },
                 );
                 let store_btn_w = 84.0f32;
@@ -4921,7 +5071,7 @@ impl AppUi {
                     ),
                     13.4,
                     600,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -4931,7 +5081,7 @@ impl AppUi {
                     RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
                     11.5,
                     400,
-                    Color::rgba(255, 255, 255, 0.62),
+                    sub_col,
                     TextAlign::Left,
                     false,
                     true,
@@ -4945,9 +5095,9 @@ impl AppUi {
                     sy + 18.0,
                     3.8,
                     if step2_done {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     },
                 );
                 let sync_btn_w = 94.0f32;
@@ -4970,7 +5120,7 @@ impl AppUi {
                     ),
                     13.4,
                     600,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -4980,7 +5130,7 @@ impl AppUi {
                     RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
                     11.5,
                     400,
-                    Color::rgba(255, 255, 255, 0.62),
+                    sub_col,
                     TextAlign::Left,
                     false,
                     true,
@@ -4994,9 +5144,9 @@ impl AppUi {
                     sy + 18.0,
                     3.8,
                     if step3_done {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     },
                 );
                 let paste_btn_w = 78.0f32;
@@ -5029,7 +5179,7 @@ impl AppUi {
                     ),
                     13.4,
                     600,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -5039,7 +5189,7 @@ impl AppUi {
                     RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
                     11.5,
                     400,
-                    Color::rgba(255, 255, 255, 0.62),
+                    sub_col,
                     TextAlign::Left,
                     false,
                     true,
@@ -5053,9 +5203,9 @@ impl AppUi {
                     sy + 18.0,
                     3.8,
                     if step4_healthy {
-                        Theme::SIGNAL_GREEN
+                        Theme::signal_green()
                     } else {
-                        Theme::SIGNAL_AMBER
+                        Theme::signal_amber()
                     },
                 );
                 let chk_btn_w = 84.0f32;
@@ -5078,7 +5228,7 @@ impl AppUi {
                     ),
                     13.4,
                     600,
-                    Theme::TEXT_PRIMARY,
+                    Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
@@ -5088,7 +5238,7 @@ impl AppUi {
                     RectF::new(cx + 34.0, sy + 32.0, (cw - 52.0).max(160.0), 34.0),
                     11.5,
                     400,
-                    Color::rgba(255, 255, 255, 0.62),
+                    sub_col,
                     TextAlign::Left,
                     false,
                     true,
@@ -5165,6 +5315,7 @@ impl AppUi {
         view_h: f32,
     ) {
         let guard_y = self.settings_top_guard_y();
+        let is_light = Theme::is_light();
         for (i, &sec) in settings_nav::SettingsSectionId::ALL.iter().enumerate() {
             let card = rects[i];
             if card.bottom() < -40.0 || card.y > view_h + 40.0 {
@@ -5172,14 +5323,22 @@ impl AppUi {
             }
             let hov = self.mouse_pos.1 >= guard_y && card.contains(self.mouse_pos.0, self.mouse_pos.1);
             let pressed = hov && self.mouse_down;
-            let fill = if pressed {
+            let fill = if is_light {
+                if pressed {
+                    Color::rgba(232, 232, 238, 0.98)
+                } else if hov {
+                    Color::rgba(246, 246, 250, 0.98)
+                } else {
+                    Theme::card_surface()
+                }
+            } else if pressed {
                 Color::rgba(44, 44, 52, 0.96)
             } else if hov {
                 Color::rgba(36, 36, 42, 0.94)
             } else {
                 Color::rgba(26, 26, 30, 0.90)
             };
-            let rim = Color::rgba(255, 255, 255, if hov { 0.15 } else { 0.09 });
+            let rim = Theme::ink(if hov { 0.14 } else { 0.085 });
             r.fill_rounded_rect(card, settings_nav::HERO_CARD_RADIUS, fill);
             r.stroke_rounded_rect(card, settings_nav::HERO_CARD_RADIUS, rim, 1.0);
 
@@ -5193,7 +5352,13 @@ impl AppUi {
             r.fill_rounded_rect(
                 chip,
                 8.0,
-                Color::rgba(255, 255, 255, if hov { 0.10 } else { 0.07 }),
+                Theme::ink(if hov {
+                    if is_light { 0.08 } else { 0.10 }
+                } else if is_light {
+                    0.055
+                } else {
+                    0.07
+                }),
             );
             let icon_sz = 14.0f32;
             r.draw_icon(
@@ -5204,7 +5369,11 @@ impl AppUi {
                     icon_sz,
                     icon_sz,
                 ),
-                Color::rgba(255, 255, 255, if hov { 1.0 } else { 0.84 }),
+                if is_light {
+                    Theme::ink(if hov { 0.92 } else { 0.78 })
+                } else {
+                    Color::rgba(255, 255, 255, if hov { 1.0 } else { 0.84 })
+                },
             );
 
             let tx = chip.right() + 10.0;
@@ -5214,7 +5383,7 @@ impl AppUi {
                 RectF::new(tx, card.center_y() - 18.0, tw, 19.0),
                 13.5,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -5225,7 +5394,11 @@ impl AppUi {
                 RectF::new(tx, card.center_y() + 1.0, tw, 16.0),
                 11.2,
                 400,
-                Color::rgba(255, 255, 255, 0.62),
+                if is_light {
+                    Theme::text_secondary()
+                } else {
+                    Color::rgba(255, 255, 255, 0.62)
+                },
                 TextAlign::Left,
                 true,
                 false,
@@ -5282,12 +5455,17 @@ impl AppUi {
         dock_alpha: f32,
         interactive: bool,
     ) {
+        let is_light = Theme::is_light();
         r.draw_liquid_glass_ex(
             bar_rect,
             settings_nav::DOCK_BAR_RADIUS,
             16.0,
-            Color::rgba(20, 20, 25, 0.50),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.72)
+            } else {
+                Color::rgba(20, 20, 25, 0.50)
+            },
+            Theme::glass_rim_light(),
             dock_alpha,
             0.85,
             0.0,
@@ -5300,12 +5478,7 @@ impl AppUi {
             r.fill_rounded_rect(
                 overview_btn,
                 settings_nav::DOCK_PILL_RADIUS,
-                Color::rgba(
-                    255,
-                    255,
-                    255,
-                    (if ov_pressed { 0.16 } else { 0.11 }) * dock_alpha,
-                ),
+                Theme::ink((if ov_pressed { 0.14 } else { 0.09 }) * dock_alpha),
             );
         }
         let grid_sz = 13.5f32;
@@ -5317,7 +5490,7 @@ impl AppUi {
                 grid_sz,
                 grid_sz,
             ),
-            Color::rgba(255, 255, 255, (if ov_hov { 1.0 } else { 0.78 }) * dock_alpha),
+            Theme::ink((if ov_hov { 0.96 } else { 0.76 }) * dock_alpha),
         );
         if interactive {
             self.hit_regions.push(HitRegion {
@@ -5332,7 +5505,7 @@ impl AppUi {
             bar_rect.y + 9.0,
             div_x,
             bar_rect.bottom() - 9.0,
-            Color::rgba(255, 255, 255, 0.14 * dock_alpha),
+            Theme::ink(0.14 * dock_alpha),
             1.0,
         );
     }
@@ -5345,6 +5518,7 @@ impl AppUi {
         dock_alpha: f32,
         interactive: bool,
     ) {
+        let is_light = Theme::is_light();
         for (i, &sec) in settings_nav::SettingsSectionId::ALL.iter().enumerate() {
             let pr = pill_rects[i];
             let active = self.settings_nav.active_section == sec;
@@ -5353,25 +5527,25 @@ impl AppUi {
                 r.fill_rounded_rect(
                     pr,
                     settings_nav::DOCK_PILL_RADIUS,
-                    Color::rgba(255, 255, 255, 0.14 * dock_alpha),
+                    Theme::ink((if is_light { 0.09 } else { 0.14 }) * dock_alpha),
                 );
                 r.stroke_rounded_rect(
                     pr,
                     settings_nav::DOCK_PILL_RADIUS,
-                    Color::rgba(255, 255, 255, 0.12 * dock_alpha),
+                    Theme::ink((if is_light { 0.10 } else { 0.12 }) * dock_alpha),
                     1.0,
                 );
             } else if hov {
                 r.fill_rounded_rect(
                     pr,
                     settings_nav::DOCK_PILL_RADIUS,
-                    Color::rgba(255, 255, 255, 0.07 * dock_alpha),
+                    Theme::ink(0.065 * dock_alpha),
                 );
             }
             let fg = if active || hov {
-                Color::rgba(255, 255, 255, dock_alpha)
+                Theme::text_primary().with_alpha(dock_alpha)
             } else {
-                Color::rgba(255, 255, 255, 0.72 * dock_alpha)
+                Theme::ink(0.70 * dock_alpha)
             };
             let weight = if active { 600 } else { 500 };
             let font_sz = if compact_pills { 11.4 } else { 12.0 };
@@ -5437,6 +5611,7 @@ impl AppUi {
         };
         let samples = self.settings_nav.sample_flight_rects(&target_rects, target_rad);
         let to_docked = to_mode == settings_nav::SettingsDockMode::Docked;
+        let is_light = Theme::is_light();
         for (i, &sec) in settings_nav::SettingsSectionId::ALL.iter().enumerate() {
             let sample = samples[i];
             let rect = sample.rect;
@@ -5447,30 +5622,44 @@ impl AppUi {
                 1.0 - sample.progress
             };
             let active = self.settings_nav.active_section == sec;
-            let card_fill = Color::rgba(26, 26, 30, 0.94);
+            let card_fill = if is_light {
+                Color::rgba(255, 255, 255, 0.96)
+            } else {
+                Color::rgba(26, 26, 30, 0.94)
+            };
+            let mid_fill = if is_light {
+                Color::rgba(242, 242, 248, 0.94)
+            } else {
+                Color::rgba(42, 42, 48, 0.90)
+            };
+            let settled_pill = Theme::ink(if is_light { 0.09 } else { 0.14 });
             let dissolve_u = ((pill_t - 0.58) / 0.38).clamp(0.0, 1.0);
             let dissolve_s = dissolve_u * dissolve_u * (3.0 - 2.0 * dissolve_u);
             let card_body_a = 1.0 - dissolve_s;
             let fill = if active {
                 if pill_t < 0.62 {
-                    card_fill.lerp(Color::rgba(42, 42, 48, 0.90), pill_t / 0.62)
+                    card_fill.lerp(mid_fill, pill_t / 0.62)
                 } else {
                     let u = ((pill_t - 0.62) / 0.38).clamp(0.0, 1.0);
                     let s = u * u * (3.0 - 2.0 * u);
-                    Color::rgba(42, 42, 48, 0.90).lerp(Color::rgba(255, 255, 255, 0.14), s)
+                    mid_fill.lerp(settled_pill, s)
                 }
             } else {
-                Color::rgba(26, 26, 30, 0.94 * card_body_a)
+                card_fill.with_alpha(card_fill.a * card_body_a)
             };
             if card_body_a > 0.04 {
                 let sh = RectF::new(rect.x - 1.0, rect.y + 3.0, rect.w + 2.0, rect.h + 2.0);
-                r.fill_rounded_rect(sh, rad + 1.0, Color::rgba(0, 0, 0, 0.26 * card_body_a));
+                r.fill_rounded_rect(
+                    sh,
+                    rad + 1.0,
+                    Color::rgba(0, 0, 0, (if is_light { 0.10 } else { 0.26 }) * card_body_a),
+                );
             }
-            let card_rim = Color::rgba(255, 255, 255, 0.10);
+            let card_rim = Theme::ink(0.095);
             let pill_rim = if active {
-                Color::rgba(255, 255, 255, 0.12)
+                Theme::ink(if is_light { 0.10 } else { 0.12 })
             } else {
-                Color::rgba(255, 255, 255, 0.0)
+                Theme::ink(0.0)
             };
             let rim = card_rim.lerp(pill_rim, if active { pill_t } else { dissolve_s });
             r.fill_rounded_rect(rect, rad, fill);
@@ -5482,7 +5671,7 @@ impl AppUi {
             let font_sz = 13.5 + (12.0 - 13.5) * pill_t;
             let weight = if active || pill_t < 0.5 { 600 } else { 500 };
             let fg_a = if active { 1.0 } else { 0.96 - 0.24 * pill_t };
-            let fg = Color::rgba(255, 255, 255, fg_a);
+            let fg = Theme::text_primary().with_alpha(fg_a);
 
             if card_detail_a > 0.02 && rect.w >= 72.0 {
                 let chip_sz = 28.0f32;
@@ -5495,7 +5684,7 @@ impl AppUi {
                 r.fill_rounded_rect(
                     chip,
                     8.0,
-                    Color::rgba(255, 255, 255, 0.07 * card_detail_a),
+                    Theme::ink(0.065 * card_detail_a),
                 );
             }
 
@@ -5534,7 +5723,7 @@ impl AppUi {
                         icon_sz,
                         icon_sz,
                     ),
-                    Color::rgba(255, 255, 255, icon_alpha.clamp(0.0, 1.0)),
+                    Theme::ink(icon_alpha.clamp(0.0, 1.0)),
                 );
             }
 
@@ -5558,7 +5747,7 @@ impl AppUi {
                     RectF::new(tx, rect.center_y() + 1.0, sub_tw, 16.0),
                     11.2,
                     400,
-                    Color::rgba(255, 255, 255, 0.62 * card_detail_a),
+                    Theme::ink(0.60 * card_detail_a),
                     TextAlign::Left,
                     true,
                     false,

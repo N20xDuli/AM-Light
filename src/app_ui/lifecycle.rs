@@ -154,6 +154,7 @@ impl AppUi {
             (1920, 1080),
         );
         set_active_playing_backend(settings.playback_backend);
+        Theme::set_light_mode(settings.theme_mode.resolve_is_light());
         web_am_player::set_seed_user_token(&settings.user_token);
         let mut ui = Self {
             settings,
@@ -771,6 +772,47 @@ impl AppUi {
         self.sync_local_library_watcher_and_lyrics_index();
         if !self.settings.local_sources.is_empty() {
             self.scan_local_library(false);
+        }
+    }
+
+    #[inline]
+    pub fn effective_light_theme(&self) -> bool {
+        self.settings.theme_mode.resolve_is_light()
+    }
+
+    pub fn apply_theme_mode(&mut self, mode: AppThemeMode) {
+        self.settings.theme_mode = mode;
+        let is_light = mode.resolve_is_light();
+        Theme::set_light_mode(is_light);
+        self.backdrop_fp.valid = false;
+        self.settled_home_baseline_valid = false;
+        if self.wake_hwnd != 0 {
+            self.save_settings();
+            Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_WINDOW_THEME);
+        }
+        let msg = match mode {
+            AppThemeMode::Dark => "外观已切换为深色模式",
+            AppThemeMode::Light => "外观已切换为浅色模式",
+            AppThemeMode::System => "外观已切换为跟随系统",
+        };
+        self.set_banner(msg.to_string(), false);
+    }
+
+    /// Re-evaluates Windows `AppsUseLightTheme` when `theme_mode == AppThemeMode::System`.
+    /// Returns `true` when the active effective theme changed.
+    pub fn refresh_system_theme(&mut self) -> bool {
+        if self.settings.theme_mode != AppThemeMode::System {
+            return false;
+        }
+        let next_light = crate::theme::detect_system_light_theme();
+        let prev_light = Theme::is_light();
+        Theme::set_light_mode(next_light);
+        if next_light != prev_light {
+            self.backdrop_fp.valid = false;
+            self.settled_home_baseline_valid = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -2283,6 +2325,7 @@ impl AppUi {
         self.settings.live_eq_icon_spectrum.hash(&mut h);
         self.settings.window_corner_radius.to_bits().hash(&mut h);
         self.settings.language.hash(&mut h);
+        Theme::is_light().hash(&mut h);
         backend_to_u8(self.settings.playback_backend).hash(&mut h);
         backend_to_u8(self.effective_playing_backend()).hash(&mut h);
         self.am_auto_add_pending_count.hash(&mut h);
@@ -2351,6 +2394,7 @@ impl AppUi {
 
         let mut rh = DefaultHasher::new();
         std::mem::discriminant(&self.route).hash(&mut rh);
+        Theme::is_light().hash(&mut rh);
         match &self.route {
             PageRoute::ContainerDetail {
                 id,

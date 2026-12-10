@@ -65,57 +65,103 @@ impl D2DRenderer {
 
         if reduce_transparency {
             let is_down = pressed && hovered;
-            let (flat, rim_a) = match variant {
-                GlassBtnVariant::ProminentLight => (
-                    if is_down {
-                        Color::rgb(224, 226, 234)
-                    } else if hovered {
-                        Color::rgb(252, 252, 255)
-                    } else {
-                        Color::rgb(242, 242, 247)
-                    },
-                    if hovered { 0.24 } else { 0.12 },
-                ),
-                GlassBtnVariant::Tinted(t) => (
-                    if is_down {
-                        t.lerp(Color::rgb(0, 0, 0), 0.14).with_alpha(0.95)
-                    } else if hovered {
-                        t.lerp(Color::rgb(255, 255, 255), 0.14).with_alpha(0.96)
-                    } else {
-                        t.with_alpha(0.92)
-                    },
-                    if hovered { 0.24 } else { 0.14 },
-                ),
-                GlassBtnVariant::Regular => (
-                    if is_down {
-                        Color::rgb(32, 32, 38)
-                    } else if hovered {
-                        Color::rgb(54, 54, 64)
-                    } else {
-                        Color::rgb(40, 40, 47)
-                    },
-                    if hovered { 0.18 } else { 0.09 },
-                ),
-                GlassBtnVariant::Subtle => (
-                    if is_down {
-                        Color::rgb(28, 28, 34)
-                    } else if hovered {
-                        Color::rgb(46, 46, 56)
-                    } else {
-                        Color::rgb(33, 33, 40)
-                    },
-                    if hovered { 0.15 } else { 0.06 },
-                ),
+            let (flat, rim_col) = if self.light_mode {
+                match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        if is_down {
+                            Color::rgb(16, 16, 18)
+                        } else if hovered {
+                            Color::rgb(46, 46, 52)
+                        } else {
+                            Color::rgb(29, 29, 31)
+                        },
+                        Color::rgba(0, 0, 0, if hovered { 0.22 } else { 0.14 }),
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        if is_down {
+                            t.lerp(Color::rgb(0, 0, 0), 0.14).with_alpha(0.95)
+                        } else if hovered {
+                            t.lerp(Color::rgb(255, 255, 255), 0.12).with_alpha(0.96)
+                        } else {
+                            t.with_alpha(0.92)
+                        },
+                        Color::rgba(0, 0, 0, if hovered { 0.16 } else { 0.10 }),
+                    ),
+                    GlassBtnVariant::Regular => (
+                        if is_down {
+                            Color::rgb(228, 228, 234)
+                        } else if hovered {
+                            Color::rgb(240, 240, 245)
+                        } else {
+                            Color::rgb(248, 248, 251)
+                        },
+                        Color::rgba(0, 0, 0, if hovered { 0.16 } else { 0.11 }),
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        if is_down {
+                            Color::rgb(224, 224, 230)
+                        } else if hovered {
+                            Color::rgb(236, 236, 242)
+                        } else {
+                            Color::rgb(244, 244, 248)
+                        },
+                        Color::rgba(0, 0, 0, if hovered { 0.14 } else { 0.08 }),
+                    ),
+                }
+            } else {
+                match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        if is_down {
+                            Color::rgb(224, 226, 234)
+                        } else if hovered {
+                            Color::rgb(252, 252, 255)
+                        } else {
+                            Color::rgb(242, 242, 247)
+                        },
+                        Color::rgba(255, 255, 255, if hovered { 0.24 } else { 0.12 }),
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        if is_down {
+                            t.lerp(Color::rgb(0, 0, 0), 0.14).with_alpha(0.95)
+                        } else if hovered {
+                            t.lerp(Color::rgb(255, 255, 255), 0.14).with_alpha(0.96)
+                        } else {
+                            t.with_alpha(0.92)
+                        },
+                        Color::rgba(255, 255, 255, if hovered { 0.24 } else { 0.14 }),
+                    ),
+                    GlassBtnVariant::Regular => (
+                        if is_down {
+                            Color::rgb(32, 32, 38)
+                        } else if hovered {
+                            Color::rgb(54, 54, 64)
+                        } else {
+                            Color::rgb(40, 40, 47)
+                        },
+                        Color::rgba(255, 255, 255, if hovered { 0.18 } else { 0.09 }),
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        if is_down {
+                            Color::rgb(28, 28, 34)
+                        } else if hovered {
+                            Color::rgb(46, 46, 56)
+                        } else {
+                            Color::rgb(33, 33, 40)
+                        },
+                        Color::rgba(255, 255, 255, if hovered { 0.15 } else { 0.06 }),
+                    ),
+                }
             };
             self.fill_rounded_rect(r, rad, flat);
-            self.stroke_rounded_rect(r, rad, Color::rgba(255, 255, 255, rim_a), 1.0);
+            self.stroke_rounded_rect(r, rad, rim_col, 1.0);
             return;
         }
 
         // 1. Exterior-only contact + ambient shadow (strictly clipped OUTSIDE `r` so shadow pixels
         //    NEVER bleed black tint behind translucent Liquid Glass buttons!)
         if draw_shadow {
-            let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
+            let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5)
+                * if self.light_mode { 0.65 } else { 1.0 };
             if sh_s > 0.01 {
                 let sh_close = (0.14 + hover_t * 0.08 - press_t * 0.05).clamp(0.06, 0.24) * sh_s;
                 let sh_far = (0.06 + hover_t * 0.04 - press_t * 0.02).clamp(0.02, 0.12) * sh_s;
@@ -128,56 +174,100 @@ impl D2DRenderer {
         //    zero dark/black base fill — unified across sidebar, detail actions, and floating controls;
         //    smoothly intensifies into frosted body when `glass_refraction_blend < 1.0`!)
         let frost_t = (1.0 - self.glass_refraction_blend).clamp(0.0, 1.0);
-        let (c_top, c_bot, rim_op, dark_sep) = match variant {
-            GlassBtnVariant::ProminentLight => {
-                let boost = hover_t * 0.04;
-                (
-                    Color::rgba(255, 255, 255, (0.94 + boost).min(0.99)),
-                    Color::rgba(238, 240, 246, (0.89 + boost).min(0.96)),
-                    1.25,
-                    0.18,
-                )
-            }
-            GlassBtnVariant::Tinted(tint) => {
-                let h_add = hover_t * 0.10 + frost_t * 0.14;
-                let top_c = tint
-                    .lerp(Color::rgb(255, 255, 255), 0.10 + hover_t * 0.10)
-                    .with_alpha((0.58 + h_add).min(0.88));
-                let bot_c = tint
-                    .lerp(Color::rgb(10, 10, 14), 0.10)
-                    .with_alpha((0.66 + h_add).min(0.92));
-                (top_c, bot_c, 1.05, 0.24)
-            }
-            GlassBtnVariant::Regular => {
-                let clear_top = Color::rgba(255, 255, 255, (0.14 + hover_t * 0.09).min(0.32));
-                let clear_bot = Color::rgba(255, 255, 255, (0.07 + hover_t * 0.07).min(0.24));
-                if frost_t > 0.005 {
-                    let frost_top = Color::rgba(56, 58, 68, (0.58 + hover_t * 0.10).min(0.80));
-                    let frost_bot = Color::rgba(40, 42, 50, (0.64 + hover_t * 0.10).min(0.84));
+        let (c_top, c_bot, rim_op, dark_sep) = if self.light_mode {
+            match variant {
+                GlassBtnVariant::ProminentLight => {
+                    let boost = hover_t * 0.04;
                     (
-                        clear_top.lerp(frost_top, frost_t),
-                        clear_bot.lerp(frost_bot, frost_t),
-                        1.04,
-                        0.12 + frost_t * 0.12,
+                        Color::rgba(38, 38, 42, (0.95 + boost).min(0.99)),
+                        Color::rgba(24, 24, 27, (0.97 + boost).min(0.99)),
+                        1.0,
+                        0.18,
                     )
-                } else {
-                    (clear_top, clear_bot, 1.04, 0.12)
+                }
+                GlassBtnVariant::Tinted(tint) => {
+                    let h_add = hover_t * 0.08 + frost_t * 0.10;
+                    let top_c = tint
+                        .lerp(Color::rgb(255, 255, 255), 0.08 + hover_t * 0.08)
+                        .with_alpha((0.86 + h_add).min(0.96));
+                    let bot_c = tint
+                        .lerp(Color::rgb(10, 10, 14), 0.08)
+                        .with_alpha((0.92 + h_add).min(0.98));
+                    (top_c, bot_c, 0.95, 0.14)
+                }
+                GlassBtnVariant::Regular => {
+                    let top_a = (0.76 + hover_t * 0.14 + frost_t * 0.14).min(0.96);
+                    let bot_a = (0.68 + hover_t * 0.14 + frost_t * 0.18).min(0.94);
+                    (
+                        Color::rgba(255, 255, 255, top_a),
+                        Color::rgba(245, 246, 250, bot_a),
+                        1.0,
+                        0.13,
+                    )
+                }
+                GlassBtnVariant::Subtle => {
+                    let top_a = (0.60 + hover_t * 0.18 + frost_t * 0.22).min(0.92);
+                    let bot_a = (0.52 + hover_t * 0.18 + frost_t * 0.24).min(0.90);
+                    (
+                        Color::rgba(255, 255, 255, top_a),
+                        Color::rgba(242, 243, 248, bot_a),
+                        0.92,
+                        0.11,
+                    )
                 }
             }
-            GlassBtnVariant::Subtle => {
-                let clear_top = Color::rgba(255, 255, 255, (0.08 + hover_t * 0.09).min(0.24));
-                let clear_bot = Color::rgba(255, 255, 255, (0.035 + hover_t * 0.065).min(0.18));
-                if frost_t > 0.005 {
-                    let frost_top = Color::rgba(50, 52, 62, (0.50 + hover_t * 0.10).min(0.74));
-                    let frost_bot = Color::rgba(36, 38, 46, (0.56 + hover_t * 0.10).min(0.78));
+        } else {
+            match variant {
+                GlassBtnVariant::ProminentLight => {
+                    let boost = hover_t * 0.04;
                     (
-                        clear_top.lerp(frost_top, frost_t),
-                        clear_bot.lerp(frost_bot, frost_t),
-                        0.80 + hover_t * 0.24,
-                        0.10 + frost_t * 0.12,
+                        Color::rgba(255, 255, 255, (0.94 + boost).min(0.99)),
+                        Color::rgba(238, 240, 246, (0.89 + boost).min(0.96)),
+                        1.25,
+                        0.18,
                     )
-                } else {
-                    (clear_top, clear_bot, 0.80 + hover_t * 0.24, 0.10)
+                }
+                GlassBtnVariant::Tinted(tint) => {
+                    let h_add = hover_t * 0.10 + frost_t * 0.14;
+                    let top_c = tint
+                        .lerp(Color::rgb(255, 255, 255), 0.10 + hover_t * 0.10)
+                        .with_alpha((0.58 + h_add).min(0.88));
+                    let bot_c = tint
+                        .lerp(Color::rgb(10, 10, 14), 0.10)
+                        .with_alpha((0.66 + h_add).min(0.92));
+                    (top_c, bot_c, 1.05, 0.24)
+                }
+                GlassBtnVariant::Regular => {
+                    let clear_top = Color::rgba(255, 255, 255, (0.14 + hover_t * 0.09).min(0.32));
+                    let clear_bot = Color::rgba(255, 255, 255, (0.07 + hover_t * 0.07).min(0.24));
+                    if frost_t > 0.005 {
+                        let frost_top = Color::rgba(56, 58, 68, (0.58 + hover_t * 0.10).min(0.80));
+                        let frost_bot = Color::rgba(40, 42, 50, (0.64 + hover_t * 0.10).min(0.84));
+                        (
+                            clear_top.lerp(frost_top, frost_t),
+                            clear_bot.lerp(frost_bot, frost_t),
+                            1.04,
+                            0.12 + frost_t * 0.12,
+                        )
+                    } else {
+                        (clear_top, clear_bot, 1.04, 0.12)
+                    }
+                }
+                GlassBtnVariant::Subtle => {
+                    let clear_top = Color::rgba(255, 255, 255, (0.08 + hover_t * 0.09).min(0.24));
+                    let clear_bot = Color::rgba(255, 255, 255, (0.035 + hover_t * 0.065).min(0.18));
+                    if frost_t > 0.005 {
+                        let frost_top = Color::rgba(50, 52, 62, (0.50 + hover_t * 0.10).min(0.74));
+                        let frost_bot = Color::rgba(36, 38, 46, (0.56 + hover_t * 0.10).min(0.78));
+                        (
+                            clear_top.lerp(frost_top, frost_t),
+                            clear_bot.lerp(frost_bot, frost_t),
+                            0.80 + hover_t * 0.24,
+                            0.10 + frost_t * 0.12,
+                        )
+                    } else {
+                        (clear_top, clear_bot, 0.80 + hover_t * 0.24, 0.10)
+                    }
                 }
             }
         };
@@ -242,28 +332,54 @@ impl D2DRenderer {
 
             if self.liquid_glass_gpu.is_some() {
                 let s = self.dpi_scale.max(1.0);
-                let (tint, rim_mul, is_prominent) = match variant {
-                    GlassBtnVariant::ProminentLight => (
-                        Color::rgba(248, 249, 253, (0.93 + hover_t * 0.04).min(0.98)),
-                        1.15,
-                        true,
-                    ),
-                    GlassBtnVariant::Tinted(t) => (
-                        t.lerp(Color::rgb(255, 255, 255), 0.06 + hover_t * 0.08)
-                            .with_alpha((0.58 + hover_t * 0.10).min(0.84)),
-                        1.08,
-                        false,
-                    ),
-                    GlassBtnVariant::Regular => (
-                        Color::rgba(18, 20, 26, (0.20 + hover_t * 0.07).min(0.45)),
-                        1.05,
-                        false,
-                    ),
-                    GlassBtnVariant::Subtle => (
-                        Color::rgba(18, 20, 26, (0.15 + hover_t * 0.06).min(0.38)),
-                        0.92,
-                        false,
-                    ),
+                let (tint, rim_mul, is_prominent) = if self.light_mode {
+                    match variant {
+                        GlassBtnVariant::ProminentLight => (
+                            Color::rgba(29, 29, 31, (0.94 + hover_t * 0.04).min(0.99)),
+                            1.05,
+                            true,
+                        ),
+                        GlassBtnVariant::Tinted(t) => (
+                            t.lerp(Color::rgb(255, 255, 255), 0.04 + hover_t * 0.06)
+                                .with_alpha((0.82 + hover_t * 0.10).min(0.94)),
+                            1.04,
+                            false,
+                        ),
+                        GlassBtnVariant::Regular => (
+                            Color::rgba(255, 255, 255, (0.68 + hover_t * 0.14).min(0.88)),
+                            1.05,
+                            false,
+                        ),
+                        GlassBtnVariant::Subtle => (
+                            Color::rgba(255, 255, 255, (0.58 + hover_t * 0.14).min(0.82)),
+                            0.95,
+                            false,
+                        ),
+                    }
+                } else {
+                    match variant {
+                        GlassBtnVariant::ProminentLight => (
+                            Color::rgba(248, 249, 253, (0.93 + hover_t * 0.04).min(0.98)),
+                            1.15,
+                            true,
+                        ),
+                        GlassBtnVariant::Tinted(t) => (
+                            t.lerp(Color::rgb(255, 255, 255), 0.06 + hover_t * 0.08)
+                                .with_alpha((0.58 + hover_t * 0.10).min(0.84)),
+                            1.08,
+                            false,
+                        ),
+                        GlassBtnVariant::Regular => (
+                            Color::rgba(18, 20, 26, (0.20 + hover_t * 0.07).min(0.45)),
+                            1.05,
+                            false,
+                        ),
+                        GlassBtnVariant::Subtle => (
+                            Color::rgba(18, 20, 26, (0.15 + hover_t * 0.06).min(0.38)),
+                            0.92,
+                            false,
+                        ),
+                    }
                 };
                 let near_box = r.inset(-40.0, -28.0);
                 let caustic_strength = if near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02
@@ -272,7 +388,8 @@ impl D2DRenderer {
                 } else {
                     0.0
                 };
-                let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
+                let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5)
+                    * if self.light_mode { 0.65 } else { 1.0 };
                 let params = GlassSurfaceParams {
                     rect_px: RectF::new(r.x * s, r.y * s, (r.w * s).max(2.0), (r.h * s).max(2.0)),
                     radius_px: rad * s,
@@ -295,6 +412,7 @@ impl D2DRenderer {
                     solid_bg: None,
                     blur_boost: 0.0,
                     tuning: self.glass_tuning,
+                    light_mode: self.light_mode,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     if !is_prominent {
@@ -2752,17 +2870,23 @@ impl D2DRenderer {
             || (self.blur_effect.is_none() && self.liquid_glass_gpu.is_none())
             || self.target_bitmap.is_none()
         {
-            self.fill_rounded_rect(rect, rad, Color::rgba(30, 30, 36, 0.96 * fade_op));
-            self.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.10 * fade_op), 1.0);
+            if self.light_mode {
+                self.fill_rounded_rect(rect, rad, Color::rgba(250, 250, 253, 0.96 * fade_op));
+                self.stroke_rounded_rect(rect, rad, Color::rgba(0, 0, 0, 0.12 * fade_op), 1.0);
+            } else {
+                self.fill_rounded_rect(rect, rad, Color::rgba(30, 30, 36, 0.96 * fade_op));
+                self.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.10 * fade_op), 1.0);
+            }
             return;
         }
 
         let blend = self.glass_refraction_blend.clamp(0.0, 1.0);
+        let eff_sh_s = sh_s * if self.light_mode { 0.68 } else { 1.0 };
         if blend > 0.01 && self.liquid_glass_gpu.is_some() {
             let s = self.dpi_scale.max(1.0);
             let rim_mul = (rim_color.a / 0.44).clamp(0.75, 1.25);
-            let (sh_close, sh_far, sh_dy) = if rad > 2.0 && sh_s > 0.01 {
-                (0.24 * sh_s, 0.11 * sh_s, 3.6 * (0.45 + 0.55 * sh_s))
+            let (sh_close, sh_far, sh_dy) = if rad > 2.0 && eff_sh_s > 0.01 {
+                (0.24 * eff_sh_s, 0.11 * eff_sh_s, 3.6 * (0.45 + 0.55 * eff_sh_s))
             } else {
                 (0.0, 0.0, 0.0)
             };
@@ -2795,6 +2919,7 @@ impl D2DRenderer {
                     0.0
                 },
                 tuning: self.glass_tuning,
+                light_mode: self.light_mode,
             };
             if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
                 self.record_live_glass_rect(rect);
@@ -2809,29 +2934,38 @@ impl D2DRenderer {
         };
         if refracted_drawn {
             self.record_live_glass_rect(rect);
-            if rad > 2.0 && sh_s > 0.01 {
+            if rad > 2.0 && eff_sh_s > 0.01 {
                 self.draw_exterior_glass_shadow(
                     rect,
                     rad,
-                    0.24 * sh_s * fade_op,
-                    0.11 * sh_s * fade_op,
-                    3.6 * (0.45 + 0.55 * sh_s),
+                    0.24 * eff_sh_s * fade_op,
+                    0.11 * eff_sh_s * fade_op,
+                    3.6 * (0.45 + 0.55 * eff_sh_s),
                 );
             }
         }
 
         // Frosted translucent fallback target used smoothly during 250ms adaptive degradation (`blend -> 0.0`)
-        let frost_top = tint
-            .lerp(Color::rgb(24, 26, 34), 0.45)
-            .with_alpha(tint.a.clamp(0.68, 0.84) * fade_op);
-        let frost_bot = tint
-            .lerp(Color::rgb(14, 16, 22), 0.45)
-            .with_alpha((tint.a + 0.10).clamp(0.76, 0.90) * fade_op);
+        let (frost_top, frost_bot) = if self.light_mode {
+            (
+                tint.lerp(Color::rgb(252, 252, 255), 0.45)
+                    .with_alpha(tint.a.clamp(0.76, 0.90) * fade_op),
+                tint.lerp(Color::rgb(242, 244, 249), 0.45)
+                    .with_alpha((tint.a + 0.08).clamp(0.82, 0.94) * fade_op),
+            )
+        } else {
+            (
+                tint.lerp(Color::rgb(24, 26, 34), 0.45)
+                    .with_alpha(tint.a.clamp(0.68, 0.84) * fade_op),
+                tint.lerp(Color::rgb(14, 16, 22), 0.45)
+                    .with_alpha((tint.a + 0.10).clamp(0.76, 0.90) * fade_op),
+            )
+        };
 
         if refracted_drawn {
             let base_a = tint.a.clamp(0.15, 0.78);
-            let crystal_top = tint.with_alpha((base_a * 0.82).clamp(0.12, 0.70) * fade_op);
-            let crystal_bot = tint.with_alpha((base_a * 1.12).clamp(0.18, 0.82) * fade_op);
+            let crystal_top = tint.with_alpha((base_a * 0.82).clamp(0.12, 0.74) * fade_op);
+            let crystal_bot = tint.with_alpha((base_a * 1.12).clamp(0.18, 0.84) * fade_op);
             let (top_glaze, bot_glaze) = if blend >= 0.995 {
                 (crystal_top, crystal_bot)
             } else {
@@ -2849,11 +2983,11 @@ impl D2DRenderer {
                 bot_glaze,
             );
         } else if blend <= 0.01 {
-            if rad > 2.0 && sh_s > 0.01 {
+            if rad > 2.0 && eff_sh_s > 0.01 {
                 self.fill_rounded_rect(
                     RectF::new(rect.x - 1.0, rect.y + 3.0, rect.w + 2.0, rect.h + 2.0),
                     (rad + 1.0).min(rect.h * 0.5 + 1.0),
-                    Color::rgba(0, 0, 0, 0.20 * sh_s * fade_op),
+                    Color::rgba(0, 0, 0, 0.20 * eff_sh_s * fade_op),
                 );
             }
             self.fill_linear_gradient_rect(
@@ -2867,11 +3001,12 @@ impl D2DRenderer {
                 frost_bot,
             );
         } else {
-            self.fill_rounded_rect(
-                rect,
-                rad,
-                Theme::GLASS_OPAQUE_FALLBACK.with_alpha(Theme::GLASS_OPAQUE_FALLBACK.a * fade_op),
-            );
+            let fb = if self.light_mode {
+                Color::rgb(248, 248, 251)
+            } else {
+                Theme::GLASS_OPAQUE_FALLBACK
+            };
+            self.fill_rounded_rect(rect, rad, fb.with_alpha(fb.a * fade_op));
         }
 
         // Strictly VERTICAL top & bottom iPadOS 26 specular rim highlights (cached brushes!)
@@ -3058,7 +3193,16 @@ impl D2DRenderer {
         let wf = w_px as f32;
         let hf = h_px as f32;
         let base_top = base_color.with_alpha(1.0);
-        let base_bot = base_color.lerp(Color::rgb(12, 11, 15), 0.16).with_alpha(1.0);
+        let base_bot = if self.light_mode {
+            base_color.lerp(Color::rgb(236, 236, 242), 0.30).with_alpha(1.0)
+        } else {
+            base_color.lerp(Color::rgb(12, 11, 15), 0.16).with_alpha(1.0)
+        };
+        let (orb0_a, orb1_a, sheen_a) = if self.light_mode {
+            (0.075, 0.055, 0.0)
+        } else {
+            (0.14, 0.11, 0.036)
+        };
 
         let params = DitherAmbientParams {
             width_px: w_px,
@@ -3074,13 +3218,13 @@ impl D2DRenderer {
                 [0.0; 4],
             ],
             orb_col: [
-                palette_top.with_alpha(0.14),
-                palette_bottom.with_alpha(0.11),
+                palette_top.with_alpha(orb0_a),
+                palette_bottom.with_alpha(orb1_a),
                 Color::rgba(0, 0, 0, 0.0),
                 Color::rgba(0, 0, 0, 0.0),
             ],
             top_sheen_h_px: 88.0 * s,
-            top_sheen_alpha: 0.036,
+            top_sheen_alpha: sheen_a,
             dither_amp_lsb: 1.25,
             global_alpha: 1.0,
             origin_geom_px: [0.0; 4],
@@ -3095,7 +3239,7 @@ impl D2DRenderer {
                 sb.y + sb.h * 0.14,
                 sb.w * 1.15,
                 sb.h * 0.38,
-                palette_top.with_alpha(0.12),
+                palette_top.with_alpha(orb0_a * 0.85),
                 palette_top.with_alpha(0.0),
             );
             self.fill_radial_glow(
@@ -3103,7 +3247,7 @@ impl D2DRenderer {
                 sb.y + sb.h * 0.82,
                 sb.w * 1.10,
                 sb.h * 0.40,
-                palette_bottom.with_alpha(0.09),
+                palette_bottom.with_alpha(orb1_a * 0.82),
                 palette_bottom.with_alpha(0.0),
             );
             self.pop_clip();
@@ -3114,7 +3258,11 @@ impl D2DRenderer {
                 sb.y,
                 sb.right() - 0.5,
                 sb.bottom(),
-                Color::rgba(255, 255, 255, 0.12),
+                if self.light_mode {
+                    Color::rgba(0, 0, 0, 0.08)
+                } else {
+                    Color::rgba(255, 255, 255, 0.12)
+                },
                 1.0,
             );
         }
@@ -3296,6 +3444,26 @@ impl D2DRenderer {
         let (sheet, r_dip) = Self::compute_album_expand_sheet_rect(area, origin_rect, t);
 
         let (velvet_top, velvet_bot, lum_glow, _) = Self::derive_album_backdrop_colors(&palette);
+        let (base_top, base_bot, orb0, orb1, orb2, sheen_a) = if self.light_mode {
+            // Apple Music Light Mode: crisp airy pastel wash tinted gently by album hue
+            // so `#1D1D1F` ink keeps >= 11:1 contrast across the entire Detail & Sidebar canvas.
+            let white = Color::rgb(255, 255, 255);
+            let soft_top = white.lerp(palette[0], 0.14).lerp(white, 0.20);
+            let soft_bot = Color::rgb(248, 248, 252).lerp(palette[1], 0.06);
+            let pastel_0 = white.lerp(palette[0], 0.22).with_alpha(0.38);
+            let pastel_1 = white.lerp(palette[1], 0.18).with_alpha(0.26);
+            let pastel_2 = white.lerp(palette[2], 0.14).with_alpha(0.18);
+            (soft_top, soft_bot, pastel_0, pastel_1, pastel_2, 0.0)
+        } else {
+            (
+                velvet_top,
+                velvet_bot,
+                lum_glow.with_alpha(0.46),
+                lum_glow.lerp(palette[1], 0.28).with_alpha(0.32),
+                velvet_top.lerp(palette[2], 0.22).with_alpha(0.22),
+                0.028,
+            )
+        };
 
         let s = self.dpi_scale.max(1.0);
         let w_px = (area.w * s).ceil().clamp(2.0, 4096.0) as u32;
@@ -3311,8 +3479,8 @@ impl D2DRenderer {
             height_px: h_px,
             mode: 1,
             dpr: s,
-            base_top: velvet_top,
-            base_bot: velvet_bot,
+            base_top,
+            base_bot,
             orb_pos_rad: [
                 // Primary luminous glow radiating around the hero album cover region
                 [
@@ -3337,14 +3505,9 @@ impl D2DRenderer {
                 ],
                 [0.0; 4],
             ],
-            orb_col: [
-                lum_glow.with_alpha(0.46),
-                lum_glow.lerp(palette[1], 0.28).with_alpha(0.32),
-                velvet_top.lerp(palette[2], 0.22).with_alpha(0.22),
-                Color::rgba(0, 0, 0, 0.0),
-            ],
+            orb_col: [orb0, orb1, orb2, Color::rgba(0, 0, 0, 0.0)],
             top_sheen_h_px: 120.0 * s,
-            top_sheen_alpha: 0.028,
+            top_sheen_alpha: sheen_a,
             dither_amp_lsb: 1.25,
             global_alpha: eff_alpha,
             origin_geom_px: [sheet_cx_px, sheet_cy_px, sheet_hw_px, sheet_hh_px],
@@ -3362,8 +3525,8 @@ impl D2DRenderer {
             sheet.y,
             sheet.x,
             sheet.bottom(),
-            velvet_top.with_alpha(eff_alpha),
-            velvet_bot.with_alpha(eff_alpha),
+            base_top.with_alpha(eff_alpha),
+            base_bot.with_alpha(eff_alpha),
         );
     }
 

@@ -2784,6 +2784,9 @@ impl AppUi {
                 };
                 self.set_banner(format!("界面语言已切换为：{lbl}"), false);
             }
+            UiAction::SetThemeMode(mode) => {
+                self.apply_theme_mode(mode);
+            }
             UiAction::OpenTrackContextMenu { track, anchor } => {
                 self.show_more_popover = false;
                 self.show_queue_popover = false;

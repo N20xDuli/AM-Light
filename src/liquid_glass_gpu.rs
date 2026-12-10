@@ -172,6 +172,9 @@ pub struct GlassSurfaceParams {
     pub blur_boost: f32,
     /// User optical tuning (style preset, refraction strength, dispersion strength).
     pub tuning: LiquidGlassTuning,
+    /// When `true`, renders bright Apple HIG Light Mode frosted optical glass
+    /// (luminous white inner rim, crisp dark outer hairline, no dark-mode dimming blobs).
+    pub light_mode: bool,
 }
 
 /// Which cached zero-banding GPU dithered ambient surface slot to render into.
@@ -392,7 +395,7 @@ cbuffer GlassCB : register(b0) {
     float4 uShadow;        // x = closeA, y = farA, z = offsetY px, w = spread px
     float4 uSolidBg;       // rgb = solid fallback bg, a = solidMode (>0.5 skips backdrop fetch)
     float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = dualRimArc, w = padLimitPx
-    float4 uBackdropBounds; // xy = valid backdrop UV max (used / backing), z = qualityTier (0 Lossless, 1 Balanced, 2 Eco), w = unused
+    float4 uBackdropBounds; // xy = valid backdrop UV max (used / backing), z = qualityTier (0 Lossless, 1 Balanced, 2 Eco), w = lightMode (>0.5)
 };
 
 static const float FROST_PREBLUR_SCALE = 0.05;
@@ -788,27 +791,34 @@ float4 main(PSIn i) : SV_Target {
     float tLum = luminance(transmitted);
     transmitted = saturate(lerp(float3(tLum, tLum, tLum), transmitted, uOptics3.z));
 
+    float lightMode = step(0.5, uBackdropBounds.w);
+
     // Subtle body luminance balance + Beer-Lambert optical thickness absorption
-    float3 bodyTarget = lerp(float3(0.030, 0.032, 0.040), float3(0.94, 0.95, 0.97),
-                             smoothstep(0.58, 0.82, tLum));
+    float3 darkBodyTarget = lerp(float3(0.030, 0.032, 0.040), float3(0.94, 0.95, 0.97),
+                                 smoothstep(0.58, 0.82, tLum));
+    float3 bodyTarget = lerp(darkBodyTarget, float3(0.97, 0.975, 0.985), lightMode);
     transmitted = lerp(transmitted, bodyTarget,
                        clamp(uOptics1.z * (0.034 + edgeCurve * 0.012), 0.0, 0.11));
     transmitted = lerp(float3(luminance(transmitted), luminance(transmitted), luminance(transmitted)),
                        transmitted, 1.0 - uOptics1.z * 0.045);
 
     float opticalPath = 0.26 + sqrt(depth) * 0.74;
-    transmitted *= exp(-float3(0.018, 0.011, 0.004) * opticalPath * 2.4 * uOptics1.w);
+    float absScale = lerp(1.0, 0.30, lightMode);
+    transmitted *= exp(-float3(0.018, 0.011, 0.004) * opticalPath * 2.4 * uOptics1.w * absScale);
 
-    // Adaptive bright-media dimming for clear dark-mode legibility (Apple HIG 35% dimming rule)
-    float brightDim = smoothstep(0.55, 0.88, luminance(transmitted)) * 0.24 * (1.0 - uExtra.y);
+    // Adaptive contrast balance:
+    // - Dark Mode: dim bright scrolling media behind glass (Apple HIG 35% dimming rule)
+    // - Light Mode: gently lift very dark scrolling covers so dark ink stays razor-sharp legible
+    float brightDim = smoothstep(0.55, 0.88, luminance(transmitted)) * 0.24 * (1.0 - uExtra.y) * (1.0 - lightMode);
+    float darkLift = smoothstep(0.45, 0.08, luminance(transmitted)) * 0.26 * (1.0 - uExtra.y) * lightMode;
 
     // 3. Coherent component-level tint glaze (honors Regular/Clear/Tinted/ProminentLight variants)
-    float tintAmt = clamp(uTint.a + brightDim * (1.0 - uTint.a), 0.0, 0.96);
+    float tintAmt = clamp(uTint.a + (brightDim + darkLift) * (1.0 - uTint.a), 0.0, 0.96);
     float3 color = lerp(transmitted, uTint.rgb, tintAmt * (0.90 + depth * 0.10));
 
     // Subtle vertical optical depth sheen inside the glass volume
     float vFrac = saturate((pt.y - (center.y - hs.y)) / max(hs.y * 2.0, 1.0));
-    color += float3(1.0, 1.0, 1.0) * (1.0 - vFrac) * 0.022 * (1.0 - uExtra.y);
+    color += float3(1.0, 1.0, 1.0) * (1.0 - vFrac) * lerp(0.022, 0.048, lightMode) * (1.0 - uExtra.y);
 
     // 4. Real-backdrop environment rim reflection + Strictly VERTICAL Top & Bottom Specular Arcs + Echo
     float mask = 1.0 - smoothstep(-0.35 * edgeAA, 1.05 * edgeAA, d);
@@ -839,18 +849,27 @@ float4 main(PSIn i) : SV_Target {
         } else {
             refl = softBackdrop(reflUv, reflRadius);
         }
-        float3 adaptiveRim = refl * 1.45 + float3(0.06, 0.04, 0.08);
-        adaptiveRim = lerp(adaptiveRim, float3(0.96, 0.97, 1.0), 0.26);
-        adaptiveRim = lerp(adaptiveRim, float3(0.035, 0.028, 0.045),
-                           smoothstep(0.78, 0.98, luminance(refl)) * 0.48);
+        float3 darkRim = refl * 1.45 + float3(0.06, 0.04, 0.08);
+        darkRim = lerp(darkRim, float3(0.96, 0.97, 1.0), 0.26);
+        darkRim = lerp(darkRim, float3(0.035, 0.028, 0.045),
+                       smoothstep(0.78, 0.98, luminance(refl)) * 0.48);
+        float3 lightRim = lerp(refl * 1.08 + float3(0.05, 0.055, 0.06), float3(1.0, 1.0, 1.0), 0.74);
+        float3 adaptiveRim = lerp(darkRim, lightRim, lightMode);
         color = lerp(color, adaptiveRim, rimMix);
     } else if (rimMix > 0.0005) {
-        color = lerp(color, float3(0.84, 0.87, 0.94), rimMix * 0.34);
+        color = lerp(color, lerp(float3(0.84, 0.87, 0.94), float3(1.0, 1.0, 1.0), lightMode), rimMix * 0.36);
     }
 
     // Strictly vertical TOP primary specular arc + symmetric BOTTOM reflection bounce arc
     color += float3(1.0, 0.99, 1.0) * keyArc * 0.48 * uOptics2.x * uOptics2.z * hoverBoost;
     color += float3(0.95, 0.98, 1.0) * oppArc * 0.36 * uOptics2.x * uOptics2.z * uExtra.z * hoverBoost;
+
+    // Light Mode bright crisp inner specular bevel just inside the dark outer hairline
+    if (lightMode > 0.5 && uExtra.y < 0.5) {
+        float innerBevel = exp(-pow((d + 1.55 * dpr) / (1.05 * dpr), 2.0));
+        float bevelBoost = 0.38 + 0.52 * max(pow(topAlign, 2.2), pow(botAlign, 2.6));
+        color = lerp(color, float3(1.0, 1.0, 1.0), saturate(innerBevel * bevelBoost * 0.78));
+    }
 
     // Internal reflection echo
     float echoMix = exp(-pow((d + 11.0 * dpr) / (5.5 * dpr), 2.0)) * 0.075 * uOptics2.x * uOptics2.w;
@@ -882,13 +901,19 @@ float4 main(PSIn i) : SV_Target {
     float hairAlpha = baseHairAlpha;
     float3 hairColor = float3(0.0, 0.0, 0.0);
     if (hairline > 0.001) {
-        hairColor = interfaceColor(pt, nrm, preBlur);
-        // Top & bottom rims transition hairline smoothly to crisp specular white; left/right stay quiet
-        float arcKey = clamp(pow(topAlign, 3.4) * uOptics2.z * 2.15 * (0.65 + uOptics2.x * 0.65), 0.0, 0.98);
-        float arcOpp = clamp(pow(botAlign, 3.6) * uOptics2.z * 1.72 * uExtra.z * (0.65 + uOptics2.x * 0.60), 0.0, 0.90);
-        float rimLit = max(arcKey, arcOpp);
-        hairColor = lerp(hairColor, float3(0.99, 0.995, 1.0), rimLit);
-        hairAlpha = clamp(baseHairAlpha + hairline * rimLit * 0.64 * hoverBoost, 0.0, 0.98);
+        if (lightMode > 0.5 && uExtra.y < 0.5) {
+            // Light Mode crisp subtle dark outer hairline for clean separation on white/gray canvases
+            hairColor = float3(0.06, 0.07, 0.12);
+            hairAlpha = clamp(hairline * uOptics3.x * (0.13 + uShapeParams.z * 0.06), 0.0, 0.24);
+        } else {
+            hairColor = interfaceColor(pt, nrm, preBlur);
+            // Top & bottom rims transition hairline smoothly to crisp specular white; left/right stay quiet
+            float arcKey = clamp(pow(topAlign, 3.4) * uOptics2.z * 2.15 * (0.65 + uOptics2.x * 0.65), 0.0, 0.98);
+            float arcOpp = clamp(pow(botAlign, 3.6) * uOptics2.z * 1.72 * uExtra.z * (0.65 + uOptics2.x * 0.60), 0.0, 0.90);
+            float rimLit = max(arcKey, arcOpp);
+            hairColor = lerp(hairColor, float3(0.99, 0.995, 1.0), rimLit);
+            hairAlpha = clamp(baseHairAlpha + hairline * rimLit * 0.64 * hoverBoost, 0.0, 0.98);
+        }
     }
 
     // 6. Premultiplied composition with sub-LSB triangular dither & exterior drop shadow
@@ -1399,8 +1424,14 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
         0.0
     };
     let boost_norm = (boost_dip / 8.0).clamp(0.0, 1.0);
-    let frost = (base_frost + deg_t * 0.25 + boost_norm * 0.22).clamp(0.0, 0.85);
-    let backdrop_blur_px = (base_blur_dip + deg_t * 4.0 + boost_dip) * dpr;
+    let mut frost = (base_frost + deg_t * 0.25 + boost_norm * 0.22).clamp(0.0, 0.85);
+    let mut backdrop_blur_px = (base_blur_dip + deg_t * 4.0 + boost_dip) * dpr;
+    if p.light_mode && !p.is_prominent_light {
+        frost = frost.max(if p.is_button { 0.14 } else { 0.18 });
+        if tuning.style != LiquidGlassStyle::Clear {
+            backdrop_blur_px = backdrop_blur_px.max((if p.is_button { 3.2 } else { 4.8 }) * dpr);
+        }
+    }
 
     // Coherent tint opacity honors caller intent (`0.16..0.24` clear pills, `0.42..0.88` menus/modals)
     let mut tint_opacity = if p.is_prominent_light {
@@ -2685,7 +2716,12 @@ impl LiquidGlassGpu {
                 opt.dual_rim_arc,
                 pad_xy as f32,
             ],
-            backdrop_bounds: [bg_bounds[0], bg_bounds[1], quality_tier, 0.0],
+            backdrop_bounds: [
+                bg_bounds[0],
+                bg_bounds[1],
+                quality_tier,
+                if params.light_mode { 1.0 } else { 0.0 },
+            ],
         };
 
         unsafe {
@@ -2893,6 +2929,7 @@ mod tests {
             solid_bg: None,
             blur_boost: 0.0,
             tuning: LiquidGlassTuning::default(),
+            light_mode: false,
         };
         let btn_opt = resolve_glass_optics(&base);
         assert_eq!(btn_opt.shape_kind, 2, "34x34 r=17 must resolve to Circle");
@@ -3181,6 +3218,7 @@ mod tests {
             solid_bg: None,
             blur_boost: 0.0,
             tuning: LiquidGlassTuning::default(),
+            light_mode: false,
         }
     }
 

@@ -1469,6 +1469,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::RevealDownload(_) => "RevealDownload",
         UiAction::DeleteDownload(_) => "DeleteDownload",
         UiAction::SetAppLanguage(_) => "SetAppLanguage",
+        UiAction::SetThemeMode(_) => "SetThemeMode",
         UiAction::SettingsJumpSection(_) => "SettingsJumpSection",
         UiAction::SettingsExpandOverview => "SettingsExpandOverview",
         UiAction::ToggleSettingsDisclosure(_) => "ToggleSettingsDisclosure",

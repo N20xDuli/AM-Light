@@ -7096,3 +7096,428 @@ fn settings_perf_sliders_and_close_window_tray_real_d2d_zero_errors() {
         }
     }
 }
+
+#[test]
+fn light_theme_settings_serde_default_and_roundtrip() {
+    let legacy_json = r#"{"storefront":"cn","language":"ZhCn"}"#;
+    let parsed: AppSettings =
+        serde_json::from_str(legacy_json).expect("legacy settings_v2.json without theme_mode");
+    assert_eq!(
+        parsed.theme_mode,
+        AppThemeMode::Dark,
+        "legacy settings without theme_mode must default to Dark"
+    );
+
+    for mode in AppThemeMode::ALL {
+        let mut s = AppSettings::default();
+        s.theme_mode = mode;
+        let json = serde_json::to_string(&s).expect("serialize AppSettings");
+        let rt: AppSettings = serde_json::from_str(&json).expect("deserialize AppSettings");
+        assert_eq!(rt.theme_mode, mode);
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "amlight_light_theme_serde_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_root);
+    let primary = tmp_root.join("settings_v2.json");
+    let legacy = tmp_root.join("settings.json");
+
+    let mut s = AppSettings::default();
+    s.theme_mode = AppThemeMode::Light;
+    let paths = [primary, legacy];
+    s.save_to_paths(&paths);
+    let loaded = AppSettings::load_from_paths(&paths).expect("load saved settings");
+    assert_eq!(loaded.theme_mode, AppThemeMode::Light);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::En);
+    assert_eq!(i18n::translate_ui_text("外观模式"), "Appearance");
+    assert_eq!(i18n::translate_ui_text("深色"), "Dark");
+    assert_eq!(i18n::translate_ui_text("浅色"), "Light");
+    assert_eq!(i18n::translate_ui_text("跟随系统"), "Auto (System)");
+    i18n::set_active_language(prev_lang);
+}
+
+#[test]
+fn light_theme_action_switches_global_state_and_restores_dark() {
+    let prev_light = Theme::is_light();
+    let mut ui = AppUi::new(0);
+    ui.apply_theme_mode(AppThemeMode::Dark);
+    assert!(!Theme::is_light());
+    assert_eq!(ui.settings.theme_mode, AppThemeMode::Dark);
+
+    ui.backdrop_fp.valid = true;
+    ui.settled_home_baseline_valid = true;
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
+    assert_eq!(ui.settings.theme_mode, AppThemeMode::Light);
+    assert!(Theme::is_light());
+    assert!(!ui.backdrop_fp.valid);
+    assert!(!ui.settled_home_baseline_valid);
+
+    ui.backdrop_fp.valid = true;
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::System));
+    assert_eq!(ui.settings.theme_mode, AppThemeMode::System);
+    assert_eq!(Theme::is_light(), crate::theme::detect_system_light_theme());
+    assert!(!ui.backdrop_fp.valid);
+
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Dark));
+    assert_eq!(ui.settings.theme_mode, AppThemeMode::Dark);
+    assert!(!Theme::is_light());
+
+    Theme::set_light_mode(prev_light);
+}
+
+fn make_procedural_artwork_bgra(
+    dim: u32,
+    c0: (u8, u8, u8),
+    c1: (u8, u8, u8),
+    accent: (u8, u8, u8),
+) -> d2d_renderer::DecodedArtworkCpu {
+    let mut pixels = vec![0u8; (dim * dim * 4) as usize];
+    let inv = 1.0 / (dim.max(1) as f32);
+    for y in 0..dim {
+        let fy = y as f32 * inv;
+        for x in 0..dim {
+            let fx = x as f32 * inv;
+            let diag = ((fx * 0.65 + fy * 0.85) * 0.82).clamp(0.0, 1.0);
+            let dx = fx - 0.68;
+            let dy = fy - 0.34;
+            let glow = (1.0 - ((dx * dx + dy * dy).sqrt() * 2.1)).clamp(0.0, 1.0).powi(2);
+            let r = (c0.0 as f32 * (1.0 - diag) + c1.0 as f32 * diag) * (1.0 - glow * 0.65)
+                + accent.0 as f32 * glow * 0.65;
+            let g = (c0.1 as f32 * (1.0 - diag) + c1.1 as f32 * diag) * (1.0 - glow * 0.65)
+                + accent.1 as f32 * glow * 0.65;
+            let b = (c0.2 as f32 * (1.0 - diag) + c1.2 as f32 * diag) * (1.0 - glow * 0.65)
+                + accent.2 as f32 * glow * 0.65;
+            let idx = ((y * dim + x) * 4) as usize;
+            pixels[idx] = b.clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+    d2d_renderer::DecodedArtworkCpu {
+        pixels,
+        width: dim,
+        height: dim,
+        palette: [
+            Color::rgb(c0.0, c0.1, c0.2),
+            Color::rgb(c1.0, c1.1, c1.2),
+            Color::rgb(accent.0, accent.1, accent.2),
+            Color::rgb(
+                ((c0.0 as u16 + c1.0 as u16) / 2) as u8,
+                ((c0.1 as u16 + c1.1 as u16) / 2) as u8,
+                ((c0.2 as u16 + c1.2 as u16) / 2) as u8,
+            ),
+        ],
+    }
+}
+
+fn mean_luma_in_rect_bgra(w: u32, h: u32, bgra: &[u8], x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+    let x0 = x0.min(w);
+    let x1 = x1.min(w);
+    let y0 = y0.min(h);
+    let y1 = y1.min(h);
+    let mut sum = 0.0f64;
+    let mut cnt = 0u64;
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            let idx = ((y * w + x) * 4) as usize;
+            if idx + 2 < bgra.len() {
+                let b = bgra[idx] as f64 / 255.0;
+                let g = bgra[idx + 1] as f64 / 255.0;
+                let r = bgra[idx + 2] as f64 / 255.0;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        (sum / cnt as f64) as f32
+    }
+}
+
+#[test]
+fn light_theme_real_d2d_home_settings_dark_and_lyrics_proof() {
+    use crate::backends::{HomeSection, HomeSectionLayout, PlatformCard};
+    use settings_nav::SettingsSectionId;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightThemeProofTest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen light-theme test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AM_LIGHT_TEST_LIGHT_THEME_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // Upload lush procedural covers so Light Mode Liquid Glass refracts real vibrant artwork
+    let covers: [(&str, (u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 6] = [
+        ("proof://art/midnight", (18, 46, 112), (96, 36, 148), (255, 112, 166)),
+        ("proof://art/sunset", (214, 62, 74), (244, 152, 54), (255, 224, 130)),
+        ("proof://art/emerald", (14, 116, 102), (24, 168, 138), (156, 240, 210)),
+        ("proof://art/ocean", (18, 92, 168), (54, 168, 224), (186, 232, 255)),
+        ("proof://art/crimson", (152, 24, 58), (236, 62, 92), (255, 178, 148)),
+        ("proof://art/indigo", (42, 34, 126), (112, 68, 212), (218, 164, 255)),
+    ];
+    for (key, c0, c1, acc) in covers {
+        let thumb = make_procedural_artwork_bgra(256, c0, c1, acc);
+        renderer.upload_decoded_artwork(key.to_string(), thumb, false);
+        let hero = make_procedural_artwork_bgra(512, c0, c1, acc);
+        renderer.upload_decoded_artwork(key.to_string(), hero, true);
+    }
+
+    let make_card = |id: &str, title: &str, sub: &str, badge: Option<&str>, art: &str| PlatformCard {
+        id: id.to_string(),
+        kind: "albums".to_string(),
+        title: title.to_string(),
+        subtitle: sub.to_string(),
+        description: String::new(),
+        artwork_url: Some(art.to_string()),
+        badge: badge.map(|b| b.to_string()),
+        track_input: None,
+        play_count: None,
+        item_count: Some(12),
+        motion_video_url: None,
+        motion_tall_video_url: None,
+    };
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.visual_render_tier = VisualRenderTier::Balanced;
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+
+    ui.home_sections = vec![
+        HomeSection {
+            id: "top_picks".to_string(),
+            title: "为你精选".to_string(),
+            subtitle: String::new(),
+            layout: HomeSectionLayout::HomeTopPicks,
+            items: vec![
+                make_card("tp-1", "Midnight Reflections", "Spatial Audio · 精选专辑", Some("空间音频"), "proof://art/midnight"),
+                make_card("tp-2", "Golden Hour Sessions", "Live Acoustic · 热门推荐", Some("为你推荐"), "proof://art/sunset"),
+                make_card("tp-3", "Emerald Horizon", "Hi-Res Lossless · 独立电子", Some("无损精选"), "proof://art/emerald"),
+                make_card("tp-4", "Pacific Drift", "Ambient & Piano", Some("新专速递"), "proof://art/ocean"),
+            ],
+            tracks: Vec::new(),
+            more: ShelfMoreTarget::None,
+        },
+        HomeSection {
+            id: "recently_played".to_string(),
+            title: "最近播放".to_string(),
+            subtitle: String::new(),
+            layout: HomeSectionLayout::SquareShelf,
+            items: vec![
+                make_card("rp-1", "Crimson Nocturne", "Yuki Tanaka", None, "proof://art/crimson"),
+                make_card("rp-2", "Indigo Skies", "The Paper Kites", None, "proof://art/indigo"),
+                make_card("rp-3", "Oceanic Echoes", "Ólafur Arnalds", None, "proof://art/ocean"),
+                make_card("rp-4", "Sunset Boulevard", "Lana Del Rey", None, "proof://art/sunset"),
+                make_card("rp-5", "Emerald Mist", "Ryuichi Sakamoto", None, "proof://art/emerald"),
+            ],
+            tracks: Vec::new(),
+            more: ShelfMoreTarget::None,
+        },
+    ];
+    ui.sidebar_playlists = vec![
+        make_sidebar_test_card("pl-1", "playlists", "深夜专注纯音乐"),
+        make_sidebar_test_card("pl-2", "playlists", "Hi-Res 无损试音碟"),
+        make_sidebar_test_card("pl-3", "playlists", "周末咖啡馆爵士"),
+    ];
+
+    // Seed active playback so Floating MiniPlayer Capsule renders live Liquid Glass!
+    ui.smtc.active = true;
+    ui.smtc.title = "Midnight Reflections".to_string();
+    ui.smtc.artist = "Ryuichi Sakamoto".to_string();
+    ui.smtc.album = "Playing the Piano (Hi-Res)".to_string();
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.position_sec = 74.0;
+    ui.smtc.duration_sec = 228.0;
+    ui.smtc.artwork_url = Some("proof://art/midnight".to_string());
+    ui.current_lyrics = lyrics::parse_lrc_lyrics(
+        "[01:08.00]Soft light drifts across the quiet room\n[01:12.00]Every note lingers in the midnight air\n[01:17.50]Shadows fade before the morning tide\n[01:23.00]Only resonance remains",
+        Some("[01:08.00]微光漫过静谧的房间\n[01:12.00]每个音符在午夜空气中回响\n[01:17.50]影迹在晨潮前渐渐消散\n[01:23.00]唯有共鸣长存"),
+        "ProofTest",
+    );
+
+    // 1. Light Mode Home (1280x820)
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
+    assert!(Theme::is_light());
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("01_light_home_1280x820.png"))
+            .expect("save 01_light_home_1280x820.png");
+    }
+    let (w, h, px_light_home) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback light home");
+    let luma_light_canvas = mean_luma_in_rect_bgra(w, h, &px_light_home, 300, 68, 1240, 118);
+    let luma_light_home = mean_luma_in_rect_bgra(w, h, &px_light_home, 280, 64, 1260, 740);
+    assert!(
+        luma_light_canvas > 0.85,
+        "Light Mode Home header canvas must be crisp white (got mean luma {luma_light_canvas:.3})"
+    );
+    assert!(
+        luma_light_home > 0.48,
+        "Light Mode Home content area must be bright overall (got mean luma {luma_light_home:.3})"
+    );
+
+    // 2. Light Mode Settings Overview (#F2F2F7 canvas + #FFFFFF cards)
+    ui.route = PageRoute::Settings;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("02_light_settings_overview_1280x820.png"))
+            .expect("save 02_light_settings_overview_1280x820.png");
+    }
+    let (w, h, px_light_set_ov) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback light settings overview");
+    let luma_light_set = mean_luma_in_rect_bgra(w, h, &px_light_set_ov, 280, 64, 1260, 740);
+    assert!(
+        luma_light_set > 0.78,
+        "Light Mode Settings canvas + white cards must be crisp bright (got mean luma {luma_light_set:.3})"
+    );
+
+    // 3. Light Mode Settings -> 外观与显示 (showing 外观模式: 深色 / 浅色 / 跟随系统 + docked glass bar)
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let has_theme_dark = ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Dark)));
+    let has_theme_light = ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Light)));
+    let has_theme_system = ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::System)));
+    assert!(
+        has_theme_dark && has_theme_light && has_theme_system,
+        "Appearance section must render 深色 / 浅色 / 跟随系统 hit regions"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("03_light_settings_appearance_1280x820.png"))
+            .expect("save 03_light_settings_appearance_1280x820.png");
+    }
+
+    // 4. Click rendered `深色` segment and verify Dark Mode Home regression
+    let dark_seg = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Dark)))
+        .expect("Dark segment hit region")
+        .rect;
+    ui.on_mouse_down(dark_seg.center_x(), dark_seg.center_y());
+    ui.on_mouse_up(dark_seg.center_x(), dark_seg.center_y());
+    assert_eq!(ui.settings.theme_mode, AppThemeMode::Dark);
+    assert!(!Theme::is_light());
+
+    ui.route = PageRoute::Home;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let (w, h, px_dark_home) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback dark home");
+    let luma_dark_home = mean_luma_in_rect_bgra(w, h, &px_dark_home, 280, 64, 1260, 740);
+    assert!(
+        luma_dark_home < 0.30,
+        "Dark Mode Home regression must stay dark obsidian (got mean luma {luma_dark_home:.3})"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("04_dark_home_regression_1280x820.png"))
+            .expect("save 04_dark_home_regression_1280x820.png");
+    }
+
+    // 5. Lyrics Overlay Dark-Guard while AppThemeMode::Light is active!
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    assert!(
+        Theme::is_light(),
+        "ScopedDarkTheme inside Lyrics Overlay must restore Theme::is_light() == true after render"
+    );
+    let (w, h, px_lyrics) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback lyrics overlay");
+    let luma_lyrics = mean_luma_in_rect_bgra(w, h, &px_lyrics, 60, 60, 1220, 760);
+    assert!(
+        luma_lyrics < 0.48,
+        "Lyrics Overlay must stay intentionally dark/artwork-driven in Light Mode (got mean luma {luma_lyrics:.3})"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("05_light_lyrics_dark_guard_1280x820.png"))
+            .expect("save 05_light_lyrics_dark_guard_1280x820.png");
+    }
+
+    ui.show_lyrics_overlay = false;
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

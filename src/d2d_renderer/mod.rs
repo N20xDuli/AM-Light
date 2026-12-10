@@ -470,6 +470,7 @@ pub struct D2DRenderer {
     glass_gpu_bot_h: u32,
     glass_tuning: LiquidGlassTuning,
     glass_shadow_scale: f32,
+    light_mode: bool,
     #[cfg(feature = "full-app")]
     custom_bg_engine: CustomBgEngine,
     glass_anim_states: std::cell::RefCell<HashMap<u64, GlassAnimState>>,

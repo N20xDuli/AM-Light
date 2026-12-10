@@ -23,9 +23,10 @@ impl AppUi {
         }
         let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
+        let is_light = Theme::is_light();
 
         // Backdrop dimming scrim
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.56 * scrim_a));
+        r.fill_rect(win_rect, Theme::scrim(0.56 * scrim_a));
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -57,8 +58,12 @@ impl AppUi {
             morph.rect,
             morph.radius,
             22.0,
-            Color::rgba(24, 26, 34, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.80)
+            } else {
+                Color::rgba(24, 26, 34, 0.28)
+            },
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -82,7 +87,7 @@ impl AppUi {
             RectF::new(px, modal.y + 20.0, pw, 26.0),
             19.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -92,7 +97,7 @@ impl AppUi {
             RectF::new(px, modal.y + 50.0, pw, 20.0),
             13.0,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
@@ -103,7 +108,7 @@ impl AppUi {
             RectF::new(px, modal.y + 84.0, pw, 18.0),
             12.2,
             600,
-            Theme::TEXT_MUTED,
+            Theme::text_muted(),
             TextAlign::Left,
             true,
             false,
@@ -140,7 +145,11 @@ impl AppUi {
                 br.inset(4.0, 0.0),
                 11.0,
                 if sel || hov { 600 } else { 500 },
-                Theme::TEXT_PRIMARY,
+                if sel {
+                    Theme::on_accent(be.accent_color())
+                } else {
+                    Theme::text_primary()
+                },
                 TextAlign::Center,
                 true,
                 false,
@@ -162,11 +171,7 @@ impl AppUi {
             r.fill_rounded_rect(
                 opt_r,
                 12.0,
-                if opt_hov {
-                    Color::rgba(255, 255, 255, 0.09)
-                } else {
-                    Color::rgba(255, 255, 255, 0.055)
-                },
+                Theme::ink(if opt_hov { 0.09 } else { 0.055 }),
             );
             r.stroke_rounded_rect(
                 opt_r,
@@ -174,7 +179,7 @@ impl AppUi {
                 if is_on {
                     Theme::ACCENT_RED.with_alpha(0.42)
                 } else {
-                    Color::rgba(255, 255, 255, 0.09)
+                    Theme::ink(0.09)
                 },
                 1.0,
             );
@@ -183,7 +188,7 @@ impl AppUi {
                 RectF::new(opt_r.x + 14.0, opt_r.y + 9.0, opt_r.w - 72.0, 19.0),
                 12.8,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -193,7 +198,7 @@ impl AppUi {
                 RectF::new(opt_r.x + 14.0, opt_r.y + 30.0, opt_r.w - 72.0, 18.0),
                 11.0,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -204,12 +209,15 @@ impl AppUi {
                 sw,
                 11.0,
                 if is_on {
-                    Theme::SIGNAL_GREEN.with_alpha(0.92)
+                    Color::rgba(52, 199, 89, 0.96)
                 } else {
-                    Color::rgba(255, 255, 255, 0.18)
+                    Theme::ink(0.18)
                 },
             );
             let knob_x = if is_on { sw.right() - 11.0 } else { sw.x + 11.0 };
+            if is_light {
+                r.fill_circle(knob_x, sw.center_y() + 0.8, 8.7, Color::rgba(0, 0, 0, 0.16));
+            }
             r.fill_circle(knob_x, sw.center_y(), 8.4, Color::rgb(255, 255, 255));
             if !tm.running {
                 self.hit_regions.push(HitRegion {
@@ -222,7 +230,7 @@ impl AppUi {
 
         // Auth readiness / progress / result status box
         let status_r = RectF::new(px, status_y, pw, 78.0);
-        r.fill_rounded_rect(status_r, 12.0, Color::rgba(255, 255, 255, 0.06));
+        r.fill_rounded_rect(status_r, 12.0, Theme::ink(0.055));
         if tm.running {
             let progress_num = tm.completed.max(tm.matched);
             let pct = if tm.total > 0 {
@@ -243,7 +251,7 @@ impl AppUi {
                 RectF::new(status_r.x + 14.0, status_r.y + 10.0, status_r.w - 28.0, 18.0),
                 12.5,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -253,13 +261,13 @@ impl AppUi {
                 RectF::new(status_r.x + 14.0, status_r.y + 32.0, status_r.w - 28.0, 16.0),
                 11.5,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
             );
             let bar = RectF::new(status_r.x + 14.0, status_r.y + 58.0, status_r.w - 28.0, 6.0);
-            r.fill_rounded_rect(bar, 3.0, Color::rgba(255, 255, 255, 0.14));
+            r.fill_rounded_rect(bar, 3.0, Theme::ink(0.14));
             let sweep_w = (bar.w * pct.max(0.06)).min(bar.w);
             r.fill_rounded_rect(
                 RectF::new(bar.x, bar.y, sweep_w, bar.h),
@@ -283,7 +291,7 @@ impl AppUi {
                 status_r.inset(14.0, 10.0),
                 12.2,
                 600,
-                Theme::SIGNAL_GREEN,
+                Theme::signal_green(),
                 TextAlign::Left,
                 false,
                 true,
@@ -322,7 +330,7 @@ impl AppUi {
                 status_r.inset(14.0, 12.0),
                 12.0,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 false,
                 true,
@@ -360,7 +368,11 @@ impl AppUi {
             close_btn,
             12.8,
             500,
-            Theme::TEXT_PRIMARY,
+            if tm.running {
+                Color::rgb(255, 255, 255)
+            } else {
+                Theme::text_primary()
+            },
             TextAlign::Center,
             true,
             false,
@@ -386,7 +398,7 @@ impl AppUi {
                 dir_btn,
                 12.0,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -413,7 +425,7 @@ impl AppUi {
                 sync_btn,
                 12.0,
                 600,
-                Theme::TEXT_PRIMARY,
+                Color::rgb(255, 255, 255),
                 TextAlign::Center,
                 true,
                 false,
@@ -428,10 +440,11 @@ impl AppUi {
 
         if let Some(play_btn) = btns.play_btn {
             let play_hov = play_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let target_acc = tm.target_backend.accent_color();
             r.draw_liquid_glass_button(
                 play_btn,
                 10.0,
-                GlassBtnVariant::Tinted(tm.target_backend.accent_color()),
+                GlassBtnVariant::Tinted(target_acc),
                 play_hov,
                 self.mouse_down,
                 self.mouse_pos,
@@ -442,7 +455,7 @@ impl AppUi {
                 play_btn,
                 12.4,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::on_accent(target_acc),
                 TextAlign::Center,
                 true,
                 false,
@@ -454,10 +467,11 @@ impl AppUi {
         } else if !tm.running && !tm.done {
             let go_btn = RectF::new(modal.right() - 24.0 - 156.0, modal.bottom() - 52.0, 156.0, 34.0);
             let go_hov = go_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let target_acc = tm.target_backend.accent_color();
             r.draw_liquid_glass_button(
                 go_btn,
                 10.0,
-                GlassBtnVariant::Tinted(tm.target_backend.accent_color()),
+                GlassBtnVariant::Tinted(target_acc),
                 go_hov,
                 self.mouse_down,
                 self.mouse_pos,
@@ -468,7 +482,7 @@ impl AppUi {
                 go_btn,
                 13.0,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::on_accent(target_acc),
                 TextAlign::Center,
                 true,
                 false,
@@ -512,9 +526,10 @@ impl AppUi {
         }
         let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
+        let is_light = Theme::is_light();
 
         // Backdrop dimming scrim
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58 * scrim_a));
+        r.fill_rect(win_rect, Theme::scrim(0.58 * scrim_a));
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -545,8 +560,12 @@ impl AppUi {
             morph.rect,
             morph.radius,
             22.0,
-            Color::rgba(24, 26, 34, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.80)
+            } else {
+                Color::rgba(24, 26, 34, 0.28)
+            },
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -563,7 +582,11 @@ impl AppUi {
         }
         let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
-        let ios_blue = Color::rgb(10, 132, 255);
+        let ios_blue = if is_light {
+            Color::rgb(0, 113, 227)
+        } else {
+            Color::rgb(10, 132, 255)
+        };
         let px = modal.x + 24.0;
         let pw = modal.w - 48.0;
 
@@ -572,19 +595,27 @@ impl AppUi {
             RectF::new(px, modal.y + 20.0, pw - 92.0, 28.0),
             19.5,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
         );
         let badge_r = RectF::new(modal.right() - 24.0 - 84.0, modal.y + 22.0, 84.0, 24.0);
-        r.fill_rounded_rect(badge_r, 12.0, ios_blue.with_alpha(0.24));
+        r.fill_rounded_rect(
+            badge_r,
+            12.0,
+            ios_blue.with_alpha(if is_light { 0.14 } else { 0.24 }),
+        );
         r.draw_mono_text(
             &modal_st.info.tag,
             badge_r,
             11.8,
             600,
-            Color::rgb(110, 185, 255),
+            if is_light {
+                ios_blue
+            } else {
+                Color::rgb(110, 185, 255)
+            },
             TextAlign::Center,
             true,
         );
@@ -594,7 +625,7 @@ impl AppUi {
             RectF::new(px, modal.y + 52.0, pw, 20.0),
             12.8,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
@@ -605,7 +636,7 @@ impl AppUi {
         let status_h = 54.0;
         let notes_h = (modal.bottom() - 68.0 - status_h - 10.0 - notes_y).max(96.0);
         let notes_box = RectF::new(px, notes_y, pw, notes_h);
-        r.fill_rounded_rect(notes_box, 12.0, Color::rgba(255, 255, 255, 0.06));
+        r.fill_rounded_rect(notes_box, 12.0, Theme::ink(0.055));
         let mut ly = notes_box.y + 12.0;
         for line in &modal_st.notes_lines {
             if ly + 22.0 > notes_box.bottom() - 8.0 {
@@ -616,7 +647,7 @@ impl AppUi {
                 RectF::new(notes_box.x + 14.0, ly, notes_box.w - 28.0, 20.0),
                 12.6,
                 400,
-                Color::rgba(255, 255, 255, 0.88),
+                Theme::ink(0.88),
                 TextAlign::Left,
                 true,
                 false,
@@ -626,7 +657,7 @@ impl AppUi {
 
         // Download progress / ready / error status strip
         let st_box = RectF::new(px, notes_box.bottom() + 10.0, pw, status_h);
-        r.fill_rounded_rect(st_box, 10.0, Color::rgba(255, 255, 255, 0.05));
+        r.fill_rounded_rect(st_box, 10.0, Theme::ink(0.05));
         if modal_st.downloading {
             let pct_i = (modal_st.download_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
             let dl_mb = (modal_st.downloaded_bytes as f64) / (1024.0 * 1024.0);
@@ -642,13 +673,13 @@ impl AppUi {
                 RectF::new(st_box.x + 14.0, st_box.y + 9.0, st_box.w - 28.0, 18.0),
                 12.2,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
             let bar = RectF::new(st_box.x + 14.0, st_box.y + 34.0, st_box.w - 28.0, 6.0);
-            r.fill_rounded_rect(bar, 3.0, Color::rgba(255, 255, 255, 0.14));
+            r.fill_rounded_rect(bar, 3.0, Theme::ink(0.14));
             let fill_w = (bar.w * modal_st.download_progress.clamp(0.06, 1.0)).min(bar.w);
             r.fill_rounded_rect(RectF::new(bar.x, bar.y, fill_w, bar.h), 3.0, ios_blue);
         } else if let Some(ref err) = modal_st.error_msg {
@@ -668,7 +699,7 @@ impl AppUi {
                 st_box.inset(14.0, 0.0),
                 12.5,
                 500,
-                Theme::SIGNAL_GREEN,
+                Theme::signal_green(),
                 TextAlign::Left,
                 true,
                 false,
@@ -679,7 +710,7 @@ impl AppUi {
                 st_box.inset(14.0, 8.0),
                 12.0,
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 false,
                 true,
@@ -713,7 +744,7 @@ impl AppUi {
             remind_btn,
             12.8,
             500,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Center,
             true,
             false,
@@ -738,7 +769,7 @@ impl AppUi {
             skip_btn,
             12.8,
             500,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
@@ -767,7 +798,7 @@ impl AppUi {
             auto_btn,
             13.2,
             600,
-            Theme::TEXT_PRIMARY,
+            Color::rgb(255, 255, 255),
             TextAlign::Center,
             true,
             false,
@@ -810,9 +841,10 @@ impl AppUi {
         }
         let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
+        let is_light = Theme::is_light();
 
         // Backdrop dimming scrim (clicking outside dismisses cleanly)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58 * scrim_a));
+        r.fill_rect(win_rect, Theme::scrim(0.58 * scrim_a));
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -840,8 +872,12 @@ impl AppUi {
             morph.rect,
             morph.radius,
             22.0,
-            Color::rgba(24, 26, 34, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.80)
+            } else {
+                Color::rgba(24, 26, 34, 0.28)
+            },
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -858,7 +894,11 @@ impl AppUi {
         }
         let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
-        let ios_blue = Color::rgb(10, 132, 255);
+        let ios_blue = if is_light {
+            Color::rgb(0, 113, 227)
+        } else {
+            Color::rgb(10, 132, 255)
+        };
         let px = modal.x + 24.0;
         let pw = modal.w - 48.0;
         let ver_tag = format!("v{}", updater::normalize_version(&wn.version));
@@ -868,19 +908,23 @@ impl AppUi {
             RectF::new(px, modal.y + 20.0, pw - 92.0, 28.0),
             20.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
         );
         let ver_pill = RectF::new(modal.right() - 24.0 - 82.0, modal.y + 22.0, 82.0, 24.0);
-        r.fill_rounded_rect(ver_pill, 12.0, Theme::SIGNAL_GREEN.with_alpha(0.22));
+        r.fill_rounded_rect(
+            ver_pill,
+            12.0,
+            Theme::signal_green().with_alpha(if is_light { 0.14 } else { 0.22 }),
+        );
         r.draw_mono_text(
             &ver_tag,
             ver_pill,
             11.8,
             600,
-            Theme::SIGNAL_GREEN,
+            Theme::signal_green(),
             TextAlign::Center,
             true,
         );
@@ -889,7 +933,7 @@ impl AppUi {
             RectF::new(px, modal.y + 52.0, pw, 20.0),
             12.8,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
@@ -898,7 +942,7 @@ impl AppUi {
         let box_y = modal.y + 82.0;
         let box_h = (modal.bottom() - 68.0 - box_y).max(88.0);
         let summary_box = RectF::new(px, box_y, pw, box_h);
-        r.fill_rounded_rect(summary_box, 12.0, Color::rgba(255, 255, 255, 0.06));
+        r.fill_rounded_rect(summary_box, 12.0, Theme::ink(0.055));
         let mut sy = summary_box.y + 12.0;
         for line in &wn.summary_lines {
             if sy + 22.0 > summary_box.bottom() - 8.0 {
@@ -909,7 +953,7 @@ impl AppUi {
                 RectF::new(summary_box.x + 14.0, sy, summary_box.w - 28.0, 21.0),
                 12.8,
                 400,
-                Color::rgba(255, 255, 255, 0.90),
+                Theme::ink(0.90),
                 TextAlign::Left,
                 true,
                 false,
@@ -934,7 +978,7 @@ impl AppUi {
             ok_btn,
             13.2,
             600,
-            Theme::TEXT_PRIMARY,
+            Color::rgb(255, 255, 255),
             TextAlign::Center,
             true,
             false,
@@ -975,6 +1019,7 @@ impl AppUi {
         }
         let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
+        let is_light = Theme::is_light();
 
         let has_subtitle = !ap.source_title.trim().is_empty();
         let layout = compute_artist_picker_modal_layout(win_rect, ap.artists.len(), has_subtitle);
@@ -982,7 +1027,7 @@ impl AppUi {
         ap.scroll_y = ap.scroll_y.clamp(0.0, ap.max_scroll_y);
 
         // Backdrop dimming scrim (clicking outside dismisses cleanly)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.58 * scrim_a));
+        r.fill_rect(win_rect, Theme::scrim(0.58 * scrim_a));
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -1003,8 +1048,12 @@ impl AppUi {
             morph.rect,
             morph.radius,
             22.0,
-            Color::rgba(24, 26, 34, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.80)
+            } else {
+                Color::rgba(24, 26, 34, 0.28)
+            },
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -1026,7 +1075,7 @@ impl AppUi {
             layout.header_rect,
             if layout.compact { 16.0 } else { 19.0 },
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -1037,7 +1086,7 @@ impl AppUi {
                 sub_rect,
                 if layout.compact { 11.4 } else { 12.6 },
                 400,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -1051,7 +1100,7 @@ impl AppUi {
             div_y,
             layout.header_rect.right(),
             div_y,
-            Color::rgba(255, 255, 255, 0.09),
+            Theme::separator(),
             1.0,
         );
 
@@ -1080,14 +1129,14 @@ impl AppUi {
             r.fill_rounded_rect(
                 row,
                 10.0,
-                if hov {
-                    Color::rgba(255, 255, 255, 0.14)
+                Theme::ink(if hov {
+                    if is_light { 0.09 } else { 0.14 }
                 } else {
-                    Color::rgba(255, 255, 255, 0.055)
-                },
+                    0.055
+                }),
             );
             if hov {
-                r.stroke_rounded_rect(row, 10.0, Color::rgba(255, 255, 255, 0.18), 1.0);
+                r.stroke_rounded_rect(row, 10.0, Theme::ink(0.16), 1.0);
             }
 
             let badge_r = RectF::new(
@@ -1100,9 +1149,9 @@ impl AppUi {
                 badge_r,
                 badge_sz * 0.5,
                 if hov {
-                    Theme::ACCENT_RED.with_alpha(0.28)
+                    Theme::ACCENT_RED.with_alpha(if is_light { 0.16 } else { 0.28 })
                 } else {
-                    Color::rgba(255, 255, 255, 0.10)
+                    Theme::ink(0.09)
                 },
             );
             r.draw_mono_text(
@@ -1111,9 +1160,13 @@ impl AppUi {
                 if layout.compact { 10.5 } else { 11.4 },
                 600,
                 if hov {
-                    Theme::ACCENT_RED.lerp(Theme::TEXT_PRIMARY, 0.35)
+                    if is_light {
+                        Theme::ACCENT_RED
+                    } else {
+                        Theme::ACCENT_RED.lerp(Theme::TEXT_PRIMARY, 0.35)
+                    }
                 } else {
-                    Theme::TEXT_SECONDARY
+                    Theme::text_secondary()
                 },
                 TextAlign::Center,
                 true,
@@ -1129,9 +1182,9 @@ impl AppUi {
                 SfIcon::PersonSquare,
                 icon_r,
                 if hov {
-                    Theme::TEXT_PRIMARY
+                    Theme::text_primary()
                 } else {
-                    Theme::TEXT_SECONDARY
+                    Theme::text_secondary()
                 },
             );
 
@@ -1145,9 +1198,9 @@ impl AppUi {
                 SfIcon::ChevronRight,
                 chev_r,
                 if hov {
-                    Theme::TEXT_PRIMARY
+                    Theme::text_primary()
                 } else {
-                    Theme::TEXT_MUTED
+                    Theme::text_muted()
                 },
             );
 
@@ -1158,7 +1211,7 @@ impl AppUi {
                 RectF::new(name_x, row.y, name_w, row.h),
                 if layout.compact { 12.6 } else { 13.6 },
                 if hov { 600 } else { 500 },
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -1182,12 +1235,12 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(list_rect.right() - 4.0, list_rect.y + 2.0, 3.5, track_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.08),
+                Theme::ink(0.08),
             );
             r.fill_rounded_rect(
                 RectF::new(list_rect.right() - 4.0, thumb_y, 3.5, thumb_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.36),
+                Theme::ink(0.32),
             );
         }
 
@@ -1207,9 +1260,9 @@ impl AppUi {
             if layout.compact { 12.2 } else { 13.0 },
             500,
             if cancel_hov {
-                Theme::TEXT_PRIMARY
+                Theme::text_primary()
             } else {
-                Theme::TEXT_SECONDARY
+                Theme::text_secondary()
             },
             TextAlign::Center,
             true,
@@ -1241,10 +1294,15 @@ impl AppUi {
         }
         let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
-        let ios_blue = Color::rgb(10, 132, 255);
+        let is_light = Theme::is_light();
+        let ios_blue = if is_light {
+            Color::rgb(0, 113, 227)
+        } else {
+            Color::rgb(10, 132, 255)
+        };
 
         // Backdrop dimming scrim (clicking outside cancels cleanly)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.60 * scrim_a));
+        r.fill_rect(win_rect, Theme::scrim(0.60 * scrim_a));
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -1280,8 +1338,12 @@ impl AppUi {
             morph.rect,
             morph.radius,
             22.0,
-            Color::rgba(24, 26, 34, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.80)
+            } else {
+                Color::rgba(24, 26, 34, 0.28)
+            },
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -1304,7 +1366,7 @@ impl AppUi {
             RectF::new(px, modal.y + 20.0, pw, 28.0),
             19.5,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -1314,7 +1376,7 @@ impl AppUi {
             RectF::new(px, modal.y + 56.0, pw, 52.0),
             13.4,
             400,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Left,
             false,
             true,
@@ -1324,22 +1386,22 @@ impl AppUi {
         let cb_row = RectF::new(px - 6.0, modal.bottom() - 98.0, pw + 12.0, 32.0);
         let cb_hov = cb_row.contains(self.mouse_pos.0, self.mouse_pos.1);
         if cb_hov {
-            r.fill_rounded_rect(cb_row, 8.0, Color::rgba(255, 255, 255, 0.06));
+            r.fill_rounded_rect(cb_row, 8.0, Theme::row_hover());
         }
         let cb_box = RectF::new(px, cb_row.center_y() - 9.0, 18.0, 18.0);
         if self.close_prompt_remember {
             r.fill_rounded_rect(cb_box, 5.0, ios_blue);
-            r.draw_icon(SfIcon::Check, cb_box.inset(3.0, 3.0), Theme::TEXT_PRIMARY);
+            r.draw_icon(SfIcon::Check, cb_box.inset(3.0, 3.0), Color::rgb(255, 255, 255));
         } else {
-            r.fill_rounded_rect(cb_box, 5.0, Color::rgba(255, 255, 255, 0.06));
-            r.stroke_rounded_rect(cb_box, 5.0, Color::rgba(255, 255, 255, 0.34), 1.2);
+            r.fill_rounded_rect(cb_box, 5.0, Theme::ink(0.05));
+            r.stroke_rounded_rect(cb_box, 5.0, Theme::ink(0.32), 1.2);
         }
         r.draw_text(
             "记住我的选择（可在设置中修改）",
             RectF::new(cb_box.right() + 10.0, cb_row.y, (cb_row.right() - cb_box.right() - 14.0).max(80.0), cb_row.h),
             12.8,
             400,
-            Color::rgba(255, 255, 255, 0.86),
+            Theme::ink(0.86),
             TextAlign::Left,
             true,
             false,
@@ -1378,7 +1440,7 @@ impl AppUi {
             cancel_btn,
             13.0,
             500,
-            Theme::TEXT_SECONDARY,
+            Theme::text_secondary(),
             TextAlign::Center,
             true,
             false,
@@ -1403,7 +1465,7 @@ impl AppUi {
             exit_btn,
             13.0,
             600,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Center,
             true,
             false,
@@ -1428,7 +1490,7 @@ impl AppUi {
             tray_btn,
             13.0,
             600,
-            Theme::TEXT_PRIMARY,
+            Color::rgb(255, 255, 255),
             TextAlign::Center,
             true,
             false,
@@ -2046,8 +2108,14 @@ impl AppUi {
         }
         let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
+        let is_light = Theme::is_light();
+        let vip_gold_fg = if is_light {
+            Color::rgb(154, 96, 0)
+        } else {
+            Color::rgb(252, 214, 124)
+        };
         // Backdrop scrim (click outside to dismiss)
-        r.fill_rect(win_rect, Color::rgba(4, 6, 12, 0.56 * scrim_a));
+        r.fill_rect(win_rect, Theme::scrim(0.56 * scrim_a));
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
@@ -2083,8 +2151,12 @@ impl AppUi {
             morph.rect,
             morph.radius,
             22.0,
-            Color::rgba(24, 26, 34, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            if is_light {
+                Color::rgba(252, 252, 255, 0.80)
+            } else {
+                Color::rgba(24, 26, 34, 0.28)
+            },
+            Theme::glass_rim_light(),
             morph.glass_alpha,
             morph.shadow_scale,
             morph.blur_boost,
@@ -2108,7 +2180,7 @@ impl AppUi {
             RectF::new(px, modal.y + 18.0, 200.0, 28.0),
             19.0,
             700,
-            Theme::TEXT_PRIMARY,
+            Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
@@ -2127,27 +2199,44 @@ impl AppUi {
             let vw = (vip_lbl.chars().count() as f32 * 9.8 + 20.0).clamp(64.0, 148.0);
             let vr = RectF::new(close_r.x - 10.0 - vw, modal.y + 20.0, vw, 22.0);
             if self.netease_account.is_vip {
-                r.fill_rounded_rect(vr, 11.0, Color::rgba(232, 178, 68, 0.22));
-                r.stroke_rounded_rect(vr, 11.0, Color::rgba(246, 198, 96, 0.65), 1.0);
+                r.fill_rounded_rect(
+                    vr,
+                    11.0,
+                    if is_light {
+                        Color::rgba(217, 146, 0, 0.14)
+                    } else {
+                        Color::rgba(232, 178, 68, 0.22)
+                    },
+                );
+                r.stroke_rounded_rect(
+                    vr,
+                    11.0,
+                    if is_light {
+                        Color::rgba(184, 118, 0, 0.42)
+                    } else {
+                        Color::rgba(246, 198, 96, 0.65)
+                    },
+                    1.0,
+                );
                 r.draw_text(
                     vip_lbl,
                     vr,
                     11.0,
                     700,
-                    Color::rgb(252, 214, 124),
+                    vip_gold_fg,
                     TextAlign::Center,
                     true,
                     false,
                 );
             } else {
-                r.fill_rounded_rect(vr, 11.0, Color::rgba(255, 255, 255, 0.08));
-                r.stroke_rounded_rect(vr, 11.0, Theme::SEPARATOR, 1.0);
+                r.fill_rounded_rect(vr, 11.0, Theme::control_fill());
+                r.stroke_rounded_rect(vr, 11.0, Theme::separator(), 1.0);
                 r.draw_text(
                     vip_lbl,
                     vr,
                     11.0,
                     500,
-                    Theme::TEXT_SECONDARY,
+                    Theme::text_secondary(),
                     TextAlign::Center,
                     true,
                     false,
@@ -2164,7 +2253,7 @@ impl AppUi {
             self.mouse_pos,
             self.glass_off(),
         );
-        r.draw_icon(SfIcon::WinClose, close_r.inset(8.0, 8.0), Theme::TEXT_SECONDARY);
+        r.draw_icon(SfIcon::WinClose, close_r.inset(8.0, 8.0), Theme::text_secondary());
         self.hit_regions.push(HitRegion {
             rect: close_r,
             action: UiAction::CloseListenTogetherModal,
@@ -2179,7 +2268,7 @@ impl AppUi {
                 RectF::new(px, cy + 28.0, pw, 42.0),
                 13.5,
                 500,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 false,
                 true,
@@ -2200,7 +2289,7 @@ impl AppUi {
                 go_btn,
                 13.0,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::on_accent(accent),
                 TextAlign::Center,
                 true,
                 false,
@@ -2224,9 +2313,9 @@ impl AppUi {
                 12.2,
                 500,
                 if lt.in_room {
-                    Theme::SIGNAL_GREEN
+                    Theme::signal_green()
                 } else {
-                    Theme::TEXT_SECONDARY
+                    Theme::text_secondary()
                 },
                 TextAlign::Left,
                 true,
@@ -2238,14 +2327,27 @@ impl AppUi {
         // VIP insufficiency warning alert strip (shown whenever playing a VIP song and self or partner lacks VIP!)
         if let Some(ref warn) = lt.vip_warning {
             let warn_box = RectF::new(px, cy, pw, 36.0);
-            r.fill_rounded_rect(warn_box, 10.0, Color::rgba(245, 166, 35, 0.16));
-            r.stroke_rounded_rect(warn_box, 10.0, Color::rgba(245, 166, 35, 0.55), 1.0);
+            r.fill_rounded_rect(
+                warn_box,
+                10.0,
+                Color::rgba(245, 166, 35, if is_light { 0.14 } else { 0.16 }),
+            );
+            r.stroke_rounded_rect(
+                warn_box,
+                10.0,
+                Color::rgba(245, 166, 35, if is_light { 0.45 } else { 0.55 }),
+                1.0,
+            );
             r.draw_text(
                 warn,
                 warn_box.inset(12.0, 4.0),
                 11.6,
                 600,
-                Color::rgb(255, 210, 118),
+                if is_light {
+                    Color::rgb(148, 86, 0)
+                } else {
+                    Color::rgb(255, 210, 118)
+                },
                 TextAlign::Left,
                 false,
                 true,
@@ -2255,7 +2357,7 @@ impl AppUi {
 
         // 2-Tab Switcher (`房间与互关` | `私信邀请 (N)`)
         let tab_bg = RectF::new(px, cy, pw, 32.0);
-        r.fill_rounded_rect(tab_bg, 10.0, Color::rgba(255, 255, 255, 0.05));
+        r.fill_rounded_rect(tab_bg, 10.0, Theme::ink(0.055));
         let tab_w = (pw - 6.0) * 0.5;
         let t0_lbl = if lt.in_room {
             "房间控制与互关邀请".to_string()
@@ -2272,10 +2374,19 @@ impl AppUi {
             let sel = lt.modal_tab == ti;
             let thov = tr.contains(self.mouse_pos.0, self.mouse_pos.1);
             if sel {
-                r.fill_rounded_rect(tr, 8.0, accent.with_alpha(0.32));
-                r.stroke_rounded_rect(tr, 8.0, accent.with_alpha(0.65), 1.0);
+                r.fill_rounded_rect(
+                    tr,
+                    8.0,
+                    accent.with_alpha(if is_light { 0.16 } else { 0.32 }),
+                );
+                r.stroke_rounded_rect(
+                    tr,
+                    8.0,
+                    accent.with_alpha(if is_light { 0.48 } else { 0.65 }),
+                    1.0,
+                );
             } else if thov {
-                r.fill_rounded_rect(tr, 8.0, Color::rgba(255, 255, 255, 0.06));
+                r.fill_rounded_rect(tr, 8.0, Theme::row_hover());
             }
             r.draw_text(
                 &tlbl,
@@ -2283,9 +2394,13 @@ impl AppUi {
                 12.2,
                 if sel { 600 } else { 500 },
                 if sel {
-                    Theme::TEXT_PRIMARY
+                    if is_light {
+                        accent
+                    } else {
+                        Theme::TEXT_PRIMARY
+                    }
                 } else {
-                    Theme::TEXT_SECONDARY
+                    Theme::text_secondary()
                 },
                 TextAlign::Center,
                 true,
@@ -2327,7 +2442,7 @@ impl AppUi {
                 RectF::new(px, y + 2.0, inner_w - 96.0, 24.0),
                 13.5,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -2349,7 +2464,7 @@ impl AppUi {
                 ref_btn,
                 11.6,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -2359,14 +2474,14 @@ impl AppUi {
 
             if lt.inbox_invites.is_empty() {
                 let empty_card = RectF::new(px, y, inner_w, 84.0);
-                r.fill_rounded_rect(empty_card, 12.0, Color::rgba(255, 255, 255, 0.04));
-                r.stroke_rounded_rect(empty_card, 12.0, Theme::SEPARATOR, 1.0);
+                r.fill_rounded_rect(empty_card, 12.0, Theme::ink(0.04));
+                r.stroke_rounded_rect(empty_card, 12.0, Theme::separator(), 1.0);
                 r.draw_text(
                     "暂无私信邀请 · 可直接复制好友分享口令（如 https://163cn.tv/...）按 Ctrl+V 加入",
                     empty_card.inset(16.0, 8.0),
                     12.2,
                     400,
-                    Theme::TEXT_MUTED,
+                    Theme::text_muted(),
                     TextAlign::Center,
                     false,
                     true,
@@ -2376,8 +2491,8 @@ impl AppUi {
                 for inv in &lt.inbox_invites {
                     let row = RectF::new(px, y, inner_w, 54.0);
                     if row.bottom() >= body_rect.y && row.y <= body_rect.bottom() {
-                        r.fill_rounded_rect(row, 11.0, Color::rgba(255, 255, 255, 0.05));
-                        r.stroke_rounded_rect(row, 11.0, Theme::SEPARATOR, 1.0);
+                        r.fill_rounded_rect(row, 11.0, Theme::ink(0.05));
+                        r.stroke_rounded_rect(row, 11.0, Theme::separator(), 1.0);
                         let av_r = RectF::new(row.x + 10.0, row.y + 9.0, 36.0, 36.0);
                         if let Some(ref av) = inv.inviter_avatar {
                             r.draw_rounded_artwork(av, false, av_r, 18.0, 1.0);
@@ -2389,7 +2504,7 @@ impl AppUi {
                             RectF::new(av_r.right() + 12.0, row.y + 8.0, inner_w - 165.0, 20.0),
                             13.5,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2399,7 +2514,7 @@ impl AppUi {
                             RectF::new(av_r.right() + 12.0, row.y + 29.0, inner_w - 165.0, 16.0),
                             11.2,
                             400,
-                            Theme::TEXT_MUTED,
+                            Theme::text_muted(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2421,7 +2536,7 @@ impl AppUi {
                             join_btn,
                             12.0,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::on_accent(accent),
                             TextAlign::Center,
                             true,
                             false,
@@ -2471,7 +2586,11 @@ impl AppUi {
                     br.inset(4.0, 0.0),
                     12.2,
                     if tinted || bhov { 600 } else { 500 },
-                    Theme::TEXT_PRIMARY,
+                    if tinted {
+                        Theme::on_accent(accent)
+                    } else {
+                        Theme::text_primary()
+                    },
                     TextAlign::Center,
                     true,
                     false,
@@ -2485,14 +2604,14 @@ impl AppUi {
                 RectF::new(px, y, inner_w, 32.0),
                 11.5,
                 400,
-                Theme::TEXT_MUTED,
+                Theme::text_muted(),
                 TextAlign::Left,
                 false,
                 true,
             );
             y += 38.0;
 
-            r.draw_line(px, y, px + inner_w, y, Theme::SEPARATOR, 1.0);
+            r.draw_line(px, y, px + inner_w, y, Theme::separator(), 1.0);
             y += 12.0;
 
             // Mutual Friends 1-click invite list!
@@ -2501,7 +2620,7 @@ impl AppUi {
                 RectF::new(px, y + 2.0, inner_w - 96.0, 22.0),
                 13.4,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -2523,7 +2642,7 @@ impl AppUi {
                 rf_btn,
                 11.5,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -2533,14 +2652,14 @@ impl AppUi {
 
             if lt.mutual_friends.is_empty() {
                 let empty_f = RectF::new(px, y, inner_w, 64.0);
-                r.fill_rounded_rect(empty_f, 11.0, Color::rgba(255, 255, 255, 0.04));
-                r.stroke_rounded_rect(empty_f, 11.0, Theme::SEPARATOR, 1.0);
+                r.fill_rounded_rect(empty_f, 11.0, Theme::ink(0.04));
+                r.stroke_rounded_rect(empty_f, 11.0, Theme::separator(), 1.0);
                 r.draw_text(
                     "暂未拉取到互关好友 · 点击右上角「刷新互关」或先创建房间复制链接发给好友",
                     empty_f.inset(14.0, 6.0),
                     12.0,
                     400,
-                    Theme::TEXT_MUTED,
+                    Theme::text_muted(),
                     TextAlign::Center,
                     false,
                     true,
@@ -2550,8 +2669,8 @@ impl AppUi {
                 for fr in &lt.mutual_friends {
                     let row = RectF::new(px, y, inner_w, 48.0);
                     if row.bottom() >= body_rect.y && row.y <= body_rect.bottom() {
-                        r.fill_rounded_rect(row, 10.0, Color::rgba(255, 255, 255, 0.045));
-                        r.stroke_rounded_rect(row, 10.0, Theme::SEPARATOR, 1.0);
+                        r.fill_rounded_rect(row, 10.0, Theme::ink(0.045));
+                        r.stroke_rounded_rect(row, 10.0, Theme::separator(), 1.0);
                         let av_r = RectF::new(row.x + 10.0, row.y + 8.0, 32.0, 32.0);
                         if let Some(ref av) = fr.avatar_url {
                             r.draw_rounded_artwork(av, false, av_r, 16.0, 1.0);
@@ -2569,7 +2688,7 @@ impl AppUi {
                             RectF::new(av_r.right() + 10.0, row.y + 6.0, inner_w - 166.0, 19.0),
                             13.0,
                             600,
-                            Theme::TEXT_PRIMARY,
+                            Theme::text_primary(),
                             TextAlign::Left,
                             true,
                             false,
@@ -2580,9 +2699,9 @@ impl AppUi {
                             11.0,
                             400,
                             if fr.is_vip {
-                                Color::rgb(252, 214, 124)
+                                vip_gold_fg
                             } else {
-                                Theme::TEXT_MUTED
+                                Theme::text_muted()
                             },
                             TextAlign::Left,
                             true,
@@ -2611,9 +2730,9 @@ impl AppUi {
                             11.6,
                             600,
                             if invited {
-                                Theme::SIGNAL_GREEN
+                                Theme::signal_green()
                             } else {
-                                Theme::TEXT_PRIMARY
+                                Theme::on_accent(accent)
                             },
                             TextAlign::Center,
                             true,
@@ -2634,16 +2753,16 @@ impl AppUi {
         } else {
             // ================= TAB 0 (ACTIVE ROOM): INFO + CONTROLS + QUEUE + INVITE MUTUALS =================
             let info_card = RectF::new(px, y, inner_w, 102.0);
-            r.fill_rounded_rect(info_card, 12.0, Color::rgba(255, 255, 255, 0.05));
-            r.stroke_rounded_rect(info_card, 12.0, Theme::SEPARATOR, 1.0);
+            r.fill_rounded_rect(info_card, 12.0, Theme::ink(0.05));
+            r.stroke_rounded_rect(info_card, 12.0, Theme::separator(), 1.0);
 
-            r.fill_circle(info_card.x + 18.0, info_card.y + 22.0, 4.5, Theme::SIGNAL_GREEN);
+            r.fill_circle(info_card.x + 18.0, info_card.y + 22.0, 4.5, Theme::signal_green());
             r.draw_text(
                 &format!("房间号：{}", lt.room_id),
                 RectF::new(info_card.x + 30.0, info_card.y + 12.0, inner_w - 150.0, 20.0),
                 13.2,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -2665,7 +2784,7 @@ impl AppUi {
                 copy_btn,
                 11.8,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::on_accent(accent),
                 TextAlign::Center,
                 true,
                 false,
@@ -2681,7 +2800,7 @@ impl AppUi {
                     RectF::new(ux, uy + 8.0, inner_w - 28.0, 22.0),
                     12.2,
                     400,
-                    Theme::TEXT_MUTED,
+                    Theme::text_muted(),
                     TextAlign::Left,
                     true,
                     false,
@@ -2690,7 +2809,7 @@ impl AppUi {
                 for u in lt.users.iter().take(3) {
                     let chip_w = 160.0f32.min((inner_w - 44.0) / (lt.users.len().min(3) as f32));
                     let chip = RectF::new(ux, uy, chip_w, 40.0);
-                    r.fill_rounded_rect(chip, 18.0, Color::rgba(255, 255, 255, 0.06));
+                    r.fill_rounded_rect(chip, 18.0, Theme::ink(0.06));
                     let av_r = RectF::new(chip.x + 5.0, chip.y + 6.0, 28.0, 28.0);
                     if let Some(ref av) = u.avatar_url {
                         r.draw_rounded_artwork(av, false, av_r, 14.0, 1.0);
@@ -2707,7 +2826,7 @@ impl AppUi {
                         RectF::new(av_r.right() + 7.0, chip.y + 4.0, chip_w - 44.0, 17.0),
                         11.5,
                         600,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -2719,9 +2838,9 @@ impl AppUi {
                         10.2,
                         500,
                         if u.is_vip {
-                            Color::rgb(252, 214, 124)
+                            vip_gold_fg
                         } else {
-                            Theme::TEXT_MUTED
+                            Theme::text_muted()
                         },
                         TextAlign::Left,
                         true,
@@ -2764,7 +2883,11 @@ impl AppUi {
                     br,
                     12.2,
                     if danger || bhov { 600 } else { 500 },
-                    Theme::TEXT_PRIMARY,
+                    if danger {
+                        Color::rgb(255, 255, 255)
+                    } else {
+                        Theme::text_primary()
+                    },
                     TextAlign::Center,
                     true,
                     false,
@@ -2779,7 +2902,7 @@ impl AppUi {
                 RectF::new(px, y, inner_w, 20.0),
                 12.8,
                 600,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -2792,7 +2915,7 @@ impl AppUi {
                     RectF::new(px, y + 4.0, inner_w, 32.0),
                     12.0,
                     400,
-                    Theme::TEXT_MUTED,
+                    Theme::text_muted(),
                     TextAlign::Left,
                     false,
                     true,
@@ -2810,9 +2933,9 @@ impl AppUi {
                         let rhov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
                             && row.contains(self.mouse_pos.0, self.mouse_pos.1);
                         if is_cur {
-                            r.fill_rounded_rect(row, 8.0, accent.with_alpha(0.18));
+                            r.fill_rounded_rect(row, 8.0, accent.with_alpha(0.16));
                         } else if rhov {
-                            r.fill_rounded_rect(row, 8.0, Color::rgba(255, 255, 255, 0.08));
+                            r.fill_rounded_rect(row, 8.0, Theme::ink(0.075));
                         }
                         let vip_mark = if tr.audio_traits.iter().any(|t| t.eq_ignore_ascii_case("vip")) {
                             " [VIP]"
@@ -2827,7 +2950,7 @@ impl AppUi {
                             if is_cur {
                                 accent
                             } else {
-                                Theme::TEXT_PRIMARY
+                                Theme::text_primary()
                             },
                             TextAlign::Left,
                             true,
@@ -2838,7 +2961,7 @@ impl AppUi {
                             RectF::new(row.x + inner_w * 0.66, row.y, inner_w * 0.32, 32.0),
                             11.5,
                             400,
-                            Theme::TEXT_MUTED,
+                            Theme::text_muted(),
                             TextAlign::Right,
                             true,
                             false,
@@ -2851,14 +2974,14 @@ impl AppUi {
 
             // Invite Mutual Friends into Current Active Room!
             y += 10.0;
-            r.draw_line(px, y, px + inner_w, y, Theme::SEPARATOR, 1.0);
+            r.draw_line(px, y, px + inner_w, y, Theme::separator(), 1.0);
             y += 12.0;
             r.draw_text(
                 &format!("邀请互关好友加入当前房间 ({})", lt.mutual_friends.len()),
                 RectF::new(px, y + 2.0, inner_w - 92.0, 22.0),
                 12.8,
                 600,
-                Theme::TEXT_SECONDARY,
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
@@ -2880,7 +3003,7 @@ impl AppUi {
                 rf_btn,
                 11.2,
                 500,
-                Theme::TEXT_PRIMARY,
+                Theme::text_primary(),
                 TextAlign::Center,
                 true,
                 false,
@@ -2891,7 +3014,7 @@ impl AppUi {
             for fr in &lt.mutual_friends {
                 let row = RectF::new(px, y, inner_w, 44.0);
                 if row.bottom() >= body_rect.y && row.y <= body_rect.bottom() {
-                    r.fill_rounded_rect(row, 9.0, Color::rgba(255, 255, 255, 0.04));
+                    r.fill_rounded_rect(row, 9.0, Theme::ink(0.045));
                     let av_r = RectF::new(row.x + 8.0, row.y + 7.0, 30.0, 30.0);
                     if let Some(ref av) = fr.avatar_url {
                         r.draw_rounded_artwork(av, false, av_r, 15.0, 1.0);
@@ -2903,7 +3026,7 @@ impl AppUi {
                         RectF::new(av_r.right() + 10.0, row.y + 5.0, inner_w - 146.0, 18.0),
                         12.5,
                         600,
-                        Theme::TEXT_PRIMARY,
+                        Theme::text_primary(),
                         TextAlign::Left,
                         true,
                         false,
@@ -2914,9 +3037,9 @@ impl AppUi {
                         10.6,
                         400,
                         if fr.is_vip {
-                            Color::rgb(252, 214, 124)
+                            vip_gold_fg
                         } else {
-                            Theme::TEXT_MUTED
+                            Theme::text_muted()
                         },
                         TextAlign::Left,
                         true,
@@ -2945,9 +3068,9 @@ impl AppUi {
                         11.5,
                         600,
                         if invited {
-                            Theme::SIGNAL_GREEN
+                            Theme::signal_green()
                         } else {
-                            Theme::TEXT_PRIMARY
+                            Theme::on_accent(accent)
                         },
                         TextAlign::Center,
                         true,
@@ -2990,12 +3113,12 @@ impl AppUi {
             r.fill_rounded_rect(
                 RectF::new(modal.right() - 14.0, body_rect.y + 3.0, 3.5, track_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.08),
+                Theme::ink(0.08),
             );
             r.fill_rounded_rect(
                 RectF::new(modal.right() - 14.0, thumb_y, 3.5, thumb_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.34),
+                Theme::ink(0.32),
             );
         }
         Self::end_popover_morph_content(r, morph_guard);
@@ -3030,28 +3153,33 @@ impl AppUi {
         };
         let blur_boost = (1.0 - tc).powf(1.4) * 5.0;
         let tint = if is_err {
-            Color::rgba(195, 36, 54, 0.82)
+            Color::rgba(195, 36, 54, 0.86)
         } else {
-            Theme::GLASS_REGULAR_FILL
+            Theme::glass_regular_fill()
         };
         r.draw_liquid_glass_ex(
             toast,
             rad,
             16.0,
             tint,
-            Theme::GLASS_RIM_LIGHT,
+            Theme::glass_rim_light(),
             glass_alpha,
             0.75 * glass_alpha,
             blur_boost,
             self.glass_off(),
         );
         if content_alpha > 0.015 {
+            let toast_fg = if is_err {
+                Color::rgba(255, 255, 255, content_alpha)
+            } else {
+                Theme::text_primary().with_alpha(content_alpha)
+            };
             r.draw_text(
                 msg,
                 toast.inset(16.0, 0.0),
                 12.8,
                 500,
-                Theme::TEXT_PRIMARY.with_alpha(content_alpha),
+                toast_fg,
                 TextAlign::Center,
                 true,
                 false,

@@ -1229,7 +1229,7 @@ impl D2DRenderer {
                 self.fill_rounded_rect(
                     rect,
                     radius,
-                    Theme::BG_ELEVATED.with_alpha(reflection_alpha * 0.35),
+                    Theme::bg_elevated().with_alpha(reflection_alpha * 0.35),
                 );
             }
             self.pop_clip();
@@ -1237,6 +1237,11 @@ impl D2DRenderer {
                 self.dc.SetTransform(&composed_sleeve_xf);
             }
             let fade_r = RectF::new(rect.x - 4.0, floor_y, rect.w + 8.0, refl_h + 10.0);
+            let floor_base = if self.light_mode {
+                Theme::LIGHT_BG_PRIMARY
+            } else {
+                Color::rgb(14, 14, 18)
+            };
             self.fill_linear_gradient_rect(
                 fade_r,
                 0.0,
@@ -1244,8 +1249,8 @@ impl D2DRenderer {
                 fade_r.y,
                 fade_r.x,
                 fade_r.bottom(),
-                Color::rgba(14, 14, 18, 0.30),
-                Color::rgba(14, 14, 18, 1.0),
+                floor_base.with_alpha(0.30),
+                floor_base.with_alpha(1.0),
             );
         }
 
@@ -1257,26 +1262,51 @@ impl D2DRenderer {
         self.fill_rounded_rect(
             RectF::new(rect.x + 2.0, rect.y + shadow_off, rect.w - 4.0, rect.h),
             radius,
-            Color::rgba(0, 0, 0, if is_center { 0.52 } else { 0.36 }),
+            Color::rgba(
+                0,
+                0,
+                0,
+                if self.light_mode {
+                    if is_center { 0.22 } else { 0.14 }
+                } else if is_center {
+                    0.52
+                } else {
+                    0.36
+                },
+            ),
         );
         let drew = art_url
             .filter(|u| !u.is_empty())
             .is_some_and(|u| self.draw_rounded_artwork(u, is_center, rect, radius, 1.0));
         if !drew {
-            self.fill_rounded_rect(rect, radius, Theme::BG_ELEVATED);
+            self.fill_rounded_rect(rect, radius, Theme::bg_elevated());
             self.draw_icon(
                 SfIcon::Albums,
                 rect.inset(rect.w * 0.32, rect.h * 0.32),
-                Theme::TEXT_MUTED,
+                Theme::text_muted(),
             );
         }
         if dim_alpha > 0.01 {
-            self.fill_rounded_rect(rect, radius, Color::rgba(6, 6, 10, dim_alpha.clamp(0.0, 0.85)));
+            self.fill_rounded_rect(
+                rect,
+                radius,
+                if self.light_mode {
+                    Color::rgba(255, 255, 255, (dim_alpha * 0.55).clamp(0.0, 0.55))
+                } else {
+                    Color::rgba(6, 6, 10, dim_alpha.clamp(0.0, 0.85))
+                },
+            );
         }
         self.stroke_rounded_rect(
             rect,
             radius,
-            if is_center {
+            if self.light_mode {
+                if is_center {
+                    Color::rgba(0, 0, 0, 0.18)
+                } else {
+                    Color::rgba(0, 0, 0, 0.10)
+                }
+            } else if is_center {
                 Color::rgba(255, 255, 255, 0.28)
             } else {
                 Color::rgba(255, 255, 255, 0.12)

@@ -50,7 +50,7 @@ use crate::qq_api;
 use crate::smtc::{self, SmtcSessionFilter, SmtcState};
 use crate::spotify_api;
 use crate::spotify_player;
-use crate::theme::{Color, RectF, Theme};
+use crate::theme::{Color, RectF, ScopedDarkTheme, Theme};
 use crate::updater::{self, PendingUpdateManifest, PostUpdateSummary, ReleaseUpdateInfo};
 use crate::visualizers::{VizHitAction, VizStyle, VisualizerState};
 use crate::web_am_player;
@@ -67,6 +67,8 @@ pub const WM_APP_TRAY_UPDATE_TOOLTIP: u32 = 0x801E;
 pub const WM_APP_TRAY_RESTORE_WINDOW: u32 = 0x801F;
 /// Custom Win32 message posted when toggling borderless fullscreen mode on Lyrics or Visualizer.
 pub const WM_APP_SYNC_FULLSCREEN_WINDOW: u32 = 0x8020;
+/// Custom Win32 message posted when switching Light / Dark / System appearance so `wnd_proc` updates DWM theme.
+pub const WM_APP_SYNC_WINDOW_THEME: u32 = 0x8021;
 
 static SMTC_POLL_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
@@ -89,6 +91,8 @@ use runtime_ctx::sync_backend_runtime_globals;
 
 /// 3-tier visual rendering optimization profile persisted in `AppSettings::visual_render_tier`.
 pub use crate::d2d_renderer::VisualRenderTier;
+/// Application Light / Dark / System appearance mode persisted in `AppSettings::theme_mode`.
+pub use crate::theme::AppThemeMode;
 /// Independent visual effect controls for tagged vs. auto-detected emphasized lyrics.
 pub use crate::lyrics::LyricsEmphasisEffectConfig;
 /// Unified DirectComposition window transition state machine & sample types.
