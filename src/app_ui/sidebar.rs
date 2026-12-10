@@ -6,22 +6,27 @@ const MINIMAL_ROW_H: f32 = 38.0;
 const MINIMAL_ROW_STRIDE: f32 = MINIMAL_ROW_H + 2.0;
 
 impl AppUi {
+    #[inline]
+    pub(in crate::app_ui) fn sidebar_frosted_base_tint(&self) -> Color {
+        if self.settings.custom_bg_mode == CustomBgMode::SolidColor {
+            let c = Color::rgb(
+                self.settings.custom_bg_color[0],
+                self.settings.custom_bg_color[1],
+                self.settings.custom_bg_color[2],
+            );
+            Theme::sidebar_glass().lerp(c, 0.14)
+        } else {
+            Theme::sidebar_glass()
+        }
+    }
+
     /// Draws ONLY the docked sidebar base backdrop surface (no right hairline yet) so it can sit
     /// cleanly at Z=0 beneath a full-window expanding/retracting album-color sheet.
     pub(in crate::app_ui) fn draw_docked_sidebar_backdrop_surface(&self, r: &mut D2DRenderer, sb: RectF) {
         if !self.glass_off() {
             let p0 = self.lyrics_view.smooth_palette[0];
             let p1 = self.lyrics_view.smooth_palette[1];
-            let sb_base = if self.settings.custom_bg_mode == CustomBgMode::SolidColor {
-                let c = Color::rgb(
-                    self.settings.custom_bg_color[0],
-                    self.settings.custom_bg_color[1],
-                    self.settings.custom_bg_color[2],
-                );
-                Theme::sidebar_glass().lerp(c, 0.14)
-            } else {
-                Theme::sidebar_glass()
-            };
+            let sb_base = self.sidebar_frosted_base_tint();
             r.draw_dithered_sidebar_backdrop_ex(sb, sb_base, p0, p1, false);
         } else {
             r.fill_rect(sb, Theme::sidebar_opaque());
@@ -236,6 +241,7 @@ impl AppUi {
     ) {
         self.last_sidebar_eq_rect = None;
         let is_floating = self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
+        let is_light = Theme::is_light();
         if !self.glass_off() && allow_live_glass && is_floating {
             // Narrow-window floating sidebar drawer refracts live album covers underneath with unified clear glass!
             let sb_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
@@ -253,33 +259,57 @@ impl AppUi {
                 false,
             );
         } else if !self.glass_off() {
-            if !skip_backdrop {
-                self.draw_docked_sidebar_backdrop_surface(r, sb);
-            } else if self.album_bg_expand.is_some() {
-                // Whisper-thin neutral glass sheen on top of the full-window album color wave
-                // so the wave flows seamlessly across 0..win_w with zero sidebar cutoff!
-                let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
-                if expand_t > 0.01 {
-                    r.fill_rect(sb, Theme::ink(0.025 * expand_t));
+            if !skip_backdrop && allow_live_glass {
+                let sb_base = self.sidebar_frosted_base_tint();
+                r.draw_frosted_sidebar_with_right_reflection(
+                    sb,
+                    168.0,
+                    is_light,
+                    sb_base,
+                    false,
+                    self.settings.visual_render_tier,
+                    false,
+                    0.0,
+                );
+            } else {
+                if !skip_backdrop {
+                    self.draw_docked_sidebar_backdrop_surface(r, sb);
+                } else if self.album_bg_expand.is_some() {
+                    // Whisper-thin neutral glass sheen on top of the full-window album color wave
+                    // so the wave flows seamlessly across 0..win_w with zero sidebar cutoff!
+                    let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                    if expand_t > 0.01 {
+                        r.fill_rect(sb, Theme::ink(0.025 * expand_t));
+                    }
                 }
+                r.draw_line(
+                    sb.right() - 0.5,
+                    sb.y,
+                    sb.right() - 0.5,
+                    sb.bottom(),
+                    if is_light {
+                        Color::rgba(0, 0, 0, 0.08)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.12)
+                    },
+                    1.0,
+                );
             }
-            r.draw_line(
-                sb.right() - 0.5,
-                sb.y,
-                sb.right() - 0.5,
-                sb.bottom(),
-                if Theme::is_light() {
-                    Color::rgba(0, 0, 0, 0.08)
-                } else {
-                    Color::rgba(255, 255, 255, 0.12)
-                },
-                1.0,
-            );
         } else {
             if !skip_backdrop {
-                r.fill_rect(sb, Theme::sidebar_opaque());
+                r.draw_frosted_sidebar_with_right_reflection(
+                    sb,
+                    168.0,
+                    is_light,
+                    Theme::sidebar_opaque(),
+                    true,
+                    self.settings.visual_render_tier,
+                    false,
+                    0.0,
+                );
+            } else {
+                r.draw_line(sb.right(), sb.y, sb.right(), sb.bottom(), Theme::separator(), 1.0);
             }
-            r.draw_line(sb.right(), sb.y, sb.right(), sb.bottom(), Theme::separator(), 1.0);
         }
         self.hit_regions.push(HitRegion {
             rect: sb,

@@ -7521,3 +7521,515 @@ fn light_theme_real_d2d_home_settings_dark_and_lyrics_proof() {
         }
     }
 }
+
+#[test]
+fn sidebar_frosted_glass_right_reflection_real_d2d_proof() {
+    use crate::am_api::EditorialItem;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let prev_light = Theme::is_light();
+    Theme::set_light_mode(false);
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightSidebarFrostedReflectionTest"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let dump_dir = std::env::var_os("AMLIGHT_SIDEBAR_GLOW_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let make_vibrant_cover = |top_rgb: [u8; 3], bot_rgb: [u8; 3], ring_rgb: [u8; 3]| {
+        let size = 160u32;
+        let mut pixels = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size {
+            let v = (y as f32) / ((size - 1) as f32);
+            for x in 0..size {
+                let u = (x as f32) / ((size - 1) as f32);
+                let mut r = top_rgb[0] as f32 * (1.0 - v) + bot_rgb[0] as f32 * v;
+                let mut g = top_rgb[1] as f32 * (1.0 - v) + bot_rgb[1] as f32 * v;
+                let mut b = top_rgb[2] as f32 * (1.0 - v) + bot_rgb[2] as f32 * v;
+                let d = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+                if (d - 0.28).abs() < 0.025 {
+                    r = r * 0.45 + ring_rgb[0] as f32 * 0.55;
+                    g = g * 0.45 + ring_rgb[1] as f32 * 0.55;
+                    b = b * 0.45 + ring_rgb[2] as f32 * 0.55;
+                }
+                let idx = ((y * size + x) * 4) as usize;
+                pixels[idx] = b.clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+        d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: size,
+            height: size,
+            palette: [
+                Color::rgb(top_rgb[0], top_rgb[1], top_rgb[2]),
+                Color::rgb(bot_rgb[0], bot_rgb[1], bot_rgb[2]),
+                Color::rgb(ring_rgb[0], ring_rgb[1], ring_rgb[2]),
+                Color::rgb(24, 26, 34),
+            ],
+        }
+    };
+
+    let sample_avg_rgb = |bgra: &[u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32| -> (f32, f32, f32) {
+        let mut sr = 0.0f64;
+        let mut sg = 0.0f64;
+        let mut sb = 0.0f64;
+        let mut n = 0u64;
+        for py in y0..y1.min(h) {
+            for px in x0..x1.min(w) {
+                let i = ((py * w + px) * 4) as usize;
+                sb += bgra[i] as f64;
+                sg += bgra[i + 1] as f64;
+                sr += bgra[i + 2] as f64;
+                n += 1;
+            }
+        }
+        let nf = (n.max(1)) as f64;
+        ((sr / nf) as f32, (sg / nf) as f32, (sb / nf) as f32)
+    };
+
+    // Upload vibrant cards matching the iPadOS 26 reference layout (sky blue mid, warm orange bottom)
+    let covers: [(&str, [u8; 3], [u8; 3], [u8; 3]); 8] = [
+        ("local-art://sb-mood-blue", [42, 182, 255], [22, 146, 248], [180, 236, 255]),
+        ("local-art://sb-mood-green", [24, 198, 68], [16, 162, 52], [170, 250, 190]),
+        ("local-art://sb-mood-gold", [255, 184, 10], [244, 152, 0], [255, 236, 160]),
+        ("local-art://sb-mood-pink", [255, 76, 156], [234, 48, 128], [255, 192, 224]),
+        ("local-art://sb-pick-orange", [252, 148, 12], [220, 88, 6], [255, 220, 140]),
+        ("local-art://sb-pick-violet", [112, 42, 240], [186, 62, 220], [224, 186, 255]),
+        ("local-art://sb-pick-crimson", [244, 72, 20], [216, 26, 24], [255, 196, 160]),
+        ("local-art://sb-pick-ocean", [16, 134, 218], [12, 82, 168], [162, 220, 255]),
+    ];
+    for &(url, c0, c1, ring) in &covers {
+        assert!(renderer.upload_decoded_artwork(
+            url.to_string(),
+            make_vibrant_cover(c0, c1, ring),
+            false
+        ));
+        assert!(renderer.upload_decoded_artwork(
+            url.to_string(),
+            make_vibrant_cover(c0, c1, ring),
+            true
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Full-Window 1280x820 Home Render (Dark Mode: Lossless & Eco tiers)
+    // -------------------------------------------------------------------------
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.visual_render_tier = VisualRenderTier::Lossless;
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.sec_library_spring.snap(0.0);
+    ui.sec_playlists_spring.snap(1.0);
+    ui.mouse_pos = (-100.0, -100.0);
+    ui.smtc = SmtcState {
+        title: "听妈妈的话".to_string(),
+        artist: "Jay Chou".to_string(),
+        artwork_url: Some("local-art://sb-pick-crimson".to_string()),
+        status: "Paused".to_string(),
+        position_sec: 54.0,
+        duration_sec: 265.0,
+        ..Default::default()
+    };
+    ui.sidebar_playlists = vec![
+        ("pl-1", "お気に入りの曲", "local-art://sb-mood-pink"),
+        ("pl-2", "Akizuki", "local-art://sb-pick-crimson"),
+        ("pl-3", "白噪音", "local-art://sb-pick-orange"),
+        ("pl-4", "动画", "local-art://sb-mood-gold"),
+        ("pl-5", "非助眠睡觉用", "local-art://sb-pick-violet"),
+        ("pl-6", "梦想中的棒棒糖", "local-art://sb-mood-blue"),
+    ]
+    .into_iter()
+    .map(|(id, title, art)| MediaCardItem {
+        id: id.to_string(),
+        kind: "library-playlist".to_string(),
+        title: title.to_string(),
+        subtitle: "播放列表".to_string(),
+        description: String::new(),
+        artwork_url: Some(art.to_string()),
+        badge: None,
+        track_input: None,
+    })
+    .collect();
+
+    ui.home_shelves = vec![
+        EditorialShelf {
+            title: "找到你的好心情".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: vec![
+                ("mood-0", "リラックス", "电台频道", "local-art://sb-mood-blue"),
+                ("mood-1", "エネルギー", "电台频道", "local-art://sb-mood-green"),
+                ("mood-2", "気分上々", "电台频道", "local-art://sb-mood-gold"),
+                ("mood-3", "ラブ", "电台频道", "local-art://sb-mood-pink"),
+            ]
+            .into_iter()
+            .map(|(id, title, sub, art)| EditorialItem {
+                id: id.to_string(),
+                kind: "station".to_string(),
+                play_kind: "station".to_string(),
+                title: title.to_string(),
+                subtitle: sub.to_string(),
+                artwork_url: art.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        },
+        EditorialShelf {
+            title: "为你推荐的歌单".to_string(),
+            subtitle: String::new(),
+            kind: EditorialShelfKind::HomeTopPicks,
+            items: vec![
+                ("pick-0", "Heavy Rotation", "每日循环精选", "local-art://sb-pick-orange"),
+                ("pick-1", "Your Essentials", "精选推荐", "local-art://sb-pick-violet"),
+                ("pick-2", "Get Up!", "活力节拍", "local-art://sb-pick-crimson"),
+                ("pick-3", "Discovery", "发现新声", "local-art://sb-pick-ocean"),
+            ]
+            .into_iter()
+            .map(|(id, title, sub, art)| EditorialItem {
+                id: id.to_string(),
+                kind: "playlist".to_string(),
+                play_kind: "playlist".to_string(),
+                title: title.to_string(),
+                subtitle: sub.to_string(),
+                artwork_url: art.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        },
+    ];
+
+    // Prime & render Lossless Dark Mode Home
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let (w_dark, h_dark, px_dark) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback dark frosted sidebar");
+    assert_eq!((w_dark, h_dark), (1280, 820));
+
+    // Locate the actual Y midpoints of the blue shelf card (upper/mid) and orange shelf card (lower)
+    // in the right content column (`x = 320..360`).
+    let mut blue_card_ys = Vec::new();
+    let mut orange_card_ys = Vec::new();
+    for y in 80..760u32 {
+        let (r, _g, b) = sample_avg_rgb(&px_dark, w_dark, h_dark, 320, y, 360, y + 1);
+        if b > r + 100.0 && b > 160.0 {
+            blue_card_ys.push(y);
+        }
+        if r > b + 100.0 && r > 160.0 {
+            orange_card_ys.push(y);
+        }
+    }
+    assert!(
+        blue_card_ys.len() >= 80 && orange_card_ys.len() >= 80,
+        "expected blue ({}) and orange ({}) Home cards in first content column",
+        blue_card_ys.len(),
+        orange_card_ys.len()
+    );
+    let blue_mid_y = blue_card_ys[blue_card_ys.len() / 2];
+    let orange_mid_y = orange_card_ys[orange_card_ys.len() / 2];
+
+    let sb_blue_right = sample_avg_rgb(
+        &px_dark,
+        w_dark,
+        h_dark,
+        232,
+        blue_mid_y.saturating_sub(24),
+        259,
+        blue_mid_y + 24,
+    );
+    let sb_blue_mid = sample_avg_rgb(
+        &px_dark,
+        w_dark,
+        h_dark,
+        150,
+        blue_mid_y.saturating_sub(24),
+        178,
+        blue_mid_y + 24,
+    );
+    let sb_blue_left = sample_avg_rgb(
+        &px_dark,
+        w_dark,
+        h_dark,
+        6,
+        blue_mid_y.saturating_sub(24),
+        22,
+        blue_mid_y + 24,
+    );
+    let sb_orange_right = sample_avg_rgb(
+        &px_dark,
+        w_dark,
+        h_dark,
+        232,
+        orange_mid_y.saturating_sub(24),
+        259,
+        orange_mid_y + 24,
+    );
+    let sb_orange_mid = sample_avg_rgb(
+        &px_dark,
+        w_dark,
+        h_dark,
+        150,
+        orange_mid_y.saturating_sub(24),
+        178,
+        orange_mid_y + 24,
+    );
+    let sb_orange_left = sample_avg_rgb(
+        &px_dark,
+        w_dark,
+        h_dark,
+        6,
+        orange_mid_y.saturating_sub(24),
+        22,
+        orange_mid_y + 24,
+    );
+    eprintln!(
+        "[sidebar-glow Dark/Lossless] blue_y={blue_mid_y} right={sb_blue_right:?} mid={sb_blue_mid:?} left={sb_blue_left:?} | orange_y={orange_mid_y} right={sb_orange_right:?} mid={sb_orange_mid:?} left={sb_orange_left:?}"
+    );
+    assert!(
+        sb_blue_right.2 > sb_blue_right.0 + 18.0,
+        "Dark/Lossless sidebar right band beside blue card must reflect cool blue (B > R + 18), got {sb_blue_right:?}"
+    );
+    assert!(
+        sb_orange_right.0 > sb_orange_right.2 + 18.0,
+        "Dark/Lossless sidebar right band beside orange card must reflect warm orange (R > B + 18), got {sb_orange_right:?}"
+    );
+    assert!(
+        (sb_blue_right.2 - sb_blue_right.0) > (sb_blue_mid.2 - sb_blue_mid.0)
+            && (sb_blue_mid.2 - sb_blue_mid.0) > (sb_blue_left.2 - sb_blue_left.0),
+        "Blue reflection must decay smoothly right -> mid -> left: right={sb_blue_right:?} mid={sb_blue_mid:?} left={sb_blue_left:?}"
+    );
+    assert!(
+        (sb_orange_right.0 - sb_orange_right.2) > (sb_orange_mid.0 - sb_orange_mid.2)
+            && (sb_orange_mid.0 - sb_orange_mid.2) > (sb_orange_left.0 - sb_orange_left.2),
+        "Orange reflection must decay smoothly right -> mid -> left: right={sb_orange_right:?} mid={sb_orange_mid:?} left={sb_orange_left:?}"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("sidebar_frosted_reflection_dark_1280x820.png"))
+            .expect("save sidebar_frosted_reflection_dark_1280x820.png");
+    }
+
+    // Eco Tier Full-Window 1280x820 Home Render
+    ui.settings.visual_render_tier = VisualRenderTier::Eco;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let (w_eco, h_eco, px_eco) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback eco frosted sidebar");
+    let eco_blue_right = sample_avg_rgb(
+        &px_eco,
+        w_eco,
+        h_eco,
+        232,
+        blue_mid_y.saturating_sub(24),
+        259,
+        blue_mid_y + 24,
+    );
+    let eco_orange_right = sample_avg_rgb(
+        &px_eco,
+        w_eco,
+        h_eco,
+        232,
+        orange_mid_y.saturating_sub(24),
+        259,
+        orange_mid_y + 24,
+    );
+    eprintln!(
+        "[sidebar-glow Dark/Eco] blue_right={eco_blue_right:?} orange_right={eco_orange_right:?}"
+    );
+    assert!(
+        eco_blue_right.2 > eco_blue_right.0 + 16.0,
+        "Dark/Eco sidebar right band beside blue card must reflect cool blue, got {eco_blue_right:?}"
+    );
+    assert!(
+        eco_orange_right.0 > eco_orange_right.2 + 16.0,
+        "Dark/Eco sidebar right band beside orange card must reflect warm orange, got {eco_orange_right:?}"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("sidebar_frosted_reflection_eco_1280x820.png"))
+            .expect("save sidebar_frosted_reflection_eco_1280x820.png");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Direct Isolated Test: Light Mode (`is_light = true`), WCAG AA Contrast,
+    //    `reduce_transparency = true`, and Floating Squircle Card
+    // -------------------------------------------------------------------------
+    let sb_rect = RectF::new(0.0, 0.0, Theme::SIDEBAR_WIDTH, 820.0);
+
+    // 2a. Dark Mode synthetic worst-case WCAG check (pure white card adjacent to sidebar!)
+    renderer.begin_draw(Theme::BG_PRIMARY);
+    renderer.fill_rounded_rect(RectF::new(296.0, 40.0, 220.0, 120.0), 14.0, Color::rgb(255, 255, 255));
+    renderer.fill_rounded_rect(RectF::new(296.0, 210.0, 220.0, 220.0), 14.0, Color::rgb(36, 178, 255));
+    renderer.fill_rounded_rect(RectF::new(296.0, 490.0, 220.0, 230.0), 14.0, Color::rgb(248, 128, 12));
+    renderer.draw_frosted_sidebar_with_right_reflection(
+        sb_rect,
+        168.0,
+        false,
+        Theme::SIDEBAR_GLASS,
+        false,
+        VisualRenderTier::Balanced,
+        false,
+        0.0,
+    );
+    renderer.end_draw_and_present(false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let (wd, hd, pxd) = renderer.readback_backbuffer_bgra().expect("readback dark wcag");
+    let dark_white_adj = sample_avg_rgb(&pxd, wd, hd, 236, 80, 260, 120);
+    let dark_white_bg = Color::rgb(
+        dark_white_adj.0.round() as u8,
+        dark_white_adj.1.round() as u8,
+        dark_white_adj.2.round() as u8,
+    );
+    let dark_wcag = Theme::TEXT_PRIMARY.contrast_ratio(dark_white_bg);
+    eprintln!(
+        "[sidebar-glow Dark/WCAG] adj_white_rgb={dark_white_adj:?} contrast_ratio={dark_wcag:.2}:1"
+    );
+    assert!(
+        dark_wcag >= 4.5,
+        "Dark Mode sidebar text contrast beside pure white card must stay >= 4.5:1, got {dark_wcag:.2}:1 (bg={dark_white_adj:?})"
+    );
+
+    // 2b. Light Mode (`is_light = true`) synthetic check (black card top + blue mid + orange bottom)
+    let light_tint = Color::rgb(242, 242, 247);
+    let light_ink = Color::rgb(29, 29, 31);
+    renderer.begin_draw(Color::rgb(255, 255, 255));
+    renderer.fill_rounded_rect(RectF::new(296.0, 40.0, 220.0, 120.0), 14.0, Color::rgb(0, 0, 0));
+    renderer.fill_rounded_rect(RectF::new(296.0, 210.0, 220.0, 220.0), 14.0, Color::rgb(36, 178, 255));
+    renderer.fill_rounded_rect(RectF::new(296.0, 490.0, 220.0, 230.0), 14.0, Color::rgb(248, 128, 12));
+    renderer.draw_frosted_sidebar_with_right_reflection(
+        sb_rect,
+        168.0,
+        true,
+        light_tint,
+        false,
+        VisualRenderTier::Lossless,
+        false,
+        0.0,
+    );
+    renderer.end_draw_and_present(false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let (wl, hl, pxl) = renderer.readback_backbuffer_bgra().expect("readback light");
+    let light_blue_right = sample_avg_rgb(&pxl, wl, hl, 232, 280, 260, 360);
+    let light_blue_left = sample_avg_rgb(&pxl, wl, hl, 10, 280, 36, 360);
+    let light_orange_right = sample_avg_rgb(&pxl, wl, hl, 232, 560, 260, 650);
+    let light_orange_left = sample_avg_rgb(&pxl, wl, hl, 10, 560, 36, 650);
+    let light_black_adj = sample_avg_rgb(&pxl, wl, hl, 236, 80, 260, 120);
+    let light_black_bg = Color::rgb(
+        light_black_adj.0.round() as u8,
+        light_black_adj.1.round() as u8,
+        light_black_adj.2.round() as u8,
+    );
+    let light_wcag = light_ink.contrast_ratio(light_black_bg);
+    eprintln!(
+        "[sidebar-glow Light/Lossless] blue_right={light_blue_right:?} blue_left={light_blue_left:?} | orange_right={light_orange_right:?} orange_left={light_orange_left:?} | adj_black={light_black_adj:?} wcag={light_wcag:.2}:1"
+    );
+    assert!(
+        light_blue_right.2 > light_blue_right.0 + 12.0,
+        "Light Mode sidebar right band beside blue card must pick up cool blue tint (B > R + 12), got {light_blue_right:?}"
+    );
+    assert!(
+        light_orange_right.0 > light_orange_right.2 + 12.0,
+        "Light Mode sidebar right band beside orange card must pick up warm orange tint (R > B + 12), got {light_orange_right:?}"
+    );
+    assert!(
+        (light_blue_right.2 - light_blue_right.0) > (light_blue_left.2 - light_blue_left.0) * 3.0,
+        "Light Mode blue reflection must decay smoothly toward left edge: right={light_blue_right:?} left={light_blue_left:?}"
+    );
+    assert!(
+        (light_orange_right.0 - light_orange_right.2) > (light_orange_left.0 - light_orange_left.2) * 3.0,
+        "Light Mode orange reflection must decay smoothly toward left edge: right={light_orange_right:?} left={light_orange_left:?}"
+    );
+    assert!(
+        light_wcag >= 4.5,
+        "Light Mode sidebar text contrast beside pure black card must stay >= 4.5:1, got {light_wcag:.2}:1"
+    );
+    if let Some(ref dir) = dump_dir {
+        renderer
+            .save_backbuffer_to_png(&dir.join("sidebar_frosted_reflection_light_1280x820.png"))
+            .expect("save sidebar_frosted_reflection_light_1280x820.png");
+    }
+
+    // 2c. `reduce_transparency = true` fast path & `is_floating_card = true` squircle path
+    renderer.begin_draw(Theme::BG_PRIMARY);
+    renderer.fill_rounded_rect(RectF::new(296.0, 210.0, 220.0, 220.0), 14.0, Color::rgb(36, 178, 255));
+    renderer.draw_frosted_sidebar_with_right_reflection(
+        sb_rect,
+        168.0,
+        false,
+        Theme::SIDEBAR_OPAQUE,
+        true,
+        VisualRenderTier::Eco,
+        false,
+        0.0,
+    );
+    renderer.end_draw_and_present(false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    let (wr, hr, pxr) = renderer.readback_backbuffer_bgra().expect("readback reduce_transparency");
+    let opaque_right = sample_avg_rgb(&pxr, wr, hr, 232, 280, 258, 360);
+    assert!(
+        (opaque_right.2 - opaque_right.0).abs() < 6.0,
+        "reduce_transparency fast path must render neutral solid opaque sidebar with zero bleed, got {opaque_right:?}"
+    );
+
+    renderer.begin_draw(Theme::BG_PRIMARY);
+    renderer.fill_rounded_rect(RectF::new(296.0, 210.0, 220.0, 220.0), 14.0, Color::rgb(36, 178, 255));
+    renderer.draw_frosted_sidebar_with_right_reflection(
+        RectF::new(12.0, 12.0, 252.0, 796.0),
+        168.0,
+        false,
+        Theme::SIDEBAR_GLASS,
+        false,
+        VisualRenderTier::Balanced,
+        true,
+        18.0,
+    );
+    renderer.end_draw_and_present(false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    Theme::set_light_mode(prev_light);
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

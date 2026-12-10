@@ -496,6 +496,17 @@ pub struct D2DRenderer {
     fade_mask_brush: Option<ID2D1LinearGradientBrush>,
     marquee_mask_key: Option<(i32, i32, i32, i32, i32)>,
     marquee_mask_brush: Option<ID2D1LinearGradientBrush>,
+    // Cached GPU resources for frosted sidebar ambient right-content reflection (zero per-frame allocs!)
+    sidebar_reflect_blur_effect: Option<ID2D1Effect>,
+    sidebar_reflect_vibrancy_effect: Option<ID2D1Effect>,
+    sidebar_reflect_mask_brush: Option<ID2D1LinearGradientBrush>,
+    sidebar_reflect_cap_bmp: Option<ID2D1Bitmap1>,
+    sidebar_reflect_cap_w: u32,
+    sidebar_reflect_cap_h: u32,
+    sidebar_reflect_cap_premul: bool,
+    sidebar_reflect_down_bmp: Option<ID2D1Bitmap1>,
+    sidebar_reflect_down_w: u32,
+    sidebar_reflect_down_h: u32,
     motion_textures: HashMap<String, MotionTextureEntry>,
     motion_lru_clock: u64,
 
@@ -832,6 +843,11 @@ impl Drop for D2DRenderer {
         self.lyrics_unit_layout_cache.clear();
         self.marquee_layout_cache.clear();
         self.marquee_mask_brush = None;
+        self.sidebar_reflect_mask_brush = None;
+        self.sidebar_reflect_cap_bmp = None;
+        self.sidebar_reflect_down_bmp = None;
+        self.sidebar_reflect_blur_effect = None;
+        self.sidebar_reflect_vibrancy_effect = None;
         self.ellipsis_cache.clear();
         self.font_cache.clear();
         self.lyrics_font_fallback = None;

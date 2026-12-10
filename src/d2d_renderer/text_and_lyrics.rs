@@ -1768,6 +1768,20 @@ impl D2DRenderer {
             self.glass_local_half_blurred = None;
             self.glass_local_half_w = 0;
             self.glass_local_half_h = 0;
+            unsafe {
+                if let Some(ref e) = self.sidebar_reflect_blur_effect {
+                    e.SetInput(0, None::<&ID2D1Image>, true);
+                }
+                if let Some(ref e) = self.sidebar_reflect_vibrancy_effect {
+                    e.SetInput(0, None::<&ID2D1Image>, true);
+                }
+            }
+            self.sidebar_reflect_cap_bmp = None;
+            self.sidebar_reflect_cap_w = 0;
+            self.sidebar_reflect_cap_h = 0;
+            self.sidebar_reflect_down_bmp = None;
+            self.sidebar_reflect_down_w = 0;
+            self.sidebar_reflect_down_h = 0;
             self.glass_frame_snapshot = None;
             self.glass_snap_w = 0;
             self.glass_snap_h = 0;

@@ -981,6 +981,50 @@ impl D2DRenderer {
                 dc.CreateLinearGradientBrush(&props, None, &coll).ok()
             });
 
+            // Cached GPU effects + horizontal opacity ramp for frosted sidebar right-content reflection
+            let sidebar_reflect_blur_effect = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
+            let sidebar_reflect_vibrancy_effect = dc.CreateEffect(&CLSID_D2D1ColorMatrix).ok();
+            let sidebar_reflect_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.00,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.00 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.28,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.03 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.54,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.78,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.56 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.92,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.88 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.00,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.00 },
+                },
+            ];
+            let sidebar_reflect_mask_brush = ID2D1RenderTarget::CreateGradientStopCollection(
+                &dc,
+                &sidebar_reflect_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()
+            .and_then(|coll| {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt2(0.0, 0.0),
+                    endPoint: pt2(264.0, 0.0),
+                };
+                dc.CreateLinearGradientBrush(&props, None, &coll).ok()
+            });
+
             let liquid_glass_gpu = LiquidGlassGpu::new(&d3d_device, &dc).ok();
 
             let mut renderer = Self {
@@ -1183,6 +1227,16 @@ impl D2DRenderer {
                 fade_mask_brush: None,
                 marquee_mask_key: None,
                 marquee_mask_brush: None,
+                sidebar_reflect_blur_effect,
+                sidebar_reflect_vibrancy_effect,
+                sidebar_reflect_mask_brush,
+                sidebar_reflect_cap_bmp: None,
+                sidebar_reflect_cap_w: 0,
+                sidebar_reflect_cap_h: 0,
+                sidebar_reflect_cap_premul: premultiplied_swapchain,
+                sidebar_reflect_down_bmp: None,
+                sidebar_reflect_down_w: 0,
+                sidebar_reflect_down_h: 0,
                 motion_textures: HashMap::new(),
                 motion_lru_clock: 0,
                 waterfall_bmp: None,
@@ -1839,6 +1893,8 @@ impl D2DRenderer {
                 &self.glass_disp_xform_effect,
                 &self.glass_disp_border_effect,
                 &self.glass_disp_g_effect,
+                &self.sidebar_reflect_blur_effect,
+                &self.sidebar_reflect_vibrancy_effect,
             ] {
                 if let Some(ref e) = eff {
                     e.SetInput(0, None::<&ID2D1Image>, true);
@@ -1965,6 +2021,12 @@ impl D2DRenderer {
             self.glass_local_half_blurred = None;
             self.glass_local_half_w = 0;
             self.glass_local_half_h = 0;
+            self.sidebar_reflect_cap_bmp = None;
+            self.sidebar_reflect_cap_w = 0;
+            self.sidebar_reflect_cap_h = 0;
+            self.sidebar_reflect_down_bmp = None;
+            self.sidebar_reflect_down_w = 0;
+            self.sidebar_reflect_down_h = 0;
             self.glass_disp_maps.clear();
             self.release_lyrics_transition_surfaces();
             for slot in &mut self.active_glow_slots {
@@ -2013,6 +2075,12 @@ impl D2DRenderer {
         self.glass_local_half_blurred = None;
         self.glass_local_half_w = 0;
         self.glass_local_half_h = 0;
+        self.sidebar_reflect_cap_bmp = None;
+        self.sidebar_reflect_cap_w = 0;
+        self.sidebar_reflect_cap_h = 0;
+        self.sidebar_reflect_down_bmp = None;
+        self.sidebar_reflect_down_w = 0;
+        self.sidebar_reflect_down_h = 0;
         self.glass_snapshot_active = false;
         self.glass_snapshot_strip_mode = false;
         if let Some(ref mut gpu) = self.liquid_glass_gpu {

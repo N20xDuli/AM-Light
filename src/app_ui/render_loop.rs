@@ -1055,6 +1055,23 @@ impl AppUi {
                 }
                 if was_settled_home_candidate && (cur_seq != prev_seq || is_fading) {
                     dirty_rects.push(card_rect.inset(-2.0, -2.0));
+                    if !is_narrow
+                        && !viz_fullscreen
+                        && sb_open_t > 0.003
+                        && !self.glass_off()
+                        && card_rect.x < content_area.x + 180.0
+                    {
+                        let glow_y0 = (card_rect.y - 72.0).max(0.0);
+                        let glow_y1 = (card_rect.bottom() + 72.0).min(win_h);
+                        if glow_y1 > glow_y0 {
+                            dirty_rects.push(RectF::new(
+                                0.0,
+                                glow_y0,
+                                sb_layout_w.max(1.0),
+                                glow_y1 - glow_y0,
+                            ));
+                        }
+                    }
                     if card_rect.y < top_overlap_y && card_rect.bottom() > 0.0 {
                         dirty_top_glass = true;
                     }
@@ -1652,14 +1669,18 @@ impl AppUi {
             self.immersive_viz_hud_alpha = 1.0;
         }
 
-        // Pre-compute docked sidebar geometry & whether its base backdrop can sit at Z=0
-        // beneath the full-window expanding/retracting album-color sheet (no vertical wall at `x = sb_w`!).
+        // Pre-compute docked sidebar geometry & whether its base backdrop sits at Z=0.
+        // Only pre-fill at Z=0 during `album_bg_expand` so the full-window expanding/retracting
+        // album-color sheet sweeps uninterrupted across `0..win_w`. In normal docked views, skip
+        // the Z=0 pre-fill so `draw_ipad_sidebar` renders frosted glass + live right-content
+        // ambient reflection AFTER `draw_main_content_layer`!
         let docked_sb_visible = !is_narrow && !viz_fullscreen && sb_open_t > 0.003;
         let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
         let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
         let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
         let docked_sb_backdrop_at_z0 = docked_sb_visible
             && !immersive_viz_active
+            && self.album_bg_expand.is_some()
             && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
 
         if docked_sb_backdrop_at_z0 {
