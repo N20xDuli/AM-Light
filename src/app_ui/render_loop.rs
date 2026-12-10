@@ -1362,7 +1362,9 @@ impl AppUi {
             }
             return;
         }
-        if lyr_open_t > 0.004 && self.lyrics_view.show_queue {
+        if lyr_open_t > 0.004
+            && (self.lyrics_view.show_queue || self.lyrics_view.queue_panel_spring.value > 0.01)
+        {
             self.sync_lyrics_queue_if_needed(false);
             if let Some(urls) = self
                 .lyrics_view

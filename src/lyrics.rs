@@ -701,9 +701,9 @@ impl Spring1D {
         }
     }
 
-    /// `SyncedLyricsViewController.Specs.lineChangeSpringTimingParameters()` -> (1.0, 100.0, 18.0)
+    /// Fluid line-scroll spring (`(1.0, 92.0, 16.0)`, zeta ≈ 0.834 — supple organic cushion settle)
     pub const fn line_change(initial: f32) -> Self {
-        Self::new(initial, 1.0, 100.0, 18.0)
+        Self::new(initial, 1.0, 92.0, 16.0)
     }
 
     /// `SyncedLyricsViewController.Specs.liftSpringTimingParameters()` -> (1.0, 14.0, 7.0)
@@ -711,9 +711,9 @@ impl Spring1D {
         Self::new(initial, 1.0, 14.0, 7.0)
     }
 
-    /// Crisp per-character (`字`) float spring (critically damped, smooth organic wave)
+    /// Responsive per-character (`字`) float spring (`(1.0, 135.0, 18.2)`, zeta ≈ 0.783 — buoyant ~190ms rise)
     pub const fn char_lift(initial: f32) -> Self {
-        Self::new(initial, 1.0, 30.0, 11.2)
+        Self::new(initial, 1.0, 135.0, 18.2)
     }
 
     /// `SyncedLyricsViewController.Specs.highlightSpringTimingParameters(highlighted:)`
@@ -801,11 +801,11 @@ impl LineAnimState {
             y_spring: Spring1D::line_change(initial_y),
             pending_target_y: initial_y,
             stagger_delay_rem: 0.0,
-            scale_spring: Spring1D::new(0.98, 1.0, 115.0, 21.6),
+            scale_spring: Spring1D::new(LyricsAnimator::DESELECTED_SCALE, 1.0, 108.0, 17.5),
             press_spring: Spring1D::new(1.0, 2.0, 300.0, 50.0),
-            // Critically damped so active_blend and blur_spring ramp promptly & smoothly without ringing
-            active_blend: Spring1D::new(0.0, 1.0, 128.0, 22.8),
-            blur_spring: Spring1D::new(0.0, 1.0, 138.0, 23.5),
+            // Smooth lightly-damped active blend & blur springs so lines glide organically into focus
+            active_blend: Spring1D::new(0.0, 1.0, 115.0, 18.8),
+            blur_spring: Spring1D::new(0.0, 1.0, 122.0, 20.4),
             syllable_lifts: vec![Spring1D::syllable_lift(0.0); syllable_count],
             bg_syllable_lifts: vec![Spring1D::syllable_lift(0.0); bg_syllable_count],
             char_lifts: vec![Spring1D::char_lift(0.0); char_count],
@@ -920,7 +920,7 @@ impl LyricsAnimator {
     pub const SYLLABLE_LIFT_PX: f32 = 2.0; // Specs.syllableLift = 2.0 (+488)
     pub const CHAR_LIFT_PX: f32 = 3.2; // Per-character (`字`) vertical float distance
     pub const EMPHASIZING_SCALE_DELTA: f32 = 0.14; // Specs.emphasizingScaleRange = 1.0...1.14 (+216)
-    pub const DESELECTED_SCALE: f32 = 0.98; // Specs.deselectedTransform = 0.98 (+280)
+    pub const DESELECTED_SCALE: f32 = 0.965; // Subtle organic depth scale between active and inactive lines
     pub const BG_VOCALS_TOP_SPACING: f32 = 15.0; // Specs.backgroundVocalsTopSpacing = 15.0 (+88)
     pub const INTERLUDE_MIN_SEC: f64 = 7.0; // Specs.instrumentalBreakVisualizationMinSeconds = 7.0 (+464)
     pub const INTERLUDE_HEIGHT: f32 = 40.0; // Specs.instrumentalBreakViewHeight = 40.0 (+480)
@@ -1458,13 +1458,14 @@ impl LyricsAnimator {
             } else if (st.pending_target_y - desired_y).abs() > 0.5 {
                 st.pending_target_y = desired_y;
                 if line_changed && self.user_scroll_until.is_none() && active_1.is_some() {
-                    // Cascade wave stagger: lines from anchor downward stagger by 50ms each (`Specs.lineDelay = 0.05`)
-                    let rank = if i >= scroll_ref_idx {
-                        (i - scroll_ref_idx).min(9)
+                    // Bidirectional cascade wave stagger: lines from anchor downward stagger by 50ms each,
+                    // while recently passed lines above anchor follow with a subtle 24ms ripple so the
+                    // whole lyric column breathes organically instead of moving as a rigid top slab.
+                    st.stagger_delay_rem = if i >= scroll_ref_idx {
+                        ((i - scroll_ref_idx).min(9) as f32) * Self::LINE_DELAY_SEC
                     } else {
-                        0
+                        ((scroll_ref_idx - i).min(4) as f32) * 0.024
                     };
-                    st.stagger_delay_rem = (rank as f32) * Self::LINE_DELAY_SEC;
                 } else if st.stagger_delay_rem <= 0.0 {
                     st.y_spring.target = desired_y;
                 }

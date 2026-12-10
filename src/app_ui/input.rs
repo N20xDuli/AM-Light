@@ -1590,9 +1590,11 @@ impl AppUi {
                 self.spawn_pick_local_lyrics_dialog();
             }
             LyricsHitAction::ToggleLyricsVisible => {
-                self.lyrics_view.show_lyrics = !self.lyrics_view.show_lyrics;
-                if self.lyrics_view.show_lyrics {
+                if self.lyrics_view.show_queue {
                     self.lyrics_view.show_queue = false;
+                    self.lyrics_view.show_lyrics = true;
+                } else {
+                    self.lyrics_view.show_lyrics = !self.lyrics_view.show_lyrics;
                 }
             }
             LyricsHitAction::ToggleLyricsQueue => {

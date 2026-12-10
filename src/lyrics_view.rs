@@ -31,7 +31,7 @@ pub const LATIN_EMPHASIS_FLOAT_PEAK_MAX_DIP: f32 = 2.8;
 
 /// Restrained maximum vertical shear (`M12`) for localized CJK frontier wave motion (~25% of
 /// legacy `0.14`), preserving crisp unbroken ideograph strokes with zero glyph stretching.
-pub const CJK_LOCALIZED_WAVE_MAX_SHEAR: f32 = 0.036;
+pub const CJK_LOCALIZED_WAVE_MAX_SHEAR: f32 = 0.055;
 
 /// Tight Gaussian frontier kernel sigma (normalized `[0..1]` progress, concentrating CJK wave
 /// motion strictly within ~0.6–0.8 char around the active sweep frontier).
@@ -332,21 +332,24 @@ pub fn eval_lyric_line_render_blur(
 ) -> (bool, f32) {
     let keep_sharp = is_line_selected || is_bg_active;
     let aw = active_w.clamp(0.0, 1.0);
+    let instant_sharp_ctx = reduce_motion || is_hovered || user_scrolling;
     let use_vector_layer = if has_word_sync || has_bg_word_sync {
         keep_sharp || aw > 0.72
     } else {
-        keep_sharp
-            || (aw > 0.72
-                && (reduce_motion || is_hovered || user_scrolling || blur_spring_val <= 0.12))
+        (keep_sharp && (instant_sharp_ctx || blur_spring_val <= 0.14))
+            || (aw > 0.72 && (instant_sharp_ctx || blur_spring_val <= 0.12))
     };
     if use_vector_layer {
         return (true, 0.0);
     }
-    let handoff_raw = ((0.72 - aw) / 0.72).clamp(0.0, 1.0);
-    let handoff_blur = handoff_raw * handoff_raw * (3.0 - 2.0 * handoff_raw);
-    let sigma = if reduce_motion || is_hovered || user_scrolling {
+    let sigma = if instant_sharp_ctx {
         0.0
+    } else if keep_sharp {
+        // Line-synced incoming line smoothly glides from blurred -> crisp via `blur_spring`
+        blur_spring_val.clamp(0.0, 6.2)
     } else {
+        let handoff_raw = ((0.72 - aw) / 0.72).clamp(0.0, 1.0);
+        let handoff_blur = handoff_raw * handoff_raw * (3.0 - 2.0 * handoff_raw);
         (blur_spring_val * handoff_blur).clamp(0.0, 6.2)
     };
     (false, sigma)
@@ -787,23 +790,24 @@ pub fn eval_restrained_cjk_wave_motion(
     if !cjk_wave_enabled {
         return (lift_y, 0.0);
     }
-    if prog <= 0.02 {
+    if prog <= 0.0 {
         return (0.0, 0.0);
     }
-    if prog >= 0.98 {
+    if prog >= 0.995 {
         return (lift_y, 0.0);
     }
     let p = prog.clamp(0.0, 1.0);
     let dist = p - 0.50;
     let sigma = CJK_LOCALIZED_WAVE_SIGMA;
     let kernel = (-0.5 * (dist / sigma) * (dist / sigma)).exp();
-    let edge_env = ((p - 0.02) / 0.14).clamp(0.0, 1.0) * ((0.98 - p) / 0.14).clamp(0.0, 1.0);
+    let edge_env = (p / 0.14).clamp(0.0, 1.0) * ((1.0 - p) / 0.14).clamp(0.0, 1.0);
     let local_env = kernel * edge_env;
 
+    // C1-continuous lift curve (0 -> lift_y) with zero step discontinuity at entry
     let smooth_p = p * p * (3.0 - 2.0 * p);
-    let center_lift = lift_y * (0.28 + 0.72 * smooth_p);
+    let center_lift = lift_y * smooth_p;
 
-    let raw_slope = (-lift_y / glyph_w.max(20.0)) * 0.32 * local_env;
+    let raw_slope = (-lift_y / glyph_w.max(20.0)) * 0.52 * local_env;
     let signed_shear = if is_rtl { -raw_slope } else { raw_slope };
     let shear_m12 = signed_shear.clamp(
         -CJK_LOCALIZED_WAVE_MAX_SHEAR,
@@ -1508,6 +1512,8 @@ pub struct LyricsViewState {
     pub cover_vel: f32,
     /// Nonlinear spring (`0.0` = split left-column layout, `1.0` = centered instrumental/no-lyrics stage)
     pub center_layout_spring: Spring1D,
+    /// Smooth cross-slide/crossfade spring for the right-column Up Next Queue (`0.0` = lyrics/none, `1.0` = queue)
+    pub queue_panel_spring: Spring1D,
     pub loading_hold_sec: f32,
     pub hit_zones: Vec<LyricsHitZone>,
     pub lyrics_column_rect: RectF,
@@ -1627,6 +1633,7 @@ impl Default for LyricsViewState {
             cover_scale: 0.86,
             cover_vel: 0.0,
             center_layout_spring: Spring1D::new(0.0, 1.0, 92.0, 19.8),
+            queue_panel_spring: Spring1D::new(0.0, 1.0, 210.0, 28.0),
             loading_hold_sec: 0.0,
             hit_zones: Vec::with_capacity(64),
             lyrics_column_rect: RectF::default(),
@@ -2179,6 +2186,7 @@ impl LyricsViewState {
         });
         let pill_settling = (self.bottom_pill_alpha - self.bottom_pill_target).abs() > 0.008;
         !self.center_layout_spring.is_settled_norm()
+            || !self.queue_panel_spring.is_settled_norm()
             || self.cover_vel.abs() > 0.01
             || corner_settling
             || pill_settling
@@ -2552,6 +2560,15 @@ impl LyricsViewState {
             self.center_layout_spring.snap(self.center_layout_spring.target);
         } else {
             self.center_layout_spring.step(dt);
+        }
+        self.queue_panel_spring.target = if self.show_queue { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.queue_panel_spring.snap(self.queue_panel_spring.target);
+        } else {
+            self.queue_panel_spring.step(dt);
+            if self.queue_panel_spring.is_settled_norm() {
+                self.queue_panel_spring.snap(self.queue_panel_spring.target);
+            }
         }
 
         // Loading 3-dots breathing wave + match-success blur reveal transition (per-track reset)
@@ -3235,7 +3252,10 @@ impl LyricsViewState {
         };
         self.last_draw_cover_rect = cov_rect;
         self.last_draw_had_motion_cover = drew_motion;
-        self.last_draw_right_col_rect = if self.show_queue || (self.show_lyrics && center_t <= 0.85) {
+        self.last_draw_right_col_rect = if self.show_queue
+            || self.queue_panel_spring.value > 0.01
+            || (self.show_lyrics && center_t <= 0.85)
+        {
             right_col
         } else {
             RectF::default()
@@ -3558,99 +3578,104 @@ impl LyricsViewState {
         self.bottom_pill_hotzone =
             bottom_pill_hotzone_rect(win_rect, bp_left_guard, bp_right_guard);
 
-        // --- Draw Right Column: Up Next Queue OR SyncedLyricsViewController ---
+        // --- Draw Right Column: Up Next Queue <-> SyncedLyricsViewController smooth cross-slide/crossfade ---
         let right_col_alpha = ((1.0 - center_t * 1.38).clamp(0.0, 1.0) * sa).clamp(0.0, 1.0);
-        if self.show_queue {
-            if right_col_alpha > 0.01 {
-                let shifted_right = RectF::new(
-                    right_col.x + (1.0 - right_col_alpha) * 32.0,
-                    right_col.y,
-                    right_col.w,
-                    right_col.h,
-                );
-                self.draw_queue_column(
-                    r,
-                    shifted_right,
-                    smtc,
-                    hovered_pt,
-                    mouse_down,
-                    ctrl_scale,
-                    right_col_alpha,
-                );
-            }
-            self.was_showing_queue = true;
-        } else {
-            self.was_showing_queue = false;
-            if self.show_lyrics && right_col_alpha > 0.01 {
-                let shifted_right = RectF::new(
-                    right_col.x + (1.0 - right_col_alpha) * 32.0,
-                    right_col.y,
-                    right_col.w,
-                    right_col.h,
-                );
+        let q_raw = self.queue_panel_spring.value.clamp(0.0, 1.0);
+        let q_t = q_raw * q_raw * (3.0 - 2.0 * q_raw);
+        let lyr_t = (1.0 - q_t).clamp(0.0, 1.0);
+        let lyr_col_alpha = (lyr_t * right_col_alpha).clamp(0.0, 1.0);
+        let queue_col_alpha = (q_t * right_col_alpha).clamp(0.0, 1.0);
 
-                if let Some(lyr) = lyrics.filter(|_| !is_lyrics_instrumental) {
-                    let effective_raw = self.end_latched_playhead.unwrap_or(smtc.position_sec);
-                    let synced_playhead = if self.end_latched_playhead.is_some() {
-                        self.calibrated_playhead(effective_raw)
-                    } else if self.last_raw_playhead_sec >= 0.0
-                        && (smtc.position_sec - self.last_raw_playhead_sec).abs() <= 0.25
-                        && (self.sync_offset_sec - self.last_calibrated_offset_sec).abs() < 1e-6
-                    {
-                        self.synced_playhead_sec
-                    } else {
-                        let t = self.calibrated_playhead(smtc.position_sec);
-                        self.last_raw_playhead_sec = smtc.position_sec;
-                        self.last_calibrated_offset_sec = self.sync_offset_sec;
-                        self.synced_playhead_sec = t;
-                        t
-                    };
-                    self.draw_synced_lyrics_column(
-                        r,
-                        win_rect,
-                        shifted_right,
-                        lyr,
-                        lyrics_key,
-                        synced_playhead,
-                        hovered_pt,
-                        reduce_motion,
-                        non_emph_fx,
-                        auto_emphasis,
-                        tagged_emphasis_fx,
-                        auto_emphasis_fx,
-                        frontier_wave,
-                        end_hold_glow,
-                        right_col_alpha,
-                    );
-                    if self.loading_dots_exit > 0.01 {
-                        self.draw_loading_dots(
-                            r,
-                            shifted_right,
-                            ctrl_scale,
-                            self.loading_dots_exit,
-                            right_col_alpha,
-                            reduce_motion,
-                        );
-                    }
+        if self.show_lyrics && lyr_col_alpha > 0.01 {
+            let lyr_dx = (1.0 - right_col_alpha) * 32.0 - q_t * 24.0;
+            let shifted_right = RectF::new(
+                right_col.x + lyr_dx,
+                right_col.y,
+                right_col.w,
+                right_col.h,
+            );
+
+            if let Some(lyr) = lyrics.filter(|_| !is_lyrics_instrumental) {
+                let effective_raw = self.end_latched_playhead.unwrap_or(smtc.position_sec);
+                let synced_playhead = if self.end_latched_playhead.is_some() {
+                    self.calibrated_playhead(effective_raw)
+                } else if self.last_raw_playhead_sec >= 0.0
+                    && (smtc.position_sec - self.last_raw_playhead_sec).abs() <= 0.25
+                    && (self.sync_offset_sec - self.last_calibrated_offset_sec).abs() < 1e-6
+                {
+                    self.synced_playhead_sec
                 } else {
-                    let dots_env = if lyrics_loading {
-                        1.0
-                    } else {
-                        self.loading_dots_exit
-                    };
-                    if dots_env > 0.01 {
-                        self.draw_loading_dots(
-                            r,
-                            shifted_right,
-                            ctrl_scale,
-                            dots_env,
-                            right_col_alpha,
-                            reduce_motion,
-                        );
-                    }
+                    let t = self.calibrated_playhead(smtc.position_sec);
+                    self.last_raw_playhead_sec = smtc.position_sec;
+                    self.last_calibrated_offset_sec = self.sync_offset_sec;
+                    self.synced_playhead_sec = t;
+                    t
+                };
+                self.draw_synced_lyrics_column(
+                    r,
+                    win_rect,
+                    shifted_right,
+                    lyr,
+                    lyrics_key,
+                    synced_playhead,
+                    hovered_pt,
+                    reduce_motion,
+                    non_emph_fx,
+                    auto_emphasis,
+                    tagged_emphasis_fx,
+                    auto_emphasis_fx,
+                    frontier_wave,
+                    end_hold_glow,
+                    lyr_col_alpha,
+                );
+                if self.loading_dots_exit > 0.01 {
+                    self.draw_loading_dots(
+                        r,
+                        shifted_right,
+                        ctrl_scale,
+                        self.loading_dots_exit,
+                        lyr_col_alpha,
+                        reduce_motion,
+                    );
+                }
+            } else {
+                let dots_env = if lyrics_loading {
+                    1.0
+                } else {
+                    self.loading_dots_exit
+                };
+                if dots_env > 0.01 {
+                    self.draw_loading_dots(
+                        r,
+                        shifted_right,
+                        ctrl_scale,
+                        dots_env,
+                        lyr_col_alpha,
+                        reduce_motion,
+                    );
                 }
             }
         }
+
+        if queue_col_alpha > 0.01 {
+            let q_dx = ((1.0 - right_col_alpha) * 32.0).max((1.0 - q_t) * 26.0);
+            let shifted_right = RectF::new(
+                right_col.x + q_dx,
+                right_col.y,
+                right_col.w,
+                right_col.h,
+            );
+            self.draw_queue_column(
+                r,
+                shifted_right,
+                smtc,
+                hovered_pt,
+                mouse_down,
+                ctrl_scale,
+                queue_col_alpha,
+            );
+        }
+        self.was_showing_queue = self.show_queue;
 
         // Bottom-Right Floating Controls Capsule (hidden cleanly in Immersive Mode until mouse nears bottom-right)
         if a_br > 0.02 {
@@ -4428,7 +4453,7 @@ impl LyricsViewState {
             );
             // Reuse the EXACT clipped `hit_pill` & `edge_fade >= 0.25` predicate computed in Pass 1:
             // heavily edge-faded or out-of-clip rows never draw hover pills or register `SeekToSec`!
-            let is_hov = pl.is_hov;
+            let is_hov = !self.show_queue && pl.is_hov;
             if let Some(clipped_hit) = pl.clipped_hit_pill {
                 if is_hov {
                     hovered_line_now = Some(i);
@@ -4439,12 +4464,14 @@ impl LyricsViewState {
                         Color::rgba(255, 255, 255, 0.08 * col_alpha * reveal_opacity_mul),
                     );
                 }
-                let seek_target = (line.start_sec - self.sync_offset_sec).max(0.0);
-                self.hit_zones.push(LyricsHitZone {
-                    rect: clipped_hit,
-                    action: LyricsHitAction::SeekToSec(seek_target),
-                    line_idx: Some(i),
-                });
+                if !self.show_queue {
+                    let seek_target = (line.start_sec - self.sync_offset_sec).max(0.0);
+                    self.hit_zones.push(LyricsHitZone {
+                        rect: clipped_hit,
+                        action: LyricsHitAction::SeekToSec(seek_target),
+                        line_idx: Some(i),
+                    });
+                }
             }
 
             let combined_scale = st.scale_spring.value * st.press_spring.value;
@@ -5857,7 +5884,7 @@ impl LyricsViewState {
                 false,
             );
 
-            if hit_r.h > 2.0 && col_alpha > 0.25 {
+            if self.show_queue && hit_r.h > 2.0 && col_alpha > 0.25 {
                 self.hit_zones.push(LyricsHitZone {
                     rect: hit_r,
                     action: LyricsHitAction::JumpLyricsQueueIndex(idx),
@@ -7458,5 +7485,91 @@ mod glow_tier_ttl_tests {
         assert!((p_rm.peak_scale - 1.0).abs() < 1e-5);
         assert!(!p_rm.emph_float_enabled);
         assert!(!p_rm.latin_char_float_enabled);
+    }
+
+    #[test]
+    fn queue_panel_spring_animates_smoothly_while_playing_and_closing_when_idle() {
+        let lrc = "[00:01.00]First line\n[00:05.00]Second line\n";
+        let parsed = crate::lyrics::parse_any_lyrics_file(lrc).expect("parse lrc");
+        let mut lv = LyricsViewState::default();
+        lv.show_lyrics = true;
+        lv.show_queue = false;
+        lv.center_layout_spring.snap(0.0);
+        lv.queue_panel_spring.snap(0.0);
+
+        // Playing with synced lyrics: center_layout_spring stays settled at 0.0,
+        // while queue_panel_spring smoothly animates 0 -> 1 on open and 1 -> 0 on close.
+        lv.show_queue = true;
+        lv.step(Some(&parsed), false, "track-1", 2.0, true, 0.0, None, 720.0, 0.016, false, true);
+        assert!(
+            lv.queue_panel_spring.value > 0.01 && lv.queue_panel_spring.value < 0.99,
+            "opening queue while playing must animate smoothly instead of snapping, got {}",
+            lv.queue_panel_spring.value
+        );
+        assert!(lv.has_active_layout_motion());
+
+        for _ in 0..45 {
+            lv.step(Some(&parsed), false, "track-1", 2.0, true, 0.0, None, 720.0, 0.016, false, true);
+        }
+        assert!(
+            (lv.queue_panel_spring.value - 1.0).abs() < 0.02,
+            "queue_panel_spring must settle near 1.0, got {}",
+            lv.queue_panel_spring.value
+        );
+
+        // Close queue while playing -> must animate back 1 -> 0 smoothly
+        lv.show_queue = false;
+        lv.step(Some(&parsed), false, "track-1", 2.0, true, 0.0, None, 720.0, 0.016, false, true);
+        assert!(
+            lv.queue_panel_spring.value > 0.05 && lv.queue_panel_spring.value < 0.98,
+            "closing queue while playing must animate smoothly instead of snapping, got {}",
+            lv.queue_panel_spring.value
+        );
+        assert!(lv.has_active_layout_motion());
+        for _ in 0..45 {
+            lv.step(Some(&parsed), false, "track-1", 2.0, true, 0.0, None, 720.0, 0.016, false, true);
+        }
+        assert!(lv.queue_panel_spring.value < 0.01);
+
+        // Reduce motion snaps immediately
+        lv.show_queue = true;
+        lv.step(Some(&parsed), false, "track-1", 2.0, true, 0.0, None, 720.0, 0.016, true, true);
+        assert!((lv.queue_panel_spring.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lyrics_motion_physics_are_continuous_responsive_and_glide_into_focus() {
+        // 1. CJK wave motion is C1-continuous from prog=0.0 with zero step jump at 0.02
+        let (lift_0, shear_0) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.0, false, true);
+        let (lift_025, _) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.025, false, true);
+        let (lift_50, shear_50) = eval_restrained_cjk_wave_motion(-3.2, 42.0, 0.50, false, true);
+        assert_eq!(lift_0, 0.0);
+        assert_eq!(shear_0, 0.0);
+        assert!(
+            lift_025.abs() < 0.05,
+            "entry lift at prog=0.025 must have no hard step jump (got {lift_025})"
+        );
+        assert!((lift_50 - -1.6).abs() < 0.05);
+        assert!(shear_50.abs() > 0.015 && shear_50.abs() <= CJK_LOCALIZED_WAVE_MAX_SHEAR);
+
+        // 2. Responsive char_lift spring reaches >75% of target within 200ms
+        let mut sp = Spring1D::char_lift(0.0);
+        sp.target = -3.2;
+        for _ in 0..12 {
+            sp.step(0.016);
+        }
+        assert!(
+            sp.value < -2.4,
+            "char_lift must respond promptly (~200ms) instead of crawling, got {}",
+            sp.value
+        );
+
+        // 3. Line-synced incoming selected line smoothly glides from blurred -> crisp via blur_spring
+        let (vec_blurred, sigma_mid) =
+            eval_lyric_line_render_blur(false, false, true, false, 0.35, 1.4, false, false, false);
+        assert!(!vec_blurred && (sigma_mid - 1.4).abs() < 1e-4);
+        let (vec_sharp, sigma_sharp) =
+            eval_lyric_line_render_blur(false, false, true, false, 0.90, 0.08, false, false, false);
+        assert!(vec_sharp && sigma_sharp == 0.0);
     }
 }
