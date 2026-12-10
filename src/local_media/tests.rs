@@ -1990,3 +1990,88 @@ fn test_sylt_word_level_vs_line_level_and_syllable_frame_priority() {
     assert!(looks_like_syllable_synced_lyrics_text(&extracted));
     assert!(extracted.contains("逐"));
 }
+
+#[test]
+fn local_media_file_size_formatting_and_bundle_metadata_exposure() {
+    assert_eq!(format_file_size_mb(0), "--");
+    assert_eq!(format_file_size_mb(512), "512B");
+    assert_eq!(format_file_size_mb(845 * 1024), "845K");
+    assert_eq!(format_file_size_mb((12.4 * 1024.0 * 1024.0) as u64), "12.4M");
+    assert_eq!(format_file_size_mb((90.2 * 1024.0 * 1024.0) as u64), "90.2M");
+    assert_eq!(
+        format_file_size_mb((1.25 * 1024.0 * 1024.0 * 1024.0) as u64),
+        "1.25G"
+    );
+
+    assert_eq!(
+        extract_parent_folder_from_track_id("local:D:\\Music\\Lossless\\01.flac").as_deref(),
+        Some("D:\\Music\\Lossless")
+    );
+    assert_eq!(
+        extract_parent_folder_from_track_id("local:0123456789abcdef0123"),
+        None
+    );
+
+    // DiskIndexEntry backward compatibility when legacy cache omits `file_size`
+    let legacy_json = r#"{"mtime_secs":100,"title":"Legacy","artist":"Art","album":"Alb","track_number":null,"year":null,"duration_sec":120.0,"sample_rate":44100,"bit_depth":16,"bitrate_kbps":320,"codec":"FLAC","audio_traits":[],"artwork_url":null}"#;
+    let parsed: DiskIndexEntry = serde_json::from_str(legacy_json).expect("legacy DiskIndexEntry");
+    assert_eq!(parsed.file_size, 0);
+
+    // Real scan populates `track_file_sizes`, `track_folder_paths`, and `find_local_track_file_size`
+    let tmp = std::env::temp_dir().join(format!(
+        "amlight_local_size_meta_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(11)
+    ));
+    let sub_dir = tmp.join("StudioMaster");
+    fs::create_dir_all(&sub_dir).expect("mkdir");
+    let wav_path = sub_dir.join("01 - Horizon.wav");
+    let payload = vec![0u8; 4096];
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + payload.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&44_100u32.to_le_bytes());
+    wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&payload);
+    fs::write(&wav_path, &wav).expect("write wav");
+
+    let src = LocalNasSource {
+        id: make_source_id(LocalSourceKind::LocalFolder, &tmp.to_string_lossy()),
+        name: "TestSize".to_string(),
+        kind: LocalSourceKind::LocalFolder,
+        path_or_url: tmp.to_string_lossy().to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        recursive: true,
+    };
+    let (recs, pls, warns, _) = scan_local_and_smb_sources_with_index(vec![src.clone()], None);
+    let snap = build_snapshot(&[src], "fp-size-test".to_string(), recs, pls, Vec::new(), warns);
+    assert_eq!(snap.bundle.songs.len(), 1);
+    let tid = &snap.bundle.songs[0].id;
+    assert_eq!(
+        snap.bundle.track_file_sizes.get(tid).copied(),
+        Some(wav.len() as u64)
+    );
+    assert_eq!(find_local_track_file_size(tid), Some(wav.len() as u64));
+    let folder = snap
+        .bundle
+        .track_folder_paths
+        .get(tid)
+        .expect("folder path");
+    assert!(folder.ends_with("StudioMaster"), "unexpected folder: {folder}");
+    assert_eq!(find_local_track_folder_path(tid).as_deref(), Some(folder.as_str()));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

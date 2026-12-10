@@ -1415,6 +1415,11 @@ pub(super) fn build_local_track_record(
         sample_rate: entry.sample_rate,
         bit_depth: entry.bit_depth,
         track_number: entry.track_number,
+        file_size_bytes: if entry.file_size > 0 {
+            entry.file_size
+        } else {
+            file_size
+        },
         mtime_secs,
         folder_id,
         folder_name: if folder_name.is_empty() {

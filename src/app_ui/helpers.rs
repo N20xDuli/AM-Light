@@ -1488,9 +1488,19 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::RemoveLyricsLibraryDir(_) => "RemoveLyricsLibraryDir",
         UiAction::PickLocalAudioFiles => "PickLocalAudioFiles",
         UiAction::SetLocalMusicSubTab(_) => "SetLocalMusicSubTab",
+        UiAction::SetLocalMusicTab(_) => "SetLocalMusicTab",
+        UiAction::SelectLocalMasterGroup { .. } => "SelectLocalMasterGroup",
+        UiAction::PlayLocalVisibleTracks { .. } => "PlayLocalVisibleTracks",
         UiAction::PlayLocalMusicShuffled => "PlayLocalMusicShuffled",
         UiAction::FocusLocalFilter | UiAction::ClearLocalFilter => "LocalFilter",
         UiAction::ToggleLocalSourcesChips => "ToggleLocalSourcesChips",
+        UiAction::ToggleLocalMoreMenu | UiAction::CloseLocalMoreMenu => "LocalMoreMenu",
+        UiAction::BatchMatchLocalMetadata => "BatchMatchLocalMetadata",
+        UiAction::OpenLocalFolderPickerModal
+        | UiAction::CloseLocalFolderPickerModal
+        | UiAction::ToggleLocalFolderModalEntry(_)
+        | UiAction::AddFolderInLocalFolderModal
+        | UiAction::ConfirmLocalFolderPickerModal => "LocalFolderPickerModal",
         UiAction::RevealLocalTrackInExplorer(_) => "RevealLocalTrackInExplorer",
         UiAction::StartQQQrLogin(_) | UiAction::CancelQQQrLogin => "QQQrLogin",
         UiAction::ToggleLyricsAutoHideTradZhTranslation => "ToggleLyricsAutoHideTradZhTranslation",
@@ -1499,7 +1509,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ToggleLyricsFontItalic => "ToggleLyricsFontItalic",
         UiAction::ImportLyricsCustomFont => "ImportLyricsCustomFont",
         UiAction::ResetLyricsCustomFont => "ResetLyricsCustomFont",
-        UiAction::RescanLocalLibrary => "RescanLocalLibrary",
+        UiAction::RescanLocalLibrary | UiAction::RescanLocalMedia => "RescanLocalLibrary",
         UiAction::SelectOutputDevice(_) | UiAction::SelectFollowSystemDefaultOutput => {
             "SelectOutputDevice"
         }

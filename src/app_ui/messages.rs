@@ -746,6 +746,8 @@ impl AppUi {
 
                     // Always update decoupled standalone Local Music collections regardless of active streaming backend!
                     self.local_songs = bundle.songs.clone();
+                    self.local_track_file_sizes = bundle.track_file_sizes;
+                    self.local_track_folder_paths = bundle.track_folder_paths;
                     self.local_albums = albums.clone();
                     self.local_artists = artists.clone();
                     self.local_folders = folders.clone();
@@ -865,6 +867,7 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::LocalCoversBatchRematchFinished { matched_count } => {
+                    self.local_cover_match_running = false;
                     if matched_count > 0 {
                         self.set_banner(
                             format!("已为 {matched_count} 首本地歌曲补全封面"),
@@ -968,34 +971,39 @@ impl AppUi {
                     self.set_banner(message, !ok);
                 }
                 AsyncMsg::LocalFolderPicked(path) => {
-                    let path_str = path.to_string_lossy().to_string();
-                    if !path_str.trim().is_empty() {
-                        let id = local_media::make_source_id(LocalSourceKind::LocalFolder, &path_str);
-                        if self.settings.local_sources.iter().any(|s| s.id == id) {
-                            self.set_banner("该音乐文件夹已在列表之中，正在重新扫描...".to_string(), false);
+                    let path_str = path.to_string_lossy().trim().to_string();
+                    if !path_str.is_empty() {
+                        if let Some(ref mut modal) = self.local_folder_modal {
+                            Self::upsert_folder_modal_entry(modal, &path_str);
+                            self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
                         } else {
-                            let name = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| path_str.clone());
-                            self.settings.local_sources.push(LocalNasSource {
-                                id,
-                                name,
-                                kind: LocalSourceKind::LocalFolder,
-                                path_or_url: path_str,
-                                username: String::new(),
-                                password: String::new(),
-                                enabled: true,
-                                recursive: true,
-                            });
-                            sync_backend_runtime_globals(&self.settings);
-                            self.save_settings();
-                            self.set_banner("已添加本地音乐文件夹，正在扫描曲库...".to_string(), false);
+                            let id = local_media::make_source_id(LocalSourceKind::LocalFolder, &path_str);
+                            if self.settings.local_sources.iter().any(|s| s.id == id) {
+                                self.set_banner("该音乐文件夹已在列表之中，正在重新扫描...".to_string(), false);
+                            } else {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| path_str.clone());
+                                self.settings.local_sources.push(LocalNasSource {
+                                    id,
+                                    name,
+                                    kind: LocalSourceKind::LocalFolder,
+                                    path_or_url: path_str,
+                                    username: String::new(),
+                                    password: String::new(),
+                                    enabled: true,
+                                    recursive: true,
+                                });
+                                sync_backend_runtime_globals(&self.settings);
+                                self.save_settings();
+                                self.set_banner("已添加本地音乐文件夹，正在扫描曲库...".to_string(), false);
+                            }
+                            self.sync_local_library_watcher_and_lyrics_index();
+                            self.scan_local_library(true);
                         }
-                        self.sync_local_library_watcher_and_lyrics_index();
-                        self.scan_local_library(true);
                     }
                 }
                 AsyncMsg::LocalAudioFilesPicked(paths) => {
@@ -1029,6 +1037,22 @@ impl AppUi {
                         }
                     } else {
                         let n = tracks.len();
+                        let mut added_to_local = false;
+                        for tr in &tracks {
+                            if let Some(sz) = local_media::find_local_track_file_size(&tr.id) {
+                                self.local_track_file_sizes.insert(tr.id.clone(), sz);
+                            }
+                            if let Some(fp) = local_media::find_local_track_folder_path(&tr.id) {
+                                self.local_track_folder_paths.insert(tr.id.clone(), fp);
+                            }
+                            if !self.local_songs.iter().any(|existing| existing.id == tr.id) {
+                                self.local_songs.push(tr.clone());
+                                added_to_local = true;
+                            }
+                        }
+                        if added_to_local {
+                            self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                        }
                         // Never force-switch `settings.playback_backend` when opening/dropping local audio:
                         // play seamlessly via `PlaybackBackend::Local` while preserving the user's active source!
                         self.play_tracks_async_for_backend(

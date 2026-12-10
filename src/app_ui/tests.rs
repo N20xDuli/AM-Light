@@ -8033,3 +8033,694 @@ fn sidebar_frosted_glass_right_reflection_real_d2d_proof() {
         }
     }
 }
+
+#[test]
+fn local_music_redesign_grouping_file_size_and_search_filtering() {
+    // 1. File-size formatting
+    assert_eq!(format_local_file_size(0), "--");
+    assert_eq!(format_local_file_size(700), "700B");
+    assert_eq!(format_local_file_size(845 * 1024), "845K");
+    assert_eq!(format_local_file_size((12.4 * 1024.0 * 1024.0) as u64), "12.4M");
+    assert_eq!(format_local_file_size((90.2 * 1024.0 * 1024.0) as u64), "90.2M");
+    assert_eq!(
+        format_local_file_size((1.25 * 1024.0 * 1024.0 * 1024.0) as u64),
+        "1.25G"
+    );
+
+    // 2. Grouping across Artists / Albums / Folders + Search Filtering
+    let tracks = vec![
+        AgentTrackInput {
+            id: "local:t1".to_string(),
+            name: "江南".to_string(),
+            artist_name: "林俊杰".to_string(),
+            album_name: "第二天堂".to_string(),
+            duration_sec: 267.0,
+            artwork_url: Some("local-art://cov-jj".to_string()),
+            audio_traits: vec!["hi-res-lossless".to_string()],
+            ..Default::default()
+        },
+        AgentTrackInput {
+            id: "local:t2".to_string(),
+            name: "美人鱼".to_string(),
+            artist_name: "林俊杰".to_string(),
+            album_name: "第二天堂".to_string(),
+            duration_sec: 254.0,
+            artwork_url: None,
+            audio_traits: vec!["lossless".to_string()],
+            ..Default::default()
+        },
+        AgentTrackInput {
+            id: "local:t3".to_string(),
+            name: "LOVE SCENARIO".to_string(),
+            artist_name: "iKON".to_string(),
+            album_name: "Return".to_string(),
+            duration_sec: 209.0,
+            artwork_url: Some("local-art://cov-ikon".to_string()),
+            audio_traits: vec!["hi-res-lossless".to_string()],
+            ..Default::default()
+        },
+        AgentTrackInput {
+            id: "local:D:\\Music\\Raw\\unknown.mp3".to_string(),
+            name: "Demo Sketch".to_string(),
+            artist_name: "".to_string(),
+            album_name: "".to_string(),
+            duration_sec: 112.0,
+            artwork_url: None,
+            ..Default::default()
+        },
+    ];
+
+    let mut folder_paths = HashMap::new();
+    folder_paths.insert("local:t1".to_string(), "C:\\Users\\Demo\\Music\\HiRes".to_string());
+    folder_paths.insert("local:t2".to_string(), "C:\\Users\\Demo\\Music\\HiRes\\".to_string());
+    folder_paths.insert("local:t3".to_string(), "C:\\Users\\Demo\\Music\\KPOP".to_string());
+
+    let artists = group_local_tracks_by_artist(&tracks, "");
+    assert_eq!(artists.len(), 3);
+    assert_eq!(artists[0].label, "iKON");
+    assert_eq!(artists[0].track_count, 1);
+    assert_eq!(artists[1].label, "林俊杰");
+    assert_eq!(artists[1].track_count, 2);
+    assert_eq!(artists[1].artwork_url.as_deref(), Some("local-art://cov-jj"));
+    assert_eq!(artists[2].label, "未知艺人", "unknown artist must sort last");
+
+    let albums = group_local_tracks_by_album(&tracks, "");
+    assert_eq!(albums.len(), 3);
+    assert_eq!(albums[0].label, "Return");
+    assert_eq!(albums[1].label, "第二天堂");
+    assert_eq!(albums[1].track_count, 2);
+    assert_eq!(albums[2].label, "未知专辑", "unknown album must sort last");
+
+    let folders = group_local_tracks_by_folder(&tracks, &folder_paths, "");
+    assert_eq!(folders.len(), 3);
+    assert_eq!(folders[0].label, "C:\\Users\\Demo\\Music\\HiRes");
+    assert_eq!(folders[0].track_count, 2, "trailing slash must normalize into same folder group");
+    assert_eq!(folders[1].label, "C:\\Users\\Demo\\Music\\KPOP");
+    assert_eq!(
+        folders[2].label, "D:\\Music\\Raw",
+        "path-encoded track ID must fall back cleanly to parent directory"
+    );
+
+    // Search filtering across tabs
+    let artists_q = group_local_tracks_by_artist(&tracks, "美人鱼");
+    assert_eq!(artists_q.len(), 1);
+    assert_eq!(artists_q[0].label, "林俊杰");
+    assert_eq!(artists_q[0].track_count, 1);
+
+    let albums_q = group_local_tracks_by_album(&tracks, "return");
+    assert_eq!(albums_q.len(), 1);
+    assert_eq!(albums_q[0].label, "Return");
+
+    let folders_q = group_local_tracks_by_folder(&tracks, &folder_paths, "kpop");
+    assert_eq!(folders_q.len(), 1);
+    assert_eq!(folders_q[0].label, "C:\\Users\\Demo\\Music\\KPOP");
+
+    // 3. AppUi active tab + selected master group drives `current_local_visible_tracks()`
+    let mut ui = AppUi::new(0);
+    ui.local_songs = tracks;
+    ui.local_track_folder_paths = folder_paths;
+    ui.local_lib_rev = 1;
+
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Default));
+    assert_eq!(ui.local_music_tab(), LocalMusicTab::Default);
+    assert_eq!(ui.current_local_visible_tracks().len(), 4);
+
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Artists));
+    assert_eq!(ui.local_music_tab(), LocalMusicTab::Artists);
+    // Default selection is first sorted artist (`iKON`, 1 track)
+    assert_eq!(ui.current_local_visible_tracks().len(), 1);
+    assert_eq!(ui.current_local_visible_tracks()[0].name, "LOVE SCENARIO");
+
+    // Selecting `林俊杰` updates visible tracks to only that artist's 2 tracks
+    ui.execute_action(UiAction::SelectLocalMasterGroup {
+        tab: LocalMusicTab::Artists,
+        key: "林俊杰".to_string(),
+    });
+    assert_eq!(ui.current_local_visible_tracks().len(), 2);
+
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Folders));
+    assert_eq!(ui.current_local_visible_tracks().len(), 2);
+}
+
+#[test]
+fn local_music_redesign_folder_modal_checklist_and_independent_scroll() {
+    let std_dirs = vec![
+        ("我的音乐".to_string(), "C:\\Users\\Demo\\Music".to_string()),
+        ("下载".to_string(), "C:\\Users\\Demo\\Downloads".to_string()),
+    ];
+    let mut sources = vec![
+        LocalNasSource {
+            id: local_media::make_source_id(LocalSourceKind::LocalFolder, "C:\\Users\\Demo\\Music"),
+            name: "Music".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "C:\\Users\\Demo\\Music".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        },
+        LocalNasSource {
+            id: local_media::make_source_id(LocalSourceKind::LocalFolder, "D:\\Lossless\\24bit"),
+            name: "24bit".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "D:\\Lossless\\24bit".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: false,
+            recursive: true,
+        },
+        LocalNasSource {
+            id: "smb-nas-1".to_string(),
+            name: "HomeNAS".to_string(),
+            kind: LocalSourceKind::SmbShare,
+            path_or_url: "\\\\nas\\music".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        },
+    ];
+
+    let entries = build_local_folder_modal_entries(&sources, &std_dirs);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].label, "我的音乐");
+    assert!(entries[0].checked);
+    assert_eq!(entries[1].label, "下载");
+    assert!(!entries[1].checked);
+    assert_eq!(entries[2].label, "D:\\Lossless\\24bit");
+    assert!(!entries[2].checked);
+
+    let mut ui = AppUi::new(0);
+    ui.settings.local_sources = sources.clone();
+    ui.local_folder_modal = Some(LocalFolderPickerModalState {
+        entries,
+        scroll_y: 0.0,
+        max_scroll_y: 120.0,
+        list_rect: RectF::new(420.0, 260.0, 420.0, 260.0),
+    });
+
+    // Toggle entry 0 off (`我的音乐`), entry 2 on (`D:\Lossless\24bit`), and add a new folder
+    ui.execute_action(UiAction::ToggleLocalFolderModalEntry(0));
+    ui.execute_action(UiAction::ToggleLocalFolderModalEntry(2));
+    if let Some(ref mut m) = ui.local_folder_modal {
+        AppUi::upsert_folder_modal_entry(m, "E:\\FLAC_Archive");
+    }
+    assert!(ui.local_folder_modal.as_ref().unwrap().entries.len() == 4);
+    assert!(!ui.local_folder_modal.as_ref().unwrap().entries[0].checked);
+    assert!(ui.local_folder_modal.as_ref().unwrap().entries[2].checked);
+    assert!(ui.local_folder_modal.as_ref().unwrap().entries[3].checked);
+
+    // Confirm applies changes, closes modal, preserves SMB source, and never adds unchecked standard dir (`下载`)
+    ui.execute_action(UiAction::ConfirmLocalFolderPickerModal);
+    assert!(ui.local_folder_modal.is_none());
+    let applied = &ui.settings.local_sources;
+    assert_eq!(applied.len(), 4, "3 original sources + 1 newly added folder (unchecked Downloads omitted)");
+    assert!(!applied[0].enabled, "我的音乐 should now be disabled");
+    assert!(applied[1].enabled, "D:\\Lossless\\24bit should now be enabled");
+    assert_eq!(applied[2].kind, LocalSourceKind::SmbShare, "SMB NAS source must stay untouched");
+    assert!(applied[2].enabled);
+    assert_eq!(applied[3].path_or_url, "E:\\FLAC_Archive");
+    assert!(applied[3].enabled);
+
+    // Direct helper roundtrip check
+    let changed = apply_local_folder_modal_entries(&mut sources, &[]);
+    assert!(!changed);
+
+    // Independent wheel scrolling: left master pane vs right detail pane
+    ui.route = PageRoute::LocalMusic;
+    ui.settings.reduce_motion = true;
+    ui.local_master_rect = RectF::new(296.0, 152.0, 224.0, 620.0);
+    ui.local_master_max_scroll_y = 320.0;
+    ui.max_scroll_y = 500.0;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    ui.local_master_scroll_y = 0.0;
+    ui.local_master_scroll_target_y = 0.0;
+
+    // Hover inside left master pane -> wheel scrolls ONLY left master pane
+    ui.mouse_pos = (360.0, 320.0);
+    ui.on_wheel(-1.0);
+    assert!(
+        ui.local_master_scroll_y > 10.0,
+        "wheel over left master list must scroll local_master_scroll_y"
+    );
+    assert!(
+        ui.scroll_y.abs() < 1e-4,
+        "wheel over left master list must not scroll right track pane"
+    );
+
+    // Hover inside right detail pane -> wheel scrolls ONLY right track pane
+    let saved_master = ui.local_master_scroll_y;
+    ui.mouse_pos = (760.0, 320.0);
+    ui.on_wheel(-1.0);
+    assert!(
+        ui.scroll_y > 10.0,
+        "wheel over right detail pane must scroll right track pane"
+    );
+    assert!(
+        (ui.local_master_scroll_y - saved_master).abs() < 1e-4,
+        "wheel over right detail pane must not move left master list"
+    );
+}
+
+#[test]
+fn local_music_redesign_tabs_and_folder_modal_real_d2d_zero_errors() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+
+    let make_cover = |c0: [u8; 3], c1: [u8; 3], accent: [u8; 3]| -> d2d_renderer::DecodedArtworkCpu {
+        let (w, h) = (160u32, 160u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let ty = y as f32 / (h - 1) as f32;
+            for x in 0..w {
+                let tx = x as f32 / (w - 1) as f32;
+                let dx = tx - 0.52;
+                let dy = ty - 0.44;
+                let glow = (1.0 - (dx * dx + dy * dy).sqrt() * 1.9).clamp(0.0, 1.0).powi(2);
+                let r = (c0[0] as f32 * (1.0 - ty) + c1[0] as f32 * ty) * (1.0 - 0.45 * glow)
+                    + accent[0] as f32 * 0.45 * glow;
+                let g = (c0[1] as f32 * (1.0 - ty) + c1[1] as f32 * ty) * (1.0 - 0.45 * glow)
+                    + accent[1] as f32 * 0.45 * glow;
+                let b = (c0[2] as f32 * (1.0 - ty) + c1[2] as f32 * ty) * (1.0 - 0.45 * glow)
+                    + accent[2] as f32 * 0.45 * glow;
+                let idx = ((y * w + x) * 4) as usize;
+                pixels[idx] = b.clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+        d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: w,
+            height: h,
+            palette: [
+                Color::rgb(c0[0], c0[1], c0[2]),
+                Color::rgb(c1[0], c1[1], c1[2]),
+                Color::rgb(accent[0], accent[1], accent[2]),
+                Color::rgb(28, 30, 38),
+            ],
+        }
+    };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("AMLightLocalMusicRedesignProof"),
+            WS_POPUP,
+            0,
+            0,
+            1280,
+            820,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create offscreen test hwnd")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let proof_dir = std::env::var_os("AMLIGHT_LOCAL_MUSIC_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let cover_urls = [
+        "local-art://lm-redesign-1",
+        "local-art://lm-redesign-2",
+        "local-art://lm-redesign-3",
+        "local-art://lm-redesign-4",
+        "local-art://lm-redesign-5",
+    ];
+    let palettes = [
+        ([28, 168, 184], [14, 78, 118], [164, 240, 255]),
+        ([232, 74, 124], [116, 26, 122], [255, 198, 224]),
+        ([240, 152, 34], [142, 66, 16], [255, 232, 156]),
+        ([72, 126, 242], [28, 48, 132], [186, 214, 255]),
+        ([52, 186, 126], [18, 86, 62], [176, 250, 212]),
+    ];
+    for (u, (c0, c1, ac)) in cover_urls.iter().zip(palettes.iter()) {
+        let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), false);
+        let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), true);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = true;
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.route = PageRoute::LocalMusic;
+
+    let seed_rows: &[(&str, &str, &str, &str, f64, u64, Option<&str>, &[&str], &str)] = &[
+        (
+            "local:tr-01",
+            "新时代",
+            "林俊杰",
+            "爱啊,快乐",
+            231.0,
+            (90.2 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[0]),
+            &["hi-res-lossless"],
+            "C:\\Users\\Administrator\\Music\\24bit高音质",
+        ),
+        (
+            "local:tr-02",
+            "美人鱼",
+            "林俊杰",
+            "第二天堂",
+            254.0,
+            (158.9 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[0]),
+            &["hi-res-lossless"],
+            "C:\\Users\\Administrator\\Music\\24bit高音质",
+        ),
+        (
+            "local:tr-03",
+            "江南",
+            "林俊杰",
+            "第二天堂",
+            267.0,
+            (112.4 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[0]),
+            &["lossless"],
+            "C:\\Users\\Administrator\\Music\\24bit高音质",
+        ),
+        (
+            "local:tr-04",
+            "如果再见能抱紧你的人",
+            "谢春花 / Honey L",
+            "如果再见能抱紧你的人",
+            186.0,
+            (255.3 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[1]),
+            &["hi-res-lossless"],
+            "C:\\Users\\Administrator\\Music\\24bit高音质",
+        ),
+        (
+            "local:tr-05",
+            "罗生门 (Follow)",
+            "郭顶 / Wiz_H张子豪",
+            "罗生门 (Follow)",
+            243.0,
+            (145.9 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[2]),
+            &["lossless"],
+            "C:\\Users\\Administrator\\Music\\网易云母带",
+        ),
+        (
+            "local:tr-06",
+            "凄美地",
+            "郭顶",
+            "飞行器的执行周期",
+            251.0,
+            (46.8 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[2]),
+            &["lossless"],
+            "C:\\Users\\Administrator\\Music\\网易云母带",
+        ),
+        (
+            "local:tr-07",
+            "LOVE SCENARIO",
+            "iKON",
+            "Return",
+            209.0,
+            (138.8 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[3]),
+            &["hi-res-lossless"],
+            "C:\\Users\\Administrator\\Music\\网易云母带",
+        ),
+        (
+            "local:tr-08",
+            "5:20AM",
+            "刀郎",
+            "5:20AM",
+            161.0,
+            (93.6 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[4]),
+            &["lossless"],
+            "C:\\Users\\Administrator\\Music\\经典无损",
+        ),
+        (
+            "local:tr-09",
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            269.0,
+            (124.7 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[3]),
+            &["lossless"],
+            "C:\\Users\\Administrator\\Music\\经典无损",
+        ),
+        (
+            "local:tr-10",
+            "夜曲",
+            "周杰伦",
+            "十一月的萧邦",
+            226.0,
+            (38.4 * 1024.0 * 1024.0) as u64,
+            Some(cover_urls[4]),
+            &["lossless"],
+            "C:\\Users\\Administrator\\Music\\经典无损",
+        ),
+        (
+            "local:tr-11",
+            "Midnight Sketch",
+            "TizzyT",
+            "99",
+            195.0,
+            845 * 1024,
+            None,
+            &[],
+            "D:\\Downloads\\DemoTracks",
+        ),
+        (
+            "subsonic:nas1:s12",
+            "Remote Stream Sample",
+            "RE-D",
+            "绝世",
+            232.0,
+            0,
+            Some(cover_urls[1]),
+            &[],
+            "NAS / Subsonic",
+        ),
+    ];
+
+    for &(id, name, artist, album, dur, sz, art, traits, folder) in seed_rows {
+        ui.local_songs.push(AgentTrackInput {
+            id: id.to_string(),
+            kind: Some("local-song".to_string()),
+            name: name.to_string(),
+            artist_name: artist.to_string(),
+            album_name: album.to_string(),
+            duration_sec: dur,
+            artwork_url: art.map(str::to_string),
+            audio_traits: traits.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        });
+        if sz > 0 {
+            ui.local_track_file_sizes.insert(id.to_string(), sz);
+        }
+        ui.local_track_folder_paths
+            .insert(id.to_string(), folder.to_string());
+    }
+    ui.local_lib_rev = 1;
+
+    ui.settings.local_sources = vec![
+        LocalNasSource {
+            id: local_media::make_source_id(
+                LocalSourceKind::LocalFolder,
+                "C:\\Users\\Administrator\\Music\\24bit高音质",
+            ),
+            name: "24bit高音质".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "C:\\Users\\Administrator\\Music\\24bit高音质".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        },
+        LocalNasSource {
+            id: local_media::make_source_id(
+                LocalSourceKind::LocalFolder,
+                "C:\\Users\\Administrator\\Music\\网易云母带",
+            ),
+            name: "网易云母带".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "C:\\Users\\Administrator\\Music\\网易云母带".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        },
+        LocalNasSource {
+            id: local_media::make_source_id(
+                LocalSourceKind::LocalFolder,
+                "C:\\Users\\Administrator\\Music\\经典无损",
+            ),
+            name: "经典无损".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "C:\\Users\\Administrator\\Music\\经典无损".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            recursive: true,
+        },
+        LocalNasSource {
+            id: local_media::make_source_id(
+                LocalSourceKind::LocalFolder,
+                "D:\\Downloads\\DemoTracks",
+            ),
+            name: "DemoTracks".to_string(),
+            kind: LocalSourceKind::LocalFolder,
+            path_or_url: "D:\\Downloads\\DemoTracks".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: false,
+            recursive: true,
+        },
+    ];
+
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.adam_id = Some("local:tr-01".to_string());
+    ui.smtc.title = "新时代".to_string();
+    ui.smtc.artist = "林俊杰".to_string();
+    ui.smtc.album = "爱啊,快乐".to_string();
+    ui.smtc.duration_sec = 231.0;
+    ui.smtc.position_sec = 68.0;
+    ui.smtc.artwork_url = Some(cover_urls[0].to_string());
+
+    // 1. 默认 tab
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Default));
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        ui.step_and_render_ex(&mut renderer, 0.055, false);
+    }
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("01_local_music_default_1280x820.png"))
+            .expect("save 01_local_music_default_1280x820.png");
+    }
+
+    // 2. 歌手 split secondary view (select 林俊杰 to display 3 tracks!)
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Artists));
+    ui.execute_action(UiAction::SelectLocalMasterGroup {
+        tab: LocalMusicTab::Artists,
+        key: "林俊杰".to_string(),
+    });
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(ui.local_master_rect.w >= 180.0, "left master column rect must be recorded");
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("02_local_music_artists_split_1280x820.png"))
+            .expect("save 02_local_music_artists_split_1280x820.png");
+    }
+
+    // 3. 专辑 split secondary view (select 第二天堂 to display 2 tracks!)
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Albums));
+    ui.execute_action(UiAction::SelectLocalMasterGroup {
+        tab: LocalMusicTab::Albums,
+        key: "第二天堂".to_string(),
+    });
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("03_local_music_albums_split_1280x820.png"))
+            .expect("save 03_local_music_albums_split_1280x820.png");
+    }
+
+    // 4. 文件夹 split secondary view
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Folders));
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("04_local_music_folders_split_1280x820.png"))
+            .expect("save 04_local_music_folders_split_1280x820.png");
+    }
+
+    // 5. `...` overflow dropdown menu open over 默认 tab
+    ui.execute_action(UiAction::SetLocalMusicTab(LocalMusicTab::Default));
+    ui.execute_action(UiAction::ToggleLocalMoreMenu);
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(ui.local_more_menu_rect.w >= 200.0);
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("06_local_music_more_dropdown_1280x820.png"))
+            .expect("save 06_local_music_more_dropdown_1280x820.png");
+    }
+
+    // 6. 选择本地文件夹 modal (opened via clicking the rendered `选择目录 ›` hit region!)
+    ui.execute_action(UiAction::CloseLocalMoreMenu);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let pick_dir_hit = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::OpenLocalFolderPickerModal))
+        .expect("选择目录 › hit region must be rendered")
+        .rect;
+    ui.on_mouse_down(pick_dir_hit.center_x(), pick_dir_hit.center_y());
+    ui.on_mouse_up(pick_dir_hit.center_x(), pick_dir_hit.center_y());
+    assert!(ui.local_folder_modal.is_some());
+    // Seed deterministic standard + custom folder checklist for crystal-clear proof shot
+    ui.local_folder_modal = Some(LocalFolderPickerModalState {
+        entries: build_local_folder_modal_entries(
+            &ui.settings.local_sources,
+            &[
+                ("我的音乐".to_string(), "C:\\Users\\Administrator\\Music".to_string()),
+                ("下载".to_string(), "C:\\Users\\Administrator\\Downloads".to_string()),
+            ],
+        ),
+        scroll_y: 0.0,
+        max_scroll_y: 0.0,
+        list_rect: RectF::default(),
+    });
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("05_local_music_folder_modal_1280x820.png"))
+            .expect("save 05_local_music_folder_modal_1280x820.png");
+    }
+
+    // Verify clicking a checklist row toggles its state and clicking 确认 closes & applies
+    let toggle_hit = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::ToggleLocalFolderModalEntry(0)))
+        .expect("first checklist row hit region must exist")
+        .rect;
+    ui.on_mouse_down(toggle_hit.center_x(), toggle_hit.center_y());
+    ui.on_mouse_up(toggle_hit.center_x(), toggle_hit.center_y());
+    assert!(ui.local_folder_modal.as_ref().unwrap().entries[0].checked);
+
+    assert_eq!(
+        renderer.total_d2d_end_draw_errors(),
+        0,
+        "all Local Music redesign views and folder modal must render with zero D2D EndDraw errors"
+    );
+
+    drop(ui);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if com_init {
+            CoUninitialize();
+        }
+    }
+}

@@ -2399,6 +2399,7 @@ impl AppUi {
         }
         if next != PageRoute::LocalMusic {
             self.local_filter_focused = false;
+            self.local_more_menu_open = false;
         }
         if self.is_aggressive_memory_trim_enabled() {
             self.pending_route_mem_trim = true;

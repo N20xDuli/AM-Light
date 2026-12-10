@@ -719,6 +719,8 @@ impl AppUi {
             self.scroll_vel_y = 0.0;
             self.sidebar_scroll_y = self.sidebar_scroll_target_y;
             self.sidebar_scroll_vel_y = 0.0;
+            self.local_master_scroll_y = self.local_master_scroll_target_y;
+            self.local_master_scroll_vel_y = 0.0;
             self.minimal_scroll_y = self.minimal_scroll_target_y;
             self.minimal_scroll_vel_y = 0.0;
         } else {
@@ -732,6 +734,12 @@ impl AppUi {
                 &mut self.sidebar_scroll_y,
                 &mut self.sidebar_scroll_vel_y,
                 self.sidebar_scroll_target_y,
+                dt,
+            );
+            step_critically_damped_scroll(
+                &mut self.local_master_scroll_y,
+                &mut self.local_master_scroll_vel_y,
+                self.local_master_scroll_target_y,
                 dt,
             );
             step_critically_damped_scroll(
@@ -2059,10 +2067,18 @@ impl AppUi {
         {
             self.draw_output_device_popover(r, win_rect);
         }
+        if self.local_more_menu_open && self.route == PageRoute::LocalMusic {
+            self.draw_local_more_menu_popover(r, win_rect);
+        } else {
+            self.local_more_menu_rect = RectF::default();
+        }
         if self.context_menu.is_some()
             || (self.closing_context_menu.is_some() && self.context_menu_open_spring.value > 0.012)
         {
             self.draw_context_menu(r, win_rect);
+        }
+        if self.local_folder_modal.is_some() {
+            self.draw_local_folder_picker_modal(r, win_rect);
         }
         if self.transfer_modal.is_some()
             || (self.closing_transfer_modal.is_some()

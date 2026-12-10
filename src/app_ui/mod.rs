@@ -88,6 +88,11 @@ pub use runtime_ctx::{
     sync_am_pending_runtime_paths,
 };
 use runtime_ctx::sync_backend_runtime_globals;
+pub use page_local::{
+    apply_local_folder_modal_entries, build_local_folder_modal_entries,
+    detect_windows_standard_music_dirs, format_local_file_size, group_local_tracks_by_album,
+    group_local_tracks_by_artist, group_local_tracks_by_folder,
+};
 
 /// 3-tier visual rendering optimization profile persisted in `AppSettings::visual_render_tier`.
 pub use crate::d2d_renderer::VisualRenderTier;
@@ -391,6 +396,8 @@ pub struct AppUi {
     pub local_home_summary: String,
     pub local_scanning: bool,
     pub local_songs: Vec<AgentTrackInput>,
+    pub local_track_file_sizes: HashMap<String, u64>,
+    pub local_track_folder_paths: HashMap<String, String>,
     pub local_albums: Vec<MediaCardItem>,
     pub local_artists: Vec<MediaCardItem>,
     pub local_folders: Vec<MediaCardItem>,
@@ -399,6 +406,19 @@ pub struct AppUi {
     pub local_filter_focused: bool,
     pub local_filter_rect: RectF,
     pub local_music_subtab: LocalMusicSubTab,
+    pub local_selected_artist_key: Option<String>,
+    pub local_selected_album_key: Option<String>,
+    pub local_selected_folder_key: Option<String>,
+    pub local_master_scroll_y: f32,
+    pub local_master_scroll_target_y: f32,
+    pub local_master_scroll_vel_y: f32,
+    pub local_master_max_scroll_y: f32,
+    pub local_master_rect: RectF,
+    pub local_more_menu_open: bool,
+    pub local_more_btn_rect: RectF,
+    pub local_more_menu_rect: RectF,
+    pub local_cover_match_running: bool,
+    pub local_folder_modal: Option<LocalFolderPickerModalState>,
     pub local_lyrics_indexed_count: usize,
     pub local_lib_rev: u64,
     pub local_sources_panel_open: bool,

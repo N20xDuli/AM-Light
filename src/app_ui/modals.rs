@@ -3192,4 +3192,279 @@ impl AppUi {
             });
         }
     }
+
+    /// Centered frosted `选择本地文件夹` directory checklist modal matching the Local Music redesign.
+    pub(in crate::app_ui) fn draw_local_folder_picker_modal(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+    ) {
+        let Some(mut modal_state) = self.local_folder_modal.take() else {
+            return;
+        };
+
+        // Backdrop dimming scrim
+        r.fill_rect(win_rect, Color::rgba(0, 0, 0, 0.48));
+        self.hit_regions.push(HitRegion {
+            rect: win_rect,
+            action: UiAction::CloseLocalFolderPickerModal,
+        });
+
+        let mw = 460.0f32.min((win_rect.w - 40.0).max(280.0));
+        let mh = 446.0f32.min((win_rect.h - 60.0).max(280.0));
+        let modal = RectF::new(
+            win_rect.center_x() - mw * 0.5,
+            win_rect.center_y() - mh * 0.5,
+            mw,
+            mh,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: modal,
+            action: UiAction::SwallowClick,
+        });
+
+        // Frosted surface routed strictly through semantic Theme tokens
+        r.draw_liquid_glass_ex(
+            modal,
+            18.0,
+            22.0,
+            Theme::BG_ELEVATED.with_alpha(0.95),
+            Theme::GLASS_RIM_LIGHT,
+            1.0,
+            1.0,
+            0.0,
+            self.glass_off(),
+        );
+        r.stroke_rounded_rect(modal, 18.0, Theme::SEPARATOR, 1.0);
+
+        // Top header: centered bold title + top-right close `×`
+        let close_r = RectF::new(modal.right() - 42.0, modal.y + 14.0, 28.0, 28.0);
+        let close_hov = close_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if close_hov {
+            r.fill_rounded_rect(close_r, 14.0, Theme::ROW_HOVER);
+        }
+        r.draw_text(
+            "×",
+            close_r,
+            17.5,
+            500,
+            if close_hov {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_SECONDARY
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: close_r,
+            action: UiAction::CloseLocalFolderPickerModal,
+        });
+
+        r.draw_text(
+            "选择本地文件夹",
+            RectF::new(modal.x + 48.0, modal.y + 16.0, modal.w - 96.0, 26.0),
+            17.5,
+            700,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Center,
+            true,
+            false,
+        );
+
+        // Subtitle
+        r.draw_text(
+            "将自动扫描您勾选的目录，文件增删实时同步。",
+            RectF::new(modal.x + 24.0, modal.y + 52.0, modal.w - 48.0, 22.0),
+            12.6,
+            400,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        // Scrollable checklist area
+        let list_top = modal.y + 84.0;
+        let footer_h = 74.0f32;
+        let list_h = (modal.bottom() - footer_h - list_top).max(80.0);
+        let list_rect = RectF::new(modal.x + 18.0, list_top, modal.w - 36.0, list_h);
+        modal_state.list_rect = list_rect;
+
+        let row_h = 38.0f32;
+        let row_stride = 40.0f32;
+        let total_list_h = (modal_state.entries.len() as f32) * row_stride + 8.0;
+        modal_state.max_scroll_y = (total_list_h - list_rect.h).max(0.0);
+        modal_state.scroll_y = modal_state.scroll_y.clamp(0.0, modal_state.max_scroll_y);
+
+        r.push_clip(list_rect);
+        if modal_state.entries.is_empty() {
+            r.draw_text(
+                "暂无可选目录，点击下方「添加文件夹」添加本地音乐目录。",
+                RectF::new(list_rect.x + 8.0, list_rect.y + 16.0, list_rect.w - 16.0, 40.0),
+                12.8,
+                400,
+                Theme::TEXT_MUTED,
+                TextAlign::Center,
+                false,
+                true,
+            );
+        } else {
+            let in_list = list_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let white_fg = Color::rgb(255, 255, 255);
+            for (idx, ent) in modal_state.entries.iter().enumerate() {
+                let ry = list_rect.y + 2.0 + (idx as f32) * row_stride - modal_state.scroll_y;
+                if ry + row_h < list_rect.y || ry > list_rect.bottom() {
+                    continue;
+                }
+                let row_r = RectF::new(list_rect.x, ry, list_rect.w - 8.0, row_h);
+                let row_hov = in_list && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                if row_hov {
+                    r.fill_rounded_rect(row_r, 8.0, Theme::ROW_HOVER);
+                }
+
+                // Rounded checkbox
+                let cb_sz = 18.0f32;
+                let cb_r = RectF::new(
+                    row_r.x + 8.0,
+                    row_r.center_y() - cb_sz * 0.5,
+                    cb_sz,
+                    cb_sz,
+                );
+                if ent.checked {
+                    r.fill_rounded_rect(cb_r, 5.0, Theme::ACCENT_RED);
+                    r.draw_icon(SfIcon::Check, cb_r.inset(3.2, 3.2), white_fg);
+                } else {
+                    r.fill_rounded_rect(cb_r, 5.0, Theme::BG_PRIMARY.with_alpha(0.30));
+                    r.stroke_rounded_rect(
+                        cb_r,
+                        5.0,
+                        if row_hov {
+                            Theme::TEXT_SECONDARY
+                        } else {
+                            Theme::TEXT_MUTED
+                        },
+                        1.3,
+                    );
+                }
+
+                // Folder label / path
+                r.draw_text(
+                    &ent.label,
+                    RectF::new(
+                        cb_r.right() + 12.0,
+                        row_r.y,
+                        (row_r.right() - (cb_r.right() + 12.0) - 8.0).max(40.0),
+                        row_r.h,
+                    ),
+                    13.2,
+                    if ent.checked { 500 } else { 400 },
+                    if ent.checked {
+                        Theme::TEXT_PRIMARY
+                    } else {
+                        Theme::TEXT_SECONDARY
+                    },
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+
+                let hit_y1 = row_r.y.max(list_rect.y);
+                let hit_y2 = row_r.bottom().min(list_rect.bottom());
+                if hit_y2 > hit_y1 + 1.0 {
+                    self.hit_regions.push(HitRegion {
+                        rect: RectF::new(row_r.x, hit_y1, row_r.w, hit_y2 - hit_y1),
+                        action: UiAction::ToggleLocalFolderModalEntry(idx),
+                    });
+                }
+            }
+        }
+        if modal_state.max_scroll_y > 0.5 {
+            let track_h = (list_rect.h - 8.0).max(20.0);
+            let ratio = (list_rect.h / total_list_h.max(1.0)).clamp(0.12, 0.92);
+            let thumb_h = (track_h * ratio).max(22.0);
+            let frac = (modal_state.scroll_y / modal_state.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = list_rect.y + 4.0 + (track_h - thumb_h) * frac;
+            r.fill_rounded_rect(
+                RectF::new(list_rect.right() - 4.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                Theme::TEXT_MUTED.with_alpha(0.45),
+            );
+        }
+        r.pop_clip();
+
+        // Bottom hairline + action buttons: secondary `添加文件夹` + primary accent `确认`
+        r.draw_line(
+            modal.x + 20.0,
+            modal.bottom() - footer_h + 4.0,
+            modal.right() - 20.0,
+            modal.bottom() - footer_h + 4.0,
+            Theme::SEPARATOR,
+            1.0,
+        );
+        let btn_w = 136.0f32;
+        let btn_h = 38.0f32;
+        let btn_gap = 16.0f32;
+        let total_bw = btn_w * 2.0 + btn_gap;
+        let bx0 = modal.center_x() - total_bw * 0.5;
+        let by = modal.bottom() - footer_h + 20.0;
+
+        let add_btn = RectF::new(bx0, by, btn_w, btn_h);
+        let add_hov = add_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.fill_rounded_rect(
+            add_btn,
+            btn_h * 0.5,
+            if add_hov {
+                Theme::ROW_HOVER
+            } else {
+                Theme::BG_TERTIARY
+            },
+        );
+        r.stroke_rounded_rect(add_btn, btn_h * 0.5, Theme::SEPARATOR, 1.0);
+        r.draw_text(
+            "添加文件夹",
+            add_btn,
+            13.2,
+            600,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: add_btn,
+            action: UiAction::AddFolderInLocalFolderModal,
+        });
+
+        let ok_btn = RectF::new(add_btn.right() + btn_gap, by, btn_w, btn_h);
+        let ok_hov = ok_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.fill_rounded_rect(
+            ok_btn,
+            btn_h * 0.5,
+            if ok_hov && self.mouse_down {
+                Theme::ACCENT_RED.with_alpha(0.84)
+            } else if ok_hov {
+                Theme::ACCENT_RED_HOVER
+            } else {
+                Theme::ACCENT_RED
+            },
+        );
+        r.draw_text(
+            "确认",
+            ok_btn,
+            13.2,
+            600,
+            Color::rgb(255, 255, 255),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: ok_btn,
+            action: UiAction::ConfirmLocalFolderPickerModal,
+        });
+
+        self.local_folder_modal = Some(modal_state);
+    }
 }

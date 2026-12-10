@@ -1268,6 +1268,36 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("特粗", ["特粗", "ExtraBold", "特太字", "아주 굵게"]),
 
         // --- Local Music Redesign ---
+        ("选择目录 ›", ["選擇目錄 ›", "Choose Folders ›", "フォルダ選択 ›", "폴더 선택 ›"]),
+        ("播放全部", ["播放全部", "Play All", "すべて再生", "모두 재생"]),
+        ("默认", ["預設", "Default", "デフォルト", "기본"]),
+        ("歌手", ["歌手", "Artists", "アーティスト", "아티스트"]),
+        ("标题", ["標題", "Title", "タイトル", "제목"]),
+        ("时长", ["時長", "Duration", "時間", "시간"]),
+        ("大小", ["大小", "Size", "サイズ", "크기"]),
+        ("添加音频文件到本地列表", ["新增音訊檔案至本機清單", "Add Audio Files to Local List", "音声ファイルをローカル一覧に追加", "로컬 목록에 오디오 파일 추가"]),
+        ("批量匹配封面与歌词", ["批次配對封面與歌詞", "Batch Match Covers & Lyrics", "カバーと歌詞を一括マッチ", "커버 및 가사 일괄 매칭"]),
+        ("选择扫描目录...", ["選擇掃描目錄...", "Choose Scan Folders...", "スキャンフォルダを選択...", "스캔 폴더 선택..."]),
+        ("选择本地文件夹", ["選擇本機資料夾", "Choose Local Folders", "ローカルフォルダを選択", "로컬 폴더 선택"]),
+        ("将自动扫描您勾选的目录，文件增删实时同步。", [
+            "將自動掃描您勾選的目錄，檔案增刪即時同步。",
+            "Checked folders are scanned automatically and stay synced in real time.",
+            "チェックしたフォルダを自動スキャンし、ファイルの増減をリアルタイム同期します。",
+            "선택한 폴더를 자동으로 스캔하며 파일 변경 사항이 실시간으로 동기화됩니다."
+        ]),
+        ("添加文件夹", ["新增資料夾", "Add Folder", "フォルダを追加", "폴더 추가"]),
+        ("确认", ["確認", "Confirm", "確認", "확인"]),
+        ("我的音乐", ["我的音樂", "My Music", "ミュージック", "내 음악"]),
+        ("下载", ["下載", "Downloads", "ダウンロード", "다운로드"]),
+        ("正在扫描...", ["正在掃描...", "Scanning...", "スキャン中...", "스캔 중..."]),
+        ("· 正在匹配封面...", ["· 正在配對封面...", "· Matching covers...", "· カバー照合中...", "· 커버 매칭 중..."]),
+        ("未找到匹配的本地歌手", ["未找到符合的本機歌手", "No matching local artists found", "一致するローカルアーティストが見つかりません", "일치하는 로컬 아티스트를 찾을 수 없습니다"]),
+        ("暂无可选目录，点击下方「添加文件夹」添加本地音乐目录。", [
+            "暫無可選目錄，點擊下方「新增資料夾」新增本機音樂目錄。",
+            "No folders yet. Click \"Add Folder\" below to choose a local music directory.",
+            "フォルダがありません。下の「フォルダを追加」から音楽フォルダを選択してください。",
+            "폴더가 없습니다. 아래 '폴더 추가'를 눌러 로컬 음악 폴더를 추가하세요."
+        ]),
         ("管理目录 ▾", ["管理目錄 ▾", "Manage Folders ▾", "フォルダ管理 ▾", "폴더 관리 ▾"]),
         ("管理目录 ›", ["管理目錄 ›", "Manage Folders ›", "フォルダ管理 ›", "폴더 관리 ›"]),
         ("+ 添加文件夹", ["+ 新增資料夾", "+ Add Folder", "+ フォルダを追加", "+ 폴더 추가"]),
@@ -3948,6 +3978,55 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                 ResolvedLang::En => format!("Folders & Lyrics ({n}) ›"),
                 ResolvedLang::Ja => format!("フォルダと歌詞庫 ({n}) ›"),
                 ResolvedLang::Ko => format!("폴더 및 가사 라이브러리 ({n}) ›"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("共 ") {
+        if let Some(n) = rest.strip_suffix(" 首") {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!("共 {n} 首"),
+                    ResolvedLang::En => {
+                        if n == "1" {
+                            "1 song".to_string()
+                        } else {
+                            format!("{n} songs")
+                        }
+                    }
+                    ResolvedLang::Ja => format!("全 {n} 曲"),
+                    ResolvedLang::Ko => format!("총 {n}곡"),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("· 已匹配 ") {
+        if let Some(n) = rest.strip_suffix(" 首") {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!("· 已配對 {n} 首"),
+                    ResolvedLang::En => format!("· {n} matched"),
+                    ResolvedLang::Ja => format!("· {n} 曲マッチ済み"),
+                    ResolvedLang::Ko => format!("· {n}곡 매칭됨"),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(n) = input.strip_suffix(" 首") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("{n} 首"),
+                ResolvedLang::En => {
+                    if n == "1" {
+                        "1 song".to_string()
+                    } else {
+                        format!("{n} songs")
+                    }
+                }
+                ResolvedLang::Ja => format!("{n} 曲"),
+                ResolvedLang::Ko => format!("{n}곡"),
                 ResolvedLang::ZhCn => input.to_string(),
             });
         }

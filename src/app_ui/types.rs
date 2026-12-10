@@ -997,10 +997,26 @@ pub enum UiAction {
     RemoveLyricsLibraryDir(String),
     PickLocalAudioFiles,
     SetLocalMusicSubTab(LocalMusicSubTab),
+    SetLocalMusicTab(LocalMusicTab),
+    SelectLocalMasterGroup {
+        tab: LocalMusicTab,
+        key: String,
+    },
+    PlayLocalVisibleTracks {
+        index: usize,
+    },
     PlayLocalMusicShuffled,
     FocusLocalFilter,
     ClearLocalFilter,
     ToggleLocalSourcesChips,
+    ToggleLocalMoreMenu,
+    CloseLocalMoreMenu,
+    BatchMatchLocalMetadata,
+    OpenLocalFolderPickerModal,
+    CloseLocalFolderPickerModal,
+    ToggleLocalFolderModalEntry(usize),
+    AddFolderInLocalFolderModal,
+    ConfirmLocalFolderPickerModal,
     RevealLocalTrackInExplorer(String),
     ToggleNasEditor,
     SetNasEditorKind(LocalSourceKind),
@@ -1009,6 +1025,7 @@ pub enum UiAction {
     SaveNasSource,
     RemoveLocalSource(String),
     RescanLocalLibrary,
+    RescanLocalMedia,
     OpenSettingsForLocalNas,
     // Bilibili Audio actions
     StartBiliQrLogin,
@@ -1293,6 +1310,63 @@ pub enum LocalMusicSubTab {
     Playlists,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum LocalMusicTab {
+    #[default]
+    Default,
+    Artists,
+    Albums,
+    Folders,
+}
+
+impl LocalMusicTab {
+    #[inline]
+    pub fn from_subtab(sub: LocalMusicSubTab) -> Self {
+        match sub {
+            LocalMusicSubTab::Songs | LocalMusicSubTab::Playlists => Self::Default,
+            LocalMusicSubTab::Artists => Self::Artists,
+            LocalMusicSubTab::Albums => Self::Albums,
+            LocalMusicSubTab::Folders => Self::Folders,
+        }
+    }
+
+    #[inline]
+    pub fn to_subtab(self) -> LocalMusicSubTab {
+        match self {
+            Self::Default => LocalMusicSubTab::Songs,
+            Self::Artists => LocalMusicSubTab::Artists,
+            Self::Albums => LocalMusicSubTab::Albums,
+            Self::Folders => LocalMusicSubTab::Folders,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalMusicGroup {
+    pub key: String,
+    pub label: String,
+    pub track_count: usize,
+    pub artwork_url: Option<String>,
+    pub tracks: Vec<AgentTrackInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalFolderModalEntry {
+    pub label: String,
+    pub path: String,
+    pub checked: bool,
+    pub is_standard: bool,
+    pub existing_source_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LocalFolderPickerModalState {
+    pub entries: Vec<LocalFolderModalEntry>,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+    pub list_rect: RectF,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum TrackListSource {
     HomeSongs,
@@ -1413,6 +1487,8 @@ pub(in crate::app_ui) struct LocalSearchCache {
     pub(in crate::app_ui) songs_arc: std::sync::Arc<[AgentTrackInput]>,
     pub(in crate::app_ui) cards_key: Option<(LocalMusicSubTab, TrackSliceO1Sig, String)>,
     pub(in crate::app_ui) cards_arc: std::sync::Arc<[MediaCardItem]>,
+    pub(in crate::app_ui) groups_key: Option<(LocalMusicTab, TrackSliceO1Sig, usize, String)>,
+    pub(in crate::app_ui) groups_arc: std::sync::Arc<[LocalMusicGroup]>,
 }
 
 impl Default for LocalSearchCache {
@@ -1424,6 +1500,8 @@ impl Default for LocalSearchCache {
             songs_arc: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
             cards_key: None,
             cards_arc: std::sync::Arc::from(Vec::<MediaCardItem>::new()),
+            groups_key: None,
+            groups_arc: std::sync::Arc::from(Vec::<LocalMusicGroup>::new()),
         }
     }
 }

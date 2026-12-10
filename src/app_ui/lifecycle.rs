@@ -345,6 +345,8 @@ impl AppUi {
             local_home_summary: String::new(),
             local_scanning: false,
             local_songs: Vec::new(),
+            local_track_file_sizes: HashMap::new(),
+            local_track_folder_paths: HashMap::new(),
             local_albums: Vec::new(),
             local_artists: Vec::new(),
             local_folders: Vec::new(),
@@ -353,6 +355,19 @@ impl AppUi {
             local_filter_focused: false,
             local_filter_rect: RectF::default(),
             local_music_subtab: LocalMusicSubTab::Songs,
+            local_selected_artist_key: None,
+            local_selected_album_key: None,
+            local_selected_folder_key: None,
+            local_master_scroll_y: 0.0,
+            local_master_scroll_target_y: 0.0,
+            local_master_scroll_vel_y: 0.0,
+            local_master_max_scroll_y: 0.0,
+            local_master_rect: RectF::default(),
+            local_more_menu_open: false,
+            local_more_btn_rect: RectF::default(),
+            local_more_menu_rect: RectF::default(),
+            local_cover_match_running: false,
+            local_folder_modal: None,
             local_lyrics_indexed_count: 0,
             local_lib_rev: 0,
             local_sources_panel_open: false,
@@ -1219,6 +1234,8 @@ impl AppUi {
             || self.scroll_vel_y.abs() > 1.5
             || (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
             || self.sidebar_scroll_vel_y.abs() > 1.5
+            || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
+            || self.local_master_scroll_vel_y.abs() > 1.5
             || self.has_active_queue_popover_scroll()
             || self.has_active_listen_together_scroll()
             || self.lyrics_view.has_active_queue_scroll()
@@ -2417,6 +2434,12 @@ impl AppUi {
                 self.local_filter_query.hash(&mut rh);
                 self.local_filter_focused.hash(&mut rh);
                 self.local_sources_panel_open.hash(&mut rh);
+                self.local_selected_artist_key.hash(&mut rh);
+                self.local_selected_album_key.hash(&mut rh);
+                self.local_selected_folder_key.hash(&mut rh);
+                self.local_master_scroll_y.to_bits().hash(&mut rh);
+                self.local_more_menu_open.hash(&mut rh);
+                self.local_folder_modal.is_some().hash(&mut rh);
             }
             PageRoute::LibAlbums => {
                 self.albums_cover_flow.hash(&mut rh);
@@ -2540,11 +2563,27 @@ impl AppUi {
             PageRoute::LocalMusic => {
                 self.local_lib_rev.hash(&mut ch);
                 self.local_scanning.hash(&mut ch);
+                self.local_cover_match_running.hash(&mut ch);
+                self.local_viewport_cover_inflight.hash(&mut ch);
                 self.local_music_subtab.hash(&mut ch);
                 self.local_filter_query.hash(&mut ch);
                 self.local_filter_focused.hash(&mut ch);
                 self.local_lyrics_indexed_count.hash(&mut ch);
                 self.local_sources_panel_open.hash(&mut ch);
+                self.local_selected_artist_key.hash(&mut ch);
+                self.local_selected_album_key.hash(&mut ch);
+                self.local_selected_folder_key.hash(&mut ch);
+                self.local_master_scroll_y.to_bits().hash(&mut ch);
+                self.local_more_menu_open.hash(&mut ch);
+                self.local_track_file_sizes.len().hash(&mut ch);
+                self.local_track_folder_paths.len().hash(&mut ch);
+                if let Some(ref fm) = self.local_folder_modal {
+                    fm.entries.len().hash(&mut ch);
+                    fm.scroll_y.to_bits().hash(&mut ch);
+                    for e in &fm.entries {
+                        e.checked.hash(&mut ch);
+                    }
+                }
                 local_media::is_watcher_active().hash(&mut ch);
                 self.settings.local_sources.len().hash(&mut ch);
                 self.settings.lyrics_library_dirs.len().hash(&mut ch);
@@ -3995,6 +4034,8 @@ impl AppUi {
         }
         if (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
             || self.sidebar_scroll_vel_y.abs() > 1.5
+            || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
+            || self.local_master_scroll_vel_y.abs() > 1.5
         {
             return true;
         }
@@ -4219,6 +4260,8 @@ impl AppUi {
         }
         if (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
             || self.sidebar_scroll_vel_y.abs() > 1.5
+            || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
+            || self.local_master_scroll_vel_y.abs() > 1.5
         {
             return true;
         }
@@ -4262,7 +4305,8 @@ impl AppUi {
         }
         if !self.show_lyrics_overlay
             && ((self.route == PageRoute::Search && self.search_loading)
-                || (self.route == PageRoute::LocalMusic && self.local_scanning))
+                || (self.route == PageRoute::LocalMusic
+                    && (self.local_scanning || self.local_cover_match_running)))
             && !self.settings.reduce_motion
         {
             return true;

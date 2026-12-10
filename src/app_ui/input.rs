@@ -25,6 +25,13 @@ impl AppUi {
         if self.close_prompt_open {
             return;
         }
+        if let Some(ref mut fm) = self.local_folder_modal {
+            fm.scroll_y = (fm.scroll_y - px).clamp(0.0, fm.max_scroll_y);
+            return;
+        }
+        if self.local_more_menu_open {
+            return;
+        }
         if let Some(ref mut ap) = self.artist_picker_modal {
             ap.scroll_y = (ap.scroll_y - px).clamp(0.0, ap.max_scroll_y);
             return;
@@ -123,6 +130,20 @@ impl AppUi {
                 (self.sidebar_scroll_target_y - px).clamp(0.0, self.sidebar_max_scroll_y);
             if self.settings.reduce_motion {
                 self.sidebar_scroll_y = self.sidebar_scroll_target_y;
+            }
+            return;
+        }
+        if self.route == PageRoute::LocalMusic
+            && self.local_master_rect.w > 0.0
+            && self
+                .local_master_rect
+                .contains(self.mouse_pos.0, self.mouse_pos.1)
+        {
+            self.local_master_scroll_target_y = (self.local_master_scroll_target_y - px)
+                .clamp(0.0, self.local_master_max_scroll_y);
+            if self.settings.reduce_motion {
+                self.local_master_scroll_y = self.local_master_scroll_target_y;
+                self.local_master_scroll_vel_y = 0.0;
             }
             return;
         }
@@ -924,7 +945,10 @@ impl AppUi {
             }
         }
 
-        if self.close_prompt_open || self.show_output_device_popover {
+        if self.close_prompt_open
+            || self.show_output_device_popover
+            || self.local_folder_modal.is_some()
+        {
             return true;
         }
 
@@ -1001,6 +1025,28 @@ impl AppUi {
                     UiAction::ClosePromptCancel
                         | UiAction::ClosePromptToggleRemember
                         | UiAction::ClosePromptChoose(_)
+                        | UiAction::SwallowClick
+                ) {
+                    self.execute_action(act);
+                }
+            }
+            return true;
+        }
+
+        if self.local_folder_modal.is_some() {
+            let hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone());
+            if let Some(act) = hit {
+                if matches!(
+                    act,
+                    UiAction::ToggleLocalFolderModalEntry(_)
+                        | UiAction::AddFolderInLocalFolderModal
+                        | UiAction::ConfirmLocalFolderPickerModal
+                        | UiAction::CloseLocalFolderPickerModal
                         | UiAction::SwallowClick
                 ) {
                     self.execute_action(act);
@@ -1100,11 +1146,13 @@ impl AppUi {
             || self.show_more_popover
             || self.show_output_device_popover
             || self.context_menu.is_some()
+            || self.local_more_menu_open
         {
             self.show_queue_popover = false;
             self.show_more_popover = false;
             self.show_output_device_popover = false;
             self.context_menu = None;
+            self.local_more_menu_open = false;
             return true;
         }
 
@@ -1324,6 +1372,14 @@ impl AppUi {
     pub fn handle_escape_key(&mut self) -> bool {
         if self.close_prompt_open {
             self.execute_action(UiAction::ClosePromptCancel);
+            return true;
+        }
+        if self.local_folder_modal.is_some() {
+            self.execute_action(UiAction::CloseLocalFolderPickerModal);
+            return true;
+        }
+        if self.local_more_menu_open {
+            self.execute_action(UiAction::CloseLocalMoreMenu);
             return true;
         }
         if self.artist_picker_modal.is_some() {

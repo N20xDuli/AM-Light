@@ -118,6 +118,8 @@ pub struct LocalHomeBundle {
     pub playlists: Vec<LocalCard>,
     pub folders: Vec<LocalCard>,
     pub songs: Vec<AgentTrackInput>,
+    pub track_file_sizes: HashMap<String, u64>,
+    pub track_folder_paths: HashMap<String, String>,
     pub summary_note: String,
 }
 
@@ -155,6 +157,7 @@ struct TrackRecord {
     sample_rate: u32,
     bit_depth: u32,
     track_number: Option<u32>,
+    file_size_bytes: u64,
     mtime_secs: u64,
     folder_id: String,
     folder_name: String,
@@ -194,6 +197,7 @@ struct DiskIndexFile {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct DiskIndexEntry {
+    #[serde(default)]
     file_size: u64,
     mtime_secs: u64,
     title: String,
@@ -529,6 +533,84 @@ pub fn find_local_track_path(track_id: &str) -> Option<PathBuf> {
         .read()
         .ok()
         .and_then(|g| g.get(track_id).cloned())
+}
+
+/// Formats a track's file size in compact human-readable form matching the Local Music table:
+/// `0` -> `"--"`, `< 1024` -> `"512B"`, `< 1 MiB` -> `"845K"`, `< 1 GiB` -> `"90.2M"`, `>= 1 GiB` -> `"1.25G"`.
+pub fn format_file_size_mb(bytes: u64) -> String {
+    if bytes == 0 {
+        return "--".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        let k = (b / KB).round().max(1.0) as u64;
+        format!("{k}K")
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1}M", b / MB)
+    } else {
+        format!("{:.2}G", b / GB)
+    }
+}
+
+/// Parses a parent directory path from path-encoded track IDs such as `"local:D:\\Music\\Album\\01.flac"`.
+/// Returns `None` for hash-only IDs (`"local:0123456789abcdef0123"`) or remote IDs.
+pub fn extract_parent_folder_from_track_id(track_id: &str) -> Option<String> {
+    let raw = track_id.strip_prefix("local:")?;
+    if !raw.contains('\\') && !raw.contains('/') {
+        return None;
+    }
+    let normalized = raw.replace('/', "\\");
+    let p = Path::new(&normalized);
+    let parent = p.parent()?.to_string_lossy().trim().to_string();
+    if parent.is_empty() {
+        None
+    } else {
+        Some(parent)
+    }
+}
+
+/// Looks up a local/NAS track's cached file size in bytes (returns `None` if unknown/0).
+pub fn find_local_track_file_size(track_id: &str) -> Option<u64> {
+    if let Ok(guard) = TRACK_RECORDS_BY_ID.read() {
+        if let Some(rec) = guard.get(track_id) {
+            if rec.file_size_bytes > 0 {
+                return Some(rec.file_size_bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Looks up a local/NAS track's parent directory display path from runtime index or path-encoded ID.
+pub fn find_local_track_folder_path(track_id: &str) -> Option<String> {
+    if let Ok(guard) = TRACK_RECORDS_BY_ID.read() {
+        if let Some(rec) = guard.get(track_id) {
+            if let Some(parent) = rec.local_path.as_ref().and_then(|p| p.parent()) {
+                let s = parent.to_string_lossy().trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+            let fn_trim = rec.folder_name.trim();
+            if !fn_trim.is_empty() {
+                return Some(fn_trim.to_string());
+            }
+        }
+    }
+    if let Some(p) = find_local_track_path(track_id) {
+        if let Some(parent) = p.parent() {
+            let s = parent.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    extract_parent_folder_from_track_id(track_id)
 }
 
 fn sources_fingerprint(sources: &[LocalNasSource]) -> String {

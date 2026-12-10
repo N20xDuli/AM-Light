@@ -466,9 +466,6 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
                 audio_traits.push("lossless".to_string());
             }
 
-            // Rough duration hint from size only if completely unknown? Keep 0.0 so player updates exact MF duration.
-            let _ = content_len;
-
             let track = AgentTrackInput {
                 id: track_id,
                 catalog_id: None,
@@ -491,6 +488,7 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
                 sample_rate: 0,
                 bit_depth: 0,
                 track_number: track_no,
+                file_size_bytes: content_len,
                 mtime_secs: 0,
                 folder_id: folder_id.clone(),
                 folder_name: folder_name.clone(),
@@ -713,6 +711,14 @@ pub(super) fn parse_subsonic_song(source: &LocalNasSource, v: &Value) -> Option<
         audio_traits,
     };
 
+    let file_size_bytes = v
+        .get("size")
+        .and_then(|sv| {
+            sv.as_u64()
+                .or_else(|| sv.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+
     let rec = TrackRecord {
         track: track.clone(),
         source_id: source.id.clone(),
@@ -723,6 +729,7 @@ pub(super) fn parse_subsonic_song(source: &LocalNasSource, v: &Value) -> Option<
         sample_rate,
         bit_depth,
         track_number: if track_no > 0 { Some(track_no) } else { None },
+        file_size_bytes,
         mtime_secs: 0,
         folder_id: String::new(),
         folder_name: source_display_name(source),
@@ -1289,7 +1296,38 @@ pub(super) fn build_snapshot(
         subsonic_songs.extend(sdata.songs);
     }
 
-    // Combine songs (local/SMB/WebDAV + Subsonic sample)
+    // Combine songs (local/SMB/WebDAV + Subsonic sample) & per-track size / folder lookup tables
+    let mut track_file_sizes: HashMap<String, u64> = HashMap::with_capacity(records.len());
+    let mut track_folder_paths: HashMap<String, String> = HashMap::with_capacity(records.len());
+    for rec in &records {
+        if rec.file_size_bytes > 0 {
+            track_file_sizes.insert(rec.track.id.clone(), rec.file_size_bytes);
+        }
+        let dir_path = rec
+            .local_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rec.folder_name.clone());
+        if !dir_path.is_empty() {
+            track_folder_paths.insert(rec.track.id.clone(), dir_path);
+        }
+    }
+    if !subsonic_songs.is_empty() {
+        if let Ok(guard) = TRACK_RECORDS_BY_ID.read() {
+            for tr in &subsonic_songs {
+                if let Some(rec) = guard.get(&tr.id) {
+                    if rec.file_size_bytes > 0 {
+                        track_file_sizes.insert(tr.id.clone(), rec.file_size_bytes);
+                    }
+                    if !rec.folder_name.trim().is_empty() {
+                        track_folder_paths.insert(tr.id.clone(), rec.folder_name.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut songs: Vec<AgentTrackInput> = records.iter().map(|r| r.track.clone()).collect();
     songs.extend(subsonic_songs.clone());
 
@@ -1388,6 +1426,8 @@ pub(super) fn build_snapshot(
         playlists,
         folders,
         songs,
+        track_file_sizes,
+        track_folder_paths,
         summary_note,
     };
 

@@ -269,7 +269,9 @@ impl AppUi {
             PageRoute::Search => self.draw_search_page(r, x0, start_y, inner_w),
             PageRoute::LibSongs => self.draw_library_songs_page(r, x0, start_y, inner_w),
             PageRoute::LibDownloads => self.draw_downloads_page(r, x0, start_y, inner_w),
-            PageRoute::LocalMusic => self.draw_local_music_page(r, x0, start_y, inner_w),
+            PageRoute::LocalMusic => {
+                self.draw_local_music_page(r, x0, MAIN_CONTENT_TOP_Y + trans_dy, inner_w, area.bottom())
+            }
             PageRoute::LibRecent => self.draw_recent_history_page(r, x0, start_y, inner_w),
             PageRoute::LibAlbums => {
                 let c = self.lib_cards.remove("albums").unwrap_or_default();

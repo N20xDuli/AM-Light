@@ -1,27 +1,559 @@
 use super::*;
 
 thread_local! {
-    /// `(track_slice_o1_sig(local_songs, local_lib_rev), any_missing_artwork)` so the Local Music
-    /// header does not scan every track per frame. Every local library / cover mutation bumps
-    /// `local_lib_rev` (and replacement changes the slice pointer/len), invalidating the entry.
-    static LOCAL_MISSING_ART_CACHE: std::cell::Cell<Option<((u64, usize, usize, u64, u64), bool)>> =
+    /// `(track_slice_o1_sig(local_songs, local_lib_rev), matched_cover_count)` so the Local Music
+    /// header computes cover-match counts in O(1) amortized time per frame.
+    static LOCAL_ART_STATS_CACHE: std::cell::Cell<Option<((u64, usize, usize, u64, u64), usize)>> =
         const { std::cell::Cell::new(None) };
 }
 
+/// Formats a local track's byte size (`90.2M`, `12.4M`, `845K`, or `--` when unknown/remote).
+pub fn format_local_file_size(bytes: u64) -> String {
+    local_media::format_file_size_mb(bytes)
+}
+
+fn normalize_folder_display_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve display labels like `"NAS / Subsonic"` or `"NAS / 远程曲库"` instead of turning ` / ` into `\`.
+    if trimmed.contains(" / ") && !trimmed.contains('\\') && !trimmed.contains(":/") {
+        return trimmed.to_string();
+    }
+    let mut s = trimmed.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+/// Middle-elides deep Windows directory paths (`C:\Users\Administrator\Music\24bit高音质` ->
+/// `C:\…\Music\24bit高音质`) when the full path exceeds `max_w`, so sibling subfolders under a
+/// common root always remain visually distinct.
+fn format_folder_path_to_fit(
+    r: &mut D2DRenderer,
+    path: &str,
+    max_w: f32,
+    font_size: f32,
+    weight: u16,
+) -> String {
+    if r.measure_single_line_text_width(path, font_size, weight) <= max_w {
+        return path.to_string();
+    }
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = path.split(sep).filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return path.to_string();
+    }
+    let head = if path.starts_with("\\\\") {
+        format!("\\\\{}", parts[0])
+    } else {
+        parts[0].to_string()
+    };
+    let last = parts[parts.len() - 1];
+    // Try keeping parent + leaf (`C:\…\Music\24bit高音质`) first, then leaf only (`C:\…\24bit高音质`).
+    if parts.len() >= 3 {
+        let two_tail = format!("{head}{sep}…{sep}{}{sep}{last}", parts[parts.len() - 2]);
+        if r.measure_single_line_text_width(&two_tail, font_size, weight) <= max_w {
+            return two_tail;
+        }
+    }
+    let one_tail = format!("{head}{sep}…{sep}{last}");
+    if r.measure_single_line_text_width(&one_tail, font_size, weight) <= max_w {
+        return one_tail;
+    }
+    format!("…{sep}{last}")
+}
+
+fn track_matches_local_query(tr: &AgentTrackInput, ql: &str) -> bool {
+    if ql.is_empty() {
+        return true;
+    }
+    tr.name.to_lowercase().contains(ql)
+        || tr.artist_name.to_lowercase().contains(ql)
+        || tr.album_name.to_lowercase().contains(ql)
+}
+
+fn first_avatar_initial(label: &str) -> String {
+    label
+        .trim()
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Groups local tracks by unique artist name, sorted cleanly (unknown artist last),
+/// with integrated search filtering across artist names and track metadata.
+pub fn group_local_tracks_by_artist(
+    tracks: &[AgentTrackInput],
+    query: &str,
+) -> Vec<LocalMusicGroup> {
+    let ql = query.trim().to_lowercase();
+    let mut buckets: HashMap<String, (String, Vec<AgentTrackInput>)> = HashMap::new();
+    for tr in tracks {
+        let trimmed = tr.artist_name.trim();
+        let display = if trimmed.is_empty() { "未知艺人" } else { trimmed };
+        let key = display.to_lowercase();
+        let entry = buckets
+            .entry(key)
+            .or_insert_with(|| (display.to_string(), Vec::new()));
+        entry.1.push(tr.clone());
+    }
+
+    let mut groups: Vec<LocalMusicGroup> = Vec::with_capacity(buckets.len());
+    for (key, (label, all_tracks)) in buckets {
+        let filtered_tracks: Vec<AgentTrackInput> = if ql.is_empty() || label.to_lowercase().contains(&ql) {
+            all_tracks
+        } else {
+            all_tracks
+                .into_iter()
+                .filter(|t| track_matches_local_query(t, &ql))
+                .collect()
+        };
+        if filtered_tracks.is_empty() {
+            continue;
+        }
+        let artwork_url = filtered_tracks
+            .iter()
+            .find_map(|t| t.artwork_url.clone().filter(|u| !u.is_empty()));
+        let track_count = filtered_tracks.len();
+        groups.push(LocalMusicGroup {
+            key,
+            label,
+            track_count,
+            artwork_url,
+            tracks: filtered_tracks,
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        let a_unk = a.label == "未知艺人";
+        let b_unk = b.label == "未知艺人";
+        a_unk
+            .cmp(&b_unk)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    groups
+}
+
+/// Groups local tracks by unique album name, sorted cleanly (unknown album last),
+/// with integrated search filtering across album titles and track metadata.
+pub fn group_local_tracks_by_album(
+    tracks: &[AgentTrackInput],
+    query: &str,
+) -> Vec<LocalMusicGroup> {
+    let ql = query.trim().to_lowercase();
+    let mut buckets: HashMap<String, (String, Vec<AgentTrackInput>)> = HashMap::new();
+    for tr in tracks {
+        let trimmed = tr.album_name.trim();
+        let display = if trimmed.is_empty() { "未知专辑" } else { trimmed };
+        let key = display.to_lowercase();
+        let entry = buckets
+            .entry(key)
+            .or_insert_with(|| (display.to_string(), Vec::new()));
+        entry.1.push(tr.clone());
+    }
+
+    let mut groups: Vec<LocalMusicGroup> = Vec::with_capacity(buckets.len());
+    for (key, (label, all_tracks)) in buckets {
+        let filtered_tracks: Vec<AgentTrackInput> = if ql.is_empty() || label.to_lowercase().contains(&ql) {
+            all_tracks
+        } else {
+            all_tracks
+                .into_iter()
+                .filter(|t| track_matches_local_query(t, &ql))
+                .collect()
+        };
+        if filtered_tracks.is_empty() {
+            continue;
+        }
+        let artwork_url = filtered_tracks
+            .iter()
+            .find_map(|t| t.artwork_url.clone().filter(|u| !u.is_empty()));
+        let track_count = filtered_tracks.len();
+        groups.push(LocalMusicGroup {
+            key,
+            label,
+            track_count,
+            artwork_url,
+            tracks: filtered_tracks,
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        let a_unk = a.label == "未知专辑";
+        let b_unk = b.label == "未知专辑";
+        a_unk
+            .cmp(&b_unk)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    groups
+}
+
+/// Groups local tracks by parent directory path, sorted cleanly, with search filtering
+/// across folder paths and track metadata.
+pub fn group_local_tracks_by_folder(
+    tracks: &[AgentTrackInput],
+    folder_paths: &HashMap<String, String>,
+    query: &str,
+) -> Vec<LocalMusicGroup> {
+    let ql = query.trim().to_lowercase();
+    let mut buckets: HashMap<String, (String, Vec<AgentTrackInput>)> = HashMap::new();
+    for tr in tracks {
+        let raw_dir = folder_paths
+            .get(&tr.id)
+            .cloned()
+            .or_else(|| local_media::find_local_track_folder_path(&tr.id))
+            .unwrap_or_else(|| {
+                if tr.id.starts_with("subsonic:") || tr.id.starts_with("webdav:") {
+                    "NAS / 远程曲库".to_string()
+                } else {
+                    "未知目录".to_string()
+                }
+            });
+        let display = normalize_folder_display_path(&raw_dir);
+        let display = if display.is_empty() {
+            "未知目录".to_string()
+        } else {
+            display
+        };
+        let key = display.to_lowercase();
+        let entry = buckets
+            .entry(key)
+            .or_insert_with(|| (display, Vec::new()));
+        entry.1.push(tr.clone());
+    }
+
+    let mut groups: Vec<LocalMusicGroup> = Vec::with_capacity(buckets.len());
+    for (key, (label, all_tracks)) in buckets {
+        let filtered_tracks: Vec<AgentTrackInput> = if ql.is_empty() || label.to_lowercase().contains(&ql) {
+            all_tracks
+        } else {
+            all_tracks
+                .into_iter()
+                .filter(|t| track_matches_local_query(t, &ql))
+                .collect()
+        };
+        if filtered_tracks.is_empty() {
+            continue;
+        }
+        let artwork_url = filtered_tracks
+            .iter()
+            .find_map(|t| t.artwork_url.clone().filter(|u| !u.is_empty()));
+        let track_count = filtered_tracks.len();
+        groups.push(LocalMusicGroup {
+            key,
+            label,
+            track_count,
+            artwork_url,
+            tracks: filtered_tracks,
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        let a_unk = a.label == "未知目录";
+        let b_unk = b.label == "未知目录";
+        a_unk
+            .cmp(&b_unk)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    groups
+}
+
+/// Detects existing Windows standard music/download folders (`我的音乐`, `下载`) for the
+/// `选择本地文件夹` modal quick-toggle checklist.
+pub fn detect_windows_standard_music_dirs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(profile) = std::env::var("USERPROFILE") else {
+        return out;
+    };
+    let root = std::path::PathBuf::from(profile);
+    for (label, sub) in [("我的音乐", "Music"), ("下载", "Downloads")] {
+        let p = root.join(sub);
+        if p.is_dir() {
+            out.push((
+                label.to_string(),
+                normalize_folder_display_path(&p.to_string_lossy()),
+            ));
+        }
+    }
+    out
+}
+
+/// Builds the checklist entries for the `选择本地文件夹` modal from configured `local_sources`
+/// plus optional standard quick-toggle directories.
+pub fn build_local_folder_modal_entries(
+    sources: &[LocalNasSource],
+    standard_dirs: &[(String, String)],
+) -> Vec<LocalFolderModalEntry> {
+    let mut entries = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for (std_label, std_path) in standard_dirs {
+        let norm = normalize_folder_display_path(std_path);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = norm.to_lowercase();
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let matched = sources.iter().find(|s| {
+            s.kind == LocalSourceKind::LocalFolder
+                && normalize_folder_display_path(&s.path_or_url).to_lowercase() == key
+        });
+        entries.push(LocalFolderModalEntry {
+            label: std_label.clone(),
+            path: norm,
+            checked: matched.is_some_and(|s| s.enabled),
+            is_standard: true,
+            existing_source_id: matched.map(|s| s.id.clone()),
+        });
+    }
+
+    for src in sources {
+        if src.kind != LocalSourceKind::LocalFolder {
+            continue;
+        }
+        let norm = normalize_folder_display_path(&src.path_or_url);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = norm.to_lowercase();
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        entries.push(LocalFolderModalEntry {
+            label: norm.clone(),
+            path: norm,
+            checked: src.enabled,
+            is_standard: false,
+            existing_source_id: Some(src.id.clone()),
+        });
+    }
+
+    entries
+}
+
+/// Applies the `选择本地文件夹` modal checklist back to `settings.local_sources`.
+/// Preserves all non-`LocalFolder` sources (SMB/WebDAV/Subsonic) untouched.
+/// Returns `true` if any source was added or had its `enabled` state changed.
+pub fn apply_local_folder_modal_entries(
+    sources: &mut Vec<LocalNasSource>,
+    entries: &[LocalFolderModalEntry],
+) -> bool {
+    let mut changed = false;
+    for entry in entries {
+        let norm = normalize_folder_display_path(&entry.path);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = norm.to_lowercase();
+        let src_id = local_media::make_source_id(LocalSourceKind::LocalFolder, &norm);
+        if let Some(existing) = sources.iter_mut().find(|s| {
+            s.kind == LocalSourceKind::LocalFolder
+                && (s.id == src_id
+                    || entry
+                        .existing_source_id
+                        .as_deref()
+                        .is_some_and(|eid| eid == s.id)
+                    || normalize_folder_display_path(&s.path_or_url).to_lowercase() == key)
+        }) {
+            if existing.enabled != entry.checked {
+                existing.enabled = entry.checked;
+                changed = true;
+            }
+        } else if entry.checked {
+            let name = std::path::Path::new(&norm)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| entry.label.clone());
+            sources.push(LocalNasSource {
+                id: src_id,
+                name,
+                kind: LocalSourceKind::LocalFolder,
+                path_or_url: norm,
+                username: String::new(),
+                password: String::new(),
+                enabled: true,
+                recursive: true,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn intersect_rect(a: RectF, b: RectF) -> Option<RectF> {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = a.right().min(b.right());
+    let y2 = a.bottom().min(b.bottom());
+    if x2 > x1 + 0.5 && y2 > y1 + 0.5 {
+        Some(RectF::new(x1, y1, x2 - x1, y2 - y1))
+    } else {
+        None
+    }
+}
+
 impl AppUi {
-    /// O(1) amortized: whether any local track still lacks artwork (drives the `匹配封面` button).
-    pub(in crate::app_ui) fn local_has_missing_artwork(&self) -> bool {
+    /// O(1) amortized: count of local tracks that currently have artwork attached.
+    pub(in crate::app_ui) fn local_matched_cover_count(&self) -> usize {
         let sig = track_slice_o1_sig(&self.local_songs, self.local_lib_rev);
-        LOCAL_MISSING_ART_CACHE.with(|cache| {
-            if let Some((cached_sig, v)) = cache.get() {
+        LOCAL_ART_STATS_CACHE.with(|cache| {
+            if let Some((cached_sig, matched)) = cache.get() {
                 if cached_sig == sig {
-                    return v;
+                    return matched;
                 }
             }
-            let v = self.local_songs.iter().any(|t| t.artwork_url.is_none());
-            cache.set(Some((sig, v)));
-            v
+            let matched = self
+                .local_songs
+                .iter()
+                .filter(|t| t.artwork_url.as_deref().is_some_and(|u| !u.is_empty()))
+                .count();
+            cache.set(Some((sig, matched)));
+            matched
         })
+    }
+
+    /// O(1) amortized: whether any local track still lacks artwork.
+    #[cfg(test)]
+    pub(in crate::app_ui) fn local_has_missing_artwork(&self) -> bool {
+        self.local_matched_cover_count() < self.local_songs.len()
+    }
+
+    /// Active 4-tab Local Music view mode derived from `self.local_music_subtab`.
+    #[inline]
+    pub fn local_music_tab(&self) -> LocalMusicTab {
+        LocalMusicTab::from_subtab(self.local_music_subtab)
+    }
+
+    /// O(1) lookup for a track's file size in bytes (`0` when unknown/remote).
+    pub fn local_track_file_size_bytes(&self, track_id: &str) -> u64 {
+        if let Some(&sz) = self.local_track_file_sizes.get(track_id) {
+            if sz > 0 {
+                return sz;
+            }
+        }
+        local_media::find_local_track_file_size(track_id).unwrap_or(0)
+    }
+
+    /// Cached grouped items (`歌手` / `专辑` / `文件夹`) for secondary split views.
+    pub fn local_groups_for_tab_arc(&self, tab: LocalMusicTab) -> std::sync::Arc<[LocalMusicGroup]> {
+        if tab == LocalMusicTab::Default {
+            return std::sync::Arc::from(Vec::<LocalMusicGroup>::new());
+        }
+        let sig = track_slice_o1_sig(&self.local_songs, self.local_lib_rev);
+        let q = self.local_filter_query.trim().to_lowercase();
+        let fp_len = self.local_track_folder_paths.len();
+        let mut cache = self.cached_local_search.borrow_mut();
+        if let Some((ctab, csig, cfp_len, ref cq)) = cache.groups_key {
+            if ctab == tab && csig == sig && cfp_len == fp_len && *cq == q {
+                return std::sync::Arc::clone(&cache.groups_arc);
+            }
+        }
+        let built = match tab {
+            LocalMusicTab::Artists => group_local_tracks_by_artist(&self.local_songs, &q),
+            LocalMusicTab::Albums => group_local_tracks_by_album(&self.local_songs, &q),
+            LocalMusicTab::Folders => {
+                group_local_tracks_by_folder(&self.local_songs, &self.local_track_folder_paths, &q)
+            }
+            LocalMusicTab::Default => Vec::new(),
+        };
+        let arc: std::sync::Arc<[LocalMusicGroup]> = std::sync::Arc::from(built);
+        cache.groups_key = Some((tab, sig, fp_len, q));
+        cache.groups_arc = std::sync::Arc::clone(&arc);
+        arc
+    }
+
+    /// Resolves the active group index for a split view (`Artists` / `Albums` / `Folders`),
+    /// falling back to `Some(0)` if the previously selected key is absent.
+    pub fn selected_local_group_index(
+        &self,
+        tab: LocalMusicTab,
+        groups: &[LocalMusicGroup],
+    ) -> Option<usize> {
+        if groups.is_empty() {
+            return None;
+        }
+        let desired = match tab {
+            LocalMusicTab::Artists => self.local_selected_artist_key.as_deref(),
+            LocalMusicTab::Albums => self.local_selected_album_key.as_deref(),
+            LocalMusicTab::Folders => self.local_selected_folder_key.as_deref(),
+            LocalMusicTab::Default => None,
+        };
+        desired
+            .and_then(|k| groups.iter().position(|g| g.key == k))
+            .or(Some(0))
+    }
+
+    /// Returns the exact list of currently visible tracks in the active Local Music tab
+    /// (for `默认`: filtered tracks; for `歌手`/`专辑`/`文件夹`: selected group's tracks).
+    pub fn current_local_visible_tracks(&self) -> Vec<AgentTrackInput> {
+        let tab = self.local_music_tab();
+        match tab {
+            LocalMusicTab::Default => self.filtered_local_songs(),
+            LocalMusicTab::Artists | LocalMusicTab::Albums | LocalMusicTab::Folders => {
+                let groups = self.local_groups_for_tab_arc(tab);
+                self.selected_local_group_index(tab, &groups)
+                    .and_then(|idx| groups.get(idx))
+                    .map(|g| g.tracks.clone())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    pub(in crate::app_ui) fn build_local_folder_picker_modal_state(
+        &self,
+    ) -> LocalFolderPickerModalState {
+        let standard_dirs = detect_windows_standard_music_dirs();
+        let entries = build_local_folder_modal_entries(&self.settings.local_sources, &standard_dirs);
+        LocalFolderPickerModalState {
+            entries,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            list_rect: RectF::default(),
+        }
+    }
+
+    pub(in crate::app_ui) fn upsert_folder_modal_entry(
+        modal: &mut LocalFolderPickerModalState,
+        raw_path: &str,
+    ) {
+        let norm = normalize_folder_display_path(raw_path);
+        if norm.is_empty() {
+            return;
+        }
+        let key = norm.to_lowercase();
+        if let Some(existing) = modal
+            .entries
+            .iter_mut()
+            .find(|e| normalize_folder_display_path(&e.path).to_lowercase() == key)
+        {
+            existing.checked = true;
+        } else {
+            modal.entries.push(LocalFolderModalEntry {
+                label: norm.clone(),
+                path: norm,
+                checked: true,
+                is_standard: false,
+                existing_source_id: None,
+            });
+        }
+    }
+
+    pub(in crate::app_ui) fn apply_local_folder_modal_entries(
+        sources: &mut Vec<LocalNasSource>,
+        entries: &[LocalFolderModalEntry],
+    ) -> bool {
+        apply_local_folder_modal_entries(sources, entries)
     }
 }
 
@@ -231,136 +763,75 @@ impl AppUi {
         &mut self,
         r: &mut D2DRenderer,
         x0: f32,
-        mut y: f32,
+        top_y: f32,
         w: f32,
+        view_bottom: f32,
     ) -> f32 {
-        let acc = PlaybackBackend::Local.accent_color();
         self.local_filter_rect = RectF::default();
-        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
-        let is_compact = w < 680.0;
-        let has_library = !self.local_songs.is_empty()
+        self.local_master_rect = RectF::default();
+        self.local_more_btn_rect = RectF::default();
+
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+            && self.local_folder_modal.is_none()
+            && !self.local_more_menu_open;
+        let is_compact = w < 660.0;
+        let active_tab = self.local_music_tab();
+        let total_songs = self.local_songs.len();
+        let matched_covers = self.local_matched_cover_count();
+        let has_library = total_songs > 0
             || !self.local_albums.is_empty()
             || !self.local_folders.is_empty()
             || !self.local_playlists.is_empty();
 
-        // 1. Signature Hero Summary Strip: 2×2 Local Artwork Mosaic Medallion + Telemetry + Primary Play CTA
-        let mosaic_sz = if is_compact { 64.0f32 } else { 84.0f32 };
-        let mosaic_r = RectF::new(x0, y, mosaic_sz, mosaic_sz);
-        let mosaic_rad = 14.0f32;
-        let mut mosaic_urls: Vec<String> = Vec::with_capacity(4);
-        for c in &self.local_albums {
-            if let Some(ref u) = c.artwork_url {
-                if !u.is_empty() && !mosaic_urls.iter().any(|x| x == u) {
-                    mosaic_urls.push(u.clone());
-                    if mosaic_urls.len() >= 4 {
-                        break;
-                    }
-                }
-            }
-        }
-        if mosaic_urls.len() < 4 {
-            for tr in &self.local_songs {
-                if let Some(ref u) = tr.artwork_url {
-                    if !u.is_empty() && !mosaic_urls.iter().any(|x| x == u) {
-                        mosaic_urls.push(u.clone());
-                        if mosaic_urls.len() >= 4 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        r.fill_rounded_rect(
-            RectF::new(mosaic_r.x + 2.0, mosaic_r.y + 6.0, mosaic_r.w - 4.0, mosaic_r.h),
-            mosaic_rad,
-            Color::rgba(0, 0, 0, 0.42),
-        );
-        r.fill_rounded_rect(mosaic_r, mosaic_rad, Theme::BG_ELEVATED);
-        if mosaic_urls.is_empty() {
-            r.fill_rounded_rect(mosaic_r, mosaic_rad, acc.with_alpha(0.14));
-            r.draw_icon(
-                SfIcon::Folder,
-                mosaic_r.inset(mosaic_sz * 0.28, mosaic_sz * 0.28),
-                acc,
-            );
-        } else if mosaic_urls.len() == 1 {
-            let u = &mosaic_urls[0];
-            self.request_artwork_sized(r, u, false, 160);
-            if !r.draw_rounded_artwork(u, false, mosaic_r, mosaic_rad, 1.0) {
-                r.fill_rounded_rect(mosaic_r, mosaic_rad, acc.with_alpha(0.14));
-                r.draw_icon(
-                    SfIcon::Folder,
-                    mosaic_r.inset(mosaic_sz * 0.28, mosaic_sz * 0.28),
-                    acc,
-                );
-            }
-        } else {
-            let gutter = 2.0f32;
-            let pad = 2.0f32;
-            let tile_sz = ((mosaic_sz - pad * 2.0 - gutter) * 0.5).max(16.0);
-            for qi in 0..4usize {
-                let col = (qi % 2) as f32;
-                let row = (qi / 2) as f32;
-                let tile_r = RectF::new(
-                    mosaic_r.x + pad + col * (tile_sz + gutter),
-                    mosaic_r.y + pad + row * (tile_sz + gutter),
-                    tile_sz,
-                    tile_sz,
-                );
-                let u = &mosaic_urls[qi % mosaic_urls.len()];
-                self.request_artwork_sized(r, u, false, 160);
-                if !r.draw_rounded_artwork(u, false, tile_r, 5.0, 1.0) {
-                    r.fill_rounded_rect(tile_r, 5.0, Theme::BG_TERTIARY);
-                }
-            }
-        }
-        r.stroke_rounded_rect(mosaic_r, mosaic_rad, acc.with_alpha(0.32), 1.0);
+        // ====================================================================
+        // 1. Header Row: Bold "本地音乐" + "共 N 首" (+ subtle match progress) | "选择目录 ›"
+        // ====================================================================
+        let header_y = top_y;
+        let header_h = 34.0f32;
 
-        let tx = mosaic_r.right() + if is_compact { 14.0 } else { 18.0 };
-        let tw = (x0 + w - tx).max(160.0);
-
-        // Right-aligned collapsible drawer toggle: `管理目录 (N) ▾` / `›`
-        let src_count = self.settings.local_sources.len();
-        let lyr_dir_count = self.settings.lyrics_library_dirs.len();
-        let total_dirs = src_count + lyr_dir_count;
-        let drawer_lbl = if total_dirs > 0 {
-            if self.local_sources_panel_open {
-                format!("管理目录 ({total_dirs}) ▾")
-            } else {
-                format!("管理目录 ({total_dirs}) ›")
-            }
-        } else if self.local_sources_panel_open {
-            "管理目录 ▾".to_string()
-        } else {
-            "管理目录 ›".to_string()
-        };
-        let drawer_tr = i18n::translate_ui_text(&drawer_lbl);
-        let drawer_w = (r
-            .measure_single_line_text_width(drawer_tr.as_ref(), 12.2, 600)
+        // Right clickable link: `选择目录 ›`
+        let pick_dir_lbl = "选择目录 ›";
+        let pick_dir_tr = i18n::translate_ui_text(pick_dir_lbl);
+        let pick_dir_w = (r
+            .measure_single_line_text_width(pick_dir_tr.as_ref(), 13.0, 500)
             .ceil()
-            + 28.0)
-            .clamp(96.0, (tw * 0.44).clamp(132.0, 224.0));
-        let drawer_r = RectF::new(x0 + w - drawer_w, y + 4.0, drawer_w, 30.0);
-        self.draw_ipad_pill_btn(
-            r,
-            drawer_r,
-            &drawer_lbl,
-            None,
+            + 16.0)
+            .clamp(76.0, 180.0);
+        let pick_dir_r = RectF::new(x0 + w - pick_dir_w, header_y + 3.0, pick_dir_w, 28.0);
+        let pick_dir_hov = allow_hov && pick_dir_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if pick_dir_hov {
+            r.fill_rounded_rect(pick_dir_r, 8.0, Theme::ROW_HOVER);
+        }
+        r.draw_text(
+            pick_dir_lbl,
+            pick_dir_r.inset(6.0, 0.0),
+            13.0,
+            500,
+            if pick_dir_hov {
+                Theme::ACCENT_RED
+            } else {
+                Theme::TEXT_SECONDARY
+            },
+            TextAlign::Right,
+            true,
             false,
-            Some(UiAction::ToggleLocalSourcesChips),
         );
+        self.hit_regions.push(HitRegion {
+            rect: pick_dir_r,
+            action: UiAction::OpenLocalFolderPickerModal,
+        });
 
-        // Title + live watcher / scanning badge (measured in active locale for zero EN/JA/KO overlap)
+        // Left bold title `本地音乐`
         let title_tr = i18n::translate_ui_text("本地音乐");
         let measured_title_w = r
-            .measure_single_line_text_width(title_tr.as_ref(), 28.0, 700)
+            .measure_single_line_text_width(title_tr.as_ref(), 24.0, 700)
             .ceil();
-        let max_title_w = (drawer_r.x - tx - 12.0).max(96.0);
+        let max_title_w = (pick_dir_r.x - x0 - 16.0).max(96.0);
         let title_w = (measured_title_w + 4.0).min(max_title_w);
         r.draw_text(
             "本地音乐",
-            RectF::new(tx, y, title_w, 36.0),
-            28.0,
+            RectF::new(x0, header_y, title_w, header_h),
+            24.0,
             700,
             Theme::TEXT_PRIMARY,
             TextAlign::Left,
@@ -368,573 +839,254 @@ impl AppUi {
             false,
         );
 
-        let badge_x = tx + title_w + 10.0;
-        let badge_y = y + 6.0;
-        let scan_tr = i18n::translate_ui_text("扫描中...");
-        let watch_tr = i18n::translate_ui_text("实时监听中");
-        let scan_pill_w = (r
-            .measure_single_line_text_width(scan_tr.as_ref(), 11.5, 600)
-            .ceil()
-            + 36.0)
-            .clamp(88.0, 176.0);
-        let watch_pill_w = (r
-            .measure_single_line_text_width(watch_tr.as_ref(), 11.5, 600)
-            .ceil()
-            + 32.0)
-            .clamp(92.0, 188.0);
-        let mut drew_status_badge = false;
-        if !is_compact {
-            if self.local_scanning && badge_x + scan_pill_w <= drawer_r.x - 10.0 {
-                let scan_pill = RectF::new(badge_x, badge_y, scan_pill_w, 24.0);
-                r.fill_rounded_rect(scan_pill, 12.0, Theme::SIGNAL_AMBER.with_alpha(0.18));
-                r.stroke_rounded_rect(scan_pill, 12.0, Theme::SIGNAL_AMBER.with_alpha(0.42), 1.0);
-                r.draw_loading_spinner(
-                    scan_pill.x + 14.0,
-                    scan_pill.center_y(),
-                    5.5,
-                    self.spinner_phase,
-                    Theme::SIGNAL_AMBER,
-                );
-                r.draw_text(
-                    "扫描中...",
-                    RectF::new(scan_pill.x + 24.0, scan_pill.y, scan_pill.w - 30.0, 24.0),
-                    11.5,
-                    600,
-                    Theme::SIGNAL_AMBER,
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                drew_status_badge = true;
-            } else if local_media::is_watcher_active() && badge_x + watch_pill_w <= drawer_r.x - 10.0
-            {
-                let watch_pill = RectF::new(badge_x, badge_y, watch_pill_w, 24.0);
-                r.fill_rounded_rect(watch_pill, 12.0, Theme::SIGNAL_GREEN.with_alpha(0.16));
-                r.stroke_rounded_rect(watch_pill, 12.0, Theme::SIGNAL_GREEN.with_alpha(0.40), 1.0);
-                r.fill_rounded_rect(
-                    RectF::new(watch_pill.x + 10.0, watch_pill.y + 9.0, 6.0, 6.0),
-                    3.0,
-                    Theme::SIGNAL_GREEN,
-                );
-                r.draw_text(
-                    "实时监听中",
-                    RectF::new(watch_pill.x + 20.0, watch_pill.y, watch_pill.w - 26.0, 24.0),
-                    11.5,
-                    600,
-                    Theme::SIGNAL_GREEN,
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                drew_status_badge = true;
+        // Muted track count `共 N 首` + subtle cover/lyrics match progress
+        let meta_x = x0 + title_w + 12.0;
+        let meta_avail_w = (pick_dir_r.x - meta_x - 12.0).max(0.0);
+        if meta_avail_w >= 48.0 {
+            let matching_active = self.local_scanning
+                || self.local_cover_match_running
+                || self.local_viewport_cover_inflight;
+            let count_txt = format!("共 {total_songs} 首");
+            let mut cursor_x = meta_x;
+            let count_tr = i18n::translate_ui_text(&count_txt);
+            let count_w = (r
+                .measure_single_line_text_width(count_tr.as_ref(), 12.8, 500)
+                .ceil()
+                + 4.0)
+                .min(meta_avail_w);
+            r.draw_text(
+                &count_txt,
+                RectF::new(cursor_x, header_y + 5.0, count_w, 26.0),
+                12.8,
+                500,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            cursor_x += count_w + 6.0;
+
+            let rem_w = (pick_dir_r.x - cursor_x - 10.0).max(0.0);
+            if rem_w >= 64.0 {
+                if matching_active {
+                    let spin_cx = cursor_x + 7.0;
+                    let spin_cy = header_y + 18.0;
+                    r.draw_loading_spinner(
+                        spin_cx,
+                        spin_cy,
+                        5.2,
+                        self.spinner_phase,
+                        Theme::ACCENT_RED,
+                    );
+                    let prog_txt = if self.local_scanning {
+                        "正在扫描...".to_string()
+                    } else if matched_covers > 0 {
+                        format!("· 已匹配 {matched_covers} 首")
+                    } else {
+                        "· 正在匹配封面...".to_string()
+                    };
+                    r.draw_text(
+                        &prog_txt,
+                        RectF::new(cursor_x + 17.0, header_y + 5.0, (rem_w - 17.0).max(20.0), 26.0),
+                        12.2,
+                        400,
+                        Theme::TEXT_MUTED,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                } else if total_songs > 0 && matched_covers > 0 && matched_covers < total_songs {
+                    let match_txt = format!("· 已匹配 {matched_covers} 首");
+                    r.draw_text(
+                        &match_txt,
+                        RectF::new(cursor_x, header_y + 5.0, rem_w, 26.0),
+                        12.2,
+                        400,
+                        Theme::TEXT_MUTED,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
             }
         }
 
-        // Row 2: Live telemetry line
-        let telemetry_txt = if self.local_scanning && !drew_status_badge {
-            format!(
-                "{} 首歌曲 · {} 张专辑 · 歌词库 {} 份 · 扫描中...",
-                self.local_songs.len(),
-                self.local_albums.len(),
-                self.local_lyrics_indexed_count
-            )
-        } else if local_media::is_watcher_active() && !drew_status_badge {
-            format!(
-                "{} 首歌曲 · {} 张专辑 · 歌词库 {} 份 · 实时监听中",
-                self.local_songs.len(),
-                self.local_albums.len(),
-                self.local_lyrics_indexed_count
-            )
+        // ====================================================================
+        // 2. Action Toolbar Row:
+        //    Left:  [▶ 播放全部] [↻] [•••]
+        //    Right: [🔍 搜索]  [默认 | 歌手 | 专辑 | 文件夹]
+        // ====================================================================
+        let toolbar_y = header_y + 42.0;
+        let btn_h = 32.0f32;
+        let mut lx = x0;
+
+        // Primary solid accent pill: `▶ 播放全部`
+        let play_lbl = "播放全部";
+        let play_tr = i18n::translate_ui_text(play_lbl);
+        let play_w = (r
+            .measure_single_line_text_width(play_tr.as_ref(), 13.0, 600)
+            .ceil()
+            + 44.0)
+            .clamp(98.0, 168.0);
+        let play_r = RectF::new(lx, toolbar_y, play_w, btn_h);
+        let play_hov = allow_hov && play_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let play_bg = if play_hov && self.mouse_down {
+            Theme::ACCENT_RED.with_alpha(0.84)
+        } else if play_hov {
+            Theme::ACCENT_RED_HOVER
         } else {
-            format!(
-                "{} 首歌曲 · {} 张专辑 · {} 位艺人 · 歌词库 {} 份",
-                self.local_songs.len(),
-                self.local_albums.len(),
-                self.local_artists.len(),
-                self.local_lyrics_indexed_count
-            )
+            Theme::ACCENT_RED
         };
+        let white_fg = Color::rgb(255, 255, 255);
+        r.fill_rounded_rect(play_r, btn_h * 0.5, play_bg);
+        r.draw_icon(
+            SfIcon::Play,
+            RectF::new(play_r.x + 15.0, play_r.y + 9.5, 13.0, 13.0),
+            white_fg,
+        );
         r.draw_text(
-            &telemetry_txt,
-            RectF::new(tx, y + 36.0, tw, 20.0),
-            12.8,
-            500,
-            Theme::TEXT_SECONDARY,
+            play_lbl,
+            RectF::new(play_r.x + 32.0, play_r.y, play_r.w - 40.0, play_r.h),
+            13.0,
+            600,
+            white_fg,
             TextAlign::Left,
             true,
             false,
         );
+        self.hit_regions.push(HitRegion {
+            rect: play_r,
+            action: UiAction::PlayLocalVisibleTracks { index: 0 },
+        });
+        lx = play_r.right() + 8.0;
 
-        // Row 3: Primary Hero Play CTA (`#FFFFFF` / `#0A0A0D` = 19.77:1) + Shuffle + Folder + Rescan
-        if !self.local_songs.is_empty() {
-            let mut ax = if is_compact { x0 } else { tx };
-            let mut ay = if is_compact { mosaic_r.bottom() + 12.0 } else { y + 60.0 };
-            let row_limit = x0 + w;
-
-            // Hero `▶ 播放` CTA (locale-measured width)
-            let play_tr = i18n::translate_ui_text("播放");
-            let play_w = (r
-                .measure_single_line_text_width(play_tr.as_ref(), 12.8, 700)
-                .ceil()
-                + 52.0)
-                .clamp(88.0, 156.0);
-            let play_r = RectF::new(ax, ay, play_w, 32.0);
-            let play_hov = allow_hov && play_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let play_bg = if play_hov && self.mouse_down {
-                Color::rgba(255, 255, 255, 0.80)
-            } else if play_hov {
-                Color::rgba(255, 255, 255, 0.92)
-            } else {
-                Theme::HERO_PLAY_BG
-            };
-            r.fill_rounded_rect(play_r, 16.0, play_bg);
-            r.draw_icon(
-                SfIcon::Play,
-                RectF::new(play_r.x + 17.0, play_r.y + 9.0, 14.0, 14.0),
-                Theme::HERO_PLAY_FG,
-            );
-            r.draw_text(
-                "播放",
-                RectF::new(play_r.x + 35.0, play_r.y, play_r.w - 43.0, play_r.h),
-                12.8,
-                700,
-                Theme::HERO_PLAY_FG,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: play_r,
-                action: UiAction::PlayTrackList {
-                    source: TrackListSource::LocalMusicSongs,
-                    index: 0,
-                },
-            });
-            ax += play_w + 8.0;
-
-            // Secondary `⇄ 随机播放` button (locale-measured width)
-            let shuf_tr = i18n::translate_ui_text("随机播放");
-            let shuf_w = (r
-                .measure_single_line_text_width(shuf_tr.as_ref(), 12.6, 600)
-                .ceil()
-                + 48.0)
-                .clamp(96.0, 176.0);
-            if ax > x0 && ax + shuf_w > row_limit {
-                ax = if is_compact { x0 } else { tx };
-                ay += 38.0;
-            }
-            let shuf_r = RectF::new(ax, ay, shuf_w, 32.0);
-            let shuf_hov = allow_hov && shuf_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.fill_rounded_rect(
-                shuf_r,
-                16.0,
-                if shuf_hov { Color::rgb(48, 48, 56) } else { Theme::BG_TERTIARY },
-            );
-            r.stroke_rounded_rect(shuf_r, 16.0, Color::rgba(255, 255, 255, 0.10), 1.0);
-            r.draw_icon(
-                SfIcon::Shuffle,
-                RectF::new(shuf_r.x + 13.0, shuf_r.y + 9.0, 14.0, 14.0),
-                Theme::TEXT_PRIMARY,
-            );
-            r.draw_text(
-                "随机播放",
-                RectF::new(shuf_r.x + 32.0, shuf_r.y, shuf_r.w - 40.0, shuf_r.h),
-                12.6,
-                600,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: shuf_r,
-                action: UiAction::PlayLocalMusicShuffled,
-            });
-            ax += shuf_w + 8.0;
-
-            // Utility `+ 添加文件夹` (locale-measured width)
-            let add_tr = i18n::translate_ui_text("+ 添加文件夹");
-            let add_w = (r
-                .measure_single_line_text_width(add_tr.as_ref(), 12.2, 600)
-                .ceil()
-                + 28.0)
-                .clamp(104.0, 196.0);
-            if ax > x0 && ax + add_w > row_limit {
-                ax = if is_compact { x0 } else { tx };
-                ay += 38.0;
-            }
-            self.draw_ipad_pill_btn(
-                r,
-                RectF::new(ax, ay, add_w, 32.0),
-                "+ 添加文件夹",
-                None,
-                false,
-                Some(UiAction::PickLocalFolder),
-            );
-            ax += add_w + 8.0;
-
-            // Utility `重新扫描` (locale-measured width)
-            let scan_lbl_tr = i18n::translate_ui_text("重新扫描");
-            let scan_w = (r
-                .measure_single_line_text_width(scan_lbl_tr.as_ref(), 12.4, 500)
-                .ceil()
-                + 44.0)
-                .clamp(88.0, 168.0);
-            if ax > x0 && ax + scan_w > row_limit {
-                ax = if is_compact { x0 } else { tx };
-                ay += 38.0;
-            }
-            let scan_r = RectF::new(ax, ay, scan_w, 32.0);
-            let scan_hov = allow_hov && scan_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.fill_rounded_rect(
-                scan_r,
-                16.0,
-                if scan_hov { Color::rgb(48, 48, 56) } else { Theme::BG_TERTIARY },
-            );
-            r.stroke_rounded_rect(scan_r, 16.0, Color::rgba(255, 255, 255, 0.10), 1.0);
-            if self.local_scanning {
-                r.draw_loading_spinner(
-                    scan_r.x + 17.0,
-                    scan_r.center_y(),
-                    5.8,
-                    self.spinner_phase,
-                    Theme::SIGNAL_AMBER,
-                );
-            } else {
-                r.draw_icon(
-                    SfIcon::Refresh,
-                    RectF::new(scan_r.x + 11.0, scan_r.y + 9.0, 14.0, 14.0),
-                    Theme::TEXT_PRIMARY,
-                );
-            }
-            r.draw_text(
-                "重新扫描",
-                RectF::new(scan_r.x + 29.0, scan_r.y, scan_r.w - 35.0, scan_r.h),
-                12.4,
-                500,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: scan_r,
-                action: UiAction::RescanLocalLibrary,
-            });
-            ax += scan_w + 8.0;
-
-            if self.local_has_missing_artwork() {
-                let cov_lbl_tr = i18n::translate_ui_text("匹配封面");
-                let cov_w = (r
-                    .measure_single_line_text_width(cov_lbl_tr.as_ref(), 12.2, 600)
-                    .ceil()
-                    + 28.0)
-                    .clamp(84.0, 168.0);
-                if ax > x0 && ax + cov_w > row_limit {
-                    ax = if is_compact { x0 } else { tx };
-                    ay += 38.0;
-                }
-                self.draw_ipad_pill_btn(
-                    r,
-                    RectF::new(ax, ay, cov_w, 32.0),
-                    "匹配封面",
-                    None,
-                    false,
-                    Some(UiAction::RematchAllLocalCovers),
-                );
-            }
-            y = (ay + 32.0).max(mosaic_r.bottom()) + 16.0;
-        } else {
-            y = mosaic_r.bottom() + 16.0;
-        }
-
-        // 2. Collapsible Opaque `#1A1A1F` Source & Lyrics Management Drawer (default closed!)
-        if self.local_sources_panel_open {
-            let sources_snap = self.settings.local_sources.clone();
-            let lyr_dirs_snap = self.settings.lyrics_library_dirs.clone();
-            let pad_x = 16.0f32;
-            let pad_y = 14.0f32;
-            let lbl_src_w = r
-                .measure_single_line_text_width(i18n::translate_ui_text("音乐来源").as_ref(), 12.0, 600)
-                .ceil();
-            let lbl_lyr_w = r
-                .measure_single_line_text_width(i18n::translate_ui_text("歌词库目录").as_ref(), 12.0, 600)
-                .ceil();
-            let lbl_w = (lbl_src_w.max(lbl_lyr_w) + 16.0).clamp(78.0, 132.0);
-            let chip_area_x = x0 + pad_x + lbl_w;
-            let chip_area_max_x = x0 + w - pad_x;
-            let chip_h = 28.0f32;
-            let chip_row_step = 34.0f32;
-
-            // Pre-layout chips & footer so the opaque `#1A1A1F` drawer wraps cleanly with zero clipping
-            let mut src_chips: Vec<(RectF, String, String)> = Vec::with_capacity(sources_snap.len());
-            let mut cx_c = chip_area_x;
-            let mut cy_c = y + pad_y;
-            for src in &sources_snap {
-                let chip_txt = format!("{} · {}", src.kind.label(), src.name);
-                let chip_tr = i18n::translate_ui_text(&chip_txt);
-                let chip_w = (r
-                    .measure_single_line_text_width(chip_tr.as_ref(), 11.8, 500)
-                    .ceil()
-                    + 48.0)
-                    .clamp(104.0, (chip_area_max_x - chip_area_x).max(120.0).min(310.0));
-                if cx_c > chip_area_x && cx_c + chip_w > chip_area_max_x {
-                    cx_c = chip_area_x;
-                    cy_c += chip_row_step;
-                }
-                src_chips.push((RectF::new(cx_c, cy_c, chip_w, chip_h), chip_txt, src.id.clone()));
-                cx_c += chip_w + 8.0;
-            }
-            let src_row_end = cy_c + chip_h;
-            let div1_y = src_row_end + 10.0;
-
-            let lyr_row_start = div1_y + 11.0;
-            let mut lyr_chips: Vec<(RectF, String, String)> = Vec::with_capacity(lyr_dirs_snap.len());
-            cx_c = chip_area_x;
-            cy_c = lyr_row_start;
-            for dir in &lyr_dirs_snap {
-                let leaf = std::path::Path::new(dir)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(dir);
-                let chip_txt = format!("歌词库 · {leaf}");
-                let chip_tr = i18n::translate_ui_text(&chip_txt);
-                let chip_w = (r
-                    .measure_single_line_text_width(chip_tr.as_ref(), 11.8, 500)
-                    .ceil()
-                    + 48.0)
-                    .clamp(108.0, (chip_area_max_x - chip_area_x).max(120.0).min(310.0));
-                if cx_c > chip_area_x && cx_c + chip_w > chip_area_max_x {
-                    cx_c = chip_area_x;
-                    cy_c += chip_row_step;
-                }
-                lyr_chips.push((RectF::new(cx_c, cy_c, chip_w, chip_h), chip_txt, dir.clone()));
-                cx_c += chip_w + 8.0;
-            }
-            let lyr_row_end = cy_c + chip_h;
-            let div2_y = lyr_row_end + 10.0;
-
-            let foot_start_y = div2_y + 11.0;
-            let drawer_actions: [(&str, UiAction); 4] = [
-                ("添加本地文件夹", UiAction::PickLocalFolder),
-                ("添加歌词库目录", UiAction::PickLyricsLibraryDir),
-                ("打开音频文件", UiAction::PickLocalAudioFiles),
-                ("配置 NAS", UiAction::OpenSettingsForLocalNas),
-            ];
-            let mut foot_btns: Vec<(RectF, &str, UiAction)> = Vec::with_capacity(4);
-            let mut fx = x0 + pad_x;
-            let mut fy = foot_start_y;
-            for (lbl, act) in drawer_actions {
-                let lbl_tr = i18n::translate_ui_text(lbl);
-                let bw = (r
-                    .measure_single_line_text_width(lbl_tr.as_ref(), 12.2, 600)
-                    .ceil()
-                    + 28.0)
-                    .clamp(84.0, 210.0);
-                if fx > x0 + pad_x && fx + bw > chip_area_max_x {
-                    fx = x0 + pad_x;
-                    fy += 36.0;
-                }
-                foot_btns.push((RectF::new(fx, fy, bw, 30.0), lbl, act));
-                fx += bw + 8.0;
-            }
-            let drawer_h = (fy + 30.0 + pad_y - y).max(120.0);
-            let drawer_box = RectF::new(x0, y, w, drawer_h);
-
-            // Opaque `#1A1A1F` container (never glass in content layer)
-            r.fill_rounded_rect(drawer_box, 14.0, Theme::BG_ELEVATED);
-            r.stroke_rounded_rect(drawer_box, 14.0, Theme::SEPARATOR, 1.0);
-
-            // Sub-row A: 音乐来源
-            r.draw_text(
-                "音乐来源",
-                RectF::new(x0 + pad_x, y + pad_y, lbl_w - 8.0, chip_h),
-                12.0,
-                600,
-                Theme::TEXT_SECONDARY,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            if src_chips.is_empty() {
-                r.draw_text(
-                    "尚未添加音乐目录",
-                    RectF::new(chip_area_x, y + pad_y, chip_area_max_x - chip_area_x, chip_h),
-                    12.0,
-                    400,
-                    Theme::TEXT_MUTED,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-            } else {
-                for (chip_r, chip_txt, src_id) in src_chips {
-                    r.fill_rounded_rect(chip_r, 14.0, Theme::BG_TERTIARY);
-                    r.stroke_rounded_rect(chip_r, 14.0, Color::rgba(255, 255, 255, 0.10), 1.0);
-                    r.draw_text(
-                        &chip_txt,
-                        RectF::new(chip_r.x + 12.0, chip_r.y, (chip_r.w - 44.0).max(24.0), chip_r.h),
-                        11.8,
-                        500,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    let rm_r = RectF::new(chip_r.right() - 26.0, chip_r.y + 2.0, 24.0, 24.0);
-                    let rm_hov = allow_hov && rm_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    r.draw_text(
-                        "×",
-                        rm_r,
-                        14.0,
-                        600,
-                        if rm_hov { Theme::ACCENT_RED } else { Theme::TEXT_SECONDARY },
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: rm_r,
-                        action: UiAction::RemoveLocalSource(src_id),
-                    });
-                }
-            }
-
-            // Hairline divider A -> B
-            r.fill_rect(
-                RectF::new(x0 + pad_x, div1_y, (w - pad_x * 2.0).max(1.0), 1.0),
-                Theme::SEPARATOR,
-            );
-
-            // Sub-row B: 歌词库目录
-            r.draw_text(
-                "歌词库目录",
-                RectF::new(x0 + pad_x, lyr_row_start, lbl_w - 8.0, chip_h),
-                12.0,
-                600,
-                Theme::TEXT_SECONDARY,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            if lyr_chips.is_empty() {
-                r.draw_text(
-                    "尚未添加歌词库目录",
-                    RectF::new(
-                        chip_area_x,
-                        lyr_row_start,
-                        chip_area_max_x - chip_area_x,
-                        chip_h,
-                    ),
-                    12.0,
-                    400,
-                    Theme::TEXT_MUTED,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-            } else {
-                for (chip_r, chip_txt, dir) in lyr_chips {
-                    r.fill_rounded_rect(chip_r, 14.0, Theme::BG_TERTIARY);
-                    r.fill_rounded_rect(chip_r, 14.0, acc.with_alpha(0.14));
-                    r.stroke_rounded_rect(chip_r, 14.0, acc.with_alpha(0.32), 1.0);
-                    r.draw_text(
-                        &chip_txt,
-                        RectF::new(chip_r.x + 12.0, chip_r.y, (chip_r.w - 44.0).max(24.0), chip_r.h),
-                        11.8,
-                        500,
-                        Theme::TEXT_PRIMARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    let rm_r = RectF::new(chip_r.right() - 26.0, chip_r.y + 2.0, 24.0, 24.0);
-                    let rm_hov = allow_hov && rm_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    r.draw_text(
-                        "×",
-                        rm_r,
-                        14.0,
-                        600,
-                        if rm_hov { Theme::ACCENT_RED } else { Theme::TEXT_SECONDARY },
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: rm_r,
-                        action: UiAction::RemoveLyricsLibraryDir(dir),
-                    });
-                }
-            }
-
-            // Hairline divider B -> Footer actions
-            r.fill_rect(
-                RectF::new(x0 + pad_x, div2_y, (w - pad_x * 2.0).max(1.0), 1.0),
-                Theme::SEPARATOR,
-            );
-            for (br, lbl, act) in foot_btns {
-                self.draw_ipad_pill_btn(r, br, lbl, None, false, Some(act));
-            }
-            y = drawer_box.bottom() + 16.0;
-        }
-
-        // 3. 5-Segment Sub-Tab Bar (歌曲 / 专辑 / 艺人 / 文件夹 / 歌单) + Live Inline Search Row
-        let mut max_seg_w = 56.0f32;
-        for lbl in ["歌曲", "专辑", "艺人", "文件夹", "歌单"] {
-            let tr = i18n::translate_ui_text(lbl);
-            let sw = r.measure_single_line_text_width(tr.as_ref(), 12.6, 600).ceil() + 20.0;
-            if sw > max_seg_w {
-                max_seg_w = sw;
-            }
-        }
-        let ideal_tab_w = (max_seg_w * 5.0 + 8.0).clamp(300.0, 480.0);
-        let tab_w = if is_compact {
-            w.min(460.0)
-        } else {
-            ideal_tab_w.min((w - 196.0).max(300.0))
-        };
-        let tab_items: [(&str, bool, UiAction); 5] = [
-            (
-                "歌曲",
-                self.local_music_subtab == LocalMusicSubTab::Songs,
-                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Songs),
-            ),
-            (
-                "专辑",
-                self.local_music_subtab == LocalMusicSubTab::Albums,
-                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Albums),
-            ),
-            (
-                "艺人",
-                self.local_music_subtab == LocalMusicSubTab::Artists,
-                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Artists),
-            ),
-            (
-                "文件夹",
-                self.local_music_subtab == LocalMusicSubTab::Folders,
-                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Folders),
-            ),
-            (
-                "歌单",
-                self.local_music_subtab == LocalMusicSubTab::Playlists,
-                UiAction::SetLocalMusicSubTab(LocalMusicSubTab::Playlists),
-            ),
-        ];
-        self.draw_ipad_segmented(r, RectF::new(x0, y, tab_w, 34.0), tab_items, 12.6, false);
-
-        let filter_r = if !is_compact && tab_w + 16.0 + 180.0 <= w {
-            let filter_w = (w - tab_w - 16.0).clamp(180.0, 300.0);
-            RectF::new(x0 + w - filter_w, y, filter_w, 34.0)
-        } else {
-            y += 42.0;
-            RectF::new(x0, y, w, 34.0)
-        };
-        self.local_filter_rect = filter_r;
-        let filter_hov = allow_hov && filter_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        // Refresh / rescan icon pill (`↻`)
+        let ref_r = RectF::new(lx, toolbar_y, 34.0, btn_h);
+        let ref_hov = allow_hov && ref_r.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.fill_rounded_rect(
-            filter_r,
+            ref_r,
             10.0,
+            if ref_hov {
+                Theme::BG_TERTIARY
+            } else {
+                Theme::BG_ELEVATED
+            },
+        );
+        r.stroke_rounded_rect(ref_r, 10.0, Theme::SEPARATOR, 1.0);
+        if self.local_scanning {
+            r.draw_loading_spinner(
+                ref_r.center_x(),
+                ref_r.center_y(),
+                6.0,
+                self.spinner_phase,
+                Theme::SIGNAL_AMBER,
+            );
+        } else {
+            r.draw_icon(
+                SfIcon::Refresh,
+                RectF::new(ref_r.x + 9.5, ref_r.y + 8.5, 15.0, 15.0),
+                if ref_hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: ref_r,
+            action: UiAction::RescanLocalMedia,
+        });
+        lx = ref_r.right() + 8.0;
+
+        // Overflow `•••` pill button
+        let more_r = RectF::new(lx, toolbar_y, 34.0, btn_h);
+        self.local_more_btn_rect = more_r;
+        let more_hov = (allow_hov || self.local_more_menu_open)
+            && more_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.fill_rounded_rect(
+            more_r,
+            10.0,
+            if self.local_more_menu_open || more_hov {
+                Theme::BG_TERTIARY
+            } else {
+                Theme::BG_ELEVATED
+            },
+        );
+        r.stroke_rounded_rect(
+            more_r,
+            10.0,
+            if self.local_more_menu_open {
+                Theme::ACCENT_RED.with_alpha(0.55)
+            } else {
+                Theme::SEPARATOR
+            },
+            1.0,
+        );
+        r.draw_icon(
+            SfIcon::MoreDots,
+            RectF::new(more_r.x + 9.5, more_r.y + 8.5, 15.0, 15.0),
+            if self.local_more_menu_open || more_hov {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_SECONDARY
+            },
+        );
+        self.hit_regions.push(HitRegion {
+            rect: more_r,
+            action: UiAction::ToggleLocalMoreMenu,
+        });
+        let left_cluster_end = more_r.right();
+
+        // Measure 4-Tab Switcher (`默认` | `歌手` | `专辑` | `文件夹`)
+        let tab_specs: [(&str, LocalMusicTab); 4] = [
+            ("默认", LocalMusicTab::Default),
+            ("歌手", LocalMusicTab::Artists),
+            ("专辑", LocalMusicTab::Albums),
+            ("文件夹", LocalMusicTab::Folders),
+        ];
+        let mut tab_widths = [0.0f32; 4];
+        let mut tabs_total_w = 6.0f32;
+        for (i, (lbl, _)) in tab_specs.iter().enumerate() {
+            let tr = i18n::translate_ui_text(lbl);
+            let tw_i = (r
+                .measure_single_line_text_width(tr.as_ref(), 12.6, 600)
+                .ceil()
+                + 22.0)
+                .clamp(48.0, 96.0);
+            tab_widths[i] = tw_i;
+            tabs_total_w += tw_i;
+        }
+
+        let has_q = !self.local_filter_query.is_empty();
+        let desired_search_w = if self.local_filter_focused || has_q {
+            172.0f32
+        } else {
+            136.0f32
+        };
+        let right_needed = tabs_total_w + 10.0 + desired_search_w;
+        let single_row_right = !is_compact && (left_cluster_end + 14.0 + right_needed <= x0 + w);
+
+        let (right_y, search_r, tabs_r) = if single_row_right {
+            let t_rect = RectF::new(x0 + w - tabs_total_w, toolbar_y, tabs_total_w, btn_h);
+            let max_sw = (t_rect.x - left_cluster_end - 22.0).max(96.0);
+            let sw = desired_search_w.min(max_sw);
+            let s_rect = RectF::new(t_rect.x - 10.0 - sw, toolbar_y, sw, btn_h);
+            (toolbar_y, s_rect, t_rect)
+        } else {
+            let row2_y = toolbar_y + 40.0;
+            let t_w = tabs_total_w.min(w);
+            let t_rect = RectF::new(x0 + w - t_w, row2_y, t_w, btn_h);
+            let sw = (t_rect.x - x0 - 10.0).max(96.0);
+            let s_rect = RectF::new(x0, row2_y, sw, btn_h);
+            (row2_y, s_rect, t_rect)
+        };
+
+        // Compact inline search pill (`🔍 搜索`)
+        self.local_filter_rect = search_r;
+        let filter_hov = allow_hov && search_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.fill_rounded_rect(
+            search_r,
+            btn_h * 0.5,
             if self.local_filter_focused || filter_hov {
                 Theme::BG_TERTIARY
             } else {
@@ -942,33 +1094,29 @@ impl AppUi {
             },
         );
         r.stroke_rounded_rect(
-            filter_r,
-            10.0,
+            search_r,
+            btn_h * 0.5,
             if self.local_filter_focused {
-                acc
+                Theme::ACCENT_RED
             } else {
-                Color::rgba(255, 255, 255, 0.12)
+                Theme::SEPARATOR
             },
-            if self.local_filter_focused { 1.4 } else { 1.0 },
+            if self.local_filter_focused { 1.3 } else { 1.0 },
         );
         r.draw_icon(
             SfIcon::Search,
-            RectF::new(filter_r.x + 11.0, filter_r.y + 10.0, 14.0, 14.0),
-            Theme::TEXT_SECONDARY,
+            RectF::new(search_r.x + 11.0, search_r.y + 9.5, 13.0, 13.0),
+            if self.local_filter_focused {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_MUTED
+            },
         );
-        let placeholder = match self.local_music_subtab {
-            LocalMusicSubTab::Songs => "筛选本地歌曲、艺人或专辑...",
-            LocalMusicSubTab::Albums => "筛选本地专辑...",
-            LocalMusicSubTab::Artists => "筛选本地艺人...",
-            LocalMusicSubTab::Folders => "筛选本地文件夹...",
-            LocalMusicSubTab::Playlists => "筛选本地歌单...",
-        };
-        let has_q = !self.local_filter_query.is_empty();
         let filter_txt = if !has_q {
             if self.local_filter_focused {
                 "|".to_string()
             } else {
-                placeholder.to_string()
+                "搜索".to_string()
             }
         } else if self.local_filter_focused {
             format!("{}|", self.local_filter_query)
@@ -978,34 +1126,42 @@ impl AppUi {
         r.draw_text(
             &filter_txt,
             RectF::new(
-                filter_r.x + 31.0,
-                filter_r.y,
-                (filter_r.w - if has_q { 62.0 } else { 40.0 }).max(40.0),
-                filter_r.h,
+                search_r.x + 29.0,
+                search_r.y,
+                (search_r.w - if has_q { 56.0 } else { 38.0 }).max(24.0),
+                search_r.h,
             ),
-            12.6,
+            12.4,
             if has_q { 500 } else { 400 },
-            if has_q { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY },
+            if has_q {
+                Theme::TEXT_PRIMARY
+            } else {
+                Theme::TEXT_MUTED
+            },
             TextAlign::Left,
             true,
             false,
         );
         self.hit_regions.push(HitRegion {
-            rect: filter_r,
+            rect: search_r,
             action: UiAction::FocusLocalFilter,
         });
         if has_q {
-            let clr_r = RectF::new(filter_r.right() - 31.0, filter_r.y + 3.0, 28.0, 28.0);
+            let clr_r = RectF::new(search_r.right() - 28.0, search_r.y + 3.0, 26.0, 26.0);
             let clr_hov = allow_hov && clr_r.contains(self.mouse_pos.0, self.mouse_pos.1);
             if clr_hov {
-                r.fill_rounded_rect(clr_r, 14.0, Color::rgba(255, 255, 255, 0.10));
+                r.fill_rounded_rect(clr_r, 13.0, Theme::ROW_HOVER);
             }
             r.draw_text(
                 "×",
                 clr_r,
-                14.5,
+                14.0,
                 600,
-                if clr_hov { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY },
+                if clr_hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
                 TextAlign::Center,
                 true,
                 false,
@@ -1016,148 +1172,886 @@ impl AppUi {
             });
         }
 
-        y += 46.0;
-
-        // 4. Content body
-        if !has_library {
-            if self.local_scanning {
-                return self.draw_skeleton_track_rows(r, x0, y, w, 10);
+        // 4-Tab View Switcher (`默认` | `歌手` | `专辑` | `文件夹`)
+        r.fill_rounded_rect(tabs_r, 10.0, Theme::BG_ELEVATED);
+        r.stroke_rounded_rect(tabs_r, 10.0, Theme::SEPARATOR, 1.0);
+        let tab_scale = if tabs_total_w > 6.0 {
+            ((tabs_r.w - 6.0) / (tabs_total_w - 6.0)).min(1.0)
+        } else {
+            1.0
+        };
+        let mut tx_tab = tabs_r.x + 3.0;
+        for (i, (lbl, tab_val)) in tab_specs.iter().enumerate() {
+            let seg_w = (tab_widths[i] * tab_scale).max(36.0);
+            let seg_r = RectF::new(tx_tab, tabs_r.y + 3.0, seg_w, tabs_r.h - 6.0);
+            let is_sel = active_tab == *tab_val;
+            let seg_hov = allow_hov && seg_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            if is_sel {
+                r.fill_rounded_rect(seg_r, 7.5, Theme::BG_TERTIARY);
+                r.fill_rounded_rect(seg_r, 7.5, Theme::ROW_ACTIVE);
+                r.stroke_rounded_rect(seg_r, 7.5, Theme::ACCENT_RED.with_alpha(0.32), 1.0);
+            } else if seg_hov {
+                r.fill_rounded_rect(seg_r, 7.5, Theme::ROW_HOVER);
             }
-            return self.draw_local_nas_empty_prompt(r, x0, y, w);
+            r.draw_text(
+                lbl,
+                seg_r.inset(2.0, 0.0),
+                12.5,
+                if is_sel { 600 } else { 500 },
+                if is_sel {
+                    Theme::ACCENT_RED
+                } else if seg_hov {
+                    Theme::TEXT_PRIMARY
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: seg_r,
+                action: UiAction::SetLocalMusicTab(*tab_val),
+            });
+            tx_tab += seg_w;
         }
 
-        let draw_filtered_empty = |this: &mut Self, r: &mut D2DRenderer, msg: &str, y0: f32| -> f32 {
+        let body_top = right_y + btn_h + 14.0;
+
+        // ====================================================================
+        // 3. Body Content: Empty / Scanning / Default Table / Split Secondary Views
+        // ====================================================================
+        if !has_library {
+            let body_clip = RectF::new(
+                x0 - 8.0,
+                body_top,
+                w + 16.0,
+                (view_bottom - body_top).max(60.0),
+            );
+            r.push_clip(body_clip);
+            let out_y = if self.local_scanning {
+                self.draw_skeleton_track_rows(r, x0, body_top - self.scroll_y, w, 10)
+            } else {
+                self.draw_local_nas_empty_prompt(r, x0, body_top - self.scroll_y, w)
+            };
+            r.pop_clip();
+            return out_y;
+        }
+
+        match active_tab {
+            LocalMusicTab::Default => {
+                let songs = self.filtered_local_songs_arc();
+                if songs.is_empty() {
+                    return self.draw_local_filtered_empty(
+                        r,
+                        x0,
+                        body_top,
+                        w,
+                        "未找到匹配的本地歌曲",
+                    );
+                }
+                self.draw_local_track_table(r, x0, body_top, w, view_bottom, &songs, allow_hov)
+            }
+            LocalMusicTab::Artists | LocalMusicTab::Albums | LocalMusicTab::Folders => {
+                let groups = self.local_groups_for_tab_arc(active_tab);
+                if groups.is_empty() {
+                    let msg = match active_tab {
+                        LocalMusicTab::Artists => "未找到匹配的本地歌手",
+                        LocalMusicTab::Albums => "未找到匹配的本地专辑",
+                        LocalMusicTab::Folders => "未找到匹配的本地文件夹",
+                        LocalMusicTab::Default => "未找到匹配的本地歌曲",
+                    };
+                    return self.draw_local_filtered_empty(r, x0, body_top, w, msg);
+                }
+                let sel_idx = self
+                    .selected_local_group_index(active_tab, &groups)
+                    .unwrap_or(0);
+                let ideal_master_w = if active_tab == LocalMusicTab::Folders {
+                    240.0f32
+                } else {
+                    220.0f32
+                };
+                let master_w = if w < 720.0 {
+                    (w * 0.33).clamp(156.0, ideal_master_w)
+                } else {
+                    ideal_master_w
+                };
+                let split_h = (view_bottom - body_top).max(120.0);
+                let master_clip = RectF::new(x0 - 4.0, body_top, master_w + 8.0, split_h);
+                self.local_master_rect = RectF::new(x0 - 4.0, body_top, master_w + 12.0, split_h);
+
+                // Left scrollable master list
+                let item_h = if active_tab == LocalMusicTab::Folders {
+                    54.0f32
+                } else {
+                    56.0f32
+                };
+                let item_stride = item_h + 4.0;
+                let master_total_h = (groups.len() as f32) * item_stride + 116.0;
+                self.local_master_max_scroll_y = (master_total_h - split_h).max(0.0);
+                if self.local_master_scroll_target_y > self.local_master_max_scroll_y {
+                    self.local_master_scroll_target_y = self.local_master_max_scroll_y;
+                }
+                if self.local_master_scroll_y > self.local_master_max_scroll_y {
+                    self.local_master_scroll_y = self.local_master_max_scroll_y;
+                }
+
+                r.push_clip(master_clip);
+                let list_top_y = body_top + 2.0 - self.local_master_scroll_y;
+                let start_i = (((body_top - list_top_y - item_stride) / item_stride).floor()
+                    as isize)
+                    .clamp(0, groups.len() as isize) as usize;
+                let end_i = (((view_bottom - list_top_y + item_stride) / item_stride).ceil()
+                    as isize)
+                    .clamp(start_i as isize, groups.len() as isize) as usize;
+
+                for idx in start_i..end_i {
+                    let grp = &groups[idx];
+                    let iy = list_top_y + (idx as f32) * item_stride;
+                    let item_r = RectF::new(x0, iy, master_w - 6.0, item_h);
+                    if item_r.bottom() < body_top || item_r.y > view_bottom {
+                        continue;
+                    }
+                    let is_sel = idx == sel_idx;
+                    let is_hov = allow_hov
+                        && master_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+                        && item_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+
+                    if is_sel {
+                        r.fill_rounded_rect(item_r, 10.0, Theme::ROW_ACTIVE);
+                        r.stroke_rounded_rect(
+                            item_r,
+                            10.0,
+                            Theme::ACCENT_RED.with_alpha(0.32),
+                            1.0,
+                        );
+                    } else if is_hov {
+                        r.fill_rounded_rect(item_r, 10.0, Theme::ROW_HOVER);
+                    }
+
+                    let text_x = match active_tab {
+                        LocalMusicTab::Artists => {
+                            let av_sz = 38.0f32;
+                            let av_r = RectF::new(
+                                item_r.x + 8.0,
+                                item_r.center_y() - av_sz * 0.5,
+                                av_sz,
+                                av_sz,
+                            );
+                            let mut drew_art = false;
+                            if let Some(ref u) = grp.artwork_url {
+                                self.request_artwork_sized(r, u, false, 160);
+                                drew_art =
+                                    r.draw_rounded_artwork(u, false, av_r, av_sz * 0.5, 1.0);
+                            }
+                            if !drew_art {
+                                r.fill_circle(
+                                    av_r.center_x(),
+                                    av_r.center_y(),
+                                    av_sz * 0.5,
+                                    if is_sel {
+                                        Theme::ACCENT_RED.with_alpha(0.22)
+                                    } else {
+                                        Theme::BG_TERTIARY
+                                    },
+                                );
+                                let init = first_avatar_initial(&grp.label);
+                                r.draw_text(
+                                    &init,
+                                    av_r,
+                                    14.5,
+                                    700,
+                                    if is_sel {
+                                        Theme::ACCENT_RED
+                                    } else {
+                                        Theme::TEXT_SECONDARY
+                                    },
+                                    TextAlign::Center,
+                                    true,
+                                    false,
+                                );
+                            }
+                            r.stroke_rounded_rect(av_r, av_sz * 0.5, Theme::SEPARATOR, 0.85);
+                            av_r.right() + 10.0
+                        }
+                        LocalMusicTab::Albums => {
+                            let cv_sz = 40.0f32;
+                            let cv_r = RectF::new(
+                                item_r.x + 8.0,
+                                item_r.center_y() - cv_sz * 0.5,
+                                cv_sz,
+                                cv_sz,
+                            );
+                            let mut drew_art = false;
+                            if let Some(ref u) = grp.artwork_url {
+                                self.request_artwork_sized(r, u, false, 160);
+                                drew_art = r.draw_rounded_artwork(u, false, cv_r, 7.5, 1.0);
+                            }
+                            if !drew_art {
+                                r.fill_rounded_rect(cv_r, 7.5, Theme::BG_TERTIARY);
+                                r.draw_icon(SfIcon::Albums, cv_r.inset(11.0, 11.0), Theme::TEXT_MUTED);
+                            }
+                            r.stroke_rounded_rect(cv_r, 7.5, Theme::SEPARATOR, 0.85);
+                            cv_r.right() + 10.0
+                        }
+                        LocalMusicTab::Folders => {
+                            let ic_sz = 32.0f32;
+                            let ic_r = RectF::new(
+                                item_r.x + 8.0,
+                                item_r.center_y() - ic_sz * 0.5,
+                                ic_sz,
+                                ic_sz,
+                            );
+                            r.fill_rounded_rect(
+                                ic_r,
+                                8.0,
+                                if is_sel {
+                                    Theme::ACCENT_RED.with_alpha(0.16)
+                                } else {
+                                    Theme::BG_TERTIARY
+                                },
+                            );
+                            r.draw_icon(
+                                SfIcon::Folder,
+                                ic_r.inset(8.0, 8.0),
+                                if is_sel {
+                                    Theme::ACCENT_RED
+                                } else {
+                                    Theme::TEXT_SECONDARY
+                                },
+                            );
+                            ic_r.right() + 10.0
+                        }
+                        LocalMusicTab::Default => item_r.x + 10.0,
+                    };
+
+                    let text_w = (item_r.right() - text_x - 8.0).max(40.0);
+                    let display_label = if active_tab == LocalMusicTab::Folders {
+                        format_folder_path_to_fit(
+                            r,
+                            &grp.label,
+                            text_w,
+                            13.0,
+                            if is_sel { 600 } else { 500 },
+                        )
+                    } else {
+                        grp.label.clone()
+                    };
+                    r.draw_text(
+                        &display_label,
+                        RectF::new(text_x, item_r.y + 8.0, text_w, 20.0),
+                        13.0,
+                        if is_sel { 600 } else { 500 },
+                        if is_sel {
+                            Theme::ACCENT_RED
+                        } else {
+                            Theme::TEXT_PRIMARY
+                        },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let cnt_sub = format!("{} 首", grp.track_count);
+                    r.draw_text(
+                        &cnt_sub,
+                        RectF::new(text_x, item_r.y + 29.0, text_w, 17.0),
+                        11.6,
+                        400,
+                        Theme::TEXT_MUTED,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+
+                    if let Some(hit_r) = intersect_rect(item_r, master_clip) {
+                        self.hit_regions.push(HitRegion {
+                            rect: hit_r,
+                            action: UiAction::SelectLocalMasterGroup {
+                                tab: active_tab,
+                                key: grp.key.clone(),
+                            },
+                        });
+                    }
+                }
+
+                // Subtle thin scrollbar for left master column when overflowed
+                if self.local_master_max_scroll_y > 0.5 {
+                    let track_top = body_top + 4.0;
+                    let track_h = (split_h - 18.0).max(24.0);
+                    let thumb_ratio = (split_h / master_total_h.max(1.0)).clamp(0.10, 0.92);
+                    let thumb_h = (track_h * thumb_ratio).max(24.0);
+                    let scroll_frac =
+                        (self.local_master_scroll_y / self.local_master_max_scroll_y).clamp(0.0, 1.0);
+                    let thumb_y = track_top + (track_h - thumb_h) * scroll_frac;
+                    r.fill_rounded_rect(
+                        RectF::new(x0 + master_w - 2.0, thumb_y, 3.0, thumb_h),
+                        1.5,
+                        Theme::TEXT_MUTED.with_alpha(0.42),
+                    );
+                }
+                r.pop_clip();
+
+                // Vertical hairline divider between left master list and right detail pane
+                let split_x = x0 + master_w + 8.0;
+                r.draw_line(
+                    split_x,
+                    body_top,
+                    split_x,
+                    (view_bottom - 14.0).max(body_top + 10.0),
+                    Theme::SEPARATOR,
+                    1.0,
+                );
+
+                // Right detail pane: selected group's tracks in the `# | 标题 | 专辑 | 时长 | 大小` table
+                let detail_x = split_x + 16.0;
+                let detail_w = (x0 + w - detail_x).max(200.0);
+                let selected_tracks = &groups[sel_idx].tracks;
+                self.draw_local_track_table(
+                    r,
+                    detail_x,
+                    body_top,
+                    detail_w,
+                    view_bottom,
+                    selected_tracks,
+                    allow_hov,
+                )
+            }
+        }
+    }
+
+    fn draw_local_filtered_empty(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        msg: &str,
+    ) -> f32 {
+        r.draw_text(
+            msg,
+            RectF::new(x0, y0 + 24.0, w, 26.0),
+            14.2,
+            500,
+            Theme::TEXT_SECONDARY,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if !self.local_filter_query.trim().is_empty() {
+            let clr_r = RectF::new(x0, y0 + 58.0, 96.0, 30.0);
+            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                && clr_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.fill_rounded_rect(
+                clr_r,
+                15.0,
+                if hov {
+                    Theme::BG_TERTIARY
+                } else {
+                    Theme::BG_ELEVATED
+                },
+            );
+            r.stroke_rounded_rect(clr_r, 15.0, Theme::SEPARATOR, 1.0);
             r.draw_text(
-                msg,
-                RectF::new(x0, y0 + 16.0, w, 26.0),
-                14.5,
+                "清除筛选",
+                clr_r,
+                12.4,
                 500,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: clr_r,
+                action: UiAction::ClearLocalFilter,
+            });
+            return y0 + 104.0;
+        }
+        y0 + 80.0
+    }
+
+    /// Shared `# | 标题 | 专辑 | 时长 | 大小` track table used across `默认`, `歌手`, `专辑`, and `文件夹`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_local_track_table(
+        &mut self,
+        r: &mut D2DRenderer,
+        tx0: f32,
+        table_top: f32,
+        tw: f32,
+        view_bottom: f32,
+        tracks: &[AgentTrackInput],
+        allow_hov: bool,
+    ) -> f32 {
+        let hdr_h = 30.0f32;
+        let col_num_x = tx0;
+        let col_num_w = 38.0f32;
+        let dots_w = 28.0f32;
+        let col_size_w = 66.0f32;
+        let col_dur_w = 52.0f32;
+        let col_dots_x = tx0 + tw - dots_w;
+        let col_size_x = col_dots_x - col_size_w - 6.0;
+        let col_dur_x = col_size_x - col_dur_w - 12.0;
+        let col_title_x = col_num_x + col_num_w + 8.0;
+        let show_album_col = tw >= 450.0;
+        let avail_mid = (col_dur_x - col_title_x - 12.0).max(120.0);
+        let (col_title_w, col_album_x, col_album_w) = if show_album_col {
+            let album_w = (avail_mid * 0.34).clamp(108.0, 260.0);
+            let title_w = (avail_mid - album_w - 16.0).max(132.0);
+            (title_w, col_title_x + title_w + 16.0, album_w)
+        } else {
+            (avail_mid, col_dur_x, 0.0)
+        };
+
+        // Column headers
+        r.draw_text(
+            "#",
+            RectF::new(col_num_x, table_top, col_num_w, hdr_h),
+            12.0,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_text(
+            "标题",
+            RectF::new(col_title_x, table_top, col_title_w, hdr_h),
+            12.0,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if show_album_col {
+            r.draw_text(
+                "专辑",
+                RectF::new(col_album_x, table_top, col_album_w, hdr_h),
+                12.0,
+                500,
+                Theme::TEXT_MUTED,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        r.draw_text(
+            "时长",
+            RectF::new(col_dur_x, table_top, col_dur_w, hdr_h),
+            12.0,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Right,
+            true,
+            false,
+        );
+        r.draw_text(
+            "大小",
+            RectF::new(col_size_x, table_top, col_size_w, hdr_h),
+            12.0,
+            500,
+            Theme::TEXT_MUTED,
+            TextAlign::Right,
+            true,
+            false,
+        );
+        r.draw_line(
+            tx0,
+            table_top + hdr_h,
+            tx0 + tw,
+            table_top + hdr_h,
+            Theme::SEPARATOR,
+            1.0,
+        );
+
+        let rows_clip_top = table_top + hdr_h + 1.0;
+        let rows_clip = RectF::new(
+            tx0 - 6.0,
+            rows_clip_top,
+            tw + 12.0,
+            (view_bottom - rows_clip_top).max(60.0),
+        );
+        let row_h = Theme::TRACK_ROW_HEIGHT;
+        let rows_start_y = rows_clip_top + 4.0 - self.scroll_y;
+        let total = tracks.len();
+        let pre_top = rows_clip_top - 360.0;
+        let pre_bot = view_bottom + 540.0;
+
+        let start_idx = if total == 0 {
+            0
+        } else {
+            (((pre_top - rows_start_y) / row_h).floor() as isize).clamp(0, total as isize) as usize
+        };
+        let end_idx = if total == 0 {
+            0
+        } else {
+            ((((pre_bot - rows_start_y) / row_h).ceil() as isize) + 1)
+                .clamp(start_idx as isize, total as isize) as usize
+        };
+
+        let bars5 = self.eq_bars_smooth;
+        let is_playing_now = self.smtc.status == "Playing";
+        let in_rows_clip = rows_clip.contains(self.mouse_pos.0, self.mouse_pos.1);
+
+        r.push_clip(rows_clip);
+        for idx in start_idx..end_idx {
+            let tr = &tracks[idx];
+            let ry = rows_start_y + (idx as f32) * row_h;
+
+            if ry + row_h >= pre_top && ry <= pre_bot {
+                if let Some(ref u) = tr.artwork_url {
+                    self.request_artwork_sized(r, u, false, 160);
+                }
+            }
+            if ry + row_h < rows_clip_top || ry > view_bottom {
+                continue;
+            }
+            if tr.artwork_url.is_none() {
+                self.enqueue_viewport_coverless_local_track(tr);
+            }
+
+            let row = RectF::new(tx0 - 4.0, ry + 1.0, tw + 8.0, row_h - 2.0);
+            let eff_id = tr.effective_adam_id_str();
+            let is_cur = self
+                .smtc
+                .adam_id
+                .as_deref()
+                .is_some_and(|a| !a.is_empty() && (a == eff_id || a == tr.id));
+            if is_cur {
+                self.last_visible_playing_row_rect = Some(row);
+            }
+            let is_row_loading = self.playback_loading
+                && self
+                    .playback_loading_track_id
+                    .as_deref()
+                    .is_some_and(|tid| !tid.is_empty() && (tid == eff_id || tid == tr.id));
+            let is_hov = allow_hov && in_rows_clip && row.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dots = RectF::new(col_dots_x, ry + (row_h - 28.0) * 0.5, 28.0, 28.0);
+            self.maybe_record_live_track_ctx_anchor(tr, dots);
+            let dots_hov = allow_hov && in_rows_clip && dots.contains(self.mouse_pos.0, self.mouse_pos.1);
+
+            let hov_key = fnv1a_hover_key("loc_tbl_row", &tr.id) ^ (idx as u64);
+            let hov_t = self.eval_hover_alpha(hov_key, is_hov);
+
+            if is_cur || is_row_loading {
+                r.fill_rounded_rect(row, 10.0, Theme::ROW_ACTIVE);
+            } else if hov_t > 0.01 {
+                r.fill_rounded_rect(
+                    row,
+                    10.0,
+                    Theme::ROW_HOVER.with_alpha(Theme::ROW_HOVER.a * hov_t),
+                );
+            }
+
+            // Column 1: `#` (zero-padded 01, 02... or live EQ / spinner)
+            let num_r = RectF::new(col_num_x, ry, col_num_w, row_h);
+            if is_row_loading {
+                r.draw_loading_spinner(
+                    num_r.center_x(),
+                    num_r.center_y(),
+                    6.0,
+                    self.spinner_phase,
+                    Theme::ACCENT_RED,
+                );
+            } else if is_cur {
+                let eq_r = RectF::new(
+                    num_r.center_x() - 8.5,
+                    num_r.center_y() - 7.5,
+                    17.0,
+                    15.0,
+                );
+                r.draw_live_equalizer_bars(eq_r, Theme::ACCENT_RED, &bars5, is_playing_now);
+            } else {
+                let idx_str = format!("{:02}", idx + 1);
+                r.draw_mono_text(
+                    &idx_str,
+                    num_r,
+                    12.4,
+                    500,
+                    Theme::TEXT_MUTED,
+                    TextAlign::Center,
+                    true,
+                );
+            }
+
+            // Column 2: `标题` (40x40 squircle cover + Title line + Lossless/Hi-Res badge & Artist line)
+            let thumb_sz = 40.0f32;
+            let thumb = RectF::new(col_title_x, ry + (row_h - thumb_sz) * 0.5, thumb_sz, thumb_sz);
+            let mut drew_art = false;
+            if let Some(ref u) = tr.artwork_url {
+                if !u.is_empty() {
+                    drew_art = r.draw_rounded_artwork(u, false, thumb, 7.5, 1.0);
+                }
+            }
+            if !drew_art {
+                r.fill_rounded_rect(thumb, 7.5, Theme::BG_TERTIARY);
+                r.draw_icon(SfIcon::MusicNote, thumb.inset(11.0, 11.0), Theme::TEXT_MUTED);
+            }
+            r.stroke_rounded_rect(thumb, 7.5, Theme::SEPARATOR, 0.8);
+
+            let meta_x = thumb.right() + 11.0;
+            let meta_w = (col_title_x + col_title_w - meta_x).max(48.0);
+            r.draw_text(
+                &tr.name,
+                RectF::new(meta_x, ry + 7.5, meta_w, 20.0),
+                13.6,
+                if is_cur || is_row_loading { 600 } else { 500 },
+                if is_cur || is_row_loading {
+                    Theme::ACCENT_RED
+                } else {
+                    Theme::TEXT_PRIMARY
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+
+            // Second line: optional Hi-Res / SQ lossless badge + artist name
+            let has_hires = tr.audio_traits.iter().any(|t| t == "hi-res-lossless");
+            let has_lossless = has_hires || tr.audio_traits.iter().any(|t| t == "lossless");
+            let mut artist_x = meta_x;
+            if has_lossless && meta_w >= 86.0 {
+                let (badge_lbl, badge_col, badge_w) = if has_hires {
+                    ("Hi-Res", Theme::SIGNAL_AMBER, 38.0f32)
+                } else {
+                    ("SQ", Theme::ACCENT_RED, 24.0f32)
+                };
+                let badge_r = RectF::new(artist_x, ry + 31.0, badge_w, 15.0);
+                r.fill_rounded_rect(badge_r, 3.8, badge_col.with_alpha(0.14));
+                r.stroke_rounded_rect(badge_r, 3.8, badge_col.with_alpha(0.52), 0.85);
+                r.draw_text(
+                    badge_lbl,
+                    badge_r,
+                    9.4,
+                    700,
+                    badge_col,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                artist_x = badge_r.right() + 6.0;
+            }
+            let artist_w = (col_title_x + col_title_w - artist_x).max(24.0);
+            let artist_lbl = if tr.artist_name.trim().is_empty() {
+                "未知艺人"
+            } else {
+                tr.artist_name.as_str()
+            };
+            r.draw_text(
+                artist_lbl,
+                RectF::new(artist_x, ry + 29.0, artist_w, 18.0),
+                12.0,
+                400,
                 Theme::TEXT_SECONDARY,
                 TextAlign::Left,
                 true,
                 false,
             );
-            if !this.local_filter_query.trim().is_empty() {
-                this.draw_ipad_pill_btn(
-                    r,
-                    RectF::new(x0, y0 + 50.0, 96.0, 30.0),
-                    "清除筛选",
-                    None,
-                    false,
-                    Some(UiAction::ClearLocalFilter),
-                );
-                return y0 + 96.0;
-            }
-            y0 + 72.0
-        };
 
-        match self.local_music_subtab {
-            LocalMusicSubTab::Songs => {
-                let songs = self.filtered_local_songs_arc();
-                if has_q {
-                    r.draw_text(
-                        &format!("匹配 {} 项", songs.len()),
-                        RectF::new(x0, y - 8.0, w, 20.0),
-                        11.8,
-                        500,
-                        Theme::TEXT_SECONDARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    y += 18.0;
-                }
-                if songs.is_empty() {
-                    return draw_filtered_empty(self, r, "未找到匹配的本地歌曲", y);
-                }
-                self.draw_tracklist_rows(r, x0, y, w, &songs, TrackListSource::LocalMusicSongs)
+            // Column 3: `专辑`
+            if show_album_col {
+                let alb_lbl = if tr.album_name.trim().is_empty() {
+                    "未知专辑"
+                } else {
+                    tr.album_name.as_str()
+                };
+                r.draw_text(
+                    alb_lbl,
+                    RectF::new(col_album_x, ry, col_album_w, row_h),
+                    12.6,
+                    400,
+                    Theme::TEXT_SECONDARY,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
             }
-            LocalMusicSubTab::Albums => {
-                let cards = self.filtered_local_cards_arc(LocalMusicSubTab::Albums, &self.local_albums);
-                if has_q {
-                    r.draw_text(
-                        &format!("匹配 {} 项", cards.len()),
-                        RectF::new(x0, y - 8.0, w, 20.0),
-                        11.8,
-                        500,
-                        Theme::TEXT_SECONDARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    y += 18.0;
-                }
-                if cards.is_empty() {
-                    return draw_filtered_empty(self, r, "未找到匹配的本地专辑", y);
-                }
-                self.draw_media_card_grid(r, x0, y, w, &cards)
+
+            // Column 4: `时长`
+            r.draw_mono_text(
+                &format_dur(tr.duration_sec),
+                RectF::new(col_dur_x, ry, col_dur_w, row_h),
+                12.5,
+                400,
+                Theme::TEXT_MUTED,
+                TextAlign::Right,
+                true,
+            );
+
+            // Column 5: `大小`
+            let size_bytes = self.local_track_file_size_bytes(&tr.id);
+            let size_txt = format_local_file_size(size_bytes);
+            r.draw_mono_text(
+                &size_txt,
+                RectF::new(col_size_x, ry, col_size_w, row_h),
+                12.5,
+                400,
+                Theme::TEXT_MUTED,
+                TextAlign::Right,
+                true,
+            );
+
+            // Row overflow `•••` context menu button
+            if dots_hov {
+                r.fill_rounded_rect(dots, 14.0, Theme::BG_TERTIARY);
             }
-            LocalMusicSubTab::Artists => {
-                let cards = self.filtered_local_cards_arc(LocalMusicSubTab::Artists, &self.local_artists);
-                if has_q {
-                    r.draw_text(
-                        &format!("匹配 {} 项", cards.len()),
-                        RectF::new(x0, y - 8.0, w, 20.0),
-                        11.8,
-                        500,
-                        Theme::TEXT_SECONDARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    y += 18.0;
-                }
-                if cards.is_empty() {
-                    return draw_filtered_empty(self, r, "未找到匹配的本地艺人", y);
-                }
-                self.draw_media_card_grid(r, x0, y, w, &cards)
-            }
-            LocalMusicSubTab::Folders => {
-                let cards = self.filtered_local_cards_arc(LocalMusicSubTab::Folders, &self.local_folders);
-                if has_q {
-                    r.draw_text(
-                        &format!("匹配 {} 项", cards.len()),
-                        RectF::new(x0, y - 8.0, w, 20.0),
-                        11.8,
-                        500,
-                        Theme::TEXT_SECONDARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    y += 18.0;
-                }
-                if cards.is_empty() {
-                    return draw_filtered_empty(self, r, "未找到匹配的本地文件夹", y);
-                }
-                self.draw_media_card_grid(r, x0, y, w, &cards)
-            }
-            LocalMusicSubTab::Playlists => {
-                let cards =
-                    self.filtered_local_cards_arc(LocalMusicSubTab::Playlists, &self.local_playlists);
-                if has_q {
-                    r.draw_text(
-                        &format!("匹配 {} 项", cards.len()),
-                        RectF::new(x0, y - 8.0, w, 20.0),
-                        11.8,
-                        500,
-                        Theme::TEXT_SECONDARY,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    y += 18.0;
-                }
-                if cards.is_empty() {
-                    let msg = if self.local_playlists.is_empty() && !has_q {
-                        "暂无本地歌单"
+            if is_hov || dots_hov || is_cur {
+                r.draw_icon(
+                    SfIcon::MoreDots,
+                    dots.inset(6.5, 6.5),
+                    if dots_hov {
+                        Theme::TEXT_PRIMARY
                     } else {
-                        "未找到匹配的本地歌单"
-                    };
-                    return draw_filtered_empty(self, r, msg, y);
-                }
-                self.draw_media_card_grid(r, x0, y, w, &cards)
+                        Theme::TEXT_MUTED
+                    },
+                );
             }
+
+            // Row separator
+            r.draw_line(
+                col_title_x,
+                ry + row_h,
+                tx0 + tw,
+                ry + row_h,
+                Theme::SEPARATOR,
+                0.85,
+            );
+
+            // Intersect hit regions strictly with `rows_clip` so scrolled-out rows never intercept clicks
+            let play_hit_raw = RectF::new(row.x, row.y, (col_dots_x - row.x).max(20.0), row.h);
+            if let Some(hit_r) = intersect_rect(play_hit_raw, rows_clip) {
+                self.hit_regions.push(HitRegion {
+                    rect: hit_r,
+                    action: UiAction::PlayLocalVisibleTracks { index: idx },
+                });
+            }
+            if let Some(dots_hit) = intersect_rect(dots, rows_clip) {
+                self.hit_regions.push(HitRegion {
+                    rect: dots_hit,
+                    action: UiAction::OpenTrackContextMenu {
+                        track: tr.clone(),
+                        anchor: dots,
+                    },
+                });
+            }
+        }
+        r.pop_clip();
+
+        rows_start_y + (total as f32) * row_h
+    }
+
+    /// Renders the `...` toolbar overflow dropdown menu above page content (`render_loop.rs`).
+    pub(in crate::app_ui) fn draw_local_more_menu_popover(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+    ) {
+        if !self.local_more_menu_open || self.route != PageRoute::LocalMusic {
+            self.local_more_menu_rect = RectF::default();
+            return;
+        }
+        // Full-window transparent click-away catcher behind menu
+        self.hit_regions.push(HitRegion {
+            rect: win_rect,
+            action: UiAction::CloseLocalMoreMenu,
+        });
+
+        let items: [(SfIcon, &str, UiAction); 3] = [
+            (
+                SfIcon::Plus,
+                "添加音频文件到本地列表",
+                UiAction::PickLocalAudioFiles,
+            ),
+            (
+                SfIcon::Sparkles,
+                "批量匹配封面与歌词",
+                UiAction::BatchMatchLocalMetadata,
+            ),
+            (
+                SfIcon::Folder,
+                "选择扫描目录...",
+                UiAction::OpenLocalFolderPickerModal,
+            ),
+        ];
+
+        let mut max_lbl_w = 156.0f32;
+        for (_, lbl, _) in &items {
+            let tr = i18n::translate_ui_text(lbl);
+            let lw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
+            if lw > max_lbl_w {
+                max_lbl_w = lw;
+            }
+        }
+        let menu_w = (max_lbl_w + 54.0).clamp(210.0, 320.0);
+        let item_h = 36.0f32;
+        let pad = 6.0f32;
+        let menu_h = pad * 2.0 + (items.len() as f32) * item_h;
+
+        let anchor = if self.local_more_btn_rect.w > 0.0 {
+            self.local_more_btn_rect
+        } else {
+            RectF::new(win_rect.x + 300.0, 108.0, 34.0, 32.0)
+        };
+        let mx = anchor
+            .x
+            .clamp(win_rect.x + 12.0, (win_rect.right() - menu_w - 12.0).max(win_rect.x + 12.0));
+        let my = (anchor.bottom() + 6.0)
+            .min((win_rect.bottom() - menu_h - 12.0).max(win_rect.y + 12.0));
+        let menu_r = RectF::new(mx, my, menu_w, menu_h);
+        self.local_more_menu_rect = menu_r;
+
+        self.hit_regions.push(HitRegion {
+            rect: menu_r,
+            action: UiAction::SwallowClick,
+        });
+
+        r.draw_liquid_glass_ex(
+            menu_r,
+            12.0,
+            18.0,
+            Theme::BG_ELEVATED.with_alpha(0.94),
+            Theme::GLASS_RIM_LIGHT,
+            1.0,
+            0.85,
+            0.0,
+            self.glass_off(),
+        );
+        r.stroke_rounded_rect(menu_r, 12.0, Theme::SEPARATOR, 1.0);
+
+        for (i, (icon, lbl, act)) in items.into_iter().enumerate() {
+            let ir = RectF::new(
+                menu_r.x + pad,
+                menu_r.y + pad + (i as f32) * item_h,
+                menu_r.w - pad * 2.0,
+                item_h,
+            );
+            let hov = ir.contains(self.mouse_pos.0, self.mouse_pos.1);
+            if hov {
+                r.fill_rounded_rect(ir, 8.0, Theme::ROW_HOVER);
+            }
+            r.draw_icon(
+                icon,
+                RectF::new(ir.x + 10.0, ir.center_y() - 7.5, 15.0, 15.0),
+                if hov {
+                    Theme::ACCENT_RED
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+            );
+            r.draw_text(
+                lbl,
+                RectF::new(ir.x + 33.0, ir.y, ir.w - 42.0, ir.h),
+                13.0,
+                500,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: ir,
+                action: act,
+            });
         }
     }
 

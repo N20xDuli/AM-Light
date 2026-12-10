@@ -1177,14 +1177,63 @@ impl AppUi {
             UiAction::SetLocalMusicSubTab(tab) => {
                 if self.local_music_subtab != tab {
                     self.local_music_subtab = tab;
+                    self.local_more_menu_open = false;
                     self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
                     self.scroll_y = 0.0;
                     self.scroll_target_y = 0.0;
                     self.scroll_vel_y = 0.0;
+                    self.local_master_scroll_y = 0.0;
+                    self.local_master_scroll_target_y = 0.0;
+                    self.local_master_scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::SetLocalMusicTab(tab) => {
+                let target_sub = tab.to_subtab();
+                if self.local_music_subtab != target_sub {
+                    self.local_music_subtab = target_sub;
+                    self.local_more_menu_open = false;
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                    self.local_master_scroll_y = 0.0;
+                    self.local_master_scroll_target_y = 0.0;
+                    self.local_master_scroll_vel_y = 0.0;
+                }
+            }
+            UiAction::SelectLocalMasterGroup { tab, key } => {
+                self.local_more_menu_open = false;
+                let slot = match tab {
+                    LocalMusicTab::Artists => Some(&mut self.local_selected_artist_key),
+                    LocalMusicTab::Albums => Some(&mut self.local_selected_album_key),
+                    LocalMusicTab::Folders => Some(&mut self.local_selected_folder_key),
+                    LocalMusicTab::Default => None,
+                };
+                if let Some(s) = slot {
+                    if s.as_deref() != Some(key.as_str()) {
+                        *s = Some(key);
+                        self.scroll_y = 0.0;
+                        self.scroll_target_y = 0.0;
+                        self.scroll_vel_y = 0.0;
+                    }
+                }
+            }
+            UiAction::PlayLocalVisibleTracks { index } => {
+                self.local_more_menu_open = false;
+                let list = self.current_local_visible_tracks();
+                if !list.is_empty() {
+                    let idx = index.min(list.len().saturating_sub(1));
+                    self.play_tracks_async_for_backend(
+                        list,
+                        idx,
+                        None,
+                        Some(PlaybackBackend::Local),
+                    );
                 }
             }
             UiAction::PlayLocalMusicShuffled => {
-                let list = self.filtered_local_songs();
+                self.local_more_menu_open = false;
+                let list = self.current_local_visible_tracks();
                 if !list.is_empty() {
                     self.apply_shuffle_mode(true);
                     let idx = if list.len() > 1 {
@@ -1201,6 +1250,7 @@ impl AppUi {
                 }
             }
             UiAction::FocusLocalFilter => {
+                self.local_more_menu_open = false;
                 self.local_filter_focused = true;
                 self.search_focused = false;
                 self.token_box_focused = false;
@@ -1213,6 +1263,73 @@ impl AppUi {
             UiAction::ToggleLocalSourcesChips => {
                 self.local_sources_panel_open = !self.local_sources_panel_open;
                 self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            }
+            UiAction::ToggleLocalMoreMenu => {
+                self.local_more_menu_open = !self.local_more_menu_open;
+            }
+            UiAction::CloseLocalMoreMenu => {
+                self.local_more_menu_open = false;
+            }
+            UiAction::BatchMatchLocalMetadata => {
+                self.local_more_menu_open = false;
+                self.sync_local_library_watcher_and_lyrics_index();
+                self.execute_action(UiAction::RematchAllLocalCovers);
+            }
+            UiAction::OpenLocalFolderPickerModal => {
+                self.local_more_menu_open = false;
+                self.local_filter_focused = false;
+                self.local_folder_modal = Some(self.build_local_folder_picker_modal_state());
+            }
+            UiAction::CloseLocalFolderPickerModal => {
+                self.local_folder_modal = None;
+            }
+            UiAction::ToggleLocalFolderModalEntry(idx) => {
+                if let Some(ref mut modal) = self.local_folder_modal {
+                    if let Some(entry) = modal.entries.get_mut(idx) {
+                        entry.checked = !entry.checked;
+                    }
+                }
+            }
+            UiAction::AddFolderInLocalFolderModal => {
+                self.spawn_sta_file_dialog(|tx, _hwnd| {
+                    if let Some(folder) = pick_local_folder_dialog() {
+                        let _ = tx.send(AsyncMsg::LocalFolderPicked(folder));
+                    }
+                });
+            }
+            UiAction::ConfirmLocalFolderPickerModal => {
+                if let Some(modal) = self.local_folder_modal.take() {
+                    let changed = Self::apply_local_folder_modal_entries(
+                        &mut self.settings.local_sources,
+                        &modal.entries,
+                    );
+                    sync_backend_runtime_globals(&self.settings);
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                    self.clear_page_mem_cache();
+                    self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                    let any_enabled = self.settings.local_sources.iter().any(|s| s.enabled);
+                    if !any_enabled {
+                        self.local_songs.clear();
+                        self.local_track_file_sizes.clear();
+                        self.local_track_folder_paths.clear();
+                        self.local_albums.clear();
+                        self.local_artists.clear();
+                        self.local_folders.clear();
+                        self.local_playlists.clear();
+                        self.local_home_summary.clear();
+                        self.sync_local_library_watcher_and_lyrics_index();
+                        self.set_banner("已更新本地扫描目录（当前未勾选任何目录）".to_string(), false);
+                    } else if changed {
+                        self.sync_local_library_watcher_and_lyrics_index();
+                        self.scan_local_library(true);
+                        self.set_banner("已保存扫描目录，正在重新扫描本地音乐...".to_string(), false);
+                    } else {
+                        self.sync_local_library_watcher_and_lyrics_index();
+                        self.scan_local_library(true);
+                    }
+                }
             }
             UiAction::RevealLocalTrackInExplorer(track_id) => {
                 self.context_menu = None;
@@ -1236,6 +1353,7 @@ impl AppUi {
                 });
             }
             UiAction::PickLocalAudioFiles => {
+                self.local_more_menu_open = false;
                 self.spawn_sta_file_dialog(|tx, _hwnd| {
                     let paths = pick_local_audio_files_dialog();
                     if !paths.is_empty() {
@@ -1367,7 +1485,8 @@ impl AppUi {
                     }
                 }
             }
-            UiAction::RescanLocalLibrary => {
+            UiAction::RescanLocalLibrary | UiAction::RescanLocalMedia => {
+                self.local_more_menu_open = false;
                 if self.settings.local_sources.is_empty() {
                     self.set_banner("请先添加至少一个本地文件夹或 NAS 网络源".to_string(), true);
                 } else {
@@ -3498,6 +3617,7 @@ impl AppUi {
                     local_media::clear_negative_cover_cache();
                     self.set_banner("已清除本地封面未命中缓存".to_string(), false);
                 } else {
+                    self.local_cover_match_running = true;
                     self.set_banner(
                         format!("正在为 {} 首缺失封面的本地歌曲重新匹配封面...", missing.len()),
                         false,
