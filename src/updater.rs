@@ -1215,7 +1215,7 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 修复多播放后端切换、空间音频与动态封面释放及系统媒体控制偶发卡顿\n\
              • 修复关闭程序时后台引擎清理耗时过长导致退出卡住的问题"
         ),
-        "0.3.0" | _ => format!(
+        "0.3.0" => format!(
             "AM Light v{ver} 更新概要 / What's New:\n\
              【新增内容】\n\
              • 升级网易云、QQ 音乐、B 站音频与 Spotify 的主页、听歌记录、详情与歌词能力（新增 B 站 Hi-Res 专区）\n\
@@ -1237,6 +1237,25 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 优化歌词页流光背景渲染精度并加入抖动处理，改善暗部渐变色彩断层（支持切换轻量兼容模式）\n\
              • 已知性能说明：本版本的歌词流光背景与液态玻璃存在较大性能开销，GPU 占用可能达到之前版本的两倍左右（实测单次高精度流光烘焙 GPU 耗时较 v0.2.17 上升约 36%），将在后续版本优化\n\
              • 维护节奏说明：当前代码库正在进行工程化整理与模块拆分（单文件已近 6 万行），下次更新可能需要较长时间"
+        ),
+        "0.3.1" | _ => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【新增内容】\n\
+             • 新增浅色模式（支持深色/浅色/跟随系统）、毛玻璃光影侧边栏、连续曲率圆角与新应用图标\n\
+             • 新增设置页概览卡片、顶部胶囊导航、分组折叠与 Apple Music 原生后端配置引导\n\
+             • 新增 Apple Music 原生 WASAPI 独占输出（绕过 SRC，可在播控栏与歌词菜单开关）\n\
+             • 新增独立系统全局播放/暂停/切歌快捷键（默认关闭）\n\
+             • 新增可视化 AudioLink 多模式、曲面舞台、内置节拍/KIAI 检测与歌词/可视化全屏模式\n\
+             • 新增视觉渲染高/中/低三档切换（默认低档）、歌词强调分开调节与本地音乐分栏视图\n\
+             【Bug 修复】\n\
+             • 修复 Apple Music 原生后端单曲循环点歌错播上一首及下一首无响应问题（#4）\n\
+             • 修复随机播放无法热切换、本地音乐进度卡 00:00、暂停进度倒退与逐字歌词错位问题\n\
+             • 修复设置页开关动画冲突导致的按钮抖动与高 CPU 占用，以及播放时待播列表缺少动画的问题\n\
+             • 修复跨后端侧栏歌单串扰、AudioLink 无法点击控件与拖动窗口、最小化到托盘失效及空闲封面图标越界\n\
+             【其他改动】\n\
+             • 优化液态玻璃、侧栏反射、音频重采样、曲库缓存与 AudioLink 按需启停，降低运行与空闲资源占用\n\
+             • 优化安装器压缩与内置资源体积，减小安装包大小\n\
+             • 调整详情页切换动效、浅色模式液态玻璃阴影与歌词动效解耦，并在关于页补充 AMExclusive 开源致谢"
         ),
     }
 }
@@ -1419,5 +1438,20 @@ mod tests {
         assert!(s30.contains("拖动进度条"));
         assert!(s30.contains("延时或偏快"));
         assert!(s30.contains("色彩断层"));
+    }
+
+    #[test]
+    fn embedded_changelog_summary_v031_covers_key_features() {
+        let s31 = embedded_changelog_summary("v0.3.1");
+        assert!(s31.contains("v0.3.1"));
+        assert!(s31.contains("新增内容"));
+        assert!(s31.contains("Bug 修复"));
+        assert!(s31.contains("其他改动"));
+        assert!(s31.contains("浅色模式"));
+        assert!(s31.contains("WASAPI 独占输出"));
+        assert!(s31.contains("全局播放/暂停/切歌快捷键"));
+        assert!(s31.contains("AudioLink"));
+        assert!(s31.contains("按钮抖动"));
+        assert!(s31.contains("AMExclusive"));
     }
 }

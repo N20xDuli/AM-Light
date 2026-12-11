@@ -71,6 +71,40 @@
 
 ## 核心特性
 
+### v0.3.1 浅色模式与毛玻璃侧栏、可视化升级、WASAPI 独占输出、性能与体积优化
+
+#### 新增内容
+- 新增浅色模式，支持深色、浅色与跟随系统切换
+- 新增毛玻璃侧边栏，支持实时映照右侧页面光影
+- 新增设置页概览卡片、顶部胶囊导航与分组折叠
+- 新增全界面连续曲率圆角并更新应用图标
+- 新增 Apple Music 原生 WASAPI 独占输出（绕过 SRC，支持播控与歌词菜单开关）
+- 新增独立系统全局播放/暂停/切歌快捷键（默认关闭）
+- 新增可视化 AudioLink 多模式、曲面舞台与内置节拍/KIAI 检测
+- 新增歌词页与可视化页全屏模式，支持窗口最大化与最小化过渡动效
+- 新增视觉渲染高/中/低三档切换（默认低档）及歌词强调效果独立开关
+- 新增本地音乐分栏视图（歌曲/艺人/专辑/目录）、目录弹窗与原生后端配置引导
+
+#### Bug 修复
+- 修复 Apple Music 原生后端单曲循环点歌错播上一首及下一首无响应的问题（#4）
+- 修复随机播放切换后无法即时生效的问题
+- 修复本地音乐播放进度停在 `00:00` 及逐字歌词缺失或错位的问题
+- 修复播放中点击暂停时进度条倒退的问题
+- 修复播放歌曲时打开或关闭歌词页待播列表缺少动画的问题
+- 修复设置页开关状态冲突导致的按钮抖动与高 CPU 占用问题
+- 修复切换音乐源后侧边栏显示其他后端歌单的问题
+- 修复可视化 AudioLink 模式下无法点击控件与拖动窗口的问题
+- 修复最小化到托盘失效、歌词页空闲封面图标越界及滑块边距错位问题
+
+#### 其他改动
+- 优化液态玻璃、侧栏反射、音频重采样与曲库缓存，降低运行与空闲资源占用
+- 优化 AudioLink 按需启停与后台加载，未进入可视化页时不占用后台资源
+- 优化安装器压缩与内置资源体积，减小安装包大小
+- 调整专辑与艺人详情页切换动画，按点击来源平滑衔接并消除过渡闪黑
+- 调整浅色模式下液态玻璃阴影强度，并移除本地音乐页的「实时监听」字样
+- 调整歌词动效与视觉渲染档位解耦，恢复平滑逐字律动与流光背景表现
+- 标注开源致谢：在关于页与说明文档中补充 `AMExclusive` 项目致谢
+
 ### v0.3.0 多平台曲库重构、液态玻璃与自定义背景、本地封面歌词升级及播控修复
 
 #### 新增内容
@@ -171,8 +205,8 @@
 
 ### 第二步：下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.3.0-x64.exe`）并运行安装。
-   - 静默安装：`AM-Light-Setup-v0.3.0-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. 前往 [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases) 下载最新的 Windows x64 安装包（如 `AM-Light-Setup-v0.3.1-x64.exe`）并运行安装。
+   - 静默安装：`AM-Light-Setup-v0.3.1-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - 卸载方式：通过 Windows「已安装的应用」或安装目录下的 `Uninstall-AM-Light.exe` 卸载。
 2. 启动 AM Light，在 **「设置」** 中可随时切换播放后端与界面语言。
 
@@ -204,7 +238,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # 构建主程序（Release）
 cargo build --release --bin AM-Light
 
-# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.3.0-x64.exe）
+# 打包 Windows 安装器（输出至 dist\AM-Light-Setup-v0.3.1-x64.exe）
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```

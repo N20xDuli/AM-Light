@@ -4227,14 +4227,24 @@ fn test_transfer_modal_bottom_buttons_always_show_sync_without_overlap() {
 }
 
 #[test]
-fn test_v030_release_metadata_tray_tooltip_and_app_defaults() {
+fn test_v031_release_metadata_tray_tooltip_and_app_defaults() {
     use am_light_lib::app_ui::{AppSettings, CloseWindowAction, APP_VERSION};
     use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
     use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-    assert_eq!(APP_VERSION, "0.3.0");
+    assert_eq!(APP_VERSION, "0.3.1");
+    assert!(is_newer_version("0.3.0", "v0.3.1"));
+    assert!(!is_newer_version("0.3.1", "v0.3.1"));
     assert!(is_newer_version("0.2.17", "v0.3.0"));
-    assert!(!is_newer_version("0.3.0", "v0.3.0"));
+
+    let notes31 = embedded_changelog_summary("0.3.1");
+    assert!(notes31.contains("新增内容"));
+    assert!(notes31.contains("Bug 修复"));
+    assert!(notes31.contains("其他改动"));
+    assert!(notes31.contains("浅色模式"));
+    assert!(notes31.contains("WASAPI 独占输出"));
+    assert!(notes31.contains("AudioLink"));
+    assert!(notes31.contains("按钮抖动"));
 
     let notes = embedded_changelog_summary("0.3.0");
     assert!(notes.contains("新增内容"));

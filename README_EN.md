@@ -71,6 +71,40 @@ Subpixel Word-Synced Lyrics · Real-Time WASAPI Audio Inspector · 8 Playback Ba
 
 ## Key Features
 
+### What's New in v0.3.1 — Light Mode & Frosted Sidebar, Visualizer Overhaul, WASAPI Exclusive Output, Performance & Size Optimizations
+
+#### New Features
+- Add Light Mode with Dark, Light, and Follow System switching
+- Add frosted glass sidebar reflecting live right-hand content lighting
+- Add Settings overview cards, top pill dock navigation, and collapsible sections
+- Add continuous-curvature squircle corners across the UI and update the app icon
+- Add built-in WASAPI Exclusive output (SRC bypass) for Apple Music Native, toggleable in the playback bar and Lyrics menu
+- Add independent system-wide global media hotkeys for Play/Pause, Next, and Previous (off by default)
+- Add AudioLink multi-mode visualizer, curved 3D stage, and embedded neural BPM/KIAI detection
+- Add borderless fullscreen mode for Lyrics and Visualizer plus window maximize/minimize transitions
+- Add High/Medium/Low visual render quality tiers (Low by default) and separate lyric emphasis effect toggles
+- Add Local Music split views (Songs/Artists/Albums/Folders), folder manager modal, and Apple Music Native setup guide
+
+#### Bug Fixes
+- Fix Apple Music Native playing the previous track and ignoring Next when Repeat One is active (#4)
+- Fix Shuffle toggle failing to apply during active playback
+- Fix Local Music progress stalling at `00:00` and missing or misaligned word-by-word lyrics
+- Fix playback progress rewinding when pausing an active track
+- Fix missing open/close transition animation for the Lyrics Up Next panel during playback
+- Fix Settings toggle animation key collisions causing switch jitter and high CPU usage
+- Fix stale playlists from other backends remaining in the sidebar after switching sources
+- Fix controls becoming unclickable and window dragging failing in AudioLink mode
+- Fix minimize-to-tray failure, idle Lyrics cover icon clipping, and Settings slider margin alignment
+
+#### Other Changes
+- Optimize Liquid Glass, sidebar reflection caching, audio resampling, and library caches to reduce active and idle load
+- Optimize AudioLink lazy lifecycle and background loading so unopened visualizer tabs consume no background resources
+- Optimize installer compression and bundled assets to reduce installer size
+- Adjust album and artist detail page transitions by click source to remove black flashes
+- Adjust Light Mode Liquid Glass shadow intensity and remove live-watch labels from Local Music
+- Decouple Lyrics motion and aurora rendering from visual render tiers to restore smooth word sweep
+- Add open-source attribution for `AMExclusive` in About and documentation
+
 ### What's New in v0.3.0 — Multi-Platform Overhaul, Liquid Glass & Custom Backgrounds, Local Cover/Lyrics Upgrade & Playback Fixes
 
 #### New Features
@@ -171,8 +205,8 @@ If third-party iOS signing tools (e.g., Sideloadly) or broken folder ACLs cause 
 
 ### Step 2: Download & Install
 
-1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.3.0-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
-   - Silent install: `AM-Light-Setup-v0.3.0-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
+1. Download the latest Windows x64 installer (e.g., `AM-Light-Setup-v0.3.1-x64.exe`) from [**GitHub Releases**](https://github.com/N20xDuli/AM-Light/releases).
+   - Silent install: `AM-Light-Setup-v0.3.1-x64.exe --silent [--dir="C:\Path\To\AM-Light"]`
    - Uninstall via Windows **Installed Apps** or `Uninstall-AM-Light.exe` inside the install folder.
 2. Launch AM Light and configure your preferred playback backend and UI language under **Settings**.
 
@@ -204,7 +238,7 @@ cargo test --release --bin AM-Light -- --test-threads=1
 # Build main executable (Release)
 cargo build --release --bin AM-Light
 
-# Build Windows installer (outputs to dist\AM-Light-Setup-v0.3.0-x64.exe)
+# Build Windows installer (outputs to dist\AM-Light-Setup-v0.3.1-x64.exe)
 $env:AM_LIGHT_BIN_PATH = "target\release\AM-Light.exe"
 cargo build --release --manifest-path installer\Cargo.toml
 ```
